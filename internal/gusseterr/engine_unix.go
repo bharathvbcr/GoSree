@@ -5,7 +5,7 @@ package gusseterr
 /*
 #cgo noescape gosree_gusset_init
 #cgo nocallback gosree_gusset_init
-#cgo LDFLAGS: -L${SRCDIR}/../../rust/target/release
+#cgo LDFLAGS: -L${SRCDIR}/../../rust/target/gusset
 int gosree_gusset_init(void);
 */
 import "C"

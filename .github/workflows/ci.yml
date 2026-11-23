@@ -49,7 +49,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          components: clippy, rustfmt
+          components: clippy, rustfmt, llvm-tools
 
       - name: Setup Go toolchain
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
@@ -80,6 +80,8 @@ jobs:
           cargo test --manifest-path rust/Cargo.toml --locked --workspace
           cargo build --manifest-path rust/Cargo.toml --locked --release
           test -f rust/target/release/libgusset.a
+          bash scripts/stage-gusset.sh
+          test -f rust/target/gusset/libgusset.a
 
       - name: Go vet and full test suite
         shell: bash
