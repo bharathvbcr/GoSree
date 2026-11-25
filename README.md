@@ -16,6 +16,11 @@
 
 </div>
 
+> [!IMPORTANT]
+> **Archived on 2026-11-25. This repository is read-only and no longer maintained.**
+>
+> GoSree failed the abandon criterion it set for itself in [`docs/ROADMAP.md`](docs/ROADMAP.md). That criterion was that a net/http reference service should need `//gosree:unsafe` on no more than 20% of ownership transfers once the override tables held 100 entries. Measured on a pinned revision of a production Go orchestrator, 343 of 578 transfers (59.3%) needed the opt-out. The fully annotated lower bound was 53.2%, with 42 of the 100 table entries in use. The race-detection results below still hold, but low-annotation ownership checking for ordinary Go did not.
+
 ---
 
 **GoSree** (`gosree`) is a suite of static analysis passes built on `golang.org/x/tools/go/analysis` and `golang.org/x/tools/go/ssa`—paired with an in-process **Rust CFG/SSA monotone fixpoint engine** (`rust/gosree-errsolve`) hosted via **Gusset** (`internal/gusseterr`)—that brings Rust-style memory safety, reference capabilities (`\iso`, `\imm`, `\mub`, `\rob`), mutex lockset verification (`guarded_by`, `holds`), second-class borrow checking with Non-Lexical Lifetimes (NLL), and `Result<T, E>` error-handling discipline (`ERR001`–`ERR005`) to ordinary Go.
