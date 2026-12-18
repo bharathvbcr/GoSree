@@ -61,6 +61,7 @@ func TestGosreeFlags(t *testing.T) {
 		"safeannot":     false,
 		"safeerr":       false,
 		"safeownership": false,
+		"safesync":      false,
 		"safeunsafe":    false,
 	}
 	for _, f := range flags {
@@ -82,7 +83,7 @@ func TestGosreeHelp(t *testing.T) {
 	out, _ := cmd.CombinedOutput()
 	helpStr := string(out)
 
-	analyzers := []string{"borrow", "safeannot", "safeerr", "safeownership", "safeunsafe"}
+	analyzers := []string{"borrow", "safeannot", "safeerr", "safeownership", "safesync", "safeunsafe"}
 	for _, a := range analyzers {
 		if !strings.Contains(helpStr, "-"+a) {
 			t.Errorf("help output missing flag -%s", a)
@@ -292,6 +293,7 @@ func TestGoSreeCLI(t *testing.T) {
 		"safeannot":     false,
 		"safeerr":       false,
 		"safeownership": false,
+		"safesync":      false,
 		"safeunsafe":    false,
 	}
 	for _, f := range flags {

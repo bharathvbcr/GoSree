@@ -45,7 +45,7 @@ type Account struct {
 func (a *Account) Withdraw(n int) bool {
 	a.mu.Lock()
 	if a.balance < n {
-		return false // MISS(NORULE): returns holding a.mu; Rust's MutexGuard unlocks on drop
+		return false // HIT(SYNC002): returns holding a.mu; Rust's MutexGuard unlocks on drop
 	}
 	a.balance -= n
 	a.mu.Unlock()
@@ -63,7 +63,7 @@ func FirstOf(urls []string) string {
 
 // 5. context cancel never called: vet lostcancel reports it.
 func Deadline(parent context.Context) context.Context {
-	ctx, _ := context.WithTimeout(parent, time.Second) // MISS(NORULE): the cancel func is dropped; vet lostcancel reports this
+	ctx, _ := context.WithTimeout(parent, time.Second) // HIT(SYNC005): the cancel func is dropped; vet lostcancel reports this
 	return ctx
 }
 

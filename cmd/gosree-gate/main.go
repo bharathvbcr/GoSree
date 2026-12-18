@@ -27,6 +27,7 @@ import (
 	"github.com/bharathvbcr/gosree/passes/borrow"
 	"github.com/bharathvbcr/gosree/passes/errcheck"
 	"github.com/bharathvbcr/gosree/passes/ownership"
+	"github.com/bharathvbcr/gosree/passes/synccheck"
 	"github.com/bharathvbcr/gosree/passes/unsafeban"
 )
 
@@ -305,6 +306,7 @@ func runInProcessAnalysis(goFiles []string) error {
 		ownership.Analyzer,
 		borrow.Analyzer,
 		errcheck.Analyzer,
+		synccheck.Analyzer,
 	}
 	graph, err := checker.Analyze(analyzers, pkgs, nil)
 	if err != nil {

@@ -23,6 +23,6 @@ func main() {
 			}
 		})
 	}
-	fmt.Println("so far:", requests) // MISS(NORULE): a plain read racing the atomic adds
+	fmt.Println("so far:", requests) // HIT(SYNC001): a plain read racing the atomic adds
 	wg.Wait()
 }

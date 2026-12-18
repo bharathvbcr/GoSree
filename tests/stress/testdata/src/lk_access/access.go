@@ -23,7 +23,7 @@ func set(p *int64) { *p = 1 }
 
 // Control: the same write, inline.
 func (s *S) inlineWrite() {
-	*(&s.n) = 1 // HIT(SAFE009)
+	*(&s.n) = 1 // HIT(SAFE009) HIT(SYNC001)
 }
 
 // The address of a guarded field handed to a helper that writes through it: no load or store
@@ -119,8 +119,8 @@ func (s *S) printAll() {
 
 // A struct copy reads every field, guarded ones included, before any of them is named.
 func (s *S) copyGuarded() int64 {
-	cp := *s // MISS(SAFE009): the copy loads s.n (and every guarded field) with no lock held (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
-	return cp.n
+	cp := *s    // HIT(SYNC004) MISS(SAFE009): the copy loads s.n (and every guarded field) with no lock held (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+	return cp.n // HIT(SYNC001)
 }
 
 // Struct comparison reads every field.

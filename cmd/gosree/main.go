@@ -33,13 +33,14 @@ import (
 	"github.com/bharathvbcr/gosree/passes/borrow"
 	"github.com/bharathvbcr/gosree/passes/errcheck"
 	"github.com/bharathvbcr/gosree/passes/ownership"
+	"github.com/bharathvbcr/gosree/passes/synccheck"
 	"github.com/bharathvbcr/gosree/passes/unsafeban"
 )
 
 // childEnv marks the process that runs the driver for a -json parent.
 const childEnv = "GOSREE_JSON_CHILD"
 
-var analyzers = []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, borrow.Analyzer, errcheck.Analyzer}
+var analyzers = []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, borrow.Analyzer, errcheck.Analyzer, synccheck.Analyzer}
 
 func main() {
 	if os.Getenv(childEnv) == "" {

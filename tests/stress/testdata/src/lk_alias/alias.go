@@ -33,7 +33,7 @@ func reassign(a, b *S) {
 	s.mu.Lock()
 	s = b
 	s.n = 1 // HIT(SAFE009)
-	s.mu.Unlock()
+	s.mu.Unlock() // HIT(SYNC003)
 }
 
 // Control: a swap through a closure that writes the variable.

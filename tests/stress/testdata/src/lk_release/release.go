@@ -19,7 +19,7 @@ func (s *S) unlockThenWrite() {
 }
 
 // Control: a same-package helper that unlocks its parameter is summarised.
-func unlockParam(s *S) { s.mu.Unlock() }
+func unlockParam(s *S) { s.mu.Unlock() } // HIT(SYNC003)
 
 func (s *S) helperUnlocks() {
 	s.mu.Lock()
@@ -109,7 +109,7 @@ func (s *S) oneBranch(b bool) {
 func (s *S) tryIgnored() {
 	s.mu.TryLock()
 	s.n = 1 // HIT(SAFE009)
-	s.mu.Unlock()
+	s.mu.Unlock() // HIT(SYNC003)
 }
 
 // --- package variables ---
@@ -120,7 +120,7 @@ var (
 )
 
 // A same-package helper that unlocks a package-level mutex.
-func releaseGlobal() { gmu.Unlock() }
+func releaseGlobal() { gmu.Unlock() } // HIT(SYNC003)
 
 func globalHelperRelease() {
 	gmu.Lock()
@@ -133,7 +133,7 @@ type releaser interface{ release() }
 
 type gRel struct{}
 
-func (gRel) release() { gmu.Unlock() }
+func (gRel) release() { gmu.Unlock() } // HIT(SYNC003)
 
 func globalIfaceRelease(r releaser) {
 	gmu.Lock()

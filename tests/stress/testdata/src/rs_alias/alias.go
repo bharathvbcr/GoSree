@@ -80,12 +80,12 @@ type Guarded struct {
 	n  int
 }
 
-func (g Guarded) Get() int { // MISS(NORULE): value receiver copies g.mu; vet copylocks reports it
+func (g Guarded) Get() int { // HIT(SYNC004): value receiver copies g.mu; vet copylocks reports it
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.n
 }
 
-func Wait(wg sync.WaitGroup) { // MISS(NORULE): the WaitGroup is copied; Wait waits on the copy; vet copylocks reports it
+func Wait(wg sync.WaitGroup) { // HIT(SYNC004): the WaitGroup is copied; Wait waits on the copy; vet copylocks reports it
 	wg.Wait()
 }

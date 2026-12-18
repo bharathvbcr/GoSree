@@ -12,7 +12,7 @@ var (
 	total int //gosree:guarded_by gmu
 )
 
-func release() { gmu.Unlock() }
+func release() { gmu.Unlock() } // HIT(SYNC003)
 
 func add() {
 	gmu.Lock()
