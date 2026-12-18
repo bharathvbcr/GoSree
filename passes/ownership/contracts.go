@@ -2036,7 +2036,7 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 			seedCallResult(fn, callIns, sharedLoadOrigin{
 				desc:  desc,
 				pos:   callIns.Pos(),
-				muted: st.ix.Suppressed(callIns.Pos()),
+				muted: st.ix.SuppressedRule(callIns.Pos(), Imm),
 			})
 		})
 	}
@@ -2069,14 +2069,10 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 		if !ok || (located && !once(pos, orig.muted)) {
 			return
 		}
-		prevMuted, prevAt := st.muted, st.transferAt
-		before := st.mutedFindings
-		st.muted, st.transferAt = orig.muted, orig.pos
+		prevAt := st.transferAt
+		st.transferAt = orig.pos
 		st.report(pos, Imm, detail)
-		st.muted, st.transferAt = prevMuted, prevAt
-		if orig.muted && st.mutedFindings > before {
-			st.ix.Mute(orig.pos)
-		}
+		st.transferAt = prevAt
 	}
 
 	// Findings are emitted only after the origins reach their fixpoint: a hatch is recorded as used

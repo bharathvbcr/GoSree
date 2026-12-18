@@ -79,7 +79,7 @@ var Analyzer = &analysis.Analyzer{
 	Doc:       "check moves of memory between goroutines, package-variable mutation, //gosree:imm types, handler writes, and borrow escapes (SAFE002-SAFE006, SAFE008, SAFE009, CAP003)",
 	Run:       run,
 	Requires:  []*analysis.Analyzer{annot.Analyzer, buildssa.Analyzer},
-	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact)},
+	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(ConcurrentFact)},
 	// Stats is returned so harnesses can count escape hatches without parsing output.
 	ResultType: reflect.TypeFor[*Stats](),
 }
@@ -132,8 +132,12 @@ type state struct {
 	ix   *annot.Index
 	ssa  *buildssa.SSA
 	cls  *kinds.Classifier
-	imm  map[*types.TypeName]bool
-	sums map[*ssa.Function]*summary
+	imm               map[*types.TypeName]bool
+	concurrentIfaces  map[*types.TypeName]bool
+	concurrentMethods map[*types.Func]bool
+	concurrentFields  map[*types.Var]bool
+	concurrentFuncs   map[*types.TypeName]bool
+	sums              map[*ssa.Function]*summary
 	// sumFor is the function whose summary is being worked out, and sumReaders the functions
 	// that read each summary while theirs was (summaryRead). A summary that changes sends its
 	// readers round again (computeSummaries).
@@ -228,18 +232,26 @@ func run(pass *analysis.Pass) (any, error) {
 	st.stats.Guarded = len(st.ix.Guarded)
 	st.stats.Holds = st.ix.HoldsDirectives()
 	st.stats.Iso = len(st.ix.IsoVars)
-	st.validateImm()
-	for _, ok := range st.imm {
-		if ok {
-			st.stats.Imm++
-		}
-	}
+	st.initConcurrent()
+	immProblems := st.validateImmState()
 	st.cls = st.newClassifier()
 
 	fns := sourceFuncs(st.ssa)
 	st.localGuards = st.guardedCells(fns)
 	st.contracts = st.buildContractIndex(fns)
 	st.computeSummaries(fns)
+	if st.verifyConcurrentContracts(fns) {
+		immProblems = st.validateImmState()
+		st.cls = st.newClassifier()
+		clear(st.graphs)
+		st.computeSummaries(fns)
+	}
+	st.reportImmProblems(immProblems)
+	for _, ok := range st.imm {
+		if ok {
+			st.stats.Imm++
+		}
+	}
 	st.exportFacts(fns)
 	st.collectGlobalMutations(fns)
 
@@ -258,13 +270,16 @@ func run(pass *analysis.Pass) (any, error) {
 }
 
 func (st *state) newClassifier() *kinds.Classifier {
-	return kinds.NewClassifier(func(tn *types.TypeName) bool {
-		if tn.Pkg() == st.pass.Pkg {
-			return st.imm[tn]
-		}
-		var f ImmFact
-		return st.pass.ImportObjectFact(tn, &f) && f.Imm
-	})
+	return kinds.NewClassifierWithConcurrent(
+		func(tn *types.TypeName) bool {
+			if tn.Pkg() == st.pass.Pkg {
+				return st.imm[tn]
+			}
+			var f ImmFact
+			return st.pass.ImportObjectFact(tn, &f) && f.Imm
+		},
+		st.isConcurrentTypeName,
+	)
 }
 
 func sourceFuncs(ssaRes *buildssa.SSA) []*ssa.Function {
@@ -360,6 +375,26 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			st.pass.ExportObjectFact(tn, &ImmFact{Imm: true})
 		}
 	}
+	for tn, ok := range st.concurrentIfaces {
+		if ok && tn.Exported() {
+			st.pass.ExportObjectFact(tn, &ConcurrentFact{Concurrent: true})
+		}
+	}
+	for m, ok := range st.concurrentMethods {
+		if ok && m.Exported() {
+			st.pass.ExportObjectFact(m, &ConcurrentFact{Concurrent: true})
+		}
+	}
+	for f, ok := range st.concurrentFields {
+		if ok && f.Exported() {
+			st.pass.ExportObjectFact(f, &ConcurrentFact{Concurrent: true})
+		}
+	}
+	for tn, ok := range st.concurrentFuncs {
+		if ok && tn.Exported() {
+			st.pass.ExportObjectFact(tn, &ConcurrentFact{Concurrent: true})
+		}
+	}
 }
 
 func (st *state) report(pos token.Pos, cat, msg string) {
@@ -405,10 +440,11 @@ func (st *state) reportRelated(pos token.Pos, cat, msg string, related []analysi
 	if st.transferAt.IsValid() && pos != st.transferAt && related == nil {
 		related = []analysis.RelatedInformation{{Pos: st.transferAt, Message: TransferRelated}}
 	}
-	// A finding muted by the transfer's scope is recorded against that scope (checkTransfers);
-	// otherwise the scope around the finding's own position mutes it.
-	if st.muted || st.ix.Mute(pos) {
-		if st.muted {
+	// A finding muted by a rule-scoped hatch on the transfer is recorded against that scope;
+	// otherwise a matching rule-scoped hatch around the finding's own position mutes it.
+	mutedByTransfer := st.transferAt.IsValid() && st.ix.MuteRule(st.transferAt, cat)
+	if mutedByTransfer || st.ix.MuteRule(pos, cat) {
+		if mutedByTransfer {
 			st.mutedFindings++
 		}
 		sk := reportKey{pos, cat, ""}

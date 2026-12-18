@@ -295,7 +295,7 @@ type Config struct{ Limit int }
 var liveDirect atomic.Pointer[Config]
 
 func aDirect() {
-	//gosree:unsafe reviewed for this caller only
+	//gosree:unsafe SAFE005 reviewed for this caller only
 	c := liveDirect.Load()
 	mutateDirect(c)
 }
@@ -312,7 +312,7 @@ func mutateDirect(c *Config) {
 var liveHop atomic.Pointer[Config]
 
 func aHop() {
-	//gosree:unsafe reviewed for this caller only
+	//gosree:unsafe SAFE005 reviewed for this caller only
 	c := liveHop.Load()
 	mutateHop(c)
 }

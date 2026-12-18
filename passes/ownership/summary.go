@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/binary"
 	"errors"
+	"go/token"
 	"go/types"
 	"slices"
 	"strings"
@@ -584,7 +585,6 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 		}
 		return ok
 	}
-	isWrite := func(e event) bool { return e.kind == evWrite }
 	for i, p := range fn.Params {
 		if n := g.val(p); n != nil {
 			leak := func(e event) bool {
@@ -634,7 +634,6 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 				}
 				return true
 			})
-			s.writeParam[i] = fwdHas(g, n, isWrite)
 			if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
 				s.spawnParam[i] = regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
 			}
@@ -651,9 +650,9 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 				}
 				return true
 			})
-			s.writeFree[j] = fwdHas(g, n, isWrite)
 		}
 	}
+	computeWrites(fn, g, st, s)
 	for _, b := range fn.Blocks {
 		ret, ok := b.Instrs[len(b.Instrs)-1].(*ssa.Return)
 		if !ok {
@@ -750,6 +749,475 @@ func fwdHas(g *graph, n *node, bad func(event) bool) bool {
 		}
 	}
 	return false
+}
+
+const writeWalkBudget = 4096
+
+// computeWrites computes s.writeParam and s.writeFree using a field-sensitive backward SSA walk
+// from every unguarded write and mutating call in fn. Unlike fwdHas over Steensgaard alias classes,
+// direct writes to fresh local allocations (Alloc, MakeSlice, MakeMap) do not taint parameters or
+// receivers that merely unified with them through append, phi merges, or struct copies, and loads
+// from local struct fields follow only stores to the matching field index. If a local allocation's
+// address escapes to an opaque call/store or the walk budget is exceeded, it falls back to
+// Steensgaard class overlap (fwdHas) to stay sound.
+func computeWrites(fn *ssa.Function, g *graph, st *state, s *summary) {
+	if len(fn.Blocks) == 0 {
+		return
+	}
+	paramIdx := make(map[ssa.Value]int, len(fn.Params))
+	for i, p := range fn.Params {
+		paramIdx[p] = i
+	}
+	freeIdx := make(map[ssa.Value]int, len(fn.FreeVars))
+	for j, fv := range fn.FreeVars {
+		freeIdx[fv] = j
+	}
+	if len(paramIdx) == 0 && len(freeIdx) == 0 {
+		return
+	}
+
+	fallback := false
+
+	// markClassOverlap marks every parameter/free variable whose Steensgaard forward pointee chain
+	// contains v's class. Used as a sound fallback when a local variable's address escaped to an
+	// opaque operation.
+	markClassOverlap := func(v ssa.Value) {
+		vn := g.val(v)
+		if vn == nil {
+			return
+		}
+		target := vn.find()
+		for i, p := range fn.Params {
+			if s.writeParam[i] {
+				continue
+			}
+			if pn := g.val(p); pn != nil {
+				for _, c := range g.pointsTo(pn) {
+					if c.find() == target {
+						s.writeParam[i] = true
+						break
+					}
+				}
+			}
+		}
+		for j, fv := range fn.FreeVars {
+			if s.writeFree[j] {
+				continue
+			}
+			if fnv := g.val(fv); fnv != nil {
+				for _, c := range g.pointsTo(fnv) {
+					if c.find() == target {
+						s.writeFree[j] = true
+						break
+					}
+				}
+			}
+		}
+	}
+
+	markWrite := func(root ssa.Value) {
+		if root == nil || fallback {
+			return
+		}
+		seen := map[ssa.Value]bool{}
+		var walk func(cur ssa.Value)
+		var walkCallResult func(call *ssa.Call, resIdx int)
+
+		walkCallResult = func(call *ssa.Call, resIdx int) {
+			cc := call.Common()
+			if cc.IsInvoke() {
+				walk(cc.Value)
+				for _, a := range cc.Args {
+					walk(a)
+				}
+				return
+			}
+			callee := cc.StaticCallee()
+			if callee == nil {
+				walk(cc.Value)
+				for _, a := range cc.Args {
+					walk(a)
+				}
+				return
+			}
+			sum := st.summary(callee)
+			if sum.pessimistic {
+				for _, a := range cc.Args {
+					walk(a)
+				}
+				return
+			}
+			nArgs := len(cc.Args)
+			for _, l := range sum.links {
+				if l.B == nArgs+resIdx && l.A < nArgs && l.DepthB == 0 {
+					walk(cc.Args[l.A])
+				}
+			}
+		}
+
+		var walkAllocField func(alloc *ssa.Alloc, wantField int, fallbackVal ssa.Value)
+		walkAllocField = func(alloc *ssa.Alloc, wantField int, fallbackVal ssa.Value) {
+			if allocHasOpaqueAddrUse(alloc) {
+				markClassOverlap(fallbackVal)
+				return
+			}
+			if alloc.Referrers() == nil {
+				return
+			}
+			for _, ref := range *alloc.Referrers() {
+				switch r := ref.(type) {
+				case *ssa.Store:
+					if r.Addr == alloc {
+						if wantField >= 0 {
+							if u, ok := r.Val.(*ssa.UnOp); ok && u.Op == token.MUL {
+								if src, ok := u.X.(*ssa.Alloc); ok && !seen[src] {
+									seen[src] = true
+									walkAllocField(src, wantField, fallbackVal)
+									continue
+								}
+							}
+						}
+						walk(r.Val)
+					}
+				case *ssa.FieldAddr:
+					if wantField >= 0 && r.Field != wantField {
+						continue
+					}
+					if r.Referrers() != nil {
+						for _, r2 := range *r.Referrers() {
+							if stIns, ok := r2.(*ssa.Store); ok && stIns.Addr == r {
+								walk(stIns.Val)
+							}
+						}
+					}
+				case *ssa.IndexAddr:
+					if wantField >= 0 {
+						continue
+					}
+					if r.Referrers() != nil {
+						for _, r2 := range *r.Referrers() {
+							if stIns, ok := r2.(*ssa.Store); ok && stIns.Addr == r {
+								walk(stIns.Val)
+							}
+						}
+					}
+				}
+			}
+		}
+
+		walk = func(cur ssa.Value) {
+			if cur == nil || fallback || seen[cur] {
+				return
+			}
+			if len(seen) >= writeWalkBudget {
+				fallback = true
+				return
+			}
+			seen[cur] = true
+			if i, ok := paramIdx[cur]; ok {
+				s.writeParam[i] = true
+				return
+			}
+			if j, ok := freeIdx[cur]; ok {
+				s.writeFree[j] = true
+				return
+			}
+			switch x := cur.(type) {
+			case *ssa.FieldAddr:
+				walk(x.X)
+			case *ssa.IndexAddr:
+				walk(x.X)
+			case *ssa.Field:
+				if u, ok := x.X.(*ssa.UnOp); ok && u.Op == token.MUL {
+					if alloc, ok := u.X.(*ssa.Alloc); ok {
+						walkAllocField(alloc, x.Field, x)
+						return
+					}
+				}
+				walk(x.X)
+			case *ssa.Index:
+				walk(x.X)
+			case *ssa.Slice:
+				walk(x.X)
+			case *ssa.ChangeType:
+				walk(x.X)
+			case *ssa.Convert:
+				if isStringByteCopy(x.X.Type(), x.Type()) {
+					return
+				}
+				walk(x.X)
+			case *ssa.MultiConvert:
+				walk(x.X)
+			case *ssa.MakeInterface:
+				walk(x.X)
+			case *ssa.ChangeInterface:
+				walk(x.X)
+			case *ssa.TypeAssert:
+				walk(x.X)
+			case *ssa.SliceToArrayPointer:
+				walk(x.X)
+			case *ssa.Range:
+				walk(x.X)
+			case *ssa.Lookup:
+				walk(x.X)
+			case *ssa.Next:
+				walk(x.Iter)
+			case *ssa.Phi:
+				for _, e := range x.Edges {
+					walk(e)
+				}
+			case *ssa.Extract:
+				if call, ok := x.Tuple.(*ssa.Call); ok {
+					walkCallResult(call, x.Index)
+				} else {
+					walk(x.Tuple)
+				}
+			case *ssa.Call:
+				if b, ok := x.Call.Value.(*ssa.Builtin); ok {
+					switch b.Name() {
+					case "append", "ssa:wrapnilchk":
+						if len(x.Call.Args) > 0 {
+							walk(x.Call.Args[0])
+						}
+					}
+					return
+				}
+				if x.Call.Signature().Results().Len() == 1 {
+					walkCallResult(x, 0)
+				}
+			case *ssa.UnOp:
+				if x.Op != token.MUL {
+					return
+				}
+				if alloc, wantField := localAllocTarget(x.X); alloc != nil {
+					walkAllocField(alloc, wantField, x)
+					return
+				}
+				walk(x.X)
+			case *ssa.Alloc, *ssa.MakeSlice, *ssa.MakeMap:
+				// Fresh local allocation: writes to fresh local memory never write receiver or
+				// parameter memory (and containers holding pointers to parameters are not the
+				// parameters themselves, e.g. fmt.Println's variadic slice).
+			}
+		}
+
+		walk(root)
+	}
+
+	markCallArg := func(a ssa.Value) {
+		if a == nil || st.cls.Shareable(a.Type()) {
+			return
+		}
+		if _, guarded := st.slotOf(a); guarded {
+			return
+		}
+		markWrite(a)
+	}
+
+	for _, b := range fn.Blocks {
+		for _, ins := range b.Instrs {
+			if fallback {
+				break
+			}
+			if w, ok := writeOf(ins); ok {
+				if _, guarded := st.slotOf(w.addr); !guarded {
+					markWrite(w.addr)
+				}
+			}
+			c, ok := ins.(ssa.CallInstruction)
+			if !ok {
+				continue
+			}
+			cc := c.Common()
+			if _, isBuiltin := cc.Value.(*ssa.Builtin); isBuiltin {
+				continue
+			}
+			if cc.IsInvoke() {
+				if !st.isConcurrentMethod(cc) {
+					markCallArg(cc.Value)
+					for _, a := range cc.Args {
+						markCallArg(a)
+					}
+				}
+				continue
+			}
+			callee := cc.StaticCallee()
+			if callee == nil {
+				if mc := rangeOverFuncClosure(fn, ins, cc); mc != nil {
+					yieldSum := st.summary(mc.Fn.(*ssa.Function))
+					for j, bd := range mc.Bindings {
+						if yieldSum.writesFree(j) {
+							markCallArg(bd)
+						}
+					}
+					markCallArg(cc.Value)
+					continue
+				}
+				if targets, all := st.calledFunctions(fn, cc.Value); all {
+					for _, t := range targets {
+						tsum := st.summary(t.fn)
+						for k, a := range cc.Args {
+							if tsum.writes(k) {
+								markCallArg(a)
+							}
+						}
+						if t.mc != nil {
+							for j := range t.mc.Bindings {
+								if tsum.writesFree(j) {
+									if t.mc.Parent() == fn {
+										markCallArg(t.mc.Bindings[j])
+									} else {
+										markCallArg(cc.Value)
+									}
+								}
+							}
+						}
+					}
+					continue
+				}
+				if !st.isConcurrentFuncVal(cc.Value) {
+					markCallArg(cc.Value)
+					for _, a := range cc.Args {
+						markCallArg(a)
+					}
+				}
+				continue
+			}
+			if isCapMove(callee) || isCapBorrowHelper(callee) {
+				continue
+			}
+			if sp, ok := spawnOf(ins); ok && sp.via != "" {
+				if mc, ok := sp.fn.(*ssa.MakeClosure); ok {
+					for _, bd := range mc.Bindings {
+						markCallArg(bd)
+					}
+				}
+			}
+			sum := st.summary(callee)
+			for k, a := range cc.Args {
+				if sum.writes(k) {
+					markCallArg(a)
+				}
+				if sum.isIso(k) || sum.spawns(k) {
+					if mc, ok := a.(*ssa.MakeClosure); ok {
+						for _, bd := range mc.Bindings {
+							markCallArg(bd)
+						}
+					}
+				}
+			}
+			if mc, ok := cc.Value.(*ssa.MakeClosure); ok {
+				for j, bd := range mc.Bindings {
+					if sum.writesFree(j) {
+						markCallArg(bd)
+					}
+				}
+			}
+		}
+	}
+
+	if fallback {
+		isWrite := func(e event) bool { return e.kind == evWrite }
+		for i, p := range fn.Params {
+			if n := g.val(p); n != nil && fwdHas(g, n, isWrite) {
+				s.writeParam[i] = true
+			}
+		}
+		for j, fv := range fn.FreeVars {
+			if n := g.val(fv); n != nil && fwdHas(g, n, isWrite) {
+				s.writeFree[j] = true
+			}
+		}
+	}
+}
+
+func localAllocTarget(v ssa.Value) (*ssa.Alloc, int) {
+	if a, ok := v.(*ssa.Alloc); ok {
+		return a, -1
+	}
+	if fa, ok := v.(*ssa.FieldAddr); ok {
+		if a, ok := fa.X.(*ssa.Alloc); ok {
+			return a, fa.Field
+		}
+	}
+	return nil, -1
+}
+
+// allocHasOpaqueAddrUse reports whether a local allocation's address (or a field/element address of
+// it) is handed to something other than a local Store, UnOp(MUL), FieldAddr, IndexAddr, Slice, or
+// DebugRef, meaning an external call or pointer alias could store into it out of sight.
+func allocHasOpaqueAddrUse(a *ssa.Alloc) bool {
+	if a == nil || a.Referrers() == nil {
+		return false
+	}
+	for _, ref := range *a.Referrers() {
+		switch r := ref.(type) {
+		case *ssa.Store:
+			if r.Addr != a {
+				return true
+			}
+		case *ssa.UnOp:
+			if r.Op != token.MUL {
+				return true
+			}
+		case *ssa.DebugRef:
+		case *ssa.FieldAddr:
+			if r.Referrers() != nil {
+				for _, r2 := range *r.Referrers() {
+					switch r2 := r2.(type) {
+					case *ssa.Store:
+						if r2.Addr != r {
+							return true
+						}
+					case *ssa.UnOp:
+						if r2.Op != token.MUL {
+							return true
+						}
+					case *ssa.DebugRef:
+					default:
+						return true
+					}
+				}
+			}
+		case *ssa.IndexAddr:
+			if r.Referrers() != nil {
+				for _, r2 := range *r.Referrers() {
+					switch r2 := r2.(type) {
+					case *ssa.Store:
+						if r2.Addr != r {
+							return true
+						}
+					case *ssa.UnOp:
+						if r2.Op != token.MUL {
+							return true
+						}
+					case *ssa.DebugRef:
+					default:
+						return true
+					}
+				}
+			}
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+func isStringByteCopy(src, dst types.Type) bool {
+	isStr := func(t types.Type) bool {
+		b, ok := t.Underlying().(*types.Basic)
+		return ok && b.Kind() == types.String
+	}
+	isByteOrRuneSlice := func(t types.Type) bool {
+		sl, ok := t.Underlying().(*types.Slice)
+		if !ok {
+			return false
+		}
+		b, ok := sl.Elem().Underlying().(*types.Basic)
+		return ok && (b.Kind() == types.Byte || b.Kind() == types.Rune)
+	}
+	return (isStr(src) && isByteOrRuneSlice(dst)) || (isByteOrRuneSlice(src) && isStr(dst))
 }
 
 func sameSummary(a, b *summary) bool {

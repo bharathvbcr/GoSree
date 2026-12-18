@@ -85,7 +85,7 @@ func TestSuppression(t *testing.T) {
 		Suppressed: 8,
 		// Which scopes muted nothing is the stale analyzer's result (internal/annot/stale), not a Stats
 		// field: it is only known after every pass that mutes has run.
-		UnsafeScope: 8,
+		UnsafeScope: 9,
 	}
 	if got != want {
 		t.Errorf("Stats = %+v, want %+v", got, want)
@@ -112,11 +112,11 @@ func TestTransferRelated(t *testing.T) {
 		line := fset.Position(d.Pos).Line
 		switch d.Category {
 		case ownership.UseAfter:
-			// q.ID = 2 at line 52 follows go use(q) at line 51.
-			if line == 52 {
+			// q.ID = 2 at line 53 follows go use(q) at line 52.
+			if line == 53 {
 				checked++
-				if len(rel) != 1 || rel[0] != 51 {
-					t.Errorf("SAFE003 at line 52 points at transfer lines %v, want [51]", rel)
+				if len(rel) != 1 || rel[0] != 52 {
+					t.Errorf("SAFE003 at line 53 points at transfer lines %v, want [52]", rel)
 				}
 			}
 		default:

@@ -67,7 +67,7 @@ func (h *handler) second(http.ResponseWriter, *http.Request) {
 
 // A finding with a position can be muted where it is: the hatch on the call covers it.
 func (h *handler) hatched(http.ResponseWriter, *http.Request) {
-	//gosree:unsafe this cache is replaced before the server starts serving
+	//gosree:unsafe SAFE008 this cache is replaced before the server starts serving
 	h.ints.Put("k", 2)
 }
 

@@ -160,6 +160,9 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				}
 			}
 			if cc.IsInvoke() {
+				if st.isConcurrentMethod(cc) {
+					return
+				}
 				for _, v := range append([]ssa.Value{cc.Value}, cc.Args...) {
 					if _, guarded := st.slotOf(v); guarded {
 						continue
@@ -199,7 +202,7 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 					}
 				}
 			}
-			if len(rest) > 0 {
+			if len(rest) > 0 && !st.isConcurrentFuncVal(cc.Value) {
 				handed := append(append([]ssa.Value(nil), cc.Args...), rest...)
 				for _, v := range handed {
 					if _, guarded := st.slotOf(v); guarded {
@@ -644,6 +647,54 @@ func callResultRoot(call *ssa.Call, k int, roots map[ssa.Value]string, seen map[
 	return nil, false
 }
 
+// allocFieldRoot checks whether stores into local alloc (restricted to wantField when >= 0)
+// originate from roots, preserving wantField across whole-struct copies (*srcAlloc -> dstAlloc).
+func allocFieldRoot(alloc *ssa.Alloc, wantField int, roots map[ssa.Value]string, seen map[ssa.Value]bool, w *rootWalk) (ssa.Value, bool) {
+	if alloc == nil || alloc.Referrers() == nil {
+		return nil, false
+	}
+	for _, ref := range *alloc.Referrers() {
+		if st, ok := ref.(*ssa.Store); ok && st.Addr == alloc {
+			if wantField >= 0 {
+				if u, ok := st.Val.(*ssa.UnOp); ok && u.Op == token.MUL {
+					if src, ok := u.X.(*ssa.Alloc); ok && !seen[src] {
+						seen[src] = true
+						if r, ok := allocFieldRoot(src, wantField, roots, seen, w); ok {
+							return r, true
+						}
+						continue
+					}
+				}
+			}
+			if r, ok := sharedRootSeen(st.Val, roots, seen, w); ok {
+				return r, true
+			}
+		}
+		if fa, ok := ref.(*ssa.FieldAddr); ok && fa.Referrers() != nil {
+			if wantField >= 0 && fa.Field != wantField {
+				continue
+			}
+			for _, r2 := range *fa.Referrers() {
+				if st, ok := r2.(*ssa.Store); ok && st.Addr == fa {
+					if r, ok := sharedRootSeen(st.Val, roots, seen, w); ok {
+						return r, true
+					}
+				}
+			}
+		}
+		if ia, ok := ref.(*ssa.IndexAddr); ok && wantField < 0 && ia.Referrers() != nil {
+			for _, r2 := range *ia.Referrers() {
+				if st, ok := r2.(*ssa.Store); ok && st.Addr == ia {
+					if r, ok := sharedRootSeen(st.Val, roots, seen, w); ok {
+						return r, true
+					}
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
 // sharedRootSeen is one walk: seen holds the values it has visited. Each turn of the loop visits a
 // value not visited before, so the walk ends; rootWalkBudget bounds what one walk costs, and a walk
 // that reaches it sets w.cut instead of answering no in silence.
@@ -666,6 +717,11 @@ func sharedRootSeen(v ssa.Value, roots map[ssa.Value]string, seen map[ssa.Value]
 		case *ssa.IndexAddr:
 			v = x.X
 		case *ssa.Field:
+			if u, ok := x.X.(*ssa.UnOp); ok && u.Op == token.MUL {
+				if alloc, ok := u.X.(*ssa.Alloc); ok {
+					return allocFieldRoot(alloc, x.Field, roots, seen, w)
+				}
+			}
 			v = x.X
 		case *ssa.Index:
 			v = x.X
@@ -691,36 +747,18 @@ func sharedRootSeen(v ssa.Value, roots map[ssa.Value]string, seen map[ssa.Value]
 				return nil, false
 			}
 			var alloc *ssa.Alloc
+			wantField := -1
 			if a, ok := x.X.(*ssa.Alloc); ok {
 				alloc = a
 			} else if fa, ok := x.X.(*ssa.FieldAddr); ok {
-				alloc, _ = fa.X.(*ssa.Alloc)
+				if a, ok := fa.X.(*ssa.Alloc); ok {
+					alloc = a
+					wantField = fa.Field
+				}
 			}
-			if alloc != nil && alloc.Referrers() != nil {
-				for _, ref := range *alloc.Referrers() {
-					if st, ok := ref.(*ssa.Store); ok && st.Addr == alloc {
-						if r, ok := sharedRootSeen(st.Val, roots, seen, w); ok {
-							return r, true
-						}
-					}
-					if fa, ok := ref.(*ssa.FieldAddr); ok && fa.Referrers() != nil {
-						for _, r2 := range *fa.Referrers() {
-							if st, ok := r2.(*ssa.Store); ok && st.Addr == fa {
-								if r, ok := sharedRootSeen(st.Val, roots, seen, w); ok {
-									return r, true
-								}
-							}
-						}
-					}
-					if ia, ok := ref.(*ssa.IndexAddr); ok && ia.Referrers() != nil {
-						for _, r2 := range *ia.Referrers() {
-							if st, ok := r2.(*ssa.Store); ok && st.Addr == ia {
-								if r, ok := sharedRootSeen(st.Val, roots, seen, w); ok {
-									return r, true
-								}
-							}
-						}
-					}
+			if alloc != nil {
+				if r, ok := allocFieldRoot(alloc, wantField, roots, seen, w); ok {
+					return r, true
 				}
 			}
 			v = x.X

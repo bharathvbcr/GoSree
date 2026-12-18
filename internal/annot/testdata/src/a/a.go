@@ -10,7 +10,7 @@ func misnamed(p *int) { _ = p }
 func named(p *int) { _ = p }
 
 func missingReason() {
-	//gosree:unsafe // want `SAFE007: //gosree:unsafe needs a reason`
+	//gosree:unsafe // want `SAFE007: //gosree:unsafe needs a rule code and a reason`
 	_ = 1
 }
 

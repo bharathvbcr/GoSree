@@ -309,6 +309,7 @@ var walkBounds = map[string]string{
 	"checkHandlerWrites: handlerStepLimit": "the handler is reported as not fully examined (SAFE008-incomplete)",
 	"root: globalWalkBudget":               "the walk reports where it stopped (SAFE006-incomplete) and the write is not attributed either way",
 	"immReturns: immMaxRounds":             "the result that has not settled is used as it stands and reported (SAFE005-incomplete)",
+	"computeWrites: writeWalkBudget":       "falls back to fwdHas over Steensgaard alias classes for writeParam/writeFree, erring toward reporting writes",
 	"GobDecode: for range 4":               "not a walk: a function fact holds four lists of bits and each is decoded",
 }
 

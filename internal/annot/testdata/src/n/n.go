@@ -25,18 +25,18 @@ func empty() {}
 func prose() {}
 
 func hatches() {
-	//gosree:unsafe // want `SAFE007: //gosree:unsafe needs a reason after the directive`
+	//gosree:unsafe // want `SAFE007: //gosree:unsafe needs a rule code and a reason after the directive`
 	_ = 1
-	//gosree:unsafe ​ // want `SAFE007: //gosree:unsafe needs a reason after the directive: "\\u200b" has no visible letter or digit`
+	//gosree:unsafe SAFE001 ​ // want `SAFE007: //gosree:unsafe SAFE001 needs a reason after the rule code: "\\u200b" has no visible letter or digit`
 	_ = 2
-	//gosree:unsafe	tab-separated reason
+	//gosree:unsafe	SAFE001	tab-separated reason
 	_ = 3
-	//gosree:unsafe reviewed
-	//gosree:unsafe reviewed twice // want `SAFE007: //gosree:unsafe repeats a //gosree:unsafe that already covers exactly this code`
+	//gosree:unsafe SAFE001 reviewed
+	//gosree:unsafe SAFE001 reviewed twice // want `SAFE007: //gosree:unsafe repeats a //gosree:unsafe that already covers exactly this code for SAFE001`
 	_ = 4
 	if true {
 		_ = 5
-	} else { //gosree:unsafe else // want `SAFE007: //gosree:unsafe on the line of an opening brace covers nothing`
+	} else { //gosree:unsafe SAFE001 else // want `SAFE007: //gosree:unsafe on the line of an opening brace covers nothing`
 		_ = 6
 	}
 }

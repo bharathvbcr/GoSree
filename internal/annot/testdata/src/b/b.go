@@ -103,7 +103,7 @@ func canonicalIso(p *int) {}
 type ImmType struct{ n int }
 
 func safeUnsafeEscape() {
-	//gosree:unsafe reason for escape
+	//gosree:unsafe BORROW002 reason for escape
 	_ = 1
 }
 

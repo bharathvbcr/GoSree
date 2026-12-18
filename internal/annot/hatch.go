@@ -18,6 +18,8 @@ type hatch struct {
 	holes []span
 	// at and atEnd delimit the directive comment, where a stale hatch is reported.
 	at, atEnd token.Pos
+	// rule is the diagnostic rule code this hatch suppresses (e.g. "SAFE008").
+	rule string
 }
 
 // Hatch is a //gosree:unsafe directive: Pos and End delimit its comment.
@@ -37,9 +39,9 @@ func (h *hatch) covers(pos token.Pos) bool {
 
 func (h *hatch) size() token.Pos { return h.end - h.start }
 
-// sameScope reports whether h and o cover exactly the same code.
+// sameScope reports whether h and o cover exactly the same code for the same rule.
 func (h *hatch) sameScope(o *hatch) bool {
-	if h.start != o.start || h.end != o.end || len(h.holes) != len(o.holes) {
+	if h.rule != o.rule || h.start != o.start || h.end != o.end || len(h.holes) != len(o.holes) {
 		return false
 	}
 	for i := range h.holes {

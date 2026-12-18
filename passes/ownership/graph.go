@@ -1245,10 +1245,13 @@ func (g *graph) couldPublish(cc *ssa.CallCommon, rc resolvedCallContract) bool {
 func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) {
 	if cc.IsInvoke() {
 		published, rc, hasContract := g.applyCallContract(ins, cc)
+		conc := g.st.isConcurrentMethod(cc)
 		desc := "passed to interface method " + cc.Method.Name() + " (dynamic dispatch may retain it)"
 		wdesc := "passed to interface method " + cc.Method.Name() + ", which may write it"
 		g.add(g.val(cc.Value), ev(evEscape, ins, desc))
-		g.written(ins, cc.Value, wdesc)
+		if !conc {
+			g.written(ins, cc.Value, wdesc)
+		}
 		for i, a := range cc.Args {
 			switch {
 			case !published[i]:
@@ -1257,7 +1260,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				// Published, and a callee does something else with it as well.
 				g.add(g.val(a), ev(evEscape, ins, desc))
 			}
-			if !hasContract || !rc.suppressWrite {
+			if !conc && (!hasContract || !rc.suppressWrite) {
 				g.written(ins, a, wdesc)
 			}
 		}
@@ -1290,6 +1293,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			g.callOfKnown(ins, cc, result, targets, published, rc, hasContract)
 			return
 		}
+		conc := g.st.isConcurrentFuncVal(cc.Value)
 		for i, a := range cc.Args {
 			switch {
 			case !published[i]:
@@ -1298,11 +1302,13 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				// Published, and a callee does something else with it as well.
 				g.add(g.val(a), ev(evEscape, ins, "passed to a dynamic function call"))
 			}
-			if !hasContract || !rc.suppressWrite {
+			if !conc && (!hasContract || !rc.suppressWrite) {
 				g.written(ins, a, "passed to a dynamic function call, which may write it")
 			}
 		}
-		g.written(ins, cc.Value, "called dynamically; its captures may be written")
+		if !conc {
+			g.written(ins, cc.Value, "called dynamically; its captures may be written")
+		}
 		if result != nil && (!hasContract || !rc.freshResult) {
 			g.add(g.val(result), ev(evForeign, ins, "result of a dynamic function call"))
 		}
