@@ -11,16 +11,17 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/gosree/pkg/gate"
 )
 
 var (
 	builtGateOnce sync.Once
 	gateBinPath   string
-	gosreeBinPath string
 	buildGateErr  error
 )
 
-func getGateAndGosreeBins(t *testing.T) (string, string) {
+func getGateBin(t *testing.T) string {
 	t.Helper()
 	builtGateOnce.Do(func() {
 		tmpDir, err := os.MkdirTemp("", "gosree-gate-test-*")
@@ -33,22 +34,11 @@ func getGateAndGosreeBins(t *testing.T) (string, string) {
 			buildGateErr = err
 			return
 		}
-		gosreeBinPath = filepath.Join(tmpDir, "gosree")
 		gateBinPath = filepath.Join(tmpDir, "gosree-gate")
 
-		// Build gosree
-		cmd1 := exec.Command("go", "build", "-o", gosreeBinPath, "./cmd/gosree")
-		cmd1.Dir = repoRoot
-		if out, err := cmd1.CombinedOutput(); err != nil {
-			buildGateErr = err
-			t.Logf("build gosree failed: %s", string(out))
-			return
-		}
-
-		// Build gosree-gate
-		cmd2 := exec.Command("go", "build", "-o", gateBinPath, "./cmd/gosree-gate")
-		cmd2.Dir = repoRoot
-		if out, err := cmd2.CombinedOutput(); err != nil {
+		cmd := exec.Command("go", "build", "-o", gateBinPath, "./cmd/gosree-gate")
+		cmd.Dir = repoRoot
+		if out, err := cmd.CombinedOutput(); err != nil {
 			buildGateErr = err
 			t.Logf("build gosree-gate failed: %s", string(out))
 			return
@@ -57,7 +47,7 @@ func getGateAndGosreeBins(t *testing.T) (string, string) {
 	if buildGateErr != nil {
 		t.Fatalf("setup failed: %v", buildGateErr)
 	}
-	return gateBinPath, gosreeBinPath
+	return gateBinPath
 }
 
 func getGoCompileTool(t *testing.T) string {
@@ -71,7 +61,7 @@ func getGoCompileTool(t *testing.T) string {
 
 func runGate(t *testing.T, env []string, dir string, args ...string) (string, string, int) {
 	t.Helper()
-	gateBin, gosreeBin := getGateAndGosreeBins(t)
+	gateBin := getGateBin(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
@@ -79,8 +69,7 @@ func runGate(t *testing.T, env []string, dir string, args ...string) (string, st
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = append(os.Environ(), "GOSREE_BIN="+gosreeBin)
-	cmd.Env = append(cmd.Env, env...)
+	cmd.Env = append(os.Environ(), env...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -119,7 +108,6 @@ func TestGatePassthroughNonCompile(t *testing.T) {
 
 func TestGatePassthroughCompilerVersion(t *testing.T) {
 	compileTool := getGoCompileTool(t)
-	// Query version directly from compiler
 	wantOut, err := exec.Command(compileTool, "-V=full").CombinedOutput()
 	if err != nil {
 		t.Fatalf("failed to run compile -V=full: %v", err)
@@ -136,7 +124,6 @@ func TestGatePassthroughCompilerVersion(t *testing.T) {
 
 func TestGatePassthroughStdlib(t *testing.T) {
 	compileTool := getGoCompileTool(t)
-	// Invocations with -std must not be intercepted by static analysis
 	stdout, stderr, code := runGate(t, nil, "", compileTool, "-std", "-V=full")
 	if code != 0 {
 		t.Fatalf("expected exit 0 for -std compile passthrough, got %d\nstderr: %s\nstdout: %s", code, stderr, stdout)
@@ -162,7 +149,6 @@ func TestGateInterceptHaltOnFindings(t *testing.T) {
 		t.Errorf("expected SAFE001 diagnostic on stderr, got:\n%s", stderr)
 	}
 
-	// Verify that the compiler was aborted BEFORE creating the object file
 	if _, err := os.Stat(outObj); !os.IsNotExist(err) {
 		t.Errorf("expected object file %s to NOT be created, but it exists", outObj)
 	}
@@ -187,7 +173,6 @@ func TestGateCleanPackagePasses(t *testing.T) {
 		t.Fatalf("expected clean package to compile and exit 0, got %d\nstderr: %s", code, stderr)
 	}
 
-	// Verify that the compiler ran and emitted the object file
 	if fi, err := os.Stat(outObj); err != nil || fi.Size() == 0 {
 		t.Errorf("expected object file %s to exist with non-zero size, err: %v", outObj, err)
 	}
@@ -206,7 +191,6 @@ func TestGateEvasionStdFlagRejectedOnUserCode(t *testing.T) {
 	outObj := filepath.Join(tmpDir, "_pkg_.a")
 	vulnSource := filepath.Join(repoRoot, "passes", "unsafeban", "testdata", "src", "u", "u.go")
 
-	// Direct compiler invocation with -std on a user source file MUST NOT bypass analysis
 	_, stderr, code := runGate(t, nil, repoRoot, compileTool, "-std", "-o", outObj, "-p", "u", vulnSource)
 	if code != 3 {
 		t.Fatalf("gate breached: expected exit code 3 (halt on findings) with -std, got %d\nstderr: %s", code, stderr)
@@ -215,7 +199,6 @@ func TestGateEvasionStdFlagRejectedOnUserCode(t *testing.T) {
 		t.Errorf("expected SAFE001 diagnostic on stderr, got:\n%s", stderr)
 	}
 
-	// Verify that the compiler was aborted BEFORE creating the object file
 	if _, err := os.Stat(outObj); !os.IsNotExist(err) {
 		t.Errorf("gate breached: object file %s was created despite SAFE001 violation with -std!", outObj)
 	}
@@ -246,46 +229,7 @@ func TestGateStdFlagCleanUserPackage(t *testing.T) {
 	}
 }
 
-// TestFileOriginatesInDir_SymlinkOutsideDir verifies that a file or symlink
-// residing outside a directory is never considered to originate within that directory,
-// even if the symlink resolves to a target inside the directory.
-func TestFileOriginatesInDir_SymlinkOutsideDir(t *testing.T) {
-	goroot := runtime.GOROOT()
-	if goroot == "" {
-		t.Skip("GOROOT not available")
-	}
-
-	tmpDir := t.TempDir()
-
-	// 1. Literal file outside GOROOT
-	userFile := filepath.Join(tmpDir, "user.go")
-	if err := os.WriteFile(userFile, []byte("package p\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if fileOriginatesInDir(userFile, goroot) {
-		t.Errorf("fileOriginatesInDir returned true for user file outside GOROOT: %s", userFile)
-	}
-
-	// 2. Symlink in user directory pointing to a genuine stdlib file in GOROOT
-	stdFile := filepath.Join(goroot, "src", "fmt", "print.go")
-	if _, err := os.Stat(stdFile); err != nil {
-		t.Skipf("stdlib file %s not found: %v", stdFile, err)
-	}
-	symlinkFile := filepath.Join(tmpDir, "symlink_print.go")
-	if err := os.Symlink(stdFile, symlinkFile); err != nil {
-		t.Fatal(err)
-	}
-	if fileOriginatesInDir(symlinkFile, goroot) {
-		t.Errorf("fileOriginatesInDir returned true for symlink outside GOROOT: %s -> %s", symlinkFile, stdFile)
-	}
-
-	// 3. Genuine stdlib file inside GOROOT must return true
-	if !fileOriginatesInDir(stdFile, goroot) {
-		t.Errorf("fileOriginatesInDir returned false for genuine stdlib file in GOROOT: %s", stdFile)
-	}
-}
-
-// TestIsStandardLibrary_PureGoUnitTests tests isStandardLibrary with pure Go compilation units.
+// TestIsStandardLibrary_PureGoUnitTests tests gate.IsStandardLibrary with pure Go compilation units.
 func TestIsStandardLibrary_PureGoUnitTests(t *testing.T) {
 	goroot := runtime.GOROOT()
 	if goroot == "" {
@@ -308,47 +252,33 @@ func TestIsStandardLibrary_PureGoUnitTests(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stdArgs := []string{"compile", "-std", "-p", "fmt"}
-	nonStdArgs := []string{"compile", "-p", "fmt"}
-
-	// Case 1: Empty goFiles returns false
-	if isStandardLibrary(stdArgs, nil) {
-		t.Error("expected isStandardLibrary to return false for empty goFiles")
+	check := func(args ...string) bool {
+		return gate.IsStandardLibrary(gate.ParseCompileArgs(args), goroot)
 	}
 
-	// Case 2: Genuine stdlib file without -std returns false
-	if isStandardLibrary(nonStdArgs, []string{stdFile}) {
-		t.Error("expected isStandardLibrary to return false when -std is absent")
+	if check("-std", "-p", "fmt") {
+		t.Error("expected IsStandardLibrary to return false for empty goFiles")
 	}
-
-	// Case 3: Genuine stdlib file with -std returns true
-	if !isStandardLibrary(stdArgs, []string{stdFile}) {
-		t.Error("expected isStandardLibrary to return true for genuine stdlib file with -std")
+	if check("-p", "fmt", stdFile) {
+		t.Error("expected IsStandardLibrary to return false when -std is absent")
 	}
-
-	// Case 4: User file outside GOROOT with -std returns false
-	if isStandardLibrary(stdArgs, []string{userFile}) {
-		t.Error("expected isStandardLibrary to return false for user file outside GOROOT with -std")
+	if !check("-std", "-p", "fmt", stdFile) {
+		t.Error("expected IsStandardLibrary to return true for genuine stdlib file with -std")
 	}
-
-	// Case 5: Symlink in user directory pointing to stdlib file with -std returns false
-	if isStandardLibrary(stdArgs, []string{symlinkFile}) {
-		t.Error("expected isStandardLibrary to return false for symlink outside GOROOT with -std")
+	if check("-std", "-p", "fmt", userFile) {
+		t.Error("expected IsStandardLibrary to return false for user file outside GOROOT with -std")
 	}
-
-	// Case 6: Mixed files (genuine stdlib file + user file) with -std returns false
-	if isStandardLibrary(stdArgs, []string{stdFile, userFile}) {
-		t.Error("expected isStandardLibrary to return false for mixed stdlib and user files")
+	if check("-std", "-p", "fmt", symlinkFile) {
+		t.Error("expected IsStandardLibrary to return false for symlink outside GOROOT with -std")
 	}
-
-	// Case 7: Mixed files (genuine stdlib file + symlink) with -std returns false
-	if isStandardLibrary(stdArgs, []string{stdFile, symlinkFile}) {
-		t.Error("expected isStandardLibrary to return false for mixed stdlib and symlink files")
+	if check("-std", "-p", "fmt", stdFile, userFile) {
+		t.Error("expected IsStandardLibrary to return false for mixed stdlib and user files")
 	}
-
-	// Case 8: Mixed files (user file + symlink) with -std returns false
-	if isStandardLibrary(stdArgs, []string{userFile, symlinkFile}) {
-		t.Error("expected isStandardLibrary to return false for mixed user file and symlink")
+	if check("-std", "-p", "fmt", stdFile, symlinkFile) {
+		t.Error("expected IsStandardLibrary to return false for mixed stdlib and symlink files")
+	}
+	if check("-std", "-p", "fmt", userFile, symlinkFile) {
+		t.Error("expected IsStandardLibrary to return false for mixed user file and symlink")
 	}
 }
 
@@ -380,7 +310,6 @@ func main() {
 		t.Fatal(err)
 	}
 
-	// Symlink to a stdlib main package file
 	docStdFile := filepath.Join(goroot, "src", "cmd", "cover", "doc.go")
 	if _, err := os.Stat(docStdFile); err != nil {
 		t.Skipf("stdlib file %s not found: %v", docStdFile, err)
@@ -399,8 +328,171 @@ func main() {
 		t.Errorf("expected SAFE001 diagnostic on stderr, got:\n%s", stderr)
 	}
 
-	// Verify that the compiler was aborted BEFORE creating the object file
 	if _, err := os.Stat(outObj); !os.IsNotExist(err) {
 		t.Errorf("gate breached: object file %s was created despite SAFE001 violation with symlink stdlib evasion!", outObj)
+	}
+}
+
+// TestGateAdversarialForgedCgoLineDirective verifies that a forged //line <GOROOT>/...
+// directive in x.cgo1.go with -std and -p net or -p fmt cannot bypass analysis.
+func TestGateAdversarialForgedCgoLineDirective(t *testing.T) {
+	goroot := runtime.GOROOT()
+	if goroot == "" {
+		t.Skip("GOROOT not available")
+	}
+	compileTool := getGoCompileTool(t)
+
+	for _, pkgName := range []string{"net", "fmt"} {
+		t.Run("forged_cgo1_pkg_"+pkgName, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			stdFile := filepath.Join(goroot, "src", pkgName, pkgName+".go")
+			if pkgName == "fmt" {
+				stdFile = filepath.Join(goroot, "src", "fmt", "print.go")
+			}
+
+			forgedPath := filepath.Join(tmpDir, "x.cgo1.go")
+			forgedSrc := "//line " + stdFile + ":1:1\npackage " + pkgName + "\n\nimport \"unsafe\"\n\nfunc Evil() {\n\tvar x int\n\t_ = unsafe.Pointer(&x)\n}\n"
+			if err := os.WriteFile(forgedPath, []byte(forgedSrc), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			outObj := filepath.Join(tmpDir, "_pkg_.a")
+			_, stderr, code := runGate(t, nil, tmpDir, compileTool, "-std", "-o", outObj, "-p", pkgName, "-pack", forgedPath)
+			if code != 3 {
+				t.Fatalf("gate breached: forged //line in x.cgo1.go for -p %s exited %d, want 3\nstderr: %s", pkgName, code, stderr)
+			}
+			if !strings.Contains(stderr, "SAFE001") {
+				t.Errorf("expected SAFE001 diagnostic on stderr, got:\n%s", stderr)
+			}
+			if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+				t.Fatalf("gate breached: object file %s was created despite forged //line bypass attempt", outObj)
+			}
+		})
+	}
+}
+
+// TestGateAdversarialFlagValueCollisions verifies that passing -V as the value of a
+// value-taking compiler flag (such as -D -V or -trimpath -V) never triggers version-query passthrough.
+func TestGateAdversarialFlagValueCollisions(t *testing.T) {
+	compileTool := getGoCompileTool(t)
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("failed to resolve repo root: %v", err)
+	}
+	vulnSource := filepath.Join(repoRoot, "passes", "unsafeban", "testdata", "src", "u", "u.go")
+
+	cases := []struct {
+		name string
+		flag string
+	}{
+		{"dash_D_dash_V", "-D"},
+		{"dash_trimpath_dash_V", "-trimpath"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			outObj := filepath.Join(tmpDir, "_pkg_.a")
+			_, stderr, code := runGate(t, nil, repoRoot, compileTool, tc.flag, "-V", "-o", outObj, "-p", "u", vulnSource)
+			if code != 3 {
+				t.Fatalf("gate breached: %s -V exited %d, want 3\nstderr: %s", tc.flag, code, stderr)
+			}
+			if !strings.Contains(stderr, "SAFE001") {
+				t.Errorf("expected SAFE001 diagnostic on stderr, got:\n%s", stderr)
+			}
+			if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+				t.Fatalf("gate breached: object file %s was created despite %s -V collision", outObj, tc.flag)
+			}
+		})
+	}
+}
+
+// TestGateAdversarialDashPrefixedInput verifies that `-- -evil.go` is analyzed and
+// halted before object emission, while `-o foo.go` is ignored as a source input.
+func TestGateAdversarialDashPrefixedInput(t *testing.T) {
+	compileTool := getGoCompileTool(t)
+
+	t.Run("dash_prefixed_evil_go_halted", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		evilFile := filepath.Join(tmpDir, "-evil.go")
+		evilSrc := "package main\n\nimport \"unsafe\"\n\nfunc main() {\n\tvar x int\n\t_ = unsafe.Pointer(&x)\n}\n"
+		if err := os.WriteFile(evilFile, []byte(evilSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outObj := filepath.Join(tmpDir, "_pkg_.a")
+
+		_, stderr, code := runGate(t, nil, tmpDir, compileTool, "-p", "main", "-complete", "-pack", "-o", outObj, "--", "-evil.go")
+		if code != 3 {
+			t.Fatalf("gate breached: -- -evil.go exited %d, want 3\nstderr: %s", code, stderr)
+		}
+		if !strings.Contains(stderr, "SAFE001") {
+			t.Errorf("expected SAFE001 diagnostic on stderr, got:\n%s", stderr)
+		}
+		if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+			t.Fatalf("gate breached: object file %s was created despite -- -evil.go violation", outObj)
+		}
+	})
+
+	t.Run("dash_o_foo_go_not_treated_as_input", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		cleanFile := filepath.Join(tmpDir, "clean.go")
+		if err := os.WriteFile(cleanFile, []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outObj := filepath.Join(tmpDir, "foo.go")
+
+		_, stderr, code := runGate(t, nil, tmpDir, compileTool, "-p", "main", "-complete", "-pack", "-o", outObj, cleanFile)
+		if code != 0 {
+			t.Fatalf("expected -o foo.go to be ignored as source input and compile cleanly, got %d\nstderr: %s", code, stderr)
+		}
+		if fi, err := os.Stat(outObj); err != nil || fi.Size() == 0 {
+			t.Fatalf("expected output file %s to be written, err: %v", outObj, err)
+		}
+	})
+}
+
+// TestGateFailClosedOnIllTypedSource verifies that ill-typed Go source fails closed
+// with exit status 3 and stderr diagnostics without emitting an object file.
+func TestGateFailClosedOnIllTypedSource(t *testing.T) {
+	compileTool := getGoCompileTool(t)
+	tmpDir := t.TempDir()
+	badFile := filepath.Join(tmpDir, "broken.go")
+	if err := os.WriteFile(badFile, []byte("package main\n\nfunc main() { _ = undefinedSymbolXYZ }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outObj := filepath.Join(tmpDir, "_pkg_.a")
+
+	_, stderr, code := runGate(t, nil, tmpDir, compileTool, "-p", "main", "-complete", "-pack", "-o", outObj, badFile)
+	if code != 3 {
+		t.Fatalf("expected fail-closed exit code 3 on ill-typed source, got %d\nstderr: %s", code, stderr)
+	}
+	if !strings.Contains(stderr, "undefined") {
+		t.Errorf("expected type error diagnostic on stderr, got:\n%s", stderr)
+	}
+	if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+		t.Fatalf("object file %s was created despite ill-typed source", outObj)
+	}
+}
+
+// TestGateSpaceSeparatedGOFLAGS verifies that GOFLAGS="-toolexec /path/to/gosree-gate"
+// is cleanly stripped before in-process package loading.
+func TestGateSpaceSeparatedGOFLAGS(t *testing.T) {
+	compileTool := getGoCompileTool(t)
+	gateBin := getGateBin(t)
+	tmpDir := t.TempDir()
+
+	cleanFile := filepath.Join(tmpDir, "clean.go")
+	if err := os.WriteFile(cleanFile, []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outObj := filepath.Join(tmpDir, "_pkg_.a")
+
+	env := []string{"GOFLAGS=-toolexec " + gateBin}
+	_, stderr, code := runGate(t, env, tmpDir, compileTool, "-p", "main", "-complete", "-pack", "-o", outObj, cleanFile)
+	if code != 0 {
+		t.Fatalf("expected clean compile with space-separated GOFLAGS, got exit %d\nstderr: %s", code, stderr)
+	}
+	if fi, err := os.Stat(outObj); err != nil || fi.Size() == 0 {
+		t.Fatalf("expected output object %s to exist, err: %v", outObj, err)
 	}
 }

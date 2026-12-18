@@ -191,13 +191,12 @@ go test -timeout 30m ./tests/stress
 `cmd/gosree-gate` is a `-toolexec` wrapper. It runs GoSree on each package before the compiler writes that package's object file, and stops the build when anything is reported:
 
 ```bash
-go build -o build/gosree ./cmd/gosree
 go build -o build/gosree-gate ./cmd/gosree-gate
 go build -toolexec=$(pwd)/build/gosree-gate -a ./...
 ```
 
-- **Finds the checker** at `$GOSREE_BIN`, next to `gosree-gate`, or on `PATH`. With none, it runs the five analyzers in-process.
-- **Fails closed.** A finding, or an analysis that cannot finish, makes the compile step exit 3 before any object file is written, and `go build` then exits 1. A clean package compiles as usual.
+- **Runs analyzers in-process** via the shared [`pkg/gate`](pkg/gate/) package (no separate `gosree` binary or `GOSREE_BIN` configuration is needed).
+- **Fails closed.** A finding, package load error, or an analysis that cannot finish makes the compile step exit 3 before any object file is written, and `go build` then exits 1. A clean package compiles as usual.
 - **Exempts only the real standard library.** `-gcflags=-std` and symlinks into `GOROOT` do not exempt your own code. Third-party dependencies are analysed too, with no allowlist.
 - **Pass `-a`, or use a separate `GOCACHE`.** A package already in the build cache from a build without the gate is not recompiled, so the gate never sees it.
 - `go test`, `go run` and `go install` take the same `-toolexec` flag.

@@ -14,7 +14,7 @@ import (
 // any compilation unit containing errors or safety witnesses is strictly halted
 // and that NO .a archive or binary is ever emitted to disk.
 func TestChallengerBuildGateStrictHalt(t *testing.T) {
-	gateBin, gosreeBin := getGateAndGosree(t)
+	gateBin, _ := getGateAndGosree(t)
 	repoRoot := getRepoRoot(t)
 
 	testCases := []struct {
@@ -64,7 +64,7 @@ func TestChallengerBuildGateStrictHalt(t *testing.T) {
 			tmpDir := t.TempDir()
 			targetArchive := filepath.Join(tmpDir, tc.name+".a")
 
-			res := runCommand(t, repoRoot, []string{"GOSREE_BIN=" + gosreeBin},
+			res := runCommand(t, repoRoot, nil,
 				"go", "build", "-toolexec="+gateBin, "-a", "-o", targetArchive, tc.relPkg)
 
 			if res.code == 0 {
@@ -87,14 +87,14 @@ func TestChallengerBuildGateStrictHalt(t *testing.T) {
 // TestChallengerBuildGateCleanPassThrough verifies that clean packages build completely
 // without obstruction and that the emitted binary executes successfully.
 func TestChallengerBuildGateCleanPassThrough(t *testing.T) {
-	gateBin, gosreeBin := getGateAndGosree(t)
+	gateBin, _ := getGateAndGosree(t)
 	repoRoot := getRepoRoot(t)
 
 	// Clean library package
 	t.Run("clean_library", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		outArchive := filepath.Join(tmpDir, "libclean.a")
-		res := runCommand(t, repoRoot, []string{"GOSREE_BIN=" + gosreeBin},
+		res := runCommand(t, repoRoot, nil,
 			"go", "build", "-toolexec="+gateBin, "-a", "-o", outArchive, "./tests/e2e/testdata/src/t1_valid")
 		if res.code != 0 {
 			t.Fatalf("expected exit 0 for clean library, got %d\nstdout: %s\nstderr: %s", res.code, res.stdout, res.stderr)
@@ -121,7 +121,7 @@ func TestChallengerBuildGateCleanPassThrough(t *testing.T) {
 		}
 
 		outBin := filepath.Join(tmpDir, "app")
-		res := runCommand(t, repoRoot, []string{"GOSREE_BIN=" + gosreeBin},
+		res := runCommand(t, repoRoot, nil,
 			"go", "build", "-toolexec="+gateBin, "-a", "-o", outBin, file1, file2)
 		if res.code != 0 {
 			t.Fatalf("expected exit 0 for clean executable, got %d\nstdout: %s\nstderr: %s", res.code, res.stdout, res.stderr)
@@ -407,7 +407,7 @@ func main() {
 		}
 		targetBin := filepath.Join(tmpDir, "wrap_app")
 
-		res := runCommand(t, repoRoot, []string{"GOSREE_BIN=" + gosreeBin},
+		res := runCommand(t, repoRoot, nil,
 			"go", "build", "-toolexec="+gateBin, "-a", "-o", targetBin, wrapSrc)
 
 		if res.code == 0 {
@@ -424,7 +424,7 @@ func main() {
 		targetBin := filepath.Join(tmpDir, "evaded_app")
 		vulnPkg := "./passes/unsafeban/testdata/src/u"
 
-		res := runCommand(t, repoRoot, []string{"GOSREE_BIN=" + gosreeBin},
+		res := runCommand(t, repoRoot, nil,
 			"go", "build", "-toolexec="+gateBin, "-a", "-gcflags=-std", "-o", targetBin, vulnPkg)
 
 		// The gate MUST NOT allow -gcflags="-std" on user packages to bypass safety enforcement!
@@ -472,7 +472,7 @@ func Exploit() {
 		}
 
 		targetArchive := filepath.Join(tmpDir, "evaded_cmp.a")
-		res := runCommand(t, tmpDir, []string{"GOSREE_BIN=" + gosreeBin},
+		res := runCommand(t, tmpDir, nil,
 			"go", "build", "-toolexec="+gateBin, "-a", "-gcflags=-std", "-o", targetArchive, ".")
 
 		if res.code == 0 {
@@ -520,7 +520,7 @@ func Exploit() {
 		}
 
 		targetBin := filepath.Join(tmpDir, "evaded_race_bin")
-		res := runCommand(t, tmpDir, []string{"GOSREE_BIN=" + gosreeBin},
+		res := runCommand(t, tmpDir, nil,
 			"go", "build", "-race", "-toolexec="+gateBin, "-a", "-gcflags=-std", "-o", targetBin, ".")
 
 		if res.code == 0 {
