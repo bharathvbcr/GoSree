@@ -81,8 +81,9 @@ of 40 runs afterwards.
 
 Other suites, counted from the test files:
 
-- `cmd/gosree-erase/stress_erase_test.go`: `TestStressEraseLedger` reports 80 locks and 1 known bug
-  (ER-23), measured by `go test ./cmd/gosree-erase -run TestStress`.
+- `cmd/gosree-erase/stress_erase_test.go` (80 locks) and `cmd/gosree-erase/fix_erase_test.go` (10 locks):
+  `TestStressEraseLedger` reports 90 locks and 1 known bug (ER-23), measured by
+  `go test ./cmd/gosree-erase -run '^(TestFix|TestStress)'`.
 - `tests/stress/scale_test.go` and `vetparity_test.go`: 4 open `RB-*` scale assertions (`RB-DIAMOND`,
   `RB-RESEND`, `RB-CHAIN`, `RB-LITERAL`), and 7 fixed and locked as regression assertions (`RB-FIX`,
   `RB-TAGS`, `RB-STALE`, `RB-ORDER`, `RB-NOPOS`, `RB-JSONDUP`, `RB-LOOPCOPY`); see section 5.
@@ -98,7 +99,7 @@ All on 2026-11-10, including the full `./tests/stress` package in one invocation
 | Command (`go test`) | Result |
 |---|---|
 | `./tests/stress` (full suite) | ok; all `TestStress`, `TestWitnesses` (57/57), `TestDeterministic`, `TestScale`, `TestScaleOddShapes`, `TestScaleDeterminism`, `TestScaleDeterminismProcesses`, `TestScaleUnsafeStaleBorrow`, `TestVetParity`, `TestVetCLIContract`, `TestVetModuleGoVersion` pass |
-| `./cmd/gosree-erase -run TestStress` | ok; 80 locks, ER-23 confirmed |
+| `./cmd/gosree-erase -run '^(TestFix|TestStress)'` | ok; 90 locks, ER-23 confirmed |
 
 ## 1. Memory corruption in safe Go
 
