@@ -78,6 +78,7 @@ jobs:
           cargo fmt --manifest-path rust/Cargo.toml --all -- --check
           cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
           cargo test --manifest-path rust/Cargo.toml --locked --workspace
+          cargo test --manifest-path rust/Cargo.toml --locked --workspace --release
           cargo build --manifest-path rust/Cargo.toml --locked --release
           test -f rust/target/release/libgusset.a
           bash scripts/stage-gusset.sh
