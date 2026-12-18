@@ -76,12 +76,20 @@ func init() {
 type Classifier struct {
 	// IsImm reports whether a named type is a verified //gosree:imm type.
 	IsImm func(*types.TypeName) bool
-	memo  map[types.Type]bool
+	// IsConcurrent reports whether a named interface or function type has a verified
+	// //gosree:concurrent contract.
+	IsConcurrent func(*types.TypeName) bool
+	memo         map[types.Type]bool
 }
 
 // NewClassifier returns a Classifier that consults isImm for //gosree:imm types.
 func NewClassifier(isImm func(*types.TypeName) bool) *Classifier {
 	return &Classifier{IsImm: isImm, memo: map[types.Type]bool{}}
+}
+
+// NewClassifierWithConcurrent returns a Classifier that consults both isImm and isConcurrent.
+func NewClassifierWithConcurrent(isImm, isConcurrent func(*types.TypeName) bool) *Classifier {
+	return &Classifier{IsImm: isImm, IsConcurrent: isConcurrent, memo: map[types.Type]bool{}}
 }
 
 // QualifiedName returns "pkgpath.Name" for a named type, or "" for other types.
@@ -118,6 +126,9 @@ func (c *Classifier) shareable(t types.Type) bool {
 			return true
 		}
 		if c.imm(t) {
+			return true
+		}
+		if c.concurrent(t) {
 			return true
 		}
 	}
@@ -157,4 +168,9 @@ func (c *Classifier) shareable(t types.Type) bool {
 func (c *Classifier) imm(t types.Type) bool {
 	n, ok := types.Unalias(t).(*types.Named)
 	return ok && c.IsImm != nil && c.IsImm(n.Origin().Obj())
+}
+
+func (c *Classifier) concurrent(t types.Type) bool {
+	n, ok := types.Unalias(t).(*types.Named)
+	return ok && c.IsConcurrent != nil && c.IsConcurrent(n.Origin().Obj())
 }

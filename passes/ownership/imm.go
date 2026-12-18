@@ -16,12 +16,16 @@ import (
 	"github.com/bharathvbcr/gosree/internal/kinds"
 )
 
-// validateImm decides which //gosree:imm annotations hold. An imm type must be a struct whose fields
-// are all unexported (so only its own package can write them) and all shareable, except fields
-// annotated //gosree:guarded_by, which may have any type: SAFE009 checks every access to them under the
-// struct's own mutex. Validity is computed to a fixpoint because a field may point to another imm
-// type of the same package.
-func (st *state) validateImm() {
+// validateImmState decides which //gosree:imm annotations hold and returns any validation problems.
+// An imm type must be a struct whose fields are all unexported (so only its own package can write
+// them) and all shareable (including verified //gosree:concurrent interfaces/func types), except:
+//   - fields annotated //gosree:guarded_by (SAFE009 checks every access under the struct's mutex),
+//   - fields annotated //gosree:concurrent (verified concurrent-safe function-typed fields),
+//   - fields annotated //gosree:frozen (map/slice populated only during construction, with shareable elements),
+//   - fields annotated //gosree:confined (goroutine-confined channel handles).
+//
+// Validity is computed to a fixpoint because a field may point to another imm type of the same package.
+func (st *state) validateImmState() map[*types.TypeName]string {
 	st.imm = map[*types.TypeName]bool{}
 	for tn := range st.ix.ImmTypes {
 		st.imm[tn] = true
@@ -29,26 +33,33 @@ func (st *state) validateImm() {
 	problems := map[*types.TypeName]string{}
 	for changed := true; changed; {
 		changed = false
-		cls := kinds.NewClassifier(func(tn *types.TypeName) bool {
-			if tn.Pkg() == st.pass.Pkg {
-				return st.imm[tn]
-			}
-			var f ImmFact
-			return st.pass.ImportObjectFact(tn, &f) && f.Imm
-		})
+		cls := kinds.NewClassifierWithConcurrent(
+			func(tn *types.TypeName) bool {
+				if tn.Pkg() == st.pass.Pkg {
+					return st.imm[tn]
+				}
+				var f ImmFact
+				return st.pass.ImportObjectFact(tn, &f) && f.Imm
+			},
+			st.isConcurrentTypeName,
+		)
 		for _, tn := range slices.SortedFunc(maps.Keys(st.imm), func(a, b *types.TypeName) int {
 			return cmp.Or(cmp.Compare(st.ix.ImmTypes[a], st.ix.ImmTypes[b]), strings.Compare(a.Name(), b.Name()))
 		}) {
 			if !st.imm[tn] {
 				continue
 			}
-			if msg := immShapeProblem(tn, cls, st.ix.Guarded); msg != "" {
+			if msg := st.immShapeProblem(tn, cls); msg != "" {
 				st.imm[tn] = false
 				problems[tn] = msg
 				changed = true
 			}
 		}
 	}
+	return problems
+}
+
+func (st *state) reportImmProblems(problems map[*types.TypeName]string) {
 	bad := slices.SortedFunc(maps.Keys(problems), func(a, b *types.TypeName) int {
 		return cmp.Or(cmp.Compare(st.ix.ImmTypes[a], st.ix.ImmTypes[b]), strings.Compare(a.Name(), b.Name()))
 	})
@@ -93,7 +104,7 @@ func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type
 	return ""
 }
 
-func immShapeProblem(tn *types.TypeName, cls *kinds.Classifier, guarded map[*types.Var]*types.Var) string {
+func (st *state) immShapeProblem(tn *types.TypeName, cls *kinds.Classifier) string {
 	if _, isNamed := tn.Type().(*types.Named); !isNamed {
 		return "it must be a defined struct type"
 	}
@@ -105,14 +116,35 @@ func immShapeProblem(tn *types.TypeName, cls *kinds.Classifier, guarded map[*typ
 		if f.Exported() {
 			return fmt.Sprintf("field %s is exported, so other packages could write it", f.Name())
 		}
-		if guarded[f.Origin()] != nil {
+		orig := f.Origin()
+		if st.ix.Guarded[orig] != nil {
 			continue
+		}
+		if st.isConcurrentField(orig) {
+			continue
+		}
+		if st.ix.Confined[orig].IsValid() {
+			continue
+		}
+		if st.ix.Frozen[orig].IsValid() {
+			switch u := f.Type().Underlying().(type) {
+			case *types.Map:
+				if !cls.Shareable(u.Key()) || !cls.Shareable(u.Elem()) {
+					return fmt.Sprintf("frozen field %s has map type %s whose key or value type can hold shared mutable memory", f.Name(), f.Type())
+				}
+				continue
+			case *types.Slice:
+				if !cls.Shareable(u.Elem()) {
+					return fmt.Sprintf("frozen field %s has slice type %s whose element type can hold shared mutable memory", f.Name(), f.Type())
+				}
+				continue
+			}
 		}
 		if prob := immNestedProblem(f.Name(), f.Type(), f.Type(), tn.Type(), cls, map[types.Type]bool{}); prob != "" {
 			return prob
 		}
 		if !cls.Shareable(f.Type()) {
-			return fmt.Sprintf("field %s has type %s, which can hold shared mutable memory (imm fields may be pointer-free values, strings, pointers to imm types, or shared-by-design types)", f.Name(), f.Type())
+			return fmt.Sprintf("field %s has type %s, which can hold shared mutable memory (imm fields may be pointer-free values, strings, pointers to imm types, verified //gosree:concurrent interfaces, //gosree:frozen collections, //gosree:confined channels, or shared-by-design types)", f.Name(), f.Type())
 		}
 	}
 	return ""
@@ -146,6 +178,7 @@ func (st *state) checkImmStores(fn *ssa.Function) {
 		switch ins := ins.(type) {
 		case *ssa.Store:
 			st.checkImmStore(ins)
+			st.checkFrozenWrite(fn, ins, ins.Addr)
 		case *ssa.Alloc:
 			st.checkImmAddr(ins)
 		case *ssa.FieldAddr:
@@ -153,9 +186,11 @@ func (st *state) checkImmStores(fn *ssa.Function) {
 		default:
 			if w, ok := writeOf(ins); ok {
 				st.checkImmWrite(ins, w.addr)
+				st.checkFrozenWrite(fn, ins, w.addr)
 			}
 		}
 	})
+	st.checkFrozenAliasWrites(fn)
 	st.checkImmBorrows(fn)
 }
 
@@ -494,6 +529,11 @@ func (st *state) checkImmFieldCall(fa *ssa.FieldAddr) {
 	}
 	if a, ok := fa.X.(*ssa.Alloc); ok && a.Comment == "complit" && st.inComplit(a, fa.Pos()) {
 		return
+	}
+	if f := fieldVarOf(fa); f != nil && st.ix.Frozen[f.Origin()].IsValid() {
+		if a, ok := fa.X.(*ssa.Alloc); ok && !allocEscapesBefore(a, fa) {
+			return
+		}
 	}
 	st.checkImmDerivedCalls(fa, immType, fa, map[ssa.Value]bool{})
 }

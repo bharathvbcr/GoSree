@@ -284,8 +284,8 @@ func err005CleanHandledClose(path string) (retErr error) {
 // --- Annotation suppression ---
 
 func suppressedUnsafe() {
-	//gosree:unsafe reason="best-effort fire-and-forget in test"
+	//gosree:unsafe ERR001 reason="best-effort fire-and-forget in test"
 	doStep()
-	//gosree:unsafe reason="explicitly tolerated"
+	//gosree:unsafe ERR001 reason="explicitly tolerated"
 	doStep()
 }

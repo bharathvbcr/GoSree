@@ -92,6 +92,18 @@ type Index struct {
 	Guarded map[*types.Var]*types.Var
 	// Holds maps a function annotated //gosree:holds to the mutexes its callers must hold.
 	Holds map[*types.Func][]*types.Var
+	// ConcurrentIfaces holds named interface types annotated //gosree:concurrent.
+	ConcurrentIfaces map[*types.TypeName]token.Pos
+	// ConcurrentMethods holds interface methods annotated //gosree:concurrent (directly or via their enclosing interface).
+	ConcurrentMethods map[*types.Func]token.Pos
+	// ConcurrentFuncFields holds struct fields of function type annotated //gosree:concurrent.
+	ConcurrentFuncFields map[*types.Var]token.Pos
+	// ConcurrentFuncTypes holds named function types annotated //gosree:concurrent.
+	ConcurrentFuncTypes map[*types.TypeName]token.Pos
+	// Frozen holds unexported map or slice fields/globals annotated //gosree:frozen.
+	Frozen map[*types.Var]token.Pos
+	// Confined holds unexported channel fields annotated //gosree:confined.
+	Confined map[*types.Var]token.Pos
 	// MubVars holds parameters and local variables marked as mutable borrows.
 	MubVars map[*types.Var]bool
 	// RobVars holds parameters and local variables marked as read-only borrows.
@@ -132,9 +144,43 @@ func (ix *Index) BorrowAt(pos token.Pos) BorrowKind {
 	return ix.Borrows[pos]
 }
 
-// Suppressed reports whether pos lies inside a //gosree:unsafe scope. It only asks;
-// a pass that mutes a finding because of the scope calls Mute, so the scope is not counted as stale.
+// validRuleCodes lists every diagnostic rule code accepted on //gosree:unsafe <RULE> <reason>.
+var validRuleCodes = map[string]bool{
+	"SAFE001":   true,
+	"SAFE002":   true,
+	"SAFE003":   true,
+	"SAFE004":   true,
+	"SAFE005":   true,
+	"SAFE006":   true,
+	"SAFE008":   true,
+	"SAFE009":   true,
+	"BORROW001": true,
+	"BORROW002": true,
+	"BORROW003": true,
+	"BORROW004": true,
+	"CAP003":    true,
+	"ERR001":    true,
+	"ERR002":    true,
+	"ERR003":    true,
+	"ERR004":    true,
+	"ERR005":    true,
+}
+
+func isValidRuleCode(code string) bool { return validRuleCodes[code] }
+
+func baseRule(cat string) string {
+	rule, _, _ := strings.Cut(cat, "-")
+	return rule
+}
+
+// Suppressed reports whether pos lies inside any //gosree:unsafe scope. It only asks;
+// a pass that mutes a finding because of the scope calls MuteRule, so the scope is not counted as stale.
 func (ix *Index) Suppressed(pos token.Pos) bool { return ix.scope(pos) >= 0 }
+
+// SuppressedRule reports whether pos lies inside a //gosree:unsafe scope for rule.
+func (ix *Index) SuppressedRule(pos token.Pos, rule string) bool {
+	return ix.scopeForRule(pos, rule) >= 0
+}
 
 // scope returns the innermost //gosree:unsafe scope covering pos, or -1.
 func (ix *Index) scope(pos token.Pos) int {
@@ -147,10 +193,38 @@ func (ix *Index) scope(pos token.Pos) int {
 	return best
 }
 
-// Mute reports whether pos lies inside a //gosree:unsafe scope and, if it does, records that the
+// scopeForRule returns the innermost //gosree:unsafe scope covering pos whose rule matches rule, or -1.
+func (ix *Index) scopeForRule(pos token.Pos, rule string) int {
+	want := baseRule(rule)
+	best := -1
+	for i, h := range ix.hatches {
+		if h.rule == want && h.covers(pos) && (best < 0 || h.size() < ix.hatches[best].size()) {
+			best = i
+		}
+	}
+	return best
+}
+
+// Mute reports whether pos lies inside any //gosree:unsafe scope and, if it does, records that the
 // innermost such scope muted a finding.
 func (ix *Index) Mute(pos token.Pos) bool {
 	i := ix.scope(pos)
+	if i < 0 {
+		return false
+	}
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if ix.used == nil {
+		ix.used = map[int]bool{}
+	}
+	ix.used[i] = true
+	return true
+}
+
+// MuteRule reports whether pos lies inside a //gosree:unsafe scope for rule and, if it does,
+// records that the innermost matching scope muted a finding.
+func (ix *Index) MuteRule(pos token.Pos, rule string) bool {
+	i := ix.scopeForRule(pos, rule)
 	if i < 0 {
 		return false
 	}
@@ -208,13 +282,19 @@ var Analyzer = &analysis.Analyzer{
 
 func run(pass *analysis.Pass) (any, error) {
 	ix := &Index{
-		IsoVars:  map[*types.Var]bool{},
-		ImmTypes: map[*types.TypeName]token.Pos{},
-		Guarded:  map[*types.Var]*types.Var{},
-		Holds:    map[*types.Func][]*types.Var{},
-		MubVars:  map[*types.Var]bool{},
-		RobVars:  map[*types.Var]bool{},
-		Borrows:  map[token.Pos]BorrowKind{},
+		IsoVars:              map[*types.Var]bool{},
+		ImmTypes:             map[*types.TypeName]token.Pos{},
+		Guarded:              map[*types.Var]*types.Var{},
+		Holds:                map[*types.Func][]*types.Var{},
+		ConcurrentIfaces:     map[*types.TypeName]token.Pos{},
+		ConcurrentMethods:    map[*types.Func]token.Pos{},
+		ConcurrentFuncFields: map[*types.Var]token.Pos{},
+		ConcurrentFuncTypes:  map[*types.TypeName]token.Pos{},
+		Frozen:               map[*types.Var]token.Pos{},
+		Confined:             map[*types.Var]token.Pos{},
+		MubVars:              map[*types.Var]bool{},
+		RobVars:              map[*types.Var]bool{},
+		Borrows:              map[token.Pos]BorrowKind{},
 	}
 	a := &applier{
 		pass:   pass,
@@ -242,7 +322,7 @@ func run(pass *analysis.Pass) (any, error) {
 			scanCapMarkers(pass, ix, file)
 			continue
 		}
-		starts, ends, structOf := lineStarts(pass.Fset, file)
+		starts, ends, structOf, ifaceOf := lineStarts(pass.Fset, file)
 		inField := fieldListsOf(file, dirs)
 		for _, cg := range file.Comments {
 			for _, c := range cg.List {
@@ -256,7 +336,7 @@ func run(pass *analysis.Pass) (any, error) {
 					continue
 				}
 				target, inline := attach(pass.Fset, cg, c, starts, ends)
-				a.apply(cg, lead, verb, args, target, inline, structOf)
+				a.apply(cg, lead, verb, args, target, inline, structOf, ifaceOf)
 			}
 		}
 		scanCapMarkers(pass, ix, file)
@@ -315,7 +395,7 @@ func visibleReason(s string) bool {
 
 // apply applies one directive outside a field list. A directive that is reported as malformed has no
 // effect at all: every check below runs before the Index changes.
-func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target ast.Node, inline bool, structOf map[*ast.Field]*ast.StructType) {
+func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target ast.Node, inline bool, structOf map[*ast.Field]*ast.StructType, ifaceOf map[*ast.Field]*ast.InterfaceType) {
 	pass, ix := a.pass, a.ix
 	switch verb {
 	case "unsafe":
@@ -352,6 +432,12 @@ func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target as
 		applyGuardedBy(pass, ix, target, args, structOf, a.malformed)
 	case "holds":
 		applyHolds(pass, ix, target, args, a.malformed)
+	case "concurrent":
+		a.applyConcurrent(lead, verb, args, target, structOf, ifaceOf)
+	case "frozen":
+		a.applyFrozen(lead, verb, args, target, structOf)
+	case "confined":
+		a.applyConfined(lead, verb, args, target, structOf)
 	case "mub", "mut":
 		a.applyBorrow(lead, verb, args, target, BorrowMut)
 	case "rob", "ref":
@@ -361,18 +447,222 @@ func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target as
 	}
 }
 
-// applyHatch installs a //gosree:unsafe scope.
+// applyConcurrent installs a //gosree:concurrent contract on a named interface type, a named
+// function type, an interface method, or a function-typed struct field.
+func (a *applier) applyConcurrent(lead, verb, args string, target ast.Node, structOf map[*ast.Field]*ast.StructType, ifaceOf map[*ast.Field]*ast.InterfaceType) {
+	if args != "" {
+		a.malformed("%s%s takes no arguments", lead, verb)
+		return
+	}
+	if ts := typeSpec(target); ts != nil {
+		tn, ok := a.pass.TypesInfo.Defs[ts.Name].(*types.TypeName)
+		if !ok || tn == nil {
+			return
+		}
+		switch u := tn.Type().Underlying().(type) {
+		case *types.Interface:
+			if _, dup := a.ix.ConcurrentIfaces[tn]; dup {
+				a.malformed("%s%s repeats the %s already on %s", lead, verb, verb, tn.Name())
+				return
+			}
+			a.ix.ConcurrentIfaces[tn] = ts.Pos()
+			for i := 0; i < u.NumMethods(); i++ {
+				m := u.Method(i)
+				if _, exists := a.ix.ConcurrentMethods[m]; !exists {
+					a.ix.ConcurrentMethods[m] = ts.Pos()
+				}
+			}
+			return
+		case *types.Signature:
+			if _, dup := a.ix.ConcurrentFuncTypes[tn]; dup {
+				a.malformed("%s%s repeats the %s already on %s", lead, verb, verb, tn.Name())
+				return
+			}
+			a.ix.ConcurrentFuncTypes[tn] = ts.Pos()
+			return
+		default:
+			a.malformed("%s%s on a type must be on an interface or function type, not %s", lead, verb, tn.Name())
+			return
+		}
+	}
+	if f, ok := target.(*ast.Field); ok {
+		if ifaceOf[f] != nil {
+			if len(f.Names) == 0 {
+				a.malformed("%s%s on an interface member must be on a named method", lead, verb)
+				return
+			}
+			for _, id := range f.Names {
+				fn, ok := a.pass.TypesInfo.Defs[id].(*types.Func)
+				if !ok || fn == nil {
+					continue
+				}
+				if _, dup := a.ix.ConcurrentMethods[fn]; dup {
+					a.malformed("%s%s repeats the %s already on %s", lead, verb, verb, fn.Name())
+					return
+				}
+				a.ix.ConcurrentMethods[fn] = id.Pos()
+			}
+			return
+		}
+		if structOf[f] != nil {
+			if len(f.Names) == 0 {
+				a.malformed("%s%s cannot annotate an embedded struct field", lead, verb)
+				return
+			}
+			var vars []*types.Var
+			for _, id := range f.Names {
+				v, ok := a.pass.TypesInfo.Defs[id].(*types.Var)
+				if !ok || v == nil {
+					continue
+				}
+				if _, isSig := v.Type().Underlying().(*types.Signature); !isSig {
+					a.malformed("%s%s on a struct field requires a function type, not %s", lead, verb, v.Type())
+					return
+				}
+				if _, dup := a.ix.ConcurrentFuncFields[v]; dup {
+					a.malformed("%s%s repeats the %s already on %s", lead, verb, verb, v.Name())
+					return
+				}
+				vars = append(vars, v)
+			}
+			for _, v := range vars {
+				a.ix.ConcurrentFuncFields[v] = f.Pos()
+			}
+			return
+		}
+	}
+	a.malformed("%s%s must be on an interface type, interface method, function type, or function-typed struct field", lead, verb)
+}
+
+// applyFrozen records //gosree:frozen on an unexported map or slice struct field (or package variable).
+func (a *applier) applyFrozen(lead, verb, args string, target ast.Node, structOf map[*ast.Field]*ast.StructType) {
+	if args != "" {
+		a.malformed("%s%s takes no arguments", lead, verb)
+		return
+	}
+	var vars []*types.Var
+	switch t := target.(type) {
+	case *ast.Field:
+		if structOf[t] == nil {
+			a.malformed("%s%s must be on an unexported map or slice struct field or package variable", lead, verb)
+			return
+		}
+		if len(t.Names) == 0 {
+			a.malformed("%s%s cannot annotate an embedded field", lead, verb)
+			return
+		}
+		for _, id := range t.Names {
+			if v, ok := a.pass.TypesInfo.Defs[id].(*types.Var); ok && v != nil {
+				vars = append(vars, v)
+			}
+		}
+	default:
+		names, ok := declaredNames(target)
+		if !ok {
+			a.malformed("%s%s must be on an unexported map or slice struct field or package variable", lead, verb)
+			return
+		}
+		for _, id := range names {
+			if v, ok := a.pass.TypesInfo.Defs[id].(*types.Var); ok && v != nil {
+				if v.Parent() != a.pass.Pkg.Scope() {
+					a.malformed("%s%s on a variable must be on a package variable", lead, verb)
+					return
+				}
+				vars = append(vars, v)
+			}
+		}
+	}
+	if len(vars) == 0 {
+		a.malformed("%s%s must be on an unexported map or slice struct field or package variable", lead, verb)
+		return
+	}
+	for _, v := range vars {
+		if v.Exported() {
+			a.malformed("%s%s on exported %s: frozen collections must be unexported so other packages cannot mutate them", lead, verb, v.Name())
+			return
+		}
+		switch v.Type().Underlying().(type) {
+		case *types.Map, *types.Slice:
+		default:
+			a.malformed("%s%s requires a map or slice type, not %s", lead, verb, v.Type())
+			return
+		}
+		if _, dup := a.ix.Frozen[v]; dup {
+			a.malformed("%s%s repeats the %s already on %s", lead, verb, verb, v.Name())
+			return
+		}
+	}
+	for _, v := range vars {
+		a.ix.Frozen[v] = target.Pos()
+	}
+}
+
+// applyConfined records //gosree:confined on an unexported channel struct field.
+func (a *applier) applyConfined(lead, verb, args string, target ast.Node, structOf map[*ast.Field]*ast.StructType) {
+	if args != "" {
+		a.malformed("%s%s takes no arguments", lead, verb)
+		return
+	}
+	f, ok := target.(*ast.Field)
+	if !ok || structOf[f] == nil {
+		a.malformed("%s%s must be on an unexported channel struct field", lead, verb)
+		return
+	}
+	if len(f.Names) == 0 {
+		a.malformed("%s%s cannot annotate an embedded field", lead, verb)
+		return
+	}
+	var vars []*types.Var
+	for _, id := range f.Names {
+		v, ok := a.pass.TypesInfo.Defs[id].(*types.Var)
+		if !ok || v == nil {
+			continue
+		}
+		if v.Exported() {
+			a.malformed("%s%s on exported %s: confined channel handles must be unexported", lead, verb, v.Name())
+			return
+		}
+		if _, isChan := v.Type().Underlying().(*types.Chan); !isChan {
+			a.malformed("%s%s requires a channel type, not %s", lead, verb, v.Type())
+			return
+		}
+		if _, dup := a.ix.Confined[v]; dup {
+			a.malformed("%s%s repeats the %s already on %s", lead, verb, verb, v.Name())
+			return
+		}
+		vars = append(vars, v)
+	}
+	for _, v := range vars {
+		a.ix.Confined[v] = f.Pos()
+	}
+}
+
+// applyHatch installs a rule-scoped //gosree:unsafe <RULE> <reason> scope.
 func (a *applier) applyHatch(cg *ast.CommentGroup, lead, verb, args string, target ast.Node, inline bool) {
 	if target == nil {
 		a.malformed("%s%s is not attached to a statement or declaration", lead, verb)
 		return
 	}
 	if args == "" {
-		a.malformed("%s%s needs a reason after the directive", lead, verb)
+		a.malformed("%s%s needs a rule code and a reason after the directive", lead, verb)
 		return
 	}
-	if !visibleReason(args) {
-		a.malformed("%s%s needs a reason after the directive: %q has no visible letter or digit", lead, verb, args)
+	var rule, reason string
+	if i := strings.IndexFunc(args, unicode.IsSpace); i >= 0 {
+		rule, reason = args[:i], strings.TrimSpace(args[i:])
+	} else {
+		rule = args
+	}
+	if !isValidRuleCode(rule) {
+		a.malformed("%s%s needs a rule code (e.g. SAFE008) before the reason, got %q", lead, verb, rule)
+		return
+	}
+	if reason == "" {
+		a.malformed("%s%s %s needs a reason after the rule code", lead, verb, rule)
+		return
+	}
+	if !visibleReason(reason) {
+		a.malformed("%s%s %s needs a reason after the rule code: %q has no visible letter or digit", lead, verb, rule, reason)
 		return
 	}
 	h, ok := newHatch(a.pass.Fset, target, cg, a.c, inline)
@@ -380,10 +670,11 @@ func (a *applier) applyHatch(cg *ast.CommentGroup, lead, verb, args string, targ
 		a.malformed("%s%s on the line of an opening brace covers nothing: write it above the statement it is for", lead, verb)
 		return
 	}
+	h.rule = rule
 	key := span{h.start, h.end}
 	for _, o := range a.scopes[key] {
 		if o.sameScope(h) {
-			a.malformed("%s%s repeats a //gosree:unsafe that already covers exactly this code", lead, verb)
+			a.malformed("%s%s repeats a //gosree:unsafe that already covers exactly this code for %s", lead, verb, rule)
 			return
 		}
 	}
@@ -618,12 +909,14 @@ func typeSpec(n ast.Node) *ast.TypeSpec {
 	return nil
 }
 
-// lineStarts maps each line to the outermost statement, declaration, spec or struct field that starts
-// on it (and ends on it, for multi-line statements), and records the struct each field belongs to.
-func lineStarts(fset *token.FileSet, file *ast.File) (map[int]ast.Node, map[int]ast.Node, map[*ast.Field]*ast.StructType) {
+// lineStarts maps each line to the outermost statement, declaration, spec, struct field, or interface
+// method that starts on it (and ends on it, for multi-line statements), and records the struct or
+// interface each field belongs to.
+func lineStarts(fset *token.FileSet, file *ast.File) (map[int]ast.Node, map[int]ast.Node, map[*ast.Field]*ast.StructType, map[*ast.Field]*ast.InterfaceType) {
 	starts := map[int]ast.Node{}
 	ends := map[int]ast.Node{}
 	structOf := map[*ast.Field]*ast.StructType{}
+	ifaceOf := map[*ast.Field]*ast.InterfaceType{}
 	mark := func(n ast.Node) {
 		line := physLine(fset, n.Pos())
 		if _, seen := starts[line]; !seen {
@@ -652,10 +945,18 @@ func lineStarts(fset *token.FileSet, file *ast.File) (map[int]ast.Node, map[int]
 				mark(f)
 				markEnd(f)
 			}
+		case *ast.InterfaceType:
+			if n.Methods != nil {
+				for _, f := range n.Methods.List {
+					ifaceOf[f] = n
+					mark(f)
+					markEnd(f)
+				}
+			}
 		}
 		return true
 	})
-	return starts, ends, structOf
+	return starts, ends, structOf, ifaceOf
 }
 
 // attach finds the node a directive applies to: a node starting or ending on the same line (inline is

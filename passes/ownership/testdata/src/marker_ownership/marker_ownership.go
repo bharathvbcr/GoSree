@@ -139,7 +139,7 @@ func TestTrailingUnsafeOnMultilineGo() { // want TestTrailingUnsafeOnMultilineGo
 	_ = x
 	go func() {
 		x = 1
-	}() //gosree:unsafe intentional suppression on closing line of multiline go
+	}() //gosree:unsafe SAFE003 intentional suppression on closing line of multiline go
 	x = 2
 
 	y := 0
