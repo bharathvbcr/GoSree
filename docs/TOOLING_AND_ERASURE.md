@@ -108,11 +108,14 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27'
-      # Without the Rust archive a cgo build fails at link time (library 'gusset' not found);
+      # Without the staged Rust archive a cgo build fails at link time (library 'gusset' not found);
       # drop this step and build with CGO_ENABLED=0 to use the pure-Go oracle instead.
-      - name: Build Rust engine
+      # Requires llvm-tools (rustup component add llvm-tools) or llvm-objcopy/objcopy for LTO stripping.
+      - name: Build and stage Rust engine
         working-directory: gosree
-        run: cd rust && cargo build --release
+        run: |
+          (cd rust && cargo build --release)
+          bash scripts/stage-gusset.sh
       - name: Build gosree
         working-directory: gosree
         run: go build -o build/gosree ./cmd/gosree
@@ -133,17 +136,18 @@ Rules for a trustworthy gate, all derived from the behaviour above:
 ### 1.5 Build Prerequisites (Rust Engine and the Pure-Go Fallback)
 The `safeerr` pass solves its dataflow in an in-process Rust engine hosted through [gusset](https://github.com/bharathvbcr/gusset). To link it you need:
 - a **sibling `../gusset` checkout, at the commit `go.mod` pins**: `rust/gusset-engine` has a Cargo path dependency on `../../../gusset/crates/gusset`. The Go half of gusset comes from the module version in `go.mod` (`v0.0.4-0.20261110083725-0ab48cae95fe`, commit `0ab48ca`), not from the sibling. So the sibling's commit must match it, or the Rust and Go halves can disagree. CI checks the match, but nothing checks it locally. To build against uncommitted Go changes in the sibling, add a temporary `go mod edit -replace github.com/bharathvbcr/gusset=../gusset` and do not commit it. A `replace` in `go.mod` breaks `go install`, and a root `go.work` breaks `cmd/gosree-corpus` on its nested test modules (`.gitignore` excludes it);
-- the Rust library built first: `cd rust && cargo build --release`. This produces `rust/target/release/libgusset.a` (the `gusset-engine` staticlib is named `gusset`), which the cgo directive finds with `-L${SRCDIR}/../../rust/target/release` (`internal/gusseterr/engine_unix.go`). Gusset's own `-lgusset` link line (`internal/ffi/ffi.go` in the gusset module) then resolves to this archive. That file also adds two search paths inside the module cache, which has no `target/` directory, so every cgo link prints `ld: warning: search path '.../target/release' not found` and the same for `target/debug`. Both warnings are harmless. `rust/target/` is gitignored;
+- the Rust library built and staged first: `(cd rust && cargo build --release)` produces `rust/target/release/libgusset.a` (the `gusset-engine` staticlib is named `gusset`), and `bash scripts/stage-gusset.sh` strips LTO bitcode sections (using `llvm-objcopy`, `rust-objcopy` from `rustup component add llvm-tools`, or `objcopy` on Linux, as required by Go 1.26.11+ / 1.27.4+) into `rust/target/gusset/libgusset.a`, which the cgo directive finds with `-L${SRCDIR}/../../rust/target/gusset` (`internal/gusseterr/engine_unix.go`). Gusset's own `-lgusset` link line (`internal/ffi/ffi.go` in the gusset module) then resolves to this archive. That file also adds two search paths inside the module cache, which has no `target/` directory, so every cgo link prints `ld: warning: search path '.../target/release' not found` and the same for `target/debug`. Both warnings are harmless. `rust/target/` is gitignored;
 - cgo enabled, on a unix platform.
 
 ```bash
 (cd rust && cargo build --release)
+bash scripts/stage-gusset.sh
 go build -o build/gosree ./cmd/gosree
 ```
 
 Observed failures when a prerequisite is missing, in a scratch copy of the checkout:
-- no `../gusset`: `cargo build --release` stops with ``failed to read `.../gusset/crates/gusset/Cargo.toml` `` (`No such file or directory`). `go build` itself no longer needs the sibling, so with an archive already built the cgo build still links.
-- cgo build, no `rust/target/release/libgusset.a`: the link fails with `ld: library 'gusset' not found`.
+- no `../gusset`: `cargo build --release` stops with ``failed to read `.../gusset/crates/gusset/Cargo.toml` `` (`No such file or directory`). `go build` itself no longer needs the sibling, so with an archive already built and staged the cgo build still links.
+- cgo build, no `rust/target/gusset/libgusset.a` (skipped `cargo build` or `bash scripts/stage-gusset.sh`): the link fails with `ld: library 'gusset' not found`.
 
 On `!unix || !cgo` the build selects `internal/gusseterr/engine_other.go` instead (`//go:build !unix || !cgo`): `NativeActive()` is false and `SolveFrame` runs the pure-Go reference oracle, documented in that file as bit-exact. No Rust toolchain or `../gusset` checkout is needed for that path: `CGO_ENABLED=0 go build ./cmd/gosree` exits 0 in a scratch copy of the checkout with no `../gusset` beside it. The error-discipline summary reports which engine ran (`UsedRustGusset` in the `Summary` of `passes/errcheck`), and `TestDifferentialParityRandomizedCFGs` in `internal/gusseterr/parity_test.go` compares the native engine with the oracle on randomized control-flow graphs when the native engine is active. The same diagnostics come out of the native build and the `CGO_ENABLED=0` build for every example in [Borrow & NLL](BORROW_CHECKING_AND_NLL.md).
 
