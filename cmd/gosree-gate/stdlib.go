@@ -56,7 +56,7 @@ func fileOriginatesInDir(filePath, dir string) bool {
 //     file must originate in GOROOT, every .cgo1.go file must have at least one
 //     non-synthetic //line directive and every non-synthetic //line directive must
 //     resolve inside GOROOT, and generated cgo glue files (_cgo_gotypes.go,
-//     _cgo_imports.go, _cgo_export.go) are allowed only in the same temporary
+//     _cgo_import.go, _cgo_export.go) are allowed only in the same temporary
 //     build directory alongside at least one verified .cgo1.go file.
 func isStandardLibrary(args []string, goFiles []string) bool {
 	if !hasStdFlag(args) || len(goFiles) == 0 {
@@ -136,7 +136,7 @@ func isStandardLibrary(args []string, goFiles []string) bool {
 
 func isCgoGlueFile(base string) bool {
 	switch base {
-	case "_cgo_gotypes.go", "_cgo_imports.go", "_cgo_export.go":
+	case "_cgo_gotypes.go", "_cgo_import.go", "_cgo_export.go":
 		return true
 	default:
 		return false

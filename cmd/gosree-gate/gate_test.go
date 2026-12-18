@@ -590,8 +590,8 @@ func TestIsStandardLibrary_CgoHardening(t *testing.T) {
 	if err := os.WriteFile(glueGoTypes, []byte("package net\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	glueImports := filepath.Join(workDir, "_cgo_imports.go")
-	if err := os.WriteFile(glueImports, []byte("package net\n"), 0o644); err != nil {
+	glueImport := filepath.Join(workDir, "_cgo_import.go")
+	if err := os.WriteFile(glueImport, []byte("package net\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	glueOtherDir := filepath.Join(otherDir, "_cgo_gotypes.go")
@@ -618,7 +618,7 @@ func TestIsStandardLibrary_CgoHardening(t *testing.T) {
 	stdNetArgs := []string{"compile", "-std", "-p", "net"}
 
 	// Valid cgo stdlib compilation unit
-	if !isStandardLibrary(stdNetArgs, []string{stdNetFile, validCgo1, glueGoTypes, glueImports}) {
+	if !isStandardLibrary(stdNetArgs, []string{stdNetFile, validCgo1, glueGoTypes, glueImport}) {
 		t.Error("expected valid cgo stdlib unit to return true")
 	}
 
