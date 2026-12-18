@@ -141,6 +141,7 @@ func isStandardLibrary(args []string, goFiles []string) bool {
 		return false
 	}
 
+	//lint:ignore SA1019 gosree-gate runs as a toolexec wrapper built with the active Go toolchain
 	goroot := runtime.GOROOT()
 	if goroot == "" {
 		return false

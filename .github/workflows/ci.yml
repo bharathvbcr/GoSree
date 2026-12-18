@@ -29,7 +29,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
-          ref: 0ab48cae95fe126b94cc02189b88f47f36da19f1
+          ref: 4bf426aeaa18a3f70908b87f7385835be553bd9a
           path: third_party/gusset
           persist-credentials: false
 
@@ -71,25 +71,151 @@ jobs:
           [[ "$pinned" =~ ^[0-9a-f]{12}$ ]] || { echo "gusset pin $version is not a pseudo-version"; exit 1; }
           test "$pinned" = "$checkout"
 
-      - name: Rust solver format, clippy, test, and release archive
+      - name: Install pinned lint and vulnerability tools
+        shell: bash
+        env:
+          STATICCHECK_VERSION: v0.8.2
+          GOVULNCHECK_VERSION: v1.9.0
+          CARGO_DENY_VERSION: 0.20.2
+        run: |
+          set -euo pipefail
+          go install "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}"
+          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          cargo install cargo-deny --locked --version "${CARGO_DENY_VERSION}"
+          gobin="$(go env GOBIN)"
+          if [ -z "$gobin" ]; then
+            gobin="$(go env GOPATH)/bin"
+          fi
+          echo "$gobin" >> "$GITHUB_PATH"
+
+      - name: Go format check (gofmt)
+        shell: bash
+        run: |
+          set -euo pipefail
+          list="$(mktemp)"
+          log="$(mktemp)"
+          trap 'rm -f "$list" "$log"' EXIT
+          git ls-files -z --cached --others --exclude-standard -- '*.go' >"$list"
+          if [ -s "$list" ]; then
+            xargs -0 -n 1 bash -c '
+              log="$1"
+              path="$2"
+              case "$path" in
+                *testdata/*) exit 0 ;;
+              esac
+              err="$(mktemp)"
+              out="$(gofmt -l -- "$path" 2>"$err")"
+              status=$?
+              if [ -s "$err" ] || [ "$status" -ne 0 ]; then
+                echo "gofmt: $path" >>"$log"
+                cat "$err" >>"$log"
+                rm -f "$err"
+                exit 1
+              fi
+              rm -f "$err"
+              if [ -n "$out" ]; then
+                printf "%s\n" "$path" >>"$log"
+                exit 1
+              fi
+            ' _ "$log" <"$list" || true
+          fi
+          if [ -s "$log" ]; then
+            echo "gofmt needed for:"
+            cat "$log"
+            exit 1
+          fi
+
+      - name: Forbidden-pattern audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail=0
+          check_fixed() {
+            local pattern="$1" msg="$2" mode="${3:-}" rc=0 hits=""
+            hits="$(git grep -nF -e "$pattern" -- '*.go' '*.rs' ':!*testdata/*')" || rc=$?
+            if [ "$rc" -gt 1 ]; then
+              echo "::error::forbidden-pattern audit failed for '$pattern' (git grep exit $rc)"
+              fail=1
+              return
+            fi
+            if [ -n "$hits" ] && [ "$mode" = "code-only" ]; then
+              hits="$(printf '%s\n' "$hits" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)"
+            fi
+            if [ -n "$hits" ]; then
+              echo "::error::$msg"
+              echo "$hits"
+              fail=1
+            fi
+          }
+          check_regex() {
+            local pattern="$1" msg="$2" rc=0 hits=""
+            hits="$(git grep -nE -e "$pattern" -- '*.go' '*.rs' ':!*testdata/*')" || rc=$?
+            if [ "$rc" -gt 1 ]; then
+              echo "::error::forbidden-pattern audit failed for '$pattern' (git grep exit $rc)"
+              fail=1
+              return
+            fi
+            if [ -n "$hits" ]; then
+              echo "::error::$msg"
+              echo "$hits"
+              fail=1
+            fi
+          }
+          check_regex '^//go:linkname' 'linkname directive forbidden (R13)'
+          check_fixed 'asmcgocall' 'asmcgocall forbidden (R13)' code-only
+          check_fixed 'cgocheck=0' 'GODEBUG cgocheck=0 forbidden'
+          check_fixed 'invalidptr=0' 'GODEBUG invalidptr=0 forbidden'
+          check_fixed '//nolint' '//nolint is not honored by staticcheck; use //lint:ignore <CHECK> <reason>'
+          exit "$fail"
+
+      - name: Rust solver format, clippy, deny, debug and release tests, and release archive
         shell: bash
         run: |
           set -euo pipefail
           cargo fmt --manifest-path rust/Cargo.toml --all -- --check
           cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
+          cargo deny --manifest-path rust/Cargo.toml check
           cargo test --manifest-path rust/Cargo.toml --locked --workspace
+          cargo test --manifest-path rust/Cargo.toml --locked --workspace --release
           cargo build --manifest-path rust/Cargo.toml --locked --release
           test -f rust/target/release/libgusset.a
           bash scripts/stage-gusset.sh
           test -f rust/target/gusset/libgusset.a
 
-      - name: Go vet and full test suite
+      - name: Go static analysis (go vet and staticcheck)
         shell: bash
         env:
           GOWORK: "off"
         run: |
           set -euo pipefail
           go vet ./...
+          staticcheck -version
+          staticcheck ./...
+
+      - name: Go vulnerability scan (govulncheck)
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          govulncheck -version
+          govulncheck ./...
+
+      - name: Script hardening regression tests
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          go test -v -count=1 ./tests/gates -run TestStageGusset
+          go test -v -count=1 ./cmd/gosree -run TestAcceptanceScript
+
+      - name: Go full test suite
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
           go test -timeout 30m -count=1 ./...
 
       - name: Install pinned Lean 4 kernel and lean4checker

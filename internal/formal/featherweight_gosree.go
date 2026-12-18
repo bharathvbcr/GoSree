@@ -278,9 +278,7 @@ func checkBlock(
 			}
 
 		case StmtReadError:
-			if _, ok := requireLive(i, s.SrcVar); !ok {
-				continue
-			}
+			_, _ = requireLive(i, s.SrcVar)
 
 		case StmtMakeCancelFunc:
 			for _, capVar := range s.CaptureVars {
@@ -300,9 +298,7 @@ func checkBlock(
 			}
 
 		case StmtCallCancelFunc:
-			if _, ok := requireLive(i, s.SrcVar); !ok {
-				continue
-			}
+			_, _ = requireLive(i, s.SrcVar)
 
 		case StmtLock:
 			heldLocks[s.MutexID] = true
@@ -506,7 +502,6 @@ type heapObj struct {
 	lastWrite1 accessStamp
 	lastRead0  accessStamp
 	lastRead1  accessStamp
-	activeMapW int // >0 if another goroutine is mid-write or concurrently writing without hb
 }
 
 type goroutineState struct {
