@@ -459,3 +459,44 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizeObjdumpInstruction_PCRelativeTargets(t *testing.T) {
+	// Archive-shifted x86-64 branch and call targets with identical relative offsets must match.
+	origJBE := normalizeObjdumpInstruction(0x3c40, []string{"JBE", "0x3c9d"})
+	erasedJBE := normalizeObjdumpInstruction(0x2f75, []string{"JBE", "0x2fd2"})
+	if origJBE != "JBE PC+0x5d" || erasedJBE != origJBE {
+		t.Fatalf("expected identical PC-relative JBE, got orig=%q erased=%q", origJBE, erasedJBE)
+	}
+
+	// Backward branch produces negative PC-relative offset.
+	backJMP := normalizeObjdumpInstruction(0x3ca0, []string{"JMP", "0x3c80"})
+	if backJMP != "JMP PC-0x20" {
+		t.Fatalf("expected backward JMP PC-0x20, got %q", backJMP)
+	}
+
+	// Relocations on CALL are preserved while normalizing the PC target.
+	origCall := normalizeObjdumpInstruction(0x3c54, []string{"CALL", "0x3c59", "[1:5]R_CALL:runtime.convT64<1>"})
+	erasedCall := normalizeObjdumpInstruction(0x2f89, []string{"CALL", "0x2f8e", "[1:5]R_CALL:runtime.convT64<1>"})
+	if origCall != "CALL PC+0x5 [1:5]R_CALL:runtime.convT64<1>" || erasedCall != origCall {
+		t.Fatalf("expected identical PC-relative CALL, got orig=%q erased=%q", origCall, erasedCall)
+	}
+
+	// Genuine relative target drift must remain distinguishable.
+	driftedJBE := normalizeObjdumpInstruction(0x2f75, []string{"JBE", "0x2fd6"})
+	if driftedJBE == origJBE {
+		t.Fatalf("expected drifted branch target to differ from %q", origJBE)
+	}
+
+	// arm64 branch targets normalize identically while preserving registers.
+	armCBZ := normalizeObjdumpInstruction(0x1040, []string{"CBZ", "R0,", "0x1064"})
+	if armCBZ != "CBZ R0, PC+0x24" {
+		t.Fatalf("expected arm64 CBZ R0, PC+0x24, got %q", armCBZ)
+	}
+
+	// Non-branch immediates and memory offsets are untouched.
+	mov := normalizeObjdumpInstruction(0x3c40, []string{"MOVL", "$0x10,", "AX"})
+	if mov != "MOVL $0x10, AX" {
+		t.Fatalf("expected MOVL unchanged, got %q", mov)
+	}
+}
+
