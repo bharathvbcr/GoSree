@@ -134,16 +134,19 @@ A sixth analyzer, `safestale` ([`internal/annot/stale`](internal/annot/stale/sta
 
 ### 1. Build the Analyzer
 
-The error-discipline pass (`safeerr`) solves its dataflow lattice in a Rust engine linked in-process through [Gusset](https://github.com/bharathvbcr/gusset). With cgo on a unix target, build the Rust archive first:
+The error-discipline pass (`safeerr`) solves its dataflow lattice in a Rust engine linked in-process through [Gusset](https://github.com/bharathvbcr/gusset). With cgo on a unix target, build and stage the Rust archive first:
 
 ```bash
-# Prerequisites: a Rust toolchain, and the gusset checkout as a sibling directory (../gusset)
-(cd rust && cargo build --release)     # produces rust/target/release/libgusset.a (gitignored)
+# Prerequisites: a Rust toolchain, an objcopy tool (llvm-objcopy, rust-objcopy via
+# `rustup component add llvm-tools`, or GNU objcopy on Linux; or set OBJCOPY), and
+# the gusset checkout as a sibling directory (../gusset)
+cargo build --manifest-path rust/Cargo.toml --locked --release   # produces rust/target/release/libgusset.a (gitignored)
+bash scripts/stage-gusset.sh                                     # strips LTO bitcode -> rust/target/gusset/libgusset.a
 go build -o build/gosree ./cmd/gosree
 ```
 
 - **Sibling checkout:** `rust/gusset-engine` depends on `../../../gusset/crates/gusset` by path, so gusset must sit next to this repository. Check it out at the commit `go.mod` pins (`0ab48ca`). The Go half of gusset comes from that module version, and the two halves must match ([Tooling §1.5](docs/TOOLING_AND_ERASURE.md#15-build-prerequisites-rust-engine-and-the-pure-go-fallback)).
-- **Skipping `cargo build` fails at link time:** the cgo directive in [`internal/gusseterr/engine_unix.go`](internal/gusseterr/engine_unix.go) adds `-L rust/target/release`. Without that archive `go build ./cmd/gosree` ends with `ld: library 'gusset' not found`.
+- **Skipping the build or staging step fails at link time:** the cgo directive in [`internal/gusseterr/engine_unix.go`](internal/gusseterr/engine_unix.go) adds `-L rust/target/gusset`. `scripts/stage-gusset.sh` uses `objcopy` (`llvm-objcopy`, `rust-objcopy`, or GNU `objcopy`) to strip LTO bitcode sections from `rust/target/release/libgusset.a` and stage `rust/target/gusset/libgusset.a`. Without that staged archive, `go build ./cmd/gosree` ends with `ld: library 'gusset' not found` (or `cannot find -lgusset`).
 - **No checkout:** `CGO_ENABLED=0 go install github.com/bharathvbcr/gosree/cmd/gosree@latest` installs the pure-Go build. `go install` cannot build the Rust archive, so the Rust solver needs a checkout.
 - **Without cgo (`CGO_ENABLED=0`) or on a non-unix target** no Rust is needed: [`engine_other.go`](internal/gusseterr/engine_other.go) solves with the pure-Go reference oracle ([`oracle.go`](internal/gusseterr/oracle.go)), whose output is byte-identical to the Rust engine's (`TestDifferentialParityRandomizedCFGs` compares them on 250 randomized frames when the native engine is active). Findings are the same; only speed and heap use differ. `errcheck.Summary.UsedRustGusset` reports which engine ran.
 
