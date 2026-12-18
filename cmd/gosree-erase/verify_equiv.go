@@ -457,11 +457,11 @@ func typesEquivalentAcrossPackages(a, b types.Type, pkgPath string, seen map[typ
 // validation on any Go library or `main` package using `github.com/bharathvbcr/gosree/cap`
 // WITHOUT executing untrusted target binaries:
 //  1. Verifies exported package API identity via go/types (`VerifyExportedTypeEquivalence`).
-//  2. Compiles the annotated package against canonical `cap` to a Go package
-//     export/object archive (`go list -trimpath -export`) under a bounded timeout.
+//  2. Compiles the annotated package against canonical `cap` via `go build -trimpath -o`
+//     into a temporary artifact under a bounded timeout.
 //  3. Erases all files using `eraseFn` and compiles the pure standard-Go package
-//     WITHOUT `cap` in its module graph to a Go package export/object archive.
-//  4. Disassembles both archives via `go tool objdump` under a bounded timeout,
+//     WITHOUT `cap` in its module graph via `go build -trimpath -o`.
+//  4. Disassembles both artifacts via `go tool objdump` under a bounded timeout,
 //     rejecting any residual `gosree` symbols and asserting identical compiled
 //     `.text` instructions, operands, and relocations across every function.
 func VerifyCompiledTextEquivalence(files map[string][]byte, eraseFn func([]byte) ([]byte, error)) (*EquivReport, error) {
@@ -547,14 +547,16 @@ func VerifyCompiledTextEquivalenceContext(ctx context.Context, files map[string]
 
 	synthBudgets := computeSyntheticClosureBudgets(files, erasedFiles)
 
-	origMeta, err := buildGoPackageArchive(ctx, origDir, "")
+	origMeta, cleanupOrig, err := buildGoPackageArchive(ctx, origDir, "")
 	if err != nil {
 		return nil, fmt.Errorf("compiling original package archive: %w", err)
 	}
-	erasedMeta, err := buildGoPackageArchive(ctx, erasedDir, "")
+	defer cleanupOrig()
+	erasedMeta, cleanupErased, err := buildGoPackageArchive(ctx, erasedDir, "")
 	if err != nil {
 		return nil, fmt.Errorf("compiling erased package archive: %w", err)
 	}
+	defer cleanupErased()
 
 	origText, erasedText, err := compareArchiveTextEquivalence(ctx, origMeta, erasedMeta, concreteFuncs, synthBudgets)
 	if err != nil {
@@ -846,14 +848,16 @@ func verifyWorkspaceOverlayEquivalence(
 		return nil, err
 	}
 
-	origMeta, err := buildGoPackageArchive(ctx, absDir, "")
+	origMeta, cleanupOrig, err := buildGoPackageArchive(ctx, absDir, "")
 	if err != nil {
 		return nil, fmt.Errorf("compiling original package archive: %w", err)
 	}
-	erasedMeta, err := buildGoPackageArchive(ctx, absDir, overlayPath)
+	defer cleanupOrig()
+	erasedMeta, cleanupErased, err := buildGoPackageArchive(ctx, absDir, overlayPath)
 	if err != nil {
 		return nil, fmt.Errorf("compiling erased package archive: %w", err)
 	}
+	defer cleanupErased()
 	forbidGosreeRoot := !strings.HasPrefix(erasedMeta.importPath, rootPath+"/") && erasedMeta.importPath != rootPath
 	for _, imp := range erasedMeta.imports {
 		if imp == capPath || (forbidGosreeRoot && (imp == rootPath || strings.HasPrefix(imp, rootPath+"/"))) {
@@ -1010,41 +1014,74 @@ func findEnclosingGoMod(dir string) string {
 	}
 }
 
-func buildGoPackageArchive(ctx context.Context, dir, overlayPath string) (builtPackageArchive, error) {
-	args := []string{"list", "-trimpath"}
+func buildGoPackageArchive(ctx context.Context, dir, overlayPath string) (builtPackageArchive, func(), error) {
+	listArgs := []string{"list", "-trimpath"}
 	if overlayPath != "" {
-		args = append(args, "-overlay", overlayPath)
+		listArgs = append(listArgs, "-overlay", overlayPath)
 	}
-	args = append(args, "-export", "-f", `{{.Name}}|{{.ImportPath}}|{{.Export}}|{{join .Imports ","}}`, ".")
-	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOWORK=off")
-	out, err := cmd.CombinedOutput()
+	listArgs = append(listArgs, "-f", `{{.Name}}|{{.ImportPath}}|{{join .Imports ","}}`, ".")
+	listCmd := exec.CommandContext(ctx, "go", listArgs...)
+	listCmd.Dir = dir
+	listCmd.Env = append(os.Environ(), "GOWORK=off")
+	listOut, err := listCmd.CombinedOutput()
 	if err != nil {
 		if ctx.Err() != nil {
-			return builtPackageArchive{}, fmt.Errorf("go list -export timed out or canceled (%w): %s", ctx.Err(), strings.TrimSpace(string(out)))
+			return builtPackageArchive{}, nil, fmt.Errorf("go list timed out or canceled (%w): %s", ctx.Err(), strings.TrimSpace(string(listOut)))
 		}
-		return builtPackageArchive{}, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+		return builtPackageArchive{}, nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(listOut)))
 	}
-	line := strings.TrimSpace(string(out))
-	parts := strings.SplitN(line, "|", 4)
-	if len(parts) != 4 {
-		return builtPackageArchive{}, fmt.Errorf("unexpected go list -export output %q", line)
+	line := strings.TrimSpace(string(listOut))
+	parts := strings.SplitN(line, "|", 3)
+	if len(parts) != 3 {
+		return builtPackageArchive{}, nil, fmt.Errorf("unexpected go list output %q", line)
 	}
-	archive := strings.TrimSpace(parts[2])
-	if archive == "" {
-		return builtPackageArchive{}, fmt.Errorf("go list -export produced empty archive path for %s", dir)
-	}
+	pkgName := strings.TrimSpace(parts[0])
+	importPath := strings.TrimSpace(parts[1])
 	var imports []string
-	if parts[3] != "" {
-		imports = strings.Split(parts[3], ",")
+	if parts[2] != "" {
+		imports = strings.Split(parts[2], ",")
 	}
+
+	suffix := ".a"
+	if pkgName == "main" {
+		suffix = ".bin"
+	}
+	tmpFile, err := os.CreateTemp("", "gosree-erase-build-*"+suffix)
+	if err != nil {
+		return builtPackageArchive{}, nil, fmt.Errorf("creating temporary build artifact: %w", err)
+	}
+	archivePath := tmpFile.Name()
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(archivePath)
+		return builtPackageArchive{}, nil, fmt.Errorf("closing temporary build artifact: %w", err)
+	}
+	cleanup := func() {
+		_ = os.Remove(archivePath)
+	}
+
+	buildArgs := []string{"build", "-trimpath"}
+	if overlayPath != "" {
+		buildArgs = append(buildArgs, "-overlay", overlayPath)
+	}
+	buildArgs = append(buildArgs, "-o", archivePath, ".")
+	buildCmd := exec.CommandContext(ctx, "go", buildArgs...)
+	buildCmd.Dir = dir
+	buildCmd.Env = append(os.Environ(), "GOWORK=off")
+	buildOut, err := buildCmd.CombinedOutput()
+	if err != nil {
+		cleanup()
+		if ctx.Err() != nil {
+			return builtPackageArchive{}, nil, fmt.Errorf("go build timed out or canceled (%w): %s", ctx.Err(), strings.TrimSpace(string(buildOut)))
+		}
+		return builtPackageArchive{}, nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(buildOut)))
+	}
+
 	return builtPackageArchive{
-		pkgName:     parts[0],
-		importPath:  parts[1],
-		archivePath: archive,
+		pkgName:     pkgName,
+		importPath:  importPath,
+		archivePath: archivePath,
 		imports:     imports,
-	}, nil
+	}, cleanup, nil
 }
 
 // computeSyntheticClosureBudgets bounds, for each top-level AST scope (`FuncDecl`
@@ -1227,11 +1264,11 @@ func compareArchiveTextEquivalence(
 	synthBudgets map[string]int,
 ) (map[string][]string, map[string][]string, error) {
 	forbidGosreeRoot := !strings.HasPrefix(erasedMeta.importPath, rootPath+"/") && erasedMeta.importPath != rootPath
-	origText, err := disassemblePackageText(ctx, origMeta.archivePath, origMeta.symbolPrefix(), false, false)
+	origText, err := disassemblePackageText(ctx, origMeta.archivePath, origMeta.symbolPrefix(), origMeta.pkgName == "main", false, false)
 	if err != nil {
 		return nil, nil, fmt.Errorf("disassembling original archive: %w", err)
 	}
-	erasedText, err := disassemblePackageText(ctx, erasedMeta.archivePath, erasedMeta.symbolPrefix(), true, forbidGosreeRoot)
+	erasedText, err := disassemblePackageText(ctx, erasedMeta.archivePath, erasedMeta.symbolPrefix(), erasedMeta.pkgName == "main", true, forbidGosreeRoot)
 	if err != nil {
 		return nil, nil, fmt.Errorf("disassembling erased archive: %w", err)
 	}
@@ -1380,12 +1417,27 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
-	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	anyTextHeaderRe    = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)(?:\s|$)`)
+	stmpCounterRe      = regexp.MustCompile(`\.\.stmp_\d+`)
+	branchTargetAddrRe = regexp.MustCompile(`^((?:J[A-Z0-9]+|CALL|B|BL|B[A-Z0-9.]+|CBZ|CBNZ|TBZ|TBNZ)\s+)0x[0-9a-fA-F]+\b`)
+	ipRelOffsetRe      = regexp.MustCompile(`-?0x[0-9a-fA-F]+\(IP\)`)
 )
 
-func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
-	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
+func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, isMain, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
+	args := []string{"tool", "objdump"}
+	if isMain {
+		patterns := []string{regexp.QuoteMeta(symPrefix)}
+		if forbidCapSymbols {
+			if forbidGosreeRoot {
+				patterns = append(patterns, regexp.QuoteMeta(rootPath+"/"))
+			} else {
+				patterns = append(patterns, regexp.QuoteMeta(capPath+"."))
+			}
+		}
+		args = append(args, "-s", "^(?:"+strings.Join(patterns, "|")+")")
+	}
+	args = append(args, archivePath)
+	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -1429,7 +1481,10 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		normalized := strings.Join(fields[3:], " ")
+		normalized = stmpCounterRe.ReplaceAllString(normalized, "..stmp")
+		normalized = branchTargetAddrRe.ReplaceAllString(normalized, "${1}0xADDR")
+		normalized = ipRelOffsetRe.ReplaceAllString(normalized, "0xADDR(IP)")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
