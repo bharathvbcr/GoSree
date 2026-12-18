@@ -129,6 +129,123 @@ var capContracts = map[string]capContract{
 	},
 }
 
+// bodylessContract specifies the verified ownership/mutation capability contract of a bodyless
+// runtime, assembly, syscall, or //go:linkname function whose body SSA cannot inspect.
+// Unlike internal/kinds/funcs.go (manual overrides for Go-bodied functions), this table is
+// strictly restricted to runtime/assembly/linkname stubs and is verified against the toolchain
+// via kinds.Resolve and kinds.Params.
+type bodylessContract struct {
+	Leaks  []bool
+	Writes []bool
+	Fresh  bool
+	Why    string
+}
+
+var bodylessContracts = map[string]bodylessContract{
+	// sync/atomic assembly stubs: synchronized atomic operations do not retain addr and are not
+	// unsynchronized writes; pointer-storing variants publish the stored pointer argument.
+	"sync/atomic.LoadInt32":             {Leaks: []bool{false}, Writes: []bool{false}, Fresh: true, Why: "atomic load reads scalar without retaining addr"},
+	"sync/atomic.LoadInt64":             {Leaks: []bool{false}, Writes: []bool{false}, Fresh: true, Why: "atomic load reads scalar without retaining addr"},
+	"sync/atomic.LoadUint32":            {Leaks: []bool{false}, Writes: []bool{false}, Fresh: true, Why: "atomic load reads scalar without retaining addr"},
+	"sync/atomic.LoadUint64":            {Leaks: []bool{false}, Writes: []bool{false}, Fresh: true, Why: "atomic load reads scalar without retaining addr"},
+	"sync/atomic.LoadUintptr":           {Leaks: []bool{false}, Writes: []bool{false}, Fresh: true, Why: "atomic load reads scalar without retaining addr"},
+	"sync/atomic.LoadPointer":           {Leaks: []bool{false}, Writes: []bool{false}, Fresh: false, Why: "atomic pointer load does not retain addr; loaded pointer may be shared"},
+	"sync/atomic.StoreInt32":            {Leaks: []bool{false, false}, Writes: []bool{false, false}, Why: "synchronized atomic scalar store"},
+	"sync/atomic.StoreInt64":            {Leaks: []bool{false, false}, Writes: []bool{false, false}, Why: "synchronized atomic scalar store"},
+	"sync/atomic.StoreUint32":           {Leaks: []bool{false, false}, Writes: []bool{false, false}, Why: "synchronized atomic scalar store"},
+	"sync/atomic.StoreUint64":           {Leaks: []bool{false, false}, Writes: []bool{false, false}, Why: "synchronized atomic scalar store"},
+	"sync/atomic.StoreUintptr":          {Leaks: []bool{false, false}, Writes: []bool{false, false}, Why: "synchronized atomic scalar store"},
+	"sync/atomic.StorePointer":          {Leaks: []bool{false, true}, Writes: []bool{false, false}, Why: "synchronized atomic pointer store publishes val"},
+	"sync/atomic.AddInt32":              {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar add"},
+	"sync/atomic.AddInt64":              {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar add"},
+	"sync/atomic.AddUint32":             {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar add"},
+	"sync/atomic.AddUint64":             {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar add"},
+	"sync/atomic.AddUintptr":            {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar add"},
+	"sync/atomic.AndInt32":              {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar and"},
+	"sync/atomic.AndInt64":              {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar and"},
+	"sync/atomic.AndUint32":             {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar and"},
+	"sync/atomic.AndUint64":             {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar and"},
+	"sync/atomic.AndUintptr":            {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar and"},
+	"sync/atomic.OrInt32":               {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar or"},
+	"sync/atomic.OrInt64":               {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar or"},
+	"sync/atomic.OrUint32":              {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar or"},
+	"sync/atomic.OrUint64":              {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar or"},
+	"sync/atomic.OrUintptr":             {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar or"},
+	"sync/atomic.SwapInt32":             {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar swap"},
+	"sync/atomic.SwapInt64":             {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar swap"},
+	"sync/atomic.SwapUint32":            {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar swap"},
+	"sync/atomic.SwapUint64":            {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar swap"},
+	"sync/atomic.SwapUintptr":           {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "synchronized atomic scalar swap"},
+	"sync/atomic.SwapPointer":           {Leaks: []bool{false, true}, Writes: []bool{false, false}, Fresh: false, Why: "synchronized atomic pointer swap publishes new; old may be shared"},
+	"sync/atomic.CompareAndSwapInt32":   {Leaks: []bool{false, false, false}, Writes: []bool{false, false, false}, Fresh: true, Why: "synchronized atomic scalar CAS"},
+	"sync/atomic.CompareAndSwapInt64":   {Leaks: []bool{false, false, false}, Writes: []bool{false, false, false}, Fresh: true, Why: "synchronized atomic scalar CAS"},
+	"sync/atomic.CompareAndSwapUint32":  {Leaks: []bool{false, false, false}, Writes: []bool{false, false, false}, Fresh: true, Why: "synchronized atomic scalar CAS"},
+	"sync/atomic.CompareAndSwapUint64":  {Leaks: []bool{false, false, false}, Writes: []bool{false, false, false}, Fresh: true, Why: "synchronized atomic scalar CAS"},
+	"sync/atomic.CompareAndSwapUintptr": {Leaks: []bool{false, false, false}, Writes: []bool{false, false, false}, Fresh: true, Why: "synchronized atomic scalar CAS"},
+	"sync/atomic.CompareAndSwapPointer": {Leaks: []bool{false, false, true}, Writes: []bool{false, false, false}, Fresh: true, Why: "synchronized atomic pointer CAS publishes new"},
+
+	// internal/bytealg assembly stubs: pure read-only byte/string scans and fresh buffer allocation.
+	"internal/bytealg.IndexByte":       {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "assembly read-only byte scan"},
+	"internal/bytealg.IndexByteString": {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "assembly read-only string scan"},
+	"internal/bytealg.Compare":         {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "assembly read-only byte slice compare"},
+	"internal/bytealg.Count":           {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "assembly read-only byte count"},
+	"internal/bytealg.CountString":     {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "assembly read-only string count"},
+	"internal/bytealg.Index":           {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "assembly read-only byte slice search"},
+	"internal/bytealg.IndexString":     {Leaks: []bool{false, false}, Writes: []bool{false, false}, Fresh: true, Why: "assembly read-only string search"},
+	"internal/bytealg.MakeNoZero":      {Leaks: []bool{false}, Writes: []bool{false}, Fresh: true, Why: "runtime allocates fresh unzeroed byte slice"},
+
+	// time //go:linkname runtime stubs.
+	"time.Sleep":            {Leaks: []bool{false}, Writes: []bool{false}, Fresh: true, Why: "runtime timer sleep takes scalar duration"},
+	"time.newTimer":         {Leaks: []bool{false, false, true, true, true}, Writes: []bool{false, false, false, false, false}, Fresh: true, Why: "runtime allocates fresh Timer; retains callback, arg, and channel pointer"},
+	"time.stopTimer":        {Leaks: []bool{false}, Writes: []bool{true}, Fresh: true, Why: "runtime stops Timer without retaining caller pointer"},
+	"time.resetTimer":       {Leaks: []bool{false, false, false}, Writes: []bool{true, false, false}, Fresh: true, Why: "runtime resets Timer without retaining caller pointer"},
+	"time.now":              {Fresh: true, Why: "runtime clock read returns scalars"},
+	"time.runtimeNow":       {Fresh: true, Why: "runtime clock read returns scalars"},
+	"time.runtimeNano":      {Fresh: true, Why: "runtime monotonic clock read returns scalar"},
+	"time.runtimeIsBubbled": {Fresh: true, Why: "runtime synctest bubble check returns scalar"},
+
+	// sync //go:linkname runtime synchronization primitives.
+	"sync.runtime_Semacquire":          {Leaks: []bool{false}, Writes: []bool{false}, Why: "runtime semaphore acquire is a synchronization primitive"},
+	"sync.runtime_SemacquireWaitGroup": {Leaks: []bool{false, false}, Writes: []bool{false, false}, Why: "runtime waitgroup semaphore acquire is a synchronization primitive"},
+	"sync.runtime_SemacquireRWMutexR":  {Leaks: []bool{false, false, false}, Writes: []bool{false, false, false}, Why: "runtime rwmutex reader semaphore acquire"},
+	"sync.runtime_SemacquireRWMutex":   {Leaks: []bool{false, false, false}, Writes: []bool{false, false, false}, Why: "runtime rwmutex writer semaphore acquire"},
+	"sync.runtime_Semrelease":          {Leaks: []bool{false, false, false}, Writes: []bool{false, false, false}, Why: "runtime semaphore release is a synchronization primitive"},
+	"sync.runtime_notifyListAdd":       {Leaks: []bool{false}, Writes: []bool{false}, Fresh: true, Why: "runtime cond notifyList add"},
+	"sync.runtime_notifyListWait":      {Leaks: []bool{false, false}, Writes: []bool{false, false}, Why: "runtime cond notifyList wait"},
+	"sync.runtime_notifyListNotifyAll": {Leaks: []bool{false}, Writes: []bool{false}, Why: "runtime cond notifyList notifyAll"},
+	"sync.runtime_notifyListNotifyOne": {Leaks: []bool{false}, Writes: []bool{false}, Why: "runtime cond notifyList notifyOne"},
+	"sync.runtime_notifyListCheck":     {Leaks: []bool{false}, Writes: []bool{false}, Why: "runtime cond notifyList size check"},
+	"sync.runtime_procPin":             {Fresh: true, Why: "runtime P pin returns scalar P id"},
+	"sync.runtime_procUnpin":           {Why: "runtime P unpin takes no arguments"},
+	"sync.runtime_randn":               {Leaks: []bool{false}, Writes: []bool{false}, Fresh: true, Why: "runtime pseudo-random scalar"},
+
+	// runtime stubs.
+	"runtime.Gosched":   {Fresh: true, Why: "yields processor without memory effects"},
+	"runtime.GC":        {Fresh: true, Why: "triggers garbage collection without retaining caller pointers"},
+	"runtime.KeepAlive": {Leaks: []bool{false}, Writes: []bool{false}, Fresh: true, Why: "compiler liveness marker neither retains nor writes argument"},
+}
+
+func bodylessContractFor(fullName string) (*summary, bool) {
+	c, ok := bodylessContracts[fullName]
+	if !ok {
+		return nil, false
+	}
+	return &summary{
+		leakParam:  c.Leaks,
+		writeParam: c.Writes,
+		fresh:      c.Fresh,
+	}, true
+}
+
+func bodylessContractNames() []string {
+	out := make([]string, 0, len(bodylessContracts))
+	for name := range bodylessContracts {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // capMethod says what a call of an interface method could do: under capContracts, or by what a
 // method of this package does in its own body.
 type capMethod struct {

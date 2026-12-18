@@ -310,6 +310,8 @@ var walkBounds = map[string]string{
 	"root: globalWalkBudget":               "the walk reports where it stopped (SAFE006-incomplete) and the write is not attributed either way",
 	"immReturns: immMaxRounds":             "the result that has not settled is used as it stands and reported (SAFE005-incomplete)",
 	"GobDecode: for range 4":               "not a walk: a function fact holds four lists of bits and each is decoded",
+	"allocNode: devirtNodeBudget":          "marks devirtIndex.budgetExceeded and causes resolveInterfaceCall and resolveDynamicCall to fall back soundly to pessimistic with reasonBudgetExceeded (TestDevirtBudgetOverflowFallback)",
+	"addEdge: devirtEdgeBudget":            "as devirtNodeBudget",
 }
 
 var boundName = regexp.MustCompile(`(Budget|Depth|Limit|Rounds)$|^max[A-Z]`)
