@@ -459,3 +459,31 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizeBranchTargetsAndTextHeaderRe(t *testing.T) {
+	// Archive-relative PCs (Go 1.27+ objdump) normalize to function-relative offsets.
+	got := strings.Join(normalizeBranchTargets([]string{"JBE", "0x75da"}, 0x75a0), " ")
+	if got != "JBE 0x3a" {
+		t.Fatalf("normalizeBranchTargets(JBE) = %q, want %q", got, "JBE 0x3a")
+	}
+	got = strings.Join(normalizeBranchTargets([]string{"CALL", "0x75e4", "[1:5]R_CALL:runtime.morestack_noctxt"}, 0x75a0), " ")
+	if got != "CALL 0x44 [1:5]R_CALL:runtime.morestack_noctxt" {
+		t.Fatalf("normalizeBranchTargets(CALL) = %q, want %q", got, "CALL 0x44 [1:5]R_CALL:runtime.morestack_noctxt")
+	}
+	// Non-branch instructions and immediates must remain untouched.
+	got = strings.Join(normalizeBranchTargets([]string{"MOVL", "$0x75da,", "AX"}, 0x75a0), " ")
+	if got != "MOVL $0x75da, AX" {
+		t.Fatalf("normalizeBranchTargets(MOVL) = %q, want %q", got, "MOVL $0x75da, AX")
+	}
+	// Zero base (pre-Go 1.27 objdump) is a no-op.
+	got = strings.Join(normalizeBranchTargets([]string{"JBE", "0x3a"}, 0), " ")
+	if got != "JBE 0x3a" {
+		t.Fatalf("normalizeBranchTargets(base=0) = %q, want %q", got, "JBE 0x3a")
+	}
+	// Generic/pointer-receiver TEXT headers with spaces and parentheses must match.
+	header := `TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go`
+	m := anyTextHeaderRe.FindStringSubmatch(header)
+	if m == nil || m[1] != "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap" {
+		t.Fatalf("anyTextHeaderRe failed to match generic pointer receiver header: %v", m)
+	}
+}

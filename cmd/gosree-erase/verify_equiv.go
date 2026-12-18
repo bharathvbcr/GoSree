@@ -1380,9 +1380,45 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	bareHexAddrRe   = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
+
+func isBranchOrCallMnemonic(mn string) bool {
+	if mn == "CALL" || mn == "BL" || mn == "B" || mn == "CBZ" || mn == "CBNZ" || mn == "TBZ" || mn == "TBNZ" {
+		return true
+	}
+	if strings.HasPrefix(mn, "J") {
+		return true
+	}
+	if strings.HasPrefix(mn, "B.") || (len(mn) == 3 && mn[0] == 'B') {
+		return true
+	}
+	return false
+}
+
+func normalizeBranchTargets(fields []string, fnBase uint64) []string {
+	if fnBase == 0 || len(fields) < 2 || !isBranchOrCallMnemonic(fields[0]) {
+		return fields
+	}
+	out := make([]string, len(fields))
+	copy(out, fields)
+	for i := 1; i < len(out); i++ {
+		if strings.HasPrefix(out[i], "[") {
+			break
+		}
+		if !bareHexAddrRe.MatchString(out[i]) {
+			continue
+		}
+		target, err := strconv.ParseUint(out[i][2:], 16, 64)
+		if err != nil || target < fnBase {
+			continue
+		}
+		out[i] = fmt.Sprintf("0x%x", target-fnBase)
+	}
+	return out
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1396,6 +1432,8 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 	}
 	funcs := make(map[string][]string)
 	var curFn string
+	var curFnBase uint64
+	var curFnHasBase bool
 	for _, raw := range strings.Split(string(out), "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
@@ -1403,6 +1441,8 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		}
 		if m := anyTextHeaderRe.FindStringSubmatch(line); m != nil {
 			fullSym := m[1]
+			curFnBase = 0
+			curFnHasBase = false
 			if forbidCapSymbols && (strings.HasPrefix(fullSym, capPath+".") || (forbidGosreeRoot && strings.HasPrefix(fullSym, rootPath+"/"))) {
 				return nil, fmt.Errorf("erased archive retained forbidden gosree symbol %s", fullSym)
 			}
@@ -1425,11 +1465,18 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
 			continue
 		}
+		if !curFnHasBase {
+			if addr, parseErr := strconv.ParseUint(strings.TrimPrefix(fields[1], "0x"), 16, 64); parseErr == nil {
+				curFnBase = addr
+				curFnHasBase = true
+			}
+		}
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		insnFields := normalizeBranchTargets(fields[3:], curFnBase)
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(insnFields, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
