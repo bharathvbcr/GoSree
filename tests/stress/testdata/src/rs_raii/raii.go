@@ -45,7 +45,7 @@ type Account struct {
 func (a *Account) Withdraw(n int) bool {
 	a.mu.Lock()
 	if a.balance < n {
-		return false // MISS(NORULE): returns holding a.mu; Rust's MutexGuard unlocks on drop
+		return false // HIT(SAFE009)
 	}
 	a.balance -= n
 	a.mu.Unlock()

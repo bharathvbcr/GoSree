@@ -123,15 +123,21 @@ func uncapturedSingleStore(load *ssa.UnOp) ssa.Value {
 	var store *ssa.Store
 	for _, r := range *cell.Referrers() {
 		switch r := r.(type) {
-		case *ssa.MakeClosure:
-			return nil
 		case *ssa.Store:
-			if r.Addr == cell {
-				if store != nil {
-					return nil
-				}
-				store = r
+			if r.Addr != cell || r.Val == cell {
+				return nil
 			}
+			if store != nil {
+				return nil
+			}
+			store = r
+		case *ssa.UnOp:
+			if r.Op != token.MUL {
+				return nil
+			}
+		case *ssa.DebugRef:
+		default:
+			return nil
 		}
 	}
 	if store != nil && store.Block() != nil && dominates(store, load) {
@@ -146,23 +152,24 @@ func uncapturedSingleStore(load *ssa.UnOp) ssa.Value {
 func stableLoad(load *ssa.UnOp) bool {
 	switch cell := load.X.(type) {
 	case *ssa.FreeVar:
-		for _, r := range *cell.Referrers() {
-			if s, ok := r.(*ssa.Store); ok && s.Addr == cell {
-				return false
-			}
-		}
-		return true
+		return !freeVarWritten(cell)
 	case *ssa.Alloc:
 		var store *ssa.Store
 		for _, r := range *cell.Referrers() {
 			switch r := r.(type) {
 			case *ssa.Store:
-				if r.Addr == cell {
-					if store != nil {
-						return false
-					}
-					store = r
+				if r.Addr != cell || r.Val == cell {
+					return false
 				}
+				if store != nil {
+					return false
+				}
+				store = r
+			case *ssa.UnOp:
+				if r.Op != token.MUL {
+					return false
+				}
+			case *ssa.DebugRef:
 			case *ssa.MakeClosure:
 				// A closure that assigns the variable makes it change under us.
 				for j, b := range r.Bindings {
@@ -170,6 +177,8 @@ func stableLoad(load *ssa.UnOp) bool {
 						return false
 					}
 				}
+			default:
+				return false
 			}
 		}
 		return store == nil || (store.Block() != nil && dominates(store, load))
@@ -278,12 +287,18 @@ func derefStruct(t types.Type) (*types.Struct, bool) {
 	return s, ok
 }
 
-// slotOf follows v back through derivations and loads to the nearest guarded memory it was read
-// from or points into. Each step goes to an operand, which is defined strictly earlier, so the walk
-// ends without a step limit; with one (it was 64) an access further than that from its guarded
-// field read as unguarded memory and was not checked.
+// slotOf follows v back through derivations, loads, phis, and call results to the nearest guarded
+// memory it was read from or points into. A visited set prevents cycles across loop-carried phis.
 func (st *state) slotOf(v ssa.Value) (slot, bool) {
+	return st.slotOfSeen(v, map[ssa.Value]bool{})
+}
+
+func (st *state) slotOfSeen(v ssa.Value, seen map[ssa.Value]bool) (slot, bool) {
 	for {
+		if v == nil || seen[v] {
+			return slot{}, false
+		}
+		seen[v] = true
 		if s, ok := st.guardedAt(v); ok {
 			return s, true
 		}
@@ -299,6 +314,9 @@ func (st *state) slotOf(v ssa.Value) (slot, bool) {
 		case *ssa.Lookup:
 			v = x.X
 		case *ssa.Extract:
+			if call, ok := x.Tuple.(*ssa.Call); ok {
+				return st.callResultSlot(call, x.Index, seen)
+			}
 			v = x.Tuple
 		case *ssa.Slice:
 			v = x.X
@@ -315,10 +333,114 @@ func (st *state) slotOf(v ssa.Value) (slot, bool) {
 				return slot{}, false
 			}
 			v = x.X
+		case *ssa.Phi:
+			for _, e := range x.Edges {
+				if s, ok := st.slotOfSeen(e, seen); ok {
+					return s, true
+				}
+			}
+			return slot{}, false
+		case *ssa.Call:
+			if x.Call.Signature().Results().Len() != 1 {
+				return slot{}, false
+			}
+			return st.callResultSlot(x, 0, seen)
 		default:
 			return slot{}, false
 		}
 	}
+}
+
+func (st *state) callResultSlot(call *ssa.Call, k int, seen map[ssa.Value]bool) (slot, bool) {
+	callee := call.Call.StaticCallee()
+	if callee == nil {
+		return slot{}, false
+	}
+	var from []int
+	if len(callee.Blocks) > 0 {
+		if st.slotWalk == nil {
+			st.slotWalk = newRootWalk(st.summary)
+		}
+		from = st.slotWalk.resultParams(callee, k)
+	} else if sum := st.summary(callee); sum != nil {
+		nArgs := len(call.Call.Args)
+		for _, l := range sum.links {
+			if l.B == nArgs+k && l.DepthB == 0 && l.A < nArgs {
+				from = append(from, l.A)
+			}
+		}
+	}
+	for _, i := range from {
+		if i >= len(call.Call.Args) {
+			continue
+		}
+		if s, ok := st.slotOfSeen(call.Call.Args[i], seen); ok {
+			return s, true
+		}
+	}
+	return slot{}, false
+}
+
+// guardedStructSlots returns the guarded field slots of a struct (or pointer-to-struct) value,
+// including fields of value-embedded or nested structs.
+func (st *state) guardedStructSlots(base ssa.Value) []slot {
+	if base == nil {
+		return nil
+	}
+	t := base.Type().Underlying()
+	if p, ok := t.(*types.Pointer); ok {
+		t = p.Elem().Underlying()
+	}
+	s, ok := t.(*types.Struct)
+	if !ok {
+		return nil
+	}
+	bp, bpOK := pathOf(base)
+	var out []slot
+	var walk func(stType *types.Struct, prefix string, seen map[*types.Struct]bool)
+	walk = func(stType *types.Struct, prefix string, seen map[*types.Struct]bool) {
+		if seen[stType] {
+			return
+		}
+		seen[stType] = true
+		for i := range stType.NumFields() {
+			f := stType.Field(i).Origin()
+			if mu := st.ix.Guarded[f]; mu != nil {
+				sl := slot{v: f, mu: mu}
+				j := -1
+				for k := range stType.NumFields() {
+					if stType.Field(k).Origin() == mu {
+						j = k
+					}
+				}
+				if bpOK && j >= 0 {
+					sl.base = guardPath{bp.root, bp.steps + prefix}
+					sl.muPath = guardPath{bp.root, bp.steps + prefix + "." + strconv.Itoa(j)}
+					sl.known = true
+				}
+				out = append(out, sl)
+			} else if sub, ok := stType.Field(i).Type().Underlying().(*types.Struct); ok {
+				walk(sub, prefix+"."+strconv.Itoa(i), seen)
+			}
+		}
+	}
+	walk(s, "", map[*types.Struct]bool{})
+	return out
+}
+
+// isReflectionSink reports whether callee is in a standard library package that inspects
+// arbitrary struct fields via reflection.
+func isReflectionSink(callee *ssa.Function) bool {
+	if callee == nil || callee.Pkg == nil || callee.Pkg.Pkg == nil {
+		return false
+	}
+	switch callee.Pkg.Pkg.Path() {
+	case "fmt", "log", "log/slog", "reflect",
+		"encoding/json", "encoding/xml", "encoding/gob", "encoding/binary",
+		"text/template", "html/template":
+		return true
+	}
+	return false
 }
 
 type lockOpKind uint8
@@ -499,18 +621,26 @@ func singleStoredParam(fn *ssa.Function, cell *ssa.Alloc) int {
 	for _, r := range *refs {
 		switch r := r.(type) {
 		case *ssa.Store:
-			if r.Addr == cell {
-				if store != nil {
-					return -1
-				}
-				store = r
+			if r.Addr != cell || r.Val == cell {
+				return -1
 			}
+			if store != nil {
+				return -1
+			}
+			store = r
+		case *ssa.UnOp:
+			if r.Op != token.MUL {
+				return -1
+			}
+		case *ssa.DebugRef:
 		case *ssa.MakeClosure:
 			for j, b := range r.Bindings {
 				if b == cell && freeVarWritten(r.Fn.(*ssa.Function).FreeVars[j]) {
 					return -1
 				}
 			}
+		default:
+			return -1
 		}
 	}
 	if store == nil {
@@ -649,12 +779,27 @@ func (st *state) releaseSummaries(fns []*ssa.Function) map[*ssa.Function][]relea
 					add(fn, release{param: -1, free: i, prefix: true})
 				}
 			}
+			if cc.IsInvoke() && (cc.Method.Name() == "Unlock" || cc.Method.Name() == "RUnlock") {
+				for _, root := range releaseRoots(cc.Value) {
+					if rel, ok := toRelease(fn, guardPath{root: root}, true); ok {
+						add(fn, rel)
+					}
+				}
+			}
 			// Every function the call may run: a release by any one of them is a release.
 			for _, t := range lockCallTargets(cc) {
 				if k, recv := lockTargetOp(t); k != 0 {
-					if p, ok := pathOf(recv); ok && k == opUnlock {
-						if rel, ok := toRelease(fn, p, false); ok {
-							add(fn, rel)
+					if k == opUnlock {
+						if p, ok := pathOf(recv); ok {
+							if rel, ok := toRelease(fn, p, false); ok {
+								add(fn, rel)
+							}
+						} else {
+							for _, root := range releaseRoots(recv) {
+								if rel, ok := toRelease(fn, guardPath{root: root}, true); ok {
+									add(fn, rel)
+								}
+							}
 						}
 					}
 					continue
@@ -695,6 +840,18 @@ func (st *state) releaseSummaries(fns []*ssa.Function) map[*ssa.Function][]relea
 				if p, ok := pathOf(base); ok {
 					if rel, ok := toRelease(fn, guardPath{p.root, p.steps + r.steps}, r.prefix); ok && add(fn, rel) {
 						changed = true
+					}
+				}
+				if r.prefix {
+					for _, u := range argValues(base) {
+						if u == base {
+							continue
+						}
+						if p, ok := pathOf(u); ok {
+							if rel, ok := toRelease(fn, guardPath{p.root, p.steps + r.steps}, true); ok && add(fn, rel) {
+								changed = true
+							}
+						}
 					}
 				}
 			}
@@ -1292,13 +1449,17 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 	targets, all := lockCallTargetsAll(cc)
 	if len(targets) == 0 {
 		// An interface method, or a called value nothing is known about: anything it receives
-		// may be unlocked.
+		// may be unlocked, and any package-level mutex may be unlocked.
 		if cc.IsInvoke() {
 			killFor(s, cc.Value)
+			if cc.Method.Name() == "Unlock" || cc.Method.Name() == "RUnlock" {
+				killLockerUnlock(s, cc.Value)
+			}
 		}
 		for _, a := range cc.Args {
 			killFor(s, a)
 		}
+		killGlobals(s)
 		return
 	}
 	dropRelease := func(target guardPath, prefix bool) {
@@ -1388,6 +1549,13 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 					continue
 				}
 				releaseAt(t, base, r.steps, r.prefix)
+				if r.prefix {
+					for _, u := range argValues(base) {
+						if u != base {
+							releaseAt(t, u, r.steps, true)
+						}
+					}
+				}
 			}
 			for _, a := range gs.acquires[t.fn] {
 				var base ssa.Value
@@ -1427,6 +1595,7 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 		for _, a := range cc.Args {
 			killFor(s, a)
 		}
+		killGlobals(s)
 		return
 	}
 	if !take {
@@ -1550,8 +1719,95 @@ func functionOf(v ssa.Value) *ssa.Function {
 	return nil
 }
 
+// releaseRoots traces v back through fields, slice/array/map elements, loads, and phis to find
+// any root values (parameters, free variables, globals, or local objects) from which v was derived.
+func releaseRoots(v ssa.Value) []ssa.Value {
+	seen := map[ssa.Value]bool{}
+	var out []ssa.Value
+	var walk func(v ssa.Value)
+	walk = func(v ssa.Value) {
+		if v == nil || seen[v] {
+			return
+		}
+		seen[v] = true
+		switch x := v.(type) {
+		case *ssa.FieldAddr:
+			walk(x.X)
+		case *ssa.Field:
+			walk(x.X)
+		case *ssa.IndexAddr:
+			walk(x.X)
+		case *ssa.Index:
+			walk(x.X)
+		case *ssa.Lookup:
+			walk(x.X)
+		case *ssa.Extract:
+			walk(x.Tuple)
+		case *ssa.Slice:
+			walk(x.X)
+		case *ssa.ChangeType:
+			walk(x.X)
+		case *ssa.MakeInterface:
+			walk(x.X)
+		case *ssa.ChangeInterface:
+			walk(x.X)
+		case *ssa.TypeAssert:
+			walk(x.X)
+		case *ssa.UnOp:
+			if x.Op == token.MUL {
+				walk(x.X)
+			}
+		case *ssa.Phi:
+			for _, e := range x.Edges {
+				walk(e)
+			}
+		default:
+			out = append(out, v)
+		}
+	}
+	walk(v)
+	return out
+}
+
+// killGlobals drops every held package-level mutex from s.
+func killGlobals(s lockset) {
+	for k := range s {
+		if _, ok := k.root.(*ssa.Global); ok {
+			delete(s, k)
+		}
+	}
+}
+
+// killLockerUnlock handles an interface Unlock/RUnlock call whose receiver was not a directly
+// boxed concrete mutex (such as s.cond.L.Unlock()). It drops locks rooted at the receiver's
+// containing object, or clears s if no containing root holds a lock.
+func killLockerUnlock(s lockset, recv ssa.Value) {
+	if len(s) == 0 {
+		return
+	}
+	// If recv is a MakeInterface/ChangeInterface over a concrete mutex whose path is known,
+	// killFor already removed that specific mutex.
+	if mi, ok := recv.(*ssa.MakeInterface); ok {
+		if _, ok := pathOf(mi.X); ok {
+			return
+		}
+	}
+	dropped := false
+	for _, root := range releaseRoots(recv) {
+		for k := range s {
+			if k.root == root {
+				delete(s, k)
+				dropped = true
+			}
+		}
+	}
+	if !dropped {
+		clear(s)
+	}
+}
+
 // killFor drops every held guard inside the object v points to (or v itself, for &mu). It looks
-// through interface boxing and into the slice a variadic call builds, where fmt.Println(c) puts c.
+// through interface boxing and into slice literals / variadic argument slices.
 func killFor(s lockset, v ssa.Value) {
 	for _, u := range argValues(v) {
 		p, ok := pathOf(u)
@@ -1567,11 +1823,17 @@ func killFor(s lockset, v ssa.Value) {
 }
 
 // argValues returns what an argument carries: v itself without interface conversions, or the values
-// stored into a variadic argument slice. Conversions are followed to the end: each step goes to an
-// operand, defined strictly earlier. Stopping after 8 left a lock handed over through more
-// conversions than that looking as if it were still held.
+// stored into a variadic or composite-literal array slice.
 func argValues(v ssa.Value) []ssa.Value {
+	return argValuesSeen(v, map[ssa.Value]bool{})
+}
+
+func argValuesSeen(v ssa.Value, seen map[ssa.Value]bool) []ssa.Value {
 	for {
+		if v == nil || seen[v] {
+			return nil
+		}
+		seen[v] = true
 		switch x := v.(type) {
 		case *ssa.MakeInterface:
 			v = x.X
@@ -1581,20 +1843,30 @@ func argValues(v ssa.Value) []ssa.Value {
 			continue
 		case *ssa.Slice:
 			a, ok := x.X.(*ssa.Alloc)
-			if !ok || a.Comment != "varargs" {
+			if !ok || a.Referrers() == nil {
+				return []ssa.Value{v}
+			}
+			ptr, isPtr := a.Type().Underlying().(*types.Pointer)
+			if !isPtr {
+				return []ssa.Value{v}
+			}
+			if _, isArr := ptr.Elem().Underlying().(*types.Array); !isArr {
 				return []ssa.Value{v}
 			}
 			var out []ssa.Value
 			for _, r := range *a.Referrers() {
 				ia, ok := r.(*ssa.IndexAddr)
-				if !ok {
+				if !ok || ia.Referrers() == nil {
 					continue
 				}
 				for _, rr := range *ia.Referrers() {
 					if st, ok := rr.(*ssa.Store); ok && st.Addr == ia {
-						out = append(out, argValues(st.Val)...)
+						out = append(out, argValuesSeen(st.Val, seen)...)
 					}
 				}
+			}
+			if len(out) == 0 {
+				return []ssa.Value{v}
 			}
 			return out
 		}
@@ -1699,6 +1971,91 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 			if s, ok := st.slotOf(u.X); ok && !st.guardExempt(gs, fn, ins, s) && !held(ins, s, lockRead) {
 				note(ins, s, false)
 			}
+			if _, isStruct := u.Type().Underlying().(*types.Struct); isStruct {
+				for _, s := range st.guardedStructSlots(u.X) {
+					if !st.guardExempt(gs, fn, ins, s) && !held(ins, s, lockRead) {
+						note(ins, s, false)
+					}
+				}
+			}
+		}
+		if l, ok := ins.(*ssa.Lookup); ok {
+			if _, isMap := l.X.Type().Underlying().(*types.Map); isMap {
+				if s, ok := st.slotOf(l.X); ok && !st.guardExempt(gs, fn, ins, s) && !held(ins, s, lockRead) {
+					note(ins, s, false)
+				}
+			}
+		}
+		if rg, ok := ins.(*ssa.Range); ok {
+			if _, isMap := rg.X.Type().Underlying().(*types.Map); isMap {
+				if s, ok := st.slotOf(rg.X); ok && !st.guardExempt(gs, fn, ins, s) && !held(ins, s, lockRead) {
+					note(ins, s, false)
+				}
+			}
+		}
+		if bo, ok := ins.(*ssa.BinOp); ok && (bo.Op == token.EQL || bo.Op == token.NEQ) {
+			for _, op := range []ssa.Value{bo.X, bo.Y} {
+				if _, isStruct := op.Type().Underlying().(*types.Struct); isStruct {
+					for _, s := range st.guardedStructSlots(op) {
+						if !st.guardExempt(gs, fn, ins, s) && !held(ins, s, lockRead) {
+							note(ins, s, false)
+						}
+					}
+				}
+			}
+		}
+		if call, ok := ins.(*ssa.Call); ok {
+			cc := call.Common()
+			if b, isBuiltin := cc.Value.(*ssa.Builtin); isBuiltin {
+				if b.Name() == "copy" && len(cc.Args) >= 2 {
+					if _, isSlice := cc.Args[1].Type().Underlying().(*types.Slice); isSlice {
+						if s, ok := st.slotOf(cc.Args[1]); ok && !st.guardExempt(gs, fn, ins, s) && !held(ins, s, lockRead) {
+							note(ins, s, false)
+						}
+					}
+				}
+			} else if k, _ := lockOp(cc); k == 0 {
+				checkArg := func(arg ssa.Value, write bool) {
+					need := lockRead
+					if write {
+						need = lockWrite
+					}
+					for _, u := range argValues(arg) {
+						if s, ok := st.slotOf(u); ok {
+							_, direct := st.guardedAt(u)
+							if (direct || !st.cls.Shareable(u.Type())) && !st.guardExempt(gs, fn, ins, s) && !held(ins, s, need) {
+								note(ins, s, write)
+							}
+						}
+					}
+				}
+				if cc.IsInvoke() {
+					checkArg(cc.Value, true)
+					for _, arg := range cc.Args {
+						checkArg(arg, true)
+					}
+				} else if callee := cc.StaticCallee(); callee != nil {
+					sum := st.summary(callee)
+					for i, arg := range cc.Args {
+						checkArg(arg, sum.writes(i))
+					}
+					if isReflectionSink(callee) {
+						for _, arg := range cc.Args {
+							for _, u := range argValues(arg) {
+								for _, s := range st.guardedStructSlots(u) {
+									if !st.guardExempt(gs, fn, ins, s) && !held(ins, s, lockRead) {
+										note(ins, s, false)
+									}
+								}
+							}
+						}
+					}
+				} else {
+					for _, arg := range cc.Args {
+						checkArg(arg, true)
+					}
+				}
+			}
 		}
 		// //gosree:holds helpers need their mutex held at the call.
 		if ci, ok := ins.(ssa.CallInstruction); ok && !ci.Common().IsInvoke() {
@@ -1775,6 +2132,176 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 			"%s is guarded by %s but is %s here without holding it (lock %s, or mark %s //gosree:holds %s)",
 			f.s.name(), f.s.mu.Name(), verb, f.s.mu.Name(), where, f.s.mu.Name()))
 	}
+	st.checkReturnLockLeaks(gs, fn, before)
+}
+
+// checkReturnLockLeaks reports asymmetric early-return lock leaks: a mutex acquired in fn that is
+// released on one return path (including dominating defers) but left held on another return path.
+// Intentional lock-acquiring helpers (holding the mutex on every return) and //gosree:holds
+// functions (where the mutex was held on entry) are not flagged.
+func (st *state) checkReturnLockLeaks(gs *guardState, fn *ssa.Function, before map[ssa.Instruction]lockset) {
+	var rets []*ssa.Return
+	var defers []*ssa.Defer
+	for _, b := range fn.Blocks {
+		for _, ins := range b.Instrs {
+			switch x := ins.(type) {
+			case *ssa.Return:
+				if _, ok := before[x]; ok {
+					rets = append(rets, x)
+				}
+			case *ssa.Defer:
+				defers = append(defers, x)
+			}
+		}
+	}
+	if len(rets) < 2 {
+		return
+	}
+	entry := st.entryLocks(gs, fn)
+	afterDefer := make([]lockset, len(rets))
+	everHeld := map[guardPath]bool{}
+	for i, ret := range rets {
+		at := before[ret].clone()
+		for j := len(defers) - 1; j >= 0; j-- {
+			if defers[j].Block() != nil && dominates(defers[j], ret) {
+				st.callStep(gs, at, defers[j], defers[j].Common(), false)
+			}
+		}
+		afterDefer[i] = at
+		for p := range at {
+			if _, onEntry := entry[p]; !onEntry {
+				everHeld[p] = true
+			}
+		}
+	}
+	if len(everHeld) == 0 {
+		return
+	}
+	// Only flag a mutex that fn itself releases on some path (via Unlock, a releasing callee, or a
+	// dominating defer on another return). A function that never releases a mutex (such as a
+	// conditional lock-acquiring helper like lockIf) is intentionally acquiring it.
+	releasedInFn := map[guardPath]bool{}
+	for _, b := range fn.Blocks {
+		for _, ins := range b.Instrs {
+			prev, ok := before[ins]
+			if !ok || len(prev) == 0 {
+				continue
+			}
+			c, ok := ins.(ssa.CallInstruction)
+			if !ok {
+				continue
+			}
+			if _, isDefer := ins.(*ssa.Defer); isDefer {
+				continue
+			}
+			next := prev.clone()
+			st.callStep(gs, next, ins, c.Common(), true)
+			for p := range everHeld {
+				if _, wasHeld := prev[p]; wasHeld {
+					if _, stillHeld := next[p]; !stillHeld {
+						releasedInFn[p] = true
+					}
+				}
+			}
+		}
+	}
+	for i, ret := range rets {
+		for p := range everHeld {
+			if _, wasHeld := before[ret][p]; wasHeld {
+				if _, stillHeld := afterDefer[i][p]; !stillHeld {
+					releasedInFn[p] = true
+				}
+			}
+		}
+	}
+	asymmetric := map[guardPath]bool{}
+	for p := range everHeld {
+		if !releasedInFn[p] {
+			continue
+		}
+		for _, at := range afterDefer {
+			if _, ok := at[p]; !ok {
+				asymmetric[p] = true
+				break
+			}
+		}
+	}
+	if len(asymmetric) == 0 {
+		return
+	}
+	where := "the function"
+	if fn.Parent() == nil {
+		where = fn.Name()
+	}
+	for i, ret := range rets {
+		var leaked []guardPath
+		for p := range afterDefer[i] {
+			if asymmetric[p] {
+				leaked = append(leaked, p)
+			}
+		}
+		if len(leaked) == 0 {
+			continue
+		}
+		slices.SortFunc(leaked, func(a, b guardPath) int {
+			return cmp.Or(strings.Compare(pathMutexName(a), pathMutexName(b)), strings.Compare(a.steps, b.steps))
+		})
+		for _, p := range leaked {
+			name := pathMutexName(p)
+			st.report(posOf(ret, ret), GuardViolation, fmt.Sprintf(
+				"mutex %s is acquired in %s and left held on this return path while another return releases it",
+				name, where))
+		}
+	}
+}
+
+func pathMutexName(p guardPath) string {
+	if p.root == nil {
+		return "mutex"
+	}
+	if p.steps == "" {
+		return p.root.Name()
+	}
+	t := p.root.Type()
+	name := p.root.Name()
+	s := p.steps
+	for len(s) > 0 {
+		if s[0] == '*' {
+			if ptr, ok := t.Underlying().(*types.Pointer); ok {
+				t = ptr.Elem()
+			}
+			s = s[1:]
+			continue
+		}
+		if s[0] == '.' {
+			s = s[1:]
+			end := strings.IndexAny(s, ".*")
+			var idxStr string
+			if end < 0 {
+				idxStr, s = s, ""
+			} else {
+				idxStr, s = s[:end], s[end:]
+			}
+			idx, err := strconv.Atoi(idxStr)
+			if err != nil {
+				break
+			}
+			u := t.Underlying()
+			if ptr, ok := u.(*types.Pointer); ok {
+				u = ptr.Elem().Underlying()
+			}
+			st, ok := u.(*types.Struct)
+			if !ok || idx < 0 || idx >= st.NumFields() {
+				break
+			}
+			f := st.Field(idx)
+			name = f.Name()
+			t = f.Type()
+			continue
+		}
+		break
+	}
+	return name
 }
 
 func firstParam(fn *ssa.Function) ssa.Value {

@@ -294,6 +294,9 @@ func (st *state) sharedClosureWrites(known []calledFunc, rest []ssa.Value, r map
 func (st *state) checkCalleeWrites(pos token.Pos, cc *ssa.CallCommon, callee *ssa.Function, r map[ssa.Value]string, walk *rootWalk, sp spawnSite, regPos token.Pos, once func(token.Pos) bool) {
 	sum := st.summary(callee)
 	for i, a := range cc.Args {
+		if _, guarded := st.slotOf(a); guarded {
+			continue
+		}
 		root, ok := walk.root(a, r)
 		if !ok || !sum.writes(i) || st.cls.Shareable(a.Type()) || !once(pos) {
 			continue
