@@ -241,7 +241,7 @@ There is no runtime flag to switch between them: a binary has the native engine 
 
 ### 4.1 The native engine
 
-**Registration.** The first call that needs a handle runs `register()` once (`sync.Once`), which calls the Rust export `gosree_gusset_init` (`register` in `engine_unix.go`). The cgo directives `#cgo noescape` and `#cgo nocallback` apply to it, and it is the only symbol in `internal/gusseterr/exports.txt`. On the Rust side (`gosree_gusset_init` in `rust/gusset-engine/src/lib.rs`) it installs the solver as Gusset's global engine handler (opcode 0) and registers one more opcode, `OPCODE_SELF_TEST_PANIC` (`0x7fff_0001`), whose handler intentionally panics. It is idempotent via a `OnceLock` and returns the number of failed registrations.
+**Registration.** The first call that needs a handle runs `register()` once (`sync.Once`), which calls the Rust export `gosree_gusset_init` (`register` in `engine_unix.go`). The cgo directives `#cgo noescape` and `#cgo nocallback` apply to it. On the Rust side (`gosree_gusset_init` in `rust/gusset-engine/src/lib.rs`) it installs the solver as Gusset's global engine handler (opcode 0) and registers one more opcode, `OPCODE_SELF_TEST_PANIC` (`0x7fff_0001`), whose handler intentionally panics. It is idempotent via a `OnceLock` and returns the number of failed registrations.
 
 **Pooling.** `sharedHandle()` lazily opens one process-wide `gusset.Handle` with `gusset.WithPoolSize(poolSize)` where `poolSize = 4` (`engine_unix.go`). All callers share it. Opens are counted (`Opens()`), and each `SolveFrame` attempt counts one FFI crossing (`Crossings()`). One package is solved in one batched frame, so a package costs one crossing in the normal case.
 
