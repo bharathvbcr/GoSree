@@ -163,10 +163,20 @@ func main() {
 	printAnnotated(rep, arep)
 }
 
+const packageLoadMode = packages.NeedName |
+	packages.NeedFiles |
+	packages.NeedCompiledGoFiles |
+	packages.NeedImports |
+	packages.NeedDeps |
+	packages.NeedTypes |
+	packages.NeedSyntax |
+	packages.NeedTypesInfo |
+	packages.NeedTypesSizes
+
 // measureCorpus loads the corpus copy in dir as a race build and scores gosree's findings on it.
 func measureCorpus(dir string) Report {
 	// The corpus calls runtime.RaceDisable, which only exists in race builds.
-	cfg := &packages.Config{Mode: packages.LoadAllSyntax, Tests: true, Dir: dir, BuildFlags: []string{"-race"}}
+	cfg := &packages.Config{Mode: packageLoadMode, Tests: true, Dir: dir, BuildFlags: []string{"-race"}}
 	pkgs, err := packages.Load(cfg, "./...")
 	if err != nil {
 		log.Fatalf("load corpus: %v", err)
