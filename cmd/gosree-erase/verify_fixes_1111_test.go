@@ -230,3 +230,57 @@ func TestVerifyDirectoriesCancelled(t *testing.T) {
 		t.Errorf("pre-cancelled: err %v, %d calls", err, calls)
 	}
 }
+
+func TestNormalizeObjdumpInstructionAndTextHeader(t *testing.T) {
+	// Forward/backward PC-relative branches and unlinked CALLs at shifted archive PCs
+	// must normalize to identical PC-relative displacements.
+	origJBE := normalizeObjdumpInstruction(0x75a4, true, []string{"JBE", "0x75da"})
+	erasedJBE := normalizeObjdumpInstruction(0x4b80, true, []string{"JBE", "0x4bb6"})
+	if origJBE != "JBE pc+0x36" || origJBE != erasedJBE {
+		t.Fatalf("shifted JBE mismatch: orig=%q erased=%q", origJBE, erasedJBE)
+	}
+
+	origCall := normalizeObjdumpInstruction(0x75df, true, []string{"CALL", "0x75e4", "[1:5]R_CALL:runtime.morestack_noctxt"})
+	erasedCall := normalizeObjdumpInstruction(0x4bbb, true, []string{"CALL", "0x4bc0", "[1:5]R_CALL:runtime.morestack_noctxt"})
+	if origCall != "CALL pc+0x5 [1:5]R_CALL:runtime.morestack_noctxt" || origCall != erasedCall {
+		t.Fatalf("shifted CALL mismatch: orig=%q erased=%q", origCall, erasedCall)
+	}
+
+	// Backward branch produces a negative PC displacement and differs if target shifts.
+	backA := normalizeObjdumpInstruction(0x1040, true, []string{"JMP", "0x1010"})
+	backB := normalizeObjdumpInstruction(0x1040, true, []string{"JMP", "0x1014"})
+	if backA != "JMP pc-0x30" || backA == backB {
+		t.Fatalf("backward JMP normalization unexpected: backA=%q backB=%q", backA, backB)
+	}
+
+	// Non-branch immediates, indirect calls, and symbolic jumps must stay untouched.
+	if got := normalizeObjdumpInstruction(0x1000, true, []string{"MOVL", "$0x10,", "AX"}); got != "MOVL $0x10, AX" {
+		t.Fatalf("MOVL immediate mutated: %q", got)
+	}
+	if got := normalizeObjdumpInstruction(0x1000, true, []string{"CALL", "CX", "[0:0]R_CALLIND"}); got != "CALL CX [0:0]R_CALLIND" {
+		t.Fatalf("indirect CALL mutated: %q", got)
+	}
+	if got := normalizeObjdumpInstruction(0x1000, true, []string{"JMP", "main.main(SB)"}); got != "JMP main.main(SB)" {
+		t.Fatalf("symbolic JMP mutated: %q", got)
+	}
+
+	// ARM64 conditional branch with register + hex target.
+	if got := normalizeObjdumpInstruction(0x2000, true, []string{"CBZ", "R0,", "0x2020"}); got != "CBZ R0, pc+0x20" {
+		t.Fatalf("ARM64 CBZ normalization unexpected: %q", got)
+	}
+
+	// TEXT headers with pointer receivers and generic shapes must match cleanly.
+	for _, tc := range []struct {
+		line string
+		want string
+	}{
+		{"TEXT main.ShadowedLocalCap(SB) /tmp/main.go", "main.ShadowedLocalCap"},
+		{"TEXT example.com/p.(*Box).Get(SB) /tmp/p.go", "example.com/p.(*Box).Get"},
+		{"TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/go/src/sync/atomic/type.go", "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap"},
+	} {
+		m := anyTextHeaderRe.FindStringSubmatch(tc.line)
+		if m == nil || m[1] != tc.want {
+			t.Fatalf("anyTextHeaderRe(%q) = %v, want %q", tc.line, m, tc.want)
+		}
+	}
+}
