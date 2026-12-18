@@ -245,7 +245,7 @@ There is no runtime flag to switch between them: a binary has the native engine 
 
 **Pooling.** `sharedHandle()` lazily opens one process-wide `gusset.Handle` with `gusset.WithPoolSize(poolSize)` where `poolSize = 4` (`engine_unix.go`). All callers share it. Opens are counted (`Opens()`), and each `SolveFrame` attempt counts one FFI crossing (`Crossings()`). One package is solved in one batched frame, so a package costs one crossing in the normal case.
 
-**Inline versus buffer transport.** Frames up to `maxInlineFrame = 4096` bytes go through `Handle.Call`. Larger frames are copied into a Gusset-owned `Buffer` (`NewBuffer`), submitted with `CallBuffer`, and the response is copied out before the buffers are freed (`roundTrip` in `engine_unix.go`). Access to Rust-owned buffer memory is guarded by `bufferMem`, an `RWMutex` that `Handle.Close` takes exclusively, so a concurrent close cannot unmap a buffer mid-copy.
+**Inline versus buffer transport.** `SolveFrame` calls `Handle.Call` directly for frames of any size (`SolveFrame` in `engine_unix.go`). Gusset carries frames up to 4,096 bytes inline and automatically spills larger frames through an internal Rust-owned buffer under its own handle lock, freeing the temporary buffer before `Call` returns; no custom split wrapper or process-global `RWMutex` is needed in GoSree.
 
 **Opcode pinning.** `SolveFrame` wraps the caller's context with `gusset.ContextWithOpcode(ctx, opcodeSolve)` so a caller-supplied context cannot route a solve to the panic opcode on the shared handle (`SolveFrame` in `engine_unix.go`).
 
