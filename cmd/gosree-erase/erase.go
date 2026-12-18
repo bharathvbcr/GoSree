@@ -595,7 +595,7 @@ func exposesCompositeLit(x ast.Expr) bool {
 	switch x := x.(type) {
 	case *ast.CompositeLit:
 		switch x.Type.(type) {
-		case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.IndexListExpr:
+		case nil, *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.IndexListExpr:
 			return true
 		}
 	case *ast.BinaryExpr:
