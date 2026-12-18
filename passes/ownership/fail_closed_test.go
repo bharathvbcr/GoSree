@@ -270,3 +270,24 @@ func publishField(h *Hub) {
 	defer cleanup()
 	analysistest.Run(t, dir, ownership.Analyzer, "p")
 }
+
+func TestTestingMRunDoesNotMoveReceiver(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"p/p.go": `package p
+
+import (
+	"os"
+	"testing"
+)
+
+func testMain(m *testing.M) {
+	os.Exit(m.Run())
+}
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, ownership.Analyzer, "p")
+}

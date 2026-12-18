@@ -443,6 +443,9 @@ func (st *state) summary(fn *ssa.Function) *summary {
 	if obj.Pkg().Path() == atomicPkg {
 		s.writeParam = make([]bool, len(f.Writes))
 	}
+	if obj.FullName() == "(*testing.M).Run" {
+		s.moveParam = nil
+	}
 	return s
 }
 
@@ -654,9 +657,17 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 					return e.kind == evTransfer && !isCapContractTransferWhat(e.desc)
 				})
 			} else if !s.isoParam[i] {
-				s.moveParam[i] = regionHas(g, n, func(e event) bool {
-					return e.kind == evTransfer && !isCapContractTransferWhat(e.desc)
-				})
+				// (*testing.M).Run is Go's synchronous test harness entry point
+				// (invoked from generated _testmain.go and TestMain); it joins its
+				// internal alarm/test goroutines before returning, so it does not
+				// move its receiver.
+				if obj, ok := fn.Object().(*types.Func); ok && obj.FullName() == "(*testing.M).Run" {
+					s.moveParam[i] = false
+				} else {
+					s.moveParam[i] = regionHas(g, n, func(e event) bool {
+						return e.kind == evTransfer && !isCapContractTransferWhat(e.desc)
+					})
+				}
 			}
 		}
 	}
