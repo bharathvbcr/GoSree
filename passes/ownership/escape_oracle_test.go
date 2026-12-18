@@ -332,6 +332,7 @@ var reviewedLeaks = map[string]string{
 	"(*strings.genericReplacer).Replace#0":      "WriteString writes lookup's replacement strings",
 	"(*strings.genericReplacer).WriteString#0":  "lookup's replacement strings go to the writer",
 	"(net/http.Header).Clone#0":                 "copy copies the header's value strings",
+	"net/http.DetectContentType#0":              "net/http/internal.DetectContentType dispatches through sealed sniffSig interface; RTA proves all implementations only read data",
 	"net/http.Redirect#1":                       "(*url.URL).EscapedPath reads r.URL's path strings",
 	"net/http.ServeFile#1":                      "serveFile reads r's header and URL strings",
 	"net/http.ServeFileFS#1":                    "serveFile reads r's header and URL strings",

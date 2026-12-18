@@ -1245,8 +1245,19 @@ func (g *graph) couldPublish(cc *ssa.CallCommon, rc resolvedCallContract) bool {
 func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) {
 	if cc.IsInvoke() {
 		published, rc, hasContract := g.applyCallContract(ins, cc)
-		desc := "passed to interface method " + cc.Method.Name() + " (dynamic dispatch may retain it)"
-		wdesc := "passed to interface method " + cc.Method.Name() + ", which may write it"
+		targets, reason := g.st.resolveInterfaceCall(g.fn, cc)
+		if reason == reasonNone && len(targets) > 0 {
+			if g.callOfDevirtInterface(ins, cc, result, targets, published, rc, hasContract) {
+				return
+			}
+			reason = reasonUnanalyzedReceiver
+		}
+		why := reason.String()
+		if why == "" {
+			why = "open-world interface dispatch"
+		}
+		desc := "passed to interface method " + cc.Method.Name() + " (dynamic dispatch may retain it: " + why + ")"
+		wdesc := "passed to interface method " + cc.Method.Name() + ", which may write it (" + why + ")"
 		g.add(g.val(cc.Value), ev(evEscape, ins, desc))
 		g.written(ins, cc.Value, wdesc)
 		for i, a := range cc.Args {
@@ -1262,7 +1273,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			}
 		}
 		if result != nil && (!hasContract || !rc.freshResult) {
-			g.add(g.val(result), ev(evForeign, ins, "result of interface method "+cc.Method.Name()))
+			g.add(g.val(result), ev(evForeign, ins, "result of interface method "+cc.Method.Name()+" ("+why+")"))
 		}
 		return
 	}
@@ -1286,25 +1297,32 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			return
 		}
 		published, rc, hasContract := g.applyCallContract(ins, cc)
-		if targets, all := g.st.calledFunctions(g.fn, cc.Value); all {
+		targets, reason := g.st.resolveDynamicCall(g.fn, cc.Value)
+		if reason == reasonNone && len(targets) > 0 {
 			g.callOfKnown(ins, cc, result, targets, published, rc, hasContract)
 			return
 		}
+		why := reason.String()
+		if why == "" {
+			why = "open-world dynamic dispatch"
+		}
+		dynDesc := "passed to a dynamic function call (" + why + ")"
+		dynWDesc := "passed to a dynamic function call, which may write it (" + why + ")"
 		for i, a := range cc.Args {
 			switch {
 			case !published[i]:
-				g.add(g.val(a), g.forwardedEscape(ins, cc, i, a, "passed to a dynamic function call"))
+				g.add(g.val(a), g.forwardedEscape(ins, cc, i, a, dynDesc))
 			case rc.alsoEscapes(i):
 				// Published, and a callee does something else with it as well.
-				g.add(g.val(a), ev(evEscape, ins, "passed to a dynamic function call"))
+				g.add(g.val(a), ev(evEscape, ins, dynDesc))
 			}
 			if !hasContract || !rc.suppressWrite {
-				g.written(ins, a, "passed to a dynamic function call, which may write it")
+				g.written(ins, a, dynWDesc)
 			}
 		}
-		g.written(ins, cc.Value, "called dynamically; its captures may be written")
+		g.written(ins, cc.Value, "called dynamically; its captures may be written ("+why+")")
 		if result != nil && (!hasContract || !rc.freshResult) {
-			g.add(g.val(result), ev(evForeign, ins, "result of a dynamic function call"))
+			g.add(g.val(result), ev(evForeign, ins, "result of a dynamic function call ("+why+")"))
 		}
 		return
 	}
@@ -1628,6 +1646,131 @@ func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip in
 		default:
 			if cc.Signature().Results().Len() > 1 {
 				v = extractOfResult(result, pos-len(cc.Args))
+			} else {
+				v = result
+			}
+		}
+		if v == nil {
+			return nil
+		}
+		c := g.val(v)
+		for i := 0; c != nil && i < depth; i++ {
+			c = g.pointee(c)
+		}
+		return c
+	}
+	for _, l := range sum.links {
+		a, b := at(l.A, l.DepthA), at(l.B, l.DepthB)
+		if a != nil && b != nil {
+			g.union(a, b)
+		}
+	}
+}
+
+// callOfDevirtInterface applies the sound join (mergePessimistic) of all resolved concrete method
+// summaries for a devirtualized interface invocation cc.IsInvoke(). Returns false if the join
+// degrades to pessimistic.
+func (g *graph) callOfDevirtInterface(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value, targets []devirtMethodTarget, published map[int]bool, rc resolvedCallContract, hasContract bool) bool {
+	merged := targets[0].sum
+	for _, t := range targets[1:] {
+		merged = mergePessimistic(merged, t.sum)
+	}
+	if merged == nil || merged.pessimistic {
+		return false
+	}
+	g.linkInvoke(cc, merged, result)
+
+	which := func(does func(*summary) bool) (string, bool) {
+		for _, t := range targets {
+			if !does(t.sum) {
+				continue
+			}
+			name := t.fnObj.FullName()
+			if len(targets) > 1 {
+				name += fmt.Sprintf(" (one of %d concrete methods for %s)", len(targets), cc.Method.Name())
+			}
+			return name, true
+		}
+		return "", false
+	}
+
+	// Receiver is SSA parameter 0 in the concrete method's summary.
+	if rn := g.val(cc.Value); rn != nil {
+		if name, ok := which(func(s *summary) bool { return s.isIso(0) }); ok {
+			g.transferWithOp(ins, cc.Value, token.NoPos, -1, "receiver passed to owned parameter 0 of "+name)
+			g.writtenCaptures(ins, cc.Value, "captured by a closure passed to "+name+", which may write it")
+		} else if name, ok := which(func(s *summary) bool { return s.leaks(0) }); ok {
+			g.add(rn, ev(evEscape, ins, "passed to interface method "+cc.Method.Name()+" via "+name+", which may retain or share it"))
+		}
+		if name, ok := which(func(s *summary) bool { return s.writes(0) }); ok && (!hasContract || !rc.suppressWrite) {
+			g.written(ins, cc.Value, "passed to interface method "+cc.Method.Name()+" via "+name+", which may write it")
+		}
+	}
+
+	// Method arguments cc.Args[i] correspond to SSA parameter i+1 in the concrete method's summary.
+	for i, a := range cc.Args {
+		an := g.val(a)
+		if an == nil {
+			continue
+		}
+		pIdx := i + 1
+		if published[i] {
+			if rc.alsoEscapes(i) {
+				g.add(an, ev(evEscape, ins, "passed to interface method "+cc.Method.Name()+", which publishes it and may also retain or share it"))
+			}
+		} else if e := g.forwardedEscape(ins, cc, i, a, "passed to interface method "+cc.Method.Name()); e.byContract != 0 {
+			g.add(an, e)
+		} else if name, ok := which(func(s *summary) bool { return s.isIso(pIdx) }); ok {
+			g.transferWithOp(ins, a, token.NoPos, i, fmt.Sprintf("passed to owned parameter %d of %s", pIdx, name))
+			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
+		} else if name, ok := which(func(s *summary) bool { return s.spawns(pIdx) }); ok {
+			what := "started on a goroutine by " + name
+			if _, closure := a.(*ssa.MakeClosure); closure {
+				what = "captured by a goroutine started by " + name
+			}
+			g.transferWithOp(ins, a, token.NoPos, i, what)
+			g.writtenCaptures(ins, a, "captured by a callback started by "+name+", which may write it")
+		} else if name, ok := which(func(s *summary) bool { return s.leaks(pIdx) }); ok {
+			g.add(an, g.forwardedEscape(ins, cc, i, a, "passed to interface method "+cc.Method.Name()+" via "+name+", which may retain or share it"))
+		}
+		if name, ok := which(func(s *summary) bool { return s.writes(pIdx) }); ok && (!hasContract || !rc.suppressWrite) {
+			g.written(ins, a, "passed to interface method "+cc.Method.Name()+" via "+name+", which may write it")
+		}
+	}
+
+	if result == nil {
+		return true
+	}
+	if cc.Signature().Results().Len() > 1 && result.Referrers() != nil {
+		for _, r := range *result.Referrers() {
+			if ext, ok := r.(*ssa.Extract); ok && ext.Tuple == result && !merged.isFreshResult(ext.Index) && !(ext.Index == 0 && hasContract && rc.freshResult) {
+				g.add(g.val(ext), ev(evForeign, ins, "result of interface method "+cc.Method.Name()))
+			}
+		}
+	} else if !merged.fresh && (!hasContract || !rc.freshResult) {
+		g.add(g.val(result), ev(evForeign, ins, "result of interface method "+cc.Method.Name()))
+	}
+	return true
+}
+
+// linkInvoke joins parameter and result classes according to sum.links for an interface invocation
+// cc.IsInvoke(), where position 0 is cc.Value (receiver), 1..len(cc.Args) are cc.Args, and
+// subsequent positions are results.
+func (g *graph) linkInvoke(cc *ssa.CallCommon, sum *summary, result ssa.Value) {
+	nParams := 1 + len(cc.Args)
+	n := nParams + cc.Signature().Results().Len()
+	at := func(pos, depth int) *node {
+		var v ssa.Value
+		switch {
+		case pos < 0 || pos >= n || (pos < nParams && sum.spawns(pos)):
+			return nil
+		case pos == 0:
+			v = cc.Value
+		case pos < nParams:
+			v = cc.Args[pos-1]
+		default:
+			if cc.Signature().Results().Len() > 1 {
+				v = extractOfResult(result, pos-nParams)
 			} else {
 				v = result
 			}

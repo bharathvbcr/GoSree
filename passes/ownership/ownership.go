@@ -128,12 +128,14 @@ type releaseMetrics struct {
 }
 
 type state struct {
-	pass *analysis.Pass
-	ix   *annot.Index
-	ssa  *buildssa.SSA
-	cls  *kinds.Classifier
-	imm  map[*types.TypeName]bool
-	sums map[*ssa.Function]*summary
+	pass    *analysis.Pass
+	ix      *annot.Index
+	ssa     *buildssa.SSA
+	cls     *kinds.Classifier
+	imm     map[*types.TypeName]bool
+	sums    map[*ssa.Function]*summary
+	extSums map[*types.Func]*summary
+	devirt  *devirtIndex
 	// sumFor is the function whose summary is being worked out, and sumReaders the functions
 	// that read each summary while theirs was (summaryRead). A summary that changes sends its
 	// readers round again (computeSummaries).
@@ -207,10 +209,11 @@ type reportKey struct {
 
 func run(pass *analysis.Pass) (any, error) {
 	st := &state{
-		pass: pass,
-		ix:   pass.ResultOf[annot.Analyzer].(*annot.Index),
-		ssa:  pass.ResultOf[buildssa.Analyzer].(*buildssa.SSA),
-		sums: map[*ssa.Function]*summary{},
+		pass:    pass,
+		ix:      pass.ResultOf[annot.Analyzer].(*annot.Index),
+		ssa:     pass.ResultOf[buildssa.Analyzer].(*buildssa.SSA),
+		sums:    map[*ssa.Function]*summary{},
+		extSums: map[*types.Func]*summary{},
 
 		sumReaders: map[*ssa.Function]map[*ssa.Function]bool{},
 		stats:      &Stats{},
@@ -222,6 +225,9 @@ func run(pass *analysis.Pass) (any, error) {
 		joinCache: map[ssa.Instruction]map[ssa.Instruction]bool{},
 	}
 	if err := checkCallTables(pass.Pkg); err != nil {
+		return nil, err
+	}
+	if err := checkBodylessContracts(pass.Pkg, true); err != nil {
 		return nil, err
 	}
 	st.stats.UnsafeScope = st.ix.UnsafeScopes()
@@ -239,6 +245,7 @@ func run(pass *analysis.Pass) (any, error) {
 	fns := sourceFuncs(st.ssa)
 	st.localGuards = st.guardedCells(fns)
 	st.contracts = st.buildContractIndex(fns)
+	st.devirt = st.buildDevirtIndex(fns)
 	st.computeSummaries(fns)
 	st.exportFacts(fns)
 	st.collectGlobalMutations(fns)

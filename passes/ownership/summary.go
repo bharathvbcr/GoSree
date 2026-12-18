@@ -48,6 +48,27 @@ func (*FuncFact) AFact() {}
 
 func (f *FuncFact) String() string { return "ownership summary" }
 
+// ReadOnly reports whether the function is proven not to write memory reachable from parameter i.
+func (f *FuncFact) ReadOnly(i int) bool {
+	return !f.Unknown && i >= 0 && i < len(f.Writes) && !f.Writes[i]
+}
+
+// NoEscape reports whether the function is proven not to retain, share, or move parameter i.
+func (f *FuncFact) NoEscape(i int) bool {
+	return !f.Unknown && i >= 0 && i < len(f.Leaks) && !f.Leaks[i]
+}
+
+// IsFreshResult reports whether result k is proven to be a fresh allocation (or linked to arguments).
+func (f *FuncFact) IsFreshResult(k int) bool {
+	if f.Unknown {
+		return false
+	}
+	if k >= 0 && k < len(f.FreshResult) {
+		return f.FreshResult[k]
+	}
+	return f.Fresh
+}
+
 func appendBoolBits(buf []byte, xs []bool) []byte {
 	buf = binary.AppendUvarint(buf, uint64(len(xs)))
 	if len(xs) == 0 {
@@ -246,6 +267,63 @@ type summary struct {
 	acquires []acquire
 	// pessimistic marks a summary for a function gosree could not analyse.
 	pessimistic bool
+	// reason records why a summary fell back to pessimistic, for structured diagnostics.
+	reason pessimisticReason
+}
+
+// pessimisticReason classifies why a call or callee fell back to a pessimistic summary, so
+// diagnostics distinguish open-world interface dispatch from missing dependency facts, reflection,
+// plugin boundaries, unanalyzed receivers, bodyless stubs, or devirtualization budget overflow.
+type pessimisticReason uint8
+
+const (
+	reasonNone pessimisticReason = iota
+	reasonOpenWorld
+	reasonReflection
+	reasonPlugin
+	reasonUnanalyzedReceiver
+	reasonMissingFact
+	reasonBodyless
+	reasonBudgetExceeded
+)
+
+func (r pessimisticReason) String() string {
+	switch r {
+	case reasonOpenWorld:
+		return "open-world interface dispatch"
+	case reasonReflection:
+		return "reflection-created type or dynamic dispatch"
+	case reasonPlugin:
+		return "plugin boundary"
+	case reasonUnanalyzedReceiver:
+		return "unanalyzed concrete receiver"
+	case reasonMissingFact:
+		return "missing dependency fact"
+	case reasonBodyless:
+		return "bodyless function without capability contract"
+	case reasonBudgetExceeded:
+		return "devirtualization budget exceeded"
+	default:
+		return ""
+	}
+}
+
+var pessimisticByReason = [...]summary{
+	reasonNone:               {pessimistic: true, reason: reasonNone},
+	reasonOpenWorld:          {pessimistic: true, reason: reasonOpenWorld},
+	reasonReflection:         {pessimistic: true, reason: reasonReflection},
+	reasonPlugin:             {pessimistic: true, reason: reasonPlugin},
+	reasonUnanalyzedReceiver: {pessimistic: true, reason: reasonUnanalyzedReceiver},
+	reasonMissingFact:        {pessimistic: true, reason: reasonMissingFact},
+	reasonBodyless:           {pessimistic: true, reason: reasonBodyless},
+	reasonBudgetExceeded:     {pessimistic: true, reason: reasonBudgetExceeded},
+}
+
+func pessimisticWith(r pessimisticReason) *summary {
+	if int(r) < len(pessimisticByReason) {
+		return &pessimisticByReason[r]
+	}
+	return pessimistic
 }
 
 func (s *summary) leaks(i int) bool {
@@ -303,12 +381,15 @@ func (s *summary) isFreshResult(k int) bool {
 // a reader can tell a callee gosree could not analyse from one it saw retain or write.
 func (s *summary) unavailable() string {
 	if s.pessimistic {
+		if s.reason != reasonNone {
+			return " (summary unavailable): " + s.reason.String()
+		}
 		return " (summary unavailable)"
 	}
 	return ""
 }
 
-var pessimistic = &summary{pessimistic: true}
+var pessimistic = &pessimisticByReason[reasonNone]
 
 func optimistic(fn *ssa.Function, st *state) *summary {
 	nRes := 0
@@ -388,14 +469,61 @@ func (st *state) summary(fn *ssa.Function) *summary {
 	}
 	obj = obj.Origin()
 	if obj.Pkg() == st.pass.Pkg {
-		return pessimistic
+		if cs, has := bodylessContractFor(obj.FullName()); has {
+			return cs
+		}
+		return pessimisticWith(reasonBodyless)
 	}
+	return st.summaryForExtFunc(obj)
+}
+
+// summaryForFuncObj returns the summary for any *types.Func (same-package or external), using the
+// O(1) per-package extSums cache for cross-package ObjectFact lookups.
+func (st *state) summaryForFuncObj(obj *types.Func) *summary {
+	if obj == nil {
+		return pessimisticWith(reasonMissingFact)
+	}
+	obj = obj.Origin()
+	if obj.Pkg() == st.pass.Pkg {
+		if st.ssa != nil && st.ssa.Pkg != nil && st.ssa.Pkg.Prog != nil {
+			if fn := st.ssa.Pkg.Prog.FuncValue(obj); fn != nil {
+				return st.summary(fn)
+			}
+		}
+		if cs, has := bodylessContractFor(obj.FullName()); has {
+			return cs
+		}
+		return pessimisticWith(reasonBodyless)
+	}
+	return st.summaryForExtFunc(obj)
+}
+
+// summaryForExtFunc resolves and caches the summary for a function in another package in O(1)
+// amortized time per call site.
+func (st *state) summaryForExtFunc(obj *types.Func) *summary {
+	if st.extSums != nil {
+		if cached, ok := st.extSums[obj]; ok {
+			return cached
+		}
+	}
+	s := st.resolveExtFuncSummary(obj)
+	if st.extSums != nil {
+		st.extSums[obj] = s
+	}
+	return s
+}
+
+func (st *state) resolveExtFuncSummary(obj *types.Func) *summary {
 	if o, ok := kinds.FuncOverrideFor(obj.FullName()); ok {
 		// An assumption replaces the computed summary (internal/kinds/funcs.go).
 		return &summary{leakParam: o.Leaks, writeParam: o.Writes, fresh: o.Fresh}
 	}
 	var f FuncFact
-	if !st.pass.ImportObjectFact(obj, &f) || f.Unknown {
+	imported := st.pass.ImportObjectFact(obj, &f)
+	if !imported || f.Unknown {
+		if cs, has := bodylessContractFor(obj.FullName()); has {
+			return cs
+		}
 		if c, ok := capContracts[obj.FullName()]; ok && c.freshResult {
 			leaks := make([]bool, kinds.Params(obj))
 			writes := make([]bool, len(leaks))
@@ -405,10 +533,13 @@ func (st *state) summary(fn *ssa.Function) *summary {
 			}
 			return &summary{leakParam: leaks, writeParam: writes, fresh: true}
 		}
-		if obj.Pkg().Path() == atomicPkg {
+		if obj.Pkg() != nil && obj.Pkg().Path() == atomicPkg {
 			return atomicSummary(kinds.Params(obj))
 		}
-		return pessimistic
+		if !imported {
+			return pessimisticWith(reasonMissingFact)
+		}
+		return pessimisticWith(reasonBodyless)
 	}
 	s := &summary{
 		leakParam:   f.Leaks,
@@ -428,7 +559,7 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		}
 		s.freshResult = freshResult
 	}
-	if obj.Pkg().Path() == atomicPkg {
+	if obj.Pkg() != nil && obj.Pkg().Path() == atomicPkg {
 		s.writeParam = make([]bool, len(f.Writes))
 	}
 	return s
@@ -762,19 +893,28 @@ func sameSummary(a, b *summary) bool {
 
 // orInto returns next with every flag prev set also set.
 func orInto(prev, next []bool) []bool {
-	out := append([]bool(nil), next...)
-	for i := range out {
+	n := max(len(prev), len(next))
+	if n == 0 {
+		return nil
+	}
+	out := make([]bool, n)
+	copy(out, next)
+	for i := range prev {
 		out[i] = out[i] || prev[i]
 	}
 	return out
 }
 
 func andInto(prev, next []bool) []bool {
-	out := append([]bool(nil), next...)
+	n := max(len(prev), len(next))
+	if n == 0 {
+		return nil
+	}
+	out := make([]bool, n)
 	for i := range out {
-		if i < len(prev) {
-			out[i] = out[i] && prev[i]
-		}
+		a := i < len(prev) && prev[i]
+		b := i < len(next) && next[i]
+		out[i] = a && b
 	}
 	return out
 }
@@ -788,7 +928,13 @@ func (st *state) computeSummaries(fns []*ssa.Function) {
 	for _, fn := range fns {
 		inPkg[fn] = true
 		if len(fn.Blocks) == 0 {
-			st.sums[fn] = pessimistic
+			if obj, ok := fn.Object().(*types.Func); ok {
+				if cs, has := bodylessContractFor(obj.Origin().FullName()); has {
+					st.sums[fn] = cs
+					continue
+				}
+			}
+			st.sums[fn] = pessimisticWith(reasonBodyless)
 		} else {
 			st.sums[fn] = optimistic(fn, st)
 		}
@@ -891,14 +1037,18 @@ func (st *state) computeSummaries(fns []*ssa.Function) {
 
 // mergePessimistic keeps the iteration monotone: a fact once lost is never regained.
 func mergePessimistic(prev, next *summary) *summary {
-	if prev.pessimistic || next.pessimistic {
-		return pessimistic
+	if prev.pessimistic {
+		return prev
+	}
+	if next.pessimistic {
+		return next
 	}
 	out := *next
 	out.fresh = prev.fresh && next.fresh
 	out.freshResult = andInto(prev.freshResult, next.freshResult)
 	out.leakParam = orInto(prev.leakParam, next.leakParam)
 	out.leakBesides = orInto(prev.leakBesides, next.leakBesides)
+	out.isoParam = orInto(prev.isoParam, next.isoParam)
 	out.spawnParam = orInto(prev.spawnParam, next.spawnParam)
 	out.leakFree = orInto(prev.leakFree, next.leakFree)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)

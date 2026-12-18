@@ -54,3 +54,33 @@ func TestCallTablesResolve(t *testing.T) {
 		}
 	}
 }
+
+// TestBodylessContractsResolve loads every stdlib package referenced by bodylessContracts from
+// source syntax and validates every exported and unexported stub signature via kinds.Resolve.
+func TestBodylessContractsResolve(t *testing.T) {
+	paths := map[string]bool{}
+	for _, name := range bodylessContractNames() {
+		paths[kinds.PackageOf(name)] = true
+	}
+	load := make([]string, 0, len(paths))
+	for p := range paths {
+		load = append(load, p)
+	}
+	pkgs, err := packages.Load(&packages.Config{
+		Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo,
+	}, load...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pkgs) != len(load) {
+		t.Fatalf("loaded %d packages, want %d", len(pkgs), len(load))
+	}
+	for _, p := range pkgs {
+		if len(p.Errors) > 0 || p.Types == nil {
+			t.Fatalf("%s: %v", p.PkgPath, p.Errors)
+		}
+		if err := checkBodylessContracts(p.Types, true); err != nil {
+			t.Error(err)
+		}
+	}
+}
