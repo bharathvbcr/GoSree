@@ -118,6 +118,7 @@ Every feature is listed with the milestone it belongs to and the command that ch
 | 39 | Cross-Package Unsafe Ban Detection | `passes/unsafeban` detects cross-package `unsafe.Pointer` exposure via type aliases, function signatures, variables, maps, and interface methods (`SAFE001`) | M1 | `go test ./passes/unsafeban` |
 | 40 | Lockset Fixpoint Convergence & Alias Union-by-Size | `passes/ownership` implements path-prefix widening, DAG post-order worklist, and union-by-size in alias graphs, preventing self-hosting CPU hangs and nondeterminism | M2 | `go test ./passes/ownership` |
 | 41 | Build Gate (`cmd/gosree-gate`) | `go build -toolexec` wrapper: analyses every non-standard-library package before it is compiled and stops the build on findings or a failed analysis (the compile step exits 3, `go build` exits 1); `-std` and symlinks cannot exempt user code; needs `-a` or its own `GOCACHE` to see cached packages ([Tooling §1.6](docs/TOOLING_AND_ERASURE.md#16-build-gate-cmdgosree-gate)) | M5 | `go test ./cmd/gosree-gate ./tests/gates` |
+| 42 | Sync Primitive Protocol Pass (`passes/syncproto`) | Static protocol safety for channels (`SYNC001`: concurrent send-vs-close and double-close), non-copyable `sync`/`sync/atomic` primitives (`SYNC002`: shared overwrite and by-value copy), and `sync.WaitGroup` (`SYNC003`: child `Add` racing with `Wait` without a barrier), with bounded interprocedural `FuncFact` summaries and `//gosree:unsafe` support | M5 | `go test ./passes/syncproto` |
 
 ---
 
@@ -154,7 +155,8 @@ A milestone is complete when its check command exits 0. The stress suite takes m
 │   ├── unsafeban/          # SAFE001 ban on unsafe operations
 │   ├── borrow/             # Second-class borrow checker pass (BORROW001-004)
 │   ├── ownership/          # Reference capabilities & concurrency pass (SAFE002-009, CAP003)
-│   └── errcheck/           # Error-discipline pass safeerr (ERR001-005)
+│   ├── errcheck/           # Error-discipline pass safeerr (ERR001-005)
+│   └── syncproto/          # Sync primitive protocol pass (SYNC001-003)
 ├── rust/                   # Cargo workspace: gosree-errsolve (solver), gusset-engine (libgusset.a for Gusset)
 ├── specs/                  # Lean 4 sketch of the hook rules (not machine-checked)
 ├── tests/

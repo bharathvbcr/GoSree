@@ -31,6 +31,9 @@ This document provides a comprehensive reference for all diagnostic codes emitte
 | **[ERR003](#err003-shadowed-overwritten-or-inverted-error)** | `passes/errcheck` + `rust/gosree-errsolve` | Error lost via inner `err :=` shadow, unread overwrite, or `if err != nil { return nil }` |
 | **[ERR004](#err004-typed-nil-concrete-error-interface-boxing)** | `passes/errcheck` + `rust/gosree-errsolve` | Concrete `*T` error pointer that may be `nil` boxed into an `error` interface |
 | **[ERR005](#err005-writable-resource-close-error-discarded)** | `passes/errcheck` + `rust/gosree-errsolve` | `Close()` / `defer f.Close()` on writable or written resource discards flush error |
+| **[SYNC001](#sync001-concurrent-channel-send-or-close-violation)** | `passes/syncproto` | Concurrent channel send-vs-close or double-close across goroutines or helper callees |
+| **[SYNC002](#sync002-non-copyable-sync-primitive-overwrite-or-copy)** | `passes/syncproto` | Overwrite or by-value copy of a shared non-copyable `sync` or `sync/atomic` primitive |
+| **[SYNC003](#sync003-waitgroup-add-racing-with-wait)** | `passes/syncproto` | `sync.WaitGroup.Add` called in a child goroutine concurrently with `Wait` without a synchronization barrier |
 
 Every finding makes the `gosree` driver exit with status 3 (`cmd/gosree/preflight.go`: 0 clean, 1 failed, 2 usage, 3 findings); diagnostics carry no separate severity levels.
 
@@ -821,3 +824,107 @@ func WriteReport(path string, body []byte) (err error) {
 ## Suppressing ERR findings
 
 `safeerr` honors the same escape hatch as every other pass: a `//gosree:unsafe <reason>` covering the finding's position mutes it (`passes/errcheck/errcheck.go`, `ix.Suppressed` then `ix.Mute`), counted in `Summary.FindingsMuted`. Findings are deduplicated per line, rule and sub-kind. Fixture: `suppressedUnsafe` in `passes/errcheck/testdata/src/errbasic/basic.go`.
+
+---
+
+## SYNC001: Concurrent Channel Send or Close Violation
+
+### Semantics
+`SYNC001` (`passes/syncproto`) tracks channel send (`c <- v`, `SendOnly` `select` cases) and `close(c)` operations across goroutines and helper callees (using exported `FuncFact` summaries across package boundaries). It flags:
+- Concurrent `close(c)` and send on `c` across goroutines (possible panic: send on closed channel).
+- Concurrent `close(c)` from multiple goroutines, including loop-spawned goroutines sharing an outer channel (possible panic: close of closed channel).
+
+Concurrent `close(c)` with receive (`<-c`, `for range c`), `len(c)`, and `cap(c)` is permitted, as are operations provably ordered by goroutine spawn or a channel join handshake.
+
+### Failing Example
+```go
+func BadCloseSend() {
+    c := make(chan int, 1)
+    go func() {
+        close(c) // SYNC001: concurrent channel close and send across goroutines
+    }()
+    c <- 1
+}
+```
+
+### Passing Remediation
+```go
+func GoodCloseAfterSend() {
+    c := make(chan int, 1)
+    c <- 1
+    go func() {
+        close(c)
+    }()
+}
+```
+
+---
+
+## SYNC002: Non-Copyable Sync Primitive Overwrite or Copy
+
+### Semantics
+`SYNC002` (`passes/syncproto`) checks every non-copyable pointer-override `sync` and `sync/atomic` type from `internal/kinds/kinds.go` (`sync.Mutex`, `sync.RWMutex`, `sync.WaitGroup`, `sync.Once`, `sync.Cond`, `sync.Map`, `sync.Pool`, `sync/atomic.Bool`, `Int32`, `Int64`, `Uint32`, `Uint64`, `Uintptr`, `Pointer`, `Value`). It flags:
+- Overwriting (`*ssa.Store`) an instance that is shared across goroutines (directly or through a helper callee).
+- Copying an instance by value (`*ssa.UnOp` dereference, passing by value to `go f(mu)`, or sending by value over a channel).
+
+Initial setup in the parent goroutine strictly before spawning any goroutine that shares the primitive (such as `&sync.Pool{New: ...}` or `cond := sync.Cond{L: &mu}`) is permitted.
+
+### Failing Example
+```go
+func BadMutexOverwrite() {
+    var mu sync.Mutex
+    go func() {
+        mu = sync.Mutex{} // SYNC002: overwrite of shared non-copyable sync.Mutex
+    }()
+    mu.Lock()
+}
+```
+
+### Passing Remediation
+```go
+func GoodMutexSetup() {
+    var mu sync.Mutex
+    mu = sync.Mutex{} // Initial setup before goroutine spawn is allowed
+    go func() {
+        mu.Lock()
+        mu.Unlock()
+    }()
+}
+```
+
+---
+
+## SYNC003: WaitGroup Add Racing with Wait
+
+### Semantics
+`SYNC003` (`passes/syncproto`) tracks `(*sync.WaitGroup).Add` (non-negative or unknown delta), `Done`, and `Wait` across goroutines and helper callees. Calling `wg.Add` inside a child goroutine when another goroutine calls `wg.Wait()` can race if the counter is zero. `SYNC003` reports the racy `Add` with a related position pointing to `Wait`, while recognizing channel handshakes that order `Add` before `Wait` (such as signaling a `waiting` channel after `wg.Add(1)` and draining `<-waiting` before `wg.Wait()`).
+
+### Failing Example
+```go
+func BadWaitGroupAdd() {
+    var wg sync.WaitGroup
+    go func() {
+        wg.Add(1) // SYNC003: sync.WaitGroup.Add called in child goroutine concurrently with Wait
+        wg.Done()
+    }()
+    wg.Wait()
+}
+```
+
+### Passing Remediation
+```go
+func GoodWaitGroupAdd() {
+    var wg sync.WaitGroup
+    wg.Add(1)
+    go func() {
+        wg.Done()
+    }()
+    wg.Wait()
+}
+```
+
+---
+
+## Suppressing SYNC findings
+
+`syncproto` honors `//gosree:unsafe <reason>` via `annot.Index.Mute`, and `internal/annot/stale` (`safestale`) requires `syncproto.Analyzer` so active suppressions are never reported as stale.
