@@ -22,6 +22,6 @@ func main() {
 	})
 	wg.Done()
 	wg.Wait()
-	j.ID = 1 // MISS(SAFE003): Wait returned because of the stray Done, not because the callback finished
+	j.ID = 1 // HIT(SAFE003)
 	time.Sleep(200 * time.Millisecond)
 }

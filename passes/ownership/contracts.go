@@ -32,6 +32,12 @@ type capContract struct {
 	// (SAFE005), so referencing a proven init-only immutable package variable inside the published
 	// value cannot race with readers or other goroutines.
 	freezesToImm bool
+	// publishExecIO says the call publishes non-shareable, non-*os.File Stdout/Stderr/Stdin fields
+	// stored into receiver argument 0 (*os/exec.Cmd).
+	publishExecIO bool
+	// syncJoin says the call waits for the concurrent work to finish before returning (e.g.
+	// (*os/exec.Cmd).Run), so uses after the call returns are allowed.
+	syncJoin bool
 	// displayName is the human-readable function/method name in diagnostics.
 	displayName string
 }
@@ -126,6 +132,25 @@ var capContracts = map[string]capContract{
 		publishArgs: []int{1, 2},
 		what:        "stored in shared context.Context via context.WithValue",
 		displayName: "context.WithValue",
+	},
+	"os/exec.Command": {
+		freshResult: true,
+		displayName: "os/exec.Command",
+	},
+	"os/exec.CommandContext": {
+		freshResult: true,
+		displayName: "os/exec.CommandContext",
+	},
+	"(*os/exec.Cmd).Start": {
+		publishExecIO: true,
+		what:          "published via (*os/exec.Cmd).Start",
+		displayName:   "(*os/exec.Cmd).Start",
+	},
+	"(*os/exec.Cmd).Run": {
+		publishExecIO: true,
+		syncJoin:      true,
+		what:          "published via (*os/exec.Cmd).Run",
+		displayName:   "(*os/exec.Cmd).Run",
 	},
 }
 

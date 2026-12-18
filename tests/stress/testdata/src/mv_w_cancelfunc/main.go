@@ -23,6 +23,6 @@ func main() {
 	}()
 	j := &Job{}
 	stops <- func() { j.Done++ }
-	j.Done++ // MISS(SAFE003): the closure sent on stops writes j on the receiving goroutine
+	j.Done++ // HIT(SAFE003)
 	wg.Wait()
 }

@@ -32,10 +32,12 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 			if w, ok := writeOf(ins); ok {
 				addr := w.addr
 				g, ok := st.globalRoot(addr)
-				if !ok || g.Pkg != st.ssa.Pkg {
+				if !ok {
 					return
 				}
-				mutated[g] = true
+				if g.Pkg == st.ssa.Pkg {
+					mutated[g] = true
+				}
 				if w.grows {
 					return // append changes a package variable only through the store of its result
 				}
@@ -398,6 +400,18 @@ func (st *state) checkGlobals() {
 	for _, g := range globals {
 		ws := writes[g]
 		sort.Slice(ws, func(i, j int) bool { return st.comparePos(ws[i], ws[j]) < 0 })
+		if g.Pkg != st.ssa.Pkg {
+			pkgPrefix := ""
+			if g.Pkg != nil && g.Pkg.Pkg != nil {
+				pkgPrefix = g.Pkg.Pkg.Name() + "."
+			}
+			for _, w := range ws {
+				st.report(w, GlobalUse, fmt.Sprintf(
+					"package variable %s%s is written outside init; guard it with //gosree:guarded_by or write it only during initialisation",
+					pkgPrefix, g.Name()))
+			}
+			continue
+		}
 		related := make([]analysis.RelatedInformation, 0, len(ws))
 		for _, w := range ws {
 			related = append(related, analysis.RelatedInformation{Pos: w, Message: "written here"})

@@ -112,7 +112,9 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 		st.report(t.pos, Escapes, fmt.Sprintf("%s is %s but also escapes: %s%s",
 			what, t.what, e.desc, st.at(e.pos)))
 	}
-	st.checkUseAfter(g, t, n, reg, reachMask, after)
+	if !t.syncJoin {
+		st.checkUseAfter(g, t, n, reg, reachMask, after)
+	}
 }
 
 func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]bool, reachMask []bool, after func(ssa.Instruction) bool) {

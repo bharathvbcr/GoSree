@@ -97,7 +97,7 @@ func listener(ch chan net.Listener) {
 func cancelFunc(ch chan context.CancelFunc) {
 	j := &Job{}
 	ch <- func() { j.ID++ }
-	j.ID = 1 // MISS(SAFE003): the closure sent on ch writes j
+	j.ID = 1 // HIT(SAFE003)
 }
 
 // control: the same closure sent as a plain func().

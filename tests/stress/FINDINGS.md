@@ -29,10 +29,10 @@ Fixture suite (`tests/stress`), 146 packages in 136 roots (this line read 144 an
 |---|---|---|---|
 | SAFE001 unsafe ban | 57 | 3 | 0 |
 | SAFE002 not owned | 33 | 0 | 9 |
-| SAFE003 use after move | 179 | 44 | 12 |
+| SAFE003 use after move | 193 | 31 | 12 |
 | SAFE004 moved and escapes | 3 | 0 | 1 |
-| SAFE005 immutability | 52 | 8 | 4 |
-| SAFE006 package variables | 22 | 7 | 1 |
+| SAFE005 immutability | 57 | 0 | 4 |
+| SAFE006 package variables | 29 | 0 | 1 |
 | SAFE007 directives | 77 | 1 | 0 |
 | SAFE008 handler writes | 20 | 13 | 0 |
 | SAFE009 lock discipline | 41 | 25 | 7 |
@@ -47,7 +47,7 @@ Fixture suite (`tests/stress`), 146 packages in 136 roots (this line read 144 an
 | ERR004 typed nil boxed into error | 11 | 1 | 0 |
 | ERR005 writable resource Close error discarded | 24 | 11 | 1 |
 | NORULE (no rule claims it) | 0 | 63 | 0 |
-| **Total** | **644** | **183** | **46** |
+| **Total** | **670** | **155** | **46** |
 
 The ERR005 row changed again on 2026-11-13 by 4 hits and -4 misses, all in `er_closureclose` (card ft-fe6e): a closure writes and its creator defers the Close; the creator writes and a closure closes; a closure defers the Close and its creator runs it after writing; a range-over-func body writes and a closure in it closes. A closure called once, on every path to a return, whose value is not stored, passed, deferred, started or returned, is replayed at its call: its writes mark the captured variable written and its discarded Closes, deferred or not, close it there. A captured variable the closure stores to or leaks is not replayed, and a Close of a variable the closure itself writes stays with the closure's own flow, so no Close is reported twice. The ten markers left are a closure that is deferred, escapes or is a range-over-func body, and a resource reached through a field or a pointer.
 

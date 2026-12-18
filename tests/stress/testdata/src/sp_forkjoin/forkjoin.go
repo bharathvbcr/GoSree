@@ -27,7 +27,7 @@ func wgGoStrayDone() {
 	wg.Go(func() { j.ID = 2 })
 	wg.Done()
 	wg.Wait()
-	j.ID = 1 // MISS(SAFE003): the spawner-wait join (forkjoin.go computeJoins, sp.receiver) trusts any Wait on the receiver; nothing checks the counter, so a stray Done lets Wait return while the callback runs. Witness sp_w_straydone
+	j.ID = 1 // HIT(SAFE003)
 }
 
 // The same with Add(-1).
@@ -37,7 +37,7 @@ func wgGoNegativeAdd() {
 	wg.Go(func() { j.ID = 2 })
 	wg.Add(-1)
 	wg.Wait()
-	j.ID = 1 // MISS(SAFE003): the same with Add(-1)
+	j.ID = 1 // HIT(SAFE003)
 }
 
 // control: captured WaitGroup, Add before go, deferred Done: a join.

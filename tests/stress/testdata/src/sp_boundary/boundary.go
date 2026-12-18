@@ -167,7 +167,7 @@ func execStdout() error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	buf.WriteString("x") // MISS(SAFE003): Start handed buf to a copying goroutine that writes it until Wait
+	buf.WriteString("x") // HIT(SAFE003)
 	return cmd.Wait()
 }
 

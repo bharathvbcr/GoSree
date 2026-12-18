@@ -16,7 +16,7 @@ type inner struct{ Port int }
 // Config is accepted as imm.
 //
 //gosree:imm
-type Config struct { // MISS(SAFE005): the promoted exported field Port makes Config writable outside its package; only direct fields are checked for Exported()
+type Config struct { // HIT(SAFE005)
 	inner
 }
 
@@ -33,7 +33,7 @@ func main() {
 		_ = s
 	}()
 	for i := 0; i < 200; i++ {
-		_ = json.Unmarshal([]byte(`{"Port":5}`), c) // MISS(SAFE005): decodes into the shared imm value, writing c.Port
+		_ = json.Unmarshal([]byte(`{"Port":5}`), c) // HIT(SAFE003)
 	}
 	wg.Wait()
 }

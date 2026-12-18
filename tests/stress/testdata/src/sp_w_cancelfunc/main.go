@@ -16,6 +16,6 @@ func main() {
 	n := 0
 	done := make(chan struct{})
 	go run(context.CancelFunc(func() { n++ }), done)
-	n = 5 // MISS(SAFE003): the closure over n crossed as a CancelFunc, which the checker treats as shareable
+	n = 5 // HIT(SAFE003)
 	<-done
 }

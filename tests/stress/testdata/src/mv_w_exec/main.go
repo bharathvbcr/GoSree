@@ -21,7 +21,7 @@ func main() {
 	}
 	n := 0
 	for i := 0; i < 1000; i++ {
-		n += out.Len() // MISS(SAFE003): Start moved &out to the goroutine that copies the child's output into it
+		n += out.Len() // HIT(SAFE003)
 	}
 	_ = cmd.Wait()
 	println(n > 0)
