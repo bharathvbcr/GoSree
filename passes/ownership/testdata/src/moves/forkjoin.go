@@ -292,7 +292,7 @@ func addInGoroutine() int {
 	x := 0
 	var wg sync.WaitGroup
 	go func() {
-		wg.Add(1)
+		wg.Add(1) // want `SAFE010: WaitGroup\.Add called in a goroutine may race with Wait`
 		x = 1
 		wg.Done()
 	}()
