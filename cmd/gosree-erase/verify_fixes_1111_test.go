@@ -230,3 +230,41 @@ func TestVerifyDirectoriesCancelled(t *testing.T) {
 		t.Errorf("pre-cancelled: err %v, %d calls", err, calls)
 	}
 }
+
+func TestParseObjdumpTextNormalizesFunctionBaseTargets(t *testing.T) {
+	orig := `
+TEXT main.main(SB) /tmp/orig/main.go
+  main.go:10	0x3c40	493b6610	CMPQ SP, 0x10(R14)
+  main.go:10	0x3c44	7657		JBE 0x3c9d
+  main.go:11	0x3c54	e800000000	CALL 0x3c59	[1:5]R_CALL:runtime.convT64<1>
+  main.go:12	0x3c9d	e800000000	CALL 0x3ca2	[1:5]R_CALL:runtime.morestack_noctxt
+`
+	erased := `
+TEXT main.main(SB) /tmp/erased/main.go
+  main.go:10	0x2f75	493b6610	CMPQ SP, 0x10(R14)
+  main.go:10	0x2f79	7657		JBE 0x2fd2
+  main.go:11	0x2f89	e800000000	CALL 0x2f8e	[1:5]R_CALL:runtime.convT64<1>
+  main.go:12	0x2fd2	e800000000	CALL 0x2fd7	[1:5]R_CALL:runtime.morestack_noctxt
+`
+	drifted := strings.Replace(erased, "JBE 0x2fd2", "JBE 0x2fd3", 1)
+
+	gotOrig, err := parseObjdumpText(orig, "main.", false, false)
+	if err != nil {
+		t.Fatalf("parseObjdumpText(orig): %v", err)
+	}
+	gotErased, err := parseObjdumpText(erased, "main.", true, true)
+	if err != nil {
+		t.Fatalf("parseObjdumpText(erased): %v", err)
+	}
+	gotDrifted, err := parseObjdumpText(drifted, "main.", true, true)
+	if err != nil {
+		t.Fatalf("parseObjdumpText(drifted): %v", err)
+	}
+
+	if strings.Join(gotOrig["main"], "\n") != strings.Join(gotErased["main"], "\n") {
+		t.Fatalf("shifted function bases should normalize identically:\norig:   %v\nerased: %v", gotOrig["main"], gotErased["main"])
+	}
+	if strings.Join(gotOrig["main"], "\n") == strings.Join(gotDrifted["main"], "\n") {
+		t.Fatalf("1-byte branch target drift was not detected: %v", gotDrifted["main"])
+	}
+}

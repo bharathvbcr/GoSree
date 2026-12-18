@@ -1384,19 +1384,38 @@ var (
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
 )
 
-func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
-	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
-	cmd.Env = append(os.Environ(), "GOWORK=off")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("go tool objdump timed out or canceled (%w): %s", ctx.Err(), strings.TrimSpace(string(out)))
-		}
-		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+func isBareHexAddr(tok string) bool {
+	if len(tok) <= 2 || tok[0] != '0' || (tok[1] != 'x' && tok[1] != 'X') {
+		return false
 	}
+	for i := 2; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isPCRelBranchOrCall(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "JMP" || strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "LOOP") {
+		return true
+	}
+	switch mnemonic {
+	case "B", "BL", "BEQ", "BNE", "BCS", "BHS", "BCC", "BLO", "BMI", "BPL",
+		"BVS", "BVC", "BHI", "BLS", "BGE", "BLT", "BGT", "BLE",
+		"CBZ", "CBNZ", "TBZ", "TBNZ":
+		return true
+	}
+	return strings.HasPrefix(mnemonic, "B.")
+}
+
+func parseObjdumpText(out, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	funcs := make(map[string][]string)
 	var curFn string
-	for _, raw := range strings.Split(string(out), "\n") {
+	var curBase uint64
+	var hasBase bool
+	for _, raw := range strings.Split(out, "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
@@ -1406,6 +1425,8 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 			if forbidCapSymbols && (strings.HasPrefix(fullSym, capPath+".") || (forbidGosreeRoot && strings.HasPrefix(fullSym, rootPath+"/"))) {
 				return nil, fmt.Errorf("erased archive retained forbidden gosree symbol %s", fullSym)
 			}
+			curBase = 0
+			hasBase = false
 			if !strings.HasPrefix(fullSym, symPrefix) {
 				curFn = ""
 				continue
@@ -1425,12 +1446,40 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
 			continue
 		}
+		if !hasBase {
+			if pc, err := strconv.ParseUint(fields[1][2:], 16, 64); err == nil {
+				curBase = pc
+				hasBase = true
+			}
+		}
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
+		}
+		if curBase > 0 && isPCRelBranchOrCall(mnemonic) {
+			for i := 4; i < len(fields); i++ {
+				if isBareHexAddr(fields[i]) {
+					if target, err := strconv.ParseUint(fields[i][2:], 16, 64); err == nil && target >= curBase {
+						fields[i] = fmt.Sprintf("0x%x", target-curBase)
+					}
+				}
+			}
 		}
 		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
+	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
+	cmd.Env = append(os.Environ(), "GOWORK=off")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("go tool objdump timed out or canceled (%w): %s", ctx.Err(), strings.TrimSpace(string(out)))
+		}
+		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return parseObjdumpText(string(out), symPrefix, forbidCapSymbols, forbidGosreeRoot)
 }

@@ -191,6 +191,9 @@ func TestWitnesses(t *testing.T) {
 	for _, w := range witnesses {
 		root := filepath.Base(filepath.Dir(w.file))
 		t.Run(root+"/"+filepath.Base(w.file), func(t *testing.T) {
+			if w.kind == "race" && os.Getenv("CGO_ENABLED") == "0" {
+				t.Skip("go run -race requires cgo (CGO_ENABLED=0)")
+			}
 			t.Parallel()
 			convicted, out, err := runWitness(path, src, root, w.kind)
 			if err != nil {
@@ -274,6 +277,9 @@ func main() {
 	write("broken", "package main\n\nfunc main() { undefined() }\n")
 	srcDir := filepath.Join(root, "src")
 	for _, kind := range []string{"race", "panic"} {
+		if kind == "race" && os.Getenv("CGO_ENABLED") == "0" {
+			continue
+		}
 		convicted, out, err := runWitness(root, srcDir, "clean", kind)
 		if err != nil {
 			t.Fatalf("%s: %v\n%s", kind, err, out)
