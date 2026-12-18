@@ -457,13 +457,13 @@ func typesEquivalentAcrossPackages(a, b types.Type, pkgPath string, seen map[typ
 // validation on any Go library or `main` package using `github.com/bharathvbcr/gosree/cap`
 // WITHOUT executing untrusted target binaries:
 //  1. Verifies exported package API identity via go/types (`VerifyExportedTypeEquivalence`).
-//  2. Compiles the annotated package against canonical `cap` to a Go package
-//     export/object archive (`go list -trimpath -export`) under a bounded timeout.
+//  2. Inspects package metadata via `go list -trimpath` and captures compiler
+//     pseudo-assembly via `go build -trimpath -gcflags=-S` under a bounded timeout.
 //  3. Erases all files using `eraseFn` and compiles the pure standard-Go package
-//     WITHOUT `cap` in its module graph to a Go package export/object archive.
-//  4. Disassembles both archives via `go tool objdump` under a bounded timeout,
-//     rejecting any residual `gosree` symbols and asserting identical compiled
-//     `.text` instructions, operands, and relocations across every function.
+//     WITHOUT `cap` in its module graph via `go build -trimpath -gcflags=-S`.
+//  4. Parses both compiler assembly streams, rejecting any residual `gosree`
+//     symbols and asserting identical compiled `.text` instructions and operands
+//     across every function.
 func VerifyCompiledTextEquivalence(files map[string][]byte, eraseFn func([]byte) ([]byte, error)) (*EquivReport, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultEquivVerifyTimeout)
 	defer cancel()
@@ -471,7 +471,7 @@ func VerifyCompiledTextEquivalence(files map[string][]byte, eraseFn func([]byte)
 }
 
 // VerifyCompiledTextEquivalenceContext is VerifyCompiledTextEquivalence with an
-// explicit context deadline governing all compiler and objdump subprocesses.
+// explicit context deadline governing all compiler subprocesses.
 func VerifyCompiledTextEquivalenceContext(ctx context.Context, files map[string][]byte, eraseFn func([]byte) ([]byte, error)) (*EquivReport, error) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
@@ -770,8 +770,9 @@ func filterActiveGoFiles(absDir string, files map[string][]byte) (map[string][]b
 type builtPackageArchive struct {
 	pkgName     string
 	importPath  string
-	archivePath string
 	imports     []string
+	dir         string
+	overlayPath string
 }
 
 func (b builtPackageArchive) symbolPrefix() string {
@@ -1015,35 +1016,32 @@ func buildGoPackageArchive(ctx context.Context, dir, overlayPath string) (builtP
 	if overlayPath != "" {
 		args = append(args, "-overlay", overlayPath)
 	}
-	args = append(args, "-export", "-f", `{{.Name}}|{{.ImportPath}}|{{.Export}}|{{join .Imports ","}}`, ".")
+	args = append(args, "-f", `{{.Name}}|{{.ImportPath}}|{{join .Imports ","}}`, ".")
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if ctx.Err() != nil {
-			return builtPackageArchive{}, fmt.Errorf("go list -export timed out or canceled (%w): %s", ctx.Err(), strings.TrimSpace(string(out)))
+			return builtPackageArchive{}, fmt.Errorf("go list timed out or canceled (%w): %s", ctx.Err(), strings.TrimSpace(string(out)))
 		}
 		return builtPackageArchive{}, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
 	line := strings.TrimSpace(string(out))
-	parts := strings.SplitN(line, "|", 4)
-	if len(parts) != 4 {
-		return builtPackageArchive{}, fmt.Errorf("unexpected go list -export output %q", line)
-	}
-	archive := strings.TrimSpace(parts[2])
-	if archive == "" {
-		return builtPackageArchive{}, fmt.Errorf("go list -export produced empty archive path for %s", dir)
+	parts := strings.SplitN(line, "|", 3)
+	if len(parts) != 3 {
+		return builtPackageArchive{}, fmt.Errorf("unexpected go list output %q", line)
 	}
 	var imports []string
-	if parts[3] != "" {
-		imports = strings.Split(parts[3], ",")
+	if parts[2] != "" {
+		imports = strings.Split(parts[2], ",")
 	}
 	return builtPackageArchive{
 		pkgName:     parts[0],
 		importPath:  parts[1],
-		archivePath: archive,
 		imports:     imports,
+		dir:         dir,
+		overlayPath: overlayPath,
 	}, nil
 }
 
@@ -1227,18 +1225,18 @@ func compareArchiveTextEquivalence(
 	synthBudgets map[string]int,
 ) (map[string][]string, map[string][]string, error) {
 	forbidGosreeRoot := !strings.HasPrefix(erasedMeta.importPath, rootPath+"/") && erasedMeta.importPath != rootPath
-	origText, err := disassemblePackageText(ctx, origMeta.archivePath, origMeta.symbolPrefix(), false, false)
+	origText, err := disassemblePackageText(ctx, origMeta, false, false)
 	if err != nil {
-		return nil, nil, fmt.Errorf("disassembling original archive: %w", err)
+		return nil, nil, fmt.Errorf("compiling original package assembly: %w", err)
 	}
-	erasedText, err := disassemblePackageText(ctx, erasedMeta.archivePath, erasedMeta.symbolPrefix(), true, forbidGosreeRoot)
+	erasedText, err := disassemblePackageText(ctx, erasedMeta, true, forbidGosreeRoot)
 	if err != nil {
-		return nil, nil, fmt.Errorf("disassembling erased archive: %w", err)
+		return nil, nil, fmt.Errorf("compiling erased package assembly: %w", err)
 	}
 
 	if concreteFuncs > 0 && len(origText) == 0 {
-		return nil, nil, fmt.Errorf("disassembly extracted 0 %s* functions from %s (expected >= %d)",
-			origMeta.symbolPrefix(), origMeta.archivePath, concreteFuncs)
+		return nil, nil, fmt.Errorf("compiler assembly extracted 0 %s* functions from %s (expected >= %d)",
+			origMeta.symbolPrefix(), origMeta.dir, concreteFuncs)
 	}
 
 	type closureSym struct {
@@ -1380,57 +1378,187 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
-	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	stmpCounterRe    = regexp.MustCompile(`\.\.stmp_\d+`)
+	autotmpCounterRe = regexp.MustCompile(`\.\.autotmp_\d+`)
 )
 
-func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
-	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
+func disassemblePackageText(ctx context.Context, meta builtPackageArchive, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
+	args := []string{"build", "-trimpath", "-gcflags=-S", "-o", os.DevNull}
+	if meta.overlayPath != "" {
+		args = append(args, "-overlay", meta.overlayPath)
+	}
+	args = append(args, ".")
+	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd.Dir = meta.dir
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, fmt.Errorf("go tool objdump timed out or canceled (%w): %s", ctx.Err(), strings.TrimSpace(string(out)))
+			return nil, fmt.Errorf("go build -gcflags=-S timed out or canceled (%w): %s", ctx.Err(), strings.TrimSpace(string(out)))
 		}
 		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
+	return parseCompilerAssembly(string(out), meta.symbolPrefix(), forbidCapSymbols, forbidGosreeRoot)
+}
+
+type parsedAsmInst struct {
+	pc       int
+	mnemonic string
+	operands string
+}
+
+func parseSTEXTHeader(raw string) (string, bool) {
+	idx := strings.Index(raw, " STEXT")
+	if idx <= 0 {
+		return "", false
+	}
+	after := raw[idx+len(" STEXT"):]
+	if after != "" && after[0] != ' ' && after[0] != '\t' {
+		return "", false
+	}
+	sym := strings.TrimSpace(raw[:idx])
+	if sym == "" {
+		return "", false
+	}
+	return sym, true
+}
+
+func isBranchMnemonic(mn string) bool {
+	if mn == "" {
+		return false
+	}
+	if mn[0] == 'J' {
+		return true
+	}
+	switch {
+	case mn == "B" || strings.HasPrefix(mn, "B.") || strings.HasPrefix(mn, "BEQ") || strings.HasPrefix(mn, "BNE") ||
+		strings.HasPrefix(mn, "BLT") || strings.HasPrefix(mn, "BLE") || strings.HasPrefix(mn, "BGT") || strings.HasPrefix(mn, "BGE") ||
+		strings.HasPrefix(mn, "BLO") || strings.HasPrefix(mn, "BLS") || strings.HasPrefix(mn, "BHI") || strings.HasPrefix(mn, "BHS") ||
+		strings.HasPrefix(mn, "CBZ") || strings.HasPrefix(mn, "CBNZ") || strings.HasPrefix(mn, "TBZ") || strings.HasPrefix(mn, "TBNZ"):
+		return true
+	}
+	return false
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func flushParsedFunc(funcs map[string][]string, fnName string, insts []parsedAsmInst) {
+	if fnName == "" || len(insts) == 0 {
+		return
+	}
+	ops := make([]string, 0, len(insts))
+	for _, inst := range insts {
+		operands := inst.operands
+		if operands != "" && isBranchMnemonic(inst.mnemonic) {
+			if comma := strings.LastIndexByte(operands, ','); comma >= 0 {
+				tail := strings.TrimSpace(operands[comma+1:])
+				if isAllDigits(tail) {
+					if targetPC, err := strconv.Atoi(tail); err == nil {
+						idx := sort.Search(len(insts), func(i int) bool { return insts[i].pc >= targetPC })
+						operands = strings.TrimSpace(operands[:comma+1]) + " L" + strconv.Itoa(idx)
+					}
+				}
+			} else if isAllDigits(operands) {
+				if targetPC, err := strconv.Atoi(operands); err == nil {
+					idx := sort.Search(len(insts), func(i int) bool { return insts[i].pc >= targetPC })
+					operands = "L" + strconv.Itoa(idx)
+				}
+			}
+		}
+		if operands == "" {
+			ops = append(ops, inst.mnemonic)
+		} else {
+			ops = append(ops, inst.mnemonic+" "+operands)
+		}
+	}
+	funcs[fnName] = append(funcs[fnName], ops...)
+}
+
+func parseCompilerAssembly(out, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	funcs := make(map[string][]string)
 	var curFn string
-	for _, raw := range strings.Split(string(out), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" {
+	var curInsts []parsedAsmInst
+
+	for _, rawLine := range strings.Split(out, "\n") {
+		raw := strings.TrimRight(rawLine, "\r")
+		if raw == "" {
 			continue
 		}
-		if m := anyTextHeaderRe.FindStringSubmatch(line); m != nil {
-			fullSym := m[1]
-			if forbidCapSymbols && (strings.HasPrefix(fullSym, capPath+".") || (forbidGosreeRoot && strings.HasPrefix(fullSym, rootPath+"/"))) {
-				return nil, fmt.Errorf("erased archive retained forbidden gosree symbol %s", fullSym)
-			}
-			if !strings.HasPrefix(fullSym, symPrefix) {
-				curFn = ""
+		if raw[0] != '\t' && raw[0] != ' ' {
+			flushParsedFunc(funcs, curFn, curInsts)
+			curInsts = curInsts[:0]
+			if fullSym, ok := parseSTEXTHeader(raw); ok {
+				if forbidCapSymbols && (strings.HasPrefix(fullSym, capPath+".") || (forbidGosreeRoot && strings.HasPrefix(fullSym, rootPath+"/"))) {
+					return nil, fmt.Errorf("erased archive retained forbidden gosree symbol %s", fullSym)
+				}
+				if !strings.HasPrefix(fullSym, symPrefix) {
+					curFn = ""
+					continue
+				}
+				curFn = strings.TrimPrefix(fullSym, symPrefix)
+				if _, exists := funcs[curFn]; !exists {
+					funcs[curFn] = nil
+				}
 				continue
 			}
-			curFn = strings.TrimPrefix(fullSym, symPrefix)
-			if _, exists := funcs[curFn]; !exists {
-				funcs[curFn] = nil
-			}
+			curFn = ""
 			continue
 		}
-		if curFn == "" {
+		if curFn == "" || raw[0] != '\t' {
 			continue
 		}
-		// Objdump instruction lines have whitespace-separated fields:
-		//   file:line   0xaddr   hexopcode   MNEMONIC operands... [relocations...]
-		fields := strings.Fields(line)
-		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
+		// Compiler -gcflags=-S instruction lines have tab-separated columns:
+		//   \t0x<hexpc> <decpc> (<file:line>)\t<MNEMONIC>[\t<OPERANDS>]
+		// Hex-byte dumps (\t0x0000 48 8b ...) and relocations (\trel 31+4 ...) lack the second tab.
+		parts := strings.Split(strings.TrimPrefix(raw, "\t"), "\t")
+		if len(parts) < 2 {
 			continue
 		}
-		mnemonic := fields[3]
-		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
+		prefix := parts[0]
+		if !strings.HasPrefix(prefix, "0x") || !strings.Contains(prefix, "(") {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
-		funcs[curFn] = append(funcs[curFn], normalized)
+		prefixFields := strings.Fields(prefix)
+		if len(prefixFields) < 3 {
+			continue
+		}
+		pc, err := strconv.Atoi(prefixFields[1])
+		if err != nil {
+			continue
+		}
+		mnemonic := strings.TrimSpace(parts[1])
+		if mnemonic == "" || mnemonic == "TEXT" || mnemonic == "PCDATA" || mnemonic == "FUNCDATA" ||
+			strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
+			continue
+		}
+		var operands string
+		if len(parts) >= 3 {
+			operands = strings.Join(strings.Fields(strings.Join(parts[2:], " ")), " ")
+		}
+		// Go 1.28 emits 1-byte architectural NOP (0x90, printed as XCHGL AX, AX) at inlined call boundaries.
+		if mnemonic == "XCHGL" && operands == "AX, AX" {
+			continue
+		}
+		if operands != "" {
+			operands = stmpCounterRe.ReplaceAllString(operands, "..stmp")
+			operands = autotmpCounterRe.ReplaceAllString(operands, "..autotmp")
+		}
+		curInsts = append(curInsts, parsedAsmInst{
+			pc:       pc,
+			mnemonic: mnemonic,
+			operands: operands,
+		})
 	}
+	flushParsedFunc(funcs, curFn, curInsts)
 	return funcs, nil
 }

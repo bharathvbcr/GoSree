@@ -459,3 +459,59 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestParseCompilerAssembly(t *testing.T) {
+	asm := `# example.com/pkg
+example.com/pkg.Foo[go.shape.struct { X int }] STEXT dupok nosplit size=20 align=0x0 args=0x10 locals=0x0 funcid=0x0
+	0x0000 00000 (example.com/pkg/a.go:5)	TEXT	example.com/pkg.Foo[go.shape.struct { X int }](SB), NOSPLIT|ABIInternal, $0-16
+	0x0000 00000 (example.com/pkg/a.go:5)	CMPQ	SP, 16(R14)
+	0x0004 00004 (example.com/pkg/a.go:5)	PCDATA	$0, $-2
+	0x0004 00004 (example.com/pkg/a.go:5)	JLS	16
+	0x0006 00006 (example.com/pkg/a.go:6)	FUNCDATA	$0, gclocals·abc==(SB)
+	0x0006 00006 (<unknown line number>)	NOP
+	0x0006 00006 (example.com/pkg/a.go:6)	XCHGL	AX, AX
+	0x0007 00007 (example.com/pkg/a.go:6)	LEAQ	example.com/pkg..stmp_12(SB), CX
+	0x000e 00014 (example.com/pkg/a.go:6)	MOVQ	CX, example.com/pkg..autotmp_25+16(SP)
+	0x000f 00015 (example.com/pkg/a.go:7)	RET
+	0x0010 00016 (example.com/pkg/a.go:5)	CALL	runtime.morestack_noctxt(SB)
+	0x0015 00021 (example.com/pkg/a.go:5)	JMP	0
+	0x0000 49 3b 66 10 76 0a 90 48 8d 0d 00 00 00 00 c3  I;f.v..H.......
+	rel 10+4 t=R_PCREL example.com/pkg..stmp_12+0
+type:*[1]uintptr SRODATA dupok size=56 align=0x8
+	0x0000 08 00 00 00 00 00 00 00  ........
+	rel 24+8 t=R_ADDR runtime.memequal64·f+0
+`
+
+	got, err := parseCompilerAssembly(asm, "example.com/pkg.", true, true)
+	if err != nil {
+		t.Fatalf("parseCompilerAssembly failed: %v", err)
+	}
+	ops, ok := got["Foo[go.shape.struct { X int }]"]
+	if !ok {
+		t.Fatalf("missing generic symbol with spaces, got keys: %v", got)
+	}
+	want := []string{
+		"CMPQ SP, 16(R14)",
+		"JLS L5",
+		"LEAQ example.com/pkg..stmp(SB), CX",
+		"MOVQ CX, example.com/pkg..autotmp+16(SP)",
+		"RET",
+		"CALL runtime.morestack_noctxt(SB)",
+		"JMP L0",
+	}
+	if strings.Join(ops, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("parsed ops mismatch:\ngot:\n%s\nwant:\n%s", strings.Join(ops, "\n"), strings.Join(want, "\n"))
+	}
+
+	// Forbidden cap symbol must be rejected when forbidCapSymbols is true.
+	forbidCapAsm := capPath + ".Move[int] STEXT dupok nosplit size=1\n\t0x0000 00000 (cap.go:1)\tRET\n"
+	if _, err := parseCompilerAssembly(forbidCapAsm, "example.com/pkg.", true, true); err == nil {
+		t.Fatal("expected forbidden cap symbol to be rejected")
+	}
+
+	// Forbidden gosree root symbol must be rejected when forbidGosreeRoot is true.
+	forbidRootAsm := rootPath + "/internal/kinds.Helper STEXT size=1\n\t0x0000 00000 (k.go:1)\tRET\n"
+	if _, err := parseCompilerAssembly(forbidRootAsm, "example.com/pkg.", true, true); err == nil {
+		t.Fatal("expected forbidden gosree root symbol to be rejected")
+	}
+}
