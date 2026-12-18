@@ -156,7 +156,7 @@ type SEmbed struct {
 }
 
 type I interface {
-	//gosree:iso p // HIT(SAFE007)
+	//gosree:iso p
 	M(p *int)
 }
 

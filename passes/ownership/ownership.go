@@ -25,6 +25,8 @@ import (
 	"go/token"
 	"go/types"
 	"reflect"
+	"slices"
+	"sort"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -79,7 +81,7 @@ var Analyzer = &analysis.Analyzer{
 	Doc:       "check moves of memory between goroutines, package-variable mutation, //gosree:imm types, handler writes, and borrow escapes (SAFE002-SAFE006, SAFE008, SAFE009, CAP003)",
 	Run:       run,
 	Requires:  []*analysis.Analyzer{annot.Analyzer, buildssa.Analyzer},
-	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact)},
+	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(InterfaceFact), new(GlobalFact)},
 	// Stats is returned so harnesses can count escape hatches without parsing output.
 	ResultType: reflect.TypeFor[*Stats](),
 }
@@ -217,6 +219,13 @@ type state struct {
 
 	// immSeen is a reusable scratch map for checkImmWrite/checkImmStore.
 	immSeen map[ssa.Value]bool
+
+	// ifaceContracts caches InterfaceFact for local and imported named interfaces.
+	ifaceContracts map[*types.TypeName]*InterfaceFact
+	// globalFacts caches imported GlobalFact for package-level function variables.
+	globalFacts map[*types.Var]*GlobalFact
+	// ifaceCallCache memoizes interfaceCallTargets per CallCommon.
+	ifaceCallCache map[*ssa.CallCommon]ifaceCallRes
 }
 
 func (st *state) usesOfAddress(addr ssa.Value) cellUses {
@@ -320,8 +329,9 @@ func run(pass *analysis.Pass) (any, error) {
 	st.localGuards = st.guardedCells(fns)
 	st.contracts = st.buildContractIndex(fns)
 	st.computeSummaries(fns)
-	st.exportFacts(fns)
+	st.buildLocalInterfaceContracts()
 	st.collectGlobalMutations(fns)
+	st.exportFacts(fns)
 
 	for _, fn := range fns {
 		if len(fn.Blocks) == 0 {
@@ -330,6 +340,7 @@ func run(pass *analysis.Pass) (any, error) {
 		g := st.graphOf(fn)
 		st.checkTransfers(g)
 		st.checkImmStores(fn)
+		st.checkInterfaceConformance(fn)
 	}
 	st.checkSharedLoadWrites(fns)
 	st.checkGlobals()
@@ -429,6 +440,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		} else {
 			f.Leaks = append([]bool(nil), s.leakParam...)
 			f.Spawns = append([]bool(nil), s.spawnParam...)
+			f.Crosses = append([]bool(nil), s.crossesParam...)
 			f.Writes = append([]bool(nil), s.writeParam...)
 			f.Reads = append([]bool(nil), s.readParam...)
 			f.ReflectsStruct = append([]bool(nil), s.reflectParam...)
@@ -447,6 +459,239 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		if ok && tn.Exported() {
 			st.pass.ExportObjectFact(tn, &ImmFact{Imm: true})
 		}
+	}
+	st.exportInterfaceFacts()
+	st.exportGlobalFacts()
+}
+
+func (st *state) buildLocalInterfaceContracts() {
+	st.ifaceContracts = map[*types.TypeName]*InterfaceFact{}
+	if st.pass == nil || st.pass.Pkg == nil || st.ssa == nil || st.ssa.Pkg == nil || st.ssa.Pkg.Prog == nil {
+		return
+	}
+	scope := st.pass.Pkg.Scope()
+	names := scope.Names()
+	sort.Strings(names)
+	var concreteTypes []types.Type
+	if st.contracts != nil {
+		for _, named := range st.contracts.localNamedTypes {
+			concreteTypes = append(concreteTypes, named, types.NewPointer(named))
+		}
+	}
+	for _, name := range names {
+		tn, ok := scope.Lookup(name).(*types.TypeName)
+		if !ok || tn.IsAlias() {
+			continue
+		}
+		iface, ok := tn.Type().Underlying().(*types.Interface)
+		if !ok || iface.NumMethods() == 0 {
+			continue
+		}
+		methods := make([]InterfaceMethodFact, 0, iface.NumMethods())
+		hasAny := false
+		for i := range iface.NumMethods() {
+			m := iface.Method(i)
+			sig, ok := m.Type().(*types.Signature)
+			if !ok {
+				continue
+			}
+			nParams := sig.Params().Len()
+			iso := make([]bool, nParams)
+			spawns := make([]bool, nParams)
+			var holds []string
+			addHold := func(mu string) {
+				if mu != "" && !slices.Contains(holds, mu) {
+					holds = append(holds, mu)
+				}
+			}
+			for p := range nParams {
+				if st.ix.IsIso(sig.Params().At(p)) {
+					iso[p] = true
+				}
+			}
+			for _, h := range st.ix.IfaceHolds[m.Origin()] {
+				addHold(h)
+			}
+			for _, ct := range concreteTypes {
+				if !types.Implements(ct, iface) {
+					continue
+				}
+				sel := st.ssa.Pkg.Prog.MethodSets.MethodSet(ct).Lookup(m.Pkg(), m.Name())
+				if sel == nil {
+					continue
+				}
+				mObj, ok := sel.Obj().(*types.Func)
+				if !ok {
+					continue
+				}
+				origObj := mObj.Origin()
+				if sp, _, ok := spawnerForObj(origObj); ok {
+					if idx := sp.arg - 1; idx >= 0 && idx < nParams {
+						spawns[idx] = true
+					}
+				}
+				if mFn := st.ssa.Pkg.Prog.FuncValue(origObj); mFn != nil {
+					sum := st.summary(mFn)
+					for p := range nParams {
+						if sum.isIso(p + 1) {
+							iso[p] = true
+						}
+						if sum.spawns(p + 1) {
+							spawns[p] = true
+						}
+					}
+					for _, mu := range st.holdsOf(mFn) {
+						addHold(mu.Name())
+					}
+				}
+			}
+			sort.Strings(holds)
+			methodHas := slices.Contains(iso, true) || slices.Contains(spawns, true) || len(holds) > 0
+			if methodHas {
+				hasAny = true
+				methods = append(methods, InterfaceMethodFact{
+					Name:   m.Name(),
+					Iso:    iso,
+					Spawns: spawns,
+					Holds:  holds,
+				})
+			}
+		}
+		if hasAny {
+			sort.Slice(methods, func(i, j int) bool { return methods[i].Name < methods[j].Name })
+			st.ifaceContracts[tn] = &InterfaceFact{Methods: methods}
+		}
+	}
+}
+
+func (st *state) exportInterfaceFacts() {
+	if st.pass == nil || st.pass.Pkg == nil {
+		return
+	}
+	scope := st.pass.Pkg.Scope()
+	names := scope.Names()
+	sort.Strings(names)
+	for _, name := range names {
+		tn, ok := scope.Lookup(name).(*types.TypeName)
+		if !ok || !tn.Exported() {
+			continue
+		}
+		if f, ok := st.ifaceContracts[tn]; ok && len(f.Methods) > 0 {
+			st.pass.ExportObjectFact(tn, f)
+		}
+	}
+}
+
+func (st *state) exportGlobalFacts() {
+	if st.pass == nil || st.pass.Pkg == nil || st.ssa == nil || st.ssa.Pkg == nil || st.contracts == nil {
+		return
+	}
+	scope := st.pass.Pkg.Scope()
+	names := scope.Names()
+	sort.Strings(names)
+	for _, name := range names {
+		v, ok := scope.Lookup(name).(*types.Var)
+		if !ok || !v.Exported() {
+			continue
+		}
+		sig, ok := v.Type().Underlying().(*types.Signature)
+		if !ok {
+			continue
+		}
+		g, ok := st.ssa.Pkg.Members[name].(*ssa.Global)
+		if !ok || st.mutatedGlobals[g] || st.contracts.globalAddrTaken[g] {
+			continue
+		}
+		vals := st.contracts.globalStores[g]
+		if len(vals) == 0 {
+			continue
+		}
+		var targets []*ssa.Function
+		complete := true
+		for _, sv := range vals {
+			q := st.ask()
+			leaves, inc := q.origins(parentOf(sv), sv)
+			if q.cut || inc || len(leaves) == 0 {
+				complete = false
+				break
+			}
+			for _, lf := range leaves {
+				var fn *ssa.Function
+				switch x := lf.v.(type) {
+				case *ssa.Function:
+					fn = x
+				case *ssa.MakeClosure:
+					fn, _ = x.Fn.(*ssa.Function)
+				}
+				if fn == nil {
+					complete = false
+					break
+				}
+				if !slices.Contains(targets, fn) {
+					targets = append(targets, fn)
+				}
+			}
+			if !complete {
+				break
+			}
+		}
+		if !complete || len(targets) == 0 {
+			continue
+		}
+		nParams := sig.Params().Len()
+		nRes := 0
+		if sig.Results() != nil {
+			nRes = sig.Results().Len()
+		}
+		gf := &GlobalFact{
+			InitOnly: true,
+			Summary: FuncFact{
+				Leaks:       make([]bool, nParams),
+				Iso:         make([]bool, nParams),
+				Spawns:      make([]bool, nParams),
+				Crosses:     make([]bool, nParams),
+				Writes:      make([]bool, nParams),
+				Fresh:       true,
+				FreshResult: make([]bool, nRes),
+			},
+		}
+		for k := range gf.Summary.FreshResult {
+			gf.Summary.FreshResult[k] = true
+		}
+		for _, fn := range targets {
+			if obj, ok := fn.Object().(*types.Func); ok {
+				if _, fullName, isSp := spawnerForObj(obj); isSp && !slices.Contains(gf.SpawnerNames, fullName) {
+					gf.SpawnerNames = append(gf.SpawnerNames, fullName)
+				}
+			}
+			sum := st.summary(fn)
+			if sum.pessimistic {
+				gf.Summary.Unknown = true
+				gf.Summary.Fresh = false
+				for i := range nParams {
+					gf.Summary.Leaks[i] = true
+					gf.Summary.Writes[i] = true
+				}
+				for k := range nRes {
+					gf.Summary.FreshResult[k] = false
+				}
+				continue
+			}
+			for i := range nParams {
+				gf.Summary.Leaks[i] = gf.Summary.Leaks[i] || sum.leaks(i)
+				gf.Summary.Iso[i] = gf.Summary.Iso[i] || sum.isIso(i)
+				gf.Summary.Spawns[i] = gf.Summary.Spawns[i] || sum.spawns(i)
+				gf.Summary.Crosses[i] = gf.Summary.Crosses[i] || sum.crosses(i)
+				gf.Summary.Writes[i] = gf.Summary.Writes[i] || sum.writes(i)
+			}
+			gf.Summary.Fresh = gf.Summary.Fresh && sum.fresh
+			for k := range nRes {
+				gf.Summary.FreshResult[k] = gf.Summary.FreshResult[k] && sum.isFreshResult(k)
+			}
+			gf.Summary.Links = mergeLinks(gf.Summary.Links, sum.links)
+		}
+		sort.Strings(gf.SpawnerNames)
+		st.pass.ExportObjectFact(v, gf)
 	}
 }
 

@@ -618,7 +618,7 @@ type guardState struct {
 
 // checkGuarded runs SAFE009 over the package's functions.
 func (st *state) checkGuarded(fns []*ssa.Function) {
-	if len(st.ix.Guarded) == 0 && len(st.ix.Holds) == 0 {
+	if len(st.ix.Guarded) == 0 && len(st.ix.Holds) == 0 && len(st.ix.IfaceHolds) == 0 && !st.hasInterfaceHoldsInvoke(fns) {
 		return
 	}
 	gs := st.ensureGuardSummaries(fns)
@@ -632,6 +632,29 @@ func (st *state) checkGuarded(fns []*ssa.Function) {
 			st.checkGuardedFunc(gs, fn)
 		}
 	}
+}
+
+func (st *state) hasInterfaceHoldsInvoke(fns []*ssa.Function) bool {
+	found := false
+	for _, fn := range fns {
+		if found {
+			return true
+		}
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			if found {
+				return
+			}
+			ci, ok := ins.(ssa.CallInstruction)
+			if !ok || !ci.Common().IsInvoke() {
+				return
+			}
+			cc := ci.Common()
+			if imf := st.interfaceMethodContract(cc.Value.Type(), cc.Method.Name()); imf != nil && len(imf.Holds) > 0 {
+				found = true
+			}
+		})
+	}
+	return found
 }
 
 func (st *state) hasLockOps(fns []*ssa.Function) bool {
@@ -2161,56 +2184,17 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 			}
 		}
 		// //gosree:holds helpers need their mutex held at the call.
-		if ci, ok := ins.(ssa.CallInstruction); ok && !ci.Common().IsInvoke() {
+		if ci, ok := ins.(ssa.CallInstruction); ok {
 			cc := ci.Common()
-			if callee := cc.StaticCallee(); callee != nil && st.holdsOf(callee) != nil {
+			if cc.IsInvoke() {
+				st.checkInterfaceHolds(gs, fn, ci, cc, before)
+			} else if callee := cc.StaticCallee(); callee != nil && st.holdsOf(callee) != nil {
 				var recv ssa.Value
 				if len(cc.Args) > 0 {
 					recv = cc.Args[0]
 				}
 				for i, p := range st.holdsPaths(callee, recv) {
-					isHeld := false
-					switch ins.(type) {
-					case *ssa.Call:
-						isHeld = p.root != nil && before[ins][p] >= lockWrite
-					case *ssa.Go:
-						isHeld = false
-					case *ssa.Defer:
-						if p.root != nil {
-							isHeld = true
-							hasRet := false
-							seenThisDefer := false
-							simSet := lockset{p: lockWrite}
-							for _, b := range fn.Blocks {
-								for _, bi := range b.Instrs {
-									if bi == ins {
-										seenThisDefer = true
-										continue
-									}
-									if seenThisDefer {
-										if d2, ok := bi.(*ssa.Defer); ok {
-											st.callStep(gs, simSet, d2, d2.Common(), false)
-											if simSet[p] < lockWrite {
-												isHeld = false
-											}
-										}
-									}
-									if _, isRet := bi.(*ssa.Return); isRet {
-										if _, reach := before[bi]; reach {
-											hasRet = true
-											if before[bi][p] < lockWrite {
-												isHeld = false
-											}
-										}
-									}
-								}
-							}
-							if !hasRet {
-								isHeld = false
-							}
-						}
-					}
-					if !isHeld {
+					if !st.isHoldsPathHeld(gs, fn, ins, p, before) {
 						mu := st.holdsOf(callee)[min(i, len(st.holdsOf(callee))-1)]
 						st.report(ci.Pos(), GuardViolation, fmt.Sprintf(
 							"%s requires %s to be held (//gosree:holds %s), but it is not held here",
@@ -2592,4 +2576,114 @@ func funcName(fn *ssa.Function) string {
 		return obj.FullName()
 	}
 	return ""
+}
+
+func (st *state) isHoldsPathHeld(gs *guardState, fn *ssa.Function, ins ssa.Instruction, p guardPath, before map[ssa.Instruction]lockset) bool {
+	switch ins.(type) {
+	case *ssa.Call:
+		return p.root != nil && before[ins][p] >= lockWrite
+	case *ssa.Go:
+		return false
+	case *ssa.Defer:
+		if p.root == nil {
+			return false
+		}
+		isHeld := true
+		hasRet := false
+		seenThisDefer := false
+		simSet := lockset{p: lockWrite}
+		for _, b := range fn.Blocks {
+			for _, bi := range b.Instrs {
+				if bi == ins {
+					seenThisDefer = true
+					continue
+				}
+				if seenThisDefer {
+					if d2, ok := bi.(*ssa.Defer); ok {
+						st.callStep(gs, simSet, d2, d2.Common(), false)
+						if simSet[p] < lockWrite {
+							isHeld = false
+						}
+					}
+				}
+				if _, isRet := bi.(*ssa.Return); isRet {
+					if _, reach := before[bi]; reach {
+						hasRet = true
+						if before[bi][p] < lockWrite {
+							isHeld = false
+						}
+					}
+				}
+			}
+		}
+		return hasRet && isHeld
+	}
+	return false
+}
+
+// checkInterfaceHolds enforces //gosree:holds preconditions at an interface invoke, using bounded
+// receiver tracing when concrete receivers are known and InterfaceFact when the receiver is opaque.
+func (st *state) checkInterfaceHolds(gs *guardState, fn *ssa.Function, ci ssa.CallInstruction, cc *ssa.CallCommon, before map[ssa.Instruction]lockset) {
+	if st.contracts == nil || st.ssa == nil || st.ssa.Pkg == nil || st.ssa.Pkg.Prog == nil {
+		return
+	}
+	q := st.ask()
+	leaves, incomplete := q.origins(fn, cc.Value)
+	if q.cut {
+		incomplete = true
+	}
+	checkedConcrete := false
+	for _, lf := range leaves {
+		mi, ok := lf.v.(*ssa.MakeInterface)
+		if !ok || mi.X == nil {
+			incomplete = true
+			continue
+		}
+		sel := st.ssa.Pkg.Prog.MethodSets.MethodSet(mi.X.Type()).Lookup(cc.Method.Pkg(), cc.Method.Name())
+		if sel == nil {
+			continue
+		}
+		mObj, ok := sel.Obj().(*types.Func)
+		if !ok {
+			continue
+		}
+		mFn := st.ssa.Pkg.Prog.FuncValue(mObj.Origin())
+		if mFn == nil || st.holdsOf(mFn) == nil {
+			continue
+		}
+		checkedConcrete = true
+		var concreteRecv ssa.Value
+		if lf.fn == canonicalBodyFn(fn) {
+			concreteRecv = mi.X
+		}
+		for i, p := range st.holdsPaths(mFn, concreteRecv) {
+			if !st.isHoldsPathHeld(gs, fn, ci, p, before) {
+				mu := st.holdsOf(mFn)[min(i, len(st.holdsOf(mFn))-1)]
+				st.report(ci.Pos(), GuardViolation, fmt.Sprintf(
+					"%s requires %s to be held (//gosree:holds %s), but it is not held here",
+					mFn.Name(), mu.Name(), mu.Name()))
+			}
+		}
+	}
+	if !incomplete && checkedConcrete {
+		return
+	}
+	if !incomplete && len(leaves) > 0 {
+		return
+	}
+	imf := st.interfaceMethodContract(cc.Value.Type(), cc.Method.Name())
+	if imf == nil || len(imf.Holds) == 0 {
+		return
+	}
+	for _, muName := range imf.Holds {
+		var p guardPath
+		if g, ok := st.ssa.Pkg.Members[muName].(*ssa.Global); ok {
+			p = guardPath{root: g}
+		}
+		if !st.isHoldsPathHeld(gs, fn, ci, p, before) {
+			st.report(ci.Pos(), GuardViolation, fmt.Sprintf(
+				"%s requires %s to be held (//gosree:holds %s), but it is not held here",
+				cc.Method.Name(), muName, muName))
+		}
+	}
 }
