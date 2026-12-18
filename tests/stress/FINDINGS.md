@@ -83,9 +83,9 @@ Other suites, counted from the test files:
 
 - `cmd/gosree-erase/stress_erase_test.go`: `TestStressEraseLedger` reports 80 locks and 1 known bug
   (ER-23), measured by `go test ./cmd/gosree-erase -run TestStress`.
-- `tests/stress/scale_test.go` and `vetparity_test.go`: 4 open `RB-*` scale assertions (`RB-DIAMOND`,
-  `RB-RESEND`, `RB-CHAIN`, `RB-LITERAL`), and 7 fixed and locked as regression assertions (`RB-FIX`,
-  `RB-TAGS`, `RB-STALE`, `RB-ORDER`, `RB-NOPOS`, `RB-JSONDUP`, `RB-LOOPCOPY`); see section 5.
+- `tests/stress/scale_test.go` and `vetparity_test.go`: 2 open `RB-*` scale assertions (`RB-CHAIN`,
+  `RB-LITERAL`), and 9 fixed and locked as regression assertions (`RB-FIX`, `RB-TAGS`, `RB-STALE`,
+  `RB-ORDER`, `RB-NOPOS`, `RB-JSONDUP`, `RB-LOOPCOPY`, `RB-DIAMOND`, `RB-RESEND`); see section 5.
 
 A miss is filed under the rule that should have fired. Where no documented rule covers the case it
 is `NORULE`. For publication and unlisted callbacks the choice between `SAFE003` and `NORULE` is a
@@ -346,19 +346,24 @@ pass overflowed the goroutine stack on a type that contains a slice of itself
 (`type Tree struct{ Kids []Tree }`), found on the reference service; `f9b5915` fixed it and
 `TestRecursiveTypesTerminate` in `passes/borrow` locks it.
 
-Open: four `RB-*` scale assertions. Measured in the full-suite run; the exponents compare the
+Open: two `RB-*` scale assertions. Measured in the full-suite run; the exponents compare the
 two largest sizes, and time is measured above the cost of building SSA:
 
-- `RB-DIAMOND`: one function with N sequential `if/else` diamonds around a send. Allocation grows
-  with exponent 3.00 and time with 1.33 (N 50 -> 100).
-- `RB-RESEND`: one value sent and then used N times. Allocation exponent 2.93, time 2.59
-  (N 200 -> 400).
 - `RB-CHAIN`: a call chain N deep with callers declared before callees. Allocation exponent 1.96,
   time 3.27 (N 200 -> 400). Declared callee-first, the same chain is linear.
 - `RB-LITERAL`: a slice literal of N pointer elements. Allocation exponent 1.91, time 1.53
   (N 1000 -> 2000).
 
 Fixed, each locked by a regression assertion:
+
+- `RB-DIAMOND`: one function with N sequential `if/else` diamonds around a send. Replaced
+  per-transfer CFG reachability and use-after BFS walks with precomputed function-level bitset
+  reachability and a single forward bitset dataflow pass. Locked by tightened `maxAllocExp` and
+  `maxRatio` bounds in `TestScale`.
+- `RB-RESEND`: one value sent and then used N times. Replaced per-transfer CFG walks and
+  per-(transfer, value) BFS with a single forward bitset dataflow pass and skipped redundant
+  borrow AST walks when no borrow annotations are present. Locked by tightened `maxAllocExp` and
+  `maxRatio` bounds in `TestScale`.
 
 - `RB-ORDER`: diagnostics are strictly deterministic across runs and processes. Locked by
   `TestScaleDeterminism` and `TestScaleDeterminismProcesses` (10 runs, 0 reordered).

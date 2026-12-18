@@ -1201,6 +1201,9 @@ func (bc *borrowChecker) checkConflictingBorrows() {
 
 // Pass B: Owner Invalidation Check (BORROW003)
 func (bc *borrowChecker) checkOwnerMutation() {
+	if len(bc.borrows) == 0 {
+		return
+	}
 	syntax := bc.fn.Syntax()
 	if syntax == nil {
 		return
