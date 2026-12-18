@@ -297,11 +297,14 @@ func (st *state) ensureGuardSummaries(fns []*ssa.Function) *guardState {
 		return st.guardSums
 	}
 	gs := &guardState{
-		releases: st.releaseSummaries(fns),
-		before:   map[*ssa.Function]map[ssa.Instruction]lockset{},
-		initOnly: st.initFuncs(fns),
-		visiting: map[*ssa.Function]bool{},
+		before:       map[*ssa.Function]map[ssa.Instruction]lockset{},
+		initOnly:     st.initFuncs(fns),
+		visiting:     map[*ssa.Function]bool{},
+		condLinks:    collectCondLinks(fns),
+		holdsMethods: st.collectHoldsMethods(fns),
 	}
+	gs.releases = st.releaseSummaries(gs, fns)
+	gs.globalIfaceReleases = collectGlobalIfaceReleases(fns, gs.releases)
 	st.acquireSummaries(gs, fns)
 	st.guardSums = gs
 	return gs
@@ -319,8 +322,11 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		}
 	}
 	var acq map[*ssa.Function][]acquire
+	var rel map[*ssa.Function][]release
 	if hasExported && st.hasLockOps(fns) {
-		acq = st.ensureGuardSummaries(fns).acquires
+		gs := st.ensureGuardSummaries(fns)
+		acq = gs.acquires
+		rel = gs.releases
 	}
 	for _, fn := range fns {
 		obj, ok := fn.Object().(*types.Func)
@@ -338,19 +344,25 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.Unknown = true
 			f.Leaks = make([]bool, len(fn.Params))
 			f.Writes = make([]bool, len(fn.Params))
+			f.Reads = make([]bool, len(fn.Params))
 			for i := range f.Leaks {
 				f.Leaks[i] = true
 				f.Writes[i] = true
+				f.Reads[i] = true
 			}
 		} else {
 			f.Leaks = append([]bool(nil), s.leakParam...)
 			f.Spawns = append([]bool(nil), s.spawnParam...)
 			f.Writes = append([]bool(nil), s.writeParam...)
+			f.Reads = append([]bool(nil), s.readParam...)
 			f.Links = append([]Link(nil), s.links...)
 			f.Fresh = s.fresh
 			f.FreshResult = append([]bool(nil), s.freshResult...)
 			if acq != nil {
 				f.Acquires = append([]acquire(nil), acq[fn]...)
+			}
+			if rel != nil {
+				f.Releases = exportReleases(rel[fn])
 			}
 		}
 		st.pass.ExportObjectFact(obj, f)

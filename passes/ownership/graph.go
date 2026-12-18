@@ -32,6 +32,9 @@ const (
 	// evWrite: memory is written through a value of the class (writeOf), here or in a callee. It is
 	// not a leak; summaries read it along the forward pointee chain only (pointsTo).
 	evWrite
+	// evRead: memory is read through a value of the class (load, map lookup/range, copy source,
+	// or a callee that reads it). Like evWrite, it is not a leak and is read along pointsTo only.
+	evRead
 )
 
 type event struct {
@@ -274,6 +277,15 @@ func (g *graph) written(ins ssa.Instruction, v ssa.Value, desc string) {
 	g.add(g.val(v), ev(evWrite, ins, desc))
 }
 
+// read records that ins reads through v. Guarded memory is left out: SAFE009 checks accesses to it
+// directly inside the function.
+func (g *graph) read(ins ssa.Instruction, v ssa.Value, desc string) {
+	if _, guarded := g.st.slotOf(v); guarded {
+		return
+	}
+	g.add(g.val(v), ev(evRead, ins, desc))
+}
+
 // writtenCaptures records a write through every value closure v captured: a function value whose
 // body runs where gosree cannot see it may write all of them.
 func (g *graph) writtenCaptures(ins ssa.Instruction, v ssa.Value, desc string) {
@@ -320,6 +332,9 @@ func (g *graph) instr(ins ssa.Instruction) {
 	case *ssa.SliceToArrayPointer:
 		g.join(ins, ins.X)
 	case *ssa.Range:
+		if _, isMap := ins.X.Type().Underlying().(*types.Map); isMap {
+			g.read(ins, ins.X, "map ranged here")
+		}
 		g.join(ins, ins.X)
 	case *ssa.Extract:
 		if c, ok := ins.Tuple.(*ssa.Call); ok && !c.Common().IsInvoke() && c.Common().StaticCallee() != nil {
@@ -342,6 +357,7 @@ func (g *graph) instr(ins ssa.Instruction) {
 	case *ssa.UnOp:
 		switch ins.Op {
 		case token.MUL:
+			g.read(ins, ins.X, "read here")
 			vn := g.val(ins)
 			if vn == nil {
 				return
@@ -356,6 +372,9 @@ func (g *graph) instr(ins ssa.Instruction) {
 			g.val(ins)
 		}
 	case *ssa.Lookup:
+		if _, isMap := ins.X.Type().Underlying().(*types.Map); isMap {
+			g.read(ins, ins.X, "map read here")
+		}
 		if vn := g.val(ins); vn != nil {
 			if xn := g.val(ins.X); xn != nil {
 				g.union(vn, g.pointee(xn))
@@ -1249,6 +1268,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		wdesc := "passed to interface method " + cc.Method.Name() + ", which may write it"
 		g.add(g.val(cc.Value), ev(evEscape, ins, desc))
 		g.written(ins, cc.Value, wdesc)
+		g.read(ins, cc.Value, wdesc)
 		for i, a := range cc.Args {
 			switch {
 			case !published[i]:
@@ -1260,6 +1280,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			if !hasContract || !rc.suppressWrite {
 				g.written(ins, a, wdesc)
 			}
+			g.read(ins, a, wdesc)
 		}
 		if result != nil && (!hasContract || !rc.freshResult) {
 			g.add(g.val(result), ev(evForeign, ins, "result of interface method "+cc.Method.Name()))
@@ -1281,8 +1302,12 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				if yieldSum.writesFree(j) {
 					g.written(ins, b, "captured by a range-over-func loop body that may write it")
 				}
+				if yieldSum.readsFree(j) {
+					g.read(ins, b, "captured by a range-over-func loop body that may read it")
+				}
 			}
 			g.written(ins, cc.Value, "called dynamically; its captures may be written")
+			g.read(ins, cc.Value, "called dynamically; its captures may be read")
 			return
 		}
 		published, rc, hasContract := g.applyCallContract(ins, cc)
@@ -1301,8 +1326,10 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			if !hasContract || !rc.suppressWrite {
 				g.written(ins, a, "passed to a dynamic function call, which may write it")
 			}
+			g.read(ins, a, "passed to a dynamic function call, which may read it")
 		}
 		g.written(ins, cc.Value, "called dynamically; its captures may be written")
+		g.read(ins, cc.Value, "called dynamically; its captures may be read")
 		if result != nil && (!hasContract || !rc.freshResult) {
 			g.add(g.val(result), ev(evForeign, ins, "result of a dynamic function call"))
 		}
@@ -1367,6 +1394,9 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		if sum.writes(i) && (!hasContract || !rc.suppressWrite) {
 			g.written(ins, a, "passed to "+name+", which may write it"+note)
 		}
+		if sum.reads(i) {
+			g.read(ins, a, "passed to "+name+", which may read it"+note)
+		}
 	}
 	if mc, ok := cc.Value.(*ssa.MakeClosure); ok {
 		// What the closure publishes of what it captured is published here, by this call, and the
@@ -1396,6 +1426,9 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			}
 			if sum.writesFree(j) {
 				g.written(ins, b, "captured by a closure that may write it")
+			}
+			if sum.readsFree(j) {
+				g.read(ins, b, "captured by a closure that may read it")
 			}
 		}
 	}
@@ -1521,18 +1554,25 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 		if name, ok := which(func(s *summary) bool { return s.writes(i) }); ok && (!hasContract || !rc.suppressWrite) {
 			g.written(ins, a, "passed to "+name+", which may write it")
 		}
+		if name, ok := which(func(s *summary) bool { return s.reads(i) }); ok {
+			g.read(ins, a, "passed to "+name+", which may read it")
+		}
 	}
 	for k, t := range targets {
 		if t.mc == nil {
 			continue
 		}
 		writes := false
+		reads := false
 		for j := range t.mc.Bindings {
 			writes = writes || sums[k].writesFree(j)
+			reads = reads || sums[k].readsFree(j)
 		}
 		if writes {
 			g.written(ins, cc.Value, "called dynamically; its captures may be written")
-			break
+		}
+		if reads {
+			g.read(ins, cc.Value, "called dynamically; its captures may be read")
 		}
 	}
 	// The result is fresh when every target's is: a fresh allocation, or memory of the arguments
@@ -1675,11 +1715,20 @@ func (g *graph) builtin(ins ssa.Instruction, b *ssa.Builtin, args []ssa.Value, r
 			g.join(result, a)
 		}
 	case "copy":
+		if len(args) == 2 {
+			g.read(ins, args[1], "copied from here")
+		}
 		// copy moves elements; it only creates aliasing when the elements themselves hold pointers.
 		if len(args) == 2 && !g.st.cls.Shareable(elemType(args[0].Type())) {
 			dn, sn := g.val(args[0]), g.val(args[1])
 			if dn != nil && sn != nil {
 				g.union(g.pointee(dn), g.pointee(sn))
+			}
+		}
+	case "len":
+		if len(args) == 1 {
+			if _, isMap := args[0].Type().Underlying().(*types.Map); isMap {
+				g.read(ins, args[0], "map length read here")
 			}
 		}
 	case "recover":
