@@ -1,0 +1,34 @@
+name: GoSree Leading-Edge CI
+
+on:
+  schedule:
+    - cron: '0 8 * * 1' # Weekly on Monday
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  leading-edge:
+    uses: bharathvbcr/gusset/.github/workflows/reusable-leading-edge.yml@bd71f03d0d458ebd5a9e05aea1b552e9b061c195 # v0.0.4
+    with:
+      rust_manifest_path: rust/Cargo.toml
+      stage_mode: gosree-script
+      gusset_ref: 0ab48cae95fe126b94cc02189b88f47f36da19f1
+      run_rust_tests: true
+      run_gusset_soak: false
+      run_x_tools: true
+      run_cgo_disabled: true
+
+  report:
+    needs: [leading-edge]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    permissions:
+      issues: write
+    uses: bharathvbcr/gusset/.github/workflows/reusable-leading-edge-report.yml@bd71f03d0d458ebd5a9e05aea1b552e9b061c195 # v0.0.4
+    with:
+      issue_title: 'Leading-edge CI breaks GoSree'
+      issue_label: 'toolchain'
+      summary: 'A scheduled or main leading-edge CI lane failed or timed out in GoSree.'
