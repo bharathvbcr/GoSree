@@ -88,6 +88,6 @@ func lookalike() {
 	var g errgroup.Group
 	j := &Job{}
 	g.Go(func() error { j.ID = 2; return nil })
-	_ = g.Wait()
-	j.ID = 1 // HIT(SAFE003)
+	_ = g.Wait() // HIT(SAFE003)
+	j.ID = 1     // HIT(SAFE003)
 }

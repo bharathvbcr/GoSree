@@ -120,10 +120,10 @@ type Box[T any] struct {
 
 func (b *Box[T]) Set(v T) {
 	b.mu.Lock()
-	b.v = v
+	b.v = v // HIT(SAFE002)
 	b.mu.Unlock()
 }
 
 func (b *Box[T]) setUnlocked(v T) {
-	b.v = v // HIT(SAFE009)
+	b.v = v // HIT(SAFE009) HIT(SAFE002)
 }

@@ -372,6 +372,11 @@ func (g *graph) instr(ins ssa.Instruction) {
 		if vn == nil {
 			return
 		}
+		if s, guarded := g.st.slotOf(ins.Addr); guarded && isGuardedGlobalOrField(s) {
+			if g.transferGuardedStore(ins, s) {
+				return
+			}
+		}
 		if an := g.val(ins.Addr); an != nil {
 			g.union(g.pointee(an), vn)
 		} else {
@@ -379,6 +384,14 @@ func (g *graph) instr(ins ssa.Instruction) {
 		}
 	case *ssa.MapUpdate:
 		mn := g.val(ins.Map)
+		if s, guarded := g.st.slotOf(ins.Map); guarded && isGuardedGlobalOrField(s) {
+			for _, x := range []ssa.Value{ins.Key, ins.Value} {
+				if xn := g.val(x); xn != nil {
+					g.transfer(ins, x, "stored into guarded "+s.name())
+				}
+			}
+			return
+		}
 		for _, x := range []ssa.Value{ins.Key, ins.Value} {
 			if xn := g.val(x); xn != nil {
 				if mn != nil {
@@ -423,6 +436,61 @@ func (g *graph) deriveOrForeign(v, x ssa.Value, desc string) {
 		return
 	}
 	g.add(vn, ev(evForeign, v.(ssa.Instruction), desc))
+}
+
+func isGuardedGlobalOrField(s slot) bool {
+	if s.v == nil {
+		return false
+	}
+	return s.v.IsField() || (s.v.Pkg() != nil && s.v.Parent() == s.v.Pkg().Scope())
+}
+
+// transferGuardedStore treats storing a non-shareable value into a //gosree:guarded_by global or
+// struct field as an ownership transfer. Self-reslices and appends to the same guarded slice
+// transfer only newly appended non-shareable elements rather than the container itself.
+func (g *graph) transferGuardedStore(ins *ssa.Store, s slot) bool {
+	if sl, ok := g.st.slotOf(ins.Val); ok && sl.v == s.v {
+		return false
+	}
+	if slc, ok := ins.Val.(*ssa.Slice); ok {
+		if sl, ok := g.st.slotOf(slc.X); ok && sl.v == s.v {
+			return false
+		}
+	}
+	if call, ok := ins.Val.(*ssa.Call); ok {
+		if b, isBuiltin := call.Call.Value.(*ssa.Builtin); isBuiltin && b.Name() == "append" && len(call.Call.Args) == 2 {
+			if sl, ok := g.st.slotOf(call.Call.Args[0]); ok && sl.v == s.v {
+				if g.st.cls.Shareable(elemType(call.Call.Args[0].Type())) {
+					return false
+				}
+				elems := call.Call.Args[1]
+				if slc, ok := elems.(*ssa.Slice); ok {
+					if alloc, ok := slc.X.(*ssa.Alloc); ok && alloc.Referrers() != nil {
+						transferred := false
+						for _, r := range *alloc.Referrers() {
+							if ia, ok := r.(*ssa.IndexAddr); ok && ia.Referrers() != nil {
+								for _, u := range *ia.Referrers() {
+									if st, ok := u.(*ssa.Store); ok && st.Addr == ia && g.val(st.Val) != nil {
+										g.transfer(ins, st.Val, "stored into guarded "+s.name())
+										transferred = true
+									}
+								}
+							}
+						}
+						if transferred {
+							return true
+						}
+					}
+				}
+				if g.val(elems) != nil {
+					g.transfer(ins, elems, "stored into guarded "+s.name())
+				}
+				return true
+			}
+		}
+	}
+	g.transfer(ins, ins.Val, "stored into guarded "+s.name())
+	return true
 }
 
 func (g *graph) transferWithCase(ins ssa.Instruction, cb *ssa.BasicBlock, v ssa.Value, opPos token.Pos, index int, what string) {
@@ -1357,6 +1425,9 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			}
 			g.transferWithOp(ins, a, token.NoPos, i, what)
 			g.writtenCaptures(ins, a, "captured by a callback started by "+name+", which may write it")
+		case sum.moves(i):
+			g.transferWithOp(ins, a, token.NoPos, i, "moved by "+name)
+			g.writtenCaptures(ins, a, "captured by a closure moved by "+name+", which may write it")
 		case sum.leaks(i):
 			e := ev(evEscape, ins, "passed to "+name+", which may retain or share it"+note)
 			if !sum.leaksBesidesContract(i) {
@@ -1515,6 +1586,9 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 			}
 			g.transferWithOp(ins, a, token.NoPos, i, what)
 			g.writtenCaptures(ins, a, "captured by a callback started by "+name+", which may write it")
+		} else if name, ok := which(func(s *summary) bool { return s.moves(i) }); ok {
+			g.transferWithOp(ins, a, token.NoPos, i, "moved by "+name)
+			g.writtenCaptures(ins, a, "captured by a closure moved by "+name+", which may write it")
 		} else if name, ok := which(func(s *summary) bool { return s.leaks(i) }); ok {
 			g.add(an, g.forwardedEscape(ins, cc, i, a, "passed to "+name+", which may retain or share it"))
 		}

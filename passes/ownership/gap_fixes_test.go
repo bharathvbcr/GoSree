@@ -393,6 +393,7 @@ func TestFuncFactGobRoundTrip(t *testing.T) {
 		Leaks:       []bool{true, false, false, true, false, false, false, false, true},
 		Iso:         []bool{false, true},
 		Spawns:      []bool{false, false, true},
+		Moves:       []bool{true, false, true},
 		Fresh:       true,
 		FreshResult: []bool{true, false},
 		Writes:      []bool{true, false, true},
@@ -409,6 +410,7 @@ func TestFuncFactGobRoundTrip(t *testing.T) {
 	}
 	if dec.Fresh != orig.Fresh || dec.Unknown != orig.Unknown ||
 		len(dec.Leaks) != len(orig.Leaks) || dec.Leaks[8] != true ||
+		len(dec.Moves) != len(orig.Moves) || !dec.Moves[0] || dec.Moves[1] || !dec.Moves[2] ||
 		len(dec.Links) != 1 || dec.Links[0] != orig.Links[0] {
 		t.Fatalf("GobDecode mismatch: got %+v, want %+v", dec, orig)
 	}

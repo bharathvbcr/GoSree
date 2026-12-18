@@ -164,11 +164,11 @@ func execStdout() error {
 	var buf bytes.Buffer
 	cmd := exec.Command("true")
 	cmd.Stdout = &buf
-	if err := cmd.Start(); err != nil {
+	if err := cmd.Start(); err != nil { // HIT(SAFE002) HIT(SAFE003)
 		return err
 	}
-	buf.WriteString("x") // MISS(SAFE003): Start handed buf to a copying goroutine that writes it until Wait
-	return cmd.Wait()
+	buf.WriteString("x") // HIT(SAFE003): Start handed buf to a copying goroutine that writes it until Wait
+	return cmd.Wait()    // HIT(SAFE003)
 }
 
 // FP checks: synchronous callbacks must stay clean.

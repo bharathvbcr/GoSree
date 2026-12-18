@@ -21,9 +21,9 @@ func (s *Stats) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 func main() {
 	mux := http.NewServeMux()
 	mux.Handle("/api/", http.StripPrefix("/api", &Stats{}))
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	url := srv.URL + "/api/x"
+	srv := httptest.NewServer(mux) // FP(SAFE004): httptest.NewServer starts a server goroutine
+	defer srv.Close()              // FP(SAFE002) FP(SAFE003) FP(SAFE004): httptest.Server moves receiver across Start/Close
+	url := srv.URL + "/api/x"      // FP(SAFE003): read after deferred Close move
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Add(1)

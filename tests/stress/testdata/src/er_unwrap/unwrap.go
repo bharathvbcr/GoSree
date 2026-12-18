@@ -10,7 +10,7 @@ import (
 
 type Item struct{ Value int }
 
-var errNotFound = errors.New("not found")
+var errNotFound = errors.New("not found") // FP(SAFE006): error is no longer shareable by assumption and errors.Is summary is conservative
 
 func fetchItem(k string) (*Item, error) {
 	if k == "" {

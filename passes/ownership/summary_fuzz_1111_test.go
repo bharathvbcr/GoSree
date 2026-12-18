@@ -5,9 +5,9 @@ import (
 	"testing"
 )
 
-// factPrefix is a FuncFact payload up to and including the empty links count: flags, five empty
+// factPrefix is a FuncFact payload up to and including the empty links count: flags, six empty
 // bool slices, and zero links.
-var factPrefix = []byte{0, 0, 0, 0, 0, 0, 0}
+var factPrefix = []byte{0, 0, 0, 0, 0, 0, 0, 0}
 
 func decodeFact(data []byte) (*FuncFact, error) {
 	f := &FuncFact{}
@@ -23,7 +23,7 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		// A step length one past what is left.
 		"steps length past the end": append(append([]byte{}, factPrefix...), 1, 0, 0, 5, 'a', 'b', 'c', 'd', 0),
 		// A million links claimed by a payload with none.
-		"links count past the data": append([]byte{0, 0, 0, 0, 0, 0}, 0x80, 0x80, 0x40),
+		"links count past the data": append([]byte{0, 0, 0, 0, 0, 0, 0}, 0x80, 0x80, 0x40),
 		// A million acquires claimed by a payload with none.
 		"acquires count past the data": append(append([]byte{}, factPrefix...), 0x80, 0x80, 0x40),
 		"empty":                        {},
@@ -46,7 +46,7 @@ func FuzzFuncFactDecode(f *testing.F) {
 		{Fresh: true, Unknown: true, Leaks: []bool{true, false, true}, Writes: []bool{true}},
 		{
 			Leaks: []bool{true, false, false, true, false, false, false, false, true}, Iso: []bool{false, true},
-			Spawns: []bool{false, false, true}, FreshResult: []bool{true, false}, Writes: []bool{true, false, true},
+			Spawns: []bool{false, false, true}, Moves: []bool{true, false, true}, FreshResult: []bool{true, false}, Writes: []bool{true, false, true},
 			Links:    []Link{{A: 0, DepthA: 1, B: 2, DepthB: 0}, {A: -1, DepthA: 3, B: 4, DepthB: 5}},
 			Acquires: []acquire{{Param: 0, Free: -1, Steps: ".mu", Mode: lockWrite}, {Param: -1, Free: 2, Mode: lockRead}},
 		},

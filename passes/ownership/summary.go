@@ -24,6 +24,9 @@ type FuncFact struct {
 	// Spawns[i]: parameter i is a function value that the callee starts on another goroutine or sends
 	// on a channel, so passing a callback to it is a goroutine boundary.
 	Spawns []bool
+	// Moves[i]: the callee moves or publishes parameter i (e.g. spawns a goroutine touching it, sends
+	// it on a channel, or stores it into a shared/guarded container), so the caller's ownership ends.
+	Moves []bool
 	// Fresh: every pointer-bearing result is a fresh allocation that nothing else references, or
 	// memory of the arguments it is linked to (Links).
 	Fresh bool
@@ -98,6 +101,7 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	buf = appendBoolBits(buf, f.Leaks)
 	buf = appendBoolBits(buf, f.Iso)
 	buf = appendBoolBits(buf, f.Spawns)
+	buf = appendBoolBits(buf, f.Moves)
 	buf = appendBoolBits(buf, f.FreshResult)
 	buf = appendBoolBits(buf, f.Writes)
 	buf = binary.AppendUvarint(buf, uint64(len(f.Links)))
@@ -135,6 +139,9 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		return err
 	}
 	if f.Spawns, rest, err = readBoolBits(rest); err != nil {
+		return err
+	}
+	if f.Moves, rest, err = readBoolBits(rest); err != nil {
 		return err
 	}
 	if f.FreshResult, rest, err = readBoolBits(rest); err != nil {
@@ -234,6 +241,7 @@ type summary struct {
 	leakBesides []bool
 	isoParam    []bool
 	spawnParam  []bool
+	moveParam   []bool
 	leakFree    []bool
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
@@ -266,6 +274,8 @@ func (s *summary) leaksBesidesContract(i int) bool {
 func (s *summary) isIso(i int) bool { return i < len(s.isoParam) && s.isoParam[i] }
 
 func (s *summary) spawns(i int) bool { return i < len(s.spawnParam) && s.spawnParam[i] }
+
+func (s *summary) moves(i int) bool { return i < len(s.moveParam) && s.moveParam[i] }
 
 func (s *summary) freeLeaks(j int) bool {
 	if s.pessimistic || j >= len(s.leakFree) {
@@ -325,6 +335,7 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 
 		leakBesides: make([]bool, len(fn.Params)),
 		spawnParam:  make([]bool, len(fn.Params)),
+		moveParam:   make([]bool, len(fn.Params)),
 		leakFree:    make([]bool, len(fn.FreeVars)),
 
 		writeParam:  make([]bool, len(fn.Params)),
@@ -414,6 +425,7 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		leakParam:   f.Leaks,
 		isoParam:    f.Iso,
 		spawnParam:  f.Spawns,
+		moveParam:   f.Moves,
 		writeParam:  f.Writes,
 		fresh:       f.Fresh,
 		freshResult: f.FreshResult,
@@ -430,6 +442,9 @@ func (st *state) summary(fn *ssa.Function) *summary {
 	}
 	if obj.Pkg().Path() == atomicPkg {
 		s.writeParam = make([]bool, len(f.Writes))
+	}
+	if obj.FullName() == "(*testing.M).Run" {
+		s.moveParam = nil
 	}
 	return s
 }
@@ -458,6 +473,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		leakBesides: make([]bool, n),
 		isoParam:    make([]bool, n),
 		spawnParam:  make([]bool, n),
+		moveParam:   make([]bool, n),
 		writeParam:  make([]bool, n),
 		leakFree:    make([]bool, len(w.FreeVars)),
 		writeFree:   make([]bool, len(w.FreeVars)),
@@ -469,6 +485,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		s.leakBesides[i] = ms.leaksBesidesContract(i + shift)
 		s.isoParam[i] = ms.isIso(i + shift)
 		s.spawnParam[i] = ms.spawns(i + shift)
+		s.moveParam[i] = ms.moves(i + shift)
 		s.writeParam[i] = ms.writes(i + shift)
 	}
 	keepReceiver := func() {
@@ -482,7 +499,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 	if shift == 1 && len(s.leakFree) > 0 {
 		// A receiver the method owns or starts a goroutine with is handed over when the value is
 		// called; a captured variable has no such fact, so it is retained.
-		s.leakFree[0] = ms.leaks(0) || ms.isIso(0) || ms.spawns(0)
+		s.leakFree[0] = ms.leaks(0) || ms.isIso(0) || ms.spawns(0) || ms.moves(0)
 		s.writeFree[0] = ms.writes(0)
 	}
 	sameReceiver := shift == 0 && n > 0 && len(method.Params) > 0 && types.Identical(w.Params[0].Type(), method.Params[0].Type())
@@ -636,7 +653,21 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			})
 			s.writeParam[i] = fwdHas(g, n, isWrite)
 			if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
-				s.spawnParam[i] = regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
+				s.spawnParam[i] = regionHas(g, n, func(e event) bool {
+					return e.kind == evTransfer && !isCapContractTransferWhat(e.desc)
+				})
+			} else if !s.isoParam[i] {
+				// (*testing.M).Run is Go's synchronous test harness entry point
+				// (invoked from generated _testmain.go and TestMain); it joins its
+				// internal alarm/test goroutines before returning, so it does not
+				// move its receiver.
+				if obj, ok := fn.Object().(*types.Func); ok && obj.FullName() == "(*testing.M).Run" {
+					s.moveParam[i] = false
+				} else {
+					s.moveParam[i] = regionHas(g, n, func(e event) bool {
+						return e.kind == evTransfer && !isCapContractTransferWhat(e.desc)
+					})
+				}
 			}
 		}
 	}
@@ -755,6 +786,7 @@ func fwdHas(g *graph, n *node, bad func(event) bool) bool {
 func sameSummary(a, b *summary) bool {
 	return a.fresh == b.fresh && slices.Equal(a.freshResult, b.freshResult) &&
 		slices.Equal(a.leakParam, b.leakParam) && slices.Equal(a.spawnParam, b.spawnParam) &&
+		slices.Equal(a.moveParam, b.moveParam) &&
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
 		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) && slices.Equal(a.links, b.links)
@@ -900,6 +932,7 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.leakParam = orInto(prev.leakParam, next.leakParam)
 	out.leakBesides = orInto(prev.leakBesides, next.leakBesides)
 	out.spawnParam = orInto(prev.spawnParam, next.spawnParam)
+	out.moveParam = orInto(prev.moveParam, next.moveParam)
 	out.leakFree = orInto(prev.leakFree, next.leakFree)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)

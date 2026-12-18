@@ -19,9 +19,9 @@ func execStdout() int {
 	var buf bytes.Buffer
 	cmd := exec.Command("echo", "hi")
 	cmd.Stdout = &buf
-	_ = cmd.Start()
-	n := buf.Len() // MISS(SAFE003): Start moved &buf to the goroutine that copies the child's stdout into it
-	_ = cmd.Wait()
+	_ = cmd.Start() // HIT(SAFE002) HIT(SAFE004)
+	n := buf.Len()  // HIT(SAFE003): Start moved &buf to the goroutine that copies the child's stdout into it
+	_ = cmd.Wait()  // HIT(SAFE003)
 	return n
 }
 
@@ -30,9 +30,9 @@ func execStdin() {
 	in := strings.NewReader("hi")
 	cmd := exec.Command("cat")
 	cmd.Stdin = in
-	_ = cmd.Start()
-	_, _ = in.ReadByte() // MISS(SAFE003): Start moved in to the goroutine that copies it to the child's stdin
-	_ = cmd.Wait()
+	_ = cmd.Start()        // HIT(SAFE002)
+	_, _ = in.ReadByte()   // HIT(SAFE003): Start moved in to the goroutine that copies it to the child's stdin
+	_ = cmd.Wait()         // HIT(SAFE003)
 }
 
 // control: a spawner in the table moves its callback, and a use after it is reported.

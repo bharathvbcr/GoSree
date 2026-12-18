@@ -345,6 +345,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		} else {
 			f.Leaks = append([]bool(nil), s.leakParam...)
 			f.Spawns = append([]bool(nil), s.spawnParam...)
+			f.Moves = append([]bool(nil), s.moveParam...)
 			f.Writes = append([]bool(nil), s.writeParam...)
 			f.Links = append([]Link(nil), s.links...)
 			f.Fresh = s.fresh

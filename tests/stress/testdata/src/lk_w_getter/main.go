@@ -120,9 +120,9 @@ func main() {
 	mux.HandleFunc("/fresh", (&handler{gw: dep.New()}).viaFresh)
 	mux.HandleFunc("/box", (&handler{gw: dep.New()}).viaBox)
 	mux.HandleFunc("/box-contents", (&handler{gw: dep.New()}).viaBoxContents)
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	url := srv.URL + "/locked"
+	srv := httptest.NewServer(mux) // FP(SAFE004): httptest.NewServer starts a server goroutine
+	defer srv.Close()              // FP(SAFE002) FP(SAFE003) FP(SAFE004): httptest.Server moves receiver across Start/Close
+	url := srv.URL + "/locked"     // FP(SAFE003): read after deferred Close move
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Add(1)

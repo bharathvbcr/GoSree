@@ -45,7 +45,7 @@ func viaCancelFunc() {
 	n := 0
 	f := context.CancelFunc(func() { n++ })
 	go run(f)
-	n = 5 // MISS(SAFE003): any func() converts to context.CancelFunc, an override, so a closure over n crosses as shareable. Witness sp_w_cancelfunc
+	n = 5 // HIT(SAFE003): context.CancelFunc is not shareable by assumption, so the closure over n moves n. Witness sp_w_cancelfunc
 }
 
 func run(f context.CancelFunc) { f() }
