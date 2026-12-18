@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"sort"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -161,6 +162,11 @@ type borrowChecker struct {
 	reports               map[reportKey]bool
 	deferred              map[*types.Var]bool
 	registeredBorrowExprs map[*ast.UnaryExpr]bool
+	// Pre-indexed instructions for O(log V) findInstructionAtOrAfter lookups.
+	posIndexBuilt bool
+	instrByPos    []ssa.Instruction
+	lineFirst     map[int]ssa.Instruction
+	sortedLines   []int
 }
 
 // CheckBorrows performs local SSA borrow checking and NLL conflict analysis for all functions in the package.
@@ -699,37 +705,50 @@ func (bc *borrowChecker) resolveOwner(rhs ast.Expr) (string, *types.Var, ssa.Val
 	return "x", nil, nil
 }
 
-func (bc *borrowChecker) findInstructionAtOrAfter(pos token.Pos) ssa.Instruction {
-	line := bc.pass.Fset.Position(pos).Line
-	var bestAtOrAfter ssa.Instruction
-	var bestSameLine ssa.Instruction
-	var bestAfterLine ssa.Instruction
-
+func (bc *borrowChecker) buildPosIndex() {
+	if bc.posIndexBuilt {
+		return
+	}
+	bc.posIndexBuilt = true
+	bc.lineFirst = make(map[int]ssa.Instruction)
 	for _, b := range bc.fn.Blocks {
 		for _, ins := range b.Instrs {
 			insPos := ins.Pos()
-			if insPos.IsValid() && insPos >= pos {
-				if bestAtOrAfter == nil || insPos < bestAtOrAfter.Pos() {
-					bestAtOrAfter = ins
-				}
+			if insPos.IsValid() {
+				bc.instrByPos = append(bc.instrByPos, ins)
 			}
 			insLine := bc.pass.Fset.Position(insPos).Line
-			if insLine == line && bestSameLine == nil {
-				bestSameLine = ins
-			}
-			if insLine > line && (bestAfterLine == nil || insLine < bc.pass.Fset.Position(bestAfterLine.Pos()).Line) {
-				bestAfterLine = ins
+			if _, exists := bc.lineFirst[insLine]; !exists {
+				bc.lineFirst[insLine] = ins
+				bc.sortedLines = append(bc.sortedLines, insLine)
 			}
 		}
 	}
-	if bestAtOrAfter != nil {
-		return bestAtOrAfter
+	sort.SliceStable(bc.instrByPos, func(i, j int) bool {
+		return bc.instrByPos[i].Pos() < bc.instrByPos[j].Pos()
+	})
+	sort.Ints(bc.sortedLines)
+}
+
+func (bc *borrowChecker) findInstructionAtOrAfter(pos token.Pos) ssa.Instruction {
+	bc.buildPosIndex()
+	if pos.IsValid() && len(bc.instrByPos) > 0 {
+		idx := sort.Search(len(bc.instrByPos), func(i int) bool {
+			return bc.instrByPos[i].Pos() >= pos
+		})
+		if idx < len(bc.instrByPos) {
+			return bc.instrByPos[idx]
+		}
 	}
-	if bestSameLine != nil {
-		return bestSameLine
+	line := bc.pass.Fset.Position(pos).Line
+	if ins, ok := bc.lineFirst[line]; ok {
+		return ins
 	}
-	if bestAfterLine != nil {
-		return bestAfterLine
+	idx := sort.Search(len(bc.sortedLines), func(i int) bool {
+		return bc.sortedLines[i] > line
+	})
+	if idx < len(bc.sortedLines) {
+		return bc.lineFirst[bc.sortedLines[idx]]
 	}
 	if len(bc.fn.Blocks) > 0 && len(bc.fn.Blocks[0].Instrs) > 0 {
 		return bc.fn.Blocks[0].Instrs[0]

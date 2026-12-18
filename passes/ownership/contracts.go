@@ -533,6 +533,42 @@ type contractIndex struct {
 	// methodsNamed lists this package's methods that have a body, by name: the methods an
 	// interface call may reach whose facts this index holds (capMethodFor).
 	methodsNamed map[string][]*ssa.Function
+
+	// addrUses caches usesOfAddress(addr) for SSA values in this package so repeated origin
+	// traces do not re-walk the same allocation's referrers O(N) times.
+	addrUses map[ssa.Value]cellUses
+
+	// wholeStoreLeaves and fieldStoreLeaves cache deduplicated leaves of non-allocation-specific
+	// stores (where !iv.atKnown) keyed by (typ, field, depth) so N open structs x N stores
+	// evaluates in O(N) rather than O(N^2).
+	wholeStoreLeaves map[wholeStoreCacheKey]wholeStoreCacheEntry
+	fieldStoreLeaves map[wholeStoreCacheKey]wholeStoreCacheEntry
+}
+
+type wholeStoreCacheKey struct {
+	typ   string
+	field int
+	depth int
+}
+
+type wholeStoreCacheEntry struct {
+	leaves []leafValue
+	cut    bool
+}
+
+func (ci *contractIndex) usesOfAddress(addr ssa.Value) cellUses {
+	if ci == nil {
+		return usesOfAddress(addr)
+	}
+	if ci.addrUses == nil {
+		ci.addrUses = map[ssa.Value]cellUses{}
+	}
+	if u, ok := ci.addrUses[addr]; ok {
+		return u
+	}
+	u := usesOfAddress(addr)
+	ci.addrUses[addr] = u
+	return u
 }
 
 // fieldStores returns every value stored into the given field of the struct type with key typ, and

@@ -28,7 +28,8 @@ type trace struct {
 	// byType holds the fields whose stores anywhere in the package have been read on this walk
 	// for a pointer that led nowhere (fieldBehind), with the depth they were read at. Each
 	// stored value is marked as visited when it is read, so a second reading finds nothing.
-	byType map[structFieldKey]int
+	byType     map[structFieldKey]int
+	inSubTrace bool
 }
 
 // firstOrShallower reports whether a reading that is made once on a walk is to be made at this
@@ -488,7 +489,7 @@ func (t *trace) fieldOfBase(lf leafValue, field int, depth int) ([]leafValue, bo
 		if base.Referrers() == nil {
 			return nil, true
 		}
-		uses := usesOfCell(base)
+		uses := t.q.contracts.usesOfAddress(base)
 		var out []leafValue
 		incomplete := uses.open
 		fieldOpen := false
@@ -509,7 +510,7 @@ func (t *trace) fieldOfBase(lf leafValue, field int, depth int) ([]leafValue, bo
 			}
 			// The field is memory of its own, with its own addresses: this one, and the parameter
 			// of a function it is passed to.
-			fu := usesOfAddress(fa)
+			fu := t.q.contracts.usesOfAddress(fa)
 			if fu.open || len(fu.fields)+len(fu.elems)+len(fu.slices) > 0 {
 				incomplete = true // handed on, or a part of the field is written on its own
 			}
@@ -530,20 +531,123 @@ func (t *trace) fieldOfBase(lf leafValue, field int, depth int) ([]leafValue, bo
 			// of this struct type stand in for them, and this field of each struct value it stores
 			// whole. A store made to another allocation is not one of them: that is other memory.
 			if keyStr, ok := derefStructTypeKey(base.Type()); ok {
-				for _, iv := range t.q.contracts.fieldStores(keyStr, field) {
-					if iv.otherMemory(base) {
-						continue
+				ci := t.q.contracts
+				fs := ci.fieldStores(keyStr, field)
+				if len(fs) > 0 {
+					if !t.inSubTrace {
+						ck := wholeStoreCacheKey{typ: keyStr, field: field, depth: depth}
+						if ci.fieldStoreLeaves == nil {
+							ci.fieldStoreLeaves = map[wholeStoreCacheKey]wholeStoreCacheEntry{}
+						}
+						if entry, ok := ci.fieldStoreLeaves[ck]; ok {
+							if entry.cut {
+								t.q.cut = true
+							}
+							out = append(out, entry.leaves...)
+						} else {
+							var sharedLeaves []leafValue
+							seenLeaf := map[leafValue]bool{}
+							subQ := t.q.state.ask()
+							subT := &trace{q: subQ, seen: map[valVisitKey]bool{}, inSubTrace: true}
+							for _, iv := range fs {
+								if iv.atKnown {
+									continue
+								}
+								sub, inc := subT.follow(iv.fn, iv.v, ask{kind: askValue}, depth+1)
+								if inc {
+									incomplete = true
+								}
+								for _, lv := range sub {
+									if !seenLeaf[lv] {
+										seenLeaf[lv] = true
+										sharedLeaves = append(sharedLeaves, lv)
+									}
+								}
+							}
+							ci.fieldStoreLeaves[ck] = wholeStoreCacheEntry{leaves: sharedLeaves, cut: subQ.cut}
+							if subQ.cut {
+								t.q.cut = true
+							}
+							out = append(out, sharedLeaves...)
+						}
+					} else {
+						for _, iv := range fs {
+							if iv.atKnown {
+								continue
+							}
+							sub, inc := t.follow(iv.fn, iv.v, ask{kind: askValue}, depth+1)
+							if inc {
+								incomplete = true
+							}
+							out = append(out, sub...)
+						}
 					}
-					sub, _ := t.follow(iv.fn, iv.v, ask{kind: askValue}, depth+1)
-					out = append(out, sub...)
-				}
-				if firstOrShallower(&t.copied, fieldOfAlloc{base, field}, depth) {
-					for _, iv := range t.q.contracts.wholeStores(keyStr) {
-						if iv.otherMemory(base) {
+					for _, iv := range fs {
+						if !iv.atKnown || iv.otherMemory(base) {
 							continue
 						}
-						sub, _ := t.follow(iv.fn, iv.v, ask{kind: askField, field: field}, depth+1)
+						sub, _ := t.follow(iv.fn, iv.v, ask{kind: askValue}, depth+1)
 						out = append(out, sub...)
+					}
+				}
+				if firstOrShallower(&t.copied, fieldOfAlloc{base, field}, depth) {
+					ws := ci.wholeStores(keyStr)
+					if len(ws) > 0 {
+						if !t.inSubTrace {
+							ck := wholeStoreCacheKey{typ: keyStr, field: field, depth: depth}
+							if ci.wholeStoreLeaves == nil {
+								ci.wholeStoreLeaves = map[wholeStoreCacheKey]wholeStoreCacheEntry{}
+							}
+							if entry, ok := ci.wholeStoreLeaves[ck]; ok {
+								if entry.cut {
+									t.q.cut = true
+								}
+								out = append(out, entry.leaves...)
+							} else {
+								var sharedLeaves []leafValue
+								seenLeaf := map[leafValue]bool{}
+								subQ := t.q.state.ask()
+								subT := &trace{q: subQ, seen: map[valVisitKey]bool{}, inSubTrace: true}
+								for _, iv := range ws {
+									if iv.atKnown {
+										continue
+									}
+									sub, inc := subT.follow(iv.fn, iv.v, ask{kind: askField, field: field}, depth+1)
+									if inc {
+										incomplete = true
+									}
+									for _, lv := range sub {
+										if !seenLeaf[lv] {
+											seenLeaf[lv] = true
+											sharedLeaves = append(sharedLeaves, lv)
+										}
+									}
+								}
+								ci.wholeStoreLeaves[ck] = wholeStoreCacheEntry{leaves: sharedLeaves, cut: subQ.cut}
+								if subQ.cut {
+									t.q.cut = true
+								}
+								out = append(out, sharedLeaves...)
+							}
+						} else {
+							for _, iv := range ws {
+								if iv.atKnown {
+									continue
+								}
+								sub, inc := t.follow(iv.fn, iv.v, ask{kind: askField, field: field}, depth+1)
+								if inc {
+									incomplete = true
+								}
+								out = append(out, sub...)
+							}
+						}
+						for _, iv := range ws {
+							if !iv.atKnown || iv.otherMemory(base) {
+								continue
+							}
+							sub, _ := t.follow(iv.fn, iv.v, ask{kind: askField, field: field}, depth+1)
+							out = append(out, sub...)
+						}
 					}
 				}
 			}

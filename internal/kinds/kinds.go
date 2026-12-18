@@ -76,12 +76,27 @@ func init() {
 type Classifier struct {
 	// IsImm reports whether a named type is a verified //gosree:imm type.
 	IsImm func(*types.TypeName) bool
-	memo  map[types.Type]bool
+	// IsFrozen reports whether a named type is a verified frozen val type.
+	IsFrozen func(*types.TypeName) bool
+	memo     map[types.Type]bool
 }
 
 // NewClassifier returns a Classifier that consults isImm for //gosree:imm types.
 func NewClassifier(isImm func(*types.TypeName) bool) *Classifier {
 	return &Classifier{IsImm: isImm, memo: map[types.Type]bool{}}
+}
+
+// ShareableVal reports whether a value of type t with optional frozen val capability can be safely
+// shared across goroutines. A value proven deeply frozen (val) satisfies Shareable even if its
+// static type holds exported fields, maps, or slices, provided it is not unsafe.Pointer.
+func (c *Classifier) ShareableVal(t types.Type, frozen bool) bool {
+	if frozen {
+		if b, ok := types.Unalias(t).Underlying().(*types.Basic); ok && b.Kind() == types.UnsafePointer {
+			return false
+		}
+		return true
+	}
+	return c.Shareable(t)
 }
 
 // QualifiedName returns "pkgpath.Name" for a named type, or "" for other types.
@@ -156,5 +171,9 @@ func (c *Classifier) shareable(t types.Type) bool {
 
 func (c *Classifier) imm(t types.Type) bool {
 	n, ok := types.Unalias(t).(*types.Named)
-	return ok && c.IsImm != nil && c.IsImm(n.Origin().Obj())
+	if !ok {
+		return false
+	}
+	obj := n.Origin().Obj()
+	return (c.IsImm != nil && c.IsImm(obj)) || (c.IsFrozen != nil && c.IsFrozen(obj))
 }
