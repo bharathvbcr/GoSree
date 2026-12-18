@@ -462,11 +462,14 @@ func (st *state) structGuardedSlots(t types.Type, base ssa.Value) []slot {
 	}
 	bp, hasBP := pathOf(base)
 	var out []slot
-	var visit func(stType *types.Struct, prefix string, depth int)
-	visit = func(stType *types.Struct, prefix string, depth int) {
-		if depth > 8 {
+	visiting := map[*types.Struct]bool{}
+	var visit func(stType *types.Struct, prefix string)
+	visit = func(stType *types.Struct, prefix string) {
+		if visiting[stType] {
 			return
 		}
+		visiting[stType] = true
+		defer delete(visiting, stType)
 		for i := range stType.NumFields() {
 			f := stType.Field(i).Origin()
 			if mu := st.ix.Guarded[f]; mu != nil {
@@ -486,11 +489,11 @@ func (st *state) structGuardedSlots(t types.Type, base ssa.Value) []slot {
 				out = append(out, sl)
 			}
 			if sub, ok := stType.Field(i).Type().Underlying().(*types.Struct); ok {
-				visit(sub, prefix+"."+strconv.Itoa(i), depth+1)
+				visit(sub, prefix+"."+strconv.Itoa(i))
 			}
 		}
 	}
-	visit(s, "", 0)
+	visit(s, "")
 	return out
 }
 
@@ -924,13 +927,18 @@ func collectGlobalIfaceReleases(fns []*ssa.Function, rels map[*ssa.Function][]re
 // Next, Range, FieldAddr, UnOp(MUL), Phi, Slice, conversions) to find any parameter, free variable,
 // or global root whose container elements reach v.
 func containerRoots(fn *ssa.Function, v ssa.Value) []release {
-	const maxSteps = 64
+	const maxContainerRootSteps = 64
 	seen := map[ssa.Value]bool{}
 	var out []release
 	steps := 0
+	cut := false
 	var walk func(v ssa.Value)
 	walk = func(v ssa.Value) {
-		if v == nil || seen[v] || steps >= maxSteps {
+		if v == nil || seen[v] {
+			return
+		}
+		if steps >= maxContainerRootSteps {
+			cut = true
 			return
 		}
 		seen[v] = true
@@ -991,6 +999,14 @@ func containerRoots(fn *ssa.Function, v ssa.Value) []release {
 		}
 	}
 	walk(v)
+	if cut {
+		for i := range fn.Params {
+			out = append(out, release{param: i, free: -1, prefix: true})
+		}
+		for i := range fn.FreeVars {
+			out = append(out, release{param: -1, free: i, prefix: true})
+		}
+	}
 	return out
 }
 
