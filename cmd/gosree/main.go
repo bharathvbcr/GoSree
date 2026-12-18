@@ -67,6 +67,10 @@ func main() {
 			}
 		}
 		if !unitcheckerMode(p.args) && p.goflags != "" {
+			if strings.ContainsAny(p.goflags, "\n\r") {
+				fmt.Fprintln(os.Stderr, usage(fmt.Errorf("invalid GOFLAGS value")))
+				os.Exit(exitUsage)
+			}
 			os.Setenv("GOFLAGS", strings.TrimSpace(os.Getenv("GOFLAGS")+p.goflags))
 		}
 		if !unitcheckerMode(p.args) {
