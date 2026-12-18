@@ -6,6 +6,14 @@
 //! the intentional panic self-test opcode (`OPCODE_SELF_TEST_PANIC`) so Go can
 //! prove the `catch_unwind` panic firewall against this archive.
 
+// Gusset R2: Enforce panic = "unwind" at compile time inside the umbrella crate.
+// Cargo omits profile-level panic overrides (e.g. CARGO_PROFILE_RELEASE_PANIC=abort)
+// from CARGO_CFG_PANIC in build.rs, and GoSree may pin an older Gusset commit.
+#[cfg(not(panic = "unwind"))]
+compile_error!(
+    "gosree-gusset-engine requires panic = 'unwind'; building without stack unwinding disables the Gusset panic firewall (R2)."
+);
+
 use std::sync::OnceLock;
 
 use gusset_core::{register_engine, set_engine_handler, Counting, JobContext};
