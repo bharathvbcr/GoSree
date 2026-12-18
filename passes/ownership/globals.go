@@ -9,6 +9,8 @@ import (
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/ssawalk"
 )
 
 // checkGlobals reports SAFE006 at the declaration of every package variable of this package that is
@@ -365,25 +367,11 @@ func rootsAtParam(v ssa.Value, fn *ssa.Function) bool {
 				return true
 			}
 		}
-		switch x := v.(type) {
-		case *ssa.UnOp:
-			if x.Op != token.MUL {
-				return false
-			}
-			v = x.X
-		case *ssa.FieldAddr:
-			v = x.X
-		case *ssa.IndexAddr:
-			v = x.X
-		case *ssa.Slice:
-			v = x.X
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.Convert:
-			v = x.X
-		default:
+		next, ok := ssawalk.Step(v, ssawalk.AddrChain|ssawalk.Deref)
+		if !ok {
 			return false
 		}
+		v = next
 	}
 }
 
@@ -435,37 +423,14 @@ func (st *state) directInitOnlyGlobal(v ssa.Value) bool {
 		if v == nil {
 			return false
 		}
-		switch x := v.(type) {
-		case *ssa.Global:
-			return st.isInitOnlyImmutableGlobal(x)
-		case *ssa.UnOp:
-			if x.Op != token.MUL {
-				return false
-			}
-			v = x.X
-		case *ssa.FieldAddr:
-			v = x.X
-		case *ssa.IndexAddr:
-			v = x.X
-		case *ssa.Field:
-			v = x.X
-		case *ssa.Index:
-			v = x.X
-		case *ssa.Slice:
-			v = x.X
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.Convert:
-			v = x.X
-		case *ssa.MakeInterface:
-			v = x.X
-		case *ssa.ChangeInterface:
-			v = x.X
-		case *ssa.TypeAssert:
-			v = x.X
-		default:
+		if g, ok := v.(*ssa.Global); ok {
+			return st.isInitOnlyImmutableGlobal(g)
+		}
+		next, ok := ssawalk.Step(v, ssawalk.All)
+		if !ok {
 			return false
 		}
+		v = next
 	}
 }
 
@@ -644,26 +609,6 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 		switch x := v.(type) {
 		case *ssa.Global:
 			return x, true
-		case *ssa.FieldAddr:
-			v = x.X
-		case *ssa.IndexAddr:
-			v = x.X
-		case *ssa.Field:
-			v = x.X
-		case *ssa.Index:
-			v = x.X
-		case *ssa.Slice:
-			v = x.X
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.Convert:
-			v = x.X
-		case *ssa.MakeInterface:
-			v = x.X
-		case *ssa.ChangeInterface:
-			v = x.X
-		case *ssa.TypeAssert:
-			v = x.X
 		case *ssa.Phi:
 			for _, e := range x.Edges {
 				if g, ok := w.root(e); ok {
@@ -730,7 +675,11 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 			}
 			return nil, false
 		default:
-			return nil, false
+			next, ok := ssawalk.Step(v, ssawalk.AllProjections|ssawalk.Interfaces)
+			if !ok {
+				return nil, false
+			}
+			v = next
 		}
 	}
 }
@@ -745,19 +694,10 @@ func paramRootIndex(v ssa.Value, callee *ssa.Function) int {
 				return i
 			}
 		}
-		switch x := v.(type) {
-		case *ssa.FieldAddr:
-			v = x.X
-		case *ssa.IndexAddr:
-			v = x.X
-		case *ssa.Slice:
-			v = x.X
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.Convert:
-			v = x.X
-		default:
+		next, ok := ssawalk.Step(v, ssawalk.AddrChain)
+		if !ok {
 			return -1
 		}
+		v = next
 	}
 }

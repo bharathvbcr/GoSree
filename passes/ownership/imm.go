@@ -14,6 +14,7 @@ import (
 
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/ssawalk"
 )
 
 // validateImm decides which //gosree:imm annotations hold. An imm type must be a struct whose fields
@@ -401,26 +402,6 @@ func (st *state) traceImmAddr(v ssa.Value, seen map[ssa.Value]bool) (types.Type,
 				firstPos = a.Pos()
 			}
 			x = a.X
-		case *ssa.IndexAddr:
-			if !firstPos.IsValid() {
-				firstPos = a.Pos()
-			}
-			x = a.X
-		case *ssa.Slice:
-			if !firstPos.IsValid() {
-				firstPos = a.Pos()
-			}
-			x = a.X
-		case *ssa.ChangeType:
-			if t := pointee(a.X.Type()); t != nil && st.isImmNamed(t) && immType == nil {
-				immType = t
-			}
-			if !firstPos.IsValid() {
-				firstPos = a.Pos()
-			}
-			x = a.X
-		case *ssa.Convert:
-			x = a.X
 		case *ssa.Call:
 			if callee := a.Call.StaticCallee(); callee != nil && len(callee.Blocks) > 0 {
 				for _, r := range st.immReturns(callee) {
@@ -475,6 +456,18 @@ func (st *state) traceImmAddr(v ssa.Value, seen map[ssa.Value]bool) (types.Type,
 			}
 			return immType, x, firstPos
 		default:
+			if next, ok := ssawalk.Step(x, ssawalk.AddrChain); ok {
+				if _, isConv := ssawalk.ConversionOperand(x); isConv {
+					if t := pointee(next.Type()); t != nil && st.isImmNamed(t) && immType == nil {
+						immType = t
+					}
+				}
+				if !firstPos.IsValid() && x.Pos().IsValid() {
+					firstPos = x.Pos()
+				}
+				x = next
+				continue
+			}
 			return immType, x, firstPos
 		}
 	}
@@ -506,7 +499,7 @@ func (st *state) checkImmDerivedCalls(fa *ssa.FieldAddr, immType types.Type, val
 	seen[val] = true
 	for _, ref := range *val.Referrers() {
 		switch r := ref.(type) {
-		case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Slice, *ssa.ChangeType, *ssa.Convert, *ssa.MakeInterface, *ssa.ChangeInterface, *ssa.Phi, *ssa.UnOp:
+		case *ssa.Phi, *ssa.UnOp:
 			st.checkImmDerivedCalls(fa, immType, r.(ssa.Value), seen)
 		case *ssa.Store:
 			if r.Val == val {
@@ -557,6 +550,12 @@ func (st *state) checkImmDerivedCalls(fa *ssa.FieldAddr, immType types.Type, val
 				}
 				prefix := annot.Prefix + "imm"
 				st.report(pos, Imm, fmt.Sprintf("write to a field of %s, which is %s; imm values are only written by their composite literal", typeName(immType), prefix))
+			}
+		default:
+			if v, ok := r.(ssa.Value); ok {
+				if _, ok := ssawalk.Step(v, ssawalk.AddrChain|ssawalk.Interfaces); ok {
+					st.checkImmDerivedCalls(fa, immType, v, seen)
+				}
 			}
 		}
 	}

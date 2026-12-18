@@ -594,6 +594,9 @@ func (e *eraser) guardHeader(x ast.Expr) ast.Expr {
 func exposesCompositeLit(x ast.Expr) bool {
 	switch x := x.(type) {
 	case *ast.CompositeLit:
+		if x.Type == nil {
+			return true
+		}
 		switch x.Type.(type) {
 		case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.IndexListExpr:
 			return true
