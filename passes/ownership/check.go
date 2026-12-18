@@ -24,14 +24,18 @@ func (st *state) checkTransfers(g *graph) {
 			"what this call may run could not be followed to the end (%s), so whether something not reached publishes or keeps an argument passed here is not known",
 			originCutNote()))
 	}
-	for _, t := range g.transfers {
+	if len(g.transfers) == 0 {
+		return
+	}
+	df := computeTransferDataflow(st, g)
+	for ti, t := range g.transfers {
 		st.stats.Transfers++
 		// A //gosree:unsafe on the transfer covers everything the transfer causes, including uses
 		// after it that lie outside the scope.
 		muted := st.ix.Suppressed(t.pos)
 		before, raised := st.mutedFindings, st.findings
 		st.muted, st.transferAt = muted, t.pos
-		st.checkTransfer(g, t)
+		st.checkTransfer(g, ti, t, df)
 		st.muted, st.transferAt = false, token.NoPos
 		if st.findings > raised {
 			st.stats.FlaggedTransfers++
@@ -43,7 +47,7 @@ func (st *state) checkTransfers(g *graph) {
 	}
 }
 
-func (st *state) checkTransfer(g *graph, t transfer) {
+func (st *state) checkTransfer(g *graph, ti int, t transfer, df *transferDataflow) {
 	borrowEscaped := st.checkBorrowEscape(g, t)
 	if sp, ok := spawnOf(t.instr); ok && sp.repeated && t.v == sp.fn && !borrowEscaped {
 		st.checkHandlerWrites(sp, t.pos)
@@ -56,8 +60,7 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 		return
 	}
 	reg := g.region(n)
-	reachMask := reachableBlocksForTransfer(t)
-	after := reachableAfterTransferWithMask(g, t, reachMask)
+	after := df.reach.afterTransfer(g, t)
 
 	var foreign, escape []event
 	for c := range reg {
@@ -112,45 +115,23 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 		st.report(t.pos, Escapes, fmt.Sprintf("%s is %s but also escapes: %s%s",
 			what, t.what, e.desc, st.at(e.pos)))
 	}
-	st.checkUseAfter(g, t, n, reg, reachMask, after)
+	st.checkUseAfter(g, ti, t, reg, df, after)
 }
 
-func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]bool, reachMask []bool, after func(ssa.Instruction) bool) {
-	root = root.find()
-	vals, cached := g.regionVals[root]
-	if !cached {
-		for v, n := range g.nodes {
-			if n == nil || !reg[n.find()] {
-				continue
-			}
-			switch v.(type) {
-			case *ssa.Global, *ssa.Const, *ssa.Function:
-				continue
-			}
-			vals = append(vals, v)
-		}
-		sort.Slice(vals, func(i, j int) bool { return compareSSAValOrder(g, vals[i], vals[j]) < 0 })
-		if g.regionVals != nil {
-			g.regionVals[root] = vals
-		}
+func (st *state) checkUseAfter(g *graph, ti int, t transfer, reg map[*node]bool, df *transferDataflow, after func(ssa.Instruction) bool) {
+	uses := df.uses[ti]
+	if len(uses) > 1 {
+		sort.Slice(uses, func(i, j int) bool { return compareSSAValOrder(g, uses[i].w, uses[j].w) < 0 })
 	}
-	joins := st.joins(g, t)
-	for _, w := range vals {
-		if t.freezesToImm && st.directInitOnlyGlobal(w) {
-			continue
-		}
-		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, reachMask)
-		if !ok {
-			continue
-		}
+	for _, tu := range uses {
 		cat := UseAfter
 		note := ""
-		if u.synced {
+		if tu.u.synced {
 			cat = UseAfterSynced
 			note = " (after a synchronisation point, but not one that joins the goroutine it was moved to)"
 		}
-		st.report(u.pos, cat, fmt.Sprintf("%s is used after it was %s%s%s",
-			describe(w), t.what, st.at(t.pos), note))
+		st.report(tu.u.pos, cat, fmt.Sprintf("%s is used after it was %s%s%s",
+			describe(tu.w), t.what, st.at(t.pos), note))
 	}
 	st.checkDeferredUse(g, t, reg, after)
 }
@@ -658,7 +639,7 @@ func (st *state) borrowFromValSeen(v ssa.Value, seen map[ssa.Value]bool) (*types
 
 func (st *state) identifyBorrow(g *graph, t transfer) (*types.Var, string, string) {
 	syntax := g.fn.Syntax()
-	if syntax == nil {
+	if syntax == nil || (len(st.ix.MubVars) == 0 && len(st.ix.RobVars) == 0 && len(st.ix.Borrows) == 0) {
 		return st.borrowFromVal(t.v)
 	}
 	targetLine := st.pass.Fset.Position(t.pos).Line

@@ -144,6 +144,8 @@ type scaleShape struct {
 	// maxRatio bounds t(last)/t(previous) (time above the empty-program baseline). Linear growth over a
 	// doubling gives about 2; the margin absorbs noise.
 	maxRatio float64
+	// maxAllocExp, when > 0, overrides the default 2.6 allocation-growth exponent bound.
+	maxAllocExp float64
 	// knownBug, when set, records that this shape grows super-linearly today: the test asserts the
 	// exponent is at least knownExp instead of bounding the ratio.
 	knownBug string
@@ -187,7 +189,7 @@ func scaleShapes() []scaleShape {
 			b.WriteString("\t}()\n\ts.mu.Lock()\n\tf(s)\n\ts.n++\n\ts.mu.Unlock()\n}\n")
 			return map[string]string{"p/p.go": "package p\n\n" + b.String()}
 		}},
-		{name: "send/use pairs in one function", sizes: []int{100, 200, 400}, maxRatio: 10, gen: func(n int) map[string]string {
+		{name: "send/use pairs in one function", sizes: []int{100, 200, 400}, maxRatio: 6, maxAllocExp: 1.5, gen: func(n int) map[string]string {
 			var b strings.Builder
 			b.WriteString("func F(ch chan *Job) {\n")
 			for i := range n {
@@ -196,7 +198,7 @@ func scaleShapes() []scaleShape {
 			b.WriteString("}\n")
 			return scaleOne(b.String())
 		}},
-		{name: "one value sent and used N times", sizes: []int{100, 200, 400}, maxRatio: 10, gen: func(n int) map[string]string {
+		{name: "one value sent and used N times", sizes: []int{100, 200, 400}, maxRatio: 4, maxAllocExp: 1.5, gen: func(n int) map[string]string {
 			var b strings.Builder
 			b.WriteString("func F(ch chan *Job) {\n\tj := &Job{}\n")
 			for i := range n {
@@ -292,7 +294,7 @@ func scaleShapes() []scaleShape {
 			b.WriteString("}\n")
 			return scaleOne(b.String())
 		}},
-		{name: "N sequential if/else diamonds", sizes: []int{25, 50, 100}, maxRatio: 10, gen: func(n int) map[string]string {
+		{name: "N sequential if/else diamonds", sizes: []int{25, 50, 100}, maxRatio: 4, maxAllocExp: 2.1, gen: func(n int) map[string]string {
 			var b strings.Builder
 			b.WriteString("func F(ch chan *Job, c []bool) {\n\tj := &Job{}\n\tk := &Job{}\n")
 			for i := range n {
@@ -535,8 +537,12 @@ func TestScale(t *testing.T) {
 					sh.name, allocExp, scaleExponent(a, b), a.n, b.n), allocExp >= sh.knownExp)
 				return
 			}
-			if allocExp > 2.6 {
-				t.Errorf("%s: allocation grows with exponent %.2f from N=%d to N=%d (bound 2.6)", sh.name, allocExp, a.n, b.n)
+			maxAllocExp := 2.6
+			if sh.maxAllocExp > 0 {
+				maxAllocExp = sh.maxAllocExp
+			}
+			if allocExp > maxAllocExp {
+				t.Errorf("%s: allocation grows with exponent %.2f from N=%d to N=%d (bound %.2f)", sh.name, allocExp, a.n, b.n, maxAllocExp)
 			}
 			// Bound the ratio of time above the SSA baseline; tiny absolute times are noise.
 			above := func(r scaleRow) time.Duration { return max(r.gosree-r.ssa, 20*time.Millisecond) }
