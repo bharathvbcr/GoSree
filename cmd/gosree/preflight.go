@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Exit codes. multichecker and the standalone driver already use 0, 1 and 3; the others are listed
@@ -106,6 +107,7 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 		given[name] = v
 	}
 	printFlags := false // the last value of -flags
+	var tagLists []string
 	flags, end := scanFlags(args)
 	for _, f := range flags {
 		name := f.name
@@ -131,10 +133,7 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 			}
 		case name == "tags":
 			if v := strings.TrimSpace(f.value); v != "" {
-				if strings.ContainsAny(v, " \t") {
-					return plan{}, errors.New("-tags takes a comma-separated list; a space-separated list is not supported")
-				}
-				p.goflags += " -tags=" + v
+				tagLists = append(tagLists, v)
 			}
 			continue // consumed here: the driver would accept it and ignore it
 		case name == "json":
@@ -154,6 +153,12 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 	p.args = append(kept, args[end:]...)
 	if printFlags {
 		return plan{args: args}, nil // the driver prints its flags and exits without analysing
+	}
+	for _, v := range tagLists {
+		if err := validateBuildTags(v); err != nil {
+			return plan{}, err
+		}
+		p.goflags += " -tags=" + v
 	}
 
 	for _, name := range changed {
@@ -202,6 +207,22 @@ var covers = map[string]string{
 	"safeownership": "the ownership and sharing rules SAFE002 to SAFE009 and CAP003",
 	"borrow":        "the borrow rules",
 	"safeerr":       "the error-discipline rules ERR001 to ERR005",
+}
+
+// validateBuildTags checks that v is a comma-separated list of valid Go build tag identifiers
+// (non-empty segments consisting solely of Unicode letters, digits, underscores, and dots).
+func validateBuildTags(v string) error {
+	for _, tag := range strings.Split(v, ",") {
+		if tag == "" {
+			return errors.New("-tags takes a comma-separated list of non-empty Go build tags (letters, digits, underscores, and dots only)")
+		}
+		for _, r := range tag {
+			if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '.' {
+				return errors.New("-tags takes a comma-separated list of Go build tags (letters, digits, underscores, and dots only)")
+			}
+		}
+	}
+	return nil
 }
 
 // usage formats a refusal.
