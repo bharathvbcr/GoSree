@@ -74,10 +74,12 @@ func (f cmdFlag) truthy() bool {
 
 // plan is what gosree does with its command line before the driver sees it.
 type plan struct {
-	args     []string // the arguments the driver gets (without argv[0])
-	goflags  string   // text appended to GOFLAGS, so go list honours -tags
-	json     bool     // -json: the driver exits 0 even with findings, so gosree re-derives the exit code
-	warnings []string // printed to stderr before the run
+	args           []string // the arguments the driver gets (without argv[0])
+	goflags        string   // text appended to GOFLAGS, so go list honours -tags
+	json           bool     // -json: the driver exits 0 even with findings, so gosree re-derives the exit code
+	testsOff       bool     // -test=false: skip test files during excluded-file scanning too
+	unsafeDisabled bool     // safeunsafe pass switched off via -safeunsafe=false or single-pass flag
+	warnings       []string // printed to stderr before the run
 }
 
 // parseCommandLine reads the flags that decide what a run covers or what its exit status means.
@@ -160,6 +162,7 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 		p.warnings = append(p.warnings, fmt.Sprintf("-%s was given more than once with different values: the last, -%s=%t, decides", name, name, given[name]))
 	}
 	if testsOff {
+		p.testsOff = true
 		p.warnings = append(p.warnings, "-test=false: test files are not analysed, so findings in them are not reported")
 	}
 	var anyTrue, anyFalse bool
@@ -178,6 +181,9 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 		case !anyTrue && anyFalse && hasFalse(enabled, a):
 			off = append(off, a)
 		}
+	}
+	if slices.Contains(off, "safeunsafe") {
+		p.unsafeDisabled = true
 	}
 	if len(off) > 0 {
 		var what []string

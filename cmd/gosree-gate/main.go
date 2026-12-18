@@ -323,6 +323,25 @@ func runInProcessAnalysis(goFiles []string) error {
 			fmt.Fprintf(os.Stderr, "%s: %s\n", pos, d.Message)
 		}
 	}
+	// Also scan sibling build-excluded .go files in the package directory for SAFE001 escape hatches.
+	loaded := make(map[string]bool, len(absFiles))
+	hasTest := false
+	for _, f := range absFiles {
+		loaded[filepath.Base(f)] = true
+		if strings.HasSuffix(f, "_test.go") {
+			hasTest = true
+		}
+	}
+	if excluded, err := unsafeban.DiscoverExcludedFiles(dir, loaded, hasTest); err == nil {
+		for _, ef := range excluded {
+			if findings, err := unsafeban.ScanExcludedFile(ef); err == nil {
+				for _, f := range findings {
+					diags++
+					fmt.Fprintf(os.Stderr, "%s:%d:%d: %s\n", f.Filename, f.Line, f.Column, f.Message)
+				}
+			}
+		}
+	}
 	if diags > 0 {
 		return errors.New("safety findings detected")
 	}

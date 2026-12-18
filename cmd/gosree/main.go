@@ -75,8 +75,15 @@ func main() {
 				fmt.Fprintf(os.Stderr, "gosree: WARNING: %s matched no packages, so nothing was checked for it\n", pat)
 			}
 		}
+		var excluded []excludedPkgFindings
+		if !unitcheckerMode(p.args) && !isMetaCommand(p.args) && !hasUnknownFlag(p.args, analyzers) && !p.unsafeDisabled {
+			excluded = scanExcludedPackages(p.args, p.testsOff)
+		}
 		if p.json && !unitcheckerMode(p.args) {
-			os.Exit(runJSON(p.args))
+			os.Exit(runJSON(p.args, excluded))
+		}
+		if len(excluded) > 0 {
+			os.Exit(runTextWithExcluded(p.args, excluded))
 		}
 	}
 	multichecker.Main(analyzers...)
@@ -182,10 +189,38 @@ func vetxOnly(args []string) bool {
 	return json.Unmarshal(data, &cfg) == nil && cfg.VetxOnly
 }
 
+// runTextWithExcluded runs the driver in a child process, then writes excluded-file SAFE001
+// findings to stderr while preserving exit code precedence (1 > 2 > 3 > 0).
+func runTextWithExcluded(args []string, excluded []excludedPkgFindings) int {
+	self, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gosree: cannot locate itself to run excluded-file scan:", err)
+		return exitFailed
+	}
+	cmd := exec.Command(self, args...)
+	cmd.Env = append(os.Environ(), childEnv+"=1")
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	code := exitClean
+	if err := cmd.Run(); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		} else {
+			fmt.Fprintln(os.Stderr, "gosree: cannot run the driver:", err)
+			return exitFailed
+		}
+	}
+	writeExcludedText(os.Stderr, excluded)
+	if code != exitClean {
+		return code
+	}
+	return exitFindings
+}
+
 // runJSON runs the driver in a child process and returns the exit status for its output. With -json
 // the driver prints the findings and exits 0, so a gate that trusts the status would pass code
 // with findings; here a findings object makes the status 3 and an error object makes it 1.
-func runJSON(args []string) int {
+func runJSON(args []string, excluded []excludedPkgFindings) int {
 	self, err := os.Executable()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gosree: cannot locate itself to run -json:", err)
@@ -206,6 +241,7 @@ func runJSON(args []string) int {
 		}
 	}
 	cleaned := dedupJSON(out.Bytes())
+	cleaned = mergeExcludedJSON(cleaned, excluded)
 	os.Stdout.Write(cleaned)
 	if code != exitClean {
 		return code
