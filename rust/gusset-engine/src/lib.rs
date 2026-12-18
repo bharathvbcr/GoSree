@@ -38,8 +38,7 @@ pub unsafe extern "C" fn gosree_gusset_init() -> i32 {
     *INIT_STATUS.get_or_init(|| {
         set_engine_handler(
             |ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
-                ctx.check()
-                    .map_err(|reason| format!("cancelled: {reason:?}"))?;
+                ctx.check()?;
                 gosree_errsolve::solve_frame(input, || ctx.check().is_ok())
                     .map_err(|err| err.wire_message())
             },
