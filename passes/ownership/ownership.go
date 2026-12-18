@@ -338,14 +338,22 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.Unknown = true
 			f.Leaks = make([]bool, len(fn.Params))
 			f.Writes = make([]bool, len(fn.Params))
+			f.Reads = make([]bool, len(fn.Params))
+			f.Releases = make([]bool, len(fn.Params))
 			for i := range f.Leaks {
 				f.Leaks[i] = true
 				f.Writes[i] = true
+				f.Reads[i] = true
+				f.Releases[i] = true
 			}
 		} else {
 			f.Leaks = append([]bool(nil), s.leakParam...)
 			f.Spawns = append([]bool(nil), s.spawnParam...)
 			f.Writes = append([]bool(nil), s.writeParam...)
+			f.Reads = append([]bool(nil), s.readParam...)
+			f.ReflectsStruct = append([]bool(nil), s.reflectParam...)
+			f.Releases = append([]bool(nil), s.releaseParam...)
+			f.ReleasesGlobal = s.releasesGlobal
 			f.Links = append([]Link(nil), s.links...)
 			f.Fresh = s.fresh
 			f.FreshResult = append([]bool(nil), s.freshResult...)
