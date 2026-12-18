@@ -21,6 +21,8 @@ import (
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/checker"
+	"golang.org/x/tools/go/analysis/passes/copylock"
+	"golang.org/x/tools/go/analysis/passes/lostcancel"
 	"golang.org/x/tools/go/packages"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
@@ -305,6 +307,8 @@ func runInProcessAnalysis(goFiles []string) error {
 		ownership.Analyzer,
 		borrow.Analyzer,
 		errcheck.Analyzer,
+		copylock.Analyzer,
+		lostcancel.Analyzer,
 	}
 	graph, err := checker.Analyze(analyzers, pkgs, nil)
 	if err != nil {

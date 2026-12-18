@@ -29,15 +29,15 @@ func Transfer(from, to *Acct, n int) {
 // 2. double Lock on a non-reentrant mutex: the lockset knows mu is held at the second Lock.
 func (a *Acct) Double() {
 	a.mu.Lock()
-	a.mu.Lock() // MISS(NORULE): self-deadlock; SAFE009's must-lockset holds a.mu here and says nothing; Rust deadlocks or panics (a draw)
+	a.mu.Lock() // HIT(SAFE009): self-deadlock; double lock while a.mu is already held
 	a.bal++
 	a.mu.Unlock()
-	a.mu.Unlock()
+	a.mu.Unlock() // HIT(SAFE009): unlock of already-unlocked mutex
 }
 
 // 3. unlock of an unlocked mutex: a fatal error at run time.
 func (a *Acct) Release() {
-	a.mu.Unlock() // MISS(NORULE): fatal error: sync: unlock of unlocked mutex; Rust has no unlock without a guard
+	a.mu.Unlock() // HIT(SAFE009): fatal error: sync: unlock of unlocked mutex
 }
 
 // 4. WaitGroup negative counter.
@@ -55,7 +55,7 @@ func Spawn(n int) {
 type Stats struct{ hits int64 }
 
 func (s *Stats) Hit()        { atomic.AddInt64(&s.hits, 1) }
-func (s *Stats) Read() int64 { return s.hits } // MISS(NORULE): a plain read of an atomically written field; Rust's AtomicI64 has no plain read
+func (s *Stats) Read() int64 { return s.hits } // HIT(SAFE006): a plain read of an atomically written field
 
 // Through a parameter the sharing itself is caught.
 func Count(s *Stats) int64 {
@@ -68,7 +68,7 @@ var requests int64
 
 func Serve() int64 {
 	go atomic.AddInt64(&requests, 1) // HIT(SAFE002) HIT(SAFE004)
-	return requests
+	return requests                  // HIT(SAFE006): plain read of atomically accessed package variable
 }
 
 // ...but the same add inside a closure is not: an atomic add is "synchronised, not a write" to
@@ -77,5 +77,5 @@ var served int64
 
 func ServeClosure() int64 {
 	go func() { atomic.AddInt64(&served, 1) }()
-	return served // MISS(NORULE): a plain read racing an atomic add; the race detector reports it
+	return served // HIT(SAFE006): a plain read racing an atomic add
 }

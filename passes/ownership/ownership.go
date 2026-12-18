@@ -253,6 +253,7 @@ func run(pass *analysis.Pass) (any, error) {
 	}
 	st.checkSharedLoadWrites(fns)
 	st.checkGlobals()
+	st.checkMixedAtomics(fns)
 	st.checkGuarded(fns)
 	return st.stats, nil
 }

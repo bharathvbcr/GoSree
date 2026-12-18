@@ -408,6 +408,172 @@ func (st *state) checkGlobals() {
 	}
 }
 
+// checkMixedAtomics reports non-init plain reads and plain writes to package variables and struct
+// fields that are also accessed through sync/atomic functions in the same package. Pure atomic
+// counters remain untouched because sync/atomic calls do not generate plain loads or stores.
+func (st *state) checkMixedAtomics(fns []*ssa.Function) {
+	atomicGlobals := map[*ssa.Global]token.Pos{}
+	atomicFields := map[*types.Var]token.Pos{}
+
+	recordPos := func(prev, next token.Pos) token.Pos {
+		if !prev.IsValid() || (next.IsValid() && st.comparePos(next, prev) < 0) {
+			return next
+		}
+		return prev
+	}
+
+	// Pass 1: collect package variables and struct fields passed to sync/atomic functions.
+	for _, fn := range fns {
+		if len(fn.Blocks) == 0 {
+			continue
+		}
+		forEachInstr(fn, func(ins ssa.Instruction) {
+			c, ok := ins.(ssa.CallInstruction)
+			if !ok {
+				return
+			}
+			cc := c.Common()
+			if cc.IsInvoke() || len(cc.Args) == 0 {
+				return
+			}
+			callee := cc.StaticCallee()
+			if callee == nil || callee.Signature.Recv() != nil {
+				return
+			}
+			if callee.Pkg == nil || callee.Pkg.Pkg == nil || callee.Pkg.Pkg.Path() != atomicPkg {
+				return
+			}
+			addr := unwrapAtomicAddr(cc.Args[0])
+			pos := posOf(ins, ins)
+			switch x := addr.(type) {
+			case *ssa.Global:
+				if x.Pkg != st.ssa.Pkg {
+					return
+				}
+				if gv, ok := x.Object().(*types.Var); ok && st.ix.Guarded[gv] != nil {
+					return // SAFE009 checks guarded variables
+				}
+				atomicGlobals[x] = recordPos(atomicGlobals[x], pos)
+			case *ssa.FieldAddr:
+				s, ok := derefStruct(x.X.Type())
+				if !ok {
+					return
+				}
+				f := s.Field(x.Field).Origin()
+				if st.ix.Guarded[f] != nil {
+					return // SAFE009 checks guarded fields
+				}
+				atomicFields[f] = recordPos(atomicFields[f], pos)
+			}
+		})
+	}
+	if len(atomicGlobals) == 0 && len(atomicFields) == 0 {
+		return
+	}
+
+	// Pass 2: report any non-init plain read or plain write to a recorded global or struct field.
+	initOnly := st.initFuncs(fns)
+	for _, fn := range fns {
+		if initOnly[fn] || len(fn.Blocks) == 0 {
+			continue
+		}
+		forEachInstr(fn, func(ins ssa.Instruction) {
+			if w, ok := writeOf(ins); ok {
+				pos := posOf(ins, ins)
+				switch x := unwrapAtomicAddr(w.addr).(type) {
+				case *ssa.Global:
+					if atPos, ok := atomicGlobals[x]; ok {
+						st.reportRelated(pos, GlobalUse, fmt.Sprintf(
+							"package variable %s is accessed atomically%s and written plainly here; use sync/atomic for all accesses",
+							x.Name(), st.at(atPos)),
+							[]analysis.RelatedInformation{{Pos: atPos, Message: "atomic access here"}})
+					}
+				case *ssa.FieldAddr:
+					s, ok := derefStruct(x.X.Type())
+					if !ok {
+						return
+					}
+					f := s.Field(x.Field).Origin()
+					if atPos, ok := atomicFields[f]; ok {
+						if root, ok := x.X.(*ssa.Alloc); ok && root.Comment == "complit" && pos.IsValid() && st.inComplit(root, pos) {
+							return // composite literal initialisation of a fresh struct
+						}
+						st.reportRelated(pos, GlobalUse, fmt.Sprintf(
+							"field %s is accessed atomically%s and written plainly here; use sync/atomic for all accesses",
+							f.Name(), st.at(atPos)),
+							[]analysis.RelatedInformation{{Pos: atPos, Message: "atomic access here"}})
+					}
+				}
+				return
+			}
+			switch u := ins.(type) {
+			case *ssa.UnOp:
+				if u.Op != token.MUL {
+					return
+				}
+				pos := posOf(ins, ins)
+				switch x := unwrapAtomicAddr(u.X).(type) {
+				case *ssa.Global:
+					if atPos, ok := atomicGlobals[x]; ok {
+						st.reportRelated(pos, GlobalUse, fmt.Sprintf(
+							"package variable %s is accessed atomically%s and read plainly here; use sync/atomic for all accesses",
+							x.Name(), st.at(atPos)),
+							[]analysis.RelatedInformation{{Pos: atPos, Message: "atomic access here"}})
+					}
+				case *ssa.FieldAddr:
+					s, ok := derefStruct(x.X.Type())
+					if !ok {
+						return
+					}
+					f := s.Field(x.Field).Origin()
+					if atPos, ok := atomicFields[f]; ok {
+						st.reportRelated(pos, GlobalUse, fmt.Sprintf(
+							"field %s is accessed atomically%s and read plainly here; use sync/atomic for all accesses",
+							f.Name(), st.at(atPos)),
+							[]analysis.RelatedInformation{{Pos: atPos, Message: "atomic access here"}})
+					}
+				}
+			case *ssa.Field:
+				s, ok := u.X.Type().Underlying().(*types.Struct)
+				if !ok {
+					return
+				}
+				f := s.Field(u.Field).Origin()
+				if atPos, ok := atomicFields[f]; ok {
+					pos := posOf(ins, ins)
+					st.reportRelated(pos, GlobalUse, fmt.Sprintf(
+						"field %s is accessed atomically%s and read plainly here; use sync/atomic for all accesses",
+						f.Name(), st.at(atPos)),
+						[]analysis.RelatedInformation{{Pos: atPos, Message: "atomic access here"}})
+				}
+			}
+		})
+	}
+}
+
+// unwrapAtomicAddr peels pointer conversions and single-store local cells to find the underlying
+// global or struct field address.
+func unwrapAtomicAddr(v ssa.Value) ssa.Value {
+	for {
+		switch x := v.(type) {
+		case *ssa.ChangeType:
+			v = x.X
+		case *ssa.Convert:
+			v = x.X
+		case *ssa.UnOp:
+			if x.Op == token.MUL {
+				if sv := uncapturedSingleStore(x); sv != nil {
+					v = sv
+					continue
+				}
+			}
+			return v
+		default:
+			return v
+		}
+	}
+}
+
 // isInitOnlyImmutableGlobal reports whether g is a package variable of this package proven to be
 // written only during package initialisation and unreachable for external mutation.
 func (st *state) isInitOnlyImmutableGlobal(g *ssa.Global) bool {
