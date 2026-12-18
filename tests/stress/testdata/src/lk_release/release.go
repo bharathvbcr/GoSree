@@ -53,7 +53,7 @@ func newS() *S {
 func (s *S) condLockerUnlock() {
 	s.mu.Lock()
 	s.cond.L.Unlock()
-	s.n = 1 // MISS(SAFE009): s.cond.L is &s.mu; the Unlock through it is not seen (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+	s.n = 1 // HIT(SAFE009): s.cond.L is &s.mu; the Unlock through it is not seen (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
 }
 
 // Control: a Locker built from &s.mu in this function is killed.
@@ -94,7 +94,7 @@ func unlockAll(ss []*S) {
 func (s *S) sliceHelperRelease() {
 	s.mu.Lock()
 	unlockAll([]*S{s})
-	s.n = 1 // MISS(SAFE009): unlockAll released s.mu through the slice element (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+	s.n = 1 // HIT(SAFE009): unlockAll released s.mu through the slice element (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
 }
 
 // Lock state merges: locked on one branch only.
@@ -138,14 +138,14 @@ func (gRel) release() { gmu.Unlock() }
 func globalIfaceRelease(r releaser) {
 	gmu.Lock()
 	r.release()
-	total = 2 // MISS(SAFE009): an interface call may unlock a package mutex but killFor only drops guards reachable from its arguments (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+	total = 2 // HIT(SAFE009): an interface call may unlock a package mutex but killFor only drops guards reachable from its arguments (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
 }
 
 // The same through a callback with no arguments.
 func globalCallbackRelease(done func()) {
 	gmu.Lock()
 	done()
-	total = 3 // MISS(SAFE009): a dynamic call with no arguments may unlock gmu; nothing is dropped (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+	total = 3 // HIT(SAFE009): a dynamic call with no arguments may unlock gmu; nothing is dropped (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
 }
 
 // Control: an explicit unlock of the package mutex.
