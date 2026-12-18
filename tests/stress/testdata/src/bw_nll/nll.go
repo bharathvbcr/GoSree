@@ -147,7 +147,7 @@ func reborrowEachIteration(n int) {
 	x := 0
 	var b *int
 	for i := 0; i < n; i++ {
-		b = &x //gosree:mut // FP(BORROW002): b is written and last used within the same iteration; nothing is carried across the back edge or out of the loop
+		b = &x //gosree:mut
 		*b += i
 	}
 	x = 1
@@ -162,7 +162,7 @@ func reassignToOtherOwner() {
 	b := &x //gosree:mut
 	*b = 1
 	b = &y  //gosree:mut
-	c := &x //gosree:mut // FP(BORROW002): b now points at y; the loan on x died at the reassignment
+	c := &x //gosree:mut
 	*c = 2
 	*b = 3
 }

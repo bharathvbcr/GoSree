@@ -63,14 +63,15 @@ type Job struct{ ID int }
 
 func NamedDefer() (out *Job) {
 	defer func() {}()
-	out = &Job{}
+	j := Job{}
+	out = &j /*gosree:rob*/
 	return out
 }
 
 func DanglingRecoverOnly() (out *int) {
 	x := 42
 	defer func() { _ = recover() }()
-	out = &x
+	out = &x /*gosree:rob*/
 	panic("boom")
 }
 `

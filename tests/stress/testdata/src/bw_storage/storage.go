@@ -80,7 +80,7 @@ func tupleAddrAlias() *Tuple {
 	b := &x //gosree:mut
 	t := Tuple{p: b}
 	pt := &t
-	return pt // HIT(BORROW001) FP(BORROW004): returning the address of a local is safe in Go (escape analysis moves t to the heap); see bw_return for the constructor shape
+	return pt // HIT(BORROW001)
 }
 
 // 10. a named type whose underlying type is the borrow, stored in a global after conversion.

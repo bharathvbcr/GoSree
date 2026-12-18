@@ -144,19 +144,19 @@ func TestDanglingReturnViaPhi(cond bool) *int {
 	y := 20
 	var p *int
 	if cond {
-		p = &x
+		p = cap.Borrow(&x)
 	} else {
-		p = &y
+		p = cap.Borrow(&y)
 	}
-	return p // want `BORROW004: cannot return reference to local stack variable '[xy]'`
+	return p // want `BORROW004: cannot return reference to local stack variable '[xy]'` `BORROW001`
 }
 
 // Test 16 (Hole 3): Dangling stack pointer return via heap box -> BORROW004
 func TestDanglingReturnViaHeapBox() *int {
 	x := 10
 	box := new(*int)
-	*box = &x
-	return *box // want `BORROW004: cannot return reference to local stack variable 'x'`
+	*box = cap.Borrow(&x) // want `BORROW001`
+	return *box // want `BORROW004: cannot return reference to local stack variable 'x'` `BORROW001`
 }
 
 // Test 17 (Hole 4A): Closure parameter with cap.Mut[int] escaping to global -> BORROW001
@@ -258,7 +258,7 @@ func TestPhiBorrowEscape(cond bool, safePtr *int) *int {
 	if cond {
 		res = b
 	}
-	return res // want `BORROW001: borrow stored in struct field 'res' escapes stack frame`
+	return res // want `BORROW001: borrow stored in struct field 'res' escapes stack frame` `BORROW004: cannot return reference to local stack variable 'x'`
 }
 
 // Test 26: Dangling stack pointer return laundered through composite literal struct or slice -> BORROW004
@@ -266,13 +266,13 @@ type PtrHolder struct{ p *int }
 
 func TestDanglingReturnViaStructComplit() *int {
 	x := 42
-	h := &PtrHolder{p: &x}
-	return h.p // want `BORROW004: cannot return reference to local stack variable 'x'`
+	h := &PtrHolder{p: cap.Borrow(&x)}
+	return h.p // want `BORROW004: cannot return reference to local stack variable 'x'` `BORROW001`
 }
 
 func TestDanglingReturnViaSliceLit() *int {
 	x := 42
-	s := []*int{&x}
+	s := []*int{cap.Borrow(&x)} // want `BORROW001`
 	return s[0] // want `BORROW004: cannot return reference to local stack variable 'x'`
 }
 
@@ -289,7 +289,7 @@ func TestCyclicPointerDerefNoStackOverflow(cond bool) *LinkedPtr {
 	for cond {
 		p = p.next
 	}
-	return &root // want `BORROW004: cannot return reference to local stack variable 'root'`
+	return &root /*gosree:rob*/ // want `BORROW004: cannot return reference to local stack variable 'root'`
 }
 
 // Test 28: Multi-hop pointer alias, sub-slice, and interface type assertion borrow conflicts -> BORROW002
@@ -419,7 +419,7 @@ func TestBorrowAndStackEscapeViaIdentityHelper() *int {
 	globalIntPtr = idIntPtr(b) // want `BORROW001: package variable 'globalIntPtr' cannot store second-class borrow`
 
 	localVar := 42
-	return idIntPtr(&localVar) // want `BORROW004: cannot return reference to local stack variable 'localVar'`
+	return idIntPtr(cap.Borrow(&localVar)) // want `BORROW004: cannot return reference to local stack variable 'localVar'` `BORROW001`
 }
 
 

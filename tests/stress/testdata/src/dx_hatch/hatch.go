@@ -99,7 +99,7 @@ func borrowControl() uintptr {
 func borrowHatched() uintptr {
 	x, y := 1, 2
 	b1, raw := &x /*gosree:mut*/, uintptr(u.Pointer(&y)) //gosree:unsafe raw is only logged
-	b2 := &x                                            /*gosree:mut*/ // MISS(BORROW002): muted by an unrelated hatch on b1's line, written for the cast of y
+	b2 := &x                                            /*gosree:mut*/ // HIT(BORROW002)
 	*b1 = 2
 	*b2 = 3
 	return raw

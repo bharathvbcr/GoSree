@@ -164,7 +164,7 @@ stateDiagram-v2
 | `&mut T` (`\mub`) | `&T` (`\rob`) | **No** (Cannot alias active mutable borrow) | `BORROW002` |
 | `&mut T` (`\mub`) | `&mut T` (`\mub`) | **No** (Exclusive mutable ownership required) | `BORROW002` |
 
-The owner of a borrow is resolved through aliases, so a conflict is not hidden by an intermediate name. The resolver (`resolveOwner` in `check.go`) follows up to 8 hops of pointer copies (`q := p`), sub-slices (`t := s[1:]`) and type assertions (`c := i.(*T)`), and also looks through `*p`, `s[i:j]` and composite literals:
+The owner of a borrow is resolved as a place path (root allocation plus struct field projection chain) through aliases, so disjoint struct fields (`&s.A` and `&s.B`) do not conflict while overlapping or whole-struct borrows do. The resolver (`resolveOwnerPlace` in `place.go`) follows pointer copies (`q := p`), sub-slices (`t := s[1:]`), and type assertions (`c := i.(*T)`) to completion with visited-set cycle detection (no silent hop cap), and also looks through `*p`, `s[i:j]`, and composite literals:
 
 ```go
 x := 10
@@ -238,39 +238,46 @@ func ValidSequence() {
 
 ---
 
-## 6. Dangling Stack Reference Detection (`BORROW004`)
+## 6. Returning Second-Class Borrows of Local Allocations (`BORROW004`)
 
-When a function executes, local variables declared inside it are allocated on its stack frame. Returning a reference or pointer to a local variable means the pointer will point to deallocated or overwritten stack memory once the frame unwinds.
+As noted in §1, Go's escape analysis and garbage collector already guarantee that returning the address of an ordinary local variable (such as idiomatic constructors `c := Config{}; return &c`, `return &v`, or `return &c.Size`) is memory-safe: Go moves any address-taken local that outlives its frame to the heap.
+
+`BORROW004` does **not** reject ordinary Go constructors. Instead, it enforces the second-class borrow discipline: a value explicitly annotated as a stack-confined second-class borrow (`//gosree:rob`, `//gosree:mut`, `cap.Borrow`, `cap.BorrowMut`, etc.) rooted in a local allocation cannot be returned out of its activation frame.
 
 ```mermaid
 sequenceDiagram
     participant Caller
     participant StackFrame as Callee Stack Frame
 
-    Caller->>StackFrame: Call Dangling()
+    Caller->>StackFrame: Call BorrowReturn()
     StackFrame->>StackFrame: Allocate local x := 42
-    StackFrame-->>Caller: Return &x (Stack Pointer)
-    Note over StackFrame: Stack Frame Deallocated!
-    Note over Caller: Caller dereferences invalid pointer! (BORROW004)
+    StackFrame-->>Caller: Return &x /*gosree:rob*/ (Second-Class Borrow)
+    Note over StackFrame: Second-class borrow escapes its activation frame! (BORROW004)
 ```
 
-In [`passes/borrow/check.go`](../passes/borrow/check.go), GoSree tracks the allocation origin of all returned SSA values:
+In [`passes/borrow/check.go`](../passes/borrow/check.go), GoSree checks returned pointers that carry a second-class borrow and traces their SSA allocation origin:
 ```go
-func Dangling() *int {
+func NewConfig(name string) *Config {
+    c := Config{Name: name}
+    return &c // OK: ordinary Go constructor; Go escape analysis heap-allocates c safely
+}
+
+func ReturnBorrow() *int {
     x := 42
-    return &x // BORROW004: cannot return reference to local stack variable 'x'
+    return &x /*gosree:rob*/ // BORROW004: cannot return reference to local stack variable 'x'
 }
 ```
-If the allocation is rooted in a local stack variable, `BORROW004` is reported immediately. Heap-allocated memory (`new(T)` or `&T{}` in an escaping context) is recognized as safe.
+If a returned pointer is a second-class borrow rooted in a local variable allocation, `BORROW004` is reported. Unannotated local address returns (`return &c`, `return &v`, `return &c.Size`) and heap allocations (`new(T)` or `&T{}`) are accepted.
 
-The origin trace sees through `cap.Borrow*`/`cap.Move` and through user helpers that simply return one of their parameters (`calleeReturnedParamIndex` in `check.go`; helpers in package `cap` are excluded). So laundering a local address through an identity function is still caught:
+The origin trace uses visited-set cycle detection (with no silent step cap) and sees through `cap.Borrow*`/`cap.Move` and through user helpers that simply return one of their parameters (`calleeReturnedParamIndex` in `check.go`; helpers in package `cap` are excluded). So laundering a local borrow through an identity function is still caught:
 
 ```go
 func idIntPtr(p *int) *int { return p }
 
 func Laundered() *int {
     localVar := 42
-    return idIntPtr(&localVar) // BORROW004: cannot return reference to local stack variable 'localVar'
+    b := cap.Borrow(&localVar)
+    return idIntPtr(b) // BORROW004: cannot return reference to local stack variable 'localVar'
 }
 ```
-(`passes/borrow/testdata/src/marker_soundness/marker_soundness.go`, Test 35.) A pointer-chasing loop (`p = p.next` on a cycle) does not hang or overflow the trace and still reports the returned `&root` (Test 27 in the same file).
+(`passes/borrow/testdata/src/marker_soundness/marker_soundness.go`, Test 35.) A pointer-chasing loop (`p = p.next` on a cycle) terminates cleanly via visited-set tracking and still reports a returned local borrow (Test 27 in the same file).

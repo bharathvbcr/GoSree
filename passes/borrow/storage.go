@@ -22,6 +22,7 @@ type storageChecker struct {
 	pass        *analysis.Pass
 	ix          *annot.Index
 	ssa         *buildssa.SSA
+	borrowInfo  map[*ssa.Function]*borrowChecker
 	reports     map[reportKey]bool
 	lineReports map[reportLineKey]bool
 	// cur is the function being checked. Its checks run on the syntax and again on the SSA, and an
@@ -85,10 +86,18 @@ func locate(pass *analysis.Pass, pos token.Pos, fn *ssa.Function, msg string) (a
 
 // CheckStorage performs both AST declaration checking and SSA escape analysis for second-class borrows.
 func CheckStorage(pass *analysis.Pass, ix *annot.Index, ssaProg *buildssa.SSA) {
+	checkStorageWithInfo(pass, ix, ssaProg, nil)
+}
+
+func checkStorageWithInfo(pass *analysis.Pass, ix *annot.Index, ssaProg *buildssa.SSA, info map[*ssa.Function]*borrowChecker) {
+	if info == nil {
+		info = preparePackageBorrows(pass, ix, ssaProg)
+	}
 	sc := &storageChecker{
 		pass:        pass,
 		ix:          ix,
 		ssa:         ssaProg,
+		borrowInfo:  info,
 		reports:     make(map[reportKey]bool),
 		lineReports: make(map[reportLineKey]bool),
 	}
@@ -1166,9 +1175,43 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 		return true
 	})
 
-	// 2. SSA-level flow checks
+	// 2. SSA-level flow checks (sharing NLL borrow liveness so owner allocations are not
+	// permanently tainted after borrow expiry)
+	bc := sc.borrowInfo[fn]
 	isBorrowVal := make(map[ssa.Value]bool)
+	ownerAllocSet := make(map[ssa.Value]bool)
 	structHoldsBorrow := make(map[ssa.Value]string)
+
+	if bc != nil {
+		for _, brw := range bc.borrows {
+			if alloc, ok := brw.OwnerVal.(*ssa.Alloc); ok && brw.OwnerVar != brw.Var {
+				ownerAllocSet[alloc] = true
+			}
+		}
+	}
+
+	markBorrowOrOwner := func(val ssa.Value) {
+		if val == nil {
+			return
+		}
+		if ownerAllocSet[val] {
+			return
+		}
+		isBorrowVal[val] = true
+	}
+
+	isLiveBorrow := func(val ssa.Value, pos token.Pos, ins ssa.Instruction) bool {
+		if val == nil {
+			return false
+		}
+		if isBorrowVal[val] {
+			return true
+		}
+		if ownerAllocSet[val] && bc != nil && bc.isOwnerBorrowedAt(val, pos, ins) {
+			return true
+		}
+		return false
+	}
 
 	// Map AST borrow variables to SSA values
 	for _, p := range fn.Params {
@@ -1196,7 +1239,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			if v, ok := sc.pass.TypesInfo.Uses[node].(*types.Var); ok {
 				if isBorrowVar[v] {
 					if val, _ := fn.ValueForExpr(node); val != nil {
-						isBorrowVal[val] = true
+						markBorrowOrOwner(val)
 					}
 				}
 				if fld, ok := structVarHoldsBorrow[v]; ok {
@@ -1210,13 +1253,8 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				if lhsId, ok := lhs.(*ast.Ident); ok {
 					if v, ok := sc.pass.TypesInfo.Defs[lhsId].(*types.Var); ok {
 						if isBorrowVar[v] && i < len(node.Rhs) {
-							if val, _ := fn.ValueForExpr(node.Rhs[i]); val != nil {
-								isBorrowVal[val] = true
-							}
-							if val, _ := fn.ValueForExpr(lhsId); val != nil {
-								isBorrowVal[val] = true
-							}
-							// Owner allocation in fn.Locals and fn.Blocks
+							// Record owner allocation in ownerAllocSet (liveness-checked) instead of
+							// permanently tainting it in isBorrowVal.
 							ownerName := ""
 							rhs := unparen(node.Rhs[i])
 							if call, ok := rhs.(*ast.CallExpr); ok && len(call.Args) == 1 && sc.ix.BorrowAt(call.Pos()) != annot.BorrowNone {
@@ -1230,16 +1268,22 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 							if ownerName != "" {
 								for _, l := range fn.Locals {
 									if l.Comment == ownerName {
-										isBorrowVal[l] = true
+										ownerAllocSet[l] = true
 									}
 								}
 								for _, b := range fn.Blocks {
 									for _, ins := range b.Instrs {
 										if alloc, ok := ins.(*ssa.Alloc); ok && alloc.Comment == ownerName {
-											isBorrowVal[alloc] = true
+											ownerAllocSet[alloc] = true
 										}
 									}
 								}
+							}
+							if val, _ := fn.ValueForExpr(node.Rhs[i]); val != nil {
+								markBorrowOrOwner(val)
+							}
+							if val, _ := fn.ValueForExpr(lhsId); val != nil {
+								markBorrowOrOwner(val)
 							}
 						}
 						if fld, ok := structVarHoldsBorrow[v]; ok {
@@ -1275,7 +1319,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 	for _, l := range fn.Locals {
 		for v := range isBorrowVar {
 			if (l.Pos().IsValid() && v.Pos().IsValid() && l.Pos() == v.Pos()) || v.Name() == l.Comment {
-				isBorrowVal[l] = true
+				markBorrowOrOwner(l)
 			}
 		}
 		if fld, ok := heldVarField(structVarHoldsBorrow, func(v *types.Var) bool {
@@ -1291,7 +1335,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			if alloc, ok := ins.(*ssa.Alloc); ok {
 				for v := range isBorrowVar {
 					if (alloc.Pos().IsValid() && v.Pos().IsValid() && alloc.Pos() == v.Pos()) || (alloc.Comment != "" && alloc.Comment == v.Name()) {
-						isBorrowVal[alloc] = true
+						markBorrowOrOwner(alloc)
 					}
 				}
 				if fld, ok := heldVarField(structVarHoldsBorrow, func(v *types.Var) bool {
@@ -1310,7 +1354,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			if !pos.IsValid() {
 				pos = resolveInstructionPos(ins, fn)
 			}
-			valIsBorrow := isBorrowVal[ins.Val]
+			valIsBorrow := isLiveBorrow(ins.Val, pos, ins)
 			valHoldsBorrow := structHoldsBorrow[ins.Val] != ""
 
 			// Propagate borrow into local alloc
@@ -1402,7 +1446,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			if !pos.IsValid() {
 				pos = resolveInstructionPos(ins, fn)
 			}
-			if isBorrowVal[ins.Value] || isBorrowVal[ins.Key] {
+			if isLiveBorrow(ins.Value, pos, ins) || isLiveBorrow(ins.Key, pos, ins) {
 				sc.report(pos, StorageViolation,
 					"map cannot store second-class borrow")
 				return
@@ -1446,7 +1490,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 						strings.Contains(callee.String(), "/cap.Borrow") || strings.HasPrefix(callee.String(), "cap.Borrow") {
 						isBorrowVal[ins] = true
 						for _, arg := range ins.Common().Args {
-							isBorrowVal[arg] = true
+							ownerAllocSet[arg] = true
 						}
 					}
 				}
@@ -1454,7 +1498,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			// Check built-in append(s, t)
 			if b, ok := ins.Common().Value.(*ssa.Builtin); ok && b.Name() == "append" {
 				for _, arg := range ins.Common().Args[1:] {
-					if isBorrowVal[arg] {
+					if isLiveBorrow(arg, pos, ins) {
 						sc.report(pos, StorageViolation,
 							"slice append cannot store second-class borrow")
 					}
@@ -1472,7 +1516,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			hasBorrowArg := false
 			var globalTargetName string
 			for _, arg := range ins.Common().Args {
-				if isBorrowVal[arg] {
+				if isLiveBorrow(arg, pos, ins) {
 					hasBorrowArg = true
 				}
 				if g, ok := globalRoot(arg); ok && g.Pkg == sc.ssa.Pkg {
@@ -1500,7 +1544,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 						if pVar, ok := bodyFn.Params[i].Object().(*types.Var); ok && (sc.ix.IsMub(pVar) || sc.ix.IsRob(pVar)) {
 							continue
 						}
-						valIsBorrow := isBorrowVal[arg]
+						valIsBorrow := isLiveBorrow(arg, pos, ins)
 						fld := structHoldsBorrow[arg]
 						if fld == "" {
 							fld, _ = derivedHolderField(structHoldsBorrow, arg)
@@ -1545,7 +1589,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			}
 
 		case *ssa.ChangeType:
-			if isBorrowVal[ins.X] {
+			if isLiveBorrow(ins.X, ins.Pos(), ins) {
 				isBorrowVal[ins] = true
 			}
 			if fld, ok := structHoldsBorrow[ins.X]; ok {
@@ -1557,7 +1601,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				if ptr, ok := b.Type().Underlying().(*types.Pointer); ok && !canHoldBorrow(ptr.Elem()) {
 					continue
 				}
-				if isBorrowVal[b] {
+				if isLiveBorrow(b, ins.Pos(), ins) {
 					isBorrowVal[ins] = true
 				}
 				if fld, ok := structHoldsBorrow[b]; ok {
@@ -1567,7 +1611,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 
 		case *ssa.Phi:
 			for _, e := range ins.Edges {
-				if isBorrowVal[e] {
+				if isLiveBorrow(e, ins.Pos(), ins) {
 					isBorrowVal[ins] = true
 				}
 				if fld, ok := structHoldsBorrow[e]; ok {
@@ -1576,7 +1620,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			}
 
 		case *ssa.Convert:
-			if isBorrowVal[ins.X] {
+			if isLiveBorrow(ins.X, ins.Pos(), ins) {
 				isBorrowVal[ins] = true
 			}
 			if fld, ok := structHoldsBorrow[ins.X]; ok {
@@ -1584,7 +1628,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			}
 
 		case *ssa.TypeAssert:
-			if isBorrowVal[ins.X] {
+			if isLiveBorrow(ins.X, ins.Pos(), ins) {
 				isBorrowVal[ins] = true
 			}
 			if fld, ok := structHoldsBorrow[ins.X]; ok {
@@ -1597,7 +1641,11 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			}
 
 		case *ssa.MakeInterface:
-			isBorrow := isBorrowVal[ins.X]
+			pos := ins.Pos()
+			if !pos.IsValid() {
+				pos = resolveInstructionPos(ins, fn)
+			}
+			isBorrow := isLiveBorrow(ins.X, pos, ins)
 			holdsBorrow := structHoldsBorrow[ins.X] != ""
 			if !isBorrow && !holdsBorrow {
 				for sVal := range structHoldsBorrow {
@@ -1608,10 +1656,6 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				}
 			}
 			if isBorrow || holdsBorrow {
-				pos := ins.Pos()
-				if !pos.IsValid() {
-					pos = resolveInstructionPos(ins, fn)
-				}
 				// A line the syntax check has reported is not reported again. A boxing with no
 				// position (an implicit conversion) cannot be matched to a line: it waits, and is
 				// reported at its function unless the function has a finding of this rule (report).
@@ -1636,7 +1680,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				if types.IsInterface(r.Type()) {
 					continue
 				}
-				if isBorrowVal[r] {
+				if isLiveBorrow(r, pos, ins) {
 					sc.report(pos, StorageViolation,
 						"second-class borrow cannot escape stack frame via return")
 					continue
@@ -1657,7 +1701,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			if !pos.IsValid() {
 				pos = resolveInstructionPos(ins, fn)
 			}
-			if isBorrowVal[ins.X] {
+			if isLiveBorrow(ins.X, pos, ins) {
 				sc.report(pos, StorageViolation,
 					"channel send cannot store second-class borrow")
 			}
@@ -1683,7 +1727,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				if !sPos.IsValid() {
 					sPos = pos
 				}
-				if isBorrowVal[st.Send] {
+				if isLiveBorrow(st.Send, sPos, ins) {
 					sc.report(sPos, StorageViolation,
 						"channel send cannot store second-class borrow")
 				}
@@ -1704,7 +1748,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			}
 			cc := ins.Common()
 			for _, arg := range cc.Args {
-				if isBorrowVal[arg] {
+				if isLiveBorrow(arg, pos, ins) {
 					sc.report(pos, StorageViolation,
 						"goroutine cannot capture second-class borrow")
 				}
@@ -1843,7 +1887,9 @@ func isDerivedFrom(v, root ssa.Value) bool {
 	if v == root {
 		return true
 	}
-	for range 16 {
+	seen := map[ssa.Value]bool{}
+	for v != nil && !seen[v] {
+		seen[v] = true
 		switch x := v.(type) {
 		case *ssa.UnOp:
 			if x.Op == token.MUL {
@@ -1891,7 +1937,9 @@ func forEachInstr(fn *ssa.Function, f func(ssa.Instruction)) {
 }
 
 func globalRoot(v ssa.Value) (*ssa.Global, bool) {
-	for range 64 {
+	seen := map[ssa.Value]bool{}
+	for v != nil && !seen[v] {
+		seen[v] = true
 		switch x := v.(type) {
 		case *ssa.Global:
 			return x, true

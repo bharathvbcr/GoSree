@@ -105,15 +105,6 @@ func use() {
 		}
 	}
 	for k, c := range seen {
-		// PRE-EXISTING: a range-over-func body is built as a yield closure and the checker visits
-		// it from both the closure and its parent, so the loop-carried BORROW002 is reported twice
-		// at one position on 9161d81 and on the fix alike. Pinned at exactly two.
-		if strings.Contains(k, "loop-carried borrow escapes") {
-			if c != 2 {
-				t.Errorf("pre-existing duplicate changed to %d reports: %s", c, k)
-			}
-			continue
-		}
 		if c > 1 {
 			t.Errorf("reported %d times: %s", c, strings.TrimSpace(k))
 		}

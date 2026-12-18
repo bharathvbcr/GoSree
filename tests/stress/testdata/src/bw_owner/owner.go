@@ -25,7 +25,7 @@ func sameField() {
 func disjointFields() {
 	var s Pair
 	a := &s.A //gosree:mut
-	b := &s.B //gosree:mut // FP(BORROW002): s.A and s.B are disjoint places; ownership is keyed on the root variable s, so any two field borrows of s conflict
+	b := &s.B //gosree:mut
 	*a = 1
 	*b = 2
 	*a = 3
