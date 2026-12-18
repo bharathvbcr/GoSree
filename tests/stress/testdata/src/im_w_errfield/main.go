@@ -15,7 +15,7 @@ func (c *counter) Error() string { return "e" }
 // Holder is accepted as imm because error is on the override table.
 //
 //gosree:imm
-type Holder struct {
+type Holder struct { // HIT(SAFE005): error is not shareable by assumption, so Holder is rejected as imm
 	err error
 }
 
@@ -32,7 +32,7 @@ func main() {
 		_ = s
 	}()
 	for i := 0; i < 1000; i++ {
-		h.err.(*counter).n++ // MISS(SAFE005): writes memory reachable from a shared imm value through its error field
+		h.err.(*counter).n++ // HIT(SAFE003): Holder is rejected as imm so h is moved to the goroutine and cannot be used after
 	}
 	wg.Wait()
 }

@@ -115,9 +115,17 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 		out[ins] = true
 	}
 	if recv := sp.receiver(); recv != nil {
-		// Every access of F happens before F returns, so no release check is needed.
-		for _, w := range waitCalls(g.fn, recv, sp.wait) {
-			join(w)
+		if sp.via == "(*sync.WaitGroup).Go" {
+			if so := syncObject(g.fn, recv); so != nil {
+				for _, a := range so.acquires {
+					join(a)
+				}
+			}
+		} else {
+			// Every access of F happens before F returns, so no release check is needed.
+			for _, w := range waitCalls(g.fn, recv, sp.wait) {
+				join(w)
+			}
 		}
 	}
 	if soleSpawn(mc, true) == nil {
@@ -252,6 +260,7 @@ func releasedClean(rels, accesses []ssa.Instruction, defers []*ssa.Defer) bool {
 // syncObj records every operation on one channel or WaitGroup made in the parent.
 type syncObj struct {
 	isChan    bool
+	hasGo     bool
 	acquires  []ssa.Instruction                   // parent receives / Wait calls
 	releases  map[*ssa.Function][]ssa.Instruction // sends, closes, Done calls (incl. deferred)
 	closures  map[*ssa.Function]*ssa.MakeClosure  // closures that capture the object
@@ -296,11 +305,11 @@ func isChanCell(t types.Type) bool {
 }
 
 func isWaitGroupPtr(t types.Type) bool {
-	p, ok := t.(*types.Pointer)
+	p, ok := types.Unalias(t).(*types.Pointer)
 	if !ok {
 		return false
 	}
-	n, ok := p.Elem().(*types.Named)
+	n, ok := types.Unalias(p.Elem()).(*types.Named)
 	if !ok {
 		return false
 	}
@@ -445,13 +454,18 @@ func (so *syncObj) call(fn *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommo
 			return false
 		}
 		so.releases[fn] = append(so.releases[fn], ins)
+	case "(*sync.WaitGroup).Go":
+		c, isCall := ins.(*ssa.Call)
+		if !inParent || !isCall {
+			return false
+		}
+		so.hasGo = true
+		_ = c
 	case "(*sync.WaitGroup).Wait":
 		if inParent && !deferred {
 			so.acquires = append(so.acquires, ins)
 		}
 	default:
-		// Includes (*sync.WaitGroup).Go: a WaitGroup that also starts callbacks is not a captured
-		// sync object here. Those callbacks join through their own Wait rule (computeJoins).
 		return false
 	}
 	return true
@@ -462,6 +476,10 @@ func (so *syncObj) call(fn *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommo
 // through it; every Add is in the parent, adds a positive constant, runs at most once and before
 // any of those goroutines starts; and the Adds sum to the number of those goroutines.
 func (so *syncObj) waitGroupOK() bool {
+	if so.hasGo && len(so.releases) > 0 {
+		// Mixing WaitGroup.Go with manual Done calls invalidates Wait as a join.
+		return false
+	}
 	var starts []ssa.Instruction
 	for cf, rels := range so.releases {
 		mc := so.closures[cf]

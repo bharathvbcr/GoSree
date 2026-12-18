@@ -32,14 +32,14 @@ func contextAfterFunc(ctx context.Context) {
 	j.ID = 2 // want `SAFE003: variable j is used after it was captured by a goroutine started by context\.AfterFunc`
 }
 
-// A context.CancelFunc may be called by several goroutines at once (documented), so a watchdog that
-// cancels and the deferred cancel share it.
+// context.CancelFunc is an ordinary func() type without a shareable override: sharing it across a
+// goroutine boundary without synchronisation is rejected fail-closed.
 func cancelWatchdog(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	defer cancel() // want `SAFE003: this deferred call uses variable cancel, which runs when the function returns, after it was started on a goroutine by time\.AfterFunc`
 	t := time.AfterFunc(time.Second, cancel)
 	defer t.Stop()
-	t2 := time.AfterFunc(time.Second, func() { cancel() })
+	t2 := time.AfterFunc(time.Second, func() { cancel() }) // want `SAFE003: variable cancel is used after it was started on a goroutine by time\.AfterFunc`
 	defer t2.Stop()
 	<-ctx.Done()
 }

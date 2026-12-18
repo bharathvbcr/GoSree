@@ -20,7 +20,7 @@ func register() {
 	regMu.Lock()
 	registry["a"] = j
 	regMu.Unlock()
-	j.ID = 1 // MISS(SAFE003): the map is guarded, the job in it is not; after Unlock the publisher writes j while bumpRegistered writes it under the lock
+	j.ID = 1 // HIT(SAFE003): storing into guarded registry transfers ownership; writing j after Unlock is a use-after-move
 }
 
 func bumpRegistered() {
@@ -53,7 +53,7 @@ func hubPublish(h *Hub) {
 	h.mu.Lock()
 	h.cur = j
 	h.mu.Unlock()
-	j.ID = 1 // MISS(SAFE003): j is stored into a guarded field of a Hub whose loop already runs on another goroutine; the write after Unlock races with loop
+	j.ID = 1 // HIT(SAFE003): j is stored into a guarded field of a Hub; the write after Unlock is a use-after-move
 }
 
 // control: a package-level channel is still a send.

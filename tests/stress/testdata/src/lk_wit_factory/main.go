@@ -22,9 +22,9 @@ func countingHandler() http.HandlerFunc {
 func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", countingHandler())
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	url := srv.URL
+	srv := httptest.NewServer(mux) // FP(SAFE004): httptest.NewServer starts a server goroutine
+	defer srv.Close()              // FP(SAFE002) FP(SAFE003) FP(SAFE004): httptest.Server moves receiver across Start/Close
+	url := srv.URL                 // FP(SAFE003): read after deferred Close move
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Add(1)

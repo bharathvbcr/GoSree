@@ -12,10 +12,10 @@ type counter struct{ n int }
 
 func (c *counter) Error() string { return "e" }
 
-// ErrHolder holds an error interface; the override table assumes error values are never mutated.
+// ErrHolder holds an error interface; error is no longer assumed shareable, so ErrHolder is rejected.
 //
 //gosree:imm
-type ErrHolder struct {
+type ErrHolder struct { // HIT(SAFE005)
 	err error
 }
 

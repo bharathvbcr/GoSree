@@ -16,7 +16,7 @@ func (g *Group) Go(f func() error) {
 		if err := f(); err != nil {
 			g.mu.Lock()
 			if g.err == nil {
-				g.err = err
+				g.err = err // HIT(SAFE002)
 			}
 			g.mu.Unlock()
 		}
@@ -27,5 +27,5 @@ func (g *Group) Wait() error {
 	g.wg.Wait()
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.err
+	return g.err // HIT(SAFE009)
 }

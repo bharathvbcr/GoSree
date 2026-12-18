@@ -180,6 +180,7 @@ var adv2RegressIntended = map[string]string{
 	"embSetter":  "an embedded Setter is a child",
 	"arrSetter":  "[2]Setter is a by-value container of a child",
 	"chanSetter": "chan *Setter reaches Setter",
+	"e":          "error is no longer shareable by assumption (removed from kinds.overrides)",
 }
 
 func TestAdv2RegressionClasses(t *testing.T) {

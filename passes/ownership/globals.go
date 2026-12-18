@@ -32,10 +32,12 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 			if w, ok := writeOf(ins); ok {
 				addr := w.addr
 				g, ok := st.globalRoot(addr)
-				if !ok || g.Pkg != st.ssa.Pkg {
+				if !ok {
 					return
 				}
-				mutated[g] = true
+				if g.Pkg == st.ssa.Pkg {
+					mutated[g] = true
+				}
 				if w.grows {
 					return // append changes a package variable only through the store of its result
 				}
@@ -389,13 +391,17 @@ func rootsAtParam(v ssa.Value, fn *ssa.Function) bool {
 
 func (st *state) checkGlobals() {
 	writes := st.globalWrites
-	globals := make([]*ssa.Global, 0, len(writes))
+	var localGlobals, externalGlobals []*ssa.Global
 	for g := range writes {
-		globals = append(globals, g)
+		if g.Pkg == st.ssa.Pkg {
+			localGlobals = append(localGlobals, g)
+		} else {
+			externalGlobals = append(externalGlobals, g)
+		}
 	}
 	// Source order, not the order of token.Pos (comparePos): the message names the first write.
-	sort.Slice(globals, func(i, j int) bool { return st.comparePos(globals[i].Pos(), globals[j].Pos()) < 0 })
-	for _, g := range globals {
+	sort.Slice(localGlobals, func(i, j int) bool { return st.comparePos(localGlobals[i].Pos(), localGlobals[j].Pos()) < 0 })
+	for _, g := range localGlobals {
 		ws := writes[g]
 		sort.Slice(ws, func(i, j int) bool { return st.comparePos(ws[i], ws[j]) < 0 })
 		related := make([]analysis.RelatedInformation, 0, len(ws))
@@ -405,6 +411,28 @@ func (st *state) checkGlobals() {
 		st.reportRelated(g.Pos(), GlobalUse, fmt.Sprintf(
 			"package variable %s is written outside init%s; guard it with //gosree:guarded_by or write it only during initialisation",
 			g.Name(), st.at(ws[0])), related)
+	}
+	for _, g := range externalGlobals {
+		ws := writes[g]
+		sort.Slice(ws, func(i, j int) bool { return st.comparePos(ws[i], ws[j]) < 0 })
+		writes[g] = ws
+	}
+	sort.Slice(externalGlobals, func(i, j int) bool {
+		if c := st.comparePos(writes[externalGlobals[i]][0], writes[externalGlobals[j]][0]); c != 0 {
+			return c < 0
+		}
+		return externalGlobals[i].String() < externalGlobals[j].String()
+	})
+	for _, g := range externalGlobals {
+		name := g.Name()
+		if g.Pkg != nil && g.Pkg.Pkg != nil {
+			name = g.Pkg.Pkg.Name() + "." + name
+		}
+		for _, w := range writes[g] {
+			st.report(w, GlobalUse, fmt.Sprintf(
+				"package variable %s is written outside init; guard it with //gosree:guarded_by or write it only during initialisation",
+				name))
+		}
 	}
 }
 

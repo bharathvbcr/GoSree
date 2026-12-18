@@ -58,13 +58,18 @@ func (st *state) validateImm() {
 	}
 }
 
-func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type, cls *kinds.Classifier, seen map[types.Type]bool) string {
+func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type, embedded bool, cls *kinds.Classifier, seen map[types.Type]bool) string {
 	cur := types.Unalias(curType)
 	if seen[cur] {
 		return ""
 	}
 	if _, isNamed := cur.(*types.Named); isNamed && cur != rootNamed {
-		return ""
+		if !embedded {
+			return ""
+		}
+		if _, isStruct := cur.Underlying().(*types.Struct); !isStruct {
+			return ""
+		}
 	}
 	seen[cur] = true
 	switch u := cur.Underlying().(type) {
@@ -72,11 +77,11 @@ func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type
 		if !cls.Shareable(u.Elem()) {
 			return fmt.Sprintf("field %s has type %s", fieldPath, fieldType)
 		}
-		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, cls, seen); prob != "" {
+		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, false, cls, seen); prob != "" {
 			return prob
 		}
 	case *types.Array:
-		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, cls, seen); prob != "" {
+		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, false, cls, seen); prob != "" {
 			return prob
 		}
 	case *types.Struct:
@@ -85,7 +90,7 @@ func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type
 			if sf.Exported() {
 				return fmt.Sprintf("field %s is exported, so other packages could write it", subPath)
 			}
-			if prob := immNestedProblem(subPath, sf.Type(), sf.Type(), rootNamed, cls, seen); prob != "" {
+			if prob := immNestedProblem(subPath, sf.Type(), sf.Type(), rootNamed, sf.Embedded(), cls, seen); prob != "" {
 				return prob
 			}
 		}
@@ -108,7 +113,7 @@ func immShapeProblem(tn *types.TypeName, cls *kinds.Classifier, guarded map[*typ
 		if guarded[f.Origin()] != nil {
 			continue
 		}
-		if prob := immNestedProblem(f.Name(), f.Type(), f.Type(), tn.Type(), cls, map[types.Type]bool{}); prob != "" {
+		if prob := immNestedProblem(f.Name(), f.Type(), f.Type(), tn.Type(), f.Embedded(), cls, map[types.Type]bool{}); prob != "" {
 			return prob
 		}
 		if !cls.Shareable(f.Type()) {
@@ -564,11 +569,16 @@ func (st *state) checkImmDerivedCalls(fa *ssa.FieldAddr, immType types.Type, val
 
 func (st *state) checkImmStore(s *ssa.Store) {
 	// Direct store into a variable of imm type (or a struct/array containing an imm value):
-	// reassigning a local variable is allowed; storing through any other pointer is a write to shared immutable memory.
+	// reassigning a local variable whose address is never taken or captured is allowed; storing
+	// through any other pointer, or overwriting an exposed local allocation, writes shared immutable memory.
 	if pt := pointee(s.Addr.Type()); pt != nil {
 		if t := st.immInValueType(pt); t != nil {
 			if a, ok := s.Addr.(*ssa.Alloc); ok {
-				if a.Comment != "complit" || st.inComplit(a, s.Pos()) {
+				if a.Comment == "complit" {
+					if st.inComplit(a, s.Pos()) {
+						return
+					}
+				} else if immLocalStoreSafe(a, s) {
 					return
 				}
 			}
@@ -592,6 +602,57 @@ func (st *state) checkImmStore(s *ssa.Store) {
 	st.report(pos, Imm, fmt.Sprintf("write to a field of %s, which is %s; imm values are only written by their composite literal", typeName(immType), prefix))
 }
 
+// immAllocExposures returns every referrer of a that takes its address (or an element/field address
+// used for anything other than direct reads) or captures it in a closure.
+func immAllocExposures(a *ssa.Alloc) []ssa.Instruction {
+	if a == nil || a.Referrers() == nil {
+		return nil
+	}
+	var out []ssa.Instruction
+	for _, r := range *a.Referrers() {
+		switch r := r.(type) {
+		case *ssa.Store:
+			if r.Addr == a {
+				continue
+			}
+		case *ssa.UnOp:
+			if r.Op == token.MUL {
+				continue
+			}
+		case *ssa.DebugRef:
+			continue
+		case *ssa.FieldAddr:
+			if onlyReads(r) {
+				continue
+			}
+		case *ssa.IndexAddr:
+			if onlyReads(r) {
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// immLocalStoreSafe reports whether storing into a non-complit imm-containing local allocation a
+// cannot overwrite memory observed through a taken address or closure capture.
+func immLocalStoreSafe(a *ssa.Alloc, s *ssa.Store) bool {
+	exposures := immAllocExposures(a)
+	if len(exposures) == 0 {
+		return true
+	}
+	if a.Comment == "new" || reachableAfter(s)(s) {
+		return false
+	}
+	for _, exp := range exposures {
+		if !dominates(s, exp) {
+			return false
+		}
+	}
+	return true
+}
+
 func (st *state) checkImmAddr(a *ssa.Alloc) {
 	if a.Comment == "complit" {
 		return
@@ -613,6 +674,10 @@ func (st *state) checkImmAddr(a *ssa.Alloc) {
 		case *ssa.DebugRef, *ssa.MakeClosure:
 			continue
 		case *ssa.FieldAddr:
+			if onlyReads(r) {
+				continue
+			}
+		case *ssa.IndexAddr:
 			if onlyReads(r) {
 				continue
 			}
@@ -777,6 +842,10 @@ func onlyReads(v ssa.Value) bool {
 				return false
 			}
 		case *ssa.FieldAddr:
+			if !onlyReads(r) {
+				return false
+			}
+		case *ssa.IndexAddr:
 			if !onlyReads(r) {
 				return false
 			}
