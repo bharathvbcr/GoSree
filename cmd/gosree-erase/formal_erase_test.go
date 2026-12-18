@@ -459,3 +459,37 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizeObjdumpInstructionRebasesArchiveOffsets(t *testing.T) {
+	// Identical instructions emitted at different non-zero archive offsets (Go 1.27+ objdump)
+	// must normalize to the same function-relative offsets, while differing targets must differ.
+	origJBE := normalizeObjdumpInstruction([]string{"main.go:3", "0x3c44", "7657", "JBE", "0x3c9d"}, 0x3c40)
+	erasedJBE := normalizeObjdumpInstruction([]string{"main.go:3", "0x2f79", "7657", "JBE", "0x2fd2"}, 0x2f75)
+	if origJBE != "JBE 0x5d" || erasedJBE != origJBE {
+		t.Fatalf("JBE rebase mismatch: orig=%q erased=%q, want %q", origJBE, erasedJBE, "JBE 0x5d")
+	}
+
+	driftedJBE := normalizeObjdumpInstruction([]string{"main.go:3", "0x2f79", "7659", "JBE", "0x2fd4"}, 0x2f75)
+	if driftedJBE == origJBE {
+		t.Fatalf("expected drifted JBE target to differ from %q, got %q", origJBE, driftedJBE)
+	}
+
+	origCall := normalizeObjdumpInstruction([]string{"main.go:4", "0x3c54", "e800000000", "CALL", "0x3c59", "[1:5]R_CALL:runtime.convT64<1>"}, 0x3c40)
+	erasedCall := normalizeObjdumpInstruction([]string{"main.go:4", "0x2f89", "e800000000", "CALL", "0x2f8e", "[1:5]R_CALL:runtime.convT64<1>"}, 0x2f75)
+	if origCall != "CALL 0x19 [1:5]R_CALL:runtime.convT64<1>" || erasedCall != origCall {
+		t.Fatalf("CALL rebase mismatch: orig=%q erased=%q", origCall, erasedCall)
+	}
+
+	// Non-branch instructions must not rewrite immediate or displacement operands.
+	mov := normalizeObjdumpInstruction([]string{"main.go:5", "0x3c60", "488b4010", "MOVQ", "0x10(AX),", "BX"}, 0x3c40)
+	if mov != "MOVQ 0x10(AX), BX" {
+		t.Fatalf("MOVQ unexpectedly altered: %q", mov)
+	}
+
+	// Generic symbol headers with spaces (e.g. go.shape.struct { ID int }) must match anyTextHeaderRe.
+	hdr := "TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go"
+	m := anyTextHeaderRe.FindStringSubmatch(hdr)
+	if m == nil || m[1] != "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap" {
+		t.Fatalf("anyTextHeaderRe failed to parse generic symbol header: %v", m)
+	}
+}

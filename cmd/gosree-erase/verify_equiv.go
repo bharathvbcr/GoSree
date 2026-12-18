@@ -1380,9 +1380,53 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)(?:\s|$)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
 )
+
+func isBranchOrCallMnemonic(mnemonic string) bool {
+	if mnemonic == "CALL" || strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "LOOP") {
+		return true
+	}
+	switch mnemonic {
+	case "B", "BL", "CBZ", "CBNZ", "TBZ", "TBNZ",
+		"BEQ", "BNE", "BCS", "BHS", "BCC", "BLO", "BMI", "BPL",
+		"BVS", "BVC", "BHI", "BLS", "BGE", "BLT", "BGT", "BLE":
+		return true
+	}
+	return strings.HasPrefix(mnemonic, "B.")
+}
+
+// normalizeObjdumpInstruction converts archive-relative branch/call hex targets
+// emitted by Go 1.27+ `go tool objdump` on `.a` archives back into
+// function-relative offsets (relative to baseAddr) so identical functions at
+// different archive offsets compare equal while preserving intra-function
+// control-flow fidelity.
+func normalizeObjdumpInstruction(fields []string, baseAddr uint64) string {
+	mnemonic := fields[3]
+	ops := make([]string, len(fields)-3)
+	copy(ops, fields[3:])
+	if baseAddr != 0 && isBranchOrCallMnemonic(mnemonic) {
+		for i := 1; i < len(ops); i++ {
+			tok := ops[i]
+			trailingComma := strings.HasSuffix(tok, ",")
+			raw := strings.TrimSuffix(tok, ",")
+			if !strings.HasPrefix(raw, "0x") {
+				continue
+			}
+			addr, err := strconv.ParseUint(raw, 0, 64)
+			if err != nil || addr < baseAddr {
+				continue
+			}
+			rebased := fmt.Sprintf("0x%x", addr-baseAddr)
+			if trailingComma {
+				rebased += ","
+			}
+			ops[i] = rebased
+		}
+	}
+	return stmpCounterRe.ReplaceAllString(strings.Join(ops, " "), "..stmp")
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1396,6 +1440,8 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 	}
 	funcs := make(map[string][]string)
 	var curFn string
+	var baseAddr uint64
+	var hasBaseAddr bool
 	for _, raw := range strings.Split(string(out), "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
@@ -1408,9 +1454,11 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 			}
 			if !strings.HasPrefix(fullSym, symPrefix) {
 				curFn = ""
+				hasBaseAddr = false
 				continue
 			}
 			curFn = strings.TrimPrefix(fullSym, symPrefix)
+			hasBaseAddr = false
 			if _, exists := funcs[curFn]; !exists {
 				funcs[curFn] = nil
 			}
@@ -1425,11 +1473,17 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
 			continue
 		}
+		if !hasBaseAddr {
+			if addr, err := strconv.ParseUint(fields[1], 0, 64); err == nil {
+				baseAddr = addr
+				hasBaseAddr = true
+			}
+		}
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		normalized := normalizeObjdumpInstruction(fields, baseAddr)
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
