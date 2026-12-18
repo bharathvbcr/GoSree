@@ -10,6 +10,7 @@ import (
 	"github.com/bharathvbcr/gosree/passes/borrow"
 	"github.com/bharathvbcr/gosree/passes/errcheck"
 	"github.com/bharathvbcr/gosree/passes/ownership"
+	"github.com/bharathvbcr/gosree/passes/syncproto"
 	"github.com/bharathvbcr/gosree/passes/unsafeban"
 )
 
@@ -31,6 +32,7 @@ func Analyzers() []*analysis.Analyzer {
 		ownership.Analyzer,
 		borrow.Analyzer,
 		errcheck.Analyzer,
+		syncproto.Analyzer,
 		stale.Analyzer,
 	}
 }
