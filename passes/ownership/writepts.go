@@ -69,15 +69,17 @@ type ptKey struct {
 }
 
 type writePts struct {
-	st         *state
-	fn         *ssa.Function
-	nodes      []ptNode
-	intern     map[ptKey]int
-	valPts     map[ssa.Value]map[int]bool
-	memPts     map[int]map[int]bool
-	structCopy map[int]map[int]bool
-	edges      int
-	cut        bool
+	st          *state
+	fn          *ssa.Function
+	nodes       []ptNode
+	intern      map[ptKey]int
+	valPts      map[ssa.Value]map[int]bool
+	memPts      map[int]map[int]bool
+	structCopy  map[int]map[int]bool
+	callResLoc  map[ssa.Value]int
+	nextLocalID int
+	edges       int
+	cut         bool
 }
 
 func newWritePts(st *state, fn *ssa.Function) *writePts {
@@ -88,6 +90,7 @@ func newWritePts(st *state, fn *ssa.Function) *writePts {
 		valPts:     map[ssa.Value]map[int]bool{},
 		memPts:     map[int]map[int]bool{},
 		structCopy: map[int]map[int]bool{},
+		callResLoc: map[ssa.Value]int{},
 	}
 }
 
@@ -249,7 +252,6 @@ func computeWriteSummary(fn *ssa.Function, g *graph, st *state) (writeParam, wri
 	for j, fv := range fn.FreeVars {
 		w.addVal(fv, w.newRoot(ptRootFree, j))
 	}
-	localID := 0
 	globalIDs := map[*ssa.Global]int{}
 	globalRoot := func(gl *ssa.Global) int {
 		if id, ok := globalIDs[gl]; ok {
@@ -263,8 +265,8 @@ func computeWriteSummary(fn *ssa.Function, g *graph, st *state) (writeParam, wri
 		for _, ins := range b.Instrs {
 			switch x := ins.(type) {
 			case *ssa.Alloc, *ssa.MakeSlice, *ssa.MakeMap, *ssa.MakeClosure:
-				w.addVal(x.(ssa.Value), w.newRoot(ptRootLocal, localID))
-				localID++
+				w.addVal(x.(ssa.Value), w.newRoot(ptRootLocal, w.nextLocalID))
+				w.nextLocalID++
 			}
 			var opBuf [8]*ssa.Value
 			for _, op := range ins.Operands(opBuf[:0]) {
@@ -507,6 +509,17 @@ func (w *writePts) propagateInstr(ins ssa.Instruction) bool {
 					changed = true
 				}
 			}
+			for src := range w.structCopy[loc] {
+				srcField := w.step(src, ptStepField, x.Field)
+				if w.addStructCopy(floc, srcField) {
+					changed = true
+				}
+				if isPointerLike(x.Type()) {
+					if w.addVal(x, srcField) {
+						changed = true
+					}
+				}
+			}
 		}
 	case *ssa.Index:
 		for loc := range w.valPts[x.X] {
@@ -519,8 +532,25 @@ func (w *writePts) propagateInstr(ins ssa.Instruction) bool {
 					changed = true
 				}
 			}
+			for src := range w.structCopy[loc] {
+				srcElem := w.step(src, ptStepElem, 0)
+				if w.addStructCopy(eloc, srcElem) {
+					changed = true
+				}
+				if isPointerLike(x.Type()) {
+					if w.addVal(x, srcElem) {
+						changed = true
+					}
+				}
+			}
 		}
 	case *ssa.Lookup:
+		elemType := x.Type()
+		if x.CommaOk {
+			if tup, ok := elemType.(*types.Tuple); ok && tup.Len() > 0 {
+				elemType = tup.At(0).Type()
+			}
+		}
 		for loc := range w.valPts[x.X] {
 			eloc := w.step(loc, ptStepElem, 0)
 			if w.addVal(x, eloc) {
@@ -529,6 +559,13 @@ func (w *writePts) propagateInstr(ins ssa.Instruction) bool {
 			for vloc := range w.memPts[eloc] {
 				if w.addVal(x, vloc) {
 					changed = true
+				}
+			}
+			for src := range w.structCopy[loc] {
+				if isPointerLike(elemType) {
+					if w.addVal(x, w.step(src, ptStepElem, 0)) {
+						changed = true
+					}
 				}
 			}
 		}
@@ -614,6 +651,18 @@ func (w *writePts) propagateInstr(ins ssa.Instruction) bool {
 	return changed
 }
 
+func (w *writePts) callResultLocal(res ssa.Value) int {
+	if id, ok := w.callResLoc[res]; ok {
+		return id
+	}
+	id := w.newRoot(ptRootLocal, w.nextLocalID)
+	w.nextLocalID++
+	if id >= 0 {
+		w.callResLoc[res] = id
+	}
+	return id
+}
+
 func (w *writePts) propagateCallResult(call *ssa.Call, res ssa.Value, k int) bool {
 	cc := call.Common()
 	if b, ok := cc.Value.(*ssa.Builtin); ok {
@@ -639,8 +688,25 @@ func (w *writePts) propagateCallResult(call *ssa.Call, res ssa.Value, k int) boo
 				for d := 0; d < l.DepthA; d++ {
 					target = w.step(target, ptStepDeref, 0)
 				}
-				if w.addVal(res, target) {
-					changed = true
+				if l.DepthB == 0 {
+					if w.addVal(res, target) {
+						changed = true
+					}
+				} else {
+					// DepthB > 0: res is a fresh local container whose pointees
+					// (at least DepthB pointers below res) alias target. Writing
+					// fields of res itself writes only the local container; writing
+					// through pointer/map/slice fields loaded from res reaches target.
+					localRes := w.callResultLocal(res)
+					if w.addVal(res, localRes) {
+						changed = true
+					}
+					if w.addStructCopy(localRes, target) {
+						changed = true
+					}
+					if w.addMem(localRes, target) {
+						changed = true
+					}
 				}
 			}
 		}

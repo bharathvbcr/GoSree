@@ -198,15 +198,46 @@ func (s *Server) WritesMapThroughValueCopy() {
 func (s *Server) DirectFieldWrite() {
 	s.val++
 }
+
+// clone returns a shallow copy of s (DepthA=1, DepthB=1 link).
+func (s *Server) clone() *Server {
+	cp := *s
+	return &cp
+}
+
+// ReadOnlyThroughCloneHelper mutates only a scalar field on the shallow copy returned by clone.
+// Must NOT mark s as written.
+func (s *Server) ReadOnlyThroughCloneHelper(v int) *Server {
+	cp := s.clone()
+	cp.val = v
+	return cp
+}
+
+// WritesMapThroughCloneHelper mutates the shared map through the shallow copy returned by clone.
+// Must STILL mark s as written!
+func (s *Server) WritesMapThroughCloneHelper() {
+	cp := s.clone()
+	cp.items["k"] = 1
+}
+
+// WritesPtrThroughCloneHelper mutates the shared *Cfg through the shallow copy returned by clone.
+// Must STILL mark s as written!
+func (s *Server) WritesPtrThroughCloneHelper() {
+	cp := s.clone()
+	cp.cfg.Count++
+}
 `
 	_, _, st := runOwnershipOnSrc(t, src)
 
 	wantWrites := map[string]bool{
-		"ReadOnlyWithLocalAlloc":    false,
-		"ReadOnlyValueCopy":         false,
-		"WritesThroughLocalStruct":  true,
-		"WritesMapThroughValueCopy": true,
-		"DirectFieldWrite":          true,
+		"ReadOnlyWithLocalAlloc":      false,
+		"ReadOnlyValueCopy":           false,
+		"WritesThroughLocalStruct":    true,
+		"WritesMapThroughValueCopy":   true,
+		"DirectFieldWrite":            true,
+		"ReadOnlyThroughCloneHelper":  false,
+		"WritesMapThroughCloneHelper": true,
+		"WritesPtrThroughCloneHelper": true,
 	}
 	found := map[string]bool{}
 	for fn, sum := range st.sums {
