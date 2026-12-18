@@ -84,10 +84,6 @@ func reachableAfterTransferWithMask(g *graph, t transfer, seen []bool) func(ssa.
 	}
 }
 
-func reachableAfterTransfer(t transfer) func(ssa.Instruction) bool {
-	return reachableAfterTransferWithMask(nil, t, reachableBlocksForTransfer(t))
-}
-
 func usesValue(ins ssa.Instruction, w ssa.Value) bool {
 	var buf [8]*ssa.Value
 	for _, op := range ins.Operands(buf[:0]) {
