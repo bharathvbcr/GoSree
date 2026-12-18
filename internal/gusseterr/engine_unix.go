@@ -25,7 +25,6 @@ import (
 const (
 	opcodeSolve         uint32 = 0
 	opcodeSelfTestPanic uint32 = 0x7fff_0001
-	maxInlineFrame             = 4096
 	poolSize                   = 4
 )
 
@@ -38,9 +37,6 @@ var (
 	closed    atomic.Bool
 	opens     atomic.Int64
 	crossings atomic.Int64
-
-	// bufferMem orders reads/writes of Rust-owned Buffer slices against Handle.Close.
-	bufferMem sync.RWMutex
 )
 
 func register() error {
@@ -86,60 +82,12 @@ func sharedHandle() (*gusset.Handle, error) {
 
 func retire(h *gusset.Handle) {
 	if current.CompareAndSwap(h, nil) {
-		go func() { _ = closeHandle(h) }()
+		go func() { _ = h.Close() }()
 	}
-}
-
-func closeHandle(h *gusset.Handle) error {
-	bufferMem.Lock()
-	defer bufferMem.Unlock()
-	return h.Close()
 }
 
 func poisoned(err error) bool {
 	return errors.Is(err, gusset.ErrPanic) || errors.Is(err, gusset.ErrPoisoned)
-}
-
-func withBuffer(b *gusset.Buffer, fn func([]byte) bool) bool {
-	bufferMem.RLock()
-	defer bufferMem.RUnlock()
-	return fn(b.Bytes())
-}
-
-func roundTrip(ctx context.Context, h *gusset.Handle, frame []byte) ([]byte, error) {
-	if len(frame) <= maxInlineFrame {
-		return h.Call(ctx, frame)
-	}
-	in, err := h.NewBuffer(len(frame))
-	if err != nil {
-		return nil, err
-	}
-	defer in.Free()
-	if !withBuffer(in, func(dst []byte) bool {
-		if len(dst) != len(frame) {
-			return false
-		}
-		copy(dst, frame)
-		return true
-	}) {
-		return nil, fmt.Errorf("gusseterr: input buffer unavailable: %w", gusset.ErrClosed)
-	}
-	out, err := h.CallBuffer(ctx, in)
-	if err != nil {
-		return nil, err
-	}
-	defer out.Free()
-	var result []byte
-	if !withBuffer(out, func(src []byte) bool {
-		if src == nil {
-			return false
-		}
-		result = append([]byte(nil), src...)
-		return true
-	}) {
-		return nil, fmt.Errorf("gusseterr: output buffer unavailable: %w", gusset.ErrClosed)
-	}
-	return result, nil
 }
 
 // SolveFrame sends a GSE1 request frame to the Rust Gusset engine and returns
@@ -157,7 +105,7 @@ func SolveFrame(ctx context.Context, frame []byte) ([]byte, error) {
 			return nil, err
 		}
 		crossings.Add(1)
-		out, err := roundTrip(sctx, h, frame)
+		out, err := h.CallBytes(sctx, frame)
 		if err == nil {
 			return out, nil
 		}
@@ -281,7 +229,7 @@ func Close() error {
 	if h == nil {
 		return nil
 	}
-	return closeHandle(h)
+	return h.Close()
 }
 
 // Shutdown drains Gusset process-wide within drain and closes the shared handle.
