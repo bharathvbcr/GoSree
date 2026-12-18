@@ -61,7 +61,9 @@ mod tests {
 
     #[test]
     fn init_is_idempotent_and_succeeds() {
+        // SAFETY: `gosree_gusset_init` takes no pointers and is idempotent via `OnceLock`.
         let rc1 = unsafe { gosree_gusset_init() };
+        // SAFETY: Second call exercises the idempotent fast path after initialization.
         let rc2 = unsafe { gosree_gusset_init() };
         assert_eq!(rc1, 0);
         assert_eq!(rc2, 0);
@@ -72,5 +74,14 @@ mod tests {
         let frame = gosree_errsolve::encode_package(&[]);
         let resp = gosree_errsolve::solve_frame(&frame, || true).expect("empty solve");
         assert_eq!(&resp[0..4], b"GSR1");
+    }
+
+    #[test]
+    #[should_panic(expected = "attempt to add with overflow")]
+    fn release_overflow_checks_trap_integer_overflow() {
+        // Fails under `--release` (`cfg!(not(debug_assertions))`) unless
+        // `[profile.release]` sets `overflow-checks = true`.
+        let sum = std::hint::black_box(usize::MAX) + std::hint::black_box(1);
+        std::hint::black_box(sum);
     }
 }
