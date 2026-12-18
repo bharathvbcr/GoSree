@@ -275,7 +275,7 @@ func (st *state) resolveInvokeTargets(caller *ssa.Function, cc *ssa.CallCommon) 
 	}
 	q := st.ask()
 	concretes, incomplete := q.resolveInterfaceTypes(caller, cc.Value)
-	if incomplete || len(concretes) == 0 {
+	if incomplete || q.cut || len(concretes) == 0 {
 		if iface, ok := cc.Value.Type().Underlying().(*types.Interface); ok && iface.NumMethods() > 0 {
 			for _, ct := range st.pkgConcreteTypes() {
 				if !types.Implements(ct, iface) {
