@@ -27,8 +27,8 @@ func locked() {}
 func twice(j *Job) { _ = j }
 
 func hatchTwice(p *int) uintptr {
-	//gosree:unsafe reviewed
-	//gosree:unsafe reviewed again // HIT(SAFE007)
+	//gosree:unsafe SAFE001 reviewed
+	//gosree:unsafe SAFE001 reviewed again // HIT(SAFE007)
 	return uintptr(unsafe.Pointer(p))
 }
 

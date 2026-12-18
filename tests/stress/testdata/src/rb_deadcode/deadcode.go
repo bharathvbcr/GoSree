@@ -57,7 +57,7 @@ func deadUnsafe(ch chan *Job) {
 	j := &Job{}
 	ch <- j
 	panic("y")
-	//gosree:unsafe only in dead code
+	//gosree:unsafe SAFE003 only in dead code
 	j.ID = 2
 }
 

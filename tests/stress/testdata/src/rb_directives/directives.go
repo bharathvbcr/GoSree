@@ -3,14 +3,14 @@
 // It does not: every placement below is either applied, reported as SAFE007, or ignored.
 package rb_directives
 
-//gosree:unsafe on an import declaration
+//gosree:unsafe SAFE001 on an import declaration
 import (
 	//gosree:iso x // HIT(SAFE007)
 	"sync"
 )
 
 //gosree:imm // HIT(SAFE007)
-//gosree:unsafe a type group
+//gosree:unsafe SAFE005 a type group
 type (
 	//gosree:imm
 	A struct{ a int }
@@ -18,7 +18,7 @@ type (
 	B struct{ b *int }
 )
 
-//gosree:unsafe const block
+//gosree:unsafe SAFE001 const block
 const (
 	//gosree:mut // HIT(SAFE007)
 	C1 = iota
@@ -66,24 +66,24 @@ func emptyVerb() {}
 //gosree:unsafe // HIT(SAFE007)
 func emptyReason() {}
 
-/*gosree:unsafe block form */
+/*gosree:unsafe SAFE001 block form */
 func blockForm() {}
 
 /*gosree:mut*/   // HIT(SAFE007)
 func blockMut() {}
 
-//gosree:unsafe trailing // with a comment
+//gosree:unsafe SAFE001 trailing // with a comment
 func trailing() {}
 
-//gosree:unsafe	tab separated reason // a tab separates verb and reason as a space does
+//gosree:unsafe	SAFE001 tab separated reason // a tab separates verb and reason as a space does
 func tabbed() {}
 
 func statements(ch chan *int) (r int) {
-	//gosree:unsafe label
+	//gosree:unsafe SAFE001 label
 L:
-	for i := 0; i < 2; i++ { //gosree:unsafe same-line for
+	for i := 0; i < 2; i++ { //gosree:unsafe SAFE001 same-line for
 		switch i { //gosree:rob // HIT(SAFE007)
-		//gosree:unsafe case clause
+		//gosree:unsafe SAFE001 case clause
 		case 0:
 			//gosree:mut // HIT(SAFE007)
 			continue L
@@ -105,17 +105,17 @@ L:
 	_, _ = p, q
 	//gosree:mut
 	var _ = &x
-	//gosree:unsafe defer
+	//gosree:unsafe SAFE001 defer
 	defer func() { r++ }()
-	//gosree:unsafe go
+	//gosree:unsafe SAFE001 go
 	go func() {}()
-	//gosree:unsafe select
+	//gosree:unsafe SAFE001 select
 	select {
-	//gosree:unsafe comm clause
+	//gosree:unsafe SAFE001 comm clause
 	default:
 	}
 	s := []int{
-		//gosree:unsafe inside a composite literal // HIT(SAFE007)
+		//gosree:unsafe SAFE001 inside a composite literal // HIT(SAFE007)
 		1,
 		2, //gosree:mut // HIT(SAFE007)
 	}
@@ -124,11 +124,11 @@ L:
 	//gosree:rob
 	r = *p /* gosree:mut */ + *q // HIT(SAFE007) the space after "/*" makes this a near miss, which is reported and not applied
 	{
-		//gosree:unsafe empty block follows // HIT(SAFE007)
+		//gosree:unsafe SAFE001 empty block follows // HIT(SAFE007)
 	}
-	//gosree:unsafe return
+	//gosree:unsafe SAFE001 return
 	return r
-	//gosree:unsafe after return, nothing follows in this block // HIT(SAFE007)
+	//gosree:unsafe SAFE001 after return, nothing follows in this block // HIT(SAFE007)
 }
 
 type S struct {
@@ -170,8 +170,8 @@ func generic[T any]() {
 func (r *S) recv() { r.f1 = 1 }
 
 func init() {
-	//gosree:unsafe in init
+	//gosree:unsafe SAFE009 in init
 	counter = 1
 }
 
-//gosree:unsafe at the end of the file with nothing after it // HIT(SAFE007)
+//gosree:unsafe SAFE001 at the end of the file with nothing after it // HIT(SAFE007)
