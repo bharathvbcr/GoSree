@@ -404,3 +404,393 @@ func main() {
 		t.Errorf("gate breached: object file %s was created despite SAFE001 violation with symlink stdlib evasion!", outObj)
 	}
 }
+
+// TestGateAdversarialFlagValueDashV verifies that a value-taking compiler flag whose
+// value is "-V" (such as -D -V or -trimpath -V), or -V combined with positional .go
+// inputs, never bypasses static analysis.
+func TestGateAdversarialFlagValueDashV(t *testing.T) {
+	compileTool := getGoCompileTool(t)
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("failed to resolve repo root: %v", err)
+	}
+	vulnSource := filepath.Join(repoRoot, "passes", "unsafeban", "testdata", "src", "u", "u.go")
+
+	cases := []struct {
+		name string
+		args func(outObj string) []string
+	}{
+		{
+			name: "flag_D_value_dash_V",
+			args: func(outObj string) []string {
+				return []string{compileTool, "-D", "-V", "-o", outObj, "-p", "u", vulnSource}
+			},
+		},
+		{
+			name: "flag_trimpath_value_dash_V",
+			args: func(outObj string) []string {
+				return []string{compileTool, "-trimpath", "-V", "-o", outObj, "-p", "u", vulnSource}
+			},
+		},
+		{
+			name: "flag_V_with_go_file_positional",
+			args: func(outObj string) []string {
+				return []string{compileTool, "-V", "-o", outObj, "-p", "u", vulnSource}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			outObj := filepath.Join(tmpDir, "_pkg_.a")
+			_, stderr, code := runGate(t, nil, repoRoot, tc.args(outObj)...)
+			if code != 3 {
+				t.Fatalf("gate breached (%s): expected exit code 3, got %d\nstderr: %s", tc.name, code, stderr)
+			}
+			if !strings.Contains(stderr, "SAFE001") {
+				t.Errorf("expected SAFE001 diagnostic on stderr, got:\n%s", stderr)
+			}
+			if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+				t.Errorf("gate breached (%s): object file %s was created!", tc.name, outObj)
+			}
+		})
+	}
+}
+
+// TestGateAdversarialDashPrefixedGoFile verifies that a dash-prefixed .go file after "--"
+// is analyzed without flag injection and halts on safety violations, and that a flag value
+// ending in .go (like -o foo.go) is not misclassified as a source input.
+func TestGateAdversarialDashPrefixedGoFile(t *testing.T) {
+	compileTool := getGoCompileTool(t)
+
+	t.Run("dash_prefixed_evil_go_after_double_dash", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module dashtest\n\ngo 1.22\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		evilCode := `package main
+
+import "unsafe"
+
+func main() {
+	var x int
+	_ = unsafe.Pointer(&x)
+}
+`
+		if err := os.WriteFile(filepath.Join(tmpDir, "-evil.go"), []byte(evilCode), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outObj := filepath.Join(tmpDir, "_pkg_.a")
+
+		_, stderr, code := runGate(t, nil, tmpDir, compileTool, "-o", outObj, "-p", "main", "--", "-evil.go")
+		if code != 3 {
+			t.Fatalf("gate breached: expected exit code 3 for -- -evil.go, got %d\nstderr: %s", code, stderr)
+		}
+		if strings.TrimSpace(stderr) == "" {
+			t.Errorf("expected diagnostics on stderr for -- -evil.go, got empty stderr")
+		}
+		if strings.Contains(stderr, "flag provided but not defined") {
+			t.Errorf("flag injection occurred for -- -evil.go:\n%s", stderr)
+		}
+		if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+			t.Errorf("gate breached: object file %s was created for -- -evil.go!", outObj)
+		}
+	})
+
+	t.Run("parseCompileArgs_flag_values_and_double_dash", func(t *testing.T) {
+		inv := parseCompileArgs([]string{"-D", "-V", "-o", "foo.go", "--", "-evil.go"})
+		if inv.isVersionQuery() {
+			t.Errorf("expected isVersionQuery() == false for -D -V")
+		}
+		if inv.outFile != "foo.go" {
+			t.Errorf("outFile = %q, want %q", inv.outFile, "foo.go")
+		}
+		if len(inv.goFiles) != 1 || inv.goFiles[0] != "-evil.go" {
+			t.Errorf("goFiles = %v, want [-evil.go]", inv.goFiles)
+		}
+
+		if isVersionQuery([]string{"-trimpath", "-V"}) {
+			t.Errorf("expected isVersionQuery(-trimpath -V) == false")
+		}
+		if isVersionQuery([]string{"-V", "a.go"}) {
+			t.Errorf("expected isVersionQuery(-V a.go) == false")
+		}
+		if !isVersionQuery([]string{"-V=full"}) {
+			t.Errorf("expected isVersionQuery(-V=full) == true")
+		}
+	})
+
+	t.Run("output_flag_ending_in_dot_go_not_source", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		cleanFile := filepath.Join(tmpDir, "clean.go")
+		if err := os.WriteFile(cleanFile, []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// -o foo.go is an output path, NOT a source file. If misclassified as a source file,
+		// gosree analysis would fail trying to load non-existent foo.go.
+		outFile := filepath.Join(tmpDir, "foo.go")
+		_, stderr, code := runGate(t, nil, tmpDir, compileTool, "-p", "main", "-complete", "-pack", "-o", outFile, cleanFile)
+		if code != 0 {
+			t.Fatalf("expected clean compile with -o foo.go to exit 0, got %d\nstderr: %s", code, stderr)
+		}
+		if fi, err := os.Stat(outFile); err != nil || fi.Size() == 0 {
+			t.Errorf("expected output file %s to exist with non-zero size, err: %v", outFile, err)
+		}
+	})
+}
+
+// TestGateAdversarialForgedCgoLine verifies that a forged //line <GOROOT>/... comment in
+// x.cgo1.go (alone or mixed with user .go files) under -std -p net does not bypass analysis.
+func TestGateAdversarialForgedCgoLine(t *testing.T) {
+	goroot := runtime.GOROOT()
+	if goroot == "" {
+		t.Skip("GOROOT not available")
+	}
+	stdNetFile := filepath.Join(goroot, "src", "net", "net.go")
+	if _, err := os.Stat(stdNetFile); err != nil {
+		t.Skipf("stdlib file %s not found: %v", stdNetFile, err)
+	}
+	compileTool := getGoCompileTool(t)
+
+	t.Run("forged_cgo1_alone", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module net\n\ngo 1.22\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		forged := "//line " + stdNetFile + ":1:1\npackage net\n\nimport \"unsafe\"\n\nfunc Bad() { var x int; _ = unsafe.Pointer(&x) }\n"
+		forgedPath := filepath.Join(tmpDir, "x.cgo1.go")
+		if err := os.WriteFile(forgedPath, []byte(forged), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outObj := filepath.Join(tmpDir, "_pkg_.a")
+		_, stderr, code := runGate(t, nil, tmpDir, compileTool, "-std", "-o", outObj, "-p", "net", forgedPath)
+		if code != 3 {
+			t.Fatalf("gate breached: forged x.cgo1.go bypassed gate with exit code %d\nstderr: %s", code, stderr)
+		}
+		if !strings.Contains(stderr, "SAFE001") {
+			t.Errorf("expected SAFE001 diagnostic on stderr, got:\n%s", stderr)
+		}
+		if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+			t.Errorf("gate breached: object file %s was created!", outObj)
+		}
+	})
+
+	t.Run("forged_cgo1_mixed_with_user_file", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module net\n\ngo 1.22\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		forged := "// Code generated by cmd/cgo; DO NOT EDIT.\n\n//line " + stdNetFile + ":1:1\npackage net\n"
+		forgedPath := filepath.Join(tmpDir, "x.cgo1.go")
+		if err := os.WriteFile(forgedPath, []byte(forged), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		userBad := "package net\n\nimport \"unsafe\"\n\nfunc Bad() { var x int; _ = unsafe.Pointer(&x) }\n"
+		userBadPath := filepath.Join(tmpDir, "evil.go")
+		if err := os.WriteFile(userBadPath, []byte(userBad), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outObj := filepath.Join(tmpDir, "_pkg_.a")
+		_, stderr, code := runGate(t, nil, tmpDir, compileTool, "-std", "-o", outObj, "-p", "net", forgedPath, userBadPath)
+		if code != 3 {
+			t.Fatalf("gate breached: forged x.cgo1.go + evil.go bypassed gate with exit code %d\nstderr: %s", code, stderr)
+		}
+		if !strings.Contains(stderr, "SAFE001") {
+			t.Errorf("expected SAFE001 diagnostic on stderr, got:\n%s", stderr)
+		}
+		if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+			t.Errorf("gate breached: object file %s was created!", outObj)
+		}
+	})
+}
+
+func TestIsStandardImportPath_Hardened(t *testing.T) {
+	valid := []string{"fmt", "net", "net/http", "os/user", "runtime/cgo", "crypto/internal/fips140"}
+	for _, p := range valid {
+		if !isStandardImportPath(p) {
+			t.Errorf("expected isStandardImportPath(%q) == true, got false", p)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"/",
+		"/net",
+		"net/",
+		"net//http",
+		`net\http`,
+		".",
+		"..",
+		"net/.",
+		"net/..",
+		"net/../os",
+		"../src/net",
+		"./net",
+		"example.com/pkg",
+		"foo.bar",
+	}
+	for _, p := range invalid {
+		if isStandardImportPath(p) {
+			t.Errorf("expected isStandardImportPath(%q) == false, got true", p)
+		}
+	}
+}
+
+func TestCgoFileOriginatesFromGoroot_Hardened(t *testing.T) {
+	goroot := runtime.GOROOT()
+	if goroot == "" {
+		t.Skip("GOROOT not available")
+	}
+	stdDir := filepath.Join(goroot, "src", "net")
+	stdFile := filepath.Join(stdDir, "net.go")
+	if _, err := os.Stat(stdFile); err != nil {
+		t.Skipf("stdlib file %s not found: %v", stdFile, err)
+	}
+
+	tmpDir := t.TempDir()
+
+	// 1. Valid generated cgo1.go pointing strictly inside stdDir
+	validFile := filepath.Join(tmpDir, "valid.cgo1.go")
+	validContent := "// Code generated by cmd/cgo; DO NOT EDIT.\n\n//line " + stdFile + ":1:1\npackage net\n"
+	if err := os.WriteFile(validFile, []byte(validContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !cgoFileOriginatesFromGoroot(validFile, stdDir) {
+		t.Errorf("expected valid cgo1.go to return true")
+	}
+
+	// 2. Missing cmd/cgo generated header must be rejected
+	noHeaderFile := filepath.Join(tmpDir, "noheader.cgo1.go")
+	if err := os.WriteFile(noHeaderFile, []byte("//line "+stdFile+":1:1\npackage net\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if cgoFileOriginatesFromGoroot(noHeaderFile, stdDir) {
+		t.Errorf("expected cgo1.go without cmd/cgo header to return false")
+	}
+
+	// 3. Mixed valid and forged //line directives must be rejected
+	mixedFile := filepath.Join(tmpDir, "mixed.cgo1.go")
+	userFile := filepath.Join(tmpDir, "user.go")
+	if err := os.WriteFile(userFile, []byte("package net\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mixedContent := "// Code generated by cmd/cgo; DO NOT EDIT.\n\n//line " + stdFile + ":1:1\n//line " + userFile + ":1:1\npackage net\n"
+	if err := os.WriteFile(mixedFile, []byte(mixedContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if cgoFileOriginatesFromGoroot(mixedFile, stdDir) {
+		t.Errorf("expected cgo1.go with mixed valid and external //line directives to return false")
+	}
+
+	// 4. Oversized file (>64 KiB) must be rejected without unbounded read
+	bigFile := filepath.Join(tmpDir, "big.cgo1.go")
+	bigContent := "// Code generated by cmd/cgo; DO NOT EDIT.\n\n//line " + stdFile + ":1:1\npackage net\n" + strings.Repeat("// padding\n", 10000)
+	if err := os.WriteFile(bigFile, []byte(bigContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if cgoFileOriginatesFromGoroot(bigFile, stdDir) {
+		t.Errorf("expected oversized cgo1.go (>64 KiB) to fail closed and return false")
+	}
+}
+
+func TestCleanEnv_GOFLAGSStripping(t *testing.T) {
+	cases := []struct {
+		name      string
+		inGOFLAGS string
+		want      string
+		wantFound bool
+	}{
+		{
+			name:      "single_token_equals",
+			inGOFLAGS: "-toolexec=/path/to/gosree-gate",
+			wantFound: false,
+		},
+		{
+			name:      "double_dash_equals_with_other_flags",
+			inGOFLAGS: "-tags=prod --toolexec=/path/to/gosree-gate -race",
+			want:      "-tags=prod -race",
+			wantFound: true,
+		},
+		{
+			name:      "two_token_space_separated",
+			inGOFLAGS: "-toolexec /path/to/gosree-gate",
+			wantFound: false,
+		},
+		{
+			name:      "two_token_double_dash_with_other_flags",
+			inGOFLAGS: "-v --toolexec /path/to/gosree-gate -mod=readonly",
+			want:      "-v -mod=readonly",
+			wantFound: true,
+		},
+		{
+			name:      "two_token_quoted_path_with_spaces",
+			inGOFLAGS: `-tags=foo -toolexec "/path/with spaces/gosree-gate" -race`,
+			want:      "-tags=foo -race",
+			wantFound: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOFLAGS", tc.inGOFLAGS)
+			env := cleanEnv()
+			var got string
+			found := false
+			for _, e := range env {
+				if strings.HasPrefix(e, "GOFLAGS=") {
+					got = strings.TrimPrefix(e, "GOFLAGS=")
+					found = true
+				}
+			}
+			if found != tc.wantFound {
+				t.Fatalf("GOFLAGS present=%v (value=%q), want present=%v (value=%q)", found, got, tc.wantFound, tc.want)
+			}
+			if found && got != tc.want {
+				t.Errorf("GOFLAGS=%q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunInProcessAnalysis_FailClosed(t *testing.T) {
+	t.Run("ill_typed_package_fails_closed", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module badpkg\n\ngo 1.22\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		badFile := filepath.Join(tmpDir, "bad.go")
+		if err := os.WriteFile(badFile, []byte("package badpkg\n\nfunc F() int { return \"not an int\" }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := runInProcessAnalysis([]string{badFile}); err == nil {
+			t.Fatalf("expected runInProcessAnalysis to fail closed on ill-typed package, got nil")
+		}
+	})
+
+	t.Run("nonexistent_file_fails_closed", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		missing := filepath.Join(tmpDir, "does_not_exist.go")
+		if err := runInProcessAnalysis([]string{missing}); err == nil {
+			t.Fatalf("expected runInProcessAnalysis to fail closed on missing file, got nil")
+		}
+	})
+
+	t.Run("strips_toolexec_from_GOFLAGS_in_process", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module cleanpkg\n\ngo 1.22\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cleanFile := filepath.Join(tmpDir, "clean.go")
+		if err := os.WriteFile(cleanFile, []byte("package cleanpkg\n\nfunc F() int { return 42 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// If runInProcessAnalysis does not pass Env: cleanEnv(), go list inherits this invalid
+		// space-separated -toolexec and fails.
+		t.Setenv("GOFLAGS", "-toolexec /nonexistent/gosree-gate-should-be-stripped")
+		if err := runInProcessAnalysis([]string{cleanFile}); err != nil {
+			t.Fatalf("expected runInProcessAnalysis to succeed with cleaned GOFLAGS, got error: %v", err)
+		}
+	})
+}
+
