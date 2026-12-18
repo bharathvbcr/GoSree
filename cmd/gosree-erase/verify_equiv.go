@@ -1380,9 +1380,46 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+)\(SB\)(?:\s|$)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
 )
+
+func isPCRelMnemonic(mn string) bool {
+	if mn == "CALL" || mn == "B" || mn == "BL" || mn == "ADR" || mn == "ADRP" ||
+		mn == "CBZ" || mn == "CBNZ" || mn == "TBZ" || mn == "TBNZ" {
+		return true
+	}
+	if strings.HasPrefix(mn, "J") || strings.HasPrefix(mn, "LOOP") {
+		return true
+	}
+	// ARM64 conditional branches: BEQ, BNE, BCS, BHS, BCC, BLO, BMI, BPL, BVS, BVC, BHI, BLS, BGE, BLT, BGT, BLE, BAL, BNV.
+	if len(mn) == 3 && mn[0] == 'B' {
+		return true
+	}
+	return false
+}
+
+func normalizePCRelTargets(mnemonic string, operands []string, baseAddr uint64) {
+	if baseAddr == 0 || !isPCRelMnemonic(mnemonic) {
+		return
+	}
+	for i, tok := range operands {
+		comma := strings.HasSuffix(tok, ",")
+		raw := strings.TrimSuffix(tok, ",")
+		if !strings.HasPrefix(raw, "0x") {
+			continue
+		}
+		target, err := strconv.ParseUint(raw[2:], 16, 64)
+		if err != nil || target < baseAddr {
+			continue
+		}
+		rel := fmt.Sprintf("0x%x", target-baseAddr)
+		if comma {
+			rel += ","
+		}
+		operands[i] = rel
+	}
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1396,6 +1433,8 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 	}
 	funcs := make(map[string][]string)
 	var curFn string
+	var baseAddr uint64
+	var hasBase bool
 	for _, raw := range strings.Split(string(out), "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
@@ -1403,6 +1442,8 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		}
 		if m := anyTextHeaderRe.FindStringSubmatch(line); m != nil {
 			fullSym := m[1]
+			baseAddr = 0
+			hasBase = false
 			if forbidCapSymbols && (strings.HasPrefix(fullSym, capPath+".") || (forbidGosreeRoot && strings.HasPrefix(fullSym, rootPath+"/"))) {
 				return nil, fmt.Errorf("erased archive retained forbidden gosree symbol %s", fullSym)
 			}
@@ -1425,10 +1466,17 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
 			continue
 		}
+		if !hasBase {
+			if addr, err := strconv.ParseUint(fields[1][2:], 16, 64); err == nil {
+				baseAddr = addr
+				hasBase = true
+			}
+		}
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
+		normalizePCRelTargets(mnemonic, fields[4:], baseAddr)
 		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}

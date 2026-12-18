@@ -459,3 +459,38 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizePCRelTargetsAndTextHeader(t *testing.T) {
+	// Generic method TEXT headers containing spaces and parentheses must be recognized.
+	genericHeader := `TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go`
+	m := anyTextHeaderRe.FindStringSubmatch(genericHeader)
+	if m == nil || m[1] != `sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap` {
+		t.Fatalf("anyTextHeaderRe failed on generic method header: got %v", m)
+	}
+
+	// PC-relative targets are rebased by baseAddr while non-PC-rel operands stay intact.
+	jbeOps := []string{"0x3c9d"}
+	normalizePCRelTargets("JBE", jbeOps, 0x3c00)
+	if jbeOps[0] != "0x9d" {
+		t.Fatalf("JBE target not rebased: got %q, want 0x9d", jbeOps[0])
+	}
+
+	callOps := []string{"0x3c59", "[1:5]R_CALL:runtime.convT64<1>"}
+	normalizePCRelTargets("CALL", callOps, 0x3c00)
+	if callOps[0] != "0x59" || callOps[1] != "[1:5]R_CALL:runtime.convT64<1>" {
+		t.Fatalf("CALL operands unexpected: got %v", callOps)
+	}
+
+	cbzOps := []string{"R0,", "0x1f8e5"}
+	normalizePCRelTargets("CBZ", cbzOps, 0x1f845)
+	if cbzOps[0] != "R0," || cbzOps[1] != "0xa0" {
+		t.Fatalf("CBZ operands unexpected: got %v", cbzOps)
+	}
+
+	// Non-PC-rel instructions and immediates must not be modified.
+	movOps := []string{"$0x3c9d,", "AX"}
+	normalizePCRelTargets("MOVL", movOps, 0x3c00)
+	if movOps[0] != "$0x3c9d," || movOps[1] != "AX" {
+		t.Fatalf("MOVL operands modified unexpectedly: got %v", movOps)
+	}
+}
