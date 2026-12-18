@@ -1382,7 +1382,32 @@ func compareArchiveTextEquivalence(
 var (
 	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	bareHexAddrRe   = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
+
+func isPCBranchMnemonic(mnemonic string) bool {
+	return mnemonic == "CALL" || strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "LOOP")
+}
+
+// normalizeObjdumpPCBranch converts an absolute archive .text target address on
+// a branch/call instruction (e.g. amd64 `JBE 0x75da` or `CALL 0x75e4 [1:5]R_CALL:...`)
+// into a PC-relative offset (`+0x4a(PC)`) so identical functions at different
+// .text base addresses compare equal while any real target drift still fails.
+func normalizeObjdumpPCBranch(pcField string, instrFields []string) {
+	if len(instrFields) < 2 || !isPCBranchMnemonic(instrFields[0]) || !bareHexAddrRe.MatchString(instrFields[1]) {
+		return
+	}
+	pc, err := strconv.ParseUint(strings.TrimPrefix(pcField, "0x"), 16, 64)
+	if err != nil {
+		return
+	}
+	target, err := strconv.ParseUint(strings.TrimPrefix(instrFields[1], "0x"), 16, 64)
+	if err != nil {
+		return
+	}
+	delta := int64(target) - int64(pc)
+	instrFields[1] = fmt.Sprintf("%+#x(PC)", delta)
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1429,7 +1454,9 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		instrFields := fields[3:]
+		normalizeObjdumpPCBranch(fields[1], instrFields)
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(instrFields, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil

@@ -459,3 +459,65 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizeObjdumpPCBranch(t *testing.T) {
+	cases := []struct {
+		name  string
+		pc    string
+		instr string
+		want  string
+	}{
+		{
+			name:  "amd64 forward branch orig",
+			pc:    "0x7590",
+			instr: "JBE 0x75da",
+			want:  "JBE +0x4a(PC)",
+		},
+		{
+			name:  "amd64 forward branch shifted",
+			pc:    "0x4b6c",
+			instr: "JBE 0x4bb6",
+			want:  "JBE +0x4a(PC)",
+		},
+		{
+			name:  "amd64 backward branch",
+			pc:    "0x1010",
+			instr: "JMP 0x1000",
+			want:  "JMP -0x10(PC)",
+		},
+		{
+			name:  "amd64 call with relocation",
+			pc:    "0x75df",
+			instr: "CALL 0x75e4 [1:5]R_CALL:runtime.morestack_noctxt",
+			want:  "CALL +0x5(PC) [1:5]R_CALL:runtime.morestack_noctxt",
+		},
+		{
+			name:  "symbolic jump untouched",
+			pc:    "0x75e4",
+			instr: "JMP main.ShadowedLocalCap(SB)",
+			want:  "JMP main.ShadowedLocalCap(SB)",
+		},
+		{
+			name:  "indirect call untouched",
+			pc:    "0x75c0",
+			instr: "CALL CX [0:0]R_CALLIND",
+			want:  "CALL CX [0:0]R_CALLIND",
+		},
+		{
+			name:  "non-branch immediate untouched",
+			pc:    "0x3c50",
+			instr: "MOVL $0x10, AX",
+			want:  "MOVL $0x10, AX",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := strings.Fields(tc.instr)
+			normalizeObjdumpPCBranch(tc.pc, fields)
+			got := strings.Join(fields, " ")
+			if got != tc.want {
+				t.Fatalf("normalizeObjdumpPCBranch(%q, %q) = %q, want %q", tc.pc, tc.instr, got, tc.want)
+			}
+		})
+	}
+}
