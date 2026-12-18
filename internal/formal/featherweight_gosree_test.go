@@ -19,18 +19,20 @@ func hasFaultKind(faults []formal.SafetyFault, want formal.SafetyFaultKind) bool
 }
 
 // TestUncontractedOverridesConvictedAndContractedHooksRestoreSoundness proves both halves
-// of the contracted function-hook model on GoSree's concurrency witnesses:
-//  1. Under uncontracted stdlib overrides, all 5 witness shapes typecheck yet exhibit
-//     concrete data races / torn 2-word slice OOB / torn 2-word interface type confusion /
+// of the contracted function-hook model on GoSree's active concurrent container witnesses:
+//  1. Under uncontracted stdlib overrides, all 3 active witness shapes typecheck yet exhibit
+//     concrete torn 2-word slice OOB / torn 2-word interface type confusion /
 //     concurrent map write crashes in the small-step concurrent operational semantics.
-//  2. Under Contracted Function Hooks (`RegimeContractedHooks`), all 5 witnesses are
+//  2. Under Contracted Function Hooks (`RegimeContractedHooks`), all 3 witnesses are
 //     statically rejected at compile time with explicit capability diagnostics.
+//
+// Note: Speculative future-work hooks (`error` boxing and `context.CancelFunc`) are
+// intentionally isolated in `specs/FGS/FutureWork.lean` and excluded from the active
+// verified contract set because the Go analyzer does not currently enforce them.
 func TestUncontractedOverridesConvictedAndContractedHooksRestoreSoundness(t *testing.T) {
 	routerSliceTy := formal.TypeDesc{Name: "Router", SafeImm: false, FieldKind: formal.FieldSlice2Word}
 	routeIfaceTy := formal.TypeDesc{Name: "Route", SafeImm: false, FieldKind: formal.FieldIface2Word}
 	sessionMapTy := formal.TypeDesc{Name: "SessionMap", SafeImm: false, FieldKind: formal.FieldMap}
-	mutErrTy := formal.TypeDesc{Name: "mutErr", SafeImm: false, FieldKind: formal.FieldScalar}
-	mutStateTy := formal.TypeDesc{Name: "cancelState", SafeImm: false, FieldKind: formal.FieldScalar}
 
 	witnesses := []struct {
 		prog      formal.Program
@@ -103,46 +105,6 @@ func TestUncontractedOverridesConvictedAndContractedHooksRestoreSoundness(t *tes
 			},
 			wantFault: formal.FaultConcurrentMapWrite,
 		},
-		{
-			// 4. `sp_w_error`: mutable concrete struct `*mutErr` boxed into `error` (trusted
-			//    by convention in uncontracted overrides), shared across `go`, and mutated in parent!
-			prog: formal.Program{
-				Name: "sp_w_error",
-				Main: []formal.Stmt{
-					{Kind: formal.StmtAlloc, DstVar: "me", AllocType: mutErrTy, InitVal: formal.TwoWordValue{Word0: 400}},
-					{Kind: formal.StmtBoxError, DstVar: "errIface", SrcVar: "me"},
-					{
-						Kind:      formal.StmtSpawn,
-						SpawnArgs: map[string]string{"childErr": "errIface"},
-						SpawnBody: []formal.Stmt{
-							{Kind: formal.StmtReadError, SrcVar: "childErr"},
-						},
-					},
-					{Kind: formal.StmtWriteField, SrcVar: "me", WriteVal: formal.TwoWordValue{Word0: 500}},
-				},
-			},
-			wantFault: formal.FaultDataRace,
-		},
-		{
-			// 5. `sp_w_cancelfunc`: user-constructed `context.CancelFunc` capturing mutable
-			//    non-synchronized state and invoked concurrently across goroutines!
-			prog: formal.Program{
-				Name: "sp_w_cancelfunc",
-				Main: []formal.Stmt{
-					{Kind: formal.StmtAlloc, DstVar: "st", AllocType: mutStateTy, InitVal: formal.TwoWordValue{Word0: 0}},
-					{Kind: formal.StmtMakeCancelFunc, DstVar: "cancel", CaptureVars: []string{"st"}},
-					{
-						Kind:      formal.StmtSpawn,
-						SpawnArgs: map[string]string{"c": "cancel"},
-						SpawnBody: []formal.Stmt{
-							{Kind: formal.StmtCallCancelFunc, SrcVar: "c"},
-						},
-					},
-					{Kind: formal.StmtCallCancelFunc, SrcVar: "cancel"},
-				},
-			},
-			wantFault: formal.FaultDataRace,
-		},
 	}
 
 	for _, tc := range witnesses {
@@ -179,7 +141,6 @@ func TestContractedWellTypedConcurrentProgramsAreDataRaceFree(t *testing.T) {
 	immRouterTy := formal.TypeDesc{Name: "ImmRouter", SafeImm: true, FieldKind: formal.FieldScalar}
 	isoBufTy := formal.TypeDesc{Name: "IsoBuffer", SafeImm: false, FieldKind: formal.FieldScalar}
 	mutexCounterTy := formal.TypeDesc{Name: "MutexCounter", SafeImm: false, FieldKind: formal.FieldScalar}
-	immErrTy := formal.TypeDesc{Name: "ImmError", SafeImm: true, FieldKind: formal.FieldScalar}
 
 	wellTypedPrograms := []formal.Program{
 		{
@@ -241,22 +202,6 @@ func TestContractedWellTypedConcurrentProgramsAreDataRaceFree(t *testing.T) {
 				{Kind: formal.StmtUnlock, MutexID: 1},
 			},
 		},
-		{
-			// 4. Contracted `//gosree:imm` concrete error boxed into `error` and read concurrently.
-			Name: "contracted_immutable_error_broadcast",
-			Main: []formal.Stmt{
-				{Kind: formal.StmtAlloc, DstVar: "ie", AllocType: immErrTy, InitVal: formal.TwoWordValue{Word0: 404}},
-				{Kind: formal.StmtBoxError, DstVar: "errVal", SrcVar: "ie"},
-				{
-					Kind:      formal.StmtSpawn,
-					SpawnArgs: map[string]string{"e1": "errVal"},
-					SpawnBody: []formal.Stmt{
-						{Kind: formal.StmtReadError, SrcVar: "e1"},
-					},
-				},
-				{Kind: formal.StmtReadError, SrcVar: "errVal"},
-			},
-		},
 	}
 
 	for _, prog := range wellTypedPrograms {
@@ -275,21 +220,86 @@ func TestContractedWellTypedConcurrentProgramsAreDataRaceFree(t *testing.T) {
 		})
 	}
 
-	// Verify companion Lean 4 specification artifact exists and encodes all 4 contracted hooks.
-	leanPath := filepath.Join("..", "..", "specs", "FeatherweightGoSree.lean")
-	leanSrc, err := os.ReadFile(leanPath)
+	// Verify Lean 4 specification modules exist, define the active mechanized theorems,
+	// and isolate unimplemented future-work hooks outside FeatherweightGoSree.lean.
+	specsDir := filepath.Join("..", "..", "specs")
+	rootSrc, err := os.ReadFile(filepath.Join(specsDir, "FeatherweightGoSree.lean"))
 	if err != nil {
-		t.Fatalf("missing companion Lean 4 spec %s: %v", leanPath, err)
+		t.Fatalf("missing root Lean 4 spec: %v", err)
+	}
+	if strings.Contains(string(rootSrc), "import FGS.FutureWork") {
+		t.Fatalf("FeatherweightGoSree.lean must not import unimplemented FutureWork hooks")
+	}
+
+	syntaxSrc, err := os.ReadFile(filepath.Join(specsDir, "FGS", "Syntax.lean"))
+	if err != nil {
+		t.Fatalf("missing FGS/Syntax.lean: %v", err)
 	}
 	for _, required := range []string{
-		"def HookAtomicStoreOK",
-		"def HookAtomicLoadCap",
-		"def HookBoxErrorOK",
-		"def HookCancelFuncCapturesOK",
-		"theorem cow_immutable_router_publication_accepted",
+		"def activeContracts",
+		"def HookContainerPublishOK",
+		"def HookContainerLoadCap",
+		"def HookPoolGetCap",
+		"def conformanceCases",
 	} {
-		if !strings.Contains(string(leanSrc), required) {
-			t.Fatalf("FeatherweightGoSree.lean missing %q", required)
+		if !strings.Contains(string(syntaxSrc), required) {
+			t.Fatalf("FGS/Syntax.lean missing %q", required)
+		}
+	}
+	for _, forbidden := range []string{"HookBoxErrorOK", "HookCancelFuncCapturesOK"} {
+		if strings.Contains(string(syntaxSrc), forbidden) {
+			t.Fatalf("FGS/Syntax.lean must not contain unimplemented hook %q", forbidden)
+		}
+	}
+
+	soundnessSrc, err := os.ReadFile(filepath.Join(specsDir, "FGS", "Soundness.lean"))
+	if err != nil {
+		t.Fatalf("missing FGS/Soundness.lean: %v", err)
+	}
+	for _, required := range []string{
+		"theorem progress",
+		"theorem preservation",
+		"theorem preservation_star",
+		"theorem data_race_freedom",
+		"theorem header_safety",
+		"theorem soundness_drf",
+	} {
+		if !strings.Contains(string(soundnessSrc), required) {
+			t.Fatalf("FGS/Soundness.lean missing %q", required)
+		}
+	}
+}
+
+// TestExportedLeanContractsAndConformanceFixtures verifies the generated Go artifacts
+// in internal/formal/contracts_generated.go cover all 5 active stdlib container families
+// and provide non-empty, well-formed conformance fixtures.
+func TestExportedLeanContractsAndConformanceFixtures(t *testing.T) {
+	if len(formal.ExportedContainerContracts) != 17 {
+		t.Fatalf("expected 17 exported container contracts, got %d", len(formal.ExportedContainerContracts))
+	}
+	seenFamilies := map[string]int{}
+	for _, c := range formal.ExportedContainerContracts {
+		seenFamilies[c.Family]++
+	}
+	for _, fam := range []string{"atomic.Pointer", "atomic.Value", "sync.Map", "sync.Pool", "context.WithValue"} {
+		if seenFamilies[fam] == 0 {
+			t.Fatalf("missing exported contracts for container family %q", fam)
+		}
+	}
+	if len(formal.ExportedConformanceCases) < 20 {
+		t.Fatalf("expected at least 20 exported conformance cases, got %d", len(formal.ExportedConformanceCases))
+	}
+	seenIDs := map[string]bool{}
+	for _, tc := range formal.ExportedConformanceCases {
+		if seenIDs[tc.ID] {
+			t.Fatalf("duplicate conformance case ID %q", tc.ID)
+		}
+		seenIDs[tc.ID] = true
+		if tc.ExpectClean && tc.ExpectedCode != "" {
+			t.Fatalf("case %q expects clean but has ExpectedCode=%q", tc.ID, tc.ExpectedCode)
+		}
+		if !tc.ExpectClean && tc.ExpectedCode == "" {
+			t.Fatalf("case %q expects diagnostic but has empty ExpectedCode", tc.ID)
 		}
 	}
 }

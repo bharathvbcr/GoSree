@@ -158,4 +158,21 @@ jobs:
                       for ax in st.axioms do
                         if !(allowedAx.contains ax) then
                           throwError s!"TCB declaration {cname} depends on non-standard axiom {ax}"
+            let requiredTheorems : List Name := [
+              `FeatherweightGoSree.progress,
+              `FeatherweightGoSree.preservation,
+              `FeatherweightGoSree.preservation_star,
+              `FeatherweightGoSree.data_race_freedom,
+              `FeatherweightGoSree.header_safety,
+              `FeatherweightGoSree.soundness_drf
+            ]
+            for r in requiredTheorems do
+              if !env.contains r then
+                throwError s!"missing required soundness theorem {r}"
           EOF
+
+      - name: Verify zero drift between Lean 4 spec and generated Go contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/gen-contracts.sh --check

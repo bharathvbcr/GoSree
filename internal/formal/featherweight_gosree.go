@@ -9,9 +9,10 @@ import (
 	"strings"
 )
 
-// Regime selects whether stdlib overrides (`atomic.Pointer[T]`, `error`,
-// `context.CancelFunc`) are checked under uncontracted blanket overrides or under
-// contracted function hooks (capability preconditions at each call boundary).
+// Regime selects whether stdlib concurrent container boundaries (atomic.Pointer[T],
+// atomic.Value, sync.Map, sync.Pool, context.WithValue) are checked under uncontracted
+// blanket overrides or under contracted function hooks (capability preconditions at
+// each call boundary).
 type Regime int
 
 const (
