@@ -765,8 +765,18 @@ func (st *state) holdsPaths(fn *ssa.Function, recv ssa.Value) []guardPath {
 				out = append(out, guardPath{})
 				continue
 			}
+			for {
+				if mi, ok := recv.(*ssa.MakeInterface); ok {
+					recv = mi.X
+				} else if ci, ok := recv.(*ssa.ChangeInterface); ok {
+					recv = ci.X
+				} else {
+					break
+				}
+			}
 			s, ok := derefStruct(recv.Type())
 			if !ok {
+				out = append(out, guardPath{}) // interface receiver of unknown concrete value: never held
 				continue
 			}
 			bp, ok := pathOf(recv)
@@ -1701,13 +1711,24 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 			}
 		}
 		// //gosree:holds helpers need their mutex held at the call.
-		if ci, ok := ins.(ssa.CallInstruction); ok && !ci.Common().IsInvoke() {
+		if ci, ok := ins.(ssa.CallInstruction); ok {
 			cc := ci.Common()
-			if callee := cc.StaticCallee(); callee != nil && st.holdsOf(callee) != nil {
-				var recv ssa.Value
+			var callees []*ssa.Function
+			var recv ssa.Value
+			if cc.IsInvoke() {
+				recv = cc.Value
+				for _, tgt := range st.resolveInvokeTargets(fn, cc) {
+					if tgt.fn != nil && st.holdsOf(tgt.fn) != nil {
+						callees = append(callees, tgt.fn)
+					}
+				}
+			} else if callee := cc.StaticCallee(); callee != nil && st.holdsOf(callee) != nil {
+				callees = []*ssa.Function{callee}
 				if len(cc.Args) > 0 {
 					recv = cc.Args[0]
 				}
+			}
+			for _, callee := range callees {
 				for i, p := range st.holdsPaths(callee, recv) {
 					isHeld := false
 					switch ins.(type) {
@@ -1900,7 +1921,7 @@ func (st *state) checkLeaves(ins ssa.Instruction) {
 			leaves(a, "passed to a goroutine")
 		}
 	case *ssa.Call:
-		if sp, ok := spawnOf(x); ok && sp.via != "" {
+		if sp, ok := st.spawnOf(x); ok && sp.via != "" {
 			leaves(sp.fn, "passed to "+sp.via+", which runs it on another goroutine")
 		}
 		callee := x.Call.StaticCallee()

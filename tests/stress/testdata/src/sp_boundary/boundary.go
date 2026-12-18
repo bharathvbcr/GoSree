@@ -44,7 +44,7 @@ func addCleanup() {
 	j := &Job{}
 	k := new(int)
 	runtime.AddCleanup(k, func(int) { j.ID = 2 }, 0)
-	j.ID = 1 // MISS(SAFE003): runtime.AddCleanup runs the cleanup on the cleanup goroutine (runtime/mcleanup.go); not in the spawner table. Witness sp_w_cleanup
+	j.ID = 1 // HIT(SAFE003): runtime.AddCleanup runs the cleanup on the cleanup goroutine (runtime/mcleanup.go). Witness sp_w_cleanup
 }
 
 // time.NewTimer + a goroutine that waits on C: an ordinary go statement, so it is caught.
@@ -109,8 +109,8 @@ func traceHooks(ctx context.Context) context.Context {
 // sync.Pool.New is called by Get on whichever goroutine finds the pool empty.
 func poolNew() *sync.Pool {
 	n := 0
-	p := &sync.Pool{New: func() any { n++; return new(int) }} // MISS(SAFE008): Pool.New runs on every goroutine whose Get finds the pool empty, so n++ races with itself. Witness sp_w_poolnew
-	n = 5
+	p := &sync.Pool{New: func() any { n++; return new(int) }} // HIT(SAFE008): Pool.New runs on every goroutine whose Get finds the pool empty, so n++ races with itself. Witness sp_w_poolnew
+	n = 5                                                     // HIT(SAFE003)
 	return p
 }
 
@@ -138,7 +138,7 @@ func runParallel(b *testing.B) {
 	n := 0
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			n++ // MISS(SAFE008): b.RunParallel runs body on GOMAXPROCS goroutines at once. Witness sp_w_runparallel
+			n++ // HIT(SAFE008): b.RunParallel runs body on GOMAXPROCS goroutines at once. Witness sp_w_runparallel
 		}
 	})
 }

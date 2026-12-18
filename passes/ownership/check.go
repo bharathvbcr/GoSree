@@ -45,7 +45,7 @@ func (st *state) checkTransfers(g *graph) {
 
 func (st *state) checkTransfer(g *graph, t transfer) {
 	borrowEscaped := st.checkBorrowEscape(g, t)
-	if sp, ok := spawnOf(t.instr); ok && sp.repeated && t.v == sp.fn && !borrowEscaped {
+	if sp, ok := st.spawnOf(t.instr); ok && sp.repeated && t.v == sp.fn && !borrowEscaped {
 		st.checkHandlerWrites(sp, t.pos)
 	}
 	if borrowEscaped && t.what != "captured by a goroutine" {
@@ -153,6 +153,17 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			describe(w), t.what, st.at(t.pos), note))
 	}
 	st.checkDeferredUse(g, t, reg, after)
+	if af, ok := t.instr.(*ssa.Call); ok {
+		if sp, ok := st.spawnOf(af); ok && sp.via == "time.AfterFunc" {
+			for _, resetIns := range timerResetCalls(af) {
+				if resetIns.Parent() == g.fn && after(resetIns) {
+					st.report(posOf(resetIns, resetIns), UseAfter, fmt.Sprintf(
+						"%s is restarted by (*time.Timer).Reset after it was %s%s",
+						describe(t.v), t.what, st.at(t.pos)))
+				}
+			}
+		}
+	}
 }
 
 func compareSSAValOrder(g *graph, a, b ssa.Value) int {
@@ -322,7 +333,7 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 	}
 
 	// 2. Goroutine closure capture (go statement or spawner callback)
-	if sp, ok := spawnOf(t.instr); ok {
+	if sp, ok := st.spawnOf(t.instr); ok {
 		if t.what == "captured by a goroutine" || t.what == "started as a goroutine" || sp.via != "" {
 			borrows := st.identifyCapturedBorrowsSpawn(g, sp)
 			if len(borrows) > 0 {
@@ -346,8 +357,9 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 		}
 	}
 
-	// 3. Goroutine argument or method receiver
-	if t.what == "passed to a goroutine" || t.what == "receiver of a method started as a goroutine" || t.what == "started as a goroutine" {
+	// 3. Goroutine argument, method receiver, or spawning helper argument (FuncFact.Spawns)
+	if t.what == "passed to a goroutine" || t.what == "receiver of a method started as a goroutine" || t.what == "started as a goroutine" ||
+		strings.HasPrefix(t.what, "started on a goroutine by ") || strings.HasPrefix(t.what, "captured by a goroutine started by ") {
 		if vr, name, kindStr := st.identifyBorrow(g, t); vr != nil {
 			msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: cannot be passed as argument to go statement", name, kindStr)
 			st.report(t.pos, BorrowEscape, msg)
@@ -449,6 +461,11 @@ func (st *state) borrowFromExprInSyntax(expr ast.Expr, syntax ast.Node, resolved
 		}
 	}
 	unwrapped := unparen(expr)
+	if fl, ok := unwrapped.(*ast.FuncLit); ok {
+		if borrows := st.findBorrowsInLitInSyntax(fl, syntax, nil); len(borrows) > 0 {
+			return borrows[0].vr, borrows[0].name, borrows[0].kindStr
+		}
+	}
 	if call, ok := unwrapped.(*ast.CallExpr); ok && len(call.Args) > 0 {
 		if k := st.ix.BorrowAt(call.Pos()); k != annot.BorrowNone {
 			kStr := `\rob`
@@ -588,12 +605,15 @@ func (st *state) borrowFromValSeen(v ssa.Value, seen map[ssa.Value]bool) (*types
 				return rv, rv.Name(), `\rob`
 			}
 			if refs := x.Referrers(); refs != nil {
-				for _, ref := range *refs {
-					if store, ok := ref.(*ssa.Store); ok && store.Addr == x {
-						if vr, name, kStr := st.borrowFromValSeen(store.Val, seen); vr != nil {
-							return vr, name, kStr
-						}
-					}
+				if vr, name, kStr := st.borrowFromStoredAddr(x, seen); vr != nil {
+					return vr, name, kStr
+				}
+			}
+			return nil, "", ""
+		case *ssa.MakeClosure:
+			for _, b := range x.Bindings {
+				if vr, name, kStr := st.borrowFromValSeen(b, seen); vr != nil {
+					return vr, name, kStr
 				}
 			}
 			return nil, "", ""
@@ -639,7 +659,11 @@ func (st *state) borrowFromValSeen(v ssa.Value, seen map[ssa.Value]bool) (*types
 			v = x.X
 		case *ssa.FieldAddr:
 			v = x.X
+		case *ssa.Field:
+			v = x.X
 		case *ssa.IndexAddr:
+			v = x.X
+		case *ssa.Index:
 			v = x.X
 		case *ssa.Slice:
 			v = x.X
@@ -651,6 +675,39 @@ func (st *state) borrowFromValSeen(v ssa.Value, seen map[ssa.Value]bool) (*types
 			}
 		default:
 			v = nil
+		}
+	}
+	return nil, "", ""
+}
+
+// borrowFromStoredAddr checks whether any store to addr, or to a field/element address derived
+// from addr (e.g. a transient stack tuple holding a borrow), stores a stack-scoped borrow.
+func (st *state) borrowFromStoredAddr(addr ssa.Value, seen map[ssa.Value]bool) (*types.Var, string, string) {
+	if addr == nil || addr.Referrers() == nil {
+		return nil, "", ""
+	}
+	for _, ref := range *addr.Referrers() {
+		switch r := ref.(type) {
+		case *ssa.Store:
+			if r.Addr == addr {
+				if vr, name, kStr := st.borrowFromValSeen(r.Val, seen); vr != nil {
+					return vr, name, kStr
+				}
+			}
+		case *ssa.FieldAddr:
+			if r.X == addr && !seen[r] {
+				seen[r] = true
+				if vr, name, kStr := st.borrowFromStoredAddr(r, seen); vr != nil {
+					return vr, name, kStr
+				}
+			}
+		case *ssa.IndexAddr:
+			if r.X == addr && !seen[r] {
+				seen[r] = true
+				if vr, name, kStr := st.borrowFromStoredAddr(r, seen); vr != nil {
+					return vr, name, kStr
+				}
+			}
 		}
 	}
 	return nil, "", ""
@@ -994,6 +1051,11 @@ func (st *state) identifyCapturedBorrowsSpawn(g *graph, sp spawnSite) []captured
 				addBorrows(st.findBorrowsInLitInSyntax(fl, syntax, nil))
 			}
 		}
+		for _, b := range mc.Bindings {
+			if vr, name, kStr := st.borrowFromVal(b); vr != nil {
+				addBorrows([]capturedBorrow{{vr: vr, name: name, kindStr: kStr}})
+			}
+		}
 	}
 	if len(foundBorrows) > 0 {
 		return foundBorrows
@@ -1067,7 +1129,7 @@ func rootIdent(e ast.Expr) *ast.Ident {
 		case *ast.UnaryExpr:
 			e = x.X
 		case *ast.SelectorExpr:
-			return x.Sel
+			e = x.X
 		default:
 			return nil
 		}
