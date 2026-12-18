@@ -1394,9 +1394,13 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		}
 		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
+	return parseDisassembledPackageText(string(out), symPrefix, forbidCapSymbols, forbidGosreeRoot)
+}
+
+func parseDisassembledPackageText(objdumpOut, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	funcs := make(map[string][]string)
 	var curFn string
-	for _, raw := range strings.Split(string(out), "\n") {
+	for _, raw := range strings.Split(objdumpOut, "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
@@ -1425,12 +1429,109 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
 			continue
 		}
+		instAddr, hasInstAddr := parseBareHexAddr(fields[1])
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		instrFields := normalizeX86Target(fields[3:], instAddr, hasInstAddr)
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(instrFields, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func parseBareHexAddr(s string) (uint64, bool) {
+	if len(s) <= 2 || !strings.HasPrefix(s, "0x") {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(s[2:], 16, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+// hasTargetRelocation reports whether any trailing objdump relocation token
+// patches a non-zero byte span of the instruction (e.g. [1:5]R_CALL:...).
+// Zero-length metadata relocations such as [0:0]R_USEIFACE:... or
+// [1:1]R_USEIFACEMETHOD:... do not relocate branch targets and return false.
+func hasTargetRelocation(tokens []string) bool {
+	for _, tok := range tokens {
+		if !strings.HasPrefix(tok, "[") {
+			continue
+		}
+		closeIdx := strings.IndexByte(tok, ']')
+		if closeIdx <= 1 {
+			continue
+		}
+		span := tok[1:closeIdx]
+		colonIdx := strings.IndexByte(span, ':')
+		if colonIdx <= 0 || colonIdx >= len(span)-1 {
+			continue
+		}
+		start, err1 := strconv.Atoi(span[:colonIdx])
+		end, err2 := strconv.Atoi(span[colonIdx+1:])
+		if err1 == nil && err2 == nil && start != end {
+			return true
+		}
+	}
+	return false
+}
+
+func isX86BranchOrJump(mnemonic string) bool {
+	switch mnemonic {
+	case "JMP",
+		"JA", "JAE", "JB", "JBE", "JC", "JCXZ", "JECXZ", "JRCXZ",
+		"JE", "JG", "JGE", "JL", "JLE",
+		"JNA", "JNAE", "JNB", "JNBE", "JNC", "JNE", "JNG", "JNGE", "JNL", "JNLE", "JNO", "JNP", "JNS", "JNZ",
+		"JO", "JP", "JPE", "JPO", "JS", "JZ",
+		"LOOP", "LOOPE", "LOOPNE":
+		return true
+	default:
+		return false
+	}
+}
+
+// normalizeX86Target normalizes x86_64 absolute hex branch and call targets
+// emitted by `go tool objdump` on archive (.a) files:
+//   - Relocated CALL/JMP placeholder targets (e.g. CALL 0x75e4 [1:5]R_CALL:...)
+//     become `<reloc>` because the relocation identifies the callee.
+//   - Non-relocated intra-function branch/jump (and non-relocated CALL) targets
+//     (e.g. JBE 0x75da) become signed PC-relative offsets (`PC+0x...` / `PC-0x...`)
+//     so archive-level address shifts normalize out while altered jump targets
+//     still mismatch.
+//
+// Immediate data operands ($0x...), memory operands (0x10(R14)), indirect calls
+// (CALL CX), symbolic jumps (JMP fn(SB)), and arm64 operands (BLS 87(PC)) are
+// left untouched.
+func normalizeX86Target(instrFields []string, instAddr uint64, hasInstAddr bool) []string {
+	if len(instrFields) < 2 {
+		return instrFields
+	}
+	mnemonic := instrFields[0]
+	isCall := mnemonic == "CALL"
+	isBranch := isX86BranchOrJump(mnemonic)
+	if !isCall && !isBranch {
+		return instrFields
+	}
+	target, ok := parseBareHexAddr(instrFields[1])
+	if !ok {
+		return instrFields
+	}
+	out := make([]string, len(instrFields))
+	copy(out, instrFields)
+	if (isCall || mnemonic == "JMP") && hasTargetRelocation(instrFields[2:]) {
+		out[1] = "<reloc>"
+		return out
+	}
+	if !hasInstAddr {
+		return instrFields
+	}
+	if target >= instAddr {
+		out[1] = fmt.Sprintf("PC+0x%x", target-instAddr)
+	} else {
+		out[1] = fmt.Sprintf("PC-0x%x", instAddr-target)
+	}
+	return out
 }
