@@ -88,15 +88,11 @@ func ratio(a, b int) float64 {
 func runModule(o moduleOpts) {
 	rep := ModuleReport{GoVersion: runtime.Version(), GosreeCommit: gosreeCommit(), Tests: o.tests}
 	if o.git != nil {
-		short := o.git.rev
-		if len(short) > 12 {
-			short = short[:12]
-		}
-		o.dir = filepath.Join(o.out, filepath.Base(filepath.Clean(o.git.subdir))+"@"+short)
-		sha, err := archiveRev(o.git.repo, o.git.rev, o.git.subdir, o.dir, o.diag)
+		sha, dst, err := archiveRevInto(o.git.repo, o.git.rev, o.git.subdir, o.out, o.diag)
 		if err != nil {
 			log.Fatal(err)
 		}
+		o.dir = dst
 		rep.Repo, rep.Rev, rep.Subdir = o.git.repo, sha, o.git.subdir
 	}
 	if o.table != nil {

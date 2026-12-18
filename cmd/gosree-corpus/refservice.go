@@ -25,22 +25,103 @@ import (
 // with -tests a single changed test file changes the denominator. The archive reads the repository's
 // object store only, so the repository itself is left untouched.
 
+// isValidCommitSHA reports whether sha is a lowercase hexadecimal commit SHA of at least 12 bytes.
+func isValidCommitSHA(sha string) bool {
+	if len(sha) < 12 {
+		return false
+	}
+	for i := 0; i < len(sha); i++ {
+		if c := sha[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveCommit resolves rev in repo to a validated lowercase hexadecimal commit SHA.
+func resolveCommit(repo, rev string) (string, error) {
+	out, err := exec.Command("git", "-C", repo, "rev-parse", "--verify", "--end-of-options", rev+"^{commit}").Output()
+	if err != nil {
+		return "", fmt.Errorf("git rev-parse %s in %s: %w", rev, repo, err)
+	}
+	sha := strings.TrimSpace(string(out))
+	if !isValidCommitSHA(sha) {
+		return "", fmt.Errorf("git rev-parse %s in %s returned invalid commit SHA %q", rev, repo, sha)
+	}
+	return sha, nil
+}
+
+// archiveDir builds the extraction path <out>/<base>@<sha[:12]> and verifies that it stays strictly
+// beneath out as a single direct child directory.
+func archiveDir(out, subdir, sha string) (string, error) {
+	if !isValidCommitSHA(sha) {
+		return "", fmt.Errorf("invalid commit SHA %q", sha)
+	}
+	base := filepath.Base(filepath.Clean(subdir))
+	if base == "" || base == "." || base == ".." || base == "/" || base == string(filepath.Separator) || strings.ContainsAny(base, `/\`) {
+		return "", fmt.Errorf("invalid -subdir %q", subdir)
+	}
+	dst := filepath.Join(out, base+"@"+sha[:12])
+	absOut, err := filepath.Abs(out)
+	if err != nil {
+		return "", err
+	}
+	absDst, err := filepath.Abs(dst)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(absOut, absDst)
+	if err != nil || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) || filepath.Dir(rel) != "." {
+		return "", fmt.Errorf("archive destination %q escapes output directory %q", dst, out)
+	}
+	return dst, nil
+}
+
+// archiveRevInto resolves rev in repo, builds a confined destination under out, extracts subdir at
+// that commit into the destination (replacing it), and returns the full commit SHA and destination.
+func archiveRevInto(repo, rev, subdir, out string, diag io.Writer) (sha, dst string, err error) {
+	if diag == nil {
+		return "", "", errors.New("archiveRev: no diagnostic writer: the count of skipped links would go nowhere")
+	}
+	sha, err = resolveCommit(repo, rev)
+	if err != nil {
+		return "", "", err
+	}
+	dst, err = archiveDir(out, subdir, sha)
+	if err != nil {
+		return "", "", err
+	}
+	if err := archiveSHA(repo, sha, subdir, dst, diag); err != nil {
+		return "", "", err
+	}
+	return sha, dst, nil
+}
+
 // archiveRev extracts subdir of repo at rev into dst (replacing it) and returns the commit's full SHA.
 // When the archive held symlink or hard-link entries, which are skipped, one line on diag says how many.
 func archiveRev(repo, rev, subdir, dst string, diag io.Writer) (string, error) {
 	if diag == nil {
 		return "", errors.New("archiveRev: no diagnostic writer: the count of skipped links would go nowhere")
 	}
-	out, err := exec.Command("git", "-C", repo, "rev-parse", "--verify", rev+"^{commit}").Output()
+	sha, err := resolveCommit(repo, rev)
 	if err != nil {
-		return "", fmt.Errorf("git rev-parse %s in %s: %w", rev, repo, err)
-	}
-	sha := strings.TrimSpace(string(out))
-	if err := os.RemoveAll(dst); err != nil {
 		return "", err
+	}
+	if err := archiveSHA(repo, sha, subdir, dst, diag); err != nil {
+		return "", err
+	}
+	return sha, nil
+}
+
+func archiveSHA(repo, sha, subdir, dst string, diag io.Writer) error {
+	if diag == nil {
+		return errors.New("archiveRev: no diagnostic writer: the count of skipped links would go nowhere")
+	}
+	if err := os.RemoveAll(dst); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(dst, 0o755); err != nil {
-		return "", err
+		return err
 	}
 	prefix := strings.Trim(path.Clean(filepath.ToSlash(subdir)), "/") + "/"
 	cmd := exec.Command("git", "-C", repo, "archive", "--format=tar", sha, "--", prefix)
@@ -48,33 +129,33 @@ func archiveRev(repo, rev, subdir, dst string, diag io.Writer) (string, error) {
 	cmd.Stderr = &stderr
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
-		return "", err
+		return err
 	}
 	if err := cmd.Start(); err != nil {
-		return "", err
+		return err
 	}
 	res, xerr := extractTar(pipe, prefix, dst)
 	if _, err := io.Copy(io.Discard, pipe); err != nil && xerr == nil {
 		xerr = err
 	}
 	if err := cmd.Wait(); err != nil {
-		return "", fmt.Errorf("git archive %s %s: %w: %s", sha, prefix, err, stderr.String())
+		return fmt.Errorf("git archive %s %s: %w: %s", sha, prefix, err, stderr.String())
 	}
 	if xerr != nil {
-		return "", xerr
+		return xerr
 	}
 	if res.files == 0 {
 		if res.rootLink {
-			return "", fmt.Errorf("git archive %s %s: no files: the subdirectory is itself a symlink or hard link, which is skipped", sha, prefix)
+			return fmt.Errorf("git archive %s %s: no files: the subdirectory is itself a symlink or hard link, which is skipped", sha, prefix)
 		}
-		return "", fmt.Errorf("git archive %s %s: no files", sha, prefix)
+		return fmt.Errorf("git archive %s %s: no files", sha, prefix)
 	}
 	if res.links > 0 {
 		if _, err := fmt.Fprintf(diag, "gosree-corpus: skipped %d symlink or hard-link entries in the archive of %s %s; none was created\n", res.links, sha, prefix); err != nil {
-			return "", err
+			return err
 		}
 	}
-	return sha, nil
+	return nil
 }
 
 // extraction is what extractTar did: the regular files it wrote and the link entries it skipped.
