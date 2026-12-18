@@ -408,7 +408,7 @@ func finalCells(st *state, fn *ssa.Function) map[ssa.Value]bool {
 				if !x.Heap {
 					continue
 				}
-				if ptr, ok := x.Type().Underlying().(*types.Pointer); ok && st.cls.Shareable(ptr.Elem()) {
+				if ptr, ok := x.Type().Underlying().(*types.Pointer); ok && (st.cls.Shareable(ptr.Elem()) || st.allocStoresOnlyFrozen(x)) {
 					cand[x] = true
 				}
 			case *ssa.Phi:
