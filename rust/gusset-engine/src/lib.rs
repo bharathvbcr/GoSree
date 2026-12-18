@@ -61,10 +61,21 @@ mod tests {
 
     #[test]
     fn init_is_idempotent_and_succeeds() {
+        // SAFETY: `gosree_gusset_init` takes no pointers and initializes process-global
+        // handlers via `OnceLock`, so calling it directly in a unit test is sound.
         let rc1 = unsafe { gosree_gusset_init() };
+        // SAFETY: `gosree_gusset_init` is idempotent and returns the cached `OnceLock` status.
         let rc2 = unsafe { gosree_gusset_init() };
         assert_eq!(rc1, 0);
         assert_eq!(rc2, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "attempt to add with overflow")]
+    fn integer_overflow_panics_in_release_profile() {
+        let max = std::hint::black_box(u64::MAX);
+        let one = std::hint::black_box(1u64);
+        let _ = std::hint::black_box(max + one);
     }
 
     #[test]
