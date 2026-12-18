@@ -120,7 +120,7 @@ func TestGatePassthroughNonCompile(t *testing.T) {
 func TestGatePassthroughCompilerVersion(t *testing.T) {
 	compileTool := getGoCompileTool(t)
 	// Query version directly from compiler
-	wantOut, err := exec.Command(compileTool, "-V=full").CombinedOutput()
+	wantRaw, err := exec.Command(compileTool, "-V=full").CombinedOutput()
 	if err != nil {
 		t.Fatalf("failed to run compile -V=full: %v", err)
 	}
@@ -129,8 +129,289 @@ func TestGatePassthroughCompilerVersion(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("expected exit 0 for compile -V=full, got %d\nstderr: %s", code, stderr)
 	}
-	if stdout != string(wantOut) {
-		t.Errorf("version output mismatch:\ngot:  %q\nwant: %q", stdout, string(wantOut))
+	if stdout == string(wantRaw) {
+		t.Fatalf("expected compile -V=full output to be salted, got verbatim %q", stdout)
+	}
+	if !strings.HasPrefix(stdout, strings.TrimSpace(string(wantRaw))) && !strings.Contains(stdout, "buildID=") {
+		t.Errorf("salted version output has unexpected format:\ngot:  %q\nbase: %q", stdout, string(wantRaw))
+	}
+
+	// Policy changes must produce a different salted -V=full output.
+	stdoutPolicy, stderrPolicy, codePolicy := runGate(t, []string{"GOSREE_GATE_POLICY=example.com/thirdparty=facts-only"}, "", compileTool, "-V=full")
+	if codePolicy != 0 {
+		t.Fatalf("expected exit 0 with policy env, got %d\nstderr: %s", codePolicy, stderrPolicy)
+	}
+	if stdoutPolicy == stdout {
+		t.Errorf("expected compile -V=full salt to change when policy changes, both were %q", stdout)
+	}
+}
+
+func TestSaltVersionOutput_ReleaseAndDevel(t *testing.T) {
+	fp1 := "111122223333444455556666"
+	fp2 := "aaaabbbbccccddddeeeeffff"
+
+	// Release toolchain: appends gosree=<fp> token
+	relIn := "compile version go1.27.0\n"
+	relOut1 := saltVersionOutput(relIn, fp1)
+	relOut2 := saltVersionOutput(relIn, fp2)
+	if relOut1 != "compile version go1.27.0 gosree="+fp1+"\n" {
+		t.Errorf("unexpected release salted output: %q", relOut1)
+	}
+	if relOut1 == relOut2 {
+		t.Errorf("expected distinct release outputs for different fingerprints")
+	}
+
+	// Devel toolchain: folds salt into trailing buildID= content ID while preserving structure
+	develIn := "compile version devel go1.27-abc123 X:regabi buildID=act1/mid2/origContent\n"
+	develOut1 := saltVersionOutput(develIn, fp1)
+	develOut2 := saltVersionOutput(develIn, fp2)
+	fields := strings.Fields(develOut1)
+	if len(fields) != 6 || fields[0] != "compile" || fields[1] != "version" || fields[2] != "devel" {
+		t.Fatalf("unexpected devel fields: %q", develOut1)
+	}
+	if !strings.HasPrefix(fields[5], "buildID=act1/mid2/") {
+		t.Errorf("expected devel buildID prefix preserved, got %q", fields[5])
+	}
+	if fields[5] == "buildID=act1/mid2/origContent" {
+		t.Errorf("expected devel buildID content ID to be salted, got unchanged %q", fields[5])
+	}
+	if develOut1 == develOut2 {
+		t.Errorf("expected distinct devel outputs for different fingerprints")
+	}
+	if !strings.HasSuffix(develOut1, "\n") {
+		t.Errorf("expected trailing newline preserved, got %q", develOut1)
+	}
+}
+
+func TestPolicyParsingAndMatching(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, ".gosree-gate.json")
+	cfgJSON := `{
+		"default": "enforce",
+		"rules": [
+			{"prefix": "github.com/vendor", "mode": "facts-only"},
+			{"prefix": "github.com/vendor/sub", "mode": "skip"}
+		]
+	}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(envPolicyFile, "")
+	t.Setenv(envPolicy, "")
+
+	p, err := LoadPolicy(tmpDir)
+	if err != nil {
+		t.Fatalf("LoadPolicy failed: %v", err)
+	}
+	if got := p.ModeFor("example.com/app"); got != PolicyEnforce {
+		t.Errorf("default mode = %q, want enforce", got)
+	}
+	if got := p.ModeFor("github.com/vendor/pkg"); got != PolicyFactsOnly {
+		t.Errorf("vendor mode = %q, want facts-only", got)
+	}
+	if got := p.ModeFor("github.com/vendor/sub/leaf"); got != PolicySkip {
+		t.Errorf("longest-prefix mode = %q, want skip", got)
+	}
+	// Prefix boundary check: github.com/vendor2 must not match github.com/vendor
+	if got := p.ModeFor("github.com/vendor2/pkg"); got != PolicyEnforce {
+		t.Errorf("non-matching prefix mode = %q, want enforce", got)
+	}
+
+	// Env var overrides file rule
+	t.Setenv(envPolicy, "github.com/vendor/sub=enforce,golang.org/x/sys=skip")
+	p2, err := LoadPolicy(tmpDir)
+	if err != nil {
+		t.Fatalf("LoadPolicy with env failed: %v", err)
+	}
+	if got := p2.ModeFor("github.com/vendor/sub/leaf"); got != PolicyEnforce {
+		t.Errorf("env override mode = %q, want enforce", got)
+	}
+	if got := p2.ModeFor("golang.org/x/sys/unix"); got != PolicySkip {
+		t.Errorf("env added rule mode = %q, want skip", got)
+	}
+	if p.Hash() == p2.Hash() {
+		t.Errorf("expected policy hash to change after env override")
+	}
+
+	// Fail closed on invalid mode
+	t.Setenv(envPolicy, "github.com/foo=bogus")
+	if _, err := LoadPolicy(tmpDir); err == nil {
+		t.Errorf("expected error on invalid policy mode")
+	}
+}
+
+func TestIsStandardLibrary_CgoHardened(t *testing.T) {
+	goroot := runtime.GOROOT()
+	if goroot == "" {
+		t.Skip("GOROOT not available")
+	}
+	netSrc := filepath.Join(goroot, "src", "net", "net.go")
+	if _, err := os.Stat(netSrc); err != nil {
+		t.Skipf("stdlib net/net.go not found: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	stdCgo1 := filepath.Join(tmpDir, "cgo_unix.cgo1.go")
+	stdCgo1Body := "//line " + netSrc + ":1:1\npackage net\n//line :1\n//line cgo-generated-wrappers:1\nfunc cgoHelper() {}\n"
+	if err := os.WriteFile(stdCgo1, []byte(stdCgo1Body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gotypes := filepath.Join(tmpDir, "_cgo_gotypes.go")
+	if err := os.WriteFile(gotypes, []byte("// Code generated by cmd/cgo; DO NOT EDIT.\npackage net\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stdNetArgs := []string{"-std", "-p", "net"}
+
+	// Case 1: Genuine cgo stdlib unit (GOROOT file + verified .cgo1.go + _cgo_gotypes.go in same dir)
+	if !isStandardLibrary(stdNetArgs, []string{netSrc, stdCgo1, gotypes}) {
+		t.Error("expected genuine cgo stdlib unit to be accepted")
+	}
+
+	// Case 2: Mixed unit with stdlib .cgo1.go + non-GOROOT .go file MUST be rejected
+	evilFile := filepath.Join(tmpDir, "evil.go")
+	if err := os.WriteFile(evilFile, []byte("package net\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if isStandardLibrary(stdNetArgs, []string{stdCgo1, gotypes, evilFile}) {
+		t.Error("expected mixed cgo stdlib + non-GOROOT .go file to be rejected")
+	}
+
+	// Case 3: .cgo1.go with first //line in GOROOT and second //line outside GOROOT MUST be rejected
+	mixedCgo1 := filepath.Join(tmpDir, "mixed.cgo1.go")
+	mixedBody := "//line " + netSrc + ":1:1\npackage net\n//line " + evilFile + ":10:1\nfunc bad() {}\n"
+	if err := os.WriteFile(mixedCgo1, []byte(mixedBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if isStandardLibrary(stdNetArgs, []string{mixedCgo1, gotypes}) {
+		t.Error("expected .cgo1.go with non-GOROOT second //line directive to be rejected")
+	}
+
+	// Case 4: .cgo1.go with only synthetic //line directives MUST be rejected
+	synthOnly := filepath.Join(tmpDir, "synth.cgo1.go")
+	if err := os.WriteFile(synthOnly, []byte("//line :1\npackage net\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if isStandardLibrary(stdNetArgs, []string{synthOnly, gotypes}) {
+		t.Error("expected .cgo1.go with only synthetic //line directives to be rejected")
+	}
+
+	// Case 5: Standalone _cgo_gotypes.go without verified .cgo1.go MUST be rejected
+	if isStandardLibrary(stdNetArgs, []string{gotypes}) {
+		t.Error("expected standalone _cgo_gotypes.go without .cgo1.go to be rejected")
+	}
+}
+
+func TestDaemonConcurrentRequestsAndIdleShutdown(t *testing.T) {
+	gateBin, _ := getGateAndGosreeBins(t)
+	tmpDir := t.TempDir()
+
+	cleanFile := filepath.Join(tmpDir, "clean.go")
+	if err := os.WriteFile(cleanFile, []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Use isolated GOCACHE and short idle timeout so we don't interfere with other tests.
+	t.Setenv("GOCACHE", filepath.Join(tmpDir, "gocache"))
+	t.Setenv(envIdleTimeout, "400ms")
+
+	fp := "testfingerprint123456789"
+	paths, err := computeDaemonPaths(fp)
+	if err != nil {
+		t.Fatalf("computeDaemonPaths failed: %v", err)
+	}
+
+	// Fire 12 concurrent requests against the same socket; all must succeed and share one daemon PID.
+	const workers = 12
+	pids := make([]int, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			resp, err := sendAnalyzeRequest(gateBin, paths, fp, AnalyzeRequest{
+				PkgPath:    "main",
+				GoFiles:    []string{cleanFile},
+				WorkDir:    tmpDir,
+				PolicyMode: PolicyEnforce,
+			})
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			if !resp.OK || resp.ExitCode != 0 {
+				errs[idx] = os.ErrInvalid
+				return
+			}
+			pids[idx] = resp.DaemonPID
+		}(i)
+	}
+	wg.Wait()
+
+	firstPID := pids[0]
+	if firstPID == 0 {
+		t.Fatalf("expected non-zero daemon PID, first err=%v", errs[0])
+	}
+	for i := range workers {
+		if errs[i] != nil {
+			t.Fatalf("worker %d failed: %v", i, errs[i])
+		}
+		if pids[i] != firstPID {
+			t.Errorf("worker %d used daemon PID %d, want shared PID %d", i, pids[i], firstPID)
+		}
+	}
+
+	// Verify socket permissions are 0600.
+	if fi, err := os.Stat(paths.socketPath); err == nil {
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			t.Errorf("socket permissions = %#o, want 0600", perm)
+		}
+	}
+
+	// Wait for idle timeout to shut down the daemon and remove its socket.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(paths.socketPath); os.IsNotExist(err) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := os.Stat(paths.socketPath); !os.IsNotExist(err) {
+		t.Fatalf("expected socket %s to be removed after idle timeout", paths.socketPath)
+	}
+
+	// Subsequent request must cleanly auto-start a new daemon with a different PID.
+	resp2, err := sendAnalyzeRequest(gateBin, paths, fp, AnalyzeRequest{
+		PkgPath:    "main",
+		GoFiles:    []string{cleanFile},
+		WorkDir:    tmpDir,
+		PolicyMode: PolicyEnforce,
+	})
+	if err != nil {
+		t.Fatalf("post-idle request failed: %v", err)
+	}
+	if !resp2.OK || resp2.DaemonPID == 0 || resp2.DaemonPID == firstPID {
+		t.Errorf("expected fresh daemon PID after idle shutdown; first=%d, second=%d, ok=%v", firstPID, resp2.DaemonPID, resp2.OK)
+	}
+}
+
+func TestGateFailClosedWhenDaemonUnavailable(t *testing.T) {
+	compileTool := getGoCompileTool(t)
+	tmpDir := t.TempDir()
+	cleanFile := filepath.Join(tmpDir, "clean.go")
+	if err := os.WriteFile(cleanFile, []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outObj := filepath.Join(tmpDir, "_pkg_.a")
+	_, stderr, code := runGate(t, []string{envDaemonBin + "=" + filepath.Join(tmpDir, "missing-daemon")}, tmpDir,
+		compileTool, "-p", "main", "-o", outObj, cleanFile)
+	if code != exitFindings {
+		t.Fatalf("expected fail-closed exit 3 when daemon binary is missing, got %d\nstderr: %s", code, stderr)
+	}
+	if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+		t.Fatalf("expected no object file %s when daemon fails to start", outObj)
 	}
 }
 

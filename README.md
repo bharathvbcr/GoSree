@@ -188,18 +188,18 @@ go test -timeout 30m ./tests/stress
 
 ### 5. Optional: Gate `go build` itself (`cmd/gosree-gate`)
 
-`cmd/gosree-gate` is a `-toolexec` wrapper. It runs GoSree on each package before the compiler writes that package's object file, and stops the build when anything is reported:
+`cmd/gosree-gate` is a `-toolexec` wrapper backed by an auto-started local analysis daemon (`gosree-gate --daemon`). It runs GoSree in-process on each package before the compiler writes that package's object file, and stops the build when anything is reported:
 
 ```bash
-go build -o build/gosree ./cmd/gosree
 go build -o build/gosree-gate ./cmd/gosree-gate
-go build -toolexec=$(pwd)/build/gosree-gate -a ./...
+go build -toolexec=$(pwd)/build/gosree-gate ./...
 ```
 
-- **Finds the checker** at `$GOSREE_BIN`, next to `gosree-gate`, or on `PATH`. With none, it runs the five analyzers in-process.
-- **Fails closed.** A finding, or an analysis that cannot finish, makes the compile step exit 3 before any object file is written, and `go build` then exits 1. A clean package compiles as usual.
-- **Exempts only the real standard library.** `-gcflags=-std` and symlinks into `GOROOT` do not exempt your own code. Third-party dependencies are analysed too, with no allowlist.
-- **Pass `-a`, or use a separate `GOCACHE`.** A package already in the build cache from a build without the gate is not recompiled, so the gate never sees it.
+- **Salted build cache (no `-a` required).** `gosree-gate` salts `compile -V=full` with a deterministic fingerprint of the gate binary, daemon binary, and active policy, so ungated `GOCACHE` artifacts from a plain `go build` never bypass verification.
+- **Warm local daemon with shared & persisted facts.** Parallel `compile` steps share one short-lived daemon per `(user, GOCACHE, fingerprint)` over a `0600` Unix domain socket, caching `gcexportdata` types and `go/analysis` facts in memory (and persisting facts to disk for incremental rebuilds) before auto-exiting after an idle timeout (default `30s`, `GOSREE_GATE_IDLE_TIMEOUT`).
+- **Fails closed.** A finding, or an analysis/daemon/policy failure, makes the compile step exit 3 before any object file is written, and `go build` then exits 1. A clean package compiles as usual.
+- **Exempts only the real standard library.** `-gcflags=-std`, symlinks into `GOROOT`, and mixed cgo `.cgo1.go` + user `.go` units do not exempt your own code.
+- **Third-party module policy.** Defaults to `enforce`; configure `enforce`, `facts-only` (compute and supply cross-package facts without halting on findings in the dependency), or `skip` by module/package prefix via `.gosree-gate.json` (`GOSREE_GATE_POLICY_FILE`) or `GOSREE_GATE_POLICY="prefix=mode,..."`.
 - `go test`, `go run` and `go install` take the same `-toolexec` flag.
 
 Details, exit statuses and limits: [Tooling §1.6](docs/TOOLING_AND_ERASURE.md#16-build-gate-cmdgosree-gate).
