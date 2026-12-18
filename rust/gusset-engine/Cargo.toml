@@ -10,7 +10,7 @@ description = "Umbrella staticlib linking gusset with GoSree's Rust error-discip
 # fallback path). Keep rlib so Rust unit tests can link against the crate.
 [lib]
 name = "gusset"
-crate-type = ["staticlib", "rlib"]
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
 gusset_core = { package = "gusset", path = "../../../gusset/crates/gusset" }
