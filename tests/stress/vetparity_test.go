@@ -601,7 +601,8 @@ func TestVetCLIContract(t *testing.T) {
 		{"gosree -test=false", nil, bin, []string{"-test=false", "vetfacts/b"}},
 		{"gosree -test=true", nil, bin, []string{"vetfacts/b"}},
 		{"gosree GOOS=windows", []string{"GOOS=windows", "GOARCH=amd64"}, bin, []string{"vettarget"}},
-		{"gosree host target", nil, bin, []string{"vettarget"}},
+		{"gosree host target", nil, bin, []string{"-matrix=false", "vettarget"}},
+		{"gosree matrix target", nil, bin, []string{"vettarget"}},
 		{"gosree -tags vettag", nil, bin, []string{"-tags=vettag", "vettarget"}},
 		{"gosree GOFLAGS=-tags", []string{"GOFLAGS=-tags=vettag"}, bin, []string{"vettarget"}},
 		{"gosree nopos text", nil, bin, []string{"vetnopos2"}},
@@ -656,6 +657,9 @@ func TestVetCLIContract(t *testing.T) {
 	}
 	if count(got["vet GOOS=windows"]) != count(got["gosree GOOS=windows"]) {
 		t.Errorf("drivers disagree under GOOS=windows: vet %d, gosree %d", count(got["vet GOOS=windows"]), count(got["gosree GOOS=windows"]))
+	}
+	if r := got["gosree matrix target"]; r.code != 3 || count(r) < 2 {
+		t.Errorf("default matrix mode should reach both build-constrained files: exit %d, %d findings", r.code, count(r))
 	}
 	// -tags: go vet honours it; the driver of gosree accepts it and ignores it ("no effect
 	// (deprecated)", go/analysis/internal/analysisflags/flags.go:86). cmd/gosree hands it to the go

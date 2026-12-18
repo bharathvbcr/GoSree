@@ -77,7 +77,7 @@ func main() {
 				fmt.Fprintf(os.Stderr, "gosree: WARNING: %s matched no packages, so nothing was checked for it\n", pat)
 			}
 		}
-		if !unitcheckerMode(p.args) && !isMetaCommand(p.args) && !hasUnknownFlag(p.args, analyzers) && !p.matrixOff && len(p.baseTags) == 0 && os.Getenv("GOSREE_SINGLE_TARGET") == "" {
+		if !unitcheckerMode(p.args) && !isMetaCommand(p.args) && !hasUnknownFlag(p.args, analyzers) && !p.matrixOff && len(p.baseTags) == 0 && !hasExplicitTargetEnv() {
 			pkgArgs := packageArgs(p.args)
 			if matPlan, err := buildmatrix.Discover(pkgArgs, buildmatrix.DiscoverOptions{
 				BaseTags:       p.baseTags,
@@ -168,6 +168,18 @@ var knownDriverFlags = map[string]bool{
 	"diff": true, "exclude-targets": true, "fix": true, "flags": true, "json": true, "matrix": true,
 	"memprofile": true, "source": true, "tags": true, "test": true, "trace": true, "v": true,
 	"help": true, "h": true,
+}
+
+func hasExplicitTargetEnv() bool {
+	if os.Getenv("GOSREE_SINGLE_TARGET") != "" || os.Getenv("GOOS") != "" || os.Getenv("GOARCH") != "" {
+		return true
+	}
+	for _, f := range strings.Fields(os.Getenv("GOFLAGS")) {
+		if f == "-tags" || f == "--tags" || strings.HasPrefix(f, "-tags=") || strings.HasPrefix(f, "--tags=") {
+			return true
+		}
+	}
+	return false
 }
 
 func activeAnalyzers(all []*analysis.Analyzer, disabled map[string]bool) []*analysis.Analyzer {
