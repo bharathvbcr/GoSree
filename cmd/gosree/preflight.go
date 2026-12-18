@@ -6,15 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-)
 
-// Exit codes. multichecker and the standalone driver already use 0, 1 and 3; the others are listed
-// so the contract is in one place.
-const (
-	exitClean    = 0 // every package loaded, type-checked and analysed, and nothing was reported
-	exitFailed   = 1 // a package could not be loaded or type-checked, or an analyzer failed: no verdict
-	exitUsage    = 2 // a flag gosree does not accept, or one it refuses because it would change the verdict
-	exitFindings = 3 // every package was analysed and at least one finding was reported
+	"github.com/bharathvbcr/gosree/internal/pipeline"
 )
 
 // valueFlags are the flags of the driver that take a value, so that "-tags x" is read as one flag.
@@ -185,7 +178,7 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 			what = append(what, "-"+a+" ("+covers[a]+")")
 		}
 		p.warnings = append(p.warnings, "analysis passes are switched off by the command line: "+strings.Join(what, "; ")+
-			". Exit status "+strconv.Itoa(exitClean)+" then does not mean those rules were checked")
+			". Exit status "+strconv.Itoa(pipeline.ExitClean)+" then does not mean those rules were checked")
 	}
 	return p, nil
 }
