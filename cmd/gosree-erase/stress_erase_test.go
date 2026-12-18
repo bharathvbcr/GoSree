@@ -1373,11 +1373,17 @@ func main() {
 		}
 		var ins []string
 		for _, line := range strings.Split(string(out), "\n") {
-			f := strings.Split(line, "\t")
+			trimmed := strings.TrimRight(line, "\t")
+			f := strings.Split(trimmed, "\t")
 			if len(f) < 4 {
 				continue
 			}
-			ins = append(ins, objAddr.ReplaceAllString(f[len(f)-1], "ADDR"))
+			inst := strings.TrimSpace(f[len(f)-1])
+			fields := strings.Fields(inst)
+			if len(fields) == 0 || strings.HasPrefix(fields[0], "NOP") {
+				continue
+			}
+			ins = append(ins, objAddr.ReplaceAllString(inst, "ADDR"))
 		}
 		return strings.Join(ins, "\n")
 	}

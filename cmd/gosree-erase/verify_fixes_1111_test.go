@@ -230,3 +230,59 @@ func TestVerifyDirectoriesCancelled(t *testing.T) {
 		t.Errorf("pre-cancelled: err %v, %d calls", err, calls)
 	}
 }
+
+func TestAnyTextHeaderReGenerics(t *testing.T) {
+	cases := []struct {
+		line string
+		want string
+	}{
+		{
+			line: "TEXT main.main(SB) example.com/probe/main.go",
+			want: "main.main",
+		},
+		{
+			line: "TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go",
+			want: "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap",
+		},
+		{
+			line: "TEXT example.com/equivprobe.(*Box[map[string]interface {}]).Get(SB)",
+			want: "example.com/equivprobe.(*Box[map[string]interface {}]).Get",
+		},
+	}
+	for _, tc := range cases {
+		m := anyTextHeaderRe.FindStringSubmatch(tc.line)
+		if m == nil {
+			t.Fatalf("anyTextHeaderRe did not match %q", tc.line)
+		}
+		if m[1] != tc.want {
+			t.Errorf("anyTextHeaderRe(%q) = %q, want %q", tc.line, m[1], tc.want)
+		}
+	}
+}
+
+func TestBuildGoPackageArchiveCleanup(t *testing.T) {
+	before, err := filepath.Glob(filepath.Join(os.TempDir(), "gosree-erase-build-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeSet := make(map[string]bool, len(before))
+	for _, p := range before {
+		beforeSet[p] = true
+	}
+
+	src := []byte("package p\n\nfunc F(x int) int { return x + 1 }\n")
+	if _, err := VerifyCompiledTextEquivalence(map[string][]byte{"p.go": src}, Erase); err != nil {
+		t.Fatalf("VerifyCompiledTextEquivalence failed: %v", err)
+	}
+
+	after, err := filepath.Glob(filepath.Join(os.TempDir(), "gosree-erase-build-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range after {
+		if !beforeSet[p] {
+			t.Errorf("temporary build artifact leaked after VerifyCompiledTextEquivalence: %s", p)
+		}
+	}
+}
+
