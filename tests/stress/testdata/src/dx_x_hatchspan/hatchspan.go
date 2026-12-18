@@ -10,7 +10,7 @@ import "unsafe"
 // A trailing hatch on a for header covers the header, not the body.
 func forHeader(p *int, n int) uintptr {
 	var s uintptr
-	for i := 0; i < n; i++ { //gosree:unsafe n is small
+	for i := 0; i < n; i++ { //gosree:unsafe n is small // HIT(SAFE007)
 		s += uintptr(unsafe.Pointer(p)) // HIT(SAFE001)
 	}
 	return s
@@ -18,7 +18,7 @@ func forHeader(p *int, n int) uintptr {
 
 // A trailing hatch on a switch header covers the tag, not the clauses.
 func switchHeader(p *int, n int) uintptr {
-	switch n { //gosree:unsafe the tag is an int
+	switch n { //gosree:unsafe the tag is an int // HIT(SAFE007)
 	case 0:
 		return uintptr(unsafe.Pointer(p)) // HIT(SAFE001)
 	}
@@ -28,7 +28,7 @@ func switchHeader(p *int, n int) uintptr {
 // A trailing hatch on a case line covers the case expressions, not the statements under it.
 func caseLine(p *int, n int) uintptr {
 	switch n {
-	case 1: //gosree:unsafe one is the reviewed case
+	case 1: //gosree:unsafe one is the reviewed case // HIT(SAFE007)
 		return uintptr(unsafe.Pointer(p)) // HIT(SAFE001)
 	}
 	return 0
@@ -36,7 +36,7 @@ func caseLine(p *int, n int) uintptr {
 
 // A trailing hatch on a go statement's line covers the statement, not the goroutine's body.
 func goLine(p *int, done chan uintptr) {
-	go func() { //gosree:unsafe the goroutine only reads p
+	go func() { //gosree:unsafe the goroutine only reads p // HIT(SAFE002) HIT(SAFE007)
 		done <- uintptr(unsafe.Pointer(p)) // HIT(SAFE001)
 	}()
 }
@@ -44,13 +44,13 @@ func goLine(p *int, done chan uintptr) {
 // A hatch trailing the closing line of a goroutine's literal covers the go statement, not the body:
 // the body spans several lines.
 func goClose(p *int, done chan uintptr) {
-	go func() {
+	go func() { // HIT(SAFE002)
 		done <- uintptr(unsafe.Pointer(p)) // HIT(SAFE001)
-	}() //gosree:unsafe the goroutine only reads p
+	}() //gosree:unsafe the goroutine only reads p // HIT(SAFE007)
 }
 
 // A trailing hatch on a func header covers the signature, not the body.
-func funcHeader(p *int) uintptr { //gosree:unsafe reviewed
+func funcHeader(p *int) uintptr { //gosree:unsafe reviewed // HIT(SAFE007)
 	return uintptr(unsafe.Pointer(p)) // HIT(SAFE001)
 }
 
@@ -90,7 +90,7 @@ func multiLineCall(p, q *int) uintptr {
 //
 //gosree:unsafe the casts in this function are reviewed
 func declLevel(p *int, done chan uintptr) {
-	go func() {
+	go func() { // HIT(SAFE002)
 		done <- uintptr(unsafe.Pointer(p))
 	}()
 }

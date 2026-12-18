@@ -19,7 +19,7 @@ const (
 
 // valueFlags are the flags of the driver that take a value, so that "-tags x" is read as one flag.
 var valueFlags = map[string]bool{
-	"tags": true, "c": true, "debug": true, "cpuprofile": true, "memprofile": true, "trace": true,
+	"tags": true, "exclude-targets": true, "c": true, "debug": true, "cpuprofile": true, "memprofile": true, "trace": true,
 }
 
 // cmdFlag is one flag of the command line as the driver's flag package reads it.
@@ -74,10 +74,15 @@ func (f cmdFlag) truthy() bool {
 
 // plan is what gosree does with its command line before the driver sees it.
 type plan struct {
-	args     []string // the arguments the driver gets (without argv[0])
-	goflags  string   // text appended to GOFLAGS, so go list honours -tags
-	json     bool     // -json: the driver exits 0 even with findings, so gosree re-derives the exit code
-	warnings []string // printed to stderr before the run
+	args              []string        // the arguments the driver gets (without argv[0])
+	goflags           string          // text appended to GOFLAGS, so go list honours -tags
+	baseTags          []string        // tags supplied via -tags
+	excludeTargets    []string        // target specs supplied via -exclude-targets
+	matrixOff         bool            // -matrix=false disables automatic build-matrix expansion
+	testsOff          bool            // -test=false disables test package loading
+	disabledAnalyzers map[string]bool // analyzers switched off by command-line flags
+	json              bool            // -json: the driver exits 0 even with findings, so gosree re-derives the exit code
+	warnings          []string        // printed to stderr before the run
 }
 
 // parseCommandLine reads the flags that decide what a run covers or what its exit status means.
@@ -135,8 +140,21 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 					return plan{}, errors.New("-tags takes a comma-separated list; a space-separated list is not supported")
 				}
 				p.goflags += " -tags=" + v
+				p.baseTags = append(p.baseTags, v)
 			}
 			continue // consumed here: the driver would accept it and ignore it
+		case name == "exclude-targets":
+			if v := strings.TrimSpace(f.value); v != "" {
+				for _, part := range strings.Split(v, ",") {
+					if part = strings.TrimSpace(part); part != "" {
+						p.excludeTargets = append(p.excludeTargets, part)
+					}
+				}
+			}
+			continue // consumed here: multichecker does not know this flag
+		case name == "matrix":
+			p.matrixOff = !truthy()
+			continue // consumed here: multichecker does not know this flag
 		case name == "json":
 			p.json = truthy()
 		case name == "test":
@@ -159,6 +177,7 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 	for _, name := range changed {
 		p.warnings = append(p.warnings, fmt.Sprintf("-%s was given more than once with different values: the last, -%s=%t, decides", name, name, given[name]))
 	}
+	p.testsOff = testsOff
 	if testsOff {
 		p.warnings = append(p.warnings, "-test=false: test files are not analysed, so findings in them are not reported")
 	}
@@ -180,8 +199,10 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 		}
 	}
 	if len(off) > 0 {
+		p.disabledAnalyzers = make(map[string]bool, len(off))
 		var what []string
 		for _, a := range off {
+			p.disabledAnalyzers[a] = true
 			what = append(what, "-"+a+" ("+covers[a]+")")
 		}
 		p.warnings = append(p.warnings, "analysis passes are switched off by the command line: "+strings.Join(what, "; ")+
@@ -202,6 +223,7 @@ var covers = map[string]string{
 	"safeownership": "the ownership and sharing rules SAFE002 to SAFE009 and CAP003",
 	"borrow":        "the borrow rules",
 	"safeerr":       "the error-discipline rules ERR001 to ERR005",
+	"safestale":     "stale escape hatches, SAFE007",
 }
 
 // usage formats a refusal.

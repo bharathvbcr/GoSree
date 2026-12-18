@@ -18,10 +18,30 @@ type hatch struct {
 	holes []span
 	// at and atEnd delimit the directive comment, where a stale hatch is reported.
 	at, atEnd token.Pos
+	// rules are the normalized rule IDs this hatch may mute, in source order.
+	// Unscoped //gosree:unsafe defaults strictly to ["SAFE001"].
+	rules   []string
+	ruleSet map[string]bool
 }
 
 // Hatch is a //gosree:unsafe directive: Pos and End delimit its comment.
 type Hatch struct{ Pos, End token.Pos }
+
+func (h *hatch) allows(rule string) bool {
+	if h == nil || h.ruleSet == nil {
+		return false
+	}
+	return h.ruleSet[rule]
+}
+
+func (h *hatch) overlaps(o *hatch) bool {
+	for _, r := range h.rules {
+		if o.allows(r) {
+			return true
+		}
+	}
+	return false
+}
 
 func (h *hatch) covers(pos token.Pos) bool {
 	if pos < h.start || pos >= h.end {

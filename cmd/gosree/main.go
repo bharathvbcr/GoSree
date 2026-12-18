@@ -30,6 +30,8 @@ import (
 	"golang.org/x/tools/go/analysis/multichecker"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/annot/stale"
+	"github.com/bharathvbcr/gosree/internal/buildmatrix"
 	"github.com/bharathvbcr/gosree/passes/borrow"
 	"github.com/bharathvbcr/gosree/passes/errcheck"
 	"github.com/bharathvbcr/gosree/passes/ownership"
@@ -39,7 +41,7 @@ import (
 // childEnv marks the process that runs the driver for a -json parent.
 const childEnv = "GOSREE_JSON_CHILD"
 
-var analyzers = []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, borrow.Analyzer, errcheck.Analyzer}
+var analyzers = []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, borrow.Analyzer, errcheck.Analyzer, stale.Analyzer}
 
 func main() {
 	if os.Getenv(childEnv) == "" {
@@ -73,6 +75,23 @@ func main() {
 			// After GOFLAGS carries -tags, so go list resolves patterns as the driver will.
 			for _, pat := range unmatchedWildcards(p.args, goListMatches) {
 				fmt.Fprintf(os.Stderr, "gosree: WARNING: %s matched no packages, so nothing was checked for it\n", pat)
+			}
+		}
+		if !unitcheckerMode(p.args) && !isMetaCommand(p.args) && !hasUnknownFlag(p.args, analyzers) && !p.matrixOff && len(p.baseTags) == 0 && os.Getenv("GOSREE_SINGLE_TARGET") == "" {
+			pkgArgs := packageArgs(p.args)
+			if matPlan, err := buildmatrix.Discover(pkgArgs, buildmatrix.DiscoverOptions{
+				BaseTags:       p.baseTags,
+				ExcludeTargets: p.excludeTargets,
+				IncludeTests:   !p.testsOff,
+			}); err == nil && matPlan.NeedsMatrix() {
+				active := activeAnalyzers(analyzers, p.disabledAnalyzers)
+				res := buildmatrix.Run(pkgArgs, active, matPlan, buildmatrix.RunOptions{
+					IncludeTests: !p.testsOff,
+					JSON:         p.json,
+					Stdout:       os.Stdout,
+					Stderr:       os.Stderr,
+				})
+				os.Exit(res.ExitCode)
 			}
 		}
 		if p.json && !unitcheckerMode(p.args) {
@@ -146,9 +165,22 @@ func packageArgs(args []string) []string {
 
 var knownDriverFlags = map[string]bool{
 	"V": true, "all": true, "c": true, "cpuprofile": true, "debug": true,
-	"diff": true, "fix": true, "flags": true, "json": true, "memprofile": true,
-	"source": true, "tags": true, "test": true, "trace": true, "v": true,
+	"diff": true, "exclude-targets": true, "fix": true, "flags": true, "json": true, "matrix": true,
+	"memprofile": true, "source": true, "tags": true, "test": true, "trace": true, "v": true,
 	"help": true, "h": true,
+}
+
+func activeAnalyzers(all []*analysis.Analyzer, disabled map[string]bool) []*analysis.Analyzer {
+	if len(disabled) == 0 {
+		return all
+	}
+	out := make([]*analysis.Analyzer, 0, len(all))
+	for _, a := range all {
+		if !disabled[a.Name] {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 func hasUnknownFlag(args []string, analyzers []*analysis.Analyzer) bool {
