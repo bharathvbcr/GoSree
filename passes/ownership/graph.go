@@ -1245,23 +1245,32 @@ func (g *graph) couldPublish(cc *ssa.CallCommon, rc resolvedCallContract) bool {
 func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) {
 	if cc.IsInvoke() {
 		published, rc, hasContract := g.applyCallContract(ins, cc)
+		sum := g.st.ifaceSummary(cc.Method)
 		desc := "passed to interface method " + cc.Method.Name() + " (dynamic dispatch may retain it)"
 		wdesc := "passed to interface method " + cc.Method.Name() + ", which may write it"
-		g.add(g.val(cc.Value), ev(evEscape, ins, desc))
-		g.written(ins, cc.Value, wdesc)
+		if sum.leaks(0) {
+			g.add(g.val(cc.Value), ev(evEscape, ins, desc))
+		}
+		if sum.writes(0) {
+			g.written(ins, cc.Value, wdesc)
+		}
 		for i, a := range cc.Args {
 			switch {
 			case !published[i]:
-				g.add(g.val(a), g.forwardedEscape(ins, cc, i, a, desc))
+				if sum.leaks(i + 1) {
+					g.add(g.val(a), g.forwardedEscape(ins, cc, i, a, desc))
+				}
 			case rc.alsoEscapes(i):
 				// Published, and a callee does something else with it as well.
-				g.add(g.val(a), ev(evEscape, ins, desc))
+				if sum.leaks(i + 1) {
+					g.add(g.val(a), ev(evEscape, ins, desc))
+				}
 			}
-			if !hasContract || !rc.suppressWrite {
+			if sum.writes(i+1) && (!hasContract || !rc.suppressWrite) {
 				g.written(ins, a, wdesc)
 			}
 		}
-		if result != nil && (!hasContract || !rc.freshResult) {
+		if result != nil && !sum.isFreshResult(0) && (!hasContract || !rc.freshResult) {
 			g.add(g.val(result), ev(evForeign, ins, "result of interface method "+cc.Method.Name()))
 		}
 		return

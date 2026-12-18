@@ -54,7 +54,11 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 				return
 			}
 			if cc.IsInvoke() {
-				for _, v := range append([]ssa.Value{cc.Value}, cc.Args...) {
+				sum := st.ifaceSummary(cc.Method)
+				for idx, v := range append([]ssa.Value{cc.Value}, cc.Args...) {
+					if !sum.writes(idx) {
+						continue
+					}
 					if g, ok := st.globalMutArg(v); ok {
 						mutated[g] = true
 						writes[g] = append(writes[g], posOf(ins, ins))
