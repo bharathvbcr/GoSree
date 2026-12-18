@@ -52,7 +52,7 @@ func throughHelper() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		set(&x) // MISS(SAFE009): set writes x on this goroutine without mu while main writes it under mu (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+		set(&x) // HIT(SAFE009): set writes x on this goroutine without mu while main writes it under mu (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
 	}()
 	mu.Lock()
 	x++

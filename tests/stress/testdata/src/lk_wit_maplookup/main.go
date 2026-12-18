@@ -21,7 +21,7 @@ func (s *Store) get(k string) int {
 	s.mu.Lock()
 	m := s.m
 	s.mu.Unlock()
-	return m[k] // MISS(SAFE009): reads the guarded map after Unlock
+	return m[k] // HIT(SAFE009): reads the guarded map after Unlock
 }
 
 func (s *Store) put(k string, v int) {
@@ -31,19 +31,26 @@ func (s *Store) put(k string, v int) {
 }
 
 func main() {
-	s := &Store{m: map[string]int{}}
+	s := &Store{m: map[string]int{"0": 0}}
+	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for i := range 200 {
-			s.put(strconv.Itoa(i), i)
+		for i := 0; ; i++ {
+			s.put(strconv.Itoa(i%16), i)
+			select {
+			case <-done:
+				return
+			default:
+			}
 		}
 	}()
 	t := 0
-	for i := range 200 {
-		t += s.get(strconv.Itoa(i))
+	for i := range 500 {
+		t += s.get(strconv.Itoa(i % 16))
 	}
+	close(done)
 	wg.Wait()
 	_ = t
 }

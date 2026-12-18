@@ -137,7 +137,7 @@ func (c *Cache) evictUnlocked() {
 // A function of another package that receives c may unlock c.mu.
 func (c *Cache) passedAway() {
 	c.mu.Lock()
-	fmt.Println(c)
+	fmt.Println(c) // want `SAFE009: field data is guarded by rw but is read here without holding it`
 	c.n++ // want `SAFE009: field n is guarded by mu but is written here without holding it`
 	c.mu.Unlock()
 }

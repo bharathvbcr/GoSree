@@ -29,7 +29,7 @@ func (s *S) inlineWrite() {
 // The address of a guarded field handed to a helper that writes through it: no load or store
 // happens at the call site, and inside set the write is through a parameter.
 func (s *S) addrToHelper() {
-	set(&s.n) // MISS(SAFE009): set writes s.n with no lock held; taking the address is not an access and the write is through a parameter (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+	set(&s.n) // HIT(SAFE009): set writes s.n with no lock held; taking the address is not an access and the write is through a parameter (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
 }
 
 // The same with sync/atomic: an atomic write racing the locked plain accesses of n.
@@ -39,7 +39,7 @@ func (s *S) addrToAtomic() {
 
 // A method with a pointer receiver on a guarded struct-valued field: the receiver is &s.buf.
 func (s *S) methodOnGuardedField() {
-	s.buf.WriteString("x") // MISS(SAFE009): WriteString writes the guarded buffer through its receiver &s.buf with no lock held (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+	s.buf.WriteString("x") // HIT(SAFE009): WriteString writes the guarded buffer through its receiver &s.buf with no lock held (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
 }
 
 // Control: reading the guarded buffer's bytes by value is a load.
@@ -52,7 +52,7 @@ func (s *S) mapLookupAfterUnlock() int {
 	s.mu.Lock()
 	m := s.m
 	s.mu.Unlock()
-	return m["k"] // MISS(SAFE009): a map lookup on the guarded map after Unlock (ssa.Lookup is not a load) (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+	return m["k"] // HIT(SAFE009): a map lookup on the guarded map after Unlock (ssa.Lookup is not a load) (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
 }
 
 // The same with range.
@@ -61,7 +61,7 @@ func (s *S) mapRangeAfterUnlock() int {
 	m := s.m
 	s.mu.Unlock()
 	t := 0
-	for _, v := range m { // MISS(SAFE009): ranging over the guarded map after Unlock (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+	for _, v := range m { // HIT(SAFE009): ranging over the guarded map after Unlock (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
 		t += v
 	}
 	return t
@@ -88,7 +88,7 @@ func (s *S) copyFromAfterUnlock(dst []int) {
 	s.mu.Lock()
 	d := s.data
 	s.mu.Unlock()
-	copy(dst, d) // MISS(SAFE009): copy reads the guarded backing array after Unlock; only its destination counts (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+	copy(dst, d) // HIT(SAFE009): copy reads the guarded backing array after Unlock; only its destination counts (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
 }
 
 // A phi breaks the trace from a value back to the guarded field.
@@ -99,7 +99,7 @@ func (s *S) phiLaunders(b bool, other []int) {
 		d = s.data
 	}
 	s.mu.Unlock()
-	d[0] = 1 // MISS(SAFE009): d may be s.data; slotOf does not follow a phi (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+	d[0] = 1 // HIT(SAFE009): d may be s.data; slotOf does not follow a phi (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
 }
 
 func id(x []int) []int { return x }
@@ -109,17 +109,17 @@ func (s *S) callLaunders() {
 	s.mu.Lock()
 	d := id(s.data)
 	s.mu.Unlock()
-	d[0] = 1 // MISS(SAFE009): d is s.data returned through id; slotOf stops at a call result (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+	d[0] = 1 // HIT(SAFE009): d is s.data returned through id; slotOf stops at a call result (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
 }
 
 // Whole-object reads: fmt reads every field of *s through reflection.
 func (s *S) printAll() {
-	fmt.Println(s.free, s) // MISS(SAFE009): fmt reads s.n, s.m, s.data and s.buf through reflection with no lock held (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+	fmt.Println(s.free, s) // HIT(SAFE009): fmt reads s.n, s.m, s.data and s.buf through reflection with no lock held (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
 }
 
 // A struct copy reads every field, guarded ones included, before any of them is named.
 func (s *S) copyGuarded() int64 {
-	cp := *s // MISS(SAFE009): the copy loads s.n (and every guarded field) with no lock held (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+	cp := *s // HIT(SAFE009): the copy loads s.n (and every guarded field) with no lock held (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
 	return cp.n
 }
 
@@ -130,5 +130,5 @@ type P struct {
 }
 
 func equal(a, b *P) bool {
-	return *a == *b // MISS(SAFE009): comparing the structs reads both guarded n fields with no lock held (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+	return *a == *b // HIT(SAFE009): comparing the structs reads both guarded n fields with no lock held (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
 }
