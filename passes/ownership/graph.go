@@ -12,11 +12,12 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// The alias analysis is per-function Steensgaard unification: every pointer-bearing SSA value has a
-// class, derivations (field and index addresses, slicing, conversions, phis) join their operand's
-// class, a load yields a member of the base class's pointee, and a store joins the stored value into
-// the address's pointee. It is flow-insensitive and field-insensitive on purpose: coarse aliasing
-// over-reports, it never under-reports. Only the move kill in check.go is flow-sensitive.
+// The alias analysis is a per-function field-sensitive Andersen inclusion points-to solver over SSA
+// (see andersen.go). Struct fields are partitioned by field index (FieldAddr, Field), while dynamic
+// slice/array indexing (IndexAddr, Index) collapses to a single element location per container.
+// Constraints propagate directionally (dst >= src) with sparse bitsets, online Tarjan SCC cycle
+// collapsing, and a conservative Steensgaard union-find fallback on oversized functions. Only the
+// move kill in check.go is flow-sensitive.
 
 type eventKind uint8
 
@@ -55,10 +56,21 @@ type event struct {
 func (e event) accountedTo(param int) bool { return e.byContract == param+1 }
 
 type node struct {
-	parent  *node
-	pointee *node
-	events  []event
-	size    uint32
+	id           uint32
+	size         uint32
+	parent       *node
+	pointee      *node // used only in Steensgaard fallback mode
+	events       []event
+	pts          sparseBitset
+	fields         []fieldSlot
+	fieldCollapsed bool
+	fieldParent  *node
+	deref        *node
+	derefParent  *node
+	fieldDepth   uint8
+	derefDepth   uint8
+	isObj        bool
+	prepopulated bool
 }
 
 func (n *node) find() *node {
@@ -87,17 +99,23 @@ type transfer struct {
 }
 
 type graph struct {
-	st         *state
-	fn         *ssa.Function
-	nodes      map[ssa.Value]*node
-	transfers  []transfer
-	final      map[ssa.Value]bool
-	ownedFree  bool
-	rev        map[*node][]*node
-	defers     []*ssa.Defer
-	idx        map[ssa.Instruction]int
-	regions    map[*node]map[*node]bool
-	regionVals map[*node][]ssa.Value
+	st          *state
+	fn          *ssa.Function
+	nodes       map[ssa.Value]*node
+	allNodes    []*node
+	cs          *solverConstraints
+	transfers   []transfer
+	final       map[ssa.Value]bool
+	ownedFree   bool
+	rev         map[*node][]*node
+	defers      []*ssa.Defer
+	idx         map[ssa.Instruction]int
+	fwds        map[*node]map[*node]bool
+	regions     map[*node]map[*node]bool
+	regionVals  map[*node][]ssa.Value
+	fallback    bool
+	solved      bool
+	solverSteps int
 	// cutCalls are the calls whose callees could not all be found while they pass an argument one
 	// of them could publish (applyCallContract). checkTransfers reports them (TransferCut).
 	cutCalls []ssa.Instruction
@@ -127,20 +145,21 @@ func (st *state) buildGraph(fn *ssa.Function) *graph {
 		if n == nil || st.isIsoParam(p) {
 			continue
 		}
-		n.events = append(n.events, event{kind: evForeign, pos: p.Pos(), desc: "parameter " + p.Name(), param: i, free: -1})
+		g.add(n, event{kind: evForeign, pos: p.Pos(), desc: "parameter " + p.Name(), param: i, free: -1})
 	}
 	for i, fv := range fn.FreeVars {
 		n := g.val(fv)
 		if n == nil || g.ownedFree {
 			continue
 		}
-		n.events = append(n.events, event{kind: evForeign, pos: fv.Pos(), desc: "captured variable " + fv.Name(), param: -1, free: i})
+		g.add(n, event{kind: evForeign, pos: fv.Pos(), desc: "captured variable " + fv.Name(), param: -1, free: i})
 	}
 	for _, b := range fn.Blocks {
 		for _, ins := range b.Instrs {
 			g.instr(ins)
 		}
 	}
+	g.solve()
 	return g
 }
 
@@ -160,9 +179,32 @@ func (g *graph) dominates(a, b ssa.Instruction) bool {
 	return a.Block().Dominates(b.Block())
 }
 
-func (g *graph) newNode() *node { return &node{size: 1} }
+func (g *graph) newNode() *node {
+	n := &node{
+		id:   uint32(len(g.allNodes)),
+		size: 1,
+	}
+	g.allNodes = append(g.allNodes, n)
+	return n
+}
 
-// val returns v's class, or nil when values of v's type cannot carry unchecked shared memory.
+// isCopyLikeCall reports whether c is a call whose result is purely a copy of its arguments
+// (not a freshly allocated or external object of its own).
+func isCopyLikeCall(c *ssa.Call) bool {
+	cc := c.Common()
+	if cc.IsInvoke() {
+		return false
+	}
+	if b, ok := cc.Value.(*ssa.Builtin); ok {
+		return b.Name() == "append" || b.Name() == "ssa:wrapnilchk"
+	}
+	if fn := cc.StaticCallee(); fn != nil {
+		return isCapBorrowHelper(fn)
+	}
+	return false
+}
+
+// val returns v's node, or nil when values of v's type cannot carry unchecked shared memory.
 func (g *graph) val(v ssa.Value) *node {
 	if n, ok := g.nodes[v]; ok {
 		if n == nil {
@@ -184,19 +226,62 @@ func (g *graph) val(v ssa.Value) *node {
 	case *ssa.Const, *ssa.Function, *ssa.Builtin:
 	case *ssa.Global:
 		n = g.newNode()
+		obj := g.newObj(true)
+		n.pts.add(obj.id)
 		d := "package variable " + v.Name()
-		n.events = append(n.events,
-			event{kind: evForeign, pos: v.Pos(), desc: d, param: -1, free: -1, global: v},
-			event{kind: evEscape, pos: v.Pos(), desc: "stored in " + d, param: -1, free: -1, global: v})
-	case *ssa.Alloc:
+		g.add(n, event{kind: evForeign, pos: v.Pos(), desc: d, param: -1, free: -1, global: v})
+		g.add(n, event{kind: evEscape, pos: v.Pos(), desc: "stored in " + d, param: -1, free: -1, global: v})
+	case *ssa.Alloc, *ssa.MakeSlice, *ssa.MakeMap, *ssa.MakeClosure:
 		if !g.st.cls.Shareable(v.Type()) {
 			n = g.newNode()
+			obj := g.newObj(false)
+			n.pts.add(obj.id)
+		}
+	case *ssa.Parameter, *ssa.FreeVar:
+		if !g.st.cls.Shareable(v.Type()) {
+			n = g.newNode()
+			obj := g.newObj(true)
+			n.pts.add(obj.id)
 		}
 	case *ssa.MakeInterface:
 		// An interface value is tracked when the value boxed in it is, whatever the interface: a
 		// pointer boxed as an error is still that pointer, though error itself counts as shareable.
 		if !g.st.cls.Shareable(v.Type()) || !g.st.cls.Shareable(v.X.Type()) {
 			n = g.newNode()
+			if g.st.cls.Shareable(v.X.Type()) {
+				obj := g.newObj(false)
+				n.pts.add(obj.id)
+			}
+		}
+	case *ssa.Call:
+		if !g.st.cls.Shareable(v.Type()) {
+			n = g.newNode()
+			if !isCopyLikeCall(v) {
+				obj := g.newObj(true)
+				n.pts.add(obj.id)
+			}
+		}
+	case *ssa.Extract:
+		if !g.st.cls.Shareable(v.Type()) {
+			n = g.newNode()
+			if c, ok := v.Tuple.(*ssa.Call); ok && !c.Common().IsInvoke() && c.Common().StaticCallee() != nil {
+				obj := g.newObj(true)
+				n.pts.add(obj.id)
+			}
+		}
+	case *ssa.Select:
+		if !g.st.cls.Shareable(v.Type()) {
+			n = g.newNode()
+			obj := g.newObj(true)
+			n.pts.add(obj.id)
+		}
+	case *ssa.UnOp:
+		if !g.st.cls.Shareable(v.Type()) {
+			n = g.newNode()
+			if v.Op == token.ARROW {
+				obj := g.newObj(true)
+				n.pts.add(obj.id)
+			}
 		}
 	default:
 		if !g.st.cls.Shareable(v.Type()) {
@@ -207,45 +292,13 @@ func (g *graph) val(v ssa.Value) *node {
 	return n
 }
 
-func (g *graph) union(a, b *node) {
-	a, b = a.find(), b.find()
-	if a == b {
-		return
-	}
-	if a.size < b.size {
-		a, b = b, a
-	}
-	b.parent = a
-	a.size += b.size
-	a.events = append(a.events, b.events...)
-	b.events = nil
-	pa, pb := a.pointee, b.pointee
-	b.pointee = nil
-	switch {
-	case pa == nil:
-		a.pointee = pb
-	case pb != nil:
-		g.union(pa, pb)
-		a.pointee = pa.find()
-	}
-}
-
-func (g *graph) pointee(n *node) *node {
-	n = n.find()
-	if n.pointee == nil {
-		n.pointee = g.newNode()
-	}
-	n.pointee = n.pointee.find()
-	return n.pointee
-}
-
 func (g *graph) join(v, x ssa.Value) {
 	vn := g.val(v)
 	if vn == nil {
 		return
 	}
 	if xn := g.val(x); xn != nil {
-		g.union(vn, xn)
+		g.addCopy(xn, vn)
 	}
 }
 
@@ -254,7 +307,18 @@ func (g *graph) add(n *node, e event) {
 		return
 	}
 	n = n.find()
-	n.events = append(n.events, e)
+	if g.solved {
+		if g.fallback || n.pts.isEmpty() {
+			n.events = append(n.events, e)
+		} else {
+			n.pts.forEach(func(oid uint32) {
+				o := g.allNodes[oid].find()
+				o.events = append(o.events, e)
+			})
+		}
+		return
+	}
+	g.addRawEvent(n, e)
 }
 
 func ev(kind eventKind, ins ssa.Instruction, desc string) event {
@@ -293,10 +357,27 @@ func (g *graph) instr(ins ssa.Instruction) {
 		g.val(ins.(ssa.Value))
 	case *ssa.MakeClosure:
 		c := g.val(ins)
-		for _, b := range ins.Bindings {
-			if bn := g.val(b); bn != nil && c != nil {
-				g.union(g.pointee(c), bn)
+		fn, _ := ins.Fn.(*ssa.Function)
+		for j, b := range ins.Bindings {
+			bn := g.val(b)
+			if bn == nil || c == nil {
+				continue
 			}
+			if fn != nil && j < len(fn.FreeVars) {
+				if paths := closureFieldPaths(fn, fn.FreeVars[j]); len(paths) > 0 {
+					for _, path := range paths {
+						cur := bn
+						for _, fidx := range path {
+							next := g.newNode()
+							g.addFieldAddr(cur, fidx, next)
+							cur = next
+						}
+						g.addStore(c, cur)
+					}
+					continue
+				}
+			}
+			g.addStore(c, bn)
 		}
 		g.closureRetains(ins)
 	case *ssa.Phi:
@@ -306,13 +387,13 @@ func (g *graph) instr(ins ssa.Instruction) {
 	// A field or element of a shared value (one with no class: an imm or shared-by-design type) is
 	// shared memory too, not a fresh value; a load through a shared pointer is treated the same way.
 	case *ssa.FieldAddr:
-		g.deriveOrForeign(ins, ins.X, "a field of shared value "+ins.X.Type().String())
+		g.deriveFieldAddr(ins, ins.X, ins.Field, "a field of shared value "+ins.X.Type().String())
 	case *ssa.Field:
-		g.deriveOrForeign(ins, ins.X, "a field of shared value "+ins.X.Type().String())
+		g.deriveFieldVal(ins, ins.X, ins.Field, "a field of shared value "+ins.X.Type().String())
 	case *ssa.IndexAddr:
-		g.deriveOrForeign(ins, ins.X, "an element of shared value "+ins.X.Type().String())
+		g.deriveFieldAddr(ins, ins.X, fieldElem, "an element of shared value "+ins.X.Type().String())
 	case *ssa.Index:
-		g.deriveOrForeign(ins, ins.X, "an element of shared value "+ins.X.Type().String())
+		g.deriveFieldVal(ins, ins.X, fieldElem, "an element of shared value "+ins.X.Type().String())
 	case *ssa.Slice:
 		g.join(ins, ins.X)
 	case *ssa.ChangeType:
@@ -333,6 +414,10 @@ func (g *graph) instr(ins ssa.Instruction) {
 	case *ssa.Convert:
 		// string <-> []byte/[]rune conversions copy; pointer conversions keep the class.
 		g.join(ins, ins.X)
+		if isUnsafePointerType(ins.Type()) || isUnsafePointerType(ins.X.Type()) {
+			g.addFieldCollapse(g.val(ins.X))
+			g.addFieldCollapse(g.val(ins))
+		}
 	case *ssa.MultiConvert:
 		g.join(ins, ins.X)
 	case *ssa.ChangeInterface:
@@ -347,8 +432,14 @@ func (g *graph) instr(ins ssa.Instruction) {
 				return
 			}
 			if xn := g.val(ins.X); xn != nil {
-				g.union(vn, g.pointee(xn))
+				if isAggregateType(ins.Type()) {
+					g.addStructLoad(xn, vn, ins.Type())
+				} else {
+					g.addLoad(xn, vn)
+				}
 			} else {
+				obj := g.newObj(true)
+				vn.pts.add(obj.id)
 				g.add(vn, ev(evForeign, ins, "load through a shared pointer of type "+ins.X.Type().String()))
 			}
 		case token.ARROW:
@@ -358,13 +449,13 @@ func (g *graph) instr(ins ssa.Instruction) {
 	case *ssa.Lookup:
 		if vn := g.val(ins); vn != nil {
 			if xn := g.val(ins.X); xn != nil {
-				g.union(vn, g.pointee(xn))
+				g.addLoad(xn, vn)
 			}
 		}
 	case *ssa.Next:
 		if vn := g.val(ins); vn != nil {
 			if in := g.val(ins.Iter); in != nil {
-				g.union(vn, g.pointee(in))
+				g.addLoad(in, vn)
 			}
 		}
 	case *ssa.Store:
@@ -373,7 +464,11 @@ func (g *graph) instr(ins ssa.Instruction) {
 			return
 		}
 		if an := g.val(ins.Addr); an != nil {
-			g.union(g.pointee(an), vn)
+			if isAggregateType(ins.Val.Type()) {
+				g.addStructStore(an, vn, ins.Val.Type())
+			} else {
+				g.addStore(an, vn)
+			}
 		} else {
 			g.add(vn, ev(evEscape, ins, "stored through a shared pointer"))
 		}
@@ -382,7 +477,7 @@ func (g *graph) instr(ins ssa.Instruction) {
 		for _, x := range []ssa.Value{ins.Key, ins.Value} {
 			if xn := g.val(x); xn != nil {
 				if mn != nil {
-					g.union(g.pointee(mn), xn)
+					g.addStore(mn, xn)
 				} else {
 					g.add(xn, ev(evEscape, ins, "stored in a shared map"))
 				}
@@ -419,9 +514,39 @@ func (g *graph) deriveOrForeign(v, x ssa.Value, desc string) {
 		return
 	}
 	if xn := g.val(x); xn != nil {
-		g.union(vn, xn)
+		g.addCopy(xn, vn)
 		return
 	}
+	obj := g.newObj(true)
+	vn.pts.add(obj.id)
+	g.add(vn, ev(evForeign, v.(ssa.Instruction), desc))
+}
+
+func (g *graph) deriveFieldAddr(v, x ssa.Value, fieldIdx int, desc string) {
+	vn := g.val(v)
+	if vn == nil {
+		return
+	}
+	if xn := g.val(x); xn != nil {
+		g.addFieldAddr(xn, fieldIdx, vn)
+		return
+	}
+	obj := g.newObj(true)
+	vn.pts.add(obj.id)
+	g.add(vn, ev(evForeign, v.(ssa.Instruction), desc))
+}
+
+func (g *graph) deriveFieldVal(v, x ssa.Value, fieldIdx int, desc string) {
+	vn := g.val(v)
+	if vn == nil {
+		return
+	}
+	if xn := g.val(x); xn != nil {
+		g.addFieldVal(xn, fieldIdx, vn, v.Type())
+		return
+	}
+	obj := g.newObj(true)
+	vn.pts.add(obj.id)
 	g.add(vn, ev(evForeign, v.(ssa.Instruction), desc))
 }
 
@@ -553,7 +678,7 @@ func (g *graph) transferHeld(ins ssa.Instruction, cell ssa.Value, what string, f
 	})
 	e := ev(evTransfer, ins, what)
 	e.byContract = g.publishedHeld(cell)
-	g.add(g.pointee(cn), e)
+	g.addDerefEvent(cn.find(), e)
 }
 
 // publishedHeld is 1 + the index of a parameter that the variable at cell may hold and that the
@@ -1168,10 +1293,12 @@ func (g *graph) goStmt(ins *ssa.Go) {
 	case *ssa.MakeClosure:
 		g.transferWithOp(ins, v, token.NoPos, -1, "captured by a goroutine")
 	default:
-		// One closure stands for all the value may be: a phi or a cell joins what it may hold
-		// into one class, and the transfer is of the class (TestGoOfVariableThatMayBeTwoClosures).
-		if cands := closureCandidates(v); len(cands) > 0 {
+		// Transfer v directly when multiple closures or cross-function closures (via a cell) may
+		// flow into v, so every candidate's captures move together (TestGoOfVariableThatMayBeTwoClosures).
+		if cands := closureCandidates(v); len(cands) == 1 && cands[0].Parent() == g.fn {
 			g.transferWithOp(ins, cands[0], token.NoPos, -1, "captured by a goroutine")
+		} else if len(cands) > 0 {
+			g.transferWithOp(ins, v, token.NoPos, -1, "captured by a goroutine")
 		} else {
 			what := "started as a goroutine"
 			if cc.IsInvoke() {
@@ -1396,6 +1523,15 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			}
 			if sum.writesFree(j) {
 				g.written(ins, b, "captured by a closure that may write it")
+				if bn := g.val(b); bn != nil {
+					for k, b2 := range mc.Bindings {
+						if k != j && sum.freeLeaks(k) {
+							if bn2 := g.val(b2); bn2 != nil {
+								g.addStore(bn, bn2)
+							}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -1617,17 +1753,18 @@ func extractOfResult(result ssa.Value, idx int) ssa.Value {
 // skip) is a transfer, not memory joined to the others: a spawner that keeps its callback (a ServeMux
 // storing a handler) owns that link.
 func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip int) {
-	n := len(cc.Args) + cc.Signature().Results().Len()
-	at := func(pos, depth int) *node {
+	nArgs := len(cc.Args)
+	n := nArgs + cc.Signature().Results().Len()
+	valAt := func(pos int) *node {
 		var v ssa.Value
 		switch {
-		case pos == skip || pos >= n || (pos < len(cc.Args) && sum.spawns(pos)):
+		case pos == skip || pos >= n || (pos < nArgs && sum.spawns(pos)):
 			return nil
-		case pos < len(cc.Args):
+		case pos < nArgs:
 			v = cc.Args[pos]
 		default:
 			if cc.Signature().Results().Len() > 1 {
-				v = extractOfResult(result, pos-len(cc.Args))
+				v = extractOfResult(result, pos-nArgs)
 			} else {
 				v = result
 			}
@@ -1635,34 +1772,122 @@ func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip in
 		if v == nil {
 			return nil
 		}
-		c := g.val(v)
+		return g.val(v)
+	}
+	// derefRead walks depth loads forward from c.
+	derefRead := func(c *node, depth int) *node {
 		for i := 0; c != nil && i < depth; i++ {
-			c = g.pointee(c)
+			next := g.newNode()
+			g.addLoad(c, next)
+			c = next
+		}
+		return c
+	}
+	// derefAlias creates a read-write alias bridge at depth pointers below c, seeding
+	// intermediate object nodes so multi-depth links propagate through fresh allocations.
+	derefAlias := func(c *node, depth int) *node {
+		for i := 0; c != nil && i < depth; i++ {
+			next := g.newNode()
+			if i+1 < depth {
+				mid := g.newObj(false)
+				next.pts.add(mid.id)
+			}
+			g.addLoad(c, next)
+			g.addStore(c, next)
+			c = next
 		}
 		return c
 	}
 	for _, l := range sum.links {
-		a, b := at(l.A, l.DepthA), at(l.B, l.DepthB)
-		if a != nil && b != nil {
-			g.union(a, b)
+		va, vb := valAt(l.A), valAt(l.B)
+		if va == nil || vb == nil {
+			continue
+		}
+		if l.A < nArgs && l.B >= nArgs {
+			// Parameter-to-result link: memory flows from argument A into result B.
+			a := derefRead(va, l.DepthA)
+			b := derefAlias(vb, l.DepthB)
+			g.addCopy(a, b)
+		} else {
+			// Parameter-to-parameter or result-to-result link: alias at the specified depths.
+			a := derefAlias(va, l.DepthA)
+			b := derefAlias(vb, l.DepthB)
+			g.addCopy(a, b)
+			g.addCopy(b, a)
 		}
 	}
 }
 
-// meetDepth returns how many pointers below a and below b their pointee chains first meet, if they
-// do. Two classes whose regions hold each other's events always meet: one reaches the other's
-// memory, or a container of it.
+// meetDepth returns how many pointers below a and below b their forward pointee graphs first meet,
+// if they do. Field projections stay at the same pointer depth (+0); dereference/pts steps add +1.
 func (g *graph) meetDepth(a, b *node) (int, int, bool) {
-	at := map[*node]int{}
-	for i, c := range g.pointsTo(a) {
-		at[c] = i
+	if g.fallback {
+		at := map[*node]int{}
+		for i, c := range g.pointsTo(a) {
+			at[c] = i
+		}
+		for j, c := range g.pointsTo(b) {
+			if i, ok := at[c]; ok {
+				return i, j, true
+			}
+		}
+		return 0, 0, false
 	}
-	for j, c := range g.pointsTo(b) {
-		if i, ok := at[c]; ok {
-			return i, j, true
+	bfsDepths := func(start *node) map[*node]int {
+		start = start.find()
+		dist := map[*node]int{}
+		type item struct {
+			n *node
+			d int
+		}
+		var q []item
+		push := func(x *node, d int) {
+			if x == nil {
+				return
+			}
+			x = x.find()
+			if prev, ok := dist[x]; !ok || d < prev {
+				dist[x] = d
+				q = append(q, item{x, d})
+			}
+		}
+		if start.pts.isEmpty() {
+			push(start, 0)
+		} else {
+			start.pts.forEach(func(oid uint32) {
+				push(g.allNodes[oid], 0)
+			})
+		}
+		for len(q) > 0 {
+			cur := q[0]
+			q = q[1:]
+			if cur.d > dist[cur.n] {
+				continue
+			}
+			for _, f := range cur.n.fields {
+				push(f.node, cur.d)
+			}
+			cur.n.pts.forEach(func(tid uint32) {
+				push(g.allNodes[tid], cur.d+1)
+			})
+			if cur.n.deref != nil {
+				push(cur.n.deref, cur.d+1)
+			}
+		}
+		return dist
+	}
+	da := bfsDepths(a)
+	db := bfsDepths(b)
+	bestA, bestB := 0, 0
+	found := false
+	for c, i := range da {
+		if j, ok := db[c]; ok {
+			if !found || i+j < bestA+bestB || (i+j == bestA+bestB && (i < bestA || (i == bestA && j < bestB))) {
+				bestA, bestB, found = i, j, true
+			}
 		}
 	}
-	return 0, 0, false
+	return bestA, bestB, found
 }
 
 func (g *graph) builtin(ins ssa.Instruction, b *ssa.Builtin, args []ssa.Value, result ssa.Value) {
@@ -1679,12 +1904,19 @@ func (g *graph) builtin(ins ssa.Instruction, b *ssa.Builtin, args []ssa.Value, r
 		if len(args) == 2 && !g.st.cls.Shareable(elemType(args[0].Type())) {
 			dn, sn := g.val(args[0]), g.val(args[1])
 			if dn != nil && sn != nil {
-				g.union(g.pointee(dn), g.pointee(sn))
+				tmp := g.newNode()
+				g.addLoad(sn, tmp)
+				g.addStore(dn, tmp)
 			}
 		}
 	case "recover":
 		if result != nil {
-			g.add(g.val(result), ev(evForeign, ins, "recovered panic value"))
+			rn := g.val(result)
+			if rn != nil {
+				obj := g.newObj(true)
+				rn.pts.add(obj.id)
+				g.add(rn, ev(evForeign, ins, "recovered panic value"))
+			}
 		}
 	case "ssa:wrapnilchk":
 		if result != nil && len(args) > 0 {
@@ -1714,26 +1946,34 @@ func calleeName(fn *ssa.Function) string {
 	return fn.String()
 }
 
-// pointsTo returns n's class and every class reachable from it through pointees: the memory a value
-// of n can reach, and so write. It is region without the containers: because Steensgaard unification
-// joins a stored pointer with the cell it is stored into, region would count a struct or variadic
-// slice holding a pointer to p as part of p, and writing that container is not writing p.
+// pointsTo returns every abstract location forward-reachable from n through pts, fields, and
+// deref edges: the memory a value of n can reach, and so write.
 func (g *graph) pointsTo(n *node) []*node {
-	var out []*node
-	seen := map[*node]bool{}
-	for c := n.find(); c != nil && !seen[c]; {
-		seen[c] = true
-		out = append(out, c)
-		if c.pointee == nil {
-			break
+	n = n.find()
+	if g.fallback {
+		var out []*node
+		seen := map[*node]bool{}
+		for c := n; c != nil && !seen[c]; {
+			seen[c] = true
+			out = append(out, c)
+			if c.pointee == nil {
+				break
+			}
+			c = c.pointee.find()
 		}
-		c = c.pointee.find()
+		return out
+	}
+	fwd := g.fwdSet(n)
+	out := make([]*node, 0, len(fwd))
+	for c := range fwd {
+		out = append(out, c)
 	}
 	return out
 }
 
-// region returns every class reachable from n through pointees, plus every class that can reach one
-// of those (a container holding a pointer into the region).
+// region returns every abstract location forward-reachable from n, plus every ancestor container
+// that can reach one of those via reverse pts, fieldParent, or derefParent edges (without
+// descending back into unrelated sibling fields or unrelated pointees).
 func (g *graph) region(n *node) map[*node]bool {
 	n = n.find()
 	if g.regions != nil {
@@ -1743,7 +1983,10 @@ func (g *graph) region(n *node) map[*node]bool {
 	}
 	g.buildRev()
 	out := map[*node]bool{}
-	stack := g.pointsTo(n)
+	var stack []*node
+	for c := range g.fwdSet(n) {
+		stack = append(stack, c)
+	}
 	for len(stack) > 0 {
 		c := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -1764,20 +2007,54 @@ func (g *graph) buildRev() {
 		return
 	}
 	g.rev = map[*node][]*node{}
-	seen := map[*node]bool{}
-	for _, n := range g.nodes {
-		if n == nil {
+	if g.fallback {
+		seen := map[*node]bool{}
+		for _, n := range g.nodes {
+			if n == nil {
+				continue
+			}
+			for r := n.find(); !seen[r]; {
+				seen[r] = true
+				if r.pointee == nil {
+					break
+				}
+				p := r.pointee.find()
+				g.rev[p] = append(g.rev[p], r)
+				r = p
+			}
+		}
+		return
+	}
+	// Collect reverse edges between abstract object locations only (not SSA variable nodes):
+	//   - fieldParent: field(o, f) -> o
+	//   - derefParent: deref(o) -> o
+	//   - reverse pts for container objects: t -> o where t in o.pts and o.isObj
+	seenNode := make([]bool, len(g.allNodes))
+	for _, u := range g.allNodes {
+		r := u.find()
+		if seenNode[r.id] {
 			continue
 		}
-		// Walk the whole pointee chain: intermediate classes need not belong to any SSA value.
-		for r := n.find(); !seen[r]; {
-			seen[r] = true
-			if r.pointee == nil {
-				break
+		seenNode[r.id] = true
+		if r.fieldParent != nil {
+			p := r.fieldParent.find()
+			if p != r {
+				g.rev[r] = append(g.rev[r], p)
 			}
-			p := r.pointee.find()
-			g.rev[p] = append(g.rev[p], r)
-			r = p
+		}
+		if r.derefParent != nil {
+			p := r.derefParent.find()
+			if p != r {
+				g.rev[r] = append(g.rev[r], p)
+			}
+		}
+		if r.isObj {
+			r.pts.forEach(func(tid uint32) {
+				t := g.allNodes[tid].find()
+				if t != r {
+					g.rev[t] = append(g.rev[t], r)
+				}
+			})
 		}
 	}
 }

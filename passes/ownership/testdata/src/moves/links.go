@@ -31,13 +31,15 @@ func addThenMove(ch chan *Tree) {
 	ch <- root
 }
 
-// A child reached through first is owned when the root is, and moving it moves the root's memory.
+// A child reached through first is owned when the root is; moving the child moves its own memory
+// while leaving disjoint sibling fields of root (like root.val) usable.
 func firstThenMove(ch chan *Tree) {
 	root := &Tree{}
 	root.add(&Tree{})
 	first := root.first()
 	ch <- first
-	_ = root.val // want `SAFE003: composite literal is used after it was sent on a channel`
+	_ = root.val
+	_ = first.val // want `SAFE003: the result of first is used after it was sent on a channel`
 }
 
 // Joining a fresh value to a parameter's memory makes it the caller's memory too.
@@ -76,7 +78,7 @@ func pickThenMove(ch chan *Tree) {
 	root := &Tree{}
 	root.add(&Tree{})
 	p := pick(root, 0)
-	ch <- root // want `SAFE002: composite literal is sent on a channel but is not owned here: it may alias result of moves\.pick` `SAFE004: composite literal is sent on a channel but also escapes: passed to moves\.pick`
+	ch <- root // want `SAFE002: composite literal is sent on a channel but is not owned here: it may alias result of moves\.pick`
 	_ = p.val  // want `SAFE003: the result of pick is used after it was sent on a channel`
 }
 

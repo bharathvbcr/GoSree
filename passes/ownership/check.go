@@ -120,7 +120,7 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 	vals, cached := g.regionVals[root]
 	if !cached {
 		for v, n := range g.nodes {
-			if n == nil || !reg[n.find()] {
+			if n == nil || !g.inRegion(v, reg) {
 				continue
 			}
 			switch v.(type) {
@@ -134,12 +134,19 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			g.regionVals[root] = vals
 		}
 	}
+	fwd := g.fwdSet(root)
 	joins := st.joins(g, t)
 	for _, w := range vals {
 		if t.freezesToImm && st.directInitOnlyGlobal(w) {
 			continue
 		}
-		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, reachMask)
+		var skipProj func(ssa.Instruction) bool
+		if !g.fallback && !g.inRegion(w, fwd) {
+			skipProj = func(ins ssa.Instruction) bool {
+				return isFieldProjectionOf(ins, w) && !g.fieldProjReachesFwd(ins, reg, fwd)
+			}
+		}
+		u, ok := useAfterForGraphEx(g, t.instr, t.caseBlock, w, joins, reachMask, skipProj)
 		if !ok {
 			continue
 		}
@@ -205,7 +212,7 @@ func (st *state) checkDeferredUse(g *graph, t transfer, reg map[*node]bool, afte
 			if op == nil || *op == nil {
 				continue
 			}
-			if n := g.nodes[*op]; n != nil && reg[n.find()] {
+			if g.inRegion(*op, reg) {
 				st.report(d.Pos(), UseAfter, fmt.Sprintf("this deferred call uses %s, which runs when the function returns, after it was %s%s",
 					describe(*op), t.what, st.at(t.pos)))
 				break

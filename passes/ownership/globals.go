@@ -246,8 +246,7 @@ func (g *graph) formatsOnly(e event, region map[*node]bool) bool {
 		return false
 	}
 	relevant := func(v ssa.Value) bool {
-		n, ok := g.nodes[v]
-		return ok && n != nil && region[n.find()]
+		return g.inRegion(v, region)
 	}
 	for _, a := range call.Common().Args {
 		for _, op := range formatOperands(a, e.instr) {

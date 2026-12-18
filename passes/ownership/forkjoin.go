@@ -97,7 +97,7 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 			if op == nil || *op == nil {
 				continue
 			}
-			if n := fg.nodes[*op]; n != nil && region[n.find()] {
+			if fg.inRegion(*op, region) {
 				accesses = append(accesses, ins)
 				if d, ok := ins.(*ssa.Defer); ok {
 					defers = append(defers, d)

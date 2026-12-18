@@ -137,7 +137,17 @@ func useAfter(s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins map[ssa.
 	return useAfterForGraph(nil, s, cb, w, joins, nil)
 }
 
-func hasReachableReferrer(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, reachMask []bool) bool {
+func isFieldProjectionOf(ins ssa.Instruction, w ssa.Value) bool {
+	switch x := ins.(type) {
+	case *ssa.FieldAddr:
+		return x.X == w
+	case *ssa.Field:
+		return x.X == w
+	}
+	return false
+}
+
+func hasReachableReferrer(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, reachMask []bool, skipUse func(ssa.Instruction) bool) bool {
 	refs := w.Referrers()
 	if refs == nil {
 		return true
@@ -149,6 +159,9 @@ func hasReachableReferrer(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 	sIdx := g.idxOf(s)
 	for _, ref := range *refs {
 		if _, dbg := ref.(*ssa.DebugRef); dbg {
+			continue
+		}
+		if skipUse != nil && skipUse(ref) {
 			continue
 		}
 		if phi, ok := ref.(*ssa.Phi); ok {
@@ -181,6 +194,10 @@ func hasReachableReferrer(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 }
 
 func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins map[ssa.Instruction]bool, reachMask []bool) (use, bool) {
+	return useAfterForGraphEx(g, s, cb, w, joins, reachMask, nil)
+}
+
+func useAfterForGraphEx(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins map[ssa.Instruction]bool, reachMask []bool, skipUse func(ssa.Instruction) bool) (use, bool) {
 	def, _ := w.(ssa.Instruction)
 	fn := s.Parent()
 	startBlock := s.Block()
@@ -198,7 +215,7 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 			return use{}, false
 		}
 	}
-	if reachMask != nil && !hasReachableReferrer(g, s, cb, w, reachMask) {
+	if reachMask != nil && !hasReachableReferrer(g, s, cb, w, reachMask, skipUse) {
 		return use{}, false
 	}
 
@@ -254,7 +271,7 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 				break
 			}
 			if _, isPhi := ins.(*ssa.Phi); !isPhi {
-				if _, dbg := ins.(*ssa.DebugRef); !dbg && usesValue(ins, w) {
+				if _, dbg := ins.(*ssa.DebugRef); !dbg && (skipUse == nil || !skipUse(ins)) && usesValue(ins, w) {
 					u := use{at: ins, pos: posOfWithGraph(g, ins, s), synced: synced}
 					if !synced {
 						return u, true
