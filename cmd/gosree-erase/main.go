@@ -11,6 +11,7 @@
 //	-o string write result to named file (single input only)
 //	-l        list files whose formatting differs from gosree-erase
 //	-d        display diffs instead of rewriting files
+//	-verify   verify exported API type equivalence and compiled .text instruction equivalence without executing target code
 //
 // A path is a Go file, a directory (walked recursively), or dir/... (the same
 // walk). A walk skips hidden directories, vendor, testdata and symbolic links
