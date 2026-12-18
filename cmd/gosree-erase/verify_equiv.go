@@ -1429,8 +1429,61 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		instFields := fields[3:]
+		if instAddr, addrErr := strconv.ParseUint(fields[1], 0, 64); addrErr == nil && isPCRelativeBranchOrCall(mnemonic) {
+			instFields = normalizePCRelativeTargets(instFields, instAddr)
+		}
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(instFields, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func isPCRelativeBranchOrCall(mnemonic string) bool {
+	if strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "B.") {
+		return true
+	}
+	switch mnemonic {
+	case "CALL", "LOOP", "LOOPE", "LOOPNE",
+		"B", "BL", "CBZ", "CBNZ", "TBZ", "TBNZ",
+		"BEQ", "BNE", "BLT", "BLE", "BGT", "BGE",
+		"BLO", "BLS", "BHI", "BHS", "BMI", "BPL", "BVS", "BVC":
+		return true
+	}
+	return false
+}
+
+// normalizePCRelativeTargets rewrites bare 0x<hex> branch/call target addresses
+// emitted by `go tool objdump` on archive objects into signed PC-relative deltas
+// from instAddr. In Go 1.27+, objdump prints archive-relative PC offsets, so
+// identical functions at different archive offsets differ by a constant shift
+// unless normalized relative to instAddr.
+func normalizePCRelativeTargets(instFields []string, instAddr uint64) []string {
+	out := append([]string(nil), instFields...)
+	for i := 1; i < len(out); i++ {
+		tok := out[i]
+		if strings.HasPrefix(tok, "[") {
+			break
+		}
+		trimmed := strings.TrimSuffix(tok, ",")
+		if !strings.HasPrefix(trimmed, "0x") {
+			continue
+		}
+		targetAddr, err := strconv.ParseUint(trimmed, 0, 64)
+		if err != nil {
+			continue
+		}
+		delta := int64(targetAddr) - int64(instAddr)
+		var repl string
+		if delta >= 0 {
+			repl = fmt.Sprintf("+0x%x", delta)
+		} else {
+			repl = fmt.Sprintf("-0x%x", -delta)
+		}
+		if len(trimmed) < len(tok) {
+			repl += ","
+		}
+		out[i] = repl
+	}
+	return out
 }
