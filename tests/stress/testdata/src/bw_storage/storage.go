@@ -103,7 +103,7 @@ func sliceThroughPointer(ps *[]*int, b *int) {
 //
 //gosree:mub b
 func sendClosure(ch chan func(), b *int) {
-	ch <- func() { *b = 1 } // HIT(SAFE002) HIT(BORROW001) MISS(CAP003): the channel stores a closure holding b
+	ch <- func() { *b = 1 } // HIT(BORROW001) HIT(CAP003)
 }
 
 // 13. FP probe: a function with an ordinary local named like a borrow elsewhere in the package.

@@ -38,6 +38,8 @@ type FuncFact struct {
 	Links []Link
 	// Acquires are the parameter mutexes the function returns holding (lockset.go).
 	Acquires []acquire
+	// Holds are the //gosree:holds mutex names required on entry (for concrete and interface methods).
+	Holds []string
 	// Unknown: gosree could not analyse the function (it has no body, or depends on one that could
 	// not be), so Leaks and Writes are all set by assumption, not because it was seen to do either.
 	Unknown bool
@@ -93,6 +95,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if f.Unknown {
 		flags |= 1 << 1
 	}
+	if len(f.Holds) > 0 {
+		flags |= 1 << 2
+	}
 	buf := make([]byte, 0, 16+len(f.Links)*8+len(f.Acquires)*12)
 	buf = append(buf, flags)
 	buf = appendBoolBits(buf, f.Leaks)
@@ -114,6 +119,13 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = binary.AppendUvarint(buf, uint64(len(a.Steps)))
 		buf = append(buf, a.Steps...)
 		buf = append(buf, byte(a.Mode))
+	}
+	if len(f.Holds) > 0 {
+		buf = binary.AppendUvarint(buf, uint64(len(f.Holds)))
+		for _, h := range f.Holds {
+			buf = binary.AppendUvarint(buf, uint64(len(h)))
+			buf = append(buf, h...)
+		}
 	}
 	return buf, nil
 }
@@ -200,6 +212,29 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.Acquires = nil
 	}
+	if (flags & (1 << 2)) != 0 {
+		nHolds, r := binary.Uvarint(rest)
+		if r <= 0 || nHolds > 1<<20 || nHolds > uint64(len(rest)-r) {
+			return errors.New("corrupt FuncFact holds length")
+		}
+		rest = rest[r:]
+		if nHolds > 0 {
+			f.Holds = make([]string, int(nHolds))
+			for i := range f.Holds {
+				hLen, nr := binary.Uvarint(rest)
+				if nr <= 0 || hLen > uint64(len(rest)-nr) {
+					return errors.New("truncated FuncFact hold name")
+				}
+				rest = rest[nr:]
+				f.Holds[i] = string(rest[:hLen])
+				rest = rest[hLen:]
+			}
+		} else {
+			f.Holds = nil
+		}
+	} else {
+		f.Holds = nil
+	}
 	return nil
 }
 
@@ -232,9 +267,10 @@ type summary struct {
 	// contract at a call does not account for (event.byContract). Only a function of this package
 	// has it: no other function has a contract worked out from its body.
 	leakBesides []bool
-	isoParam    []bool
-	spawnParam  []bool
-	leakFree    []bool
+	isoParam     []bool
+	spawnParam   []bool
+	spawnedParam []bool
+	leakFree     []bool
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
 	writeParam  []bool
@@ -266,6 +302,8 @@ func (s *summary) leaksBesidesContract(i int) bool {
 func (s *summary) isIso(i int) bool { return i < len(s.isoParam) && s.isoParam[i] }
 
 func (s *summary) spawns(i int) bool { return i < len(s.spawnParam) && s.spawnParam[i] }
+
+func (s *summary) spawnsArg(i int) bool { return i < len(s.spawnedParam) && s.spawnedParam[i] }
 
 func (s *summary) freeLeaks(j int) bool {
 	if s.pessimistic || j >= len(s.leakFree) {
@@ -323,9 +361,10 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		leakParam: make([]bool, len(fn.Params)),
 		isoParam:  make([]bool, len(fn.Params)),
 
-		leakBesides: make([]bool, len(fn.Params)),
-		spawnParam:  make([]bool, len(fn.Params)),
-		leakFree:    make([]bool, len(fn.FreeVars)),
+		leakBesides:  make([]bool, len(fn.Params)),
+		spawnParam:   make([]bool, len(fn.Params)),
+		spawnedParam: make([]bool, len(fn.Params)),
+		leakFree:     make([]bool, len(fn.FreeVars)),
 
 		writeParam:  make([]bool, len(fn.Params)),
 		writeFree:   make([]bool, len(fn.FreeVars)),
@@ -334,6 +373,7 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 	}
 	for i, p := range fn.Params {
 		s.isoParam[i] = st.isIsoParam(p)
+		s.spawnParam[i] = st.isSpawnsParam(p)
 	}
 	return s
 }
@@ -549,6 +589,78 @@ func (st *state) isIsoParam(p *ssa.Parameter) bool {
 	return ok && st.ix.IsIso(v)
 }
 
+func (st *state) isSpawnsParam(p *ssa.Parameter) bool {
+	v, ok := p.Object().(*types.Var)
+	return ok && st.ix.IsSpawns(v)
+}
+
+// ifaceMethodFact returns the declared contract FuncFact for an interface method m, or nil if none.
+// Parameter indexing follows SSA convention: index 0 is receiver, index k+1 is parameter k.
+func (st *state) ifaceMethodFact(m *types.Func) *FuncFact {
+	if m == nil {
+		return nil
+	}
+	orig := m.Origin()
+	if orig.Pkg() == st.pass.Pkg {
+		sig := orig.Signature()
+		nParams := sig.Params().Len()
+		iso := make([]bool, nParams+1)
+		spawns := make([]bool, nParams+1)
+		anyFlag := false
+		for i := range nParams {
+			p := sig.Params().At(i)
+			if st.ix.IsIso(p) {
+				iso[i+1] = true
+				anyFlag = true
+			}
+			if st.ix.IsSpawns(p) {
+				spawns[i+1] = true
+				anyFlag = true
+			}
+		}
+		holds := st.ix.IfaceHolds[orig]
+		if !anyFlag && len(holds) == 0 {
+			return nil
+		}
+		return &FuncFact{
+			Iso:    iso,
+			Spawns: spawns,
+			Holds:  append([]string(nil), holds...),
+		}
+	}
+	var f FuncFact
+	if !st.pass.ImportObjectFact(orig, &f) {
+		return nil
+	}
+	return &f
+}
+
+// holdsNamesOf returns the //gosree:holds mutex names required by a concrete or interface method obj.
+func (st *state) holdsNamesOf(obj *types.Func) []string {
+	if obj == nil {
+		return nil
+	}
+	orig := obj.Origin()
+	if orig.Pkg() == st.pass.Pkg {
+		if mus := st.ix.Holds[orig]; len(mus) > 0 {
+			out := make([]string, len(mus))
+			for i, mu := range mus {
+				out[i] = mu.Name()
+			}
+			return out
+		}
+		if hs := st.ix.IfaceHolds[orig]; len(hs) > 0 {
+			return hs
+		}
+		return nil
+	}
+	var f FuncFact
+	if st.pass.ImportObjectFact(orig, &f) && len(f.Holds) > 0 {
+		return f.Holds
+	}
+	return nil
+}
+
 // summarise computes a function's summary from its graph.
 //
 // A parameter whose region holds another parameter's foreign event is linked to it, not leaked: the
@@ -636,7 +748,18 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			})
 			s.writeParam[i] = fwdHas(g, n, isWrite)
 			if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
-				s.spawnParam[i] = regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
+				if regionHas(g, n, func(e event) bool { return e.kind == evTransfer }) {
+					s.spawnParam[i] = true
+				}
+			}
+			if !s.isoParam[i] && regionHas(g, n, func(e event) bool {
+				if e.kind != evTransfer || e.instr == nil {
+					return false
+				}
+				_, ok := st.spawnOf(e.instr)
+				return ok
+			}) {
+				s.spawnedParam[i] = true
 			}
 		}
 	}
@@ -755,6 +878,7 @@ func fwdHas(g *graph, n *node, bad func(event) bool) bool {
 func sameSummary(a, b *summary) bool {
 	return a.fresh == b.fresh && slices.Equal(a.freshResult, b.freshResult) &&
 		slices.Equal(a.leakParam, b.leakParam) && slices.Equal(a.spawnParam, b.spawnParam) &&
+		slices.Equal(a.spawnedParam, b.spawnedParam) &&
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
 		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) && slices.Equal(a.links, b.links)
@@ -900,6 +1024,7 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.leakParam = orInto(prev.leakParam, next.leakParam)
 	out.leakBesides = orInto(prev.leakBesides, next.leakBesides)
 	out.spawnParam = orInto(prev.spawnParam, next.spawnParam)
+	out.spawnedParam = orInto(prev.spawnedParam, next.spawnedParam)
 	out.leakFree = orInto(prev.leakFree, next.leakFree)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)

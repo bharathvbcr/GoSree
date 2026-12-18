@@ -25,7 +25,7 @@ func (w worker) Take(j *Job) {
 
 func main() {
 	var wg sync.WaitGroup
-	var s Sink = worker{wg: &wg}
+	var s Sink = worker{wg: &wg} // HIT(SAFE007)
 	j := &Job{}
 	s.Take(j)
 	j.ID = 1 // MISS(SAFE003): j moved into Take's iso parameter, whose goroutine writes it

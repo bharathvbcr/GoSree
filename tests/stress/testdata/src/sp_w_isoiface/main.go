@@ -22,7 +22,7 @@ func (w worker) Submit(j *Job) {
 
 func main() {
 	done := make(chan struct{})
-	var s Submitter = worker{done: done}
+	var s Submitter = worker{done: done} // HIT(SAFE007)
 	j := &Job{}
 	s.Submit(j)
 	j.ID = 1 // MISS(SAFE003): Submit owns j, but the interface call does not move it

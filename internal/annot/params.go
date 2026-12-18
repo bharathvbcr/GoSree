@@ -47,6 +47,15 @@ func fieldListsOf(file *ast.File, dirs []*ast.Comment) map[*ast.Comment]*fieldLi
 		case *ast.FuncLit:
 			owned[n.Type] = n
 			addType(n.Type, n)
+		case *ast.InterfaceType:
+			if n.Methods != nil {
+				for _, f := range n.Methods.List {
+					if ft, ok := f.Type.(*ast.FuncType); ok && len(f.Names) == 1 {
+						owned[ft] = f
+						addType(ft, f)
+					}
+				}
+			}
 		case *ast.FuncType:
 			if _, ok := owned[n]; !ok {
 				addType(n, nil)
@@ -72,7 +81,7 @@ func fieldListsOf(file *ast.File, dirs []*ast.Comment) map[*ast.Comment]*fieldLi
 // if any, choose among them. Anywhere else in a field list the directive is reported.
 func (a *applier) applyInField(c *ast.Comment, lead, verb, args string, l *fieldList) {
 	switch verb {
-	case "mub", "mut", "rob", "ref", "iso":
+	case "mub", "mut", "rob", "ref", "iso", "spawns":
 	case "unsafe", "imm", "guarded_by", "holds":
 		a.malformed("%s%s cannot be written inside a %s list", lead, verb, l.role)
 		return
@@ -80,6 +89,7 @@ func (a *applier) applyInField(c *ast.Comment, lead, verb, args string, l *field
 		a.unknown(lead, verb)
 		return
 	}
+	_, isIfaceMethod := l.fn.(*ast.Field)
 	switch {
 	case l.role == "result":
 		a.malformed("%s%s on a result: only parameters and receivers can be %s", lead, verb, capNoun(verb))
@@ -87,7 +97,7 @@ func (a *applier) applyInField(c *ast.Comment, lead, verb, args string, l *field
 	case l.role == "type parameter":
 		a.malformed("%s%s on a type parameter: annotate a parameter instead", lead, verb)
 		return
-	case l.fn == nil:
+	case l.fn == nil || (isIfaceMethod && verb != "iso" && verb != "spawns"):
 		a.malformed("%s%s on a parameter of an interface method or function type, which has no body to check; annotate the function that implements it", lead, verb)
 		return
 	}
@@ -97,6 +107,35 @@ func (a *applier) applyInField(c *ast.Comment, lead, verb, args string, l *field
 		return
 	}
 	if len(f.Names) == 0 {
+		if isIfaceMethod {
+			if args != "" {
+				a.malformed("%s%s names %q on an unnamed %s", lead, verb, args, l.role)
+				return
+			}
+			mf := l.fn.(*ast.Field)
+			if mObj, ok := a.pass.TypesInfo.Defs[mf.Names[0]].(*types.Func); ok {
+				idx := 0
+				for _, pf := range l.fl.List {
+					if pf == f {
+						break
+					}
+					if len(pf.Names) == 0 {
+						idx++
+					} else {
+						idx += len(pf.Names)
+					}
+				}
+				if params := mObj.Signature().Params(); idx < params.Len() {
+					v := params.At(idx)
+					if verb == "spawns" {
+						a.applySpawnsVars(lead, verb, []*types.Var{v})
+					} else {
+						a.applyParamCaps(lead, verb, []*types.Var{v})
+					}
+					return
+				}
+			}
+		}
 		a.malformed("%s%s on an unnamed %s, which no code can use; name it", lead, verb, l.role)
 		return
 	}
@@ -125,6 +164,10 @@ func (a *applier) applyInField(c *ast.Comment, lead, verb, args string, l *field
 			return
 		}
 		vars = append(vars, v)
+	}
+	if verb == "spawns" {
+		a.applySpawnsVars(lead, verb, vars)
+		return
 	}
 	a.applyParamCaps(lead, verb, vars)
 }

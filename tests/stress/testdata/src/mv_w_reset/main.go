@@ -20,10 +20,10 @@ func main() {
 	wg.Add(2)
 	t := time.AfterFunc(0, func() {
 		started <- struct{}{}
-		j.Runs++
+		j.Runs++ // HIT(SAFE008)
 		wg.Done()
 	})
 	<-started
-	t.Reset(0) // MISS(SAFE003): Reset starts the moved closure a second time; both runs write j
+	t.Reset(0) // HIT(SAFE003)
 	wg.Wait()
 }

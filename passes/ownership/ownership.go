@@ -254,6 +254,7 @@ func run(pass *analysis.Pass) (any, error) {
 	st.checkSharedLoadWrites(fns)
 	st.checkGlobals()
 	st.checkGuarded(fns)
+	st.checkInterfaceBoxing(fns)
 	return st.stats, nil
 }
 
@@ -353,8 +354,15 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 				f.Acquires = append([]acquire(nil), acq[fn]...)
 			}
 		}
+		if mus := st.ix.Holds[obj.Origin()]; len(mus) > 0 {
+			f.Holds = make([]string, len(mus))
+			for i, mu := range mus {
+				f.Holds[i] = mu.Name()
+			}
+		}
 		st.pass.ExportObjectFact(obj, f)
 	}
+	st.exportIfaceFacts()
 	for tn, ok := range st.imm {
 		if ok && tn.Exported() {
 			st.pass.ExportObjectFact(tn, &ImmFact{Imm: true})

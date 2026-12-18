@@ -1,6 +1,7 @@
 package ownership
 
 import (
+	"go/token"
 	"go/types"
 
 	"golang.org/x/tools/go/ssa"
@@ -43,6 +44,8 @@ type spawner struct {
 var spawners = map[string]spawner{
 	"time.AfterFunc":                            {arg: 1},
 	"context.AfterFunc":                         {arg: 1},
+	"runtime.AddCleanup":                        {arg: 1},
+	"(*testing.B).RunParallel":                  {arg: 1, repeated: true},
 	"(*sync.WaitGroup).Go":                      {arg: 1, wait: "(*sync.WaitGroup).Wait"},
 	"(*golang.org/x/sync/errgroup.Group).Go":    {arg: 1, wait: "(*golang.org/x/sync/errgroup.Group).Wait"},
 	"(*golang.org/x/sync/errgroup.Group).TryGo": {arg: 1, wait: "(*golang.org/x/sync/errgroup.Group).Wait"},
@@ -53,13 +56,44 @@ var spawners = map[string]spawner{
 }
 
 // spawnOf returns the spawn site ins is, if any.
-func spawnOf(ins ssa.Instruction) (spawnSite, bool) {
+func (st *state) spawnOf(ins ssa.Instruction) (spawnSite, bool) {
 	switch ins := ins.(type) {
 	case *ssa.Go:
 		return spawnSite{ins: ins, fn: ins.Call.Value, arg: -1, args: ins.Call.Args}, true
+	case *ssa.Store:
+		if _, isConst := ins.Val.(*ssa.Const); isConst {
+			return spawnSite{}, false
+		}
+		if isSyncPoolNewField(ins.Addr) {
+			return spawnSite{
+				ins:     ins,
+				fn:      ins.Val,
+				arg:     -1,
+				via:     "sync.Pool.New",
+				spawner: spawner{repeated: true},
+			}, true
+		}
 	case *ssa.Call:
 		cc := ins.Common()
 		if cc.IsInvoke() {
+			if st == nil {
+				return spawnSite{}, false
+			}
+			fact := st.ifaceMethodFact(cc.Method)
+			if fact == nil {
+				return spawnSite{}, false
+			}
+			for i, a := range cc.Args {
+				if i+1 < len(fact.Spawns) && fact.Spawns[i+1] {
+					return spawnSite{
+						ins:     ins,
+						fn:      a,
+						arg:     i,
+						via:     cc.Method.FullName(),
+						spawner: spawner{arg: i},
+					}, true
+				}
+			}
 			return spawnSite{}, false
 		}
 		callee := cc.StaticCallee()
@@ -70,14 +104,90 @@ func spawnOf(ins ssa.Instruction) (spawnSite, bool) {
 		if !ok {
 			return spawnSite{}, false
 		}
-		name := obj.FullName()
+		name := obj.Origin().FullName()
 		sp, ok := spawners[name]
 		if !ok || sp.arg >= len(cc.Args) {
 			return spawnSite{}, false
 		}
+		if name == "time.AfterFunc" && timerIsReset(ins) {
+			sp.repeated = true
+		}
 		return spawnSite{ins: ins, fn: cc.Args[sp.arg], arg: sp.arg, via: name, spawner: sp}, true
 	}
 	return spawnSite{}, false
+}
+
+// isSyncPoolNewField reports whether addr is the address of (*sync.Pool).New.
+func isSyncPoolNewField(addr ssa.Value) bool {
+	fa, ok := addr.(*ssa.FieldAddr)
+	if !ok {
+		return false
+	}
+	ptr, ok := fa.X.Type().Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	named, ok := types.Unalias(ptr.Elem()).(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "sync" || named.Obj().Name() != "Pool" {
+		return false
+	}
+	st, ok := named.Underlying().(*types.Struct)
+	return ok && fa.Field >= 0 && fa.Field < st.NumFields() && st.Field(fa.Field).Name() == "New"
+}
+
+// timerResetCalls returns every (*time.Timer).Reset call reached from a timer value v in the same function.
+func timerResetCalls(v ssa.Value) []*ssa.Call {
+	var resets []*ssa.Call
+	seen := map[ssa.Value]bool{}
+	queue := []ssa.Value{v}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur == nil || seen[cur] {
+			continue
+		}
+		seen[cur] = true
+		refs := cur.Referrers()
+		if refs == nil {
+			continue
+		}
+		for _, r := range *refs {
+			switch x := r.(type) {
+			case *ssa.Call:
+				cc := x.Common()
+				if !cc.IsInvoke() && len(cc.Args) > 0 && cc.Args[0] == cur {
+					if callee := cc.StaticCallee(); callee != nil {
+						if obj, ok := callee.Object().(*types.Func); ok && obj.Origin().FullName() == "(*time.Timer).Reset" {
+							resets = append(resets, x)
+						}
+					}
+				}
+			case *ssa.Store:
+				if x.Val == cur {
+					queue = append(queue, x.Addr)
+				}
+			case *ssa.UnOp:
+				if x.Op == token.MUL && x.X == cur {
+					queue = append(queue, x)
+				}
+			case *ssa.Phi:
+				queue = append(queue, x)
+			case *ssa.MakeClosure:
+				if fn, ok := x.Fn.(*ssa.Function); ok {
+					for j, b := range x.Bindings {
+						if b == cur && j < len(fn.FreeVars) {
+							queue = append(queue, fn.FreeVars[j])
+						}
+					}
+				}
+			}
+		}
+	}
+	return resets
+}
+
+func timerIsReset(call *ssa.Call) bool {
+	return len(timerResetCalls(call)) > 0
 }
 
 // receiver returns the value a method spawner was called on.
@@ -108,9 +218,9 @@ func (sp spawnSite) what(v ssa.Value) string {
 
 // closure returns the function literal this site starts and its closure value, when the closure is
 // used by this site alone (as the function to run, not as an argument too).
-func (sp spawnSite) closure() (*ssa.Function, *ssa.MakeClosure) {
+func (st *state) spawnClosure(sp spawnSite) (*ssa.Function, *ssa.MakeClosure) {
 	mc, ok := sp.fn.(*ssa.MakeClosure)
-	if !ok || soleSpawn(mc, false) != sp.ins {
+	if !ok || st.soleSpawn(mc, false) != sp.ins {
 		return nil, nil
 	}
 	return mc.Fn.(*ssa.Function), mc
@@ -118,13 +228,13 @@ func (sp spawnSite) closure() (*ssa.Function, *ssa.MakeClosure) {
 
 // soleSpawn returns the spawn site that starts mc when that is mc's only use. With once set it also
 // requires the site to be outside any loop, so each run of the parent starts exactly one instance.
-func soleSpawn(mc *ssa.MakeClosure, once bool) ssa.Instruction {
+func (st *state) soleSpawn(mc *ssa.MakeClosure, once bool) ssa.Instruction {
 	var start ssa.Instruction
 	for _, r := range *mc.Referrers() {
 		if _, dbg := r.(*ssa.DebugRef); dbg {
 			continue
 		}
-		sp, ok := spawnOf(r)
+		sp, ok := st.spawnOf(r)
 		if !ok || start != nil || sp.fn != mc || usedAsArg(r, mc, sp.arg) {
 			return nil
 		}

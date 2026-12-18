@@ -21,10 +21,10 @@ func main() {
 		runtime.GC()
 		time.Sleep(20 * time.Millisecond)
 	}
-	j.ID = 1 // MISS(SAFE003): the cleanup goroutine wrote j, with nothing ordering it before this write
+	j.ID = 1 // HIT(SAFE003)
 }
 
 func attach(j *Job) {
 	k := new([64]byte)
-	runtime.AddCleanup(k, func(int) { j.ID = 2 }, 0)
+	runtime.AddCleanup(k, func(int) { j.ID = 2 }, 0) // HIT(SAFE002)
 }

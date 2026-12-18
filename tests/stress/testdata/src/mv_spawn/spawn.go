@@ -47,6 +47,6 @@ func afterFunc() {
 // a new goroutine, possibly while the first run is still going (WITNESS mv_w_reset).
 func afterFuncReset() {
 	j := &Job{}
-	t := time.AfterFunc(time.Hour, func() { j.ID++ })
-	t.Reset(0) // MISS(SAFE003): Reset starts the moved closure again; two runs write j with no ordering between them
+	t := time.AfterFunc(time.Hour, func() { j.ID++ }) // HIT(SAFE008)
+	t.Reset(0)                                        // HIT(SAFE003)
 }

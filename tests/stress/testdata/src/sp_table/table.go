@@ -45,7 +45,7 @@ func methodValue() {
 type goer interface{ Go(func()) }
 
 func viaInterface() {
-	var wg sync.WaitGroup
+	var wg sync.WaitGroup // HIT(SAFE007)
 	var g goer = &wg
 	j := &Job{}
 	g.Go(func() { j.ID = 2 })
