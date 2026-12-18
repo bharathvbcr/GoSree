@@ -37,9 +37,27 @@ func TestUnmatchedWildcards(t *testing.T) {
 	}
 }
 
+func TestGoListArgs(t *testing.T) {
+	gotNoTags := goListArgs([]string{"./a", "./b/..."}, nil)
+	wantNoTags := []string{"list", "-e", "-f", `{{join .Match "\n"}}`, "--", "./a", "./b/..."}
+	if !slices.Equal(gotNoTags, wantNoTags) {
+		t.Errorf("goListArgs(no tags) = %q, want %q", gotNoTags, wantNoTags)
+	}
+
+	gotWithTags := goListArgs([]string{"./a", "./b/..."}, []string{"foo", "bar"})
+	wantWithTags := []string{"list", "-e", "-f", `{{join .Match "\n"}}`, "-tags=foo,bar", "--", "./a", "./b/..."}
+	if !slices.Equal(gotWithTags, wantWithTags) {
+		t.Errorf("goListArgs(with tags) = %q, want %q", gotWithTags, wantWithTags)
+	}
+}
+
 func TestGoListOnThisModule(t *testing.T) {
 	dir := t.TempDir()
-	for name, content := range map[string]string{"go.mod": "module example.com/m\n\ngo 1.24\n", "a/a.go": "package a\n"} {
+	for name, content := range map[string]string{
+		"go.mod":           "module example.com/m\n\ngo 1.24\n",
+		"a/a.go":           "package a\n",
+		"tagged/tagged.go": "//go:build foo\n\npackage tagged\n",
+	} {
 		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -51,8 +69,15 @@ func TestGoListOnThisModule(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Chdir(dir)
-	got, err := goListMatches([]string{"./a", "./empty/...", "./a/..."})
-	if err != nil || !got["./a"] || !got["./a/..."] || got["./empty/..."] {
-		t.Errorf("one go list over three patterns: %v, %v", got, err)
+	t.Setenv("GOFLAGS", "")
+
+	got, err := goListMatches([]string{"./a", "./empty/...", "./a/...", "./tagged/..."}, nil)
+	if err != nil || !got["./a"] || !got["./a/..."] || got["./empty/..."] || got["./tagged/..."] {
+		t.Errorf("go list without tags: %v, %v", got, err)
+	}
+
+	gotTagged, err := goListMatches([]string{"./a", "./empty/...", "./tagged/..."}, []string{"foo"})
+	if err != nil || !gotTagged["./a"] || !gotTagged["./tagged/..."] || gotTagged["./empty/..."] {
+		t.Errorf("go list with explicit tags: %v, %v", gotTagged, err)
 	}
 }

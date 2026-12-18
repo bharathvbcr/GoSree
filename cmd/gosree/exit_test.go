@@ -195,6 +195,49 @@ func TestExitCode2_UsageAndBadFlags(t *testing.T) {
 	}
 }
 
+func TestExitCode2_TagsInjection(t *testing.T) {
+	cleanPkg := "./" + filepath.Join("tests", "e2e", "testdata", "src", "t1_valid")
+	tmpDir := t.TempDir()
+	marker := filepath.Join(tmpDir, "pwned")
+	sentinel := filepath.Join(tmpDir, "toolexec.sh")
+	script := "#!/bin/sh\ntouch " + marker + "\nexec \"$@\"\n"
+	if err := os.WriteFile(sentinel, []byte(script), 0o755); err != nil {
+		t.Fatalf("failed to write sentinel script: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"newline toolexec", []string{"-tags", "foo\n-toolexec=" + sentinel, cleanPkg}},
+		{"newline toolexec equals", []string{"-tags=foo\n-toolexec=" + sentinel, cleanPkg}},
+		{"newline toolexec json", []string{"-json", "-tags", "foo\n-toolexec=" + sentinel, cleanPkg}},
+		{"carriage return toolexec", []string{"-tags", "foo\r-toolexec=" + sentinel, cleanPkg}},
+		{"vertical tab", []string{"-tags", "foo\vbar", cleanPkg}},
+		{"form feed", []string{"-tags", "foo\fbar", cleanPkg}},
+		{"unicode nbsp toolexec", []string{"-tags", "foo\u00a0-toolexec=" + sentinel, cleanPkg}},
+		{"single quote", []string{"-tags", "foo'bar", cleanPkg}},
+		{"double quote", []string{"-tags", `foo"bar`, cleanPkg}},
+		{"leading dash toolexec", []string{"-tags", "-toolexec=" + sentinel, cleanPkg}},
+		{"repeated tags second invalid", []string{"-tags=foo", "-tags=bar\n-toolexec=" + sentinel, cleanPkg}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, code := runGosree(t, tc.args...)
+			if code != 2 {
+				t.Fatalf("expected exit code 2, got %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+			}
+			if !strings.Contains(stderr, "-tags takes a comma-separated list") {
+				t.Errorf("expected -tags usage error on stderr, got:\n%s", stderr)
+			}
+			if _, err := os.Stat(marker); err == nil {
+				t.Fatalf("injected -toolexec sentinel was executed for %q", tc.name)
+			}
+		})
+	}
+}
+
 func TestExitCode3_Findings(t *testing.T) {
 	cases := []struct {
 		name        string

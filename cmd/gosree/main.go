@@ -66,14 +66,16 @@ func main() {
 				os.Exit(exitUsage)
 			}
 		}
-		if !unitcheckerMode(p.args) && p.goflags != "" {
-			os.Setenv("GOFLAGS", strings.TrimSpace(os.Getenv("GOFLAGS")+p.goflags))
-		}
 		if !unitcheckerMode(p.args) {
-			// After GOFLAGS carries -tags, so go list resolves patterns as the driver will.
-			for _, pat := range unmatchedWildcards(p.args, goListMatches) {
+			for _, pat := range unmatchedWildcards(p.args, func(patterns []string) (map[string]bool, error) {
+				return goListMatches(patterns, p.tags)
+			}) {
 				fmt.Fprintf(os.Stderr, "gosree: WARNING: %s matched no packages, so nothing was checked for it\n", pat)
 			}
+		}
+		if !unitcheckerMode(p.args) && len(p.tags) > 0 {
+			tagFlag := "-tags=" + strings.Join(p.tags, ",")
+			os.Setenv("GOFLAGS", strings.TrimSpace(os.Getenv("GOFLAGS")+" "+tagFlag))
 		}
 		if p.json && !unitcheckerMode(p.args) {
 			os.Exit(runJSON(p.args))
