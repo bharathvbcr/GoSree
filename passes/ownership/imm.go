@@ -138,6 +138,235 @@ func pointee(t types.Type) types.Type {
 	return nil
 }
 
+type immVarInfo struct {
+	vals  map[ssa.Value]types.Type
+	cells map[ssa.Value]types.Type
+}
+
+func (st *state) immVarInfoOf(fn *ssa.Function) *immVarInfo {
+	if fn == nil || st.ix == nil || len(st.ix.ImmVars) == 0 {
+		return nil
+	}
+	if st.immVars == nil {
+		st.immVars = map[*ssa.Function]*immVarInfo{}
+	}
+	if info, ok := st.immVars[fn]; ok {
+		return info
+	}
+	info := &immVarInfo{
+		vals:  map[ssa.Value]types.Type{},
+		cells: map[ssa.Value]types.Type{},
+	}
+	for _, p := range fn.Params {
+		if v, ok := p.Object().(*types.Var); ok && st.ix.IsImm(v) {
+			if pt := pointee(v.Type()); pt != nil {
+				info.vals[p] = pt
+			}
+		}
+	}
+	for _, fv := range fn.FreeVars {
+		if !fv.Pos().IsValid() {
+			continue
+		}
+		for v := range st.ix.ImmVars {
+			if v.Pos() == fv.Pos() && v.Name() == fv.Name() {
+				if pt := pointee(v.Type()); pt != nil {
+					if types.Identical(fv.Type(), v.Type()) {
+						info.vals[fv] = pt
+					} else {
+						info.cells[fv] = pt
+					}
+				}
+				break
+			}
+		}
+	}
+	for _, l := range fn.Locals {
+		if !l.Pos().IsValid() {
+			continue
+		}
+		for v := range st.ix.ImmVars {
+			if v.Pos() == l.Pos() && v.Name() == l.Name() {
+				if pt := pointee(v.Type()); pt != nil {
+					info.cells[l] = pt
+				}
+				break
+			}
+		}
+	}
+	for _, b := range fn.Blocks {
+		for _, ins := range b.Instrs {
+			switch ins := ins.(type) {
+			case *ssa.Alloc:
+				if !ins.Pos().IsValid() {
+					continue
+				}
+				for v := range st.ix.ImmVars {
+					if v.Pos() == ins.Pos() && v.Name() == ins.Comment {
+						if pt := pointee(v.Type()); pt != nil {
+							info.cells[ins] = pt
+						}
+						break
+					}
+				}
+			case *ssa.DebugRef:
+				v, ok := ins.Object().(*types.Var)
+				if !ok || !st.ix.IsImm(v) {
+					continue
+				}
+				pt := pointee(v.Type())
+				if pt == nil {
+					continue
+				}
+				if ins.IsAddr {
+					info.cells[ins.X] = pt
+				} else {
+					info.vals[ins.X] = pt
+				}
+			}
+		}
+	}
+	if syntax := fn.Syntax(); syntax != nil && st.pass != nil && st.pass.TypesInfo != nil {
+		bindRHS := func(rhs ast.Expr, pt types.Type) {
+			if rhs == nil || pt == nil {
+				return
+			}
+			r := unparen(rhs)
+			if id, ok := r.(*ast.Ident); ok {
+				if srcVar, ok := st.pass.TypesInfo.ObjectOf(id).(*types.Var); ok {
+					for _, p := range fn.Params {
+						if p.Object() == srcVar {
+							info.vals[p] = pt
+						}
+					}
+					for _, l := range fn.Locals {
+						if l.Pos().IsValid() && l.Pos() == srcVar.Pos() && l.Comment == srcVar.Name() {
+							info.cells[l] = pt
+						}
+					}
+					for _, b := range fn.Blocks {
+						for _, ins := range b.Instrs {
+							if a, ok := ins.(*ssa.Alloc); ok && a.Pos().IsValid() && a.Pos() == srcVar.Pos() && a.Comment == srcVar.Name() {
+								info.cells[a] = pt
+							}
+						}
+					}
+				}
+			} else if ue, ok := r.(*ast.UnaryExpr); ok && ue.Op == token.AND {
+				if id, ok := unparen(ue.X).(*ast.Ident); ok {
+					if srcVar, ok := st.pass.TypesInfo.ObjectOf(id).(*types.Var); ok {
+						for _, l := range fn.Locals {
+							if l.Pos().IsValid() && l.Pos() == srcVar.Pos() && l.Comment == srcVar.Name() {
+								info.vals[l] = pt
+							}
+						}
+						for _, b := range fn.Blocks {
+							for _, ins := range b.Instrs {
+								if a, ok := ins.(*ssa.Alloc); ok && a.Pos().IsValid() && a.Pos() == srcVar.Pos() && a.Comment == srcVar.Name() {
+									info.vals[a] = pt
+								}
+							}
+						}
+					}
+				}
+			}
+			lo, hi := rhs.Pos(), rhs.End()
+			if lo.IsValid() && hi.IsValid() {
+				for _, b := range fn.Blocks {
+					for _, ins := range b.Instrs {
+						val, ok := ins.(ssa.Value)
+						if !ok || !ins.Pos().IsValid() || ins.Pos() < lo || ins.Pos() > hi {
+							continue
+						}
+						if p := pointee(val.Type()); p != nil && types.Identical(p, pt) {
+							info.vals[val] = pt
+						}
+					}
+				}
+			}
+		}
+		ast.Inspect(syntax, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.ValueSpec:
+				for i, id := range node.Names {
+					v, ok := st.pass.TypesInfo.Defs[id].(*types.Var)
+					if !ok || !st.ix.IsImm(v) {
+						continue
+					}
+					pt := pointee(v.Type())
+					if i < len(node.Values) {
+						bindRHS(node.Values[i], pt)
+					}
+				}
+			case *ast.AssignStmt:
+				for i, lhs := range node.Lhs {
+					id, ok := unparen(lhs).(*ast.Ident)
+					if !ok {
+						continue
+					}
+					v, ok := st.pass.TypesInfo.ObjectOf(id).(*types.Var)
+					if !ok || !st.ix.IsImm(v) {
+						continue
+					}
+					pt := pointee(v.Type())
+					if i < len(node.Rhs) {
+						bindRHS(node.Rhs[i], pt)
+					}
+				}
+			case *ast.Ident:
+				v, ok := st.pass.TypesInfo.ObjectOf(node).(*types.Var)
+				if !ok || !st.ix.IsImm(v) {
+					return true
+				}
+				pt := pointee(v.Type())
+				if pt == nil {
+					return true
+				}
+				if val, isAddr := fn.ValueForExpr(node); val != nil {
+					if isAddr {
+						info.cells[val] = pt
+					} else {
+						info.vals[val] = pt
+					}
+				}
+			}
+			return true
+		})
+	}
+	st.immVars[fn] = info
+	return info
+}
+
+func (st *state) immVarType(v ssa.Value) types.Type {
+	if v == nil || st.ix == nil || len(st.ix.ImmVars) == 0 {
+		return nil
+	}
+	if p, ok := v.(*ssa.Parameter); ok {
+		if vr, ok := p.Object().(*types.Var); ok && st.ix.IsImm(vr) {
+			return pointee(vr.Type())
+		}
+	}
+	fn := v.Parent()
+	if info := st.immVarInfoOf(fn); info != nil {
+		if it := info.vals[v]; it != nil {
+			return it
+		}
+	}
+	if u, ok := v.(*ssa.UnOp); ok && u.Op == token.MUL {
+		if g, ok := u.X.(*ssa.Global); ok {
+			if vr, ok := g.Object().(*types.Var); ok && st.ix.IsImm(vr) {
+				return pointee(vr.Type())
+			}
+		}
+		if info := st.immVarInfoOf(fn); info != nil {
+			if it := info.cells[u.X]; it != nil {
+				return it
+			}
+		}
+	}
+	return nil
+}
+
 // checkImmStores reports SAFE005 for writes into imm memory outside its composite literal, for
 // taking the address of an imm variable (which would let it be reassigned under a sharer), and for
 // mutable borrows targeting fields of immutable types.
@@ -150,12 +379,37 @@ func (st *state) checkImmStores(fn *ssa.Function) {
 			st.checkImmAddr(ins)
 		case *ssa.FieldAddr:
 			st.checkImmFieldCall(ins)
+		case *ssa.UnOp:
+			if ins.Op == token.MUL {
+				if it := st.immVarType(ins); it != nil {
+					st.checkImmDerivedCalls(ins.Pos(), it, ins, map[ssa.Value]bool{})
+				}
+			}
 		default:
 			if w, ok := writeOf(ins); ok {
 				st.checkImmWrite(ins, w.addr)
 			}
 		}
 	})
+	if info := st.immVarInfoOf(fn); info != nil {
+		for _, p := range fn.Params {
+			if it := info.vals[p]; it != nil {
+				st.checkImmDerivedCalls(p.Pos(), it, p, map[ssa.Value]bool{})
+			}
+		}
+		for _, fv := range fn.FreeVars {
+			if it := info.vals[fv]; it != nil {
+				st.checkImmDerivedCalls(fv.Pos(), it, fv, map[ssa.Value]bool{})
+			}
+		}
+		forEachInstr(fn, func(ins ssa.Instruction) {
+			if val, ok := ins.(ssa.Value); ok {
+				if it := info.vals[val]; it != nil {
+					st.checkImmDerivedCalls(ins.Pos(), it, val, map[ssa.Value]bool{})
+				}
+			}
+		})
+	}
 	st.checkImmBorrows(fn)
 }
 
@@ -389,6 +643,11 @@ func (st *state) traceImmAddr(v ssa.Value, seen map[ssa.Value]bool) (types.Type,
 	// immReturns, not walked into), so the walk ends when the function's values run out.
 	for x != nil && !seen[x] {
 		seen[x] = true
+		if immType == nil {
+			if it := st.immVarType(x); it != nil {
+				return it, x, firstPos
+			}
+		}
 		switch a := x.(type) {
 		case *ssa.FieldAddr:
 			if _, guarded := st.guardedAt(a); guarded {
@@ -489,16 +748,28 @@ func (st *state) checkImmFieldCall(fa *ssa.FieldAddr) {
 		return
 	}
 	immType := pointee(fa.X.Type())
-	if immType == nil || !st.isImmNamed(immType) {
+	if immType != nil && st.isImmNamed(immType) {
+		if a, ok := fa.X.(*ssa.Alloc); ok && a.Comment == "complit" && st.inComplit(a, fa.Pos()) {
+			return
+		}
+		st.checkImmDerivedCalls(fa.Pos(), immType, fa, map[ssa.Value]bool{})
 		return
 	}
-	if a, ok := fa.X.(*ssa.Alloc); ok && a.Comment == "complit" && st.inComplit(a, fa.Pos()) {
+	immType, x, firstPos := st.traceImmAddr(fa, map[ssa.Value]bool{})
+	if immType == nil {
 		return
 	}
-	st.checkImmDerivedCalls(fa, immType, fa, map[ssa.Value]bool{})
+	checkPos := firstPos
+	if !checkPos.IsValid() {
+		checkPos = fa.Pos()
+	}
+	if a, ok := x.(*ssa.Alloc); ok && a.Comment == "complit" && st.inComplit(a, checkPos) {
+		return
+	}
+	st.checkImmDerivedCalls(fa.Pos(), immType, fa, map[ssa.Value]bool{})
 }
 
-func (st *state) checkImmDerivedCalls(fa *ssa.FieldAddr, immType types.Type, val ssa.Value, seen map[ssa.Value]bool) {
+func (st *state) checkImmDerivedCalls(fallbackPos token.Pos, immType types.Type, val ssa.Value, seen map[ssa.Value]bool) {
 	// The walk follows the uses of val forward inside one function and visits each value once.
 	if val == nil || seen[val] || val.Referrers() == nil {
 		return
@@ -507,13 +778,13 @@ func (st *state) checkImmDerivedCalls(fa *ssa.FieldAddr, immType types.Type, val
 	for _, ref := range *val.Referrers() {
 		switch r := ref.(type) {
 		case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Slice, *ssa.ChangeType, *ssa.Convert, *ssa.MakeInterface, *ssa.ChangeInterface, *ssa.Phi, *ssa.UnOp:
-			st.checkImmDerivedCalls(fa, immType, r.(ssa.Value), seen)
+			st.checkImmDerivedCalls(fallbackPos, immType, r.(ssa.Value), seen)
 		case *ssa.Store:
 			if r.Val == val {
 				if ia, ok := r.Addr.(*ssa.IndexAddr); ok {
-					st.checkImmDerivedCalls(fa, immType, ia.X, seen)
+					st.checkImmDerivedCalls(fallbackPos, immType, ia.X, seen)
 				} else if alloc, ok := r.Addr.(*ssa.Alloc); ok {
-					st.checkImmDerivedCalls(fa, immType, alloc, seen)
+					st.checkImmDerivedCalls(fallbackPos, immType, alloc, seen)
 				}
 			}
 		case *ssa.Call:
@@ -531,7 +802,7 @@ func (st *state) checkImmDerivedCalls(fa *ssa.FieldAddr, immType types.Type, val
 				}
 				if callee != nil && i < len(callee.Params) {
 					if vr, ok := callee.Params[i].Object().(*types.Var); ok {
-						if st.ix.IsRob(vr) {
+						if st.ix.IsRob(vr) || st.ix.IsImm(vr) {
 							continue
 						}
 						if st.ix.IsMub(vr) {
@@ -543,7 +814,7 @@ func (st *state) checkImmDerivedCalls(fa *ssa.FieldAddr, immType types.Type, val
 							nArgs := len(cc.Args)
 							for _, l := range sum.links {
 								if (l.A == i && l.B >= nArgs) || (l.B == i && l.A >= nArgs) {
-									st.checkImmDerivedCalls(fa, immType, r, seen)
+									st.checkImmDerivedCalls(fallbackPos, immType, r, seen)
 									break
 								}
 							}
@@ -553,7 +824,7 @@ func (st *state) checkImmDerivedCalls(fa *ssa.FieldAddr, immType types.Type, val
 				}
 				pos := r.Pos()
 				if !pos.IsValid() {
-					pos = fa.Pos()
+					pos = fallbackPos
 				}
 				prefix := annot.Prefix + "imm"
 				st.report(pos, Imm, fmt.Sprintf("write to a field of %s, which is %s; imm values are only written by their composite literal", typeName(immType), prefix))
@@ -581,7 +852,11 @@ func (st *state) checkImmStore(s *ssa.Store) {
 	if immType == nil {
 		return
 	}
-	if a, ok := x.(*ssa.Alloc); ok && a.Comment == "complit" && st.inComplit(a, firstPos) {
+	checkPos := firstPos
+	if !checkPos.IsValid() {
+		checkPos = s.Pos()
+	}
+	if a, ok := x.(*ssa.Alloc); ok && a.Comment == "complit" && st.inComplit(a, checkPos) {
 		return
 	}
 	pos := s.Pos()
@@ -639,6 +914,7 @@ func (st *state) checkImmBorrows(fn *ssa.Function) {
 	if syntax == nil {
 		return
 	}
+	checkedCalls := map[*ast.CallExpr]bool{}
 	ast.Inspect(syntax, func(n ast.Node) bool {
 		switch stmt := n.(type) {
 		case *ast.AssignStmt:
@@ -656,7 +932,7 @@ func (st *state) checkImmBorrows(fn *ssa.Function) {
 					continue
 				}
 				if i < len(stmt.Rhs) {
-					st.checkMutBorrowExpr(stmt.Pos(), stmt.Rhs[i])
+					st.checkMutBorrowExpr(stmt.Pos(), stmt.Rhs[i], checkedCalls)
 				}
 			}
 		case *ast.ValueSpec:
@@ -667,17 +943,26 @@ func (st *state) checkImmBorrows(fn *ssa.Function) {
 					continue
 				}
 				if i < len(stmt.Values) {
-					st.checkMutBorrowExpr(stmt.Pos(), stmt.Values[i])
+					st.checkMutBorrowExpr(stmt.Pos(), stmt.Values[i], checkedCalls)
 				}
 			}
 		case *ast.CallExpr:
+			if !checkedCalls[stmt] {
+				if sym := annot.CapSymbol(st.pass.TypesInfo, stmt.Fun); sym == "BorrowMut" || sym == "BorrowMub" {
+					checkedCalls[stmt] = true
+					for _, arg := range stmt.Args {
+						st.checkMutBorrowExpr(stmt.Pos(), arg, checkedCalls)
+					}
+					return true
+				}
+			}
 			tv := st.pass.TypesInfo.TypeOf(stmt.Fun)
 			if sig, ok := tv.(*types.Signature); ok {
 				for i, arg := range stmt.Args {
 					if i < sig.Params().Len() {
 						param := sig.Params().At(i)
 						if st.ix.IsMub(param) {
-							st.checkMutBorrowExpr(arg.Pos(), arg)
+							st.checkMutBorrowExpr(arg.Pos(), arg, checkedCalls)
 						}
 					}
 				}
@@ -687,7 +972,22 @@ func (st *state) checkImmBorrows(fn *ssa.Function) {
 	})
 }
 
-func (st *state) checkMutBorrowExpr(pos token.Pos, expr ast.Expr) {
+func (st *state) immVarTypeOfExpr(expr ast.Expr) types.Type {
+	id, ok := unparen(expr).(*ast.Ident)
+	if !ok || st.pass == nil || st.pass.TypesInfo == nil {
+		return nil
+	}
+	v, ok := st.pass.TypesInfo.ObjectOf(id).(*types.Var)
+	if !ok || !st.ix.IsImm(v) {
+		return nil
+	}
+	if pt := pointee(v.Type()); pt != nil {
+		return pt
+	}
+	return v.Type()
+}
+
+func (st *state) checkMutBorrowExpr(pos token.Pos, expr ast.Expr, checkedCalls map[*ast.CallExpr]bool) {
 	switch e := unparen(expr).(type) {
 	case *ast.UnaryExpr:
 		if e.Op == token.AND {
@@ -701,6 +1001,10 @@ func (st *state) checkMutBorrowExpr(pos token.Pos, expr ast.Expr) {
 					st.report(pos, Imm, fmt.Sprintf("cannot borrow field of immutable type %s as mutable", typeName(imm)))
 				}
 			} else {
+				if imm := st.immVarTypeOfExpr(x); imm != nil {
+					st.report(pos, Imm, fmt.Sprintf("cannot borrow immutable type %s as mutable", typeName(imm)))
+					return
+				}
 				tv := st.pass.TypesInfo.TypeOf(x)
 				if tv != nil {
 					elem := pointee(tv)
@@ -714,17 +1018,11 @@ func (st *state) checkMutBorrowExpr(pos token.Pos, expr ast.Expr) {
 			}
 		}
 	case *ast.Ident, *ast.SelectorExpr:
-		tv := st.pass.TypesInfo.TypeOf(e)
-		if tv != nil {
-			elem := pointee(tv)
-			if elem == nil {
-				elem = tv
-			}
-			if st.isImmNamed(elem) {
-				st.report(pos, Imm, fmt.Sprintf("cannot borrow immutable type %s as mutable", typeName(elem)))
-			}
+		if imm := st.enclosingImmType(e); imm != nil {
+			st.report(pos, Imm, fmt.Sprintf("cannot borrow immutable type %s as mutable", typeName(imm)))
 		}
 	case *ast.CallExpr:
+		checkedCalls[e] = true
 		tv := st.pass.TypesInfo.TypeOf(e)
 		if tv != nil {
 			elem := pointee(tv)
@@ -736,7 +1034,7 @@ func (st *state) checkMutBorrowExpr(pos token.Pos, expr ast.Expr) {
 			}
 		}
 		for _, arg := range e.Args {
-			st.checkMutBorrowExpr(pos, arg)
+			st.checkMutBorrowExpr(pos, arg, checkedCalls)
 		}
 	}
 }
@@ -745,6 +1043,9 @@ func (st *state) enclosingImmType(expr ast.Expr) types.Type {
 	curr := expr
 	for curr != nil {
 		currExpr := unparen(curr)
+		if imm := st.immVarTypeOfExpr(currExpr); imm != nil {
+			return imm
+		}
 		tv := st.pass.TypesInfo.TypeOf(currExpr)
 		if tv != nil {
 			elem := pointee(tv)

@@ -189,78 +189,16 @@ func (sc *storageChecker) reportAt(pos token.Pos, cat, msg string, located bool)
 
 // Phase 1: AST Checkers
 
-func isBorrowDirective(text string) (string, bool) {
-	text = strings.TrimSpace(text)
-	// Block comments: /*gosree:mut*/
-	if strings.HasPrefix(text, "/*") && strings.HasSuffix(text, "*/") {
-		inner := strings.TrimSpace(text[2 : len(text)-2])
-		if strings.HasPrefix(inner, "gosree:") {
-			return checkVerb(strings.TrimPrefix(inner, "gosree:"))
-		}
-	}
-	// Line comments: //gosree:...
-	if strings.HasPrefix(text, "//gosree:") {
-		verb, _, _ := strings.Cut(strings.TrimPrefix(text, "//gosree:"), " ")
-		return checkVerb(verb)
-	}
-	return "", false
-}
-
-func checkVerb(verb string) (string, bool) {
-	switch verb {
-	case "mut", "mub":
-		return "mut", true
-	case "rob", "ref":
-		return "rob", true
-	}
-	return "", false
-}
-
-func commentGroupHasBorrow(cg *ast.CommentGroup) (string, bool) {
+func commentGroupHasBorrow(cg *ast.CommentGroup) (annot.BorrowKind, bool) {
 	if cg == nil {
-		return "", false
+		return annot.BorrowNone, false
 	}
 	for _, c := range cg.List {
-		if k, ok := isBorrowDirective(c.Text); ok {
+		if k, ok := annot.ParseBorrowDirective(c.Text); ok {
 			return k, true
 		}
 	}
-	return "", false
-}
-
-func isBorrowTypeExpr(expr ast.Expr) bool {
-	if expr == nil {
-		return false
-	}
-	switch e := expr.(type) {
-	case *ast.IndexExpr: // cap.Mut[T] or Mut[T]
-		return isBorrowTypeName(e.X)
-	case *ast.IndexListExpr:
-		return isBorrowTypeName(e.X)
-	case *ast.SelectorExpr:
-		return isBorrowIdent(e.Sel.Name)
-	case *ast.Ident:
-		return isBorrowIdent(e.Name)
-	}
-	return false
-}
-
-func isBorrowTypeName(expr ast.Expr) bool {
-	switch e := expr.(type) {
-	case *ast.Ident:
-		return isBorrowIdent(e.Name)
-	case *ast.SelectorExpr:
-		return isBorrowIdent(e.Sel.Name)
-	}
-	return false
-}
-
-func isBorrowIdent(name string) bool {
-	switch name {
-	case "Mut", "Mub", "Ref", "Rob":
-		return true
-	}
-	return false
+	return annot.BorrowNone, false
 }
 
 func (sc *storageChecker) checkStructDeclarations() {
@@ -282,7 +220,7 @@ func (sc *storageChecker) checkStructDeclarations() {
 				for _, f := range st.Fields.List {
 					_, hasDocBorrow := commentGroupHasBorrow(f.Doc)
 					_, hasLineBorrow := commentGroupHasBorrow(f.Comment)
-					isMarker := isBorrowTypeExpr(f.Type)
+					isMarker := annot.IsBorrowTypeExpr(sc.pass.TypesInfo, f.Type)
 
 					if hasDocBorrow || hasLineBorrow || isMarker {
 						for _, id := range f.Names {
@@ -316,7 +254,7 @@ func (sc *storageChecker) checkGlobalDeclarations() {
 				}
 				_, hasDocBorrow := commentGroupHasBorrow(vs.Doc)
 				_, hasLineBorrow := commentGroupHasBorrow(vs.Comment)
-				isMarker := isBorrowTypeExpr(vs.Type)
+				isMarker := annot.IsBorrowTypeExpr(sc.pass.TypesInfo, vs.Type)
 
 				if hasDocBorrow || hasLineBorrow || gdHasBorrow || isMarker {
 					for _, id := range vs.Names {
@@ -1430,24 +1368,11 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				pos = resolveInstructionPos(ins, fn)
 			}
 			if callee := ins.Common().StaticCallee(); callee != nil {
-				cName := callee.Name()
-				if idx := strings.IndexByte(cName, '['); idx >= 0 {
-					cName = cName[:idx]
-				}
-				switch cName {
+				switch capFuncName(callee) {
 				case "BorrowMut", "BorrowMub", "Borrow", "BorrowRef", "BorrowRob":
-					var pkg *types.Package
-					if callee.Pkg != nil {
-						pkg = callee.Pkg.Pkg
-					} else if callee.Object() != nil {
-						pkg = callee.Object().Pkg()
-					}
-					if (pkg != nil && (pkg.Name() == "cap" || strings.HasSuffix(pkg.Path(), "/cap"))) ||
-						strings.Contains(callee.String(), "/cap.Borrow") || strings.HasPrefix(callee.String(), "cap.Borrow") {
-						isBorrowVal[ins] = true
-						for _, arg := range ins.Common().Args {
-							isBorrowVal[arg] = true
-						}
+					isBorrowVal[ins] = true
+					for _, arg := range ins.Common().Args {
+						isBorrowVal[arg] = true
 					}
 				}
 			}

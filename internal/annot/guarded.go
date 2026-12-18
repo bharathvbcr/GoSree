@@ -23,12 +23,16 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 	}
 	muName := parts[0]
 	var filter map[string]bool
+	var filterOrder []string
 	if len(parts) > 1 {
 		filter = make(map[string]bool, len(parts)-1)
 		for _, p := range parts[1:] {
 			if !isIdent(p) {
 				malformed("//gosree:guarded_by needs one mutex name")
 				return
+			}
+			if !filter[p] {
+				filterOrder = append(filterOrder, p)
 			}
 			filter[p] = true
 		}
@@ -42,6 +46,22 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 			malformed("//gosree:guarded_by must be on a struct field or a package variable")
 			return
 		}
+		if len(t.Names) == 0 {
+			malformed("//gosree:guarded_by cannot guard an embedded field")
+			return
+		}
+		if filter != nil {
+			declared := make(map[string]bool, len(t.Names))
+			for _, id := range t.Names {
+				declared[id.Name] = true
+			}
+			for _, name := range filterOrder {
+				if !declared[name] {
+					malformed("//gosree:guarded_by names %q, which is not declared on this field", name)
+					return
+				}
+			}
+		}
 		for _, id := range t.Names {
 			if filter != nil && !filter[id.Name] {
 				continue
@@ -51,7 +71,6 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 			}
 		}
 		if len(guarded) == 0 {
-			malformed("//gosree:guarded_by cannot guard an embedded field")
 			return
 		}
 		mu = structField(pass, st, muName)
@@ -64,6 +83,18 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 		if !ok {
 			malformed("//gosree:guarded_by must be on a struct field or a variable declaration")
 			return
+		}
+		if filter != nil {
+			declared := make(map[string]bool, len(names))
+			for _, id := range names {
+				declared[id.Name] = true
+			}
+			for _, name := range filterOrder {
+				if !declared[name] {
+					malformed("//gosree:guarded_by names %q, which is not declared here", name)
+					return
+				}
+			}
 		}
 		for _, id := range names {
 			if filter != nil && !filter[id.Name] {

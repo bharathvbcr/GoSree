@@ -222,7 +222,11 @@ type applier struct {
 }
 
 func (a *applier) malformed(format string, args ...any) {
-	a.pass.Report(analysis.Diagnostic{Pos: a.c.Pos(), End: a.c.End(), Category: CategoryMalformed,
+	a.malformedAt(a.c.Pos(), a.c.End(), format, args...)
+}
+
+func (a *applier) malformedAt(pos, end token.Pos, format string, args ...any) {
+	a.pass.Report(analysis.Diagnostic{Pos: pos, End: end, Category: CategoryMalformed,
 		Message: CategoryMalformed + ": " + fmt.Sprintf(format, args...)})
 }
 

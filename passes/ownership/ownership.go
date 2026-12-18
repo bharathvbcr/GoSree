@@ -177,6 +177,8 @@ type state struct {
 	immBusy    map[*ssa.Function]int
 	// immIn caches immInValueType: the imm type each type holds by value, or nil.
 	immIn map[types.Type]types.Type
+	// immVars caches per-function SSA values and cells rooted at cap.Imm[T] bindings.
+	immVars map[*ssa.Function]*immVarInfo
 	// loadWalk is the walk the shared-load check follows values back with, and forwardedCalls are
 	// the calls inside synthesised wrappers that it checked at the calls entering them (forward.go).
 	loadWalk       *rootWalk
