@@ -99,7 +99,7 @@ type request struct {
 func askByValue(reqs chan<- request, key string) int {
 	r := request{key: &key, reply: make(chan int, 1)}
 	reqs <- r
-	return <-r.reply // FP(SAFE003): r is the sender's own copy; only its chan field is read
+	return <-r.reply
 }
 
 // control: the same with the reply channel read before the send.

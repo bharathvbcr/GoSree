@@ -139,10 +139,15 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				if _, guarded := st.slotOf(w.addr); guarded {
 					return // SAFE009 checks guarded memory at every access
 				}
-				if root, ok := walk.root(w.addr, r); ok && once(at(ins)) {
-					st.report(at(ins), HandlerWrite, fmt.Sprintf(
-						"%s is written here by a handler registered with %s%s, which shares it with every concurrent request",
-						r[root], sp.via, st.at(regPos)))
+				if root, ok := walk.root(w.addr, r); ok {
+					if st.refineHandlerWrite(fn, ins, w.addr, r) {
+						return
+					}
+					if once(at(ins)) {
+						st.report(at(ins), HandlerWrite, fmt.Sprintf(
+							"%s is written here by a handler registered with %s%s, which shares it with every concurrent request",
+							r[root], sp.via, st.at(regPos)))
+					}
 				}
 				return
 			}
@@ -691,10 +696,12 @@ func sharedRootSeen(v ssa.Value, roots map[ssa.Value]string, seen map[ssa.Value]
 				return nil, false
 			}
 			var alloc *ssa.Alloc
+			targetField := -1
 			if a, ok := x.X.(*ssa.Alloc); ok {
 				alloc = a
 			} else if fa, ok := x.X.(*ssa.FieldAddr); ok {
 				alloc, _ = fa.X.(*ssa.Alloc)
+				targetField = fa.Field
 			}
 			if alloc != nil && alloc.Referrers() != nil {
 				for _, ref := range *alloc.Referrers() {
@@ -704,6 +711,11 @@ func sharedRootSeen(v ssa.Value, roots map[ssa.Value]string, seen map[ssa.Value]
 						}
 					}
 					if fa, ok := ref.(*ssa.FieldAddr); ok && fa.Referrers() != nil {
+						// Only follow stores to the matching struct field when loading a specific
+						// field of a local struct; sibling fields are disjoint (Oxide projections).
+						if targetField >= 0 && fa.Field != targetField {
+							continue
+						}
 						for _, r2 := range *fa.Referrers() {
 							if st, ok := r2.(*ssa.Store); ok && st.Addr == fa {
 								if r, ok := sharedRootSeen(st.Val, roots, seen, w); ok {
@@ -712,11 +724,13 @@ func sharedRootSeen(v ssa.Value, roots map[ssa.Value]string, seen map[ssa.Value]
 							}
 						}
 					}
-					if ia, ok := ref.(*ssa.IndexAddr); ok && ia.Referrers() != nil {
-						for _, r2 := range *ia.Referrers() {
-							if st, ok := r2.(*ssa.Store); ok && st.Addr == ia {
-								if r, ok := sharedRootSeen(st.Val, roots, seen, w); ok {
-									return r, true
+					if targetField < 0 {
+						if ia, ok := ref.(*ssa.IndexAddr); ok && ia.Referrers() != nil {
+							for _, r2 := range *ia.Referrers() {
+								if st, ok := r2.(*ssa.Store); ok && st.Addr == ia {
+									if r, ok := sharedRootSeen(st.Val, roots, seen, w); ok {
+										return r, true
+									}
 								}
 							}
 						}

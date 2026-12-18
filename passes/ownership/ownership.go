@@ -155,11 +155,15 @@ type state struct {
 	// graphs caches the alias graph of each function once summaries are final; the fork-join rule
 	// reads a goroutine body's graph while checking its parent.
 	graphs    map[*ssa.Function]*graph
+	polonius  map[*ssa.Function]*poloniusResult
 	joinCache map[ssa.Instruction]map[ssa.Instruction]bool
 	// localGuards maps the cells of guarded local variables (their Alloc, and the free variables of
 	// closures that capture them) to their guard.
 	localGuards    map[ssa.Value]localGuard
 	guardSums      *guardState
+	allFns         []*ssa.Function
+	pkgHasLocksSet bool
+	pkgHasLocks    bool
 	contracts      *contractIndex
 	globalWrites   map[*ssa.Global][]token.Pos
 	mutatedGlobals map[*ssa.Global]bool
@@ -237,6 +241,7 @@ func run(pass *analysis.Pass) (any, error) {
 	st.cls = st.newClassifier()
 
 	fns := sourceFuncs(st.ssa)
+	st.allFns = fns
 	st.localGuards = st.guardedCells(fns)
 	st.contracts = st.buildContractIndex(fns)
 	st.computeSummaries(fns)
