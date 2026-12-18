@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -86,15 +87,21 @@ func scaleLoad(t *testing.T, dir string) []*packages.Package {
 
 // scaleRun is one analysis run.
 type scaleRun struct {
-	dur    time.Duration
-	alloc  uint64 // bytes allocated during the run (MemStats.TotalAlloc delta): volume, not peak
-	diags  int
-	errors []string
-	graph  *checker.Graph
+	dur        time.Duration
+	alloc      uint64 // bytes allocated during the run (MemStats.TotalAlloc delta): volume, not peak
+	diags      int
+	budgetCuts int
+	errors     []string
+	graph      *checker.Graph
 }
 
 func scaleAnalyze(t *testing.T, as []*analysis.Analyzer, pkgs []*packages.Package, opts *checker.Options) scaleRun {
 	t.Helper()
+	var budgetCuts atomic.Int64
+	stop := ownership.ObserveBudgets(func(_ string, m ownership.BudgetMetrics) {
+		budgetCuts.Add(int64(m.TotalCuts()))
+	})
+	defer stop()
 	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
@@ -105,7 +112,7 @@ func scaleAnalyze(t *testing.T, as []*analysis.Analyzer, pkgs []*packages.Packag
 	if err != nil {
 		t.Fatalf("checker.Analyze: %v", err)
 	}
-	r := scaleRun{dur: d, alloc: after.TotalAlloc - before.TotalAlloc, graph: g}
+	r := scaleRun{dur: d, alloc: after.TotalAlloc - before.TotalAlloc, budgetCuts: int(budgetCuts.Load()), graph: g}
 	for act := range g.All() {
 		if act.Err != nil {
 			r.errors = append(r.errors, fmt.Sprintf("%s: %v", act, act.Err))
@@ -475,7 +482,8 @@ type scaleRow struct {
 	n             int
 	gosree, ssa   time.Duration // gosree's analyzers; buildssa alone (its prerequisite) on the same packages
 	alloc         uint64
-	diags, rounds int
+	diags, cuts   int
+	rounds        int
 }
 
 // scaleMeasureShape measures a shape at the given sizes, min of reps runs each.
@@ -486,7 +494,7 @@ func scaleMeasureShape(t *testing.T, sh scaleShape, sizes []int, reps int) []sca
 		pkgs := scaleLoad(t, scaleModule(t, sh.gen(n)))
 		g := scaleMin(t, cliAnalyzers(), pkgs, reps)
 		s := scaleMin(t, []*analysis.Analyzer{buildssa.Analyzer}, pkgs, reps)
-		rows = append(rows, scaleRow{n: n, gosree: g.dur, ssa: s.dur, alloc: g.alloc, diags: g.diags})
+		rows = append(rows, scaleRow{n: n, gosree: g.dur, ssa: s.dur, alloc: g.alloc, diags: g.diags, cuts: g.budgetCuts})
 	}
 	return rows
 }
@@ -502,14 +510,14 @@ func scaleExponent(a, b scaleRow) float64 {
 
 func scaleTable(name string, rows []scaleRow) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s\n  %8s %12s %12s %12s %8s %8s\n", name, "N", "gosree", "buildssa", "alloc MB", "diags", "exp")
+	fmt.Fprintf(&b, "%s\n  %8s %12s %12s %12s %8s %8s %8s\n", name, "N", "gosree", "buildssa", "alloc MB", "diags", "cuts", "exp")
 	for i, r := range rows {
 		exp := "-"
 		if i > 0 {
 			exp = strconv.FormatFloat(scaleExponent(rows[i-1], r), 'f', 2, 64)
 		}
-		fmt.Fprintf(&b, "  %8d %12s %12s %12.1f %8d %8s\n", r.n, r.gosree.Round(time.Millisecond), r.ssa.Round(time.Millisecond),
-			float64(r.alloc)/(1<<20), r.diags, exp)
+		fmt.Fprintf(&b, "  %8d %12s %12s %12.1f %8d %8d %8s\n", r.n, r.gosree.Round(time.Millisecond), r.ssa.Round(time.Millisecond),
+			float64(r.alloc)/(1<<20), r.diags, r.cuts, exp)
 	}
 	return b.String()
 }

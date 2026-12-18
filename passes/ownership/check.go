@@ -41,6 +41,7 @@ func (st *state) checkTransfers(g *graph) {
 			st.ix.Mute(t.pos)
 		}
 	}
+	st.recordUseAfterSteps(g.bfsSteps)
 }
 
 func (st *state) checkTransfer(g *graph, t transfer) {
@@ -56,6 +57,14 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 		return
 	}
 	reg := g.region(n)
+	st.recordRegionNodes(len(reg))
+	if len(reg) > regionNodeBudget {
+		st.budgets.RegionNodeCuts++
+		st.report(t.pos, TransferCut, fmt.Sprintf(
+			"%s is %s, but its alias region has %d nodes (exceeding budget %d), so exhaustive ownership and use-after-transfer checks were cut short",
+			describe(t.v), t.what, len(reg), regionNodeBudget))
+		return
+	}
 	reachMask := reachableBlocksForTransfer(t)
 	after := reachableAfterTransferWithMask(g, t, reachMask)
 
@@ -116,6 +125,13 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 }
 
 func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]bool, reachMask []bool, after func(ssa.Instruction) bool) {
+	if g.bfsSteps >= useAfterStepBudget {
+		st.budgets.UseAfterStepCuts++
+		st.report(t.pos, UseAfterCut, fmt.Sprintf(
+			"%s is %s, but the use-after-transfer walk for this function reached its %d-step budget before checking all reachable uses",
+			describe(t.v), t.what, useAfterStepBudget))
+		return
+	}
 	root = root.find()
 	vals, cached := g.regionVals[root]
 	if !cached {
@@ -139,7 +155,14 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		if t.freezesToImm && st.directInitOnlyGlobal(w) {
 			continue
 		}
-		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, reachMask)
+		u, ok, cut := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, reachMask)
+		if cut {
+			st.budgets.UseAfterStepCuts++
+			st.report(t.pos, UseAfterCut, fmt.Sprintf(
+				"%s is %s, but the use-after-transfer walk for this function reached its %d-step budget before checking all reachable uses",
+				describe(t.v), t.what, useAfterStepBudget))
+			return
+		}
 		if !ok {
 			continue
 		}

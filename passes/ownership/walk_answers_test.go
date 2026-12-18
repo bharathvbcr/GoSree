@@ -309,6 +309,10 @@ var walkBounds = map[string]string{
 	"checkHandlerWrites: handlerStepLimit": "the handler is reported as not fully examined (SAFE008-incomplete)",
 	"root: globalWalkBudget":               "the walk reports where it stopped (SAFE006-incomplete) and the write is not attributed either way",
 	"immReturns: immMaxRounds":             "the result that has not settled is used as it stands and reported (SAFE005-incomplete)",
+	"useAfterForGraph: useAfterStepBudget": "the BFS stops immediately and returns cut=true so checkUseAfter reports SAFE003-incomplete at the transfer",
+	"checkUseAfter: useAfterStepBudget":    "skips remaining per-value CFG walks for the function and reports SAFE003-incomplete at the transfer",
+	"checkTransfer: regionNodeBudget":      "skips exhaustive per-value CFG walks for the transfer and widens it to flagged with SAFE002-incomplete",
+	"computeSummaries: summaryIterBudget":  "widens st.sums[fn] directly to pessimistic and notifies callers/readers once so the fixpoint terminates soundly",
 	"GobDecode: for range 4":               "not a walk: a function fact holds four lists of bits and each is decoded",
 }
 

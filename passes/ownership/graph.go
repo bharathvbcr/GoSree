@@ -101,6 +101,8 @@ type graph struct {
 	// cutCalls are the calls whose callees could not all be found while they pass an argument one
 	// of them could publish (applyCallContract). checkTransfers reports them (TransferCut).
 	cutCalls []ssa.Instruction
+	// bfsSteps tracks cumulative CFG block visits across useAfterForGraph walks for fn.
+	bfsSteps int
 }
 
 func (st *state) buildGraph(fn *ssa.Function) *graph {
