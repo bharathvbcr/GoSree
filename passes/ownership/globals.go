@@ -6,10 +6,70 @@ import (
 	"go/types"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
 )
+
+type globalLoc struct {
+	g     *ssa.Global
+	steps string
+}
+
+func globalStepsOverlap(a, b string) bool {
+	if a == b {
+		return true
+	}
+	return hasStepPrefix(a, b) || hasStepPrefix(b, a)
+}
+
+func (st *state) globalLocOf(v ssa.Value) (globalLoc, bool) {
+	if v == nil || st.cls.Shareable(v.Type()) {
+		return globalLoc{}, false
+	}
+	if u := unwrapPublishedArg(v); u != nil && st.cls.Shareable(u.Type()) {
+		return globalLoc{}, false
+	}
+	if _, guarded := st.slotOf(v); guarded {
+		return globalLoc{}, false
+	}
+	var steps []string
+	cur := v
+	for cur != nil {
+		switch x := cur.(type) {
+		case *ssa.Global:
+			if x.Pkg != st.ssa.Pkg || st.cls.Shareable(x.Type()) {
+				return globalLoc{}, false
+			}
+			slices.Reverse(steps)
+			return globalLoc{g: x, steps: strings.Join(steps, "")}, true
+		case *ssa.FieldAddr:
+			steps = append(steps, "."+strconv.Itoa(x.Field))
+			cur = x.X
+		case *ssa.IndexAddr:
+			steps = append(steps, "[]")
+			cur = x.X
+		case *ssa.ChangeType:
+			cur = x.X
+		case *ssa.Convert:
+			cur = x.X
+		case *ssa.UnOp:
+			if x.Op != token.MUL {
+				return globalLoc{}, false
+			}
+			steps = append(steps, "*")
+			cur = x.X
+		default:
+			if g, ok := st.globalMutArg(v); ok {
+				return globalLoc{g: g}, true
+			}
+			return globalLoc{}, false
+		}
+	}
+	return globalLoc{}, false
+}
 
 // checkGlobals reports SAFE006 at the declaration of every package variable of this package that is
 // written outside initialisation and is not //gosree:guarded_by. A package variable is accessed in
@@ -23,12 +83,20 @@ import (
 func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 	initOnly := st.initFuncs(fns)
 	writes := map[*ssa.Global][]token.Pos{}
+	atomicWrites := map[globalLoc][]token.Pos{}
+	plainReads := map[globalLoc][]token.Pos{}
 	mutated := map[*ssa.Global]bool{}
 	for _, fn := range fns {
 		if initOnly[fn] {
 			continue
 		}
 		forEachInstr(fn, func(ins ssa.Instruction) {
+			if u, ok := ins.(*ssa.UnOp); ok && u.Op == token.MUL {
+				if loc, ok := st.globalLocOf(u.X); ok {
+					plainReads[loc] = append(plainReads[loc], posOf(ins, ins))
+				}
+				return
+			}
 			if w, ok := writeOf(ins); ok {
 				addr := w.addr
 				g, ok := st.globalRoot(addr)
@@ -69,6 +137,12 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 				// whatever is called may write every argument.
 				targets, all := st.calledFunctions(fn, cc.Value)
 				for i, v := range cc.Args {
+					if all && slices.ContainsFunc(targets, func(t calledFunc) bool { return st.summary(t.fn).atomicWrites(i) }) {
+						if loc, ok := st.globalLocOf(v); ok {
+							mutated[loc.g] = true
+							atomicWrites[loc] = append(atomicWrites[loc], posOf(ins, ins))
+						}
+					}
 					if all && !slices.ContainsFunc(targets, func(t calledFunc) bool { return st.summary(t.fn).writes(i) }) {
 						continue
 					}
@@ -87,6 +161,12 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 			}
 			sum := st.summary(callee)
 			for i, a := range cc.Args {
+				if sum.atomicWrites(i) {
+					if loc, ok := st.globalLocOf(a); ok {
+						mutated[loc.g] = true
+						atomicWrites[loc] = append(atomicWrites[loc], posOf(ins, ins))
+					}
+				}
 				if !sum.writes(i) {
 					continue
 				}
@@ -152,6 +232,8 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		}
 	}
 	st.globalWrites = writes
+	st.globalAtomicWrites = atomicWrites
+	st.globalPlainReads = plainReads
 	st.mutatedGlobals = mutated
 	st.globalFns = fns
 }
@@ -405,6 +487,56 @@ func (st *state) checkGlobals() {
 		st.reportRelated(g.Pos(), GlobalUse, fmt.Sprintf(
 			"package variable %s is written outside init%s; guard it with //gosree:guarded_by or write it only during initialisation",
 			g.Name(), st.at(ws[0])), related)
+	}
+	if len(st.globalAtomicWrites) == 0 || len(st.globalPlainReads) == 0 {
+		return
+	}
+	// Report any plain read of an unguarded package variable location that is also written
+	// atomically outside init (mixed atomic and plain access is a data race).
+	rlocs := make([]globalLoc, 0, len(st.globalPlainReads))
+	for loc := range st.globalPlainReads {
+		rlocs = append(rlocs, loc)
+	}
+	sort.Slice(rlocs, func(i, j int) bool {
+		if c := st.comparePos(rlocs[i].g.Pos(), rlocs[j].g.Pos()); c != 0 {
+			return c < 0
+		}
+		return rlocs[i].steps < rlocs[j].steps
+	})
+	type readKey struct {
+		file string
+		line int
+		g    *ssa.Global
+	}
+	reportedRead := map[readKey]bool{}
+	for _, rloc := range rlocs {
+		var aws []token.Pos
+		for wloc, positions := range st.globalAtomicWrites {
+			if wloc.g == rloc.g && globalStepsOverlap(wloc.steps, rloc.steps) {
+				aws = append(aws, positions...)
+			}
+		}
+		if len(aws) == 0 {
+			continue
+		}
+		sort.Slice(aws, func(i, j int) bool { return st.comparePos(aws[i], aws[j]) < 0 })
+		related := make([]analysis.RelatedInformation, 0, len(aws))
+		for _, w := range aws {
+			related = append(related, analysis.RelatedInformation{Pos: w, Message: "written atomically here"})
+		}
+		rs := append([]token.Pos(nil), st.globalPlainReads[rloc]...)
+		sort.Slice(rs, func(i, j int) bool { return st.comparePos(rs[i], rs[j]) < 0 })
+		for _, rpos := range rs {
+			p := st.pass.Fset.Position(rpos)
+			rk := readKey{p.Filename, p.Line, rloc.g}
+			if reportedRead[rk] {
+				continue
+			}
+			reportedRead[rk] = true
+			st.reportRelated(rpos, GlobalUse, fmt.Sprintf(
+				"package variable %s is read plainly here while written atomically%s; use sync/atomic for all accesses or guard it with //gosree:guarded_by",
+				rloc.g.Name(), st.at(aws[0])), related)
+		}
 	}
 }
 

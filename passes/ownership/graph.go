@@ -32,6 +32,10 @@ const (
 	// evWrite: memory is written through a value of the class (writeOf), here or in a callee. It is
 	// not a leak; summaries read it along the forward pointee chain only (pointsTo).
 	evWrite
+	// evAtomicWrite: memory is atomically written through a value of the class (via sync/atomic or
+	// a callee that performs an atomic write). Kept distinct from evWrite so summaries and race
+	// checks distinguish synchronized atomic writes from unsynchronized plain writes.
+	evAtomicWrite
 )
 
 type event struct {
@@ -272,6 +276,12 @@ func (g *graph) written(ins ssa.Instruction, v ssa.Value, desc string) {
 		return
 	}
 	g.add(g.val(v), ev(evWrite, ins, desc))
+}
+
+// atomicWritten records that ins atomically writes through v (via sync/atomic or a callee that
+// performs an atomic write). Recorded regardless of guards so summaries propagate atomic writes.
+func (g *graph) atomicWritten(ins ssa.Instruction, v ssa.Value, desc string) {
+	g.add(g.val(v), ev(evAtomicWrite, ins, desc))
 }
 
 // writtenCaptures records a write through every value closure v captured: a function value whose
@@ -1248,7 +1258,11 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		desc := "passed to interface method " + cc.Method.Name() + " (dynamic dispatch may retain it)"
 		wdesc := "passed to interface method " + cc.Method.Name() + ", which may write it"
 		g.add(g.val(cc.Value), ev(evEscape, ins, desc))
-		g.written(ins, cc.Value, wdesc)
+		if hasContract && rc.isAtomicWriteArg(-1) {
+			g.atomicWritten(ins, cc.Value, wdesc)
+		} else {
+			g.written(ins, cc.Value, wdesc)
+		}
 		for i, a := range cc.Args {
 			switch {
 			case !published[i]:
@@ -1257,7 +1271,9 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				// Published, and a callee does something else with it as well.
 				g.add(g.val(a), ev(evEscape, ins, desc))
 			}
-			if !hasContract || !rc.suppressWrite {
+			if hasContract && rc.isAtomicWriteArg(i) {
+				g.atomicWritten(ins, a, wdesc)
+			} else if !hasContract || len(rc.atomicWriteArgs) == 0 {
 				g.written(ins, a, wdesc)
 			}
 		}
@@ -1281,6 +1297,9 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				if yieldSum.writesFree(j) {
 					g.written(ins, b, "captured by a range-over-func loop body that may write it")
 				}
+				if yieldSum.atomicWritesFree(j) {
+					g.atomicWritten(ins, b, "captured by a range-over-func loop body that atomically writes it")
+				}
 			}
 			g.written(ins, cc.Value, "called dynamically; its captures may be written")
 			return
@@ -1298,7 +1317,9 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				// Published, and a callee does something else with it as well.
 				g.add(g.val(a), ev(evEscape, ins, "passed to a dynamic function call"))
 			}
-			if !hasContract || !rc.suppressWrite {
+			if hasContract && rc.isAtomicWriteArg(i) {
+				g.atomicWritten(ins, a, "passed to a dynamic function call, which atomically writes it")
+			} else if !hasContract || len(rc.atomicWriteArgs) == 0 {
 				g.written(ins, a, "passed to a dynamic function call, which may write it")
 			}
 		}
@@ -1364,8 +1385,11 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			}
 			g.add(an, e)
 		}
-		if sum.writes(i) && (!hasContract || !rc.suppressWrite) {
+		if sum.writes(i) {
 			g.written(ins, a, "passed to "+name+", which may write it"+note)
+		}
+		if sum.atomicWrites(i) || (hasContract && rc.isAtomicWriteArg(i)) {
+			g.atomicWritten(ins, a, "passed to "+name+", which atomically writes it"+note)
 		}
 	}
 	if mc, ok := cc.Value.(*ssa.MakeClosure); ok {
@@ -1396,6 +1420,9 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			}
 			if sum.writesFree(j) {
 				g.written(ins, b, "captured by a closure that may write it")
+			}
+			if sum.atomicWritesFree(j) {
+				g.atomicWritten(ins, b, "captured by a closure that atomically writes it")
 			}
 		}
 	}
@@ -1518,8 +1545,13 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 		} else if name, ok := which(func(s *summary) bool { return s.leaks(i) }); ok {
 			g.add(an, g.forwardedEscape(ins, cc, i, a, "passed to "+name+", which may retain or share it"))
 		}
-		if name, ok := which(func(s *summary) bool { return s.writes(i) }); ok && (!hasContract || !rc.suppressWrite) {
+		if name, ok := which(func(s *summary) bool { return s.writes(i) }); ok {
 			g.written(ins, a, "passed to "+name+", which may write it")
+		}
+		if name, ok := which(func(s *summary) bool { return s.atomicWrites(i) }); ok {
+			g.atomicWritten(ins, a, "passed to "+name+", which atomically writes it")
+		} else if hasContract && rc.isAtomicWriteArg(i) {
+			g.atomicWritten(ins, a, "passed to a dynamic function call, which atomically writes it")
 		}
 	}
 	for k, t := range targets {
@@ -1527,12 +1559,17 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 			continue
 		}
 		writes := false
+		atomicWrites := false
 		for j := range t.mc.Bindings {
 			writes = writes || sums[k].writesFree(j)
+			atomicWrites = atomicWrites || sums[k].atomicWritesFree(j)
 		}
 		if writes {
 			g.written(ins, cc.Value, "called dynamically; its captures may be written")
 			break
+		}
+		if atomicWrites {
+			g.atomicWritten(ins, cc.Value, "called dynamically; its captures may be atomically written")
 		}
 	}
 	// The result is fresh when every target's is: a fresh allocation, or memory of the arguments

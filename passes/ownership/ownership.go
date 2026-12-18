@@ -161,8 +161,11 @@ type state struct {
 	localGuards    map[ssa.Value]localGuard
 	guardSums      *guardState
 	contracts      *contractIndex
-	globalWrites   map[*ssa.Global][]token.Pos
-	mutatedGlobals map[*ssa.Global]bool
+	globalWrites       map[*ssa.Global][]token.Pos
+	globalAtomicWrites map[globalLoc][]token.Pos
+	globalPlainReads   map[globalLoc][]token.Pos
+	mutatedGlobals     map[*ssa.Global]bool
+	handlerMixedLines  map[handlerLine]bool
 	// globalFns are the functions collectGlobalMutations read; escapedGlobals is built from them
 	// the first time globalEscapes is asked, and is nil until then.
 	globalFns      []*ssa.Function
@@ -346,6 +349,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.Leaks = append([]bool(nil), s.leakParam...)
 			f.Spawns = append([]bool(nil), s.spawnParam...)
 			f.Writes = append([]bool(nil), s.writeParam...)
+			f.AtomicWrites = append([]bool(nil), s.atomicWriteParam...)
 			f.Links = append([]Link(nil), s.links...)
 			f.Fresh = s.fresh
 			f.FreshResult = append([]bool(nil), s.freshResult...)

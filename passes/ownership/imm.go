@@ -539,7 +539,7 @@ func (st *state) checkImmDerivedCalls(fa *ssa.FieldAddr, immType types.Type, val
 						}
 					}
 					if sum := st.sums[callee]; sum != nil && !sum.pessimistic {
-						if i < len(sum.writeParam) && !sum.writeParam[i] && i < len(sum.leakParam) && !sum.leakParam[i] {
+						if i < len(sum.writeParam) && !sum.writeParam[i] && !sum.atomicWrites(i) && i < len(sum.leakParam) && !sum.leakParam[i] {
 							nArgs := len(cc.Args)
 							for _, l := range sum.links {
 								if (l.A == i && l.B >= nArgs) || (l.B == i && l.A >= nArgs) {
