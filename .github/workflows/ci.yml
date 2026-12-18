@@ -14,6 +14,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  RUST_NIGHTLY: nightly-2026-10-05
+
 jobs:
   verify:
     name: Rust solver, Go analyzer, and Lean 4 spec
@@ -159,3 +162,54 @@ jobs:
                         if !(allowedAx.contains ax) then
                           throwError s!"TCB declaration {cname} depends on non-standard axiom {ax}"
           EOF
+
+  miri:
+    name: Miri Undefined Behavior Check (Rust solver)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout GoSree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned Gusset sibling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: 0ab48cae95fe126b94cc02189b88f47f36da19f1
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Link Gusset where rust/gusset-engine resolves ../../../gusset
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/third_party/gusset"
+          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
+          test -f "$src/go.mod"
+          test -f "$src/crates/gusset/Cargo.toml"
+          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+            ln -s "$src" "$dest"
+          fi
+          test -f "$dest/go.mod"
+
+      - name: Setup Rust Nightly (Miri)
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+          components: miri
+
+      - name: Run Miri on Rust workspace
+        shell: bash
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        run: |
+          set -euo pipefail
+          cargo miri test --manifest-path rust/Cargo.toml --locked --workspace 2>&1 | tee miri.txt
+          passed=$(grep -oE '[0-9]+ passed' miri.txt | awk '{s+=$1} END {print s+0}')
+          echo "miri executed: ${passed} test(s)"
+          if [ "${passed}" -eq 0 ]; then
+            echo "::error::Miri executed zero tests; the job proves nothing"
+            exit 1
+          fi

@@ -3063,9 +3063,14 @@ mod tests {
 
     #[test]
     fn phase1_work_is_linear_on_hub_and_chain() {
+        let sizes: &[usize] = if cfg!(miri) {
+            &[8, 16, 32]
+        } else {
+            &[4_096, 16_384, 65_536]
+        };
         for hub_first in [true, false] {
             let mut prev = 0u64;
-            for n in [4_096usize, 16_384, 65_536] {
+            for &n in sizes {
                 let funcs = hub_chain(n, hub_first, false);
                 let (res, stats) = limited(&funcs, PHASE1_WORK_FACTOR, PHASE1_WORK_FLOOR);
                 let res = res.expect("solves");
@@ -3098,8 +3103,11 @@ mod tests {
             seed
         };
         let mut flipped = 0usize;
-        for _ in 0..400 {
-            let n = 1 + (next() % 60) as usize;
+        let trials = if cfg!(miri) { 10 } else { 400 };
+        let max_nodes = if cfg!(miri) { 12 } else { 60 };
+        let min_flipped = if cfg!(miri) { 5 } else { 400 };
+        for _ in 0..trials {
+            let n = 1 + (next() % max_nodes) as usize;
             let funcs: Vec<FuncIR> = (0..n)
                 .map(|_| {
                     let flags = match next() % 8 {
@@ -3138,7 +3146,7 @@ mod tests {
             assert_eq!(got.may_return_nil, want, "n={n}");
         }
         assert!(
-            flipped > 400,
+            flipped > min_flipped,
             "the random graphs flipped only {flipped} summaries"
         );
     }
@@ -3172,22 +3180,27 @@ mod tests {
             [false]
         );
         // One cycle through every function, a chain in both directions, hubs in all orders.
+        let (chain_n, hub_n, closed_hub_n, max_n) = if cfg!(miri) {
+            (16, 16, 12, 32)
+        } else {
+            (1_000, 600, 60, MAX_FUNCS)
+        };
         for funcs in [
-            chain(1_000, true),
-            chain(1_000, false),
-            hub_chain(600, true, false),
-            hub_chain(600, false, false),
-            hub_chain(60, true, true),
-            hub_chain(60, false, true),
+            chain(chain_n, true),
+            chain(chain_n, false),
+            hub_chain(hub_n, true, false),
+            hub_chain(hub_n, false, false),
+            hub_chain(closed_hub_n, true, true),
+            hub_chain(closed_hub_n, false, true),
         ] {
             let got = solve_package(&funcs, &mut || true).expect("solves");
             assert_eq!(got.may_return_nil, naive_summaries(&funcs));
         }
-        // Chain length exactly at MAX_FUNCS: a hub calling all of it is solved once each.
-        let funcs = hub_chain(MAX_FUNCS, true, false);
+        // Chain length exactly at MAX_FUNCS (scaled under Miri): a hub calling all of it is solved once each.
+        let funcs = hub_chain(max_n, true, false);
         let (res, stats) = limited(&funcs, PHASE1_WORK_FACTOR, PHASE1_WORK_FLOOR);
         assert!(res.is_ok());
-        assert_eq!(stats.solves, MAX_FUNCS as u64);
+        assert_eq!(stats.solves, max_n as u64);
     }
 
     #[test]
@@ -3195,8 +3208,13 @@ mod tests {
         // f0dea98 re-solved the hub once per member (quadratic); 65e2cd4 refused this package
         // from n = 1,024 because it ordered the cycle by function index. Callee-first order inside
         // the cycle solves the hub twice, at any size.
+        let sizes: &[usize] = if cfg!(miri) {
+            &[8, 24]
+        } else {
+            &[1_024, 4_096, 16_384]
+        };
         for hub_first in [true, false] {
-            for n in [1_024usize, 4_096, 16_384] {
+            for &n in sizes {
                 let funcs = hub_chain(n, hub_first, true);
                 let (res, stats) = limited(&funcs, PHASE1_WORK_FACTOR, PHASE1_WORK_FLOOR);
                 res.expect("solves");
@@ -3212,25 +3230,32 @@ mod tests {
 
     #[test]
     fn hub_ladder_fails_closed_after_bounded_work() {
-        let funcs = hub_ladder(4_096);
+        let (n, factor, floor) = if cfg!(miri) {
+            (16, 4, 256)
+        } else {
+            (4_096, PHASE1_WORK_FACTOR, PHASE1_WORK_FLOOR)
+        };
+        let funcs = hub_ladder(n);
         let size = package_size(&funcs);
-        let (res, stats) = limited(&funcs, PHASE1_WORK_FACTOR, PHASE1_WORK_FLOOR);
-        let budget = (size * PHASE1_WORK_FACTOR).max(PHASE1_WORK_FLOOR);
+        let (res, stats) = limited(&funcs, factor, floor);
+        let budget = (size * factor).max(floor);
         assert_eq!(
             res.unwrap_err(),
             SolveError::WorkBudgetExceeded(stats.work, budget)
         );
         assert!(stats.work > budget && stats.work <= budget + size);
-        // Through the public entry point and the frame path too.
-        assert!(matches!(
-            solve_package(&funcs, &mut || true),
-            Err(SolveError::WorkBudgetExceeded(_, _))
-        ));
-        let frame = encode_package(&funcs);
-        assert!(matches!(
-            solve_frame(&frame, || true),
-            Err(SolveError::WorkBudgetExceeded(_, _))
-        ));
+        // Through the public entry point and the frame path too (full scale on native).
+        if !cfg!(miri) {
+            assert!(matches!(
+                solve_package(&funcs, &mut || true),
+                Err(SolveError::WorkBudgetExceeded(_, _))
+            ));
+            let frame = encode_package(&funcs);
+            assert!(matches!(
+                solve_frame(&frame, || true),
+                Err(SolveError::WorkBudgetExceeded(_, _))
+            ));
+        }
     }
 
     #[test]
@@ -3263,12 +3288,22 @@ mod tests {
 
     #[test]
     fn phase1_polls_cancellation_per_component_and_sweep() {
-        for funcs in [
-            chain(40, false),
-            chain(25, true),
-            hub_chain(30, true, false),
-            hub_chain(12, true, true),
-        ] {
+        let cases = if cfg!(miri) {
+            [
+                chain(6, false),
+                chain(5, true),
+                hub_chain(6, true, false),
+                hub_chain(5, true, true),
+            ]
+        } else {
+            [
+                chain(40, false),
+                chain(25, true),
+                hub_chain(30, true, false),
+                hub_chain(12, true, true),
+            ]
+        };
+        for funcs in cases {
             let mut polls = 0usize;
             let mut stats = Phase1Stats::default();
             solve_package_limited(
@@ -3304,7 +3339,7 @@ mod tests {
 
     #[test]
     fn call_sccs_is_iterative_and_callees_first() {
-        const N: usize = 2_000_000;
+        const N: usize = if cfg!(miri) { 256 } else { 2_000_000 };
         let mut callers: Vec<Vec<u32>> = (0..N)
             .map(|v| if v == 0 { vec![] } else { vec![(v - 1) as u32] })
             .collect();
@@ -3505,7 +3540,12 @@ mod tests {
 
     #[test]
     fn phase1_work_unit_counts_state_cells() {
-        for (blocks, slots) in [(2048usize, 1usize), (2048, 4096), (7, 0), (1, 3)] {
+        let cases: &[(usize, usize)] = if cfg!(miri) {
+            &[(64, 1), (32, 64), (7, 0), (1, 3)]
+        } else {
+            &[(2048, 1), (2048, 4096), (7, 0), (1, 3)]
+        };
+        for &(blocks, slots) in cases {
             let mut bl: Vec<BlockIR> = (0..blocks)
                 .map(|i| BlockIR {
                     phis: vec![],
