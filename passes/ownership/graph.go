@@ -121,10 +121,11 @@ func (st *state) buildGraph(fn *ssa.Function) *graph {
 		}
 	}
 	g.final = finalCells(st, fn)
-	g.ownedFree = closureIsGoroutineBody(fn)
+	g.ownedFree = closureIsGoroutineBody(st, fn)
+	fnSum := st.sums[fn]
 	for i, p := range fn.Params {
 		n := g.val(p)
-		if n == nil || st.isIsoParam(p) {
+		if n == nil || st.isIsoParam(p) || (!st.computingSummaries && fnSum != nil && fnSum.isInferredIso(i)) {
 			continue
 		}
 		n.events = append(n.events, event{kind: evForeign, pos: p.Pos(), desc: "parameter " + p.Name(), param: i, free: -1})
@@ -293,7 +294,11 @@ func (g *graph) instr(ins ssa.Instruction) {
 		g.val(ins.(ssa.Value))
 	case *ssa.MakeClosure:
 		c := g.val(ins)
-		for _, b := range ins.Bindings {
+		cf, _ := ins.Fn.(*ssa.Function)
+		for j, b := range ins.Bindings {
+			if cf != nil && closureBindingOnlyShareableFields(g.st, cf, j) {
+				continue
+			}
 			if bn := g.val(b); bn != nil && c != nil {
 				g.union(g.pointee(c), bn)
 			}
@@ -1132,7 +1137,7 @@ func (g *graph) closureUsedOnlyAtCallSites(mc *ssa.MakeClosure, v ssa.Value) boo
 			if cc.Value == v && v == mc {
 				continue
 			}
-			if sp, ok := spawnOf(r); ok && sp.fn == v {
+			if sp, ok := g.st.spawnOf(r); ok && sp.fn == v {
 				continue
 			}
 			if !g.isIsoArg(cc, v) {
@@ -1146,7 +1151,7 @@ func (g *graph) closureUsedOnlyAtCallSites(mc *ssa.MakeClosure, v ssa.Value) boo
 	return true
 }
 
-// isIsoArg reports whether v is passed to a //gosree:iso parameter of the static callee, which owns it.
+// isIsoArg reports whether v is passed to a //gosree:iso or inferred-iso parameter of the static callee, which owns it.
 func (g *graph) isIsoArg(cc *ssa.CallCommon, v ssa.Value) bool {
 	fn := cc.StaticCallee()
 	if fn == nil {
@@ -1154,7 +1159,7 @@ func (g *graph) isIsoArg(cc *ssa.CallCommon, v ssa.Value) bool {
 	}
 	sum := g.st.summary(fn)
 	for i, a := range cc.Args {
-		if a == v && sum.isIso(i) {
+		if a == v && sum.isOwnedParam(i) {
 			return true
 		}
 	}
@@ -1324,7 +1329,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 	// A callback the callee runs on another goroutine moves there, like a go statement's function.
 	// Its argument is then a transfer and not also an escape into the callee.
 	spawned := -1
-	if sp, ok := spawnOf(ins); ok && sp.via != "" {
+	if sp, ok := g.st.spawnOf(ins); ok && sp.via != "" {
 		spawned = sp.arg
 		g.transfer(ins, sp.fn, sp.what(sp.fn))
 		g.writtenCaptures(ins, sp.fn, "captured by a callback started by "+sp.via+", which may write it")
@@ -1347,7 +1352,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			if rc.alsoEscapes(i) {
 				g.add(an, ev(evEscape, ins, "passed to "+name+", which publishes it and may also retain or share it"+note))
 			}
-		case sum.isIso(i):
+		case sum.isOwnedParam(i):
 			g.transferWithOp(ins, a, token.NoPos, i, fmt.Sprintf("passed to owned parameter %d of %s", i, name))
 			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
 		case sum.spawns(i):
@@ -1400,14 +1405,20 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		}
 	}
 	if result != nil {
+		resultForeignDesc := func(k int) string {
+			if sum.resultFreshProv(k).Kind == FreshGlobalAlias {
+				return "result of " + name + " (may alias a package variable)" + note
+			}
+			return "result of " + name + " (not known to return a fresh value)" + note
+		}
 		if cc.Signature().Results().Len() > 1 && result.Referrers() != nil {
 			for _, r := range *result.Referrers() {
 				if ext, ok := r.(*ssa.Extract); ok && ext.Tuple == result && !sum.isFreshResult(ext.Index) && !(ext.Index == 0 && hasContract && rc.freshResult) {
-					g.add(g.val(ext), ev(evForeign, ins, "result of "+name+" (not known to return a fresh value)"+note))
+					g.add(g.val(ext), ev(evForeign, ins, resultForeignDesc(ext.Index)))
 				}
 			}
 		} else if !sum.fresh && (!hasContract || !rc.freshResult) {
-			g.add(g.val(result), ev(evForeign, ins, "result of "+name+" (not known to return a fresh value)"+note))
+			g.add(g.val(result), ev(evForeign, ins, resultForeignDesc(0)))
 		}
 	}
 }
@@ -1505,7 +1516,7 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 			// decided at each call of this function, by that rule, and not here: a helper that
 			// hands its parameter to whatever it is given does not itself move or keep it.
 			g.add(an, e)
-		} else if name, ok := which(func(s *summary) bool { return s.isIso(i) }); ok {
+		} else if name, ok := which(func(s *summary) bool { return s.isOwnedParam(i) }); ok {
 			g.transferWithOp(ins, a, token.NoPos, i, fmt.Sprintf("passed to owned parameter %d of %s", i, name))
 			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
 		} else if name, ok := which(func(s *summary) bool { return s.spawns(i) }); ok {
@@ -1668,11 +1679,25 @@ func (g *graph) meetDepth(a, b *node) (int, int, bool) {
 func (g *graph) builtin(ins ssa.Instruction, b *ssa.Builtin, args []ssa.Value, result ssa.Value) {
 	switch b.Name() {
 	case "append":
-		if result == nil {
+		if result == nil || len(args) == 0 {
 			return
 		}
-		for _, a := range args {
-			g.join(result, a)
+		// append may reuse args[0]'s backing array; args[1] is the variadic source slice whose
+		// elements are copied by value, so it only creates aliasing when elements may carry
+		// pointers (including string headers for escape-oracle parity).
+		g.join(result, args[0])
+		elem := elemType(result.Type())
+		isString := false
+		if b, ok := elem.Underlying().(*types.Basic); ok && b.Kind() == types.String {
+			isString = true
+		}
+		if len(args) > 1 && (!g.st.cls.Shareable(elem) || isString) {
+			rn := g.val(result)
+			for _, a := range args[1:] {
+				if an := g.val(a); rn != nil && an != nil {
+					g.union(g.pointee(rn), g.pointee(an))
+				}
+			}
 		}
 	case "copy":
 		// copy moves elements; it only creates aliasing when the elements themselves hold pointers.
@@ -1705,6 +1730,57 @@ func elemType(t types.Type) types.Type {
 		return u.Elem()
 	}
 	return t
+}
+
+// closureBindingOnlyShareableFields reports whether free variable j of closure fn is only ever
+// dereferenced to take the address of fields whose pointer types are shareable (e.g. a struct
+// receiver captured solely to call r.routinesGroup.Done() on a sync.WaitGroup field).
+func closureBindingOnlyShareableFields(st *state, fn *ssa.Function, j int) bool {
+	if fn == nil || j < 0 || j >= len(fn.FreeVars) {
+		return false
+	}
+	fv := fn.FreeVars[j]
+	refs := fv.Referrers()
+	if refs == nil || len(*refs) == 0 {
+		return false
+	}
+	sawField := false
+	checkUses := func(v ssa.Value) bool {
+		vrefs := v.Referrers()
+		if vrefs == nil {
+			return false
+		}
+		for _, r := range *vrefs {
+			switch r := r.(type) {
+			case *ssa.DebugRef:
+			case *ssa.FieldAddr:
+				if !st.cls.Shareable(r.Type()) {
+					return false
+				}
+				sawField = true
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	for _, r := range *refs {
+		switch r := r.(type) {
+		case *ssa.DebugRef:
+		case *ssa.FieldAddr:
+			if !st.cls.Shareable(r.Type()) {
+				return false
+			}
+			sawField = true
+		case *ssa.UnOp:
+			if r.Op != token.MUL || !checkUses(r) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return sawField
 }
 
 func calleeName(fn *ssa.Function) string {

@@ -2117,7 +2117,7 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 
 		forEachInstr(fn, func(ins ssa.Instruction) {
 			defer st.sharedLoadCut(ins)()
-			if _, ok := spawnOf(ins); ok {
+			if _, ok := st.spawnOf(ins); ok {
 				return
 			}
 			if w, ok := writeOf(ins); ok {
