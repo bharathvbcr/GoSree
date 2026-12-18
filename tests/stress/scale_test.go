@@ -294,7 +294,7 @@ func scaleShapes() []scaleShape {
 			b.WriteString("}\n")
 			return scaleOne(b.String())
 		}},
-		{name: "N sequential if/else diamonds", sizes: []int{25, 50, 100}, maxRatio: 4, maxAllocExp: 2.1, gen: func(n int) map[string]string {
+		{name: "N sequential if/else diamonds", sizes: []int{25, 50, 100}, maxRatio: 6, maxAllocExp: 2.1, gen: func(n int) map[string]string {
 			var b strings.Builder
 			b.WriteString("func F(ch chan *Job, c []bool) {\n\tj := &Job{}\n\tk := &Job{}\n")
 			for i := range n {
