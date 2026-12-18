@@ -15,18 +15,18 @@ type Config struct {
 // 1. the constructor idiom: build a value, return its address.
 func NewConfig(name string) *Config {
 	c := Config{Name: name, Size: 1}
-	return &c // FP(BORROW004): c escapes to the heap; `return &c` is the standard Go constructor shape
+	return &c
 }
 
 // 2. zero value declared with var.
 func NewEmpty() *Config {
 	var c Config
-	return &c // FP(BORROW004): same as NewConfig; Go guarantees the pointer stays valid
+	return &c
 }
 
 // 3. address of a parameter: a common way to get a pointer to a literal value.
 func IntPtr(v int) *int {
-	return &v // FP(BORROW004): v is heap-allocated by the compiler; this is how proto/aws-sdk style Ptr helpers are written
+	return &v
 }
 
 // 4. through an alias.
@@ -34,13 +34,13 @@ func NewViaAlias() *Config {
 	c := Config{}
 	p := &c
 	p.Size = 2
-	return p // FP(BORROW004): p == &c, which escapes to the heap
+	return p
 }
 
 // 5. a field of a local.
 func SizePtr() *int {
 	c := Config{Size: 3}
-	return &c.Size // FP(BORROW004): &c.Size keeps c alive on the heap
+	return &c.Size
 }
 
 // 6. controls: the spellings the checker exempts by Alloc comment ("complit", "new").

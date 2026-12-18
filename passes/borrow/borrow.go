@@ -29,8 +29,9 @@ func run(pass *analysis.Pass) (any, error) {
 	ix := pass.ResultOf[annot.Analyzer].(*annot.Index)
 	ssaProg := pass.ResultOf[buildssa.Analyzer].(*buildssa.SSA)
 
-	CheckStorage(pass, ix, ssaProg)
-	CheckBorrows(pass, ix, ssaProg)
+	info := preparePackageBorrows(pass, ix, ssaProg)
+	checkStorageWithInfo(pass, ix, ssaProg, info)
+	checkBorrowsWithInfo(pass, ix, ssaProg, info)
 
 	return &Summary{}, nil
 }

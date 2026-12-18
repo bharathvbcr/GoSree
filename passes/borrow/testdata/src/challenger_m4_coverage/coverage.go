@@ -360,13 +360,13 @@ func TestNestedStackTupleEscape(b *int) OuterNode {
 // 10.1 Dangling reference to local struct field
 func TestDanglingStructField() *int {
 	var s LocalStruct
-	return &s.Val // want `BORROW004: cannot return reference to local stack variable`
+	return &s.Val /*gosree:rob*/ // want `BORROW004: cannot return reference to local stack variable`
 }
 
 // 10.2 Dangling reference to local scalar variable
 func TestDanglingLocalScalar() *int {
 	var a int
-	return &a // want `BORROW004: cannot return reference to local stack variable 'a'`
+	return &a /*gosree:rob*/ // want `BORROW004: cannot return reference to local stack variable 'a'`
 }
 
 // ============================================================================
@@ -412,7 +412,7 @@ func TestOwnerStructFieldMutation() {
 // 12.2 Borrow struct field, then send owner struct to channel
 func TestOwnerStructFieldChannelMove(ch chan LocalPoint) {
 	var pt LocalPoint
-	b := &pt.X /*gosree:rob*/
+	b := &pt.X /*gosree:mut*/
 	ch <- pt   // want `BORROW003: cannot move 'pt' because it is borrowed`
 	println(*b)
 }
@@ -428,7 +428,7 @@ func TestOwnerArrayElementMutation() {
 // 12.4 Borrow array element, then move array owner to channel
 func TestOwnerArrayElementChannelMove(ch chan [4]int) {
 	var arr [4]int
-	b := &arr[0] /*gosree:rob*/
+	b := &arr[0] /*gosree:mut*/
 	ch <- arr    // want `BORROW003: cannot move 'arr' because it is borrowed`
 	println(*b)
 }

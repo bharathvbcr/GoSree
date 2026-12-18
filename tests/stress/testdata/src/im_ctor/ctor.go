@@ -50,5 +50,5 @@ func capturedReassign() {
 // Control: taking the address explicitly is caught.
 func addrTaken() *Config {
 	c := Config{port: 1}
-	return &c // HIT(SAFE005) HIT(BORROW004)
+	return &c // HIT(SAFE005)
 }

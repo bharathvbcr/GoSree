@@ -98,7 +98,7 @@ func Adv_Nest_TupleInInterface_ExtractReturn(b *int) *int {
 	t := StackTuple{p: b}
 	l3 := Level3Tuple{L2: Level2Tuple{L1: Level1Tuple{V: t}}} // want `BORROW001`
 	extracted := l3.L2.L1.V.(StackTuple)
-	return extracted.p // want `BORROW001` `BORROW004`
+	return extracted.p // want `BORROW001`
 }
 
 //gosree:mut b
@@ -185,7 +185,7 @@ func Adv_TypeSwitch_TupleAny(b *int) *int {
 	t := StackTuple{p: b}
 	switch v := any(t).(type) { // want `BORROW001`
 	case StackTuple:
-		return v.p // want `BORROW004`
+		return v.p
 	}
 	return nil
 }
@@ -366,14 +366,14 @@ func Adv_AnonStruct_MixedFields(b *int) *int {
 		y *int
 		z any
 	}{1, b, "ok"}
-	return s.y // want `BORROW001` `BORROW004`
+	return s.y // want `BORROW001`
 }
 
 //gosree:mut b
 func Adv_MultiVarAssign(b *int) (*int, *int) {
 	h := AnyHolder{V: b} // want `BORROW001`
 	x, y := 1, h.V.(*int)
-	return &x, y // want `BORROW001` `BORROW004`
+	return &x, y // want `BORROW001`
 }
 
 // ============================================================================

@@ -62,7 +62,7 @@ func testAliasCollision() {
 // Move of owner allocation while borrowed
 func testMoveWhileBorrowed(ch chan int) {
 	x := 42
-	r := &x /*gosree:rob*/
+	r := &x /*gosree:mut*/
 	ch <- x // want `BORROW003: cannot move 'x' because it is borrowed at line 65`
 	println(*r)
 }
@@ -78,8 +78,8 @@ func testDeferExtendsBorrow() {
 // Unsafe escape hatch suppresses diagnostic
 func testUnsafeSuppressed() {
 	x := 1
-	//gosree:unsafe deliberate alias for performance
 	b1 := &x /*gosree:mut*/
+	//gosree:unsafe deliberate alias for performance
 	b2 := &x /*gosree:mut*/
 	*b1 = 2
 	*b2 = 3

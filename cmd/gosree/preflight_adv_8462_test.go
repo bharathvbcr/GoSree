@@ -53,7 +53,7 @@ func a62Bin(t *testing.T) string {
 func a62Module(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	find := "package %s\n\nfunc F() *int {\n\tx := 10\n\treturn &x\n}\n"
+	find := "package %s\n\nfunc F() *int {\n\tx := 10\n\tb := &x //gosree:rob\n\treturn b\n}\n"
 	files := map[string]string{
 		"go.mod":          "module scratch\n\ngo 1.24\n",
 		"clean/c.go":      "package clean\n\nfunc F() int { return 1 }\n",

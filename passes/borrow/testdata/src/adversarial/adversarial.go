@@ -447,7 +447,7 @@ func TestShadowArrayChannelSend(ch2 chan int) {
 // 6.6 True owner channel send MUST be flagged as BORROW003
 func TestTrueOwnerChannelSend(ch chan int) {
 	x := 10
-	b := &x /*gosree:rob*/
+	b := &x /*gosree:mut*/
 	ch <- x // want `BORROW003: cannot move 'x' because it is borrowed`
 	println(*b)
 }
@@ -507,7 +507,7 @@ func TestShadowParamWithInnerBorrow(x int) {
 
 // 6.12 Parameter borrow shadowed by inner struct
 func TestParamShadowHole(x int, ch1 chan int, ch2 chan int) {
-	b := &x /*gosree:rob*/
+	b := &x /*gosree:mut*/
 	{
 		x := Point{X: 99}
 		ch1 <- x.X

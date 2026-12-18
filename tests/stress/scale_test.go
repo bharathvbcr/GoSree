@@ -835,7 +835,7 @@ func TestScaleDeterminismProcesses(t *testing.T) {
 const scaleStaleBody = `func Dangling() *int {
 	x := 1
 	//gosree:unsafe hides a BORROW004
-	return &x
+	return &x /*gosree:rob*/
 }
 
 func Moved(ch chan *Job) {
@@ -847,7 +847,7 @@ func Moved(ch chan *Job) {
 
 func Dangling2() *int {
 	y := 2
-	return &y
+	return &y /*gosree:rob*/
 }
 
 func fail() error { return nil }

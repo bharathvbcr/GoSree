@@ -25,7 +25,7 @@ func MutateOwnerDuringMub() {
 // TC-T1-3.3: Move/channel send of owner while borrowed rejected (BORROW003)
 func MoveOwnerDuringBorrow(ch chan int) {
 	x := 10
-	//gosree:rob
+	//gosree:mut
 	r := &x
 	ch <- x // want `BORROW003: cannot move 'x' because it is borrowed`
 	println(*r)
@@ -71,11 +71,11 @@ func DanglingPhiReturn(cond bool) *int {
 	x, y := 10, 20
 	var p *int
 	if cond {
-		p = &x
+		p = cap.Borrow(&x)
 	} else {
-		p = &y
+		p = cap.Borrow(&y)
 	}
-	return p // want `BORROW004: cannot return reference to local stack variable '[xy]'`
+	return p // want `BORROW004: cannot return reference to local stack variable '[xy]'` `BORROW001`
 }
 
 // TC-T1-3.9: Slice clear() while element is borrowed rejected (BORROW003)

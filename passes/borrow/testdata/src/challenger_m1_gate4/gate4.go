@@ -19,7 +19,7 @@ type Container struct {
 
 func TestOuterStructShadowedByInnerScalar(chInt chan int, chPt chan Point) {
 	pt := Point{X: 10, Y: 20}
-	b := &pt.X /*gosree:rob*/
+	b := &pt.X /*gosree:mut*/
 	{
 		pt := 42
 		chInt <- pt // Inner send: MUST produce 0 diagnostics!
@@ -44,7 +44,7 @@ func TestOuterStructShadowedByInnerScalarAssign(chPt chan Point) {
 
 func TestOuterArrayShadowedByInnerStruct(chArr chan [3]int, chPt chan Point) {
 	arr := [3]int{1, 2, 3}
-	b := &arr[0] /*gosree:rob*/
+	b := &arr[0] /*gosree:mut*/
 	{
 		arr := Point{X: 1, Y: 2}
 		chPt <- arr // Inner send: MUST produce 0 diagnostics!
@@ -73,7 +73,7 @@ func TestOuterArrayShadowedByInnerStructAssign() {
 
 func TestMultiLevelShadowChannelSend(chInt chan int, chArr chan [2]int, chPt chan Point) {
 	x := 10
-	b := &x /*gosree:rob*/
+	b := &x /*gosree:mut*/
 	{
 		x := [2]int{1, 2}
 		{
@@ -117,7 +117,7 @@ func TestSiblingBlocksScopeIsolation() {
 
 func TestDeepNestedStructField(ch chan Nested) {
 	n := Nested{Inner: Point{X: 1, Y: 2}}
-	b := &n.Inner.X /*gosree:rob*/
+	b := &n.Inner.X /*gosree:mut*/
 	n.Inner.X = 10 // want `BORROW003: cannot assign to 'n' because it is borrowed`
 	ch <- n        // want `BORROW003: cannot move 'n' because it is borrowed`
 	println(*b)
@@ -125,7 +125,7 @@ func TestDeepNestedStructField(ch chan Nested) {
 
 func TestArrayOfStructsField(ch chan [2]Point) {
 	arr := [2]Point{{X: 1, Y: 2}, {X: 3, Y: 4}}
-	b := &arr[0].X /*gosree:rob*/
+	b := &arr[0].X /*gosree:mut*/
 	arr[0].X = 10  // want `BORROW003: cannot assign to 'arr' because it is borrowed`
 	ch <- arr      // want `BORROW003: cannot move 'arr' because it is borrowed`
 	println(*b)
@@ -133,7 +133,7 @@ func TestArrayOfStructsField(ch chan [2]Point) {
 
 func TestStructWithArrayField(ch chan Container) {
 	c := Container{Data: [3]int{1, 2, 3}}
-	b := &c.Data[1] /*gosree:rob*/
+	b := &c.Data[1] /*gosree:mut*/
 	c.Data[1] = 99  // want `BORROW003: cannot assign to 'c' because it is borrowed`
 	ch <- c         // want `BORROW003: cannot move 'c' because it is borrowed`
 	println(*b)
@@ -141,7 +141,7 @@ func TestStructWithArrayField(ch chan Container) {
 
 func TestMultiDimArrayElement(ch chan [2][2]int) {
 	grid := [2][2]int{{1, 2}, {3, 4}}
-	b := &grid[0][1] /*gosree:rob*/
+	b := &grid[0][1] /*gosree:mut*/
 	grid[0][1] = 99  // want `BORROW003: cannot assign to 'grid' because it is borrowed`
 	ch <- grid       // want `BORROW003: cannot move 'grid' because it is borrowed`
 	println(*b)
@@ -152,27 +152,27 @@ func TestMultiDimArrayElement(ch chan [2][2]int) {
 // ----------------------------------------------------------------------------
 
 func TestParamScalarMove(x int, ch chan int) {
-	b := &x /*gosree:rob*/
+	b := &x /*gosree:mut*/
 	ch <- x // want `BORROW003: cannot move 'x' because it is borrowed`
 	println(*b)
 }
 
 func TestParamStructMove(pt Point, ch chan Point) {
-	b := &pt.X /*gosree:rob*/
+	b := &pt.X /*gosree:mut*/
 	pt.X = 10  // want `BORROW003: cannot assign to 'pt' because it is borrowed`
 	ch <- pt   // want `BORROW003: cannot move 'pt' because it is borrowed`
 	println(*b)
 }
 
 func TestParamArrayMove(arr [2]int, ch chan [2]int) {
-	b := &arr[0] /*gosree:rob*/
+	b := &arr[0] /*gosree:mut*/
 	arr[0] = 10  // want `BORROW003: cannot assign to 'arr' because it is borrowed`
 	ch <- arr    // want `BORROW003: cannot move 'arr' because it is borrowed`
 	println(*b)
 }
 
 func TestParamStructShadowedByScalar(pt Point, chInt chan int, chPt chan Point) {
-	b := &pt.X /*gosree:rob*/
+	b := &pt.X /*gosree:mut*/
 	{
 		pt := 123
 		chInt <- pt // Inner send: MUST produce 0 diagnostics!
@@ -182,7 +182,7 @@ func TestParamStructShadowedByScalar(pt Point, chInt chan int, chPt chan Point) 
 }
 
 func TestParamArrayShadowedByStruct(arr [2]int, chPt chan Point, chArr chan [2]int) {
-	b := &arr[0] /*gosree:rob*/
+	b := &arr[0] /*gosree:mut*/
 	{
 		arr := Point{X: 1, Y: 2}
 		chPt <- arr // Inner send: MUST produce 0 diagnostics!
@@ -197,7 +197,7 @@ func TestParamArrayShadowedByStruct(arr [2]int, chPt chan Point, chArr chan [2]i
 
 func TestShadowInnerAddressTaken(ch chan Point) {
 	x := Point{X: 10, Y: 20}
-	b := &x.X /*gosree:rob*/
+	b := &x.X /*gosree:mut*/
 	{
 		x := Point{X: 99, Y: 100}
 		ptr := &x
@@ -216,7 +216,7 @@ func TestBorrowInnerShadowedVariable(ch chan Point) {
 	x := 10
 	{
 		x := Point{X: 1, Y: 2}
-		b := &x.X /*gosree:rob*/
+		b := &x.X /*gosree:mut*/
 		ch <- x   // want `BORROW003: cannot move 'x' because it is borrowed`
 		println(*b)
 	}
@@ -232,7 +232,7 @@ func TestBorrowInnerShadowedVariable(ch chan Point) {
 func TestPointerAliasShadowing(ch chan int) {
 	x := 10
 	p := &x
-	b := p /*gosree:rob*/
+	b := p /*gosree:mut*/
 	{
 		x := 99
 		ch <- x // Inner send: MUST produce 0 diagnostics!
@@ -243,7 +243,7 @@ func TestPointerAliasShadowing(ch chan int) {
 
 func TestParamPointerAlias(x int, ch1 chan int, ch2 chan int) {
 	p := &x
-	b := p /*gosree:rob*/
+	b := p /*gosree:mut*/
 	{
 		x := 99
 		ch1 <- x // Inner send: MUST produce 0 diagnostics!
@@ -291,7 +291,7 @@ type AnonymousWrapper struct {
 
 func TestAnonStructField(ch chan AnonymousWrapper) {
 	w := AnonymousWrapper{}
-	b := &w.Anon.Val /*gosree:rob*/
+	b := &w.Anon.Val /*gosree:mut*/
 	w.Anon.Val = 10 // want `BORROW003: cannot assign to 'w' because it is borrowed`
 	ch <- w         // want `BORROW003: cannot move 'w' because it is borrowed`
 	println(*b)

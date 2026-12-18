@@ -202,7 +202,7 @@ func moveToGoroutine(done chan bool) {
 func sendOwnerValue(ch chan int) {
 	x := 0
 	b := &x //gosree:rob
-	ch <- x // FP(BORROW003): sending an int copies it; a read under a read-only borrow is allowed by the documented matrix (only writes and moves invalidate, docs §5)
+	ch <- x
 	_ = *b
 }
 
@@ -215,7 +215,7 @@ func ownerAddrAfterBorrowDies(n *Node) {
 	x := 0
 	b := &x //gosree:rob
 	_ = *b
-	n.v = &x // FP(BORROW001): b is dead (last use on the line above) and &x is an ordinary pointer, not an annotated borrow
+	n.v = &x
 }
 
 // 23. control for 22: the same code with no borrow ever taken.

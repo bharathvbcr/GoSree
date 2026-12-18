@@ -21,8 +21,8 @@ func send(ch chan *Job) {
 // Mutes a borrow conflict (BORROW002): not stale.
 func alias() {
 	x := 1
-	//gosree:unsafe deliberate alias for performance
 	b1 := &x /*gosree:mut*/
+	//gosree:unsafe deliberate alias for performance
 	b2 := &x /*gosree:mut*/
 	*b1 = 2
 	*b2 = 3
