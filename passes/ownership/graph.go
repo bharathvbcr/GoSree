@@ -98,6 +98,10 @@ type graph struct {
 	idx        map[ssa.Instruction]int
 	regions    map[*node]map[*node]bool
 	regionVals map[*node][]ssa.Value
+	classVals  map[*node][]ssa.Value
+	reach      *cfgReach
+	regStack   []*node
+	astIdx     *funcASTIndex
 	// cutCalls are the calls whose callees could not all be found while they pass an argument one
 	// of them could publish (applyCallContract). checkTransfers reports them (TransferCut).
 	cutCalls []ssa.Instruction
@@ -142,6 +146,36 @@ func (st *state) buildGraph(fn *ssa.Function) *graph {
 		}
 	}
 	return g
+}
+
+func (g *graph) ensureReach() *cfgReach {
+	if g == nil || g.fn == nil {
+		return nil
+	}
+	if g.reach == nil {
+		g.reach = buildCFGReach(g.fn)
+	}
+	return g.reach
+}
+
+func (g *graph) ensureClassVals() map[*node][]ssa.Value {
+	if g.classVals != nil {
+		return g.classVals
+	}
+	cv := make(map[*node][]ssa.Value, len(g.nodes)/2+1)
+	for v, n := range g.nodes {
+		if n == nil {
+			continue
+		}
+		switch v.(type) {
+		case *ssa.Global, *ssa.Const, *ssa.Function:
+			continue
+		}
+		r := n.find()
+		cv[r] = append(cv[r], v)
+	}
+	g.classVals = cv
+	return cv
 }
 
 func (g *graph) idxOf(ins ssa.Instruction) int {
@@ -1719,17 +1753,44 @@ func calleeName(fn *ssa.Function) string {
 // joins a stored pointer with the cell it is stored into, region would count a struct or variadic
 // slice holding a pointer to p as part of p, and writing that container is not writing p.
 func (g *graph) pointsTo(n *node) []*node {
-	var out []*node
-	seen := map[*node]bool{}
-	for c := n.find(); c != nil && !seen[c]; {
-		seen[c] = true
-		out = append(out, c)
+	return g.appendPointsTo(nil, n)
+}
+
+func (g *graph) appendPointsTo(dst []*node, n *node) []*node {
+	start := len(dst)
+	var seen map[*node]bool
+	for c := n.find(); c != nil; {
+		if seen != nil {
+			if seen[c] {
+				break
+			}
+			seen[c] = true
+		} else {
+			dup := false
+			for i := start; i < len(dst); i++ {
+				if dst[i] == c {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				break
+			}
+			if len(dst)-start >= 8 {
+				seen = make(map[*node]bool, 16)
+				for i := start; i < len(dst); i++ {
+					seen[dst[i]] = true
+				}
+				seen[c] = true
+			}
+		}
+		dst = append(dst, c)
 		if c.pointee == nil {
 			break
 		}
 		c = c.pointee.find()
 	}
-	return out
+	return dst
 }
 
 // region returns every class reachable from n through pointees, plus every class that can reach one
@@ -1743,7 +1804,7 @@ func (g *graph) region(n *node) map[*node]bool {
 	}
 	g.buildRev()
 	out := map[*node]bool{}
-	stack := g.pointsTo(n)
+	stack := g.appendPointsTo(g.regStack[:0], n)
 	for len(stack) > 0 {
 		c := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -1753,6 +1814,7 @@ func (g *graph) region(n *node) map[*node]bool {
 		out[c] = true
 		stack = append(stack, g.rev[c]...)
 	}
+	g.regStack = stack[:0]
 	if g.regions != nil {
 		g.regions[n] = out
 	}
