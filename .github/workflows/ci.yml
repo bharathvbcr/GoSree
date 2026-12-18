@@ -117,6 +117,22 @@ jobs:
           set -euo pipefail
           go test ./tests/stress -short -count=1 -run '^TestDocDrift$' -v
 
+      - name: Refuse panic=abort profile override (R2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if CARGO_PROFILE_RELEASE_PANIC=abort cargo check --manifest-path rust/Cargo.toml --locked -p gosree-gusset-engine --release 2>err.txt; then
+            echo "::error::CARGO_PROFILE_RELEASE_PANIC=abort succeeded; R2 requires panic = 'unwind'"
+            exit 1
+          fi
+          if ! grep -q "requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+            echo "::error::panic=abort build failed, but not with the declared R2 error"
+            cat err.txt
+            exit 1
+          fi
+          rm -f err.txt
+          echo "panic=abort profile override correctly refused with R2 error"
+
       - name: Go vet and full test suite
         shell: bash
         env:
