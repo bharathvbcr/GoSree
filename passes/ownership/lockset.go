@@ -1910,6 +1910,9 @@ func (st *state) checkLeaves(ins ssa.Instruction) {
 		if _, ok := lockOps[funcName(callee)]; ok {
 			return
 		}
+		if isAtomicPtrWriteCall(callee) {
+			return
+		}
 		sum := st.summary(callee)
 		for i, a := range x.Call.Args {
 			if sum.leaks(i) {
