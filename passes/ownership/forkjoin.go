@@ -33,7 +33,7 @@ import (
 // joins returns the parent instructions that end the moves made at t, or nil when t is not a spawn
 // site or the goroutine cannot hand anything back.
 func (st *state) joins(g *graph, t transfer) map[ssa.Instruction]bool {
-	sp, ok := spawnOf(t.instr)
+	sp, ok := st.spawnOf(t.instr)
 	if !ok {
 		return nil
 	}
@@ -50,7 +50,7 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 		// A handler runs again on the next request: it never hands anything back.
 		return nil
 	}
-	f, mc := sp.closure()
+	f, mc := st.spawnClosure(sp)
 	if f == nil {
 		return nil
 	}
@@ -120,7 +120,7 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 			join(w)
 		}
 	}
-	if soleSpawn(mc, true) == nil {
+	if st.soleSpawn(mc, true) == nil {
 		// In a loop, a receive or Done does not say which instance of F it synchronised with.
 		return out
 	}
@@ -130,7 +130,7 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 		}
 	}
 	for _, b := range mc.Bindings {
-		so := syncObject(g.fn, b)
+		so := st.syncObject(g.fn, b)
 		if so == nil {
 			continue
 		}
@@ -261,7 +261,7 @@ type syncObj struct {
 
 // syncObject returns o's operations when o is a channel or WaitGroup the parent creates and every
 // use of it is one the join rule understands; otherwise nil.
-func syncObject(parent *ssa.Function, o ssa.Value) *syncObj {
+func (st *state) syncObject(parent *ssa.Function, o ssa.Value) *syncObj {
 	so := &syncObj{releases: map[*ssa.Function][]ssa.Instruction{}, closures: map[*ssa.Function]*ssa.MakeClosure{}}
 	ok := false
 	switch o := o.(type) {
@@ -280,7 +280,7 @@ func syncObject(parent *ssa.Function, o ssa.Value) *syncObj {
 	if !ok {
 		return nil
 	}
-	if !so.isChan && !so.waitGroupOK() {
+	if !so.isChan && !so.waitGroupOK(st) {
 		return nil
 	}
 	return so
@@ -461,14 +461,14 @@ func (so *syncObj) call(fn *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommo
 // every Done runs in a goroutine started once per run of the parent and at most once per path
 // through it; every Add is in the parent, adds a positive constant, runs at most once and before
 // any of those goroutines starts; and the Adds sum to the number of those goroutines.
-func (so *syncObj) waitGroupOK() bool {
+func (so *syncObj) waitGroupOK(st *state) bool {
 	var starts []ssa.Instruction
 	for cf, rels := range so.releases {
 		mc := so.closures[cf]
 		if mc == nil {
 			return false
 		}
-		start := soleSpawn(mc, true)
+		start := st.soleSpawn(mc, true)
 		if start == nil {
 			return false
 		}

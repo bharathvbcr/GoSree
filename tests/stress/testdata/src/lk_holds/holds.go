@@ -69,4 +69,4 @@ func wrongObject(a, b *S) {
 	a.mu.Unlock()
 }
 
-var _ bumper = (*S)(nil)
+var _ bumper = (*S)(nil) // HIT(SAFE007)

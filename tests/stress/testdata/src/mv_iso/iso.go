@@ -40,7 +40,7 @@ func (S) Take(j *Job) { go func() { j.ID++ }() }
 // iso through an interface method: the call is an escape, not a move (WITNESS mv_w_iso_iface).
 func viaInterface() {
 	var s Sink = S{}
-	j := &Job{}
+	j := &Job{} // HIT(SAFE007)
 	s.Take(j)
 	j.ID = 1 // MISS(SAFE003): j was passed to iso parameter j of S.Take, which started a goroutine writing it
 }

@@ -121,7 +121,7 @@ func (st *state) buildGraph(fn *ssa.Function) *graph {
 		}
 	}
 	g.final = finalCells(st, fn)
-	g.ownedFree = closureIsGoroutineBody(fn)
+	g.ownedFree = g.st.closureIsGoroutineBody(fn)
 	for i, p := range fn.Params {
 		n := g.val(p)
 		if n == nil || st.isIsoParam(p) {
@@ -368,6 +368,11 @@ func (g *graph) instr(ins ssa.Instruction) {
 			}
 		}
 	case *ssa.Store:
+		if sp, ok := g.st.spawnOf(ins); ok && sp.via != "" {
+			g.transfer(ins, sp.fn, sp.what(sp.fn))
+			g.writtenCaptures(ins, sp.fn, "captured by a callback stored in "+sp.via+", which may write it")
+			return
+		}
 		vn := g.val(ins.Val)
 		if vn == nil {
 			return
@@ -1132,7 +1137,7 @@ func (g *graph) closureUsedOnlyAtCallSites(mc *ssa.MakeClosure, v ssa.Value) boo
 			if cc.Value == v && v == mc {
 				continue
 			}
-			if sp, ok := spawnOf(r); ok && sp.fn == v {
+			if sp, ok := g.st.spawnOf(r); ok && sp.fn == v {
 				continue
 			}
 			if !g.isIsoArg(cc, v) {
@@ -1146,8 +1151,20 @@ func (g *graph) closureUsedOnlyAtCallSites(mc *ssa.MakeClosure, v ssa.Value) boo
 	return true
 }
 
-// isIsoArg reports whether v is passed to a //gosree:iso parameter of the static callee, which owns it.
+// isIsoArg reports whether v is passed to a //gosree:iso parameter of the static or interface callee, which owns it.
 func (g *graph) isIsoArg(cc *ssa.CallCommon, v ssa.Value) bool {
+	if cc.IsInvoke() {
+		fact := g.st.ifaceMethodFact(cc.Method)
+		if fact == nil {
+			return false
+		}
+		for i, a := range cc.Args {
+			if a == v && i+1 < len(fact.Iso) && fact.Iso[i+1] {
+				return true
+			}
+		}
+		return false
+	}
 	fn := cc.StaticCallee()
 	if fn == nil {
 		return false
@@ -1244,13 +1261,33 @@ func (g *graph) couldPublish(cc *ssa.CallCommon, rc resolvedCallContract) bool {
 
 func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) {
 	if cc.IsInvoke() {
+		spawned := -1
+		if sp, ok := g.st.spawnOf(ins); ok && sp.via != "" {
+			spawned = sp.arg
+			g.transferWithOp(ins, sp.fn, token.NoPos, sp.arg, sp.what(sp.fn))
+			g.writtenCaptures(ins, sp.fn, "captured by a callback started by "+sp.via+", which may write it")
+		}
+		fact := g.st.ifaceMethodFact(cc.Method)
 		published, rc, hasContract := g.applyCallContract(ins, cc)
 		desc := "passed to interface method " + cc.Method.Name() + " (dynamic dispatch may retain it)"
 		wdesc := "passed to interface method " + cc.Method.Name() + ", which may write it"
 		g.add(g.val(cc.Value), ev(evEscape, ins, desc))
 		g.written(ins, cc.Value, wdesc)
 		for i, a := range cc.Args {
+			if i == spawned {
+				continue
+			}
 			switch {
+			case fact != nil && i+1 < len(fact.Iso) && fact.Iso[i+1]:
+				g.transferWithOp(ins, a, token.NoPos, i, fmt.Sprintf("passed to owned parameter %d of %s", i, cc.Method.Name()))
+				g.writtenCaptures(ins, a, "captured by a closure passed to "+cc.Method.Name()+", which may write it")
+			case fact != nil && i+1 < len(fact.Spawns) && fact.Spawns[i+1]:
+				what := "started on a goroutine by " + cc.Method.FullName()
+				if _, closure := a.(*ssa.MakeClosure); closure {
+					what = "captured by a goroutine started by " + cc.Method.FullName()
+				}
+				g.transferWithOp(ins, a, token.NoPos, i, what)
+				g.writtenCaptures(ins, a, "captured by a callback started by "+cc.Method.FullName()+", which may write it")
 			case !published[i]:
 				g.add(g.val(a), g.forwardedEscape(ins, cc, i, a, desc))
 			case rc.alsoEscapes(i):
@@ -1324,7 +1361,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 	// A callback the callee runs on another goroutine moves there, like a go statement's function.
 	// Its argument is then a transfer and not also an escape into the callee.
 	spawned := -1
-	if sp, ok := spawnOf(ins); ok && sp.via != "" {
+	if sp, ok := g.st.spawnOf(ins); ok && sp.via != "" {
 		spawned = sp.arg
 		g.transfer(ins, sp.fn, sp.what(sp.fn))
 		g.writtenCaptures(ins, sp.fn, "captured by a callback started by "+sp.via+", which may write it")
@@ -1350,7 +1387,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		case sum.isIso(i):
 			g.transferWithOp(ins, a, token.NoPos, i, fmt.Sprintf("passed to owned parameter %d of %s", i, name))
 			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
-		case sum.spawns(i):
+		case sum.spawns(i) || sum.spawnsArg(i):
 			what := "started on a goroutine by " + name
 			if _, closure := a.(*ssa.MakeClosure); closure {
 				what = "captured by a goroutine started by " + name

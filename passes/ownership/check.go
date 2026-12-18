@@ -45,8 +45,15 @@ func (st *state) checkTransfers(g *graph) {
 
 func (st *state) checkTransfer(g *graph, t transfer) {
 	borrowEscaped := st.checkBorrowEscape(g, t)
-	if sp, ok := spawnOf(t.instr); ok && sp.repeated && t.v == sp.fn && !borrowEscaped {
+	if sp, ok := st.spawnOf(t.instr); ok && sp.repeated && t.v == sp.fn && !borrowEscaped {
 		st.checkHandlerWrites(sp, t.pos)
+		if callIns, isCall := t.instr.(*ssa.Call); isCall && sp.via == "time.AfterFunc" && g.val(t.v) != nil {
+			for _, resetCall := range timerResetCalls(callIns) {
+				st.report(posOf(resetCall, resetCall), UseAfter, fmt.Sprintf(
+					"%s is re-started by (*time.Timer).Reset after it was moved to time.AfterFunc%s",
+					describe(t.v), st.at(t.pos)))
+			}
+		}
 	}
 	if borrowEscaped && t.what != "captured by a goroutine" {
 		return
@@ -319,12 +326,22 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 			st.report(t.pos, BorrowEscape, msg)
 			return true
 		}
+		if borrows := st.borrowsFromVal(t.v); len(borrows) > 0 {
+			for _, b := range borrows {
+				msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: cannot be sent on a channel", b.name, b.kindStr)
+				st.report(t.pos, BorrowEscape, msg)
+			}
+			return true
+		}
 	}
 
 	// 2. Goroutine closure capture (go statement or spawner callback)
-	if sp, ok := spawnOf(t.instr); ok {
+	if sp, ok := st.spawnOf(t.instr); ok {
 		if t.what == "captured by a goroutine" || t.what == "started as a goroutine" || sp.via != "" {
-			borrows := st.identifyCapturedBorrowsSpawn(g, sp)
+			borrows := st.borrowsFromVal(sp.fn)
+			if len(borrows) == 0 {
+				borrows = st.identifyCapturedBorrowsSpawn(g, sp)
+			}
 			if len(borrows) > 0 {
 				for _, b := range borrows {
 					msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: cannot be captured by a goroutine", b.name, b.kindStr)
@@ -334,8 +351,12 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 			}
 		}
 	} else if callIns, ok := t.instr.(*ssa.Call); ok {
-		if len(closureCandidates(t.v)) > 0 {
-			borrows := st.identifyCapturedBorrowsSpawn(g, spawnSite{ins: callIns, fn: t.v, arg: t.index, via: t.what})
+		isSpawnCall := strings.HasPrefix(t.what, "started on a goroutine by ") || strings.HasPrefix(t.what, "captured by a goroutine started by ")
+		if isSpawnCall || len(closureCandidates(t.v)) > 0 {
+			borrows := st.borrowsFromVal(t.v)
+			if len(borrows) == 0 {
+				borrows = st.identifyCapturedBorrowsSpawn(g, spawnSite{ins: callIns, fn: t.v, arg: t.index, via: t.what})
+			}
 			if len(borrows) > 0 {
 				for _, b := range borrows {
 					msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: cannot be captured by a goroutine", b.name, b.kindStr)
@@ -351,6 +372,13 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 		if vr, name, kindStr := st.identifyBorrow(g, t); vr != nil {
 			msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: cannot be passed as argument to go statement", name, kindStr)
 			st.report(t.pos, BorrowEscape, msg)
+			return true
+		}
+		if borrows := st.borrowsFromVal(t.v); len(borrows) > 0 {
+			for _, b := range borrows {
+				msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: cannot be passed as argument to go statement", b.name, b.kindStr)
+				st.report(t.pos, BorrowEscape, msg)
+			}
 			return true
 		}
 	}
@@ -557,103 +585,164 @@ func (st *state) extractBorrowFromSendInSyntax(snd *ast.SendStmt, syntax ast.Nod
 }
 
 func (st *state) borrowFromVal(v ssa.Value) (*types.Var, string, string) {
-	return st.borrowFromValSeen(v, map[ssa.Value]bool{})
+	if bs := st.borrowsFromVal(v); len(bs) > 0 {
+		return bs[0].vr, bs[0].name, bs[0].kindStr
+	}
+	return nil, "", ""
 }
 
-func (st *state) borrowFromValSeen(v ssa.Value, seen map[ssa.Value]bool) (*types.Var, string, string) {
-	// Each step goes to a value of this function not seen before (a call is answered from the
-	// parameter its callee hands back, not walked into), so the walk ends without a budget.
-	for v != nil && !seen[v] {
-		seen[v] = true
-		switch x := v.(type) {
-		case *ssa.Parameter:
-			if vr, ok := x.Object().(*types.Var); ok {
-				if kStr, isB := st.borrowKind(vr); isB {
-					return vr, vr.Name(), kStr
-				}
-			}
-			return nil, "", ""
-		case *ssa.Phi:
-			for _, e := range x.Edges {
-				if vr, name, kStr := st.borrowFromValSeen(e, seen); vr != nil {
-					return vr, name, kStr
-				}
-			}
-			return nil, "", ""
-		case *ssa.Alloc:
-			if mv := varAtPos(st.ix.MubVars, x.Pos()); mv != nil {
-				return mv, mv.Name(), `\mub`
-			}
-			if rv := varAtPos(st.ix.RobVars, x.Pos()); rv != nil {
-				return rv, rv.Name(), `\rob`
-			}
-			if refs := x.Referrers(); refs != nil {
-				for _, ref := range *refs {
-					if store, ok := ref.(*ssa.Store); ok && store.Addr == x {
-						if vr, name, kStr := st.borrowFromValSeen(store.Val, seen); vr != nil {
-							return vr, name, kStr
-						}
+// borrowsFromVal collects every stack-scoped borrow reachable through SSA value propagation from v,
+// including borrows stored into transient stack structs/tuples, captured by closures (recursively),
+// or bound into method values.
+func (st *state) borrowsFromVal(v ssa.Value) []capturedBorrow {
+	seen := map[ssa.Value]bool{}
+	seenVar := map[*types.Var]bool{}
+	var out []capturedBorrow
+	add := func(vr *types.Var, name, kindStr string) {
+		if vr == nil || seenVar[vr] {
+			return
+		}
+		seenVar[vr] = true
+		out = append(out, capturedBorrow{vr: vr, name: name, kindStr: kindStr})
+	}
+	var walk func(cur ssa.Value)
+	walk = func(cur ssa.Value) {
+		for cur != nil && !seen[cur] {
+			seen[cur] = true
+			switch x := cur.(type) {
+			case *ssa.Parameter:
+				if vr, ok := x.Object().(*types.Var); ok {
+					if kStr, isB := st.borrowKind(vr); isB {
+						add(vr, vr.Name(), kStr)
 					}
 				}
-			}
-			return nil, "", ""
-		case *ssa.Call:
-			if callee := x.Call.StaticCallee(); callee != nil {
-				if isCapBorrowHelper(callee) && len(x.Call.Args) > 0 {
-					kStr := `\rob`
-					if strings.Contains(callee.Name(), "Mut") || strings.Contains(callee.Name(), "Mub") {
-						kStr = `\mub`
-					}
-					if alloc, ok := x.Call.Args[0].(*ssa.Alloc); ok {
-						if mv := varAtPos(st.ix.MubVars, x.Pos()); mv != nil {
-							return mv, mv.Name(), kStr
-						}
-						if rv := varAtPos(st.ix.RobVars, x.Pos()); rv != nil {
-							return rv, rv.Name(), kStr
-						}
-						if alloc.Comment != "" {
-							dummyVar := types.NewVar(x.Pos(), st.pass.Pkg, alloc.Comment, x.Type())
-							return dummyVar, alloc.Comment, kStr
-						}
-					}
-				} else if len(callee.Blocks) > 0 {
-					for _, b := range callee.Blocks {
-						for _, ins := range b.Instrs {
-							if ret, ok := ins.(*ssa.Return); ok && len(ret.Results) == 1 {
-								if pi := paramRootIndex(ret.Results[0], callee); pi >= 0 && pi < len(x.Call.Args) {
-									if vr, name, kStr := st.borrowFromValSeen(x.Call.Args[pi], seen); vr != nil {
-										return vr, name, kStr
+				return
+			case *ssa.FreeVar:
+				if mv := varAtPos(st.ix.MubVars, x.Pos()); mv != nil {
+					add(mv, mv.Name(), `\mub`)
+				} else if rv := varAtPos(st.ix.RobVars, x.Pos()); rv != nil {
+					add(rv, rv.Name(), `\rob`)
+				}
+				return
+			case *ssa.Phi:
+				for _, e := range x.Edges {
+					walk(e)
+				}
+				return
+			case *ssa.MakeClosure:
+				for _, bnd := range x.Bindings {
+					walk(bnd)
+				}
+				return
+			case *ssa.Alloc:
+				if mv := varAtPos(st.ix.MubVars, x.Pos()); mv != nil {
+					add(mv, mv.Name(), `\mub`)
+					return
+				}
+				if rv := varAtPos(st.ix.RobVars, x.Pos()); rv != nil {
+					add(rv, rv.Name(), `\rob`)
+					return
+				}
+				if refs := x.Referrers(); refs != nil {
+					for _, ref := range *refs {
+						switch r := ref.(type) {
+						case *ssa.Store:
+							if r.Addr == x {
+								walk(r.Val)
+							}
+						case *ssa.FieldAddr:
+							if r.X == x {
+								if frefs := r.Referrers(); frefs != nil {
+									for _, fref := range *frefs {
+										if store, ok := fref.(*ssa.Store); ok && store.Addr == r {
+											walk(store.Val)
+										}
+									}
+								}
+							}
+						case *ssa.IndexAddr:
+							if r.X == x {
+								if irefs := r.Referrers(); irefs != nil {
+									for _, iref := range *irefs {
+										if store, ok := iref.(*ssa.Store); ok && store.Addr == r {
+											walk(store.Val)
+										}
 									}
 								}
 							}
 						}
 					}
 				}
+				return
+			case *ssa.Call:
+				if callee := x.Call.StaticCallee(); callee != nil {
+					if isCapBorrowHelper(callee) && len(x.Call.Args) > 0 {
+						kStr := `\rob`
+						if strings.Contains(callee.Name(), "Mut") || strings.Contains(callee.Name(), "Mub") {
+							kStr = `\mub`
+						}
+						if alloc, ok := x.Call.Args[0].(*ssa.Alloc); ok {
+							if mv := varAtPos(st.ix.MubVars, x.Pos()); mv != nil {
+								add(mv, mv.Name(), kStr)
+								return
+							}
+							if rv := varAtPos(st.ix.RobVars, x.Pos()); rv != nil {
+								add(rv, rv.Name(), kStr)
+								return
+							}
+							if alloc.Comment != "" {
+								dummyVar := types.NewVar(x.Pos(), st.pass.Pkg, alloc.Comment, x.Type())
+								add(dummyVar, alloc.Comment, kStr)
+								return
+							}
+						}
+					} else if len(callee.Blocks) > 0 {
+						for _, b := range callee.Blocks {
+							for _, ins := range b.Instrs {
+								if ret, ok := ins.(*ssa.Return); ok && len(ret.Results) == 1 {
+									if pi := paramRootIndex(ret.Results[0], callee); pi >= 0 && pi < len(x.Call.Args) {
+										walk(x.Call.Args[pi])
+									}
+								}
+							}
+						}
+					}
+				}
+				return
+			case *ssa.ChangeType:
+				cur = x.X
+			case *ssa.Convert:
+				cur = x.X
+			case *ssa.MakeInterface:
+				cur = x.X
+			case *ssa.ChangeInterface:
+				cur = x.X
+			case *ssa.FieldAddr:
+				cur = x.X
+			case *ssa.Field:
+				cur = x.X
+			case *ssa.IndexAddr:
+				cur = x.X
+			case *ssa.Index:
+				cur = x.X
+			case *ssa.Slice:
+				cur = x.X
+			case *ssa.UnOp:
+				if x.Op == token.MUL {
+					cur = x.X
+				} else {
+					cur = nil
+				}
+			default:
+				cur = nil
 			}
-			return nil, "", ""
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.Convert:
-			v = x.X
-		case *ssa.MakeInterface:
-			v = x.X
-		case *ssa.FieldAddr:
-			v = x.X
-		case *ssa.IndexAddr:
-			v = x.X
-		case *ssa.Slice:
-			v = x.X
-		case *ssa.UnOp:
-			if x.Op == token.MUL {
-				v = x.X
-			} else {
-				v = nil
-			}
-		default:
-			v = nil
 		}
 	}
-	return nil, "", ""
+	walk(v)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].vr.Pos() < out[j].vr.Pos()
+	})
+	return out
 }
 
 func (st *state) identifyBorrow(g *graph, t transfer) (*types.Var, string, string) {
@@ -961,7 +1050,7 @@ func (st *state) findBorrowsInLitInSyntax(fl *ast.FuncLit, outerSyntax ast.Node,
 }
 
 func (st *state) identifyCapturedBorrows(g *graph, goIns *ssa.Go) []capturedBorrow {
-	sp, ok := spawnOf(goIns)
+	sp, ok := st.spawnOf(goIns)
 	if !ok {
 		return nil
 	}
@@ -1067,7 +1156,7 @@ func rootIdent(e ast.Expr) *ast.Ident {
 		case *ast.UnaryExpr:
 			e = x.X
 		case *ast.SelectorExpr:
-			return x.Sel
+			e = x.X
 		default:
 			return nil
 		}

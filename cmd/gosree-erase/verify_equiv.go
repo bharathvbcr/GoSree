@@ -1429,8 +1429,56 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
+		normalizeBranchTargetPC(fields)
 		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func isBranchOrCallMnemonic(mn string) bool {
+	if mn == "CALL" || mn == "JMP" || mn == "B" || mn == "BL" {
+		return true
+	}
+	return strings.HasPrefix(mn, "J") || strings.HasPrefix(mn, "B.") ||
+		mn == "BEQ" || mn == "BNE" || mn == "BLT" || mn == "BLE" || mn == "BGT" || mn == "BGE" ||
+		mn == "CBZ" || mn == "CBNZ" || mn == "TBZ" || mn == "TBNZ"
+}
+
+// normalizeBranchTargetPC rewrites archive-absolute hex branch/call target
+// operands (emitted by Go 1.27+ `go tool objdump` on `.a` archives) to
+// instruction-relative `pc+0x...` / `pc-0x...` offsets so functions compiled at
+// different archive offsets compare identically while still detecting any real
+// control-flow or instruction-length drift.
+func normalizeBranchTargetPC(fields []string) {
+	if len(fields) < 5 || !isBranchOrCallMnemonic(fields[3]) {
+		return
+	}
+	pc, err := strconv.ParseUint(fields[1], 0, 64)
+	if err != nil {
+		return
+	}
+	for i := 4; i < len(fields); i++ {
+		tok := fields[i]
+		if strings.HasPrefix(tok, "[") {
+			break
+		}
+		trailing := ""
+		if strings.HasSuffix(tok, ",") {
+			trailing = ","
+			tok = strings.TrimSuffix(tok, ",")
+		}
+		if !strings.HasPrefix(tok, "0x") {
+			continue
+		}
+		target, err := strconv.ParseUint(tok, 0, 64)
+		if err != nil {
+			continue
+		}
+		if target >= pc {
+			fields[i] = fmt.Sprintf("pc+0x%x%s", target-pc, trailing)
+		} else {
+			fields[i] = fmt.Sprintf("pc-0x%x%s", pc-target, trailing)
+		}
+	}
 }

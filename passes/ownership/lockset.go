@@ -788,6 +788,29 @@ func (st *state) holdsPaths(fn *ssa.Function, recv ssa.Value) []guardPath {
 	return out
 }
 
+// ifaceHoldsPath resolves a symbolic //gosree:holds mutex name on an interface invoke to a
+// guardPath in the caller, if it refers to a package global mutex or a field on a locally-boxed
+// concrete receiver. Otherwise it returns a zero guardPath (never held).
+func (st *state) ifaceHoldsPath(method *types.Func, recv ssa.Value, muName string) guardPath {
+	if method != nil && method.Pkg() == st.pass.Pkg {
+		if g, ok := st.ssa.Pkg.Members[muName].(*ssa.Global); ok {
+			return guardPath{root: g}
+		}
+	}
+	if mi, ok := recv.(*ssa.MakeInterface); ok {
+		if s, ok := derefStruct(mi.X.Type()); ok {
+			if bp, ok := pathOf(mi.X); ok {
+				for k := range s.NumFields() {
+					if s.Field(k).Name() == muName {
+						return guardPath{bp.root, bp.steps + "." + strconv.Itoa(k)}
+					}
+				}
+			}
+		}
+	}
+	return guardPath{}
+}
+
 // holdsEntry is the lockset of fn's //gosree:holds mutexes.
 func (st *state) holdsEntry(fn *ssa.Function) lockset {
 	var recv ssa.Value
@@ -1701,7 +1724,60 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 			}
 		}
 		// //gosree:holds helpers need their mutex held at the call.
-		if ci, ok := ins.(ssa.CallInstruction); ok && !ci.Common().IsInvoke() {
+		if ci, ok := ins.(ssa.CallInstruction); ok && ci.Common().IsInvoke() {
+			cc := ci.Common()
+			if holdsNames := st.holdsNamesOf(cc.Method); len(holdsNames) > 0 {
+				for _, muName := range holdsNames {
+					p := st.ifaceHoldsPath(cc.Method, cc.Value, muName)
+					isHeld := false
+					switch ins.(type) {
+					case *ssa.Call:
+						isHeld = p.root != nil && before[ins][p] >= lockWrite
+					case *ssa.Go:
+						isHeld = false
+					case *ssa.Defer:
+						if p.root != nil {
+							isHeld = true
+							hasRet := false
+							seenThisDefer := false
+							simSet := lockset{p: lockWrite}
+							for _, b := range fn.Blocks {
+								for _, bi := range b.Instrs {
+									if bi == ins {
+										seenThisDefer = true
+										continue
+									}
+									if seenThisDefer {
+										if d2, ok := bi.(*ssa.Defer); ok {
+											st.callStep(gs, simSet, d2, d2.Common(), false)
+											if simSet[p] < lockWrite {
+												isHeld = false
+											}
+										}
+									}
+									if _, isRet := bi.(*ssa.Return); isRet {
+										if _, reach := before[bi]; reach {
+											hasRet = true
+											if before[bi][p] < lockWrite {
+												isHeld = false
+											}
+										}
+									}
+								}
+							}
+							if !hasRet {
+								isHeld = false
+							}
+						}
+					}
+					if !isHeld {
+						st.report(ci.Pos(), GuardViolation, fmt.Sprintf(
+							"%s requires %s to be held (//gosree:holds %s), but it is not held here",
+							cc.Method.Name(), muName, muName))
+					}
+				}
+			}
+		} else if ci, ok := ins.(ssa.CallInstruction); ok && !ci.Common().IsInvoke() {
 			cc := ci.Common()
 			if callee := cc.StaticCallee(); callee != nil && st.holdsOf(callee) != nil {
 				var recv ssa.Value
@@ -1900,7 +1976,7 @@ func (st *state) checkLeaves(ins ssa.Instruction) {
 			leaves(a, "passed to a goroutine")
 		}
 	case *ssa.Call:
-		if sp, ok := spawnOf(x); ok && sp.via != "" {
+		if sp, ok := st.spawnOf(x); ok && sp.via != "" {
 			leaves(sp.fn, "passed to "+sp.via+", which runs it on another goroutine")
 		}
 		callee := x.Call.StaticCallee()

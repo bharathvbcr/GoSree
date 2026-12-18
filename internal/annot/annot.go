@@ -84,6 +84,8 @@ type Index struct {
 	used map[int]bool
 	// IsoVars holds the parameters named by //gosree:iso.
 	IsoVars map[*types.Var]bool
+	// SpawnsVars holds the parameters named by //gosree:spawns.
+	SpawnsVars map[*types.Var]bool
 	// ImmTypes holds the types annotated //gosree:imm. They are candidates: the ownership pass decides
 	// whether each one actually satisfies the imm rules.
 	ImmTypes map[*types.TypeName]token.Pos
@@ -92,6 +94,8 @@ type Index struct {
 	Guarded map[*types.Var]*types.Var
 	// Holds maps a function annotated //gosree:holds to the mutexes its callers must hold.
 	Holds map[*types.Func][]*types.Var
+	// IfaceHolds maps an interface method annotated //gosree:holds to the mutex names its callers must hold.
+	IfaceHolds map[*types.Func][]string
 	// MubVars holds parameters and local variables marked as mutable borrows.
 	MubVars map[*types.Var]bool
 	// RobVars holds parameters and local variables marked as read-only borrows.
@@ -122,6 +126,11 @@ func (ix *Index) IsRob(v *types.Var) bool {
 // IsIso reports whether v is marked as an isolated (owned) parameter.
 func (ix *Index) IsIso(v *types.Var) bool {
 	return v != nil && ix.IsoVars != nil && (ix.IsoVars[v] || ix.IsoVars[v.Origin()])
+}
+
+// IsSpawns reports whether v is marked as a spawning callback parameter.
+func (ix *Index) IsSpawns(v *types.Var) bool {
+	return v != nil && ix.SpawnsVars != nil && (ix.SpawnsVars[v] || ix.SpawnsVars[v.Origin()])
 }
 
 // BorrowAt returns the BorrowKind at pos, or BorrowNone if none.
@@ -208,13 +217,15 @@ var Analyzer = &analysis.Analyzer{
 
 func run(pass *analysis.Pass) (any, error) {
 	ix := &Index{
-		IsoVars:  map[*types.Var]bool{},
-		ImmTypes: map[*types.TypeName]token.Pos{},
-		Guarded:  map[*types.Var]*types.Var{},
-		Holds:    map[*types.Func][]*types.Var{},
-		MubVars:  map[*types.Var]bool{},
-		RobVars:  map[*types.Var]bool{},
-		Borrows:  map[token.Pos]BorrowKind{},
+		IsoVars:    map[*types.Var]bool{},
+		SpawnsVars: map[*types.Var]bool{},
+		ImmTypes:   map[*types.TypeName]token.Pos{},
+		Guarded:    map[*types.Var]*types.Var{},
+		Holds:      map[*types.Func][]*types.Var{},
+		IfaceHolds: map[*types.Func][]string{},
+		MubVars:    map[*types.Var]bool{},
+		RobVars:    map[*types.Var]bool{},
+		Borrows:    map[token.Pos]BorrowKind{},
 	}
 	a := &applier{
 		pass:   pass,
@@ -242,7 +253,7 @@ func run(pass *analysis.Pass) (any, error) {
 			scanCapMarkers(pass, ix, file)
 			continue
 		}
-		starts, ends, structOf := lineStarts(pass.Fset, file)
+		starts, ends, structOf, ifaceOf := lineStarts(pass.Fset, file)
 		inField := fieldListsOf(file, dirs)
 		for _, cg := range file.Comments {
 			for _, c := range cg.List {
@@ -256,7 +267,7 @@ func run(pass *analysis.Pass) (any, error) {
 					continue
 				}
 				target, inline := attach(pass.Fset, cg, c, starts, ends)
-				a.apply(cg, lead, verb, args, target, inline, structOf)
+				a.apply(cg, lead, verb, args, target, inline, structOf, ifaceOf)
 			}
 		}
 		scanCapMarkers(pass, ix, file)
@@ -315,20 +326,42 @@ func visibleReason(s string) bool {
 
 // apply applies one directive outside a field list. A directive that is reported as malformed has no
 // effect at all: every check below runs before the Index changes.
-func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target ast.Node, inline bool, structOf map[*ast.Field]*ast.StructType) {
+func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target ast.Node, inline bool, structOf map[*ast.Field]*ast.StructType, ifaceOf map[*ast.Field]*ast.InterfaceType) {
 	pass, ix := a.pass, a.ix
 	switch verb {
 	case "unsafe":
 		a.applyHatch(cg, lead, verb, args, target, inline)
 	case "iso":
-		fd, ok := target.(*ast.FuncDecl)
-		if !ok {
-			a.malformed("%s%s must be in a function's doc comment", lead, verb)
+		if fd, ok := target.(*ast.FuncDecl); ok {
+			if vars, ok := a.paramVars(lead, verb, args, fd); ok {
+				a.applyParamCaps(lead, verb, vars)
+			}
 			return
 		}
-		if vars, ok := a.paramVars(lead, verb, args, fd); ok {
-			a.applyParamCaps(lead, verb, vars)
+		if f, ok := target.(*ast.Field); ok && ifaceOf[f] != nil {
+			if vars, ok := a.ifaceMethodParamVars(lead, verb, args, f); ok {
+				a.applyParamCaps(lead, verb, vars)
+			}
+			return
 		}
+		a.malformed("%s%s must be in a function's doc comment", lead, verb)
+	case "spawns":
+		if fd, ok := target.(*ast.FuncDecl); ok {
+			if vars, ok := a.spawnsParamVars(lead, verb, args, fd.Name.Name, []*ast.FieldList{fd.Recv, fd.Type.Params}, nil); ok {
+				a.applySpawnsVars(lead, verb, vars)
+			}
+			return
+		}
+		if f, ok := target.(*ast.Field); ok && ifaceOf[f] != nil {
+			if ft, ok := f.Type.(*ast.FuncType); ok && len(f.Names) == 1 {
+				fn, _ := pass.TypesInfo.Defs[f.Names[0]].(*types.Func)
+				if vars, ok := a.spawnsParamVars(lead, verb, args, f.Names[0].Name, []*ast.FieldList{ft.Params}, fn); ok {
+					a.applySpawnsVars(lead, verb, vars)
+				}
+				return
+			}
+		}
+		a.malformed("%s%s must be in a function's or interface method's doc comment", lead, verb)
 	case "imm":
 		ts := typeSpec(target)
 		if ts == nil {
@@ -351,7 +384,7 @@ func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target as
 	case "guarded_by":
 		applyGuardedBy(pass, ix, target, args, structOf, a.malformed)
 	case "holds":
-		applyHolds(pass, ix, target, args, a.malformed)
+		applyHolds(pass, ix, target, args, ifaceOf, a.malformed)
 	case "mub", "mut":
 		a.applyBorrow(lead, verb, args, target, BorrowMut)
 	case "rob", "ref":
@@ -408,6 +441,82 @@ func (a *applier) paramVars(lead, verb, args string, fd *ast.FuncDecl) ([]*types
 		vars = append(vars, v)
 	}
 	return vars, true
+}
+
+// ifaceMethodParamVars resolves a doc-comment directive's parameter names on an interface method field.
+func (a *applier) ifaceMethodParamVars(lead, verb, args string, f *ast.Field) ([]*types.Var, bool) {
+	ft, ok := f.Type.(*ast.FuncType)
+	if !ok || len(f.Names) != 1 {
+		a.malformed("%s%s must be on an interface method", lead, verb)
+		return nil, false
+	}
+	names := splitNames(args)
+	if len(names) == 0 {
+		a.malformed("%s%s needs at least one parameter name", lead, verb)
+		return nil, false
+	}
+	vars := make([]*types.Var, 0, len(names))
+	for _, name := range names {
+		v := paramVarInLists(a.pass, []*ast.FieldList{ft.Params}, name)
+		if v == nil {
+			a.malformed("%s%s names %q, which is not a parameter of %s", lead, verb, name, f.Names[0].Name)
+			return nil, false
+		}
+		vars = append(vars, v)
+	}
+	return vars, true
+}
+
+// spawnsParamVars resolves parameter names for //gosree:spawns on a function or interface method.
+// If args is empty and there is exactly one func-typed parameter, it selects that parameter
+// (supporting unnamed interface method parameters like Go(func())).
+func (a *applier) spawnsParamVars(lead, verb, args, fnName string, lists []*ast.FieldList, ifaceFn *types.Func) ([]*types.Var, bool) {
+	names := splitNames(args)
+	if len(names) == 0 {
+		if ifaceFn != nil {
+			params := ifaceFn.Signature().Params()
+			var funcVars []*types.Var
+			for i := range params.Len() {
+				p := params.At(i)
+				if _, isSig := p.Type().Underlying().(*types.Signature); isSig {
+					funcVars = append(funcVars, p)
+				}
+			}
+			if len(funcVars) == 1 {
+				return funcVars, true
+			}
+		}
+		a.malformed("%s%s needs at least one parameter name", lead, verb)
+		return nil, false
+	}
+	vars := make([]*types.Var, 0, len(names))
+	for _, name := range names {
+		v := paramVarInLists(a.pass, lists, name)
+		if v == nil {
+			a.malformed("%s%s names %q, which is not a parameter of %s", lead, verb, name, fnName)
+			return nil, false
+		}
+		vars = append(vars, v)
+	}
+	return vars, true
+}
+
+func (a *applier) applySpawnsVars(lead, verb string, vars []*types.Var) {
+	seen := map[*types.Var]bool{}
+	for _, v := range vars {
+		if seen[v] {
+			a.malformed("%s%s names %q twice", lead, verb, v.Name())
+			return
+		}
+		seen[v] = true
+		if a.ix.SpawnsVars[v] {
+			a.malformed("%s%s names %q, which an earlier directive already annotates the same way", lead, verb, v.Name())
+			return
+		}
+	}
+	for _, v := range vars {
+		a.ix.SpawnsVars[v] = true
+	}
 }
 
 // capability names what an iso, borrow or no directive gives a variable.
@@ -588,7 +697,10 @@ func (a *applier) applyBorrow(lead, verb, args string, target ast.Node, kind Bor
 }
 
 func paramVar(pass *analysis.Pass, fd *ast.FuncDecl, name string) *types.Var {
-	lists := []*ast.FieldList{fd.Recv, fd.Type.Params}
+	return paramVarInLists(pass, []*ast.FieldList{fd.Recv, fd.Type.Params}, name)
+}
+
+func paramVarInLists(pass *analysis.Pass, lists []*ast.FieldList, name string) *types.Var {
 	for _, fl := range lists {
 		if fl == nil {
 			continue
@@ -618,12 +730,13 @@ func typeSpec(n ast.Node) *ast.TypeSpec {
 	return nil
 }
 
-// lineStarts maps each line to the outermost statement, declaration, spec or struct field that starts
-// on it (and ends on it, for multi-line statements), and records the struct each field belongs to.
-func lineStarts(fset *token.FileSet, file *ast.File) (map[int]ast.Node, map[int]ast.Node, map[*ast.Field]*ast.StructType) {
+// lineStarts maps each line to the outermost statement, declaration, spec or struct/interface field that starts
+// on it (and ends on it, for multi-line statements), and records the struct or interface each field belongs to.
+func lineStarts(fset *token.FileSet, file *ast.File) (map[int]ast.Node, map[int]ast.Node, map[*ast.Field]*ast.StructType, map[*ast.Field]*ast.InterfaceType) {
 	starts := map[int]ast.Node{}
 	ends := map[int]ast.Node{}
 	structOf := map[*ast.Field]*ast.StructType{}
+	ifaceOf := map[*ast.Field]*ast.InterfaceType{}
 	mark := func(n ast.Node) {
 		line := physLine(fset, n.Pos())
 		if _, seen := starts[line]; !seen {
@@ -652,10 +765,18 @@ func lineStarts(fset *token.FileSet, file *ast.File) (map[int]ast.Node, map[int]
 				mark(f)
 				markEnd(f)
 			}
+		case *ast.InterfaceType:
+			if n.Methods != nil {
+				for _, f := range n.Methods.List {
+					ifaceOf[f] = n
+					mark(f)
+					markEnd(f)
+				}
+			}
 		}
 		return true
 	})
-	return starts, ends, structOf
+	return starts, ends, structOf, ifaceOf
 }
 
 // attach finds the node a directive applies to: a node starting or ending on the same line (inline is

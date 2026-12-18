@@ -568,7 +568,7 @@ func freeVarWritten(fv *ssa.FreeVar) bool {
 // started directly by a go statement or by a one-shot callback spawner (time.AfterFunc,
 // WaitGroup.Go). Such a closure owns what it captured: the parent's transfer check proves the parent
 // no longer touches it. A handler is never one: its invocations run concurrently with each other.
-func closureIsGoroutineBody(fn *ssa.Function) bool {
+func (st *state) closureIsGoroutineBody(fn *ssa.Function) bool {
 	parent := fn.Parent()
 	if parent == nil || len(fn.FreeVars) == 0 {
 		return false
@@ -585,7 +585,7 @@ func closureIsGoroutineBody(fn *ssa.Function) bool {
 				if _, dbg := r.(*ssa.DebugRef); dbg {
 					continue
 				}
-				sp, ok := spawnOf(r)
+				sp, ok := st.spawnOf(r)
 				if !ok || sp.fn != mc || sp.repeated || usedAsArg(r, mc, sp.arg) {
 					return false
 				}
