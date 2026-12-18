@@ -43,12 +43,25 @@ type FuncFact struct {
 	// pointer type *T implementing error has any reachable return path that can
 	// yield nil.
 	MayReturnNilConcrete bool
+	// MayReturnTypedNilAny reports whether a function returning a non-error
+	// interface (such as `any`) has a return path that can yield a boxed concrete
+	// pointer *T implementing error whose pointer may be nil.
+	MayReturnTypedNilAny bool
+	// TypedNilAnyType is the display type string of the boxed concrete error
+	// pointer when MayReturnTypedNilAny is true.
+	TypedNilAnyType string
 }
 
 // AFact marks FuncFact as a go/analysis fact.
 func (*FuncFact) AFact() {}
 
 func (f *FuncFact) String() string {
+	if f.MayReturnTypedNilAny {
+		if f.TypedNilAnyType != "" {
+			return "may_return_typed_nil_any(" + f.TypedNilAnyType + ")"
+		}
+		return "may_return_typed_nil_any"
+	}
 	if f.MayReturnNilConcrete {
 		return "may_return_nil_concrete_err"
 	}
@@ -125,14 +138,20 @@ func run(pass *analysis.Pass) (any, error) {
 		return nil, fmt.Errorf("safeerr solver failed on package %s: %w", pass.Pkg.Path(), err)
 	}
 
-	// Export cross-package FuncFacts for exported concrete-error-pointer functions so
-	// downstream packages distinguish proven-non-nil from may-return-nil and from
-	// unanalyzed external stubs.
+	// Export cross-package FuncFacts for exported concrete-error-pointer functions
+	// and functions returning a boxed possibly-nil concrete error pointer as `any`.
 	for idx, fn := range funcs {
-		if idx < len(res.MayReturnNil) && fn.Synthetic == "" && sigReturnsConcreteErrPtr(fn.Signature) {
-			if obj := fn.Object(); obj != nil && obj.Pkg() == pass.Pkg && obj.Exported() {
-				pass.ExportObjectFact(obj, &FuncFact{MayReturnNilConcrete: res.MayReturnNil[idx]})
-			}
+		if fn.Synthetic != "" {
+			continue
+		}
+		obj := fn.Object()
+		if obj == nil || obj.Pkg() != pass.Pkg || !obj.Exported() {
+			continue
+		}
+		if idx < len(res.MayReturnNil) && sigReturnsConcreteErrPtr(fn.Signature) {
+			pass.ExportObjectFact(obj, &FuncFact{MayReturnNilConcrete: res.MayReturnNil[idx]})
+		} else if ty, ok := b.typedNilAny[fn]; ok && sigReturnsNonErrInterface(fn.Signature) {
+			pass.ExportObjectFact(obj, &FuncFact{MayReturnTypedNilAny: true, TypedNilAnyType: ty})
 		}
 	}
 
