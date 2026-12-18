@@ -459,3 +459,38 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizeFuncRelativeTargetsAndGenericHeaders(t *testing.T) {
+	// Archive-relative PC targets on branches and calls normalize to identical
+	// function-relative offsets when the function moves to a different base address.
+	orig := strings.Join(normalizeFuncRelativeTargets([]string{"JBE", "0x3c9d"}, 0x3c40), " ")
+	erased := strings.Join(normalizeFuncRelativeTargets([]string{"JBE", "0x2fd2"}, 0x2f75), " ")
+	if orig != "JBE +0x5d" || orig != erased {
+		t.Fatalf("branch normalization mismatch: orig=%q erased=%q", orig, erased)
+	}
+
+	origCall := strings.Join(normalizeFuncRelativeTargets([]string{"CALL", "0x3c59", "[1:5]R_CALL:fmt.Fprintf"}, 0x3c40), " ")
+	erasedCall := strings.Join(normalizeFuncRelativeTargets([]string{"CALL", "0x2f8e", "[1:5]R_CALL:fmt.Fprintf"}, 0x2f75), " ")
+	if origCall != "CALL +0x19 [1:5]R_CALL:fmt.Fprintf" || origCall != erasedCall {
+		t.Fatalf("call normalization mismatch: orig=%q erased=%q", origCall, erasedCall)
+	}
+
+	// Differing branch targets still produce distinct offsets (soundness preserved).
+	drifted := strings.Join(normalizeFuncRelativeTargets([]string{"JBE", "0x2fd4"}, 0x2f75), " ")
+	if drifted == orig {
+		t.Fatalf("drifted branch target must not match orig: %q", drifted)
+	}
+
+	// Immediate constants and memory displacements are untouched.
+	imm := strings.Join(normalizeFuncRelativeTargets([]string{"MOVL", "$0x10,", "AX"}, 0x1000), " ")
+	if imm != "MOVL $0x10, AX" {
+		t.Fatalf("immediate operand altered: %q", imm)
+	}
+
+	// Generic method TEXT headers with spaces inside type parameters match cleanly.
+	header := "TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go"
+	m := anyTextHeaderRe.FindStringSubmatch(header)
+	if m == nil || m[1] != "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap" {
+		t.Fatalf("generic TEXT header did not match: %v", m)
+	}
+}

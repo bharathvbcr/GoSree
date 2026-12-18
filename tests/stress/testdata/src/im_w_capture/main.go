@@ -27,7 +27,7 @@ func main() {
 		_ = s
 	}()
 	for i := 0; i < 1000; i++ {
-		c = Config{port: i} // MISS(SAFE005): c is captured by the running goroutine; reassigning it writes imm memory it reads
+		c = Config{port: i} // HIT(SAFE005)
 	}
 	wg.Wait()
 }

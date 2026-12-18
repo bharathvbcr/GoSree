@@ -32,7 +32,7 @@ func main() {
 		_ = s
 	}()
 	for i := 0; i < 1000; i++ {
-		h.err.(*counter).n++ // MISS(SAFE005): writes memory reachable from a shared imm value through its error field
+		h.err.(*counter).n++ // HIT(SAFE005)
 	}
 	wg.Wait()
 }

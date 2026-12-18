@@ -33,6 +33,21 @@ import (
 // joins returns the parent instructions that end the moves made at t, or nil when t is not a spawn
 // site or the goroutine cannot hand anything back.
 func (st *state) joins(g *graph, t transfer) map[ssa.Instruction]bool {
+	if c, ok := t.instr.(*ssa.Call); ok {
+		if fn := c.Common().StaticCallee(); fn != nil {
+			if obj, ok := fn.Object().(*types.Func); ok && obj.FullName() == "(*os/exec.Cmd).Start" && len(c.Call.Args) > 0 {
+				ws := waitCalls(g.fn, c.Call.Args[0], "(*os/exec.Cmd).Wait")
+				if len(ws) == 0 {
+					return nil
+				}
+				out := make(map[ssa.Instruction]bool, len(ws))
+				for _, w := range ws {
+					out[w] = true
+				}
+				return out
+			}
+		}
+	}
 	sp, ok := spawnOf(t.instr)
 	if !ok {
 		return nil
@@ -116,8 +131,18 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 	}
 	if recv := sp.receiver(); recv != nil {
 		// Every access of F happens before F returns, so no release check is needed.
-		for _, w := range waitCalls(g.fn, recv, sp.wait) {
-			join(w)
+		// For sync.WaitGroup, validate the receiver through syncObject so stray Done or
+		// unbalanced Add calls disqualify Wait as a join.
+		if isWaitGroupPtr(recv.Type()) {
+			if so := syncObject(g.fn, recv); so != nil {
+				for _, w := range so.acquires {
+					join(w)
+				}
+			}
+		} else {
+			for _, w := range waitCalls(g.fn, recv, sp.wait) {
+				join(w)
+			}
 		}
 	}
 	if soleSpawn(mc, true) == nil {
@@ -449,9 +474,11 @@ func (so *syncObj) call(fn *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommo
 		if inParent && !deferred {
 			so.acquires = append(so.acquires, ins)
 		}
+	case "(*sync.WaitGroup).Go":
+		if !inParent || deferred {
+			return false
+		}
 	default:
-		// Includes (*sync.WaitGroup).Go: a WaitGroup that also starts callbacks is not a captured
-		// sync object here. Those callbacks join through their own Wait rule (computeJoins).
 		return false
 	}
 	return true

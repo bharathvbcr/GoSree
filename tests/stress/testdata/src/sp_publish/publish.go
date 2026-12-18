@@ -20,7 +20,7 @@ func register() {
 	regMu.Lock()
 	registry["a"] = j
 	regMu.Unlock()
-	j.ID = 1 // MISS(SAFE003): the map is guarded, the job in it is not; after Unlock the publisher writes j while bumpRegistered writes it under the lock
+	j.ID = 1 // HIT(SAFE003)
 }
 
 func bumpRegistered() {

@@ -58,12 +58,12 @@ func (st *state) validateImm() {
 	}
 }
 
-func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type, cls *kinds.Classifier, seen map[types.Type]bool) string {
+func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type, embedded bool, cls *kinds.Classifier, seen map[types.Type]bool) string {
 	cur := types.Unalias(curType)
 	if seen[cur] {
 		return ""
 	}
-	if _, isNamed := cur.(*types.Named); isNamed && cur != rootNamed {
+	if _, isNamed := cur.(*types.Named); isNamed && cur != rootNamed && !embedded {
 		return ""
 	}
 	seen[cur] = true
@@ -72,11 +72,11 @@ func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type
 		if !cls.Shareable(u.Elem()) {
 			return fmt.Sprintf("field %s has type %s", fieldPath, fieldType)
 		}
-		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, cls, seen); prob != "" {
+		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, false, cls, seen); prob != "" {
 			return prob
 		}
 	case *types.Array:
-		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, cls, seen); prob != "" {
+		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, false, cls, seen); prob != "" {
 			return prob
 		}
 	case *types.Struct:
@@ -85,7 +85,7 @@ func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type
 			if sf.Exported() {
 				return fmt.Sprintf("field %s is exported, so other packages could write it", subPath)
 			}
-			if prob := immNestedProblem(subPath, sf.Type(), sf.Type(), rootNamed, cls, seen); prob != "" {
+			if prob := immNestedProblem(subPath, sf.Type(), sf.Type(), rootNamed, sf.Embedded(), cls, seen); prob != "" {
 				return prob
 			}
 		}
@@ -108,7 +108,7 @@ func immShapeProblem(tn *types.TypeName, cls *kinds.Classifier, guarded map[*typ
 		if guarded[f.Origin()] != nil {
 			continue
 		}
-		if prob := immNestedProblem(f.Name(), f.Type(), f.Type(), tn.Type(), cls, map[types.Type]bool{}); prob != "" {
+		if prob := immNestedProblem(f.Name(), f.Type(), f.Type(), tn.Type(), f.Embedded(), cls, map[types.Type]bool{}); prob != "" {
 			return prob
 		}
 		if !cls.Shareable(f.Type()) {
@@ -421,6 +421,18 @@ func (st *state) traceImmAddr(v ssa.Value, seen map[ssa.Value]bool) (types.Type,
 			x = a.X
 		case *ssa.Convert:
 			x = a.X
+		case *ssa.TypeAssert:
+			if !firstPos.IsValid() {
+				firstPos = a.Pos()
+			}
+			x = a.X
+		case *ssa.ChangeInterface:
+			if !firstPos.IsValid() {
+				firstPos = a.Pos()
+			}
+			x = a.X
+		case *ssa.Extract:
+			x = a.Tuple
 		case *ssa.Call:
 			if callee := a.Call.StaticCallee(); callee != nil && len(callee.Blocks) > 0 {
 				for _, r := range st.immReturns(callee) {
@@ -461,17 +473,21 @@ func (st *state) traceImmAddr(v ssa.Value, seen map[ssa.Value]bool) (types.Type,
 			}
 			return immType, x, firstPos
 		case *ssa.UnOp:
-			if a.Op == token.MUL && a.X != nil && a.X.Referrers() != nil {
-				for _, ref := range *a.X.Referrers() {
-					if store, ok := ref.(*ssa.Store); ok && store.Addr == a.X {
-						if it, root, fp := st.traceImmAddr(store.Val, seen); it != nil {
-							if !firstPos.IsValid() {
-								firstPos = fp
+			if a.Op == token.MUL && a.X != nil {
+				if a.X.Referrers() != nil {
+					for _, ref := range *a.X.Referrers() {
+						if store, ok := ref.(*ssa.Store); ok && store.Addr == a.X {
+							if it, root, fp := st.traceImmAddr(store.Val, seen); it != nil {
+								if !firstPos.IsValid() {
+									firstPos = fp
+								}
+								return it, root, firstPos
 							}
-							return it, root, firstPos
 						}
 					}
 				}
+				x = a.X
+				continue
 			}
 			return immType, x, firstPos
 		default:
@@ -564,11 +580,16 @@ func (st *state) checkImmDerivedCalls(fa *ssa.FieldAddr, immType types.Type, val
 
 func (st *state) checkImmStore(s *ssa.Store) {
 	// Direct store into a variable of imm type (or a struct/array containing an imm value):
-	// reassigning a local variable is allowed; storing through any other pointer is a write to shared immutable memory.
+	// reassigning a local variable is allowed unless a pointer into it has already escaped;
+	// storing through any other pointer is a write to shared immutable memory.
 	if pt := pointee(s.Addr.Type()); pt != nil {
 		if t := st.immInValueType(pt); t != nil {
 			if a, ok := s.Addr.(*ssa.Alloc); ok {
-				if a.Comment != "complit" || st.inComplit(a, s.Pos()) {
+				if a.Comment == "complit" {
+					if st.inComplit(a, s.Pos()) {
+						return
+					}
+				} else if !allocSubPtrEscapesBefore(a, s) {
 					return
 				}
 			}
@@ -592,6 +613,29 @@ func (st *state) checkImmStore(s *ssa.Store) {
 	st.report(pos, Imm, fmt.Sprintf("write to a field of %s, which is %s; imm values are only written by their composite literal", typeName(immType), prefix))
 }
 
+func allocSubPtrEscapesBefore(a *ssa.Alloc, s *ssa.Store) bool {
+	if a.Referrers() == nil {
+		return false
+	}
+	for _, r := range *a.Referrers() {
+		switch r := r.(type) {
+		case *ssa.IndexAddr:
+			if !onlyReads(r) && reachableAfter(r)(s) {
+				return true
+			}
+		case *ssa.FieldAddr:
+			if !onlyReads(r) && reachableAfter(r)(s) {
+				return true
+			}
+		case *ssa.Slice:
+			if reachableAfter(r)(s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (st *state) checkImmAddr(a *ssa.Alloc) {
 	if a.Comment == "complit" {
 		return
@@ -600,27 +644,51 @@ func (st *state) checkImmAddr(a *ssa.Alloc) {
 	if t == nil || !st.isImmNamed(t) {
 		return
 	}
+	var closures []*ssa.MakeClosure
+	var stores []*ssa.Store
+	reportedAddr := false
 	for _, r := range *a.Referrers() {
 		switch r := r.(type) {
 		case *ssa.Store:
 			if r.Addr == a {
+				stores = append(stores, r)
 				continue
 			}
 		case *ssa.UnOp:
 			if r.Op == token.MUL {
 				continue
 			}
-		case *ssa.DebugRef, *ssa.MakeClosure:
+		case *ssa.DebugRef:
+			continue
+		case *ssa.MakeClosure:
+			closures = append(closures, r)
 			continue
 		case *ssa.FieldAddr:
 			if onlyReads(r) {
 				continue
 			}
 		}
+		if !reportedAddr {
+			prefix := annot.Prefix + "imm"
+			st.report(posOf(r, r), Imm, fmt.Sprintf("taking the address of %s, a variable of %s type %s, exposes it to reassignment; construct shared imm values with &%s{...}",
+				describe(a), prefix, typeName(t), typeName(t)))
+			reportedAddr = true
+		}
+	}
+	if len(closures) > 0 && len(stores) > 0 {
+		reportedStore := map[*ssa.Store]bool{}
 		prefix := annot.Prefix + "imm"
-		st.report(posOf(r, r), Imm, fmt.Sprintf("taking the address of %s, a variable of %s type %s, exposes it to reassignment; construct shared imm values with &%s{...}",
-			describe(a), prefix, typeName(t), typeName(t)))
-		return
+		for _, mc := range closures {
+			after := reachableAfter(mc)
+			for _, s := range stores {
+				if reportedStore[s] || !after(s) {
+					continue
+				}
+				reportedStore[s] = true
+				st.report(s.Pos(), Imm, fmt.Sprintf("reassigning %s, a captured variable of %s type %s, writes immutable memory shared with a closure",
+					describe(a), prefix, typeName(t)))
+			}
+		}
 	}
 }
 
@@ -777,6 +845,10 @@ func onlyReads(v ssa.Value) bool {
 				return false
 			}
 		case *ssa.FieldAddr:
+			if !onlyReads(r) {
+				return false
+			}
+		case *ssa.IndexAddr:
 			if !onlyReads(r) {
 				return false
 			}

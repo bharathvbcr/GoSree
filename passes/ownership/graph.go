@@ -84,6 +84,9 @@ type transfer struct {
 	// closure that captured the variable publishes it (transferHeld). The variable and its
 	// value are one region, so the checks read v's as for any transfer.
 	held bool
+	// syncJoin: the transferring call synchronously waits for concurrent work to finish before
+	// returning (e.g. (*os/exec.Cmd).Run), so uses after the call are safe.
+	syncJoin bool
 }
 
 type graph struct {
@@ -196,6 +199,12 @@ func (g *graph) val(v ssa.Value) *node {
 		// An interface value is tracked when the value boxed in it is, whatever the interface: a
 		// pointer boxed as an error is still that pointer, though error itself counts as shareable.
 		if !g.st.cls.Shareable(v.Type()) || !g.st.cls.Shareable(v.X.Type()) {
+			n = g.newNode()
+		}
+	case *ssa.ChangeType:
+		// A conversion from a non-shareable value (e.g. a func() closure capturing mutable state)
+		// to a shareable override type like context.CancelFunc is still that underlying value.
+		if !g.st.cls.Shareable(v.Type()) || (!g.st.cls.Shareable(v.X.Type()) && g.val(v.X) != nil) {
 			n = g.newNode()
 		}
 	default:
@@ -372,15 +381,26 @@ func (g *graph) instr(ins ssa.Instruction) {
 		if vn == nil {
 			return
 		}
+		if ia, isIdx := ins.Addr.(*ssa.IndexAddr); isIdx {
+			if _, guarded := g.st.slotOf(ia); guarded {
+				g.transfer(ins, ins.Val, "stored in guarded container")
+				return
+			}
+		}
 		if an := g.val(ins.Addr); an != nil {
 			g.union(g.pointee(an), vn)
 		} else {
 			g.add(vn, ev(evEscape, ins, "stored through a shared pointer"))
 		}
 	case *ssa.MapUpdate:
+		_, guarded := g.st.slotOf(ins.Map)
 		mn := g.val(ins.Map)
 		for _, x := range []ssa.Value{ins.Key, ins.Value} {
 			if xn := g.val(x); xn != nil {
+				if guarded {
+					g.transfer(ins, x, "stored in guarded container")
+					continue
+				}
 				if mn != nil {
 					g.union(g.pointee(mn), xn)
 				} else {
@@ -1188,6 +1208,27 @@ func (g *graph) goStmt(ins *ssa.Go) {
 }
 
 func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[int]bool, resolvedCallContract, bool) {
+	if !cc.IsInvoke() {
+		if fn := cc.StaticCallee(); fn != nil {
+			if c, ok := capContractFor(fn); ok && len(cc.Args) > 0 {
+				if c.publishExecIO {
+					published := map[int]bool{0: true}
+					g.publishExecCmdIO(ins, cc.Args[0], c.what, c.syncJoin)
+					return published, resolvedCallContract{displayName: c.displayName}, true
+				}
+				if c.displayName == "os/exec.Command" || c.displayName == "os/exec.CommandContext" {
+					// os/exec.Command(Context) builds a fresh *Cmd from its arguments without
+					// retaining them globally; suppress the pessimistic external-callee escape
+					// on the variadic []string slice so it does not taint cmd.Stdout/Stderr.
+					published := make(map[int]bool, len(cc.Args))
+					for i := range cc.Args {
+						published[i] = true
+					}
+					return published, resolvedCallContract{freshResult: true, displayName: c.displayName}, true
+				}
+			}
+		}
+	}
 	rc, ok, cut := g.st.resolveCallContractCut(g.fn, cc)
 	if cut && g.couldPublish(cc, rc) {
 		g.cutCalls = append(g.cutCalls, ins)
@@ -1216,6 +1257,66 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 		}
 	}
 	return published, rc, true
+}
+
+// publishExecCmdIO transfers non-shareable, non-*os.File Stdout/Stderr/Stdin values stored into cmd.
+func (g *graph) publishExecCmdIO(ins ssa.Instruction, cmd ssa.Value, what string, syncJoin bool) {
+	if cmd == nil || cmd.Referrers() == nil {
+		return
+	}
+	st, ok := pointee(cmd.Type()).Underlying().(*types.Struct)
+	if !ok {
+		return
+	}
+	for _, r := range *cmd.Referrers() {
+		fa, ok := r.(*ssa.FieldAddr)
+		if !ok || fa.X != cmd || fa.Field < 0 || fa.Field >= st.NumFields() {
+			continue
+		}
+		name := st.Field(fa.Field).Name()
+		if name != "Stdout" && name != "Stderr" && name != "Stdin" {
+			continue
+		}
+		if fa.Referrers() == nil {
+			continue
+		}
+		for _, fr := range *fa.Referrers() {
+			store, ok := fr.(*ssa.Store)
+			if !ok || store.Addr != fa {
+				continue
+			}
+			payload := unwrapPublishedArg(store.Val)
+			if payload == nil {
+				continue
+			}
+			if _, isConst := payload.(*ssa.Const); isConst || g.st.cls.Shareable(payload.Type()) || isOSFilePtr(payload.Type()) {
+				continue
+			}
+			t := transfer{
+				instr:    ins,
+				v:        payload,
+				pos:      ins.Pos(),
+				what:     what,
+				index:    0,
+				syncJoin: syncJoin,
+			}
+			g.transfers = append(g.transfers, t)
+			g.add(g.val(payload), ev(evTransfer, ins, what))
+		}
+	}
+}
+
+func isOSFilePtr(t types.Type) bool {
+	p, ok := types.Unalias(t).(*types.Pointer)
+	if !ok {
+		return false
+	}
+	n, ok := types.Unalias(p.Elem()).(*types.Named)
+	if !ok {
+		return false
+	}
+	obj := n.Origin().Obj()
+	return obj.Pkg() != nil && obj.Pkg().Path() == "os" && obj.Name() == "File"
 }
 
 // couldPublish reports whether cc passes an argument that a callee could publish and that rc, the
