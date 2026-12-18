@@ -20,6 +20,10 @@ coverage.*
 /rust/target/
 /rust/*/target/
 
+# Generated archive cache-busting hash (per-machine, written by scripts/stage-gusset.sh)
+/internal/gusseterr/zz_archive_hash.go
+zz_archive_hash.go
+
 # Lean 4 Lake build artifacts
 .lake/
 

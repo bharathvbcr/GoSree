@@ -29,7 +29,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
-          ref: 0ab48cae95fe126b94cc02189b88f47f36da19f1
+          ref: 4bf426aeaa18a3f70908b87f7385835be553bd9a
           path: third_party/gusset
           persist-credentials: false
 
@@ -71,26 +71,32 @@ jobs:
           [[ "$pinned" =~ ^[0-9a-f]{12}$ ]] || { echo "gusset pin $version is not a pseudo-version"; exit 1; }
           test "$pinned" = "$checkout"
 
-      - name: Rust solver format, clippy, test, and release archive
+      - name: Rust solver format, clippy, release archive, and parity tests
         shell: bash
         run: |
           set -euo pipefail
           cargo fmt --manifest-path rust/Cargo.toml --all -- --check
           cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
-          cargo test --manifest-path rust/Cargo.toml --locked --workspace
           cargo build --manifest-path rust/Cargo.toml --locked --release
           test -f rust/target/release/libgusset.a
           bash scripts/stage-gusset.sh
           test -f rust/target/gusset/libgusset.a
+          test -f internal/gusseterr/zz_archive_hash.go
+          cargo test --manifest-path rust/Cargo.toml --locked --workspace
 
-      - name: Go vet and full test suite
+      - name: Go vet, gussetvet, gosree-gate verification, and full test suite
         shell: bash
         env:
           GOWORK: "off"
         run: |
           set -euo pipefail
+          go run github.com/bharathvbcr/gusset/tools/gussetvet ./internal/gusseterr
           go vet ./...
           go test -timeout 30m -count=1 ./...
+          go build -o /tmp/gosree ./cmd/gosree
+          go build -o /tmp/gosree-gate ./cmd/gosree-gate
+          GOSREE_BIN=/tmp/gosree go build -toolexec=/tmp/gosree-gate -o /tmp/gosree-gated ./cmd/gosree
+          rm -f /tmp/gosree /tmp/gosree-gate /tmp/gosree-gated
 
       - name: Install pinned Lean 4 kernel and lean4checker
         shell: bash

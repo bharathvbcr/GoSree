@@ -1,13 +1,18 @@
 // Command gosree-gate is a compiler gate interceptor for Go builds (go build -toolexec="gosree-gate").
 //
-// It intercepts compilation tool invocations before object files (.a / .o) are emitted.
-// If the tool being executed is compile on user source files, GoSree static analysis passes
-// (annot, unsafeban, ownership, borrow, errcheck) are executed against the compilation unit.
-// If safety findings or errors are detected, diagnostics are written to stderr and the process exits
-// with status 3, aborting the build pipeline before object files can be generated.
+// It intercepts:
+//   - compile invocations on user source files, running GoSree static analysis passes
+//     (annot, unsafeban, ownership, borrow, errcheck) before object files (.a / .o) are emitted;
+//   - non-stdlib cgo invocations whose package directory declares exports.txt, enforcing
+//     Gusset R1 (Go wrappers), R4 (allocator symmetry), and R5 (noescape/nocallback, no //export);
+//   - non-stdlib link invocations referencing rust/target/gusset, verifying libgusset.a SHA-256
+//     parity with zz_archive_hash.go, zero LTO sections, and exported symbol presence.
 //
-// For non-compile tools (asm, link, cgo, buildid), version queries (-V, -V=full), standard library
-// files, or clean compilation units, it transparently delegates execution to the underlying tool.
+// If safety, FFI, or archive findings are detected, diagnostics are written to stderr and the
+// process exits with status 3, aborting the build pipeline before object or binary emission.
+//
+// For other tools (asm, buildid), version queries (-V, -V=full), standard library units, or
+// clean invocations, it transparently delegates execution to the underlying tool.
 package main
 
 import (
@@ -51,9 +56,22 @@ func main() {
 		execTool(tool, args)
 	}
 
-	// 2. Only intercept compiler tool invocations; transparently pass through asm, link, cgo, etc.
+	// 2. Intercept cgo, link, and compile invocations; transparently pass through asm, buildid, etc.
 	toolName := strings.TrimSuffix(filepath.Base(tool), ".exe")
-	if toolName != "compile" {
+	switch toolName {
+	case "cgo":
+		if err := checkCgoInvocation(args); err != nil {
+			os.Exit(exitFindings)
+		}
+		execTool(tool, args)
+	case "link":
+		if err := checkLinkInvocation(args); err != nil {
+			os.Exit(exitFindings)
+		}
+		execTool(tool, args)
+	case "compile":
+		// Handled below.
+	default:
 		execTool(tool, args)
 	}
 
