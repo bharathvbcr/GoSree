@@ -584,7 +584,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 		}
 		return ok
 	}
-	isWrite := func(e event) bool { return e.kind == evWrite }
+	s.writeParam, s.writeFree = computeWriteSummary(fn, g, st)
 	for i, p := range fn.Params {
 		if n := g.val(p); n != nil {
 			leak := func(e event) bool {
@@ -634,7 +634,6 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 				}
 				return true
 			})
-			s.writeParam[i] = fwdHas(g, n, isWrite)
 			if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
 				s.spawnParam[i] = regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
 			}
@@ -651,7 +650,6 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 				}
 				return true
 			})
-			s.writeFree[j] = fwdHas(g, n, isWrite)
 		}
 	}
 	for _, b := range fn.Blocks {

@@ -33,6 +33,7 @@ import (
 
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/wholeprog"
 )
 
 // Rule categories.
@@ -143,9 +144,10 @@ type state struct {
 	reports    map[reportKey]bool
 	// suppressed holds the findings muted by //gosree:unsafe, so each counts once in Stats.
 	suppressed map[reportKey]bool
-	// muted is set while checking a transfer that lies in a //gosree:unsafe scope: every finding it
-	// produces is muted, wherever it is. mutedFindings counts findings muted that way.
-	muted         bool
+	// transferMuted is set while checking a transfer (or shared load origin) so that a matching
+	// //gosree:unsafe scope at transferAt mutes findings of matching rule codes caused by that
+	// transfer, wherever they are reported. mutedFindings counts findings muted that way.
+	transferMuted bool
 	mutedFindings int
 	// findings counts every finding the pass produced, muted or not, before de-duplication; a
 	// transfer whose check raised it is flagged.
@@ -186,6 +188,10 @@ type state struct {
 	// enclosing function is walked once, not once per identifier.
 	litBindings map[ast.Node]map[*types.Var][]*ast.FuncLit
 	litBorrows  map[litKey][]capturedBorrow
+
+	// wp holds the optional closed-world whole-program VTA and phase-inference context.
+	// It is nil in per-package analysis mode.
+	wp *wholeprog.Program
 }
 
 // graphOf returns fn's alias graph. Call it only after computeSummaries: graphs built during the
@@ -220,6 +226,7 @@ func run(pass *analysis.Pass) (any, error) {
 
 		graphs:    map[*ssa.Function]*graph{},
 		joinCache: map[ssa.Instruction]map[ssa.Instruction]bool{},
+		wp:        lookupWholeProgram(pass.Pkg),
 	}
 	if err := checkCallTables(pass.Pkg); err != nil {
 		return nil, err
@@ -259,6 +266,9 @@ func run(pass *analysis.Pass) (any, error) {
 
 func (st *state) newClassifier() *kinds.Classifier {
 	return kinds.NewClassifier(func(tn *types.TypeName) bool {
+		if st.wp != nil && st.wp.IsTypeSafeInWholeProgram(tn) {
+			return true
+		}
 		if tn.Pkg() == st.pass.Pkg {
 			return st.imm[tn]
 		}
@@ -405,10 +415,11 @@ func (st *state) reportRelated(pos token.Pos, cat, msg string, related []analysi
 	if st.transferAt.IsValid() && pos != st.transferAt && related == nil {
 		related = []analysis.RelatedInformation{{Pos: st.transferAt, Message: TransferRelated}}
 	}
-	// A finding muted by the transfer's scope is recorded against that scope (checkTransfers);
-	// otherwise the scope around the finding's own position mutes it.
-	if st.muted || st.ix.Mute(pos) {
-		if st.muted {
+	// A finding muted by the transfer's scope is recorded against that scope (by rule code);
+	// otherwise the scope around the finding's own position mutes it if its rule matches.
+	mutedByTransfer := st.transferMuted && st.transferAt.IsValid() && st.ix.MuteForRule(st.transferAt, cat)
+	if mutedByTransfer || st.ix.MuteForRule(pos, cat) {
+		if mutedByTransfer {
 			st.mutedFindings++
 		}
 		sk := reportKey{pos, cat, ""}

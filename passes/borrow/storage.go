@@ -168,7 +168,7 @@ func (sc *storageChecker) reportAt(pos token.Pos, cat, msg string, located bool)
 	if located {
 		sc.located = append(sc.located, locatedFinding{pos: pos, cat: cat})
 	}
-	if sc.ix.Mute(pos) {
+	if sc.ix.MuteForRule(pos, cat) {
 		return
 	}
 	p := sc.pass.Fset.Position(pos)

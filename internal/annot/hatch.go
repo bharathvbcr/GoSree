@@ -3,6 +3,7 @@ package annot
 import (
 	"go/ast"
 	"go/token"
+	"strings"
 )
 
 // A hatch is one //gosree:unsafe scope. It covers the positions in [start, end) that are in none of
@@ -12,12 +13,17 @@ import (
 // doc comment, it covers that whole statement or declaration (doc comment included); written on the
 // same line as code, it covers that line's statement except the bodies of blocks in it that span
 // several lines.
+//
+// When rules is non-empty (e.g. //gosree:unsafe(SAFE008) reason), the hatch only mutes findings
+// whose normalized rule code is in rules. When rules is nil/empty, it mutes every rule.
 type hatch struct {
 	start, end token.Pos
 	// holes are disjoint and in source order.
 	holes []span
 	// at and atEnd delimit the directive comment, where a stale hatch is reported.
 	at, atEnd token.Pos
+	// rules restricts this hatch to specific rule codes (e.g. "SAFE008"); nil means all rules.
+	rules map[string]bool
 }
 
 // Hatch is a //gosree:unsafe directive: Pos and End delimit its comment.
@@ -33,6 +39,39 @@ func (h *hatch) covers(pos token.Pos) bool {
 		}
 	}
 	return true
+}
+
+// normalizeRule strips any sub-category suffix (e.g. "SAFE008-incomplete" -> "SAFE008").
+func normalizeRule(cat string) string {
+	if cat == "" {
+		return ""
+	}
+	ruleID, _, _ := strings.Cut(cat, "-")
+	return ruleID
+}
+
+// coversRule reports whether h applies to findings of category cat.
+func (h *hatch) coversRule(cat string) bool {
+	if len(h.rules) == 0 {
+		return true
+	}
+	if cat == "" {
+		return false
+	}
+	return h.rules[normalizeRule(cat)]
+}
+
+// rulesOverlap reports whether h and o share at least one covered rule.
+func (h *hatch) rulesOverlap(o *hatch) bool {
+	if len(h.rules) == 0 || len(o.rules) == 0 {
+		return true
+	}
+	for r := range h.rules {
+		if o.rules[r] {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *hatch) size() token.Pos { return h.end - h.start }

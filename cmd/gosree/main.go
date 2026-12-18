@@ -75,6 +75,9 @@ func main() {
 				fmt.Fprintf(os.Stderr, "gosree: WARNING: %s matched no packages, so nothing was checked for it\n", pat)
 			}
 		}
+		if p.wholeProgram && !unitcheckerMode(p.args) {
+			os.Exit(runWholeProgram(packageArgs(p.args)))
+		}
 		if p.json && !unitcheckerMode(p.args) {
 			os.Exit(runJSON(p.args))
 		}
@@ -148,7 +151,7 @@ var knownDriverFlags = map[string]bool{
 	"V": true, "all": true, "c": true, "cpuprofile": true, "debug": true,
 	"diff": true, "fix": true, "flags": true, "json": true, "memprofile": true,
 	"source": true, "tags": true, "test": true, "trace": true, "v": true,
-	"help": true, "h": true,
+	"help": true, "h": true, "whole-program": true,
 }
 
 func hasUnknownFlag(args []string, analyzers []*analysis.Analyzer) bool {

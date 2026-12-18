@@ -136,6 +136,13 @@ func (ix *Index) BorrowAt(pos token.Pos) BorrowKind {
 // a pass that mutes a finding because of the scope calls Mute, so the scope is not counted as stale.
 func (ix *Index) Suppressed(pos token.Pos) bool { return ix.scope(pos) >= 0 }
 
+// SuppressedForRule reports whether pos lies inside a //gosree:unsafe scope that covers rule.
+// An unscoped hatch covers every rule; a rule-scoped hatch (e.g. //gosree:unsafe(SAFE008) ...)
+// covers only the listed rules.
+func (ix *Index) SuppressedForRule(pos token.Pos, rule string) bool {
+	return ix.scopeForRule(pos, rule) >= 0
+}
+
 // scope returns the innermost //gosree:unsafe scope covering pos, or -1.
 func (ix *Index) scope(pos token.Pos) int {
 	best := -1
@@ -147,10 +154,37 @@ func (ix *Index) scope(pos token.Pos) int {
 	return best
 }
 
+// scopeForRule returns the innermost //gosree:unsafe scope covering pos and rule, or -1.
+func (ix *Index) scopeForRule(pos token.Pos, rule string) int {
+	best := -1
+	for i, h := range ix.hatches {
+		if h.covers(pos) && h.coversRule(rule) && (best < 0 || h.size() < ix.hatches[best].size()) {
+			best = i
+		}
+	}
+	return best
+}
+
 // Mute reports whether pos lies inside a //gosree:unsafe scope and, if it does, records that the
 // innermost such scope muted a finding.
 func (ix *Index) Mute(pos token.Pos) bool {
 	i := ix.scope(pos)
+	if i < 0 {
+		return false
+	}
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if ix.used == nil {
+		ix.used = map[int]bool{}
+	}
+	ix.used[i] = true
+	return true
+}
+
+// MuteForRule reports whether pos lies inside a //gosree:unsafe scope covering rule and, if it does,
+// records that the innermost matching scope muted a finding.
+func (ix *Index) MuteForRule(pos token.Pos, rule string) bool {
+	i := ix.scopeForRule(pos, rule)
 	if i < 0 {
 		return false
 	}
@@ -317,10 +351,10 @@ func visibleReason(s string) bool {
 // effect at all: every check below runs before the Index changes.
 func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target ast.Node, inline bool, structOf map[*ast.Field]*ast.StructType) {
 	pass, ix := a.pass, a.ix
-	switch verb {
-	case "unsafe":
+	switch {
+	case verb == "unsafe" || strings.HasPrefix(verb, "unsafe(") || strings.HasPrefix(verb, "unsafe["):
 		a.applyHatch(cg, lead, verb, args, target, inline)
-	case "iso":
+	case verb == "iso":
 		fd, ok := target.(*ast.FuncDecl)
 		if !ok {
 			a.malformed("%s%s must be in a function's doc comment", lead, verb)
@@ -329,7 +363,7 @@ func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target as
 		if vars, ok := a.paramVars(lead, verb, args, fd); ok {
 			a.applyParamCaps(lead, verb, vars)
 		}
-	case "imm":
+	case verb == "imm":
 		ts := typeSpec(target)
 		if ts == nil {
 			a.malformed("%s%s must be in a type declaration's doc comment", lead, verb)
@@ -348,23 +382,69 @@ func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target as
 			return
 		}
 		ix.ImmTypes[tn] = ts.Pos()
-	case "guarded_by":
+	case verb == "guarded_by":
 		applyGuardedBy(pass, ix, target, args, structOf, a.malformed)
-	case "holds":
+	case verb == "holds":
 		applyHolds(pass, ix, target, args, a.malformed)
-	case "mub", "mut":
+	case verb == "mub" || verb == "mut":
 		a.applyBorrow(lead, verb, args, target, BorrowMut)
-	case "rob", "ref":
+	case verb == "rob" || verb == "ref":
 		a.applyBorrow(lead, verb, args, target, BorrowRob)
 	default:
 		a.unknown(lead, verb)
 	}
 }
 
+// knownHatchRules are the rule codes accepted in a rule-scoped //gosree:unsafe(RULE,...) directive.
+var knownHatchRules = map[string]bool{
+	"SAFE001": true, "SAFE002": true, "SAFE003": true, "SAFE004": true,
+	"SAFE005": true, "SAFE006": true, "SAFE007": true, "SAFE008": true, "SAFE009": true,
+	"CAP003":    true,
+	"BORROW001": true, "BORROW002": true, "BORROW003": true, "BORROW004": true,
+	"ERR001": true, "ERR002": true, "ERR003": true, "ERR004": true, "ERR005": true,
+}
+
+// parseUnsafeRules extracts optional rule codes from verb (e.g. "unsafe(SAFE008,SAFE002)" or
+// "unsafe[SAFE008]"). Returns (nil, "", true) for plain "unsafe".
+func parseUnsafeRules(verb string) (map[string]bool, string, bool) {
+	if verb == "unsafe" {
+		return nil, "", true
+	}
+	var closeCh byte
+	if strings.HasPrefix(verb, "unsafe(") {
+		closeCh = ')'
+	} else if strings.HasPrefix(verb, "unsafe[") {
+		closeCh = ']'
+	} else {
+		return nil, "invalid rule scope syntax", false
+	}
+	if verb[len(verb)-1] != closeCh {
+		return nil, "unclosed rule scope delimiter", false
+	}
+	inner := strings.TrimSpace(verb[len("unsafe(") : len(verb)-1])
+	if inner == "" {
+		return nil, "rule scope must name at least one rule code (e.g. SAFE008)", false
+	}
+	rules := map[string]bool{}
+	for _, part := range strings.Split(inner, ",") {
+		code := strings.TrimSpace(part)
+		if !knownHatchRules[code] {
+			return nil, "unknown rule code " + code, false
+		}
+		rules[code] = true
+	}
+	return rules, "", true
+}
+
 // applyHatch installs a //gosree:unsafe scope.
 func (a *applier) applyHatch(cg *ast.CommentGroup, lead, verb, args string, target ast.Node, inline bool) {
 	if target == nil {
 		a.malformed("%s%s is not attached to a statement or declaration", lead, verb)
+		return
+	}
+	rules, errMsg, ok := parseUnsafeRules(verb)
+	if !ok {
+		a.malformed("%s%s has an invalid rule scope: %s", lead, verb, errMsg)
 		return
 	}
 	if args == "" {
@@ -380,9 +460,10 @@ func (a *applier) applyHatch(cg *ast.CommentGroup, lead, verb, args string, targ
 		a.malformed("%s%s on the line of an opening brace covers nothing: write it above the statement it is for", lead, verb)
 		return
 	}
+	h.rules = rules
 	key := span{h.start, h.end}
 	for _, o := range a.scopes[key] {
-		if o.sameScope(h) {
+		if o.sameScope(h) && o.rulesOverlap(h) {
 			a.malformed("%s%s repeats a //gosree:unsafe that already covers exactly this code", lead, verb)
 			return
 		}

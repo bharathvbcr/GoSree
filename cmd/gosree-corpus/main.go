@@ -93,10 +93,11 @@ func main() {
 	annotate := flag.String("annotate", "", "with -module or -git: add the //gosree: directives of this annotation table (refservice/*.tsv) to the code first; needs -git, so the code annotated is a copy")
 	list := flag.Bool("list", false, "with -module or -git: also write every finding to <out>/module-findings.json")
 	censusFlag := flag.Bool("census", false, "with -annotate: resolve the table's production IMM_BLOCKED hatches to types and classify what stops each from being imm (writes <out>/census.json)")
+	wholeProg := flag.Bool("whole-program", false, "with -module or -git: enable closed-world whole-program VTA call graph and ownership inference")
 	flag.Parse()
 	log.SetFlags(0)
 	if *gitRepo != "" || *module != "" {
-		opts := moduleOpts{dir: *module, tests: *tests, patterns: flag.Args(), out: *out, list: *list, census: *censusFlag, diag: os.Stderr}
+		opts := moduleOpts{dir: *module, tests: *tests, patterns: flag.Args(), out: *out, list: *list, census: *censusFlag, wholeProgram: *wholeProg, diag: os.Stderr}
 		if *gitRepo != "" {
 			if *module != "" || *rev == "" || *subdir == "" {
 				log.Fatal("-git needs -rev and -subdir, and replaces -module")
