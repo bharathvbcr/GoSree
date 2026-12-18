@@ -37,10 +37,14 @@ func BenchmarkSolveFrameFile(b *testing.B) {
 		b.Fatal(err)
 	}
 	ctx := context.Background()
-	if _, err := gusseterr.SolveFrame(ctx, req); err != nil {
-		b.Fatal(err)
+	if gusseterr.NativeActive() {
+		if _, err := gusseterr.SolveFrame(ctx, req); err != nil {
+			b.Fatal(err)
+		}
 	}
 	b.Run("GoOracle", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(req)))
 		for b.Loop() {
 			if _, err := gusseterr.SolveFrameOracle(ctx, req); err != nil {
 				b.Fatal(err)
@@ -48,10 +52,16 @@ func BenchmarkSolveFrameFile(b *testing.B) {
 		}
 	})
 	b.Run("Engine", func(b *testing.B) {
+		if !gusseterr.NativeActive() {
+			b.Skip("native Rust Gusset engine inactive (!unix or !cgo)")
+		}
+		b.ReportAllocs()
+		b.SetBytes(int64(len(req)))
 		for b.Loop() {
 			if _, err := gusseterr.SolveFrame(ctx, req); err != nil {
 				b.Fatal(err)
 			}
 		}
+		b.ReportMetric(float64(gusseterr.RustAllocatedBytes()), "rust-live-B")
 	})
 }
