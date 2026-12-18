@@ -1,0 +1,109 @@
+name: Nightly Fuzz
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  differential-fuzz:
+    name: Extended Go differential fuzzing
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout GoSree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned Gusset sibling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: 0ab48cae95fe126b94cc02189b88f47f36da19f1
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Link Gusset where rust/gusset-engine resolves ../../../gusset
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/third_party/gusset"
+          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
+          test -f "$src/go.mod"
+          test -f "$src/crates/gusset/Cargo.toml"
+          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+            ln -s "$src" "$dest"
+          fi
+          test -f "$dest/go.mod"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: llvm-tools
+
+      - name: Setup Go toolchain
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Gusset go.mod pin matches the Rust checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(go list -m -f '{{.Version}}' github.com/bharathvbcr/gusset)"
+          pinned="${version##*-}"
+          checkout="$(git -C third_party/gusset rev-parse --short=12 HEAD)"
+          echo "go.mod pins gusset $version; Rust checkout is $checkout"
+          [[ "$pinned" =~ ^[0-9a-f]{12}$ ]] || { echo "gusset pin $version is not a pseudo-version"; exit 1; }
+          test "$pinned" = "$checkout"
+
+      - name: Build and stage Rust solver release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path rust/Cargo.toml --locked --release
+          test -f rust/target/release/libgusset.a
+          bash scripts/stage-gusset.sh
+          test -f rust/target/gusset/libgusset.a
+
+      - name: Resolve Go fuzz cache path
+        shell: bash
+        run: |
+          set -euo pipefail
+          fuzz_cache="$(go env GOCACHE)/fuzz"
+          mkdir -p "$fuzz_cache"
+          echo "GO_FUZZ_CACHE=$fuzz_cache" >> "$GITHUB_ENV"
+
+      - name: Cache Go fuzz corpus
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.GO_FUZZ_CACHE }}
+          key: go-fuzz-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            go-fuzz-${{ runner.os }}-
+
+      - name: Run extended differential fuzzing
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          go test -run '^$' -fuzz '^FuzzDecoders$' -fuzztime 10m ./internal/gusseterr
+          go test -run '^$' -fuzz '^FuzzDifferentialStructuredIR$' -fuzztime 10m ./internal/gusseterr
+
+      - name: Upload fuzz crashers
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gosree-go-fuzz-crashers
+          path: internal/gusseterr/testdata/fuzz/
+          if-no-files-found: ignore

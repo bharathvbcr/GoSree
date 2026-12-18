@@ -92,6 +92,15 @@ jobs:
           go vet ./...
           go test -timeout 30m -count=1 ./...
 
+      - name: Bounded differential smoke fuzzing
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          go test -run '^$' -fuzz '^FuzzDecoders$' -fuzztime 15s ./internal/gusseterr
+          go test -run '^$' -fuzz '^FuzzDifferentialStructuredIR$' -fuzztime 15s ./internal/gusseterr
+
       - name: Install pinned Lean 4 kernel and lean4checker
         shell: bash
         run: |
@@ -159,3 +168,29 @@ jobs:
                         if !(allowedAx.contains ax) then
                           throwError s!"TCB declaration {cname} depends on non-standard axiom {ax}"
           EOF
+
+  pure-go:
+    name: Pure-Go fallback (CGO_ENABLED=0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout GoSree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Go toolchain
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Go vet and full test suite without cgo
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -timeout 30m -count=1 ./...
