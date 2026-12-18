@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/annot"
 )
 
 // The alias analysis is per-function Steensgaard unification: every pointer-bearing SSA value has a
@@ -1782,59 +1784,31 @@ func (g *graph) buildRev() {
 	}
 }
 
-func isCapPkgPath(path string) bool {
-	return path == "github.com/bharathvbcr/gosree/cap" || strings.HasSuffix(path, "/cap") || path == "cap"
+func capFuncName(fn *ssa.Function) string {
+	if fn == nil {
+		return ""
+	}
+	if name := annot.CapObjName(fn.Object()); name != "" {
+		return name
+	}
+	if fn.Pkg != nil && annot.IsCapPkg(fn.Pkg.Pkg) {
+		name := fn.Name()
+		if idx := strings.IndexByte(name, '['); idx >= 0 {
+			name = name[:idx]
+		}
+		return name
+	}
+	return ""
 }
 
 func isCapMove(fn *ssa.Function) bool {
-	if fn == nil {
-		return false
-	}
-	if obj := fn.Object(); obj != nil && obj.Pkg() != nil {
-		if isCapPkgPath(obj.Pkg().Path()) || obj.Pkg().Name() == "cap" {
-			if obj.Name() == "Move" {
-				return true
-			}
-		}
-	}
-	if fn.Pkg != nil && fn.Pkg.Pkg != nil {
-		p := fn.Pkg.Pkg.Path()
-		if isCapPkgPath(p) || fn.Pkg.Pkg.Name() == "cap" {
-			name := fn.Name()
-			if name == "Move" || strings.HasPrefix(name, "Move[") {
-				return true
-			}
-		}
-	}
-	s := fn.String()
-	return strings.Contains(s, "/cap.Move") || strings.HasPrefix(s, "cap.Move")
+	return capFuncName(fn) == "Move"
 }
 
 func isCapBorrowHelper(fn *ssa.Function) bool {
-	if fn == nil {
-		return false
+	switch capFuncName(fn) {
+	case "BorrowMut", "BorrowMub", "Borrow", "BorrowRef", "BorrowRob":
+		return true
 	}
-	if obj := fn.Object(); obj != nil && obj.Pkg() != nil {
-		if isCapPkgPath(obj.Pkg().Path()) || obj.Pkg().Name() == "cap" {
-			name := obj.Name()
-			if name == "BorrowMut" || name == "BorrowMub" || name == "Borrow" || name == "BorrowRef" || name == "BorrowRob" {
-				return true
-			}
-		}
-	}
-	if fn.Pkg != nil && fn.Pkg.Pkg != nil {
-		p := fn.Pkg.Pkg.Path()
-		if isCapPkgPath(p) || fn.Pkg.Pkg.Name() == "cap" {
-			name := fn.Name()
-			if name == "BorrowMut" || strings.HasPrefix(name, "BorrowMut[") ||
-				name == "BorrowMub" || strings.HasPrefix(name, "BorrowMub[") ||
-				name == "Borrow" || strings.HasPrefix(name, "Borrow[") ||
-				name == "BorrowRef" || strings.HasPrefix(name, "BorrowRef[") ||
-				name == "BorrowRob" || strings.HasPrefix(name, "BorrowRob[") {
-				return true
-			}
-		}
-	}
-	s := fn.String()
-	return strings.Contains(s, "/cap.Borrow") || strings.HasPrefix(s, "cap.Borrow")
+	return false
 }
