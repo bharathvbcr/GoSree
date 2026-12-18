@@ -43,6 +43,7 @@ import (
 	"golang.org/x/tools/go/packages"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/annot/stale"
 	"github.com/bharathvbcr/gosree/passes/borrow"
 	"github.com/bharathvbcr/gosree/passes/errcheck"
 	"github.com/bharathvbcr/gosree/passes/ownership"
@@ -51,7 +52,7 @@ import (
 
 // cliAnalyzers is the analyzer set of cmd/gosree/main.go, in its order.
 func cliAnalyzers() []*analysis.Analyzer {
-	return []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, borrow.Analyzer, errcheck.Analyzer}
+	return []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, borrow.Analyzer, errcheck.Analyzer, stale.Analyzer}
 }
 
 var (

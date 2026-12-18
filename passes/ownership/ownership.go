@@ -405,10 +405,16 @@ func (st *state) reportRelated(pos token.Pos, cat, msg string, related []analysi
 	if st.transferAt.IsValid() && pos != st.transferAt && related == nil {
 		related = []analysis.RelatedInformation{{Pos: st.transferAt, Message: TransferRelated}}
 	}
-	// A finding muted by the transfer's scope is recorded against that scope (checkTransfers);
-	// otherwise the scope around the finding's own position mutes it.
-	if st.muted || st.ix.Mute(pos) {
-		if st.muted {
+	// Check the finding's own position first. A transfer's hatch may also cover non-SAFE003
+	// findings it causes (such as SAFE008 handler writes in a named handler), but never SAFE003
+	// uses outside the hatch span.
+	mutedByPos := st.ix.Mute(pos, cat)
+	mutedByTransfer := false
+	if !mutedByPos && st.transferAt.IsValid() && cat != UseAfter && cat != UseAfterSynced {
+		mutedByTransfer = st.ix.Mute(st.transferAt, cat)
+	}
+	if st.muted || mutedByPos || mutedByTransfer {
+		if st.muted || mutedByTransfer || (mutedByPos && st.transferAt.IsValid() && (pos == st.transferAt || st.ix.Suppressed(st.transferAt, cat))) {
 			st.mutedFindings++
 		}
 		sk := reportKey{pos, cat, ""}

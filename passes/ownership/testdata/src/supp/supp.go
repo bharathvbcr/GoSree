@@ -7,10 +7,10 @@ import (
 
 type Job struct{ ID int }
 
-// A //gosree:unsafe on a handler registration covers every shared write in the handler (SAFE008).
+// A //gosree:unsafe(SAFE008) on a handler registration covers every shared write in the handler (SAFE008).
 func suppressedHandler() {
 	hits := map[string]int{}
-	//gosree:unsafe the test only checks suppression
+	//gosree:unsafe(SAFE008) the test only checks suppression
 	http.HandleFunc("/s", func(_ http.ResponseWriter, r *http.Request) { hits[r.URL.Path]++ })
 }
 
@@ -18,7 +18,7 @@ func suppressedHandler() {
 func writeLineHatch() {
 	var a, b int
 	http.HandleFunc("/w", func(http.ResponseWriter, *http.Request) {
-		//gosree:unsafe a is a best-effort counter in this test
+		//gosree:unsafe(SAFE008) a is a best-effort counter in this test
 		a++
 		b++ // want `SAFE008: captured variable b is written here`
 	})
@@ -26,26 +26,26 @@ func writeLineHatch() {
 
 func use(*Job) {}
 
-// A //gosree:unsafe on the transfer covers every finding that transfer produces: the parameter is not
-// owned (SAFE002) and is used after the move (SAFE003).
+// A //gosree:unsafe(SAFE002) on the transfer covers SAFE002 at the transfer,
+// but does not mute SAFE003 writes outside the hatch span.
 func suppressedGo(p *Job) {
-	//gosree:unsafe the caller hands p over and never touches it again
+	//gosree:unsafe(SAFE002) the caller hands p over and never touches it again
 	go use(p)
-	p.ID = 1
+	p.ID = 1 // want `SAFE003: parameter p is used after it was passed to a goroutine`
 }
 
-// The same over a channel send, with a deferred call registered before the move.
+// A function-level //gosree:unsafe(SAFE003) covers SAFE003 uses inside its span.
+//gosree:unsafe(SAFE003) the receiver is done with j before this function returns
 func suppressedSend(ch chan *Job) {
 	j := &Job{}
 	defer func() { j.ID = 1 }()
-	//gosree:unsafe the receiver is done with j before this function returns
 	ch <- j
 	j.ID = 2
 }
 
 // Suppressing one transfer does not mute another one.
 func otherTransferStillReported(p *Job) {
-	//gosree:unsafe the caller hands p over and never touches it again
+	//gosree:unsafe(SAFE002) the caller hands p over and never touches it again
 	go use(p)
 	q := &Job{}
 	go use(q)
@@ -56,7 +56,7 @@ func otherTransferStillReported(p *Job) {
 func useSiteSuppression() {
 	j := &Job{}
 	go use(j)
-	//gosree:unsafe the goroutine only reads ID, which this write does not race with in the test
+	//gosree:unsafe(SAFE003) the goroutine only reads ID, which this write does not race with in the test
 	j.ID = 3
 }
 

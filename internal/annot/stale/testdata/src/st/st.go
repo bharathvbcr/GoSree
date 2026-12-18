@@ -14,15 +14,15 @@ func cast(p *int) uintptr {
 func send(ch chan *Job) {
 	j := &Job{}
 	ch <- j
-	//gosree:unsafe the receiver only reads ID
+	//gosree:unsafe(SAFE003) the receiver only reads ID
 	j.ID = 1
 }
 
 // Mutes a borrow conflict (BORROW002): not stale.
 func alias() {
 	x := 1
-	//gosree:unsafe deliberate alias for performance
 	b1 := &x /*gosree:mut*/
+	//gosree:unsafe(BORROW002) deliberate alias for performance
 	b2 := &x /*gosree:mut*/
 	*b1 = 2
 	*b2 = 3
@@ -30,7 +30,7 @@ func alias() {
 
 // Mutes a borrow storage finding (BORROW001): not stale.
 //
-//gosree:unsafe reviewed: the field never outlives the call that sets it
+//gosree:unsafe(BORROW001) reviewed: the field never outlives the call that sets it
 type Holder struct {
 	//gosree:mut
 	p *int

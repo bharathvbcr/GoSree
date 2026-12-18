@@ -78,8 +78,8 @@ func testDeferExtendsBorrow() {
 // Unsafe escape hatch suppresses diagnostic
 func testUnsafeSuppressed() {
 	x := 1
-	//gosree:unsafe deliberate alias for performance
 	b1 := &x /*gosree:mut*/
+	//gosree:unsafe(BORROW002) deliberate alias for performance
 	b2 := &x /*gosree:mut*/
 	*b1 = 2
 	*b2 = 3

@@ -31,7 +31,6 @@ import (
 	"golang.org/x/tools/go/packages"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
-	"github.com/bharathvbcr/gosree/internal/annot/stale"
 	"github.com/bharathvbcr/gosree/passes/ownership"
 )
 
@@ -834,14 +833,14 @@ func TestScaleDeterminismProcesses(t *testing.T) {
 // (borrow, ownership, errcheck), and unmuted twins of the borrow and errcheck shapes.
 const scaleStaleBody = `func Dangling() *int {
 	x := 1
-	//gosree:unsafe hides a BORROW004
+	//gosree:unsafe(BORROW004) hides a BORROW004
 	return &x
 }
 
 func Moved(ch chan *Job) {
 	j := &Job{}
 	ch <- j
-	//gosree:unsafe hides a SAFE003
+	//gosree:unsafe(SAFE003) hides a SAFE003
 	j.ID = 1
 }
 
@@ -853,7 +852,7 @@ func Dangling2() *int {
 func fail() error { return nil }
 
 func Dropped() {
-	//gosree:unsafe hides an ERR001
+	//gosree:unsafe(ERR001) hides an ERR001
 	fail()
 }
 
@@ -874,7 +873,7 @@ func TestScaleUnsafeStaleBorrow(t *testing.T) {
 	for run := range 10 {
 		// Each run loads fresh packages: Mute records into the annot.Index of one analysis.
 		pkgs := scaleLoad(t, scaleModule(t, scaleOne(scaleStaleBody)))
-		r := scaleAnalyze(t, append(cliAnalyzers(), stale.Analyzer), pkgs, nil)
+		r := scaleAnalyze(t, cliAnalyzers(), pkgs, nil)
 		if len(r.errors) > 0 {
 			t.Fatalf("analyzer failed:\n%s", strings.Join(r.errors, "\n"))
 		}

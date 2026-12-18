@@ -271,13 +271,13 @@ func TestAdv8462ExitCodeTable(t *testing.T) {
 		mode string
 		want []int // per target
 	}{
-		{"", []int{0, 3, 0, 1, 1, 1}},
-		{"-json", []int{0, 3, 0, 1, 1, 1}},
+		{"", []int{0, 3, 3, 1, 1, 1}},
+		{"-json", []int{0, 3, 3, 1, 1, 1}},
 		{"-fix", []int{2, 2, 2, 2, 2, 2}},
 		{"-diff", []int{2, 2, 2, 2, 2, 2}},
 		{"-tags=foo", []int{0, 3, 3, 1, 1, 1}},
 		{"-tags=bar", []int{0, 3, 0, 1, 1, 1}},
-		{"-test=false", []int{0, 3, 0, 1, 1, 1}},
+		{"-test=false", []int{0, 3, 3, 1, 1, 1}},
 		{"-borrow=false", []int{0, 0, 0, 1, 1, 1}},
 	}
 	for _, r := range rows {

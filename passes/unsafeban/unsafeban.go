@@ -34,7 +34,7 @@ var unsafeMembers = map[string]bool{
 func run(pass *analysis.Pass) (any, error) {
 	ix := pass.ResultOf[annot.Analyzer].(*annot.Index)
 	report := func(n ast.Node, msg string) {
-		if ix.Mute(n.Pos()) {
+		if ix.Mute(n.Pos(), Category) {
 			return
 		}
 		pass.Report(analysis.Diagnostic{Pos: n.Pos(), End: n.End(), Category: Category, Message: Category + ": " + msg})
@@ -62,11 +62,11 @@ func run(pass *analysis.Pass) (any, error) {
 				switch fun := ast.Unparen(x.Fun).(type) {
 				case *ast.SelectorExpr:
 					handledIdent[fun.Sel] = true
-					if reflectWrite(pass, x) != "" {
+					if reflectWrite(pass, x) != "" || rawSyscallCall(pass, x) != "" {
 						calledSel[fun] = true
 					}
 				case *ast.Ident:
-					if reflectSymbol(pass.TypesInfo.Uses[fun]) != "" {
+					if reflectSymbol(pass.TypesInfo.Uses[fun]) != "" || rawSyscallSymbol(pass.TypesInfo.Uses[fun]) != "" {
 						handledIdent[fun] = true
 					}
 				}
@@ -87,6 +87,8 @@ func run(pass *analysis.Pass) (any, error) {
 				} else if !handledIdent[n] {
 					if name := reflectSymbol(pass.TypesInfo.Uses[n]); name != "" {
 						report(n, name+" writes or exposes memory through reflection")
+					} else if name := rawSyscallSymbol(pass.TypesInfo.Uses[n]); name != "" {
+						report(n, name+" invokes a raw syscall and bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>")
 					}
 				}
 			case *ast.FuncDecl:
@@ -96,11 +98,15 @@ func run(pass *analysis.Pass) (any, error) {
 			case *ast.CallExpr:
 				if name := reflectWrite(pass, n); name != "" {
 					report(n, name+" writes or exposes memory through reflection")
+				} else if name := rawSyscallCall(pass, n); name != "" {
+					report(n, name+" invokes a raw syscall and bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>")
 				}
 			case *ast.SelectorExpr:
 				if !calledSel[n] {
 					if name := reflectSymbol(pass.TypesInfo.Uses[n.Sel]); name != "" {
 						report(n, name+" writes or exposes memory through reflection")
+					} else if name := rawSyscallSymbol(pass.TypesInfo.Uses[n.Sel]); name != "" {
+						report(n, name+" invokes a raw syscall and bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>")
 					} else if recvType := pass.TypesInfo.TypeOf(n.X); recvType != nil && types.IsInterface(recvType) {
 						if isReflectValueInterfaceMethod(n.Sel.Name) && reflectValueImplements(pass.Pkg, recvType) {
 							report(n, "reflect.Value."+n.Sel.Name+" writes or exposes memory through reflection")
@@ -291,4 +297,43 @@ func reflectSymbol(obj types.Object) string {
 		return "reflect.Value." + name
 	}
 	return ""
+}
+
+var rawSyscallFuncs = map[string]bool{
+	"Syscall":           true,
+	"Syscall6":          true,
+	"Syscall9":          true,
+	"Syscall12":         true,
+	"Syscall15":         true,
+	"Syscall18":         true,
+	"SyscallN":          true,
+	"RawSyscall":        true,
+	"RawSyscall6":       true,
+	"SyscallNoError":    true,
+	"RawSyscallNoError": true,
+}
+
+func rawSyscallCall(pass *analysis.Pass, call *ast.CallExpr) string {
+	switch fun := ast.Unparen(call.Fun).(type) {
+	case *ast.SelectorExpr:
+		return rawSyscallSymbol(pass.TypesInfo.Uses[fun.Sel])
+	case *ast.Ident:
+		return rawSyscallSymbol(pass.TypesInfo.Uses[fun])
+	}
+	return ""
+}
+
+func rawSyscallSymbol(obj types.Object) string {
+	fn, ok := obj.(*types.Func)
+	if !ok || fn.Pkg() == nil || fn.Signature().Recv() != nil {
+		return ""
+	}
+	pkgPath := fn.Pkg().Path()
+	if pkgPath != "syscall" && !strings.HasPrefix(pkgPath, "golang.org/x/sys/") {
+		return ""
+	}
+	if !rawSyscallFuncs[fn.Name()] {
+		return ""
+	}
+	return fn.Pkg().Name() + "." + fn.Name()
 }

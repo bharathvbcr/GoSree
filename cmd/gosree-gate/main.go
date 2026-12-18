@@ -24,6 +24,7 @@ import (
 	"golang.org/x/tools/go/packages"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/annot/stale"
 	"github.com/bharathvbcr/gosree/passes/borrow"
 	"github.com/bharathvbcr/gosree/passes/errcheck"
 	"github.com/bharathvbcr/gosree/passes/ownership"
@@ -266,7 +267,7 @@ func runGoSreeAnalysis(goFiles []string) error {
 	gosreeBin := findGosreeBin()
 	if gosreeBin != "" {
 		cmd := exec.Command(gosreeBin, goFiles...)
-		cmd.Env = cleanEnv()
+		cmd.Env = append(cleanEnv(), "GOSREE_SINGLE_TARGET=1")
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {
@@ -305,6 +306,7 @@ func runInProcessAnalysis(goFiles []string) error {
 		ownership.Analyzer,
 		borrow.Analyzer,
 		errcheck.Analyzer,
+		stale.Analyzer,
 	}
 	graph, err := checker.Analyze(analyzers, pkgs, nil)
 	if err != nil {

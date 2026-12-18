@@ -2036,7 +2036,7 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 			seedCallResult(fn, callIns, sharedLoadOrigin{
 				desc:  desc,
 				pos:   callIns.Pos(),
-				muted: st.ix.Suppressed(callIns.Pos()),
+				muted: st.ix.Suppressed(callIns.Pos(), Imm),
 			})
 		})
 	}
@@ -2075,7 +2075,7 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 		st.report(pos, Imm, detail)
 		st.muted, st.transferAt = prevMuted, prevAt
 		if orig.muted && st.mutedFindings > before {
-			st.ix.Mute(orig.pos)
+			st.ix.Mute(orig.pos, Imm)
 		}
 	}
 

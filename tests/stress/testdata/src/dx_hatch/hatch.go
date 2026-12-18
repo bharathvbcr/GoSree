@@ -22,7 +22,7 @@ func sameLineControl(ch chan *Job) uintptr {
 func sameLine(ch chan *Job) uintptr {
 	j := &Job{}
 	ch <- j
-	return uintptr(u.Pointer(&j.ID)) //gosree:unsafe the address is only logged // MISS(SAFE003): muted by an unrelated hatch written for the pointer cast; j was sent and is read here
+	return uintptr(u.Pointer(&j.ID)) //gosree:unsafe the address is only logged // HIT(SAFE003) unscoped hatch only mutes SAFE001; j was sent and is read here
 }
 
 // 2. A hatch on the function, written for one cast, reaches into the goroutine the function starts.
@@ -39,7 +39,7 @@ func funcLevelControl(p *int) uintptr {
 func funcLevel(p *int) uintptr {
 	j := &Job{}
 	go func() { j.ID = 2 }()
-	j.ID = 1 // MISS(SAFE003): muted by an unrelated hatch: the function-level hatch is about the cast, this is a race with the goroutine above
+	j.ID = 1 // HIT(SAFE003) unscoped function-level hatch only mutes SAFE001, not this race with the goroutine above
 	return uintptr(u.Pointer(p))
 }
 
@@ -47,7 +47,7 @@ func funcLevel(p *int) uintptr {
 // A hatch written on the same line as code now covers that line's statement only, not the bodies of
 // blocks that continue past the line: here the condition, not the body.
 func ifLine(p *int) uintptr {
-	if p != nil { //gosree:unsafe p is checked non-nil before the cast
+	if p != nil { //gosree:unsafe p is checked non-nil before the cast // HIT(SAFE007) stale hatch on condition line mutes nothing
 		j := &Job{}
 		go func() { j.ID = 2 }()
 		j.ID = 1                     // HIT(SAFE003) no longer muted by the hatch trailing the if line three lines up
@@ -79,8 +79,8 @@ func loopAboveControl(ch chan *Job) {
 func loopAbove(ch chan *Job) {
 	j := &Job{}
 	for i := 0; i < 2; i++ {
-		j.ID = i // MISS(SAFE003): muted by the hatch on the send below it; the next iteration writes j while the receiver reads it
-		//gosree:unsafe the receiver only reads ID
+		j.ID = i // HIT(SAFE003) transfer hatch does not mute SAFE003 writes outside its span
+		//gosree:unsafe the receiver only reads ID // HIT(SAFE007) stale hatch: mutes no SAFE001 finding
 		ch <- j
 	}
 }
@@ -99,7 +99,7 @@ func borrowControl() uintptr {
 func borrowHatched() uintptr {
 	x, y := 1, 2
 	b1, raw := &x /*gosree:mut*/, uintptr(u.Pointer(&y)) //gosree:unsafe raw is only logged
-	b2 := &x                                            /*gosree:mut*/ // MISS(BORROW002): muted by an unrelated hatch on b1's line, written for the cast of y
+	b2 := &x                                            /*gosree:mut*/ // HIT(BORROW002) only a BORROW002-scoped hatch on b2 mutes the conflict
 	*b1 = 2
 	*b2 = 3
 	return raw
@@ -120,7 +120,7 @@ func invisibleReason(p *int) uintptr {
 // 9. A hatch that mutes nothing. DIRECTIVES.md: "it is flagged as stale". It is reported by the
 // safestale analyzer, which cmd/gosree does not register, so `gosree ./...` never prints it.
 func stale() int {
-	//gosree:unsafe nothing here needs it // MISS(SAFE007): stale hatch, never reported to a gosree user
+	//gosree:unsafe nothing here needs it // HIT(SAFE007) stale hatch reported by safestale
 	return 1
 }
 
