@@ -33,7 +33,7 @@ static INIT_STATUS: OnceLock<i32> = OnceLock::new();
 ///
 /// Called from Go via cgo (`#cgo noescape`, `#cgo nocallback`) before the first
 /// `gusset.Open` submission.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gosree_gusset_init() -> i32 {
     *INIT_STATUS.get_or_init(|| {
         set_engine_handler(
