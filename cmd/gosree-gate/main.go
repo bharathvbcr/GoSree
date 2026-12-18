@@ -16,8 +16,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
+	"sync"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/checker"
@@ -134,6 +134,26 @@ func fileOriginatesInDir(filePath, dir string) bool {
 	return isUnderDir(evalAbs, cleanDir) || (errDir == nil && isUnderDir(evalAbs, evalDir))
 }
 
+var (
+	gorootOnce sync.Once
+	gorootVal  string
+)
+
+func resolveGOROOT() string {
+	gorootOnce.Do(func() {
+		if root := strings.TrimSpace(os.Getenv("GOROOT")); root != "" {
+			gorootVal = root
+			return
+		}
+		out, err := exec.Command("go", "env", "GOROOT").Output()
+		if err != nil {
+			return
+		}
+		gorootVal = strings.TrimSpace(string(out))
+	})
+	return gorootVal
+}
+
 func isStandardLibrary(args []string, goFiles []string) bool {
 	// All genuine standard library compiles have -std set by cmd/go.
 	// If -std is missing, it is definitely not standard library.
@@ -141,7 +161,7 @@ func isStandardLibrary(args []string, goFiles []string) bool {
 		return false
 	}
 
-	goroot := runtime.GOROOT()
+	goroot := resolveGOROOT()
 	if goroot == "" {
 		return false
 	}
@@ -291,8 +311,16 @@ func runInProcessAnalysis(goFiles []string) error {
 	}
 	dir := filepath.Dir(absFiles[0])
 	cfg := &packages.Config{
-		Mode: packages.LoadAllSyntax,
-		Dir:  dir,
+		Mode: packages.NeedName |
+			packages.NeedFiles |
+			packages.NeedCompiledGoFiles |
+			packages.NeedImports |
+			packages.NeedDeps |
+			packages.NeedTypes |
+			packages.NeedSyntax |
+			packages.NeedTypesInfo |
+			packages.NeedTypesSizes,
+		Dir: dir,
 	}
 	pkgs, err := packages.Load(cfg, absFiles...)
 	if err != nil {
