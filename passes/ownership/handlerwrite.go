@@ -132,7 +132,7 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 						rootWalkBudget))
 				}
 			}()
-			if _, ok := spawnOf(ins); ok {
+			if _, ok := st.spawnOf(ins); ok {
 				return
 			}
 			if w, ok := writeOf(ins); ok {

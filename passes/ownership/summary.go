@@ -231,10 +231,11 @@ type summary struct {
 	// leakBesides[i]: the function does something with argument i that leaks it and that its
 	// contract at a call does not account for (event.byContract). Only a function of this package
 	// has it: no other function has a contract worked out from its body.
-	leakBesides []bool
-	isoParam    []bool
-	spawnParam  []bool
-	leakFree    []bool
+	leakBesides    []bool
+	isoParam       []bool
+	spawnParam     []bool
+	spawnDataParam []bool
+	leakFree       []bool
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
 	writeParam  []bool
@@ -266,6 +267,10 @@ func (s *summary) leaksBesidesContract(i int) bool {
 func (s *summary) isIso(i int) bool { return i < len(s.isoParam) && s.isoParam[i] }
 
 func (s *summary) spawns(i int) bool { return i < len(s.spawnParam) && s.spawnParam[i] }
+
+func (s *summary) spawnsData(i int) bool {
+	return i < len(s.spawnDataParam) && s.spawnDataParam[i]
+}
 
 func (s *summary) freeLeaks(j int) bool {
 	if s.pessimistic || j >= len(s.leakFree) {
@@ -323,9 +328,10 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		leakParam: make([]bool, len(fn.Params)),
 		isoParam:  make([]bool, len(fn.Params)),
 
-		leakBesides: make([]bool, len(fn.Params)),
-		spawnParam:  make([]bool, len(fn.Params)),
-		leakFree:    make([]bool, len(fn.FreeVars)),
+		leakBesides:    make([]bool, len(fn.Params)),
+		spawnParam:     make([]bool, len(fn.Params)),
+		spawnDataParam: make([]bool, len(fn.Params)),
+		leakFree:       make([]bool, len(fn.FreeVars)),
 
 		writeParam:  make([]bool, len(fn.Params)),
 		writeFree:   make([]bool, len(fn.FreeVars)),
@@ -635,8 +641,21 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 				return true
 			})
 			s.writeParam[i] = fwdHas(g, n, isWrite)
-			if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
-				s.spawnParam[i] = regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
+			if !s.isoParam[i] {
+				if _, isSig := p.Type().Underlying().(*types.Signature); isSig {
+					s.spawnParam[i] = regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
+				} else if fn.Signature == nil || fn.Signature.Recv() == nil || i > 0 {
+					s.spawnDataParam[i] = regionHas(g, n, func(e event) bool {
+						if e.kind != evTransfer || e.instr == nil {
+							return false
+						}
+						if sp, isSpawn := st.spawnOf(e.instr); isSpawn && sp.via != "sync.Pool.New" {
+							return true
+						}
+						return strings.HasPrefix(e.desc, "started on a goroutine by ") ||
+							strings.HasPrefix(e.desc, "captured by a goroutine started by ")
+					})
+				}
 			}
 		}
 	}
@@ -755,6 +774,7 @@ func fwdHas(g *graph, n *node, bad func(event) bool) bool {
 func sameSummary(a, b *summary) bool {
 	return a.fresh == b.fresh && slices.Equal(a.freshResult, b.freshResult) &&
 		slices.Equal(a.leakParam, b.leakParam) && slices.Equal(a.spawnParam, b.spawnParam) &&
+		slices.Equal(a.spawnDataParam, b.spawnDataParam) &&
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
 		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) && slices.Equal(a.links, b.links)
@@ -900,6 +920,7 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.leakParam = orInto(prev.leakParam, next.leakParam)
 	out.leakBesides = orInto(prev.leakBesides, next.leakBesides)
 	out.spawnParam = orInto(prev.spawnParam, next.spawnParam)
+	out.spawnDataParam = orInto(prev.spawnDataParam, next.spawnDataParam)
 	out.leakFree = orInto(prev.leakFree, next.leakFree)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)

@@ -186,6 +186,10 @@ type state struct {
 	// enclosing function is walked once, not once per identifier.
 	litBindings map[ast.Node]map[*types.Var][]*ast.FuncLit
 	litBorrows  map[litKey][]capturedBorrow
+
+	// pkgTypes caches package-visible concrete types for open interface receiver fallback.
+	pkgTypes      []types.Type
+	pkgTypesBuilt bool
 }
 
 // graphOf returns fn's alias graph. Call it only after computeSummaries: graphs built during the

@@ -33,7 +33,7 @@ import (
 // joins returns the parent instructions that end the moves made at t, or nil when t is not a spawn
 // site or the goroutine cannot hand anything back.
 func (st *state) joins(g *graph, t transfer) map[ssa.Instruction]bool {
-	sp, ok := spawnOf(t.instr)
+	sp, ok := st.spawnOf(t.instr)
 	if !ok {
 		return nil
 	}

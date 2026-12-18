@@ -43,6 +43,8 @@ type spawner struct {
 var spawners = map[string]spawner{
 	"time.AfterFunc":                            {arg: 1},
 	"context.AfterFunc":                         {arg: 1},
+	"runtime.AddCleanup":                        {arg: 1},
+	"(*testing.B).RunParallel":                  {arg: 1, repeated: true},
 	"(*sync.WaitGroup).Go":                      {arg: 1, wait: "(*sync.WaitGroup).Wait"},
 	"(*golang.org/x/sync/errgroup.Group).Go":    {arg: 1, wait: "(*golang.org/x/sync/errgroup.Group).Wait"},
 	"(*golang.org/x/sync/errgroup.Group).TryGo": {arg: 1, wait: "(*golang.org/x/sync/errgroup.Group).Wait"},
@@ -52,11 +54,134 @@ var spawners = map[string]spawner{
 	"(*net/http.ServeMux).Handle":               {arg: 2, repeated: true, handler: true},
 }
 
+// isPoolNewStore reports whether st stores a non-constant callback into (*sync.Pool).New.
+func isPoolNewStore(st *ssa.Store) bool {
+	if _, isConst := st.Val.(*ssa.Const); isConst {
+		return false
+	}
+	fa, ok := st.Addr.(*ssa.FieldAddr)
+	if !ok {
+		return false
+	}
+	ptr, ok := fa.X.Type().Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	named, ok := ptr.Elem().(*types.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+		return false
+	}
+	if named.Obj().Pkg().Path() != "sync" || named.Obj().Name() != "Pool" {
+		return false
+	}
+	str, ok := named.Underlying().(*types.Struct)
+	if !ok || fa.Field < 0 || fa.Field >= str.NumFields() {
+		return false
+	}
+	return str.Field(fa.Field).Name() == "New"
+}
+
+// isTimerResetCall reports whether ins is a call to (*time.Timer).Reset on a receiver.
+func isTimerResetCall(ins ssa.Instruction) (ssa.Value, bool) {
+	c, ok := ins.(*ssa.Call)
+	if !ok || c.Call.IsInvoke() {
+		return nil, false
+	}
+	callee := c.Call.StaticCallee()
+	if callee == nil {
+		return nil, false
+	}
+	obj, ok := callee.Object().(*types.Func)
+	if !ok || obj.Origin().FullName() != "(*time.Timer).Reset" || len(c.Call.Args) == 0 {
+		return nil, false
+	}
+	return c.Call.Args[0], true
+}
+
+// timerResetCalls returns all (*time.Timer).Reset calls reachable forward from the *time.Timer
+// returned by a time.AfterFunc call af.
+func timerResetCalls(af *ssa.Call) []*ssa.Call {
+	if af == nil {
+		return nil
+	}
+	var resets []*ssa.Call
+	seenVal := map[ssa.Value]bool{}
+	seenReset := map[*ssa.Call]bool{}
+	queue := []ssa.Value{af}
+	seenVal[af] = true
+	enqueue := func(v ssa.Value) {
+		if v != nil && !seenVal[v] {
+			seenVal[v] = true
+			queue = append(queue, v)
+		}
+	}
+	for len(queue) > 0 {
+		v := queue[0]
+		queue = queue[1:]
+		refs := v.Referrers()
+		if refs == nil {
+			continue
+		}
+		for _, r := range *refs {
+			switch x := r.(type) {
+			case *ssa.Call:
+				if recv, ok := isTimerResetCall(x); ok && recv == v {
+					if !seenReset[x] {
+						seenReset[x] = true
+						resets = append(resets, x)
+					}
+				}
+			case *ssa.Phi:
+				enqueue(x)
+			case *ssa.ChangeType:
+				enqueue(x)
+			case *ssa.Store:
+				if x.Val == v {
+					if alloc, ok := x.Addr.(*ssa.Alloc); ok && alloc.Referrers() != nil {
+						for _, ar := range *alloc.Referrers() {
+							if ld, ok := ar.(*ssa.UnOp); ok {
+								enqueue(ld)
+							}
+						}
+					}
+				}
+			case *ssa.MakeClosure:
+				fn, ok := x.Fn.(*ssa.Function)
+				if !ok {
+					continue
+				}
+				for i, b := range x.Bindings {
+					if b == v && i < len(fn.FreeVars) {
+						enqueue(fn.FreeVars[i])
+					}
+				}
+			}
+		}
+	}
+	return resets
+}
+
+// timerIsReset reports whether the *time.Timer returned by a time.AfterFunc call is ever passed to
+// (*time.Timer).Reset.
+func timerIsReset(af *ssa.Call) bool {
+	return len(timerResetCalls(af)) > 0
+}
+
 // spawnOf returns the spawn site ins is, if any.
 func spawnOf(ins ssa.Instruction) (spawnSite, bool) {
 	switch ins := ins.(type) {
 	case *ssa.Go:
 		return spawnSite{ins: ins, fn: ins.Call.Value, arg: -1, args: ins.Call.Args}, true
+	case *ssa.Store:
+		if isPoolNewStore(ins) {
+			return spawnSite{
+				ins:     ins,
+				fn:      ins.Val,
+				arg:     -1,
+				via:     "sync.Pool.New",
+				spawner: spawner{arg: -1, repeated: true},
+			}, true
+		}
 	case *ssa.Call:
 		cc := ins.Common()
 		if cc.IsInvoke() {
@@ -70,20 +195,170 @@ func spawnOf(ins ssa.Instruction) (spawnSite, bool) {
 		if !ok {
 			return spawnSite{}, false
 		}
-		name := obj.FullName()
+		name := obj.Origin().FullName()
 		sp, ok := spawners[name]
 		if !ok || sp.arg >= len(cc.Args) {
 			return spawnSite{}, false
+		}
+		if name == "time.AfterFunc" && timerIsReset(ins) {
+			sp.repeated = true
 		}
 		return spawnSite{ins: ins, fn: cc.Args[sp.arg], arg: sp.arg, via: name, spawner: sp}, true
 	}
 	return spawnSite{}, false
 }
 
+// invokeTarget is a concrete method resolved for an interface call (cc.IsInvoke()).
+type invokeTarget struct {
+	fn       *ssa.Function
+	obj      *types.Func
+	fullName string
+}
+
+// pkgConcreteTypes returns package-visible concrete types (named types T and *T in package scope,
+// method receivers in the package's source functions, and concrete types boxed into interfaces in
+// the package), cached in deterministic order.
+func (st *state) pkgConcreteTypes() []types.Type {
+	if st.pkgTypesBuilt {
+		return st.pkgTypes
+	}
+	st.pkgTypesBuilt = true
+	var out []types.Type
+	add := func(t types.Type) {
+		if t == nil || types.IsInterface(t) {
+			return
+		}
+		for _, ex := range out {
+			if types.Identical(ex, t) {
+				return
+			}
+		}
+		out = append(out, t)
+	}
+	if st.pass != nil && st.pass.Pkg != nil {
+		scope := st.pass.Pkg.Scope()
+		for _, name := range scope.Names() {
+			tn, ok := scope.Lookup(name).(*types.TypeName)
+			if !ok || tn.IsAlias() {
+				continue
+			}
+			t := tn.Type()
+			if named, ok := t.(*types.Named); ok && named.TypeParams().Len() > 0 {
+				continue
+			}
+			add(t)
+			add(types.NewPointer(t))
+		}
+	}
+	if st.ssa != nil {
+		for _, fn := range st.ssa.SrcFuncs {
+			if recv := fn.Signature.Recv(); recv != nil {
+				add(recv.Type())
+			}
+			forEachInstr(fn, func(ins ssa.Instruction) {
+				if mi, ok := ins.(*ssa.MakeInterface); ok {
+					add(mi.X.Type())
+				}
+			})
+		}
+	}
+	st.pkgTypes = out
+	return out
+}
+
+// resolveInvokeTargets resolves the concrete methods an interface call cc in caller may dispatch
+// to, using the bounded backward value tracer (trace.go). When the receiver is an open parameter or
+// hits the trace limit, package-visible concrete implementations of the interface are also included.
+func (st *state) resolveInvokeTargets(caller *ssa.Function, cc *ssa.CallCommon) []invokeTarget {
+	if st == nil || !cc.IsInvoke() || st.ssa == nil || st.ssa.Pkg == nil || st.ssa.Pkg.Prog == nil {
+		return nil
+	}
+	q := st.ask()
+	concretes, incomplete := q.resolveInterfaceTypes(caller, cc.Value)
+	if incomplete || len(concretes) == 0 {
+		if iface, ok := cc.Value.Type().Underlying().(*types.Interface); ok && iface.NumMethods() > 0 {
+			for _, ct := range st.pkgConcreteTypes() {
+				if !types.Implements(ct, iface) {
+					continue
+				}
+				dup := false
+				for _, ex := range concretes {
+					if types.Identical(ex, ct) {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					concretes = append(concretes, ct)
+				}
+			}
+		}
+	}
+	prog := st.ssa.Pkg.Prog
+	var targets []invokeTarget
+	seen := map[*types.Func]bool{}
+	for _, ct := range concretes {
+		sel := prog.MethodSets.MethodSet(ct).Lookup(cc.Method.Pkg(), cc.Method.Name())
+		if sel == nil {
+			continue
+		}
+		mObj, ok := sel.Obj().(*types.Func)
+		if !ok {
+			continue
+		}
+		orig := mObj.Origin()
+		if seen[orig] {
+			continue
+		}
+		seen[orig] = true
+		fn := prog.FuncValue(orig)
+		if fn == nil {
+			fn = prog.MethodValue(sel)
+		}
+		targets = append(targets, invokeTarget{
+			fn:       fn,
+			obj:      orig,
+			fullName: orig.FullName(),
+		})
+	}
+	return targets
+}
+
+// spawnOf returns the spawn site ins is, including interface calls whose resolved concrete target
+// is in the spawner catalog.
+func (st *state) spawnOf(ins ssa.Instruction) (spawnSite, bool) {
+	if sp, ok := spawnOf(ins); ok {
+		return sp, true
+	}
+	c, ok := ins.(*ssa.Call)
+	if !ok || !c.Call.IsInvoke() || st == nil {
+		return spawnSite{}, false
+	}
+	cc := c.Common()
+	for _, tgt := range st.resolveInvokeTargets(c.Parent(), cc) {
+		sp, ok := spawners[tgt.fullName]
+		if !ok || sp.arg < 1 {
+			continue
+		}
+		argIdx := sp.arg - 1 // invoke Args omit the receiver
+		if argIdx >= len(cc.Args) {
+			continue
+		}
+		sp.arg = argIdx
+		return spawnSite{ins: c, fn: cc.Args[argIdx], arg: argIdx, via: tgt.fullName, spawner: sp}, true
+	}
+	return spawnSite{}, false
+}
+
 // receiver returns the value a method spawner was called on.
 func (sp spawnSite) receiver() ssa.Value {
-	if c, ok := sp.ins.(*ssa.Call); ok && sp.wait != "" && len(c.Call.Args) > 0 {
-		return c.Call.Args[0]
+	if c, ok := sp.ins.(*ssa.Call); ok && sp.wait != "" {
+		if c.Call.IsInvoke() {
+			return c.Call.Value
+		}
+		if len(c.Call.Args) > 0 {
+			return c.Call.Args[0]
+		}
 	}
 	return nil
 }
