@@ -44,7 +44,7 @@ func closureClosesCreatorWrites(w io.WriteCloser) {
 }
 
 func deferredClosureCloses(w io.WriteCloser) {
-	defer func() { w.Close() }() // MISS(ERR005): ft-fe6eb6d8: the Close is in a deferred closure, a different function from the write
+	defer func() { w.Close() }() // HIT(ERR005): deferred closure Close is replayed at the enclosing function's exit
 	_, _ = w.Write(nil)
 }
 
@@ -59,13 +59,13 @@ func localCapturedByClosure() {
 func fieldThroughCapturedPointer(h *holder) func() {
 	return func() {
 		_, _ = h.w.Write(nil)
-		defer h.w.Close() // MISS(ERR005): ft-fe6eb6d8: the two loads of h.w are different SSA values with no shared written flag
+		defer h.w.Close() // HIT(ERR005): per-store path versioning unifies both loads of h.w
 	}
 }
 
 func fieldThroughCapturedPointerTwin(h *holder) {
 	_, _ = h.w.Write(nil)
-	defer h.w.Close() // MISS(ERR005): ft-fe6eb6d8: the two loads of h.w are different SSA values with no shared written flag
+	defer h.w.Close() // HIT(ERR005): per-store path versioning unifies both loads of h.w
 }
 
 func fieldOfCapturedByRef() func() {
@@ -73,7 +73,7 @@ func fieldOfCapturedByRef() func() {
 	h.w = open()
 	return func() {
 		_, _ = h.w.Write(nil)
-		defer h.w.Close() // MISS(ERR005): ft-fe6eb6d8: the two loads of h.w are different SSA values with no shared written flag
+		defer h.w.Close() // HIT(ERR005): per-store path versioning unifies both loads of h.w
 		h.n++
 	}
 }
@@ -82,13 +82,13 @@ func fieldOfCapturedByRef() func() {
 func derefOfCapturedPointer(pw *io.WriteCloser) func() {
 	return func() {
 		_, _ = (*pw).Write(nil)
-		defer (*pw).Close() // MISS(ERR005): ft-fe6eb6d8: the two loads of *pw are different SSA values with no shared written flag
+		defer (*pw).Close() // HIT(ERR005): per-store path versioning unifies both loads of *pw
 	}
 }
 
 func derefOfCapturedPointerTwin(pw *io.WriteCloser) {
 	_, _ = (*pw).Write(nil)
-	defer (*pw).Close() // MISS(ERR005): ft-fe6eb6d8: the two loads of *pw are different SSA values with no shared written flag
+	defer (*pw).Close() // HIT(ERR005): per-store path versioning unifies both loads of *pw
 }
 
 // The write is in an outer closure and the Close in a closure nested in it.
@@ -96,14 +96,14 @@ func nestedClosureCloses(w io.WriteCloser) func() func() {
 	return func() func() {
 		_, _ = w.Write(nil)
 		return func() {
-			w.Close() // MISS(ERR005): ft-fe6eb6d8: the Close is in a closure nested in the one that writes
+			w.Close() // HIT(ERR005): returned closure Close is replayed at the return site
 		}
 	}
 }
 
 // Range-over-func: the body is a closure of its own.
 func deferBeforeLoopBodyWrites(w io.WriteCloser) {
-	defer w.Close() // MISS(ERR005): ft-fe6eb6d8: the write is in the range-over-func body, a closure; the plain for loop reports this
+	defer w.Close() // HIT(ERR005): range-over-func yield closure write is replayed at the iterator call
 	for range seq(2) {
 		_, _ = w.Write(nil)
 	}
@@ -119,7 +119,7 @@ func bodyWritesClosureCloses(w io.WriteCloser) {
 func writeInClosureDeferInBody(w io.WriteCloser) {
 	write := func() { _, _ = w.Write(nil) }
 	for range seq(2) {
-		defer w.Close() // MISS(ERR005): ft-fe6eb6d8: the write is in another closure that the body calls
+		defer w.Close() // HIT(ERR005): captured helper closure write is replayed inside the range-over-func body
 		write()
 	}
 }
@@ -127,7 +127,7 @@ func writeInClosureDeferInBody(w io.WriteCloser) {
 func writeAfterLoopInClosure(w io.WriteCloser) func() {
 	return func() {
 		for range seq(2) {
-			defer w.Close() // MISS(ERR005): ft-fe6eb6d8: the body's deferred close is resolved at the yield function's return, which does not see the write after the loop
+			defer w.Close() // HIT(ERR005): range-over-func deferred Close is attached to the enclosing function's exit
 		}
 		_, _ = w.Write(nil)
 	}
