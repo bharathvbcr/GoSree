@@ -227,8 +227,8 @@ func (b *packageBuilder) diagnostics(findings []gusseterr.Finding, ix *annot.Ind
 		}
 		seenLineRule[dk] = true
 
-		if ix.Suppressed(site.pos) {
-			ix.Mute(site.pos)
+		if ix.SuppressedForRule(site.pos, cat) {
+			ix.MuteForRule(site.pos, cat)
 			summary.FindingsMuted++
 			continue
 		}

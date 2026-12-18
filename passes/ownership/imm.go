@@ -14,6 +14,7 @@ import (
 
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/wholeprog"
 )
 
 // validateImm decides which //gosree:imm annotations hold. An imm type must be a struct whose fields
@@ -30,6 +31,9 @@ func (st *state) validateImm() {
 	for changed := true; changed; {
 		changed = false
 		cls := kinds.NewClassifier(func(tn *types.TypeName) bool {
+			if st.wp != nil && st.wp.IsTypeSafeInWholeProgram(tn) {
+				return true
+			}
 			if tn.Pkg() == st.pass.Pkg {
 				return st.imm[tn]
 			}
@@ -42,7 +46,7 @@ func (st *state) validateImm() {
 			if !st.imm[tn] {
 				continue
 			}
-			if msg := immShapeProblem(tn, cls, st.ix.Guarded); msg != "" {
+			if msg := immShapeProblemWP(tn, cls, st.ix.Guarded, st.wp); msg != "" {
 				st.imm[tn] = false
 				problems[tn] = msg
 				changed = true
@@ -94,6 +98,10 @@ func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type
 }
 
 func immShapeProblem(tn *types.TypeName, cls *kinds.Classifier, guarded map[*types.Var]*types.Var) string {
+	return immShapeProblemWP(tn, cls, guarded, nil)
+}
+
+func immShapeProblemWP(tn *types.TypeName, cls *kinds.Classifier, guarded map[*types.Var]*types.Var, wp *wholeprog.Program) string {
 	if _, isNamed := tn.Type().(*types.Named); !isNamed {
 		return "it must be a defined struct type"
 	}
@@ -101,7 +109,13 @@ func immShapeProblem(tn *types.TypeName, cls *kinds.Classifier, guarded map[*typ
 	if !ok {
 		return "it must be a struct type"
 	}
+	if wp != nil && wp.IsTypeSafeInWholeProgram(tn) {
+		return ""
+	}
 	for f := range s.Fields() {
+		if wp != nil && wp.IsFieldSafeInWholeProgram(f) {
+			continue
+		}
 		if f.Exported() {
 			return fmt.Sprintf("field %s is exported, so other packages could write it", f.Name())
 		}

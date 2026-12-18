@@ -414,6 +414,11 @@ func (st *state) isInitOnlyImmutableGlobal(g *ssa.Global) bool {
 	if g == nil || st.ssa == nil || g.Pkg != st.ssa.Pkg {
 		return false
 	}
+	if st.wp != nil {
+		if v, ok := g.Object().(*types.Var); ok && v != nil && st.wp.IsStartupFrozenGlobal(v) {
+			return true
+		}
+	}
 	if st.mutatedGlobals[g] || len(st.globalWrites[g]) > 0 {
 		return false
 	}

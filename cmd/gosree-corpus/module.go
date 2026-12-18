@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"go/types"
 	"io"
 	"log"
 	"os"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/annot/stale"
+	"github.com/bharathvbcr/gosree/internal/wholeprog"
 	"github.com/bharathvbcr/gosree/passes/ownership"
 )
 
@@ -51,8 +53,9 @@ type moduleOpts struct {
 	tests    bool
 	patterns []string
 	out      string
-	list     bool
-	census   bool
+	list         bool
+	census       bool
+	wholeProgram bool
 	// diag receives diagnostics that are not failures: the count of skipped archive links.
 	diag io.Writer
 }
@@ -134,6 +137,30 @@ func runModule(o moduleOpts) {
 	pkgs = distinctPackages(pkgs)
 	if len(pkgs) == 0 {
 		log.Fatalf("no packages matched %q in %s", patterns, abs)
+	}
+	if o.wholeProgram {
+		wp, err := wholeprog.Build(pkgs, wholeprog.Config{})
+		if err != nil {
+			log.Fatalf("-whole-program: %v", err)
+		}
+		seen := map[*types.Package]bool{}
+		var typePkgs []*types.Package
+		var visit func(p *packages.Package)
+		visit = func(p *packages.Package) {
+			if p == nil || p.Types == nil || seen[p.Types] {
+				return
+			}
+			seen[p.Types] = true
+			typePkgs = append(typePkgs, p.Types)
+			for _, imp := range p.Imports {
+				visit(imp)
+			}
+		}
+		for _, p := range pkgs {
+			visit(p)
+		}
+		unregister := ownership.RegisterWholeProgram(typePkgs, wp)
+		defer unregister()
 	}
 	acts := analyze(pkgs)
 	if o.census {

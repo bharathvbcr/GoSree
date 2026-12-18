@@ -199,7 +199,7 @@ func enclosingFuncPos(fn *ssa.Function) token.Pos {
 
 func (bc *borrowChecker) report(pos token.Pos, cat, msg string) {
 	pos, msg, located := locate(bc.pass, pos, bc.fn, msg)
-	if bc.ix.Mute(pos) {
+	if bc.ix.MuteForRule(pos, cat) {
 		return
 	}
 	k := reportKey{pos: pos, cat: cat}
@@ -1191,7 +1191,7 @@ func (bc *borrowChecker) checkConflictingBorrows() {
 			}
 			// An escape hatch on either borrow site mutes the conflict. Both are asked through Mute, so
 			// each hatch that covers a site is recorded as used and is not reported as stale.
-			if m1, m2 := bc.ix.Mute(b1.Pos), bc.ix.Mute(b2.Pos); m1 || m2 {
+			if m1, m2 := bc.ix.MuteForRule(b1.Pos, ConflictingBorrow), bc.ix.MuteForRule(b2.Pos, ConflictingBorrow); m1 || m2 {
 				continue
 			}
 			bc.report(b2.Pos, ConflictingBorrow, msg)

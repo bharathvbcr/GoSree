@@ -74,10 +74,11 @@ func (f cmdFlag) truthy() bool {
 
 // plan is what gosree does with its command line before the driver sees it.
 type plan struct {
-	args     []string // the arguments the driver gets (without argv[0])
-	goflags  string   // text appended to GOFLAGS, so go list honours -tags
-	json     bool     // -json: the driver exits 0 even with findings, so gosree re-derives the exit code
-	warnings []string // printed to stderr before the run
+	args         []string // the arguments the driver gets (without argv[0])
+	goflags      string   // text appended to GOFLAGS, so go list honours -tags
+	json         bool     // -json: the driver exits 0 even with findings, so gosree re-derives the exit code
+	wholeProgram bool     // -whole-program: closed-world VTA call graph and ownership inference mode
+	warnings     []string // printed to stderr before the run
 }
 
 // parseCommandLine reads the flags that decide what a run covers or what its exit status means.
@@ -139,6 +140,9 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 			continue // consumed here: the driver would accept it and ignore it
 		case name == "json":
 			p.json = truthy()
+		case name == "whole-program":
+			p.wholeProgram = truthy()
+			continue // handled directly by cmd/gosree, not multichecker
 		case name == "test":
 			testsOff = !truthy() // like every flag, the last -test decides
 			record("test", !testsOff)

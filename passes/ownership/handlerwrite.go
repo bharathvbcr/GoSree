@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -139,6 +140,9 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				if _, guarded := st.slotOf(w.addr); guarded {
 					return // SAFE009 checks guarded memory at every access
 				}
+				if st.isWholeProgVerifiedLockedWrite(fn, ins, w.addr) {
+					return // whole-program verified mutex-synchronized write
+				}
 				if root, ok := walk.root(w.addr, r); ok && once(at(ins)) {
 					st.report(at(ins), HandlerWrite, fmt.Sprintf(
 						"%s is written here by a handler registered with %s%s, which shares it with every concurrent request",
@@ -160,6 +164,11 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				}
 			}
 			if cc.IsInvoke() {
+				if st.wp != nil {
+					if st.checkWholeProgCallWrites(at(ins), c, cc, r, walk, sp, regPos, once, true) {
+						return
+					}
+				}
 				for _, v := range append([]ssa.Value{cc.Value}, cc.Args...) {
 					if _, guarded := st.slotOf(v); guarded {
 						continue
@@ -197,6 +206,11 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 						}
 						targets = append(targets, t)
 					}
+				}
+			}
+			if len(rest) > 0 && st.wp != nil {
+				if st.checkWholeProgCallWrites(at(ins), c, cc, r, walk, sp, regPos, once, false) {
+					return
 				}
 			}
 			if len(rest) > 0 {
@@ -284,6 +298,125 @@ func (st *state) sharedClosureWrites(known []calledFunc, rest []ssa.Value, r map
 		}
 	}
 	return false
+}
+
+// checkWholeProgCallWrites resolves an interface invoke or dynamic function call using the
+// whole-program VTA call graph. It checks every concrete target for unguarded writes to shared
+// roots:
+//   - If all reachable targets are read-only or write only under verified mutex locks, returns true
+//     without reporting SAFE008.
+//   - If any target performs an unguarded write to a shared root, reports SAFE008 naming the exact
+//     concrete implementation and write instruction, and returns true.
+//   - If a whole-program budget was exceeded, reports HandlerWriteCut (SAFE008-incomplete) and returns true.
+//   - If VTA failed closed (reflection, unsafe.Pointer, plugin, unmodeled assembly, or unresolved),
+//     reports SAFE008 with the fail-closed reason and returns true.
+func (st *state) checkWholeProgCallWrites(pos token.Pos, ins ssa.CallInstruction, cc *ssa.CallCommon, r map[ssa.Value]string, walk *rootWalk, sp spawnSite, regPos token.Pos, once func(token.Pos) bool, isInvoke bool) bool {
+	// Collect shared-root arguments (index 0 = receiver for invoke, then args).
+	type sharedArg struct {
+		paramIdx int
+		val      ssa.Value
+		desc     string
+	}
+	var sharedArgs []sharedArg
+	if isInvoke {
+		if _, guarded := st.slotOf(cc.Value); !guarded {
+			if root, ok := walk.root(cc.Value, r); ok && !st.cls.Shareable(cc.Value.Type()) {
+				sharedArgs = append(sharedArgs, sharedArg{paramIdx: 0, val: cc.Value, desc: r[root]})
+			}
+		}
+		for i, a := range cc.Args {
+			if _, guarded := st.slotOf(a); guarded {
+				continue
+			}
+			if root, ok := walk.root(a, r); ok && !st.cls.Shareable(a.Type()) {
+				sharedArgs = append(sharedArgs, sharedArg{paramIdx: i + 1, val: a, desc: r[root]})
+			}
+		}
+	} else {
+		for i, a := range cc.Args {
+			if _, guarded := st.slotOf(a); guarded {
+				continue
+			}
+			if root, ok := walk.root(a, r); ok && !st.cls.Shareable(a.Type()) {
+				sharedArgs = append(sharedArgs, sharedArg{paramIdx: i, val: a, desc: r[root]})
+			}
+		}
+		// Also check if the called function value itself comes from shared memory.
+		if len(sharedArgs) == 0 {
+			if _, guarded := st.slotOf(cc.Value); !guarded {
+				if root, ok := walk.root(cc.Value, r); ok && !st.cls.Shareable(cc.Value.Type()) {
+					sharedArgs = append(sharedArgs, sharedArg{paramIdx: -1, val: cc.Value, desc: r[root]})
+				}
+			}
+		}
+	}
+	if len(sharedArgs) == 0 {
+		return true
+	}
+
+	res := st.wp.ResolveCall(ins)
+	if res.Cut {
+		st.report(pos, HandlerWriteCut, fmt.Sprintf(
+			"whole-program VTA resolution stopped early (%s), so writes through this call to memory shared by handler %s%s may be unreported",
+			res.Reason, sp.via, st.at(regPos)))
+		return true
+	}
+	if !res.Closed || len(res.Targets) == 0 {
+		if once(pos) {
+			kindDesc := "dynamic function call"
+			if isInvoke && cc.Method != nil {
+				kindDesc = "interface method " + cc.Method.Name()
+			}
+			st.report(pos, HandlerWrite, fmt.Sprintf(
+				"%s is passed to %s, which failed closed under whole-program VTA (%s), by a handler registered with %s%s, which shares it with every concurrent request",
+				sharedArgs[0].desc, kindDesc, res.Reason, sp.via, st.at(regPos)))
+		}
+		return true
+	}
+
+	// Check every VTA-resolved concrete target for unguarded writes.
+	for _, sa := range sharedArgs {
+		for _, target := range res.Targets {
+			wf := st.wp.CheckTargetWrites(target, sa.paramIdx)
+			if wf.Cut {
+				st.report(pos, HandlerWriteCut, fmt.Sprintf(
+					"whole-program write check for concrete target %s stopped early (%s), so a write to shared memory may be unreported",
+					calleeName(target), wf.Reason))
+				return true
+			}
+			if wf.Written {
+				if once(pos) {
+					kindDesc := "dynamic function call"
+					if isInvoke && cc.Method != nil {
+						kindDesc = "interface method " + cc.Method.Name()
+					}
+					implName := calleeName(target)
+					if wf.WriteFn != nil {
+						implName = calleeName(wf.WriteFn)
+					}
+					var related []analysis.RelatedInformation
+					if wf.WritePos.IsValid() {
+						related = append(related, analysis.RelatedInformation{
+							Pos:     wf.WritePos,
+							Message: fmt.Sprintf("unguarded write in concrete implementation %s", implName),
+						})
+					}
+					if regPos.IsValid() && regPos != pos {
+						related = append(related, analysis.RelatedInformation{
+							Pos:     regPos,
+							Message: TransferRelated,
+						})
+					}
+					st.reportRelated(pos, HandlerWrite, fmt.Sprintf(
+						"%s is passed to %s, which writes it in concrete implementation %s%s, by a handler registered with %s%s, which shares it with every concurrent request",
+						sa.desc, kindDesc, implName, st.at(wf.WritePos), sp.via, st.at(regPos)), related)
+				}
+				return true
+			}
+		}
+	}
+	// Every VTA-resolved concrete target is read-only or writes only under verified mutex locks!
+	return true
 }
 
 // checkCalleeWrites reports SAFE008 at a call the write check does not follow into (a function of
