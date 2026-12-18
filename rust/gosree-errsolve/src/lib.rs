@@ -2357,10 +2357,16 @@ mod tests {
     #[test]
     fn empty_package_roundtrip() {
         let frame = encode_package(&[]);
-        let out = solve_frame(&frame, || true).expect("solve empty");
+        let out = solve_frame(&frame, || true).unwrap_or_else(|e| panic!("solve empty: {e:?}"));
         assert_eq!(&out[0..4], b"GSR1");
-        assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()), 0);
-        assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(out[4..8].try_into().unwrap_or_else(|e| panic!("{e}"))),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[8..12].try_into().unwrap_or_else(|e| panic!("{e}"))),
+            0
+        );
     }
 
     #[test]
@@ -2484,7 +2490,8 @@ mod tests {
             ],
         };
 
-        let res = solve_package(&[buggy, fallback_ok], &mut || true).unwrap();
+        let res = solve_package(&[buggy, fallback_ok], &mut || true)
+            .unwrap_or_else(|e| panic!("solve failed: {e:?}"));
         assert_eq!(
             res.findings,
             vec![Finding {
@@ -2594,7 +2601,8 @@ mod tests {
             ],
         };
 
-        let res = solve_package(&[nilerr_fn, recovery_fn], &mut || true).unwrap();
+        let res = solve_package(&[nilerr_fn, recovery_fn], &mut || true)
+            .unwrap_or_else(|e| panic!("solve failed: {e:?}"));
         assert_eq!(
             res.findings,
             vec![Finding {
@@ -2668,7 +2676,8 @@ mod tests {
             }],
         };
 
-        let res = solve_package(&[f0, f1, f2], &mut || true).unwrap();
+        let res = solve_package(&[f0, f1, f2], &mut || true)
+            .unwrap_or_else(|e| panic!("solve failed: {e:?}"));
         assert_eq!(res.may_return_nil, vec![true, true, false]);
         assert_eq!(
             res.findings,
@@ -2712,7 +2721,8 @@ mod tests {
                 },
             ],
         };
-        let res = solve_package(&[fn_ir], &mut || true).unwrap();
+        let res =
+            solve_package(&[fn_ir], &mut || true).unwrap_or_else(|e| panic!("solve failed: {e:?}"));
         assert_eq!(
             res.findings,
             vec![Finding {
@@ -2951,7 +2961,7 @@ mod tests {
         }
         funcs
             .into_iter()
-            .map(|f| f.expect("every index filled"))
+            .map(|f| f.unwrap_or_else(|| panic!("every index filled")))
             .collect()
     }
 
@@ -3049,7 +3059,8 @@ mod tests {
                 if nil[i] || f.flags & FUNC_RETURNS_CONCRETE_ERR_PTR == 0 {
                     continue;
                 }
-                let solved = solve_function(i as u32, f, &nil, false, &mut || true).expect("solve");
+                let solved = solve_function(i as u32, f, &nil, false, &mut || true)
+                    .unwrap_or_else(|e| panic!("solve: {e:?}"));
                 if solved.func_may_return_nil {
                     nil[i] = true;
                     changed = true;
@@ -3068,7 +3079,7 @@ mod tests {
             for n in [4_096usize, 16_384, 65_536] {
                 let funcs = hub_chain(n, hub_first, false);
                 let (res, stats) = limited(&funcs, PHASE1_WORK_FACTOR, PHASE1_WORK_FLOOR);
-                let res = res.expect("solves");
+                let res = res.unwrap_or_else(|e| panic!("solves: {e:?}"));
                 let hub = if hub_first { 0 } else { n - 1 };
                 for (i, &nil) in res.may_return_nil.iter().enumerate() {
                     assert_eq!(nil, i != hub, "n={n} func {i}");
@@ -3134,7 +3145,8 @@ mod tests {
                 .collect();
             let want = naive_summaries(&funcs);
             flipped += want.iter().filter(|&&b| b).count();
-            let got = solve_package(&funcs, &mut || true).expect("solves");
+            let got =
+                solve_package(&funcs, &mut || true).unwrap_or_else(|e| panic!("solves: {e:?}"));
             assert_eq!(got.may_return_nil, want, "n={n}");
         }
         assert!(
@@ -3147,13 +3159,13 @@ mod tests {
     fn phase1_shapes_edge_cases() {
         // Empty and single function.
         assert!(solve_package(&[], &mut || true)
-            .expect("empty")
+            .unwrap_or_else(|e| panic!("empty: {e:?}"))
             .may_return_nil
             .is_empty());
         let single = chain(1, false);
         assert_eq!(
             solve_package(&single, &mut || true)
-                .expect("single")
+                .unwrap_or_else(|e| panic!("single: {e:?}"))
                 .may_return_nil,
             [true]
         );
@@ -3167,7 +3179,7 @@ mod tests {
         assert_eq!(naive_summaries(&selfrec), [false]);
         assert_eq!(
             solve_package(&selfrec, &mut || true)
-                .expect("self")
+                .unwrap_or_else(|e| panic!("self: {e:?}"))
                 .may_return_nil,
             [false]
         );
@@ -3180,7 +3192,8 @@ mod tests {
             hub_chain(60, true, true),
             hub_chain(60, false, true),
         ] {
-            let got = solve_package(&funcs, &mut || true).expect("solves");
+            let got =
+                solve_package(&funcs, &mut || true).unwrap_or_else(|e| panic!("solves: {e:?}"));
             assert_eq!(got.may_return_nil, naive_summaries(&funcs));
         }
         // Chain length exactly at MAX_FUNCS: a hub calling all of it is solved once each.
@@ -3199,7 +3212,7 @@ mod tests {
             for n in [1_024usize, 4_096, 16_384] {
                 let funcs = hub_chain(n, hub_first, true);
                 let (res, stats) = limited(&funcs, PHASE1_WORK_FACTOR, PHASE1_WORK_FLOOR);
-                res.expect("solves");
+                res.unwrap_or_else(|e| panic!("solves: {e:?}"));
                 let ratio = stats.work as f64 / package_size(&funcs) as f64;
                 assert!(
                     ratio < 3.0 && stats.solves <= 2 * n as u64,
@@ -3282,7 +3295,7 @@ mod tests {
                 PHASE1_WORK_FLOOR,
                 &mut stats,
             )
-            .expect("solves");
+            .unwrap_or_else(|e| panic!("solves: {e:?}"));
             assert!(
                 polls as u64 >= stats.sccs + stats.sweeps + stats.solves,
                 "{polls} polls, {stats:?}"
@@ -3309,12 +3322,14 @@ mod tests {
             .map(|v| if v == 0 { vec![] } else { vec![(v - 1) as u32] })
             .collect();
         let active = vec![true; N];
-        let (members, ends) = call_sccs(&callers, &active, &mut || true).expect("search");
+        let (members, ends) =
+            call_sccs(&callers, &active, &mut || true).unwrap_or_else(|e| panic!("search: {e:?}"));
         assert_eq!((members.len(), ends.len()), (N, N));
         // Function 0 calls 1 calls 2 ...: callees first, so N - 1 is solved first and 0 last.
         assert_eq!((members[0], members[N - 1]), ((N - 1) as u32, 0));
         callers[0] = vec![(N - 1) as u32];
-        let (members, ends) = call_sccs(&callers, &active, &mut || true).expect("search");
+        let (members, ends) =
+            call_sccs(&callers, &active, &mut || true).unwrap_or_else(|e| panic!("search: {e:?}"));
         assert_eq!((members.len(), ends.len()), (N, 1));
     }
 
@@ -3372,7 +3387,7 @@ mod tests {
         let cost = decoded_bytes(&funcs);
         assert_eq!(
             decode_package_bounded(&frame, cost)
-                .expect("at the bound")
+                .unwrap_or_else(|e| panic!("at the bound: {e:?}"))
                 .len(),
             funcs.len()
         );
@@ -3432,9 +3447,10 @@ mod tests {
     #[test]
     fn response_cap_is_refused_before_encoding_with_the_native_text() {
         let frame = encode_package(&chain(10, false));
-        let full = solve_frame(&frame, || true).expect("solves");
+        let full = solve_frame(&frame, || true).unwrap_or_else(|e| panic!("solves: {e:?}"));
         assert_eq!(
-            solve_frame_bounded(&frame, || true, full.len()).expect("at the bound"),
+            solve_frame_bounded(&frame, || true, full.len())
+                .unwrap_or_else(|e| panic!("at the bound: {e:?}")),
             full
         );
         let err = solve_frame_bounded(&frame, || true, full.len() - 1).unwrap_err();
@@ -3527,7 +3543,7 @@ mod tests {
                 PHASE1_WORK_FACTOR,
                 PHASE1_WORK_FLOOR,
             );
-            res.expect("solves");
+            res.unwrap_or_else(|e| panic!("solves: {e:?}"));
             let want = blocks as u64 * (slots as u64).max(1);
             assert_eq!(stats.work, want, "{blocks} blocks x {slots} slots");
             assert_eq!(package_size(std::slice::from_ref(&f)), want);

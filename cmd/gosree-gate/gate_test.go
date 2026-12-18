@@ -250,6 +250,7 @@ func TestGateStdFlagCleanUserPackage(t *testing.T) {
 // residing outside a directory is never considered to originate within that directory,
 // even if the symlink resolves to a target inside the directory.
 func TestFileOriginatesInDir_SymlinkOutsideDir(t *testing.T) {
+	//lint:ignore SA1019 test matches isStandardLibrary's runtime.GOROOT lookup
 	goroot := runtime.GOROOT()
 	if goroot == "" {
 		t.Skip("GOROOT not available")
@@ -287,6 +288,7 @@ func TestFileOriginatesInDir_SymlinkOutsideDir(t *testing.T) {
 
 // TestIsStandardLibrary_PureGoUnitTests tests isStandardLibrary with pure Go compilation units.
 func TestIsStandardLibrary_PureGoUnitTests(t *testing.T) {
+	//lint:ignore SA1019 test matches isStandardLibrary's runtime.GOROOT lookup
 	goroot := runtime.GOROOT()
 	if goroot == "" {
 		t.Skip("GOROOT not available")
@@ -355,6 +357,7 @@ func TestIsStandardLibrary_PureGoUnitTests(t *testing.T) {
 // TestGateSymlinkMixedFileStdlibEvasionHalt verifies that a compilation unit combining
 // user code with a symlink to a stdlib file and -std is halted before object emission.
 func TestGateSymlinkMixedFileStdlibEvasionHalt(t *testing.T) {
+	//lint:ignore SA1019 test matches isStandardLibrary's runtime.GOROOT lookup
 	goroot := runtime.GOROOT()
 	if goroot == "" {
 		t.Skip("GOROOT not available")

@@ -10,6 +10,8 @@ import (
 // advCondChain is one function of nBlocks blocks and nSlots slots in which every block but the
 // last ends in a two-way Cond whose targets are both the next block, so each block owns the
 // maximum four abstract states (entry, exit, two edges) in either engine.
+//
+//lint:ignore U1000 helper retained for adversarial tests
 func advCondChain(nBlocks, nSlots int) gusseterr.FuncIR {
 	blocks := make([]gusseterr.BlockIR, nBlocks)
 	for i := range blocks {
@@ -30,6 +32,8 @@ func advCondChain(nBlocks, nSlots int) gusseterr.FuncIR {
 // own block of one long Jump chain (binds all reach each other, so nothing merges and every
 // bind block pays a full reachability sweep over the remaining chain). nBlocks must exceed
 // nClasses*perClass. One single-edge phi makes the function a merge candidate.
+//
+//lint:ignore U1000 helper retained for adversarial tests
 func advManyClasses(nClasses, perClass, nBlocks int) gusseterr.FuncIR {
 	nSlots := nClasses + 1
 	slotFlags := make([]uint8, nSlots)
@@ -63,6 +67,8 @@ func advManyClasses(nClasses, perClass, nBlocks int) gusseterr.FuncIR {
 // error with `err != nil` and uses the companion (slot 0 of each branch is its companion). When
 // checkErr is false the join uses the companion without a check. tail inserts that many Jump
 // blocks after the join so reachability sweeps are long.
+//
+//lint:ignore U1000 helper retained for adversarial tests
 func advExclusiveBinds(k, tail int, checkErr bool) gusseterr.FuncIR {
 	// slots: [0..k) companions, [k..2k) per-branch errs, 2k merged err, 2k+1 merged companion.
 	nSlots := 2*k + 2

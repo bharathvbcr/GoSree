@@ -20,7 +20,7 @@ fn block(ops: Vec<OpIR>, term: Terminator) -> BlockIR {
 }
 
 fn solve(funcs: &[FuncIR]) -> PackageResult {
-    solve_package(funcs, &mut || true).expect("solve")
+    solve_package(funcs, &mut || true).unwrap_or_else(|e| panic!("solve: {e:?}"))
 }
 
 fn rules(res: &PackageResult) -> Vec<(u32, u8)> {
@@ -145,7 +145,8 @@ fn callgraph_cap_fails_closed_instead_of_exporting_optimistic_summaries() {
     // Two sweeps change a summary and a third, unchanged one confirms the fixpoint. A fixpoint
     // reached on the last permitted sweep without that confirmation is not trusted.
     assert!(solve_package_capped(&funcs, &mut || true, 3).is_ok());
-    let res = solve_package_capped(&funcs, &mut || true, 64).expect("converges");
+    let res = solve_package_capped(&funcs, &mut || true, 64)
+        .unwrap_or_else(|e| panic!("converges: {e:?}"));
     assert!(res.may_return_nil.iter().all(|&b| b));
 
     // The same chain left open is singleton components needing two sweeps each, at any length.
@@ -163,11 +164,13 @@ fn public_entry_converges_on_chains_up_to_max_funcs() {
     // length up to MAX_FUNCS converge.
     for n in [4_097, MAX_FUNCS] {
         let funcs = call_cycle(n);
-        let res = solve_package(&funcs, &mut || true).expect("cycle converges");
+        let res = solve_package(&funcs, &mut || true)
+            .unwrap_or_else(|e| panic!("cycle converges: {e:?}"));
         assert!(res.may_return_nil.iter().all(|&b| b));
         let funcs = call_chain(n);
         let start = std::time::Instant::now();
-        let res = solve_package(&funcs, &mut || true).expect("converges");
+        let res =
+            solve_package(&funcs, &mut || true).unwrap_or_else(|e| panic!("converges: {e:?}"));
         eprintln!("chain n={n}: {:?}", start.elapsed());
         assert_eq!(res.may_return_nil.len(), n);
         assert!(res.may_return_nil.iter().all(|&b| b));
@@ -451,7 +454,7 @@ fn scattered_two_chain_package(n: usize) -> (Vec<FuncIR>, Vec<bool>) {
     (
         funcs
             .into_iter()
-            .map(|f| f.expect("every index placed"))
+            .map(|f| f.unwrap_or_else(|| panic!("every index placed")))
             .collect(),
         in_a,
     )
@@ -466,7 +469,8 @@ fn package_over_the_old_function_limit_solves_with_cross_function_errors() {
     let n = 20_480;
     let (funcs, in_a) = scattered_two_chain_package(n);
     let frame = encode_package(&funcs);
-    let resp = solve_frame(&frame, || true).expect("a 20,480-function package solves");
+    let resp = solve_frame(&frame, || true)
+        .unwrap_or_else(|e| panic!("a 20,480-function package solves: {e:?}"));
     assert_eq!(&resp[0..4], b"GSR1");
     let res = solve(&funcs);
     assert_eq!(

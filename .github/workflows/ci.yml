@@ -29,7 +29,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
-          ref: 0ab48cae95fe126b94cc02189b88f47f36da19f1
+          ref: 4bf426aeaa18a3f70908b87f7385835be553bd9a
           path: third_party/gusset
           persist-credentials: false
 
@@ -54,7 +54,7 @@ jobs:
       - name: Setup Go toolchain
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
-          go-version-file: go.mod
+          go-version: '1.27.x'
           cache: false
 
       # The Go half of gusset comes from the go.mod pin and the Rust half from the
@@ -71,25 +71,67 @@ jobs:
           [[ "$pinned" =~ ^[0-9a-f]{12}$ ]] || { echo "gusset pin $version is not a pseudo-version"; exit 1; }
           test "$pinned" = "$checkout"
 
-      - name: Rust solver format, clippy, test, and release archive
+      - name: Rust solver debug and release tests, and staged release archive
         shell: bash
         run: |
           set -euo pipefail
-          cargo fmt --manifest-path rust/Cargo.toml --all -- --check
-          cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
           cargo test --manifest-path rust/Cargo.toml --locked --workspace
+          cargo test --manifest-path rust/Cargo.toml --locked --workspace --release
           cargo build --manifest-path rust/Cargo.toml --locked --release
           test -f rust/target/release/libgusset.a
           bash scripts/stage-gusset.sh
           test -f rust/target/gusset/libgusset.a
 
-      - name: Go vet and full test suite
+      - name: Install pinned lint tools
+        shell: bash
+        run: tools/ci/lint.sh install
+
+      - name: Lint — gofmt
+        if: success() || failure()
+        shell: bash
+        run: tools/ci/lint.sh gofmt
+
+      - name: Lint — go vet
+        if: success() || failure()
+        shell: bash
+        run: tools/ci/lint.sh go-vet
+
+      - name: Lint — staticcheck
+        if: success() || failure()
+        shell: bash
+        run: tools/ci/lint.sh staticcheck
+
+      - name: Lint — govulncheck
+        if: success() || failure()
+        shell: bash
+        run: tools/ci/lint.sh govulncheck
+
+      - name: Lint — forbidden patterns
+        if: success() || failure()
+        shell: bash
+        run: tools/ci/lint.sh forbidden-patterns
+
+      - name: Lint — cargo fmt
+        if: success() || failure()
+        shell: bash
+        run: tools/ci/lint.sh cargo-fmt
+
+      - name: Lint — cargo clippy
+        if: success() || failure()
+        shell: bash
+        run: tools/ci/lint.sh cargo-clippy
+
+      - name: Lint — cargo deny
+        if: success() || failure()
+        shell: bash
+        run: tools/ci/lint.sh cargo-deny
+
+      - name: Go full test suite
         shell: bash
         env:
           GOWORK: "off"
         run: |
           set -euo pipefail
-          go vet ./...
           go test -timeout 30m -count=1 ./...
 
       - name: Install pinned Lean 4 kernel and lean4checker

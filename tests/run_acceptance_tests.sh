@@ -86,27 +86,42 @@ DURATION_S=${SECONDS}
 TOTAL_PASS=0; TOTAL_FAIL=0; TOTAL_SKIP=0; TOTAL_WANT=0
 declare -a ROWS=()
 EMPTY_TIERS=""
+SKIPPED_ONLY_TIERS=""
+ZERO_PASS_TIERS=""
 for t in "${TIERS[@]}"; do
   p=$(count "^--- PASS: TestTier${t}_")
   f=$(count "^--- FAIL: TestTier${t}_")
   s=$(count "^--- SKIP: TestTier${t}_")
   w=$(want_lines "$t")
   ROWS+=("$t $p $f $s $w")
-  # A tier that ran nothing proved nothing, whatever the other tiers did.
-  if [[ $((p + f + s)) -eq 0 ]]; then EMPTY_TIERS="${EMPTY_TIERS:+${EMPTY_TIERS} }${t}"; fi
+  # A tier that passed nothing proved nothing, whether it ran zero tests or skipped all of them.
+  if [[ $((p + f + s)) -eq 0 ]]; then
+    EMPTY_TIERS="${EMPTY_TIERS:+${EMPTY_TIERS} }${t}"
+  elif [[ "${p}" -eq 0 && "${f}" -eq 0 && "${s}" -gt 0 ]]; then
+    SKIPPED_ONLY_TIERS="${SKIPPED_ONLY_TIERS:+${SKIPPED_ONLY_TIERS} }${t}"
+  fi
+  if [[ "${p}" -eq 0 ]]; then
+    ZERO_PASS_TIERS="${ZERO_PASS_TIERS:+${ZERO_PASS_TIERS} }${t}"
+  fi
   TOTAL_PASS=$((TOTAL_PASS + p)); TOTAL_FAIL=$((TOTAL_FAIL + f))
   TOTAL_SKIP=$((TOTAL_SKIP + s)); TOTAL_WANT=$((TOTAL_WANT + w))
 done
 
-if [[ "${TEST_EXIT_CODE}" -eq 0 && "${TOTAL_FAIL}" -eq 0 && "${TOTAL_PASS}" -gt 0 && -z "${EMPTY_TIERS}" ]]; then
+if [[ "${TEST_EXIT_CODE}" -eq 0 && "${TOTAL_FAIL}" -eq 0 && "${TOTAL_PASS}" -gt 0 && -z "${ZERO_PASS_TIERS}" ]]; then
   STATUS="PASSED"
 else
   STATUS="FAILED"
 fi
 
 if [[ "${JSON_OUTPUT}" == true ]]; then
-  printf '{\n  "status": "%s",\n  "tier": "%s",\n  "go_test_exit_code": %d,\n  "duration_s": %d,\n  "tiers": [' \
+  printf '{\n  "status": "%s",\n  "tier": "%s",\n  "go_test_exit_code": %d,\n  "duration_s": %d,\n  "skipped_only_tiers": [' \
     "${STATUS}" "${TIER}" "${TEST_EXIT_CODE}" "${DURATION_S}"
+  sep=""
+  for t in ${SKIPPED_ONLY_TIERS}; do
+    printf '%s%d' "${sep}" "${t}"
+    sep=", "
+  done
+  printf '],\n  "tiers": ['
   sep=""
   for row in "${ROWS[@]}"; do
     read -r t p f s w <<< "${row}"
@@ -133,8 +148,15 @@ if [[ "${STATUS}" == "PASSED" ]]; then
   echo "PASSED"
   exit 0
 fi
+REASONS=""
 if [[ -n "${EMPTY_TIERS}" ]]; then
-  echo "FAILED (tier(s) ${EMPTY_TIERS} ran no tests; go test exit code ${TEST_EXIT_CODE})"
+  REASONS="tier(s) ${EMPTY_TIERS} ran no tests"
+fi
+if [[ -n "${SKIPPED_ONLY_TIERS}" ]]; then
+  REASONS="${REASONS:+${REASONS}; }tier(s) ${SKIPPED_ONLY_TIERS} skipped all tests with 0 passed"
+fi
+if [[ -n "${REASONS}" ]]; then
+  echo "FAILED (${REASONS}; go test exit code ${TEST_EXIT_CODE})"
 else
   echo "FAILED (go test exit code ${TEST_EXIT_CODE})"
 fi

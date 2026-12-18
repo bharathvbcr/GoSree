@@ -85,7 +85,8 @@ fn diamond_phi_late_predecessor_propagates_to_downstream_err004_and_err002() {
         ],
     };
 
-    let res = solve_package(&[err004_fn], &mut || true).expect("solve err004 diamond");
+    let res = solve_package(&[err004_fn], &mut || true)
+        .unwrap_or_else(|e| panic!("solve err004 diamond: {e:?}"));
     assert_eq!(
         res.may_return_nil,
         vec![true],
@@ -158,7 +159,8 @@ fn diamond_phi_late_predecessor_propagates_to_downstream_err004_and_err002() {
         ],
     };
 
-    let res2 = solve_package(&[err002_fn], &mut || true).expect("solve err002 diamond");
+    let res2 = solve_package(&[err002_fn], &mut || true)
+        .unwrap_or_else(|e| panic!("solve err002 diamond: {e:?}"));
     assert!(
         res2.findings.contains(&Finding {
             func_idx: 0,
@@ -246,7 +248,8 @@ fn cyclic_err_link_invalidation_converges_monotonically_without_oscillation() {
         ],
     };
 
-    let res = solve_package(&[loop_fn], &mut || true).expect("loop must converge");
+    let res = solve_package(&[loop_fn], &mut || true)
+        .unwrap_or_else(|e| panic!("loop must converge: {e:?}"));
     // On iteration 1, `s0` is `ErrLink::Tuple(0)`, so `s0 == nil` promotes `s1` to `Safe`.
     // On iteration 2 via back-edge `bb2 -> bb1`, `s0` was reassigned (`ErrLink::None`),
     // so `s0 == nil` no longer proves `s1` (from an unchecked path if any) was checked —
@@ -270,10 +273,11 @@ fn gse1_gsr1_binary_protocol_enforces_exact_framing_and_determinism() {
     let mut valid_empty = Vec::new();
     valid_empty.extend_from_slice(&REQ_MAGIC);
     valid_empty.extend_from_slice(&0u32.to_le_bytes());
-    let funcs = decode_package(&valid_empty).expect("valid empty GSE1");
+    let funcs = decode_package(&valid_empty).unwrap_or_else(|e| panic!("valid empty GSE1: {e:?}"));
     assert!(funcs.is_empty());
 
-    let out = solve_frame(&valid_empty, || true).expect("solve empty GSE1");
+    let out =
+        solve_frame(&valid_empty, || true).unwrap_or_else(|e| panic!("solve empty GSE1: {e:?}"));
     assert_eq!(&out[0..4], &RESP_MAGIC);
     assert_eq!(out.len(), 12); // magic(4) + num_funcs(4) + num_findings(4)
 

@@ -70,7 +70,8 @@ mod tests {
     #[test]
     fn solve_roundtrip_from_umbrella() {
         let frame = gosree_errsolve::encode_package(&[]);
-        let resp = gosree_errsolve::solve_frame(&frame, || true).expect("empty solve");
+        let resp = gosree_errsolve::solve_frame(&frame, || true)
+            .unwrap_or_else(|e| panic!("empty solve: {e:?}"));
         assert_eq!(&resp[0..4], b"GSR1");
     }
 }

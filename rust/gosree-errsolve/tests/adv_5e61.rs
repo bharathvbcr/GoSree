@@ -100,7 +100,7 @@ fn call_chain(n: usize) -> Vec<FuncIR> {
 }
 
 fn min_cap(funcs: &[FuncIR], limit: usize) -> usize {
-    let want = solve_package(funcs, &mut || true).expect("solve");
+    let want = solve_package(funcs, &mut || true).unwrap_or_else(|e| panic!("solve: {e:?}"));
     let mut first = 0;
     for c in 1..=limit {
         match solve_package_capped(funcs, &mut || true, c) {
@@ -188,7 +188,7 @@ fn cancellation_on_a_max_funcs_chain() {
         calls += 1;
         true
     })
-    .expect("chain solves");
+    .unwrap_or_else(|e| panic!("chain solves: {e:?}"));
     assert!(
         calls >= MAX_FUNCS,
         "{calls} polls for {MAX_FUNCS} components"
@@ -229,7 +229,7 @@ fn polls_inside_a_giant_cycle_sweep() {
         calls += 1;
         true
     })
-    .expect("cycle solves");
+    .unwrap_or_else(|e| panic!("cycle solves: {e:?}"));
     println!("cycle of 20000: {calls} polls");
 }
 
@@ -321,7 +321,7 @@ fn decoded_heap_against_charge() {
     let charge = decoded_bytes(std::slice::from_ref(&f));
     drop(f);
     let base = LIVE.load(Ordering::Relaxed);
-    let got = decode_package(&frame).expect("decodes");
+    let got = decode_package(&frame).unwrap_or_else(|e| panic!("decodes: {e:?}"));
     let live = LIVE.load(Ordering::Relaxed) - base;
     drop(got);
     let ratio = live as f64 / charge as f64;

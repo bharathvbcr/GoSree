@@ -141,6 +141,7 @@ func isStandardLibrary(args []string, goFiles []string) bool {
 		return false
 	}
 
+	//lint:ignore SA1019 gosree-gate is invoked as a -toolexec wrapper by the active toolchain and avoids spawning go env per compile
 	goroot := runtime.GOROOT()
 	if goroot == "" {
 		return false
