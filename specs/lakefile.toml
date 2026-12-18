@@ -3,5 +3,14 @@ version = "0.1.0"
 defaultTargets = ["FeatherweightGoSree"]
 
 [[lean_lib]]
+name = "FGS"
+srcDir = "."
+
+[[lean_lib]]
 name = "FeatherweightGoSree"
+srcDir = "."
+
+[[lean_exe]]
+name = "export-contracts"
+root = "ExportContracts"
 srcDir = "."

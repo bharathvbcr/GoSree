@@ -20,7 +20,7 @@ Done:
 - lockset fixpoint convergence with path-prefix widening and DAG post-order worklist, eliminating self-hosting CPU hangs;
 - alias graph union-by-size and deterministic SSA value tie-breaking (`compareSSAValOrder`), resolving `RB-ORDER`;
 - NLL same-line, loop-carried back-edge, and backward-`goto` borrow tracking;
-- translation validation via `cmd/gosree-erase -verify`, and a reference model of the container hook rules (`internal/formal`; the Lean sketch in `specs/` is not machine-checked);
+- translation validation via `cmd/gosree-erase -verify`, and the mechanized Lean 4 core calculus (`specs/FeatherweightGoSree.lean` with machine-checked `progress`, `preservation`, `data_race_freedom`, and `header_safety` theorems verified under `leanprover/lean4:v4.16.0` + `lean4checker --fresh`), with deterministic Go contract/fixture codegen (`scripts/gen-contracts.sh`) feeding `passes/ownership/contracts_generated.go`, `internal/formal/contracts_generated.go`, and the conformance suites;
 - items 1, 2 and 3 below;
 - item 4, closed with the reference service failing the thesis at its pin.
 
