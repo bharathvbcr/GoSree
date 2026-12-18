@@ -129,7 +129,7 @@ func TestHatchSpans(t *testing.T) {
 					off++
 				}
 				pos := tf.Pos(off)
-				if got := ix.Suppressed(pos); got != want {
+				if got := ix.Suppressed(pos, "SAFE001"); got != want {
 					t.Errorf("%s: Suppressed = %v, want %v", pass.Fset.Position(pos), got, want)
 				}
 				checked++

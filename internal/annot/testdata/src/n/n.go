@@ -25,20 +25,30 @@ func empty() {}
 func prose() {}
 
 func hatches() {
-	//gosree:unsafe // want `SAFE007: //gosree:unsafe needs a reason after the directive`
+	//gosree:unsafe // want `SAFE007: //gosree:unsafe needs rule ID\(s\) and a reason after the directive`
 	_ = 1
-	//gosree:unsafe ​ // want `SAFE007: //gosree:unsafe needs a reason after the directive: "\\u200b" has no visible letter or digit`
+	//gosree:unsafe ​ // want `SAFE007: //gosree:unsafe needs rule ID\(s\) and a reason after the directive: "\\u200b" has no visible letter or digit`
 	_ = 2
-	//gosree:unsafe	tab-separated reason
+	//gosree:unsafe	SAFE001	tab-separated reason
 	_ = 3
-	//gosree:unsafe reviewed
-	//gosree:unsafe reviewed twice // want `SAFE007: //gosree:unsafe repeats a //gosree:unsafe that already covers exactly this code`
+	//gosree:unsafe SAFE001 reviewed
+	//gosree:unsafe SAFE001 reviewed twice // want `SAFE007: //gosree:unsafe repeats a //gosree:unsafe for SAFE001 that already covers exactly this code`
 	_ = 4
 	if true {
 		_ = 5
-	} else { //gosree:unsafe else // want `SAFE007: //gosree:unsafe on the line of an opening brace covers nothing`
+	} else { //gosree:unsafe SAFE001 else // want `SAFE007: //gosree:unsafe on the line of an opening brace covers nothing`
 		_ = 6
 	}
+	//gosree:unsafe missing rule id // want `SAFE007: //gosree:unsafe needs explicit rule ID\(s\) before the reason; "missing" is not a known rule ID`
+	_ = 7
+	//gosree:unsafe BOGUS999 unknown rule // want `SAFE007: //gosree:unsafe needs explicit rule ID\(s\) before the reason; "BOGUS999" is not a known rule ID`
+	_ = 8
+	//gosree:unsafe SAFE001,SAFE001 duplicate rule // want `SAFE007: //gosree:unsafe lists duplicate rule ID SAFE001`
+	_ = 9
+	//gosree:unsafe SAFE007 cannot suppress malformed // want `SAFE007: //gosree:unsafe cannot suppress SAFE007`
+	_ = 10
+	//gosree:unsafe SAFE001 // want `SAFE007: //gosree:unsafe needs a reason after the rule ID\(s\)`
+	_ = 11
 }
 
 // Inline parameter directives.

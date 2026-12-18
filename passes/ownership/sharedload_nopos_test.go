@@ -77,12 +77,12 @@ func genericFuncAgain() {
 
 func hatched() {
 	c := cur.Load()
-	//gosree:unsafe this cache is private to the caller until it is stored back
+	//gosree:unsafe SAFE005 this cache is private to the caller until it is stored back
 	c.Put("k", 4)
-	//gosree:unsafe and so is this one
+	//gosree:unsafe SAFE005 and so is this one
 	dep.Fill(c, "k", 8)
 	drop := c.Drop
-	//gosree:unsafe and this one, called through a method value
+	//gosree:unsafe SAFE005 and this one, called through a method value
 	drop("k")
 }
 

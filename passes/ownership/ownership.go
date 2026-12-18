@@ -405,10 +405,10 @@ func (st *state) reportRelated(pos token.Pos, cat, msg string, related []analysi
 	if st.transferAt.IsValid() && pos != st.transferAt && related == nil {
 		related = []analysis.RelatedInformation{{Pos: st.transferAt, Message: TransferRelated}}
 	}
-	// A finding muted by the transfer's scope is recorded against that scope (checkTransfers);
-	// otherwise the scope around the finding's own position mutes it.
-	if st.muted || st.ix.Mute(pos) {
-		if st.muted {
+	// A finding is muted only if st.muted is set (shared atomic load origin) or if its own position
+	// lies inside a //gosree:unsafe scope that lists its rule ID.
+	if st.muted || st.ix.Mute(pos, cat) {
+		if st.muted || (st.transferAt.IsValid() && (pos == st.transferAt || cat == HandlerWrite) && st.ix.Suppressed(st.transferAt, cat)) {
 			st.mutedFindings++
 		}
 		sk := reportKey{pos, cat, ""}

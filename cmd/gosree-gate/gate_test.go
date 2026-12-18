@@ -404,3 +404,39 @@ func main() {
 		t.Errorf("gate breached: object file %s was created despite SAFE001 violation with symlink stdlib evasion!", outObj)
 	}
 }
+
+// TestGateStaleHatch verifies that gosree-gate exits with code 3 and emits SAFE007 on an unused
+// //gosree:unsafe directive, both when delegating to gosree and in its in-process analyzer fallback.
+func TestGateStaleHatch(t *testing.T) {
+	compileTool := getGoCompileTool(t)
+	tmpDir := t.TempDir()
+	staleFile := filepath.Join(tmpDir, "stale.go")
+	staleCode := `package main
+
+func main() {
+	//gosree:unsafe SAFE001 nothing here is unsafe
+	_ = 1
+}
+`
+	if err := os.WriteFile(staleFile, []byte(staleCode), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outObj := filepath.Join(tmpDir, "_pkg_.a")
+
+	// 1. Standard gosree-gate invocation (delegating to gosree binary).
+	_, stderr, code := runGate(t, nil, tmpDir, compileTool, "-o", outObj, "-p", "main", staleFile)
+	if code != 3 {
+		t.Fatalf("expected exit code 3 on stale hatch, got %d\nstderr: %s", code, stderr)
+	}
+	if !strings.Contains(stderr, "SAFE007") {
+		t.Errorf("expected SAFE007 diagnostic on stderr, got:\n%s", stderr)
+	}
+	if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+		t.Errorf("expected object file %s not to be created on stale hatch", outObj)
+	}
+
+	// 2. Direct in-process analysis fallback (runInProcessAnalysis).
+	if err := runInProcessAnalysis([]string{staleFile}); err == nil {
+		t.Fatalf("expected runInProcessAnalysis to fail on stale hatch, got nil")
+	}
+}

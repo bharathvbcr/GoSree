@@ -75,17 +75,17 @@ func TestSuppression(t *testing.T) {
 		// Every transfer with a finding, muted or not: all but cleanTransfer. useSite's only
 		// finding is muted at the use, so it is flagged but not a suppressed transfer.
 		FlaggedTransfers: 7,
-		// suppressedHandler, suppressedGo, suppressedSend and the first transfer of otherTransfer.
-		// cleanTransfer is in a scope but had nothing to suppress; writeLineHatch's directive is on
-		// a write, not on the transfer.
-		SuppressedTransfers: 4,
+		// suppressedHandler, suppressedGo, and the first transfer of otherTransfer.
+		// suppressedSend's hatches are on the use sites, cleanTransfer has nothing to suppress,
+		// and writeLineHatch's directive is on a write, not on the transfer.
+		SuppressedTransfers: 3,
 		// suppressedHandler: SAFE008; writeLineHatch: SAFE008 for a; suppressedGo: SAFE002 +
 		// SAFE003; suppressedSend: deferred SAFE003 + SAFE003; otherTransfer: SAFE002; useSite:
 		// SAFE003.
 		Suppressed: 8,
 		// Which scopes muted nothing is the stale analyzer's result (internal/annot/stale), not a Stats
 		// field: it is only known after every pass that mutes has run.
-		UnsafeScope: 8,
+		UnsafeScope: 10,
 	}
 	if got != want {
 		t.Errorf("Stats = %+v, want %+v", got, want)
@@ -112,11 +112,11 @@ func TestTransferRelated(t *testing.T) {
 		line := fset.Position(d.Pos).Line
 		switch d.Category {
 		case ownership.UseAfter:
-			// q.ID = 2 at line 52 follows go use(q) at line 51.
-			if line == 52 {
+			// q.ID = 2 at line 55 follows go use(q) at line 54.
+			if line == 55 {
 				checked++
-				if len(rel) != 1 || rel[0] != 51 {
-					t.Errorf("SAFE003 at line 52 points at transfer lines %v, want [51]", rel)
+				if len(rel) != 1 || rel[0] != 54 {
+					t.Errorf("SAFE003 at line 55 points at transfer lines %v, want [54]", rel)
 				}
 			}
 		default:
