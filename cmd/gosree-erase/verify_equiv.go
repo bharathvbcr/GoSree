@@ -1425,12 +1425,60 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
 			continue
 		}
+		pc, err := strconv.ParseUint(fields[1][2:], 16, 64)
+		if err != nil {
+			continue
+		}
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		normalized := normalizeObjdumpInstruction(pc, fields[3:])
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func isBranchOrCallMnemonic(mn string) bool {
+	if mn == "CALL" || mn == "B" || mn == "BL" || mn == "CBZ" || mn == "CBNZ" || mn == "TBZ" || mn == "TBNZ" {
+		return true
+	}
+	if strings.HasPrefix(mn, "J") || strings.HasPrefix(mn, "LOOP") {
+		return true
+	}
+	if len(mn) == 3 && mn[0] == 'B' {
+		switch mn {
+		case "BEQ", "BNE", "BLT", "BLE", "BGT", "BGE", "BLO", "BLS", "BHI", "BHS", "BMI", "BPL", "BVS", "BVC", "BCS", "BCC":
+			return true
+		}
+	}
+	return strings.HasPrefix(mn, "B.")
+}
+
+// normalizeObjdumpInstruction normalizes archive-offset PC targets on
+// branch/call instructions (e.g. Go 1.27 `JBE 0x3c9d` -> `JBE PC+0x5d`) so
+// archive layout shifts from erasing the cap import do not cause false
+// mismatches, while preserving exact relative branch offsets and relocations.
+func normalizeObjdumpInstruction(pc uint64, instFields []string) string {
+	out := make([]string, len(instFields))
+	copy(out, instFields)
+	if len(out) > 1 && isBranchOrCallMnemonic(out[0]) {
+		for i := 1; i < len(out); i++ {
+			tok := out[i]
+			if strings.HasPrefix(tok, "[") {
+				break
+			}
+			if strings.HasPrefix(tok, "0x") {
+				if target, err := strconv.ParseUint(tok[2:], 16, 64); err == nil {
+					delta := int64(target) - int64(pc)
+					if delta >= 0 {
+						out[i] = fmt.Sprintf("PC+0x%x", delta)
+					} else {
+						out[i] = fmt.Sprintf("PC-0x%x", -delta)
+					}
+				}
+			}
+		}
+	}
+	return stmpCounterRe.ReplaceAllString(strings.Join(out, " "), "..stmp")
 }

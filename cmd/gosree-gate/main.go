@@ -1,33 +1,28 @@
 // Command gosree-gate is a compiler gate interceptor for Go builds (go build -toolexec="gosree-gate").
 //
-// It intercepts compilation tool invocations before object files (.a / .o) are emitted.
-// If the tool being executed is compile on user source files, GoSree static analysis passes
-// (annot, unsafeban, ownership, borrow, errcheck) are executed against the compilation unit.
-// If safety findings or errors are detected, diagnostics are written to stderr and the process exits
-// with status 3, aborting the build pipeline before object files can be generated.
+// It runs as a thin -toolexec shim backed by an auto-started local analysis daemon
+// (`gosree-gate --daemon`). For `compile -V=full` queries, it salts stdout with a deterministic
+// gate fingerprint (gate binary + daemon binary + active policy) so ungated GOCACHE artifacts
+// cannot bypass verification. For non-stdlib `compile` steps, it sends the package metadata,
+// `-importcfg`, and source files over a per-cache-key Unix domain socket to the local daemon,
+// which caches imported `go/types` packages from `.a` archives via `gcexportdata`, shares
+// `go/analysis` facts in memory (and persists them to disk for incremental rebuilds), and runs
+// all five GoSree analyzers (`annot`, `unsafeban`, `ownership`, `borrow`, `errcheck`) in-process.
 //
-// For non-compile tools (asm, link, cgo, buildid), version queries (-V, -V=full), standard library
-// files, or clean compilation units, it transparently delegates execution to the underlying tool.
+// Exit codes:
+//   - 0: clean analysis and underlying tool succeeded
+//   - 1: underlying tool failed to execute
+//   - 2: usage error
+//   - 3: safety findings detected or analysis/daemon/policy failure (fail-closed)
 package main
 
 import (
-	"errors"
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
-
-	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/analysis/checker"
-	"golang.org/x/tools/go/packages"
-
-	"github.com/bharathvbcr/gosree/internal/annot"
-	"github.com/bharathvbcr/gosree/passes/borrow"
-	"github.com/bharathvbcr/gosree/passes/errcheck"
-	"github.com/bharathvbcr/gosree/passes/ownership"
-	"github.com/bharathvbcr/gosree/passes/unsafeban"
 )
 
 const (
@@ -43,43 +38,117 @@ func main() {
 		os.Exit(exitUsage)
 	}
 
+	// Hidden daemon subcommand auto-started by the shim.
+	if os.Args[1] == "--daemon" {
+		os.Exit(runDaemonCommand(os.Args[2:]))
+	}
+
 	tool := os.Args[1]
 	args := os.Args[2:]
+	toolName := strings.TrimSuffix(filepath.Base(tool), ".exe")
 
-	// 1. Toolchain version queries must be forwarded verbatim without modifying stdout.
+	// 1. Version queries: salt `compile` version queries so gated builds have distinct ActionIDs;
+	// pass non-compile tool version queries through verbatim.
 	if isVersionQuery(args) {
+		if toolName == "compile" {
+			execSaltedCompileVersion(tool, args)
+		}
 		execTool(tool, args)
 	}
 
 	// 2. Only intercept compiler tool invocations; transparently pass through asm, link, cgo, etc.
-	toolName := strings.TrimSuffix(filepath.Base(tool), ".exe")
 	if toolName != "compile" {
 		execTool(tool, args)
 	}
 
-	// 3. Extract Go source files from compiler arguments.
-	var goFiles []string
-	for _, a := range args {
-		if strings.HasSuffix(a, ".go") && !strings.HasPrefix(a, "-") {
-			goFiles = append(goFiles, a)
-		}
-	}
-	if len(goFiles) == 0 {
+	// 3. Parse compile arguments.
+	ca := parseCompileArgs(args)
+	if len(ca.goFiles) == 0 {
 		execTool(tool, args)
 	}
 
-	// 4. Skip genuine standard library compilation units.
-	if isStandardLibrary(args, goFiles) {
+	// 4. Skip genuine standard library compilation units (pure Go and hardened cgo check).
+	if isStandardLibrary(args, ca.goFiles) {
 		execTool(tool, args)
 	}
 
-	// 5. Execute GoSree analysis passes against the package compilation unit.
-	if err := runGoSreeAnalysis(goFiles); err != nil {
-		// Compilation halted: suppress object emission and abort the build.
+	// 5. Load active third-party policy and compute deterministic gate fingerprint.
+	workDir, _ := os.Getwd()
+	policy, err := LoadPolicy(workDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gosree-gate: invalid policy configuration: %v\n", err)
 		os.Exit(exitFindings)
 	}
 
-	// 6. Clean analysis: transparently execute the underlying compiler.
+	mode := policy.ModeFor(ca.pkgPath)
+	if mode == PolicySkip {
+		execTool(tool, args)
+	}
+
+	selfBin, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gosree-gate: locate executable: %v\n", err)
+		os.Exit(exitFindings)
+	}
+	daemonBin, err := resolveDaemonBin(selfBin)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gosree-gate: %v\n", err)
+		os.Exit(exitFindings)
+	}
+	fp, err := computeGateFingerprint(selfBin, daemonBin, policy)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gosree-gate: compute fingerprint: %v\n", err)
+		os.Exit(exitFindings)
+	}
+	paths, err := computeDaemonPaths(fp)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gosree-gate: prepare daemon paths: %v\n", err)
+		os.Exit(exitFindings)
+	}
+
+	// Resolve source files and importcfg to absolute paths since the daemon runs detached.
+	absGoFiles := make([]string, len(ca.goFiles))
+	for i, f := range ca.goFiles {
+		if abs, err := filepath.Abs(f); err == nil {
+			absGoFiles[i] = abs
+		} else {
+			absGoFiles[i] = f
+		}
+	}
+	importCfgPath := ca.importCfg
+	if importCfgPath != "" {
+		if abs, err := filepath.Abs(importCfgPath); err == nil {
+			importCfgPath = abs
+		}
+	}
+
+	req := AnalyzeRequest{
+		PkgPath:    ca.pkgPath,
+		Lang:       ca.lang,
+		ActionID:   extractActionID(ca.buildID),
+		ImportCfg:  importCfgPath,
+		GoFiles:    absGoFiles,
+		WorkDir:    workDir,
+		PolicyMode: mode,
+	}
+
+	// 6. Send analysis request to the local daemon (fail-closed on any IPC/daemon error).
+	resp, err := sendAnalyzeRequest(daemonBin, paths, fp, req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gosree-gate: analysis daemon error: %v\n", err)
+		os.Exit(exitFindings)
+	}
+	for _, d := range resp.Diagnostics {
+		fmt.Fprintln(os.Stderr, d)
+	}
+	if resp.Error != "" {
+		fmt.Fprintln(os.Stderr, resp.Error)
+	}
+	if !resp.OK || resp.ExitCode != exitClean {
+		os.Exit(exitFindings)
+	}
+
+	// 7. Clean analysis (or facts-only mode): transparently execute the underlying compiler.
 	execTool(tool, args)
 }
 
@@ -92,153 +161,119 @@ func isVersionQuery(args []string) bool {
 	return false
 }
 
-func hasStdFlag(args []string) bool {
-	for _, a := range args {
-		if a == "-std" {
-			return true
-		}
-	}
-	return false
-}
-
-func isUnderDir(path, dir string) bool {
-	rel, err := filepath.Rel(dir, path)
+func execSaltedCompileVersion(tool string, args []string) {
+	workDir, _ := os.Getwd()
+	policy, err := LoadPolicy(workDir)
 	if err != nil {
-		return false
+		fmt.Fprintf(os.Stderr, "gosree-gate: invalid policy configuration: %v\n", err)
+		os.Exit(exitFindings)
 	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
-func fileOriginatesInDir(filePath, dir string) bool {
-	abs, err := filepath.Abs(filePath)
+	selfBin, err := os.Executable()
 	if err != nil {
-		return false
+		fmt.Fprintf(os.Stderr, "gosree-gate: locate executable: %v\n", err)
+		os.Exit(exitFindings)
 	}
-	cleanDir := filepath.Clean(dir)
-	evalDir, errDir := filepath.EvalSymlinks(cleanDir)
+	daemonBin, err := resolveDaemonBin(selfBin)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gosree-gate: %v\n", err)
+		os.Exit(exitFindings)
+	}
+	fp, err := computeGateFingerprint(selfBin, daemonBin, policy)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gosree-gate: compute fingerprint: %v\n", err)
+		os.Exit(exitFindings)
+	}
 
-	// The literal path abs (prior to symlink evaluation) must reside within dir
-	// (cleanDir or its canonical symlink-evaluated path evalDir).
-	// If abs is outside dir (e.g. in /tmp or user workspace), it is a user file or
-	// user symlink pointing into dir and does NOT originate in dir.
-	literalUnderDir := isUnderDir(abs, cleanDir) || (errDir == nil && isUnderDir(abs, evalDir))
-	if !literalUnderDir {
-		return false
+	cmd := exec.Command(tool, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if stderr.Len() > 0 {
+			os.Stderr.Write(stderr.Bytes())
+		}
+		if ee, ok := err.(*exec.ExitError); ok {
+			os.Exit(ee.ExitCode())
+		}
+		fmt.Fprintf(os.Stderr, "gosree-gate: failed to execute %s: %v\n", tool, err)
+		os.Exit(exitFailed)
 	}
-
-	// Furthermore, the resolved target of the file must also remain within dir.
-	evalAbs, errAbs := filepath.EvalSymlinks(abs)
-	if errAbs != nil {
-		return false
+	if stderr.Len() > 0 {
+		os.Stderr.Write(stderr.Bytes())
 	}
-	return isUnderDir(evalAbs, cleanDir) || (errDir == nil && isUnderDir(evalAbs, evalDir))
+	salted := saltVersionOutput(stdout.String(), fp)
+	os.Stdout.WriteString(salted)
+	os.Exit(exitClean)
 }
 
-func isStandardLibrary(args []string, goFiles []string) bool {
-	// All genuine standard library compiles have -std set by cmd/go.
-	// If -std is missing, it is definitely not standard library.
-	if !hasStdFlag(args) {
-		return false
-	}
+type compileArgs struct {
+	pkgPath   string
+	lang      string
+	importCfg string
+	buildID   string
+	goFiles   []string
+}
 
-	goroot := runtime.GOROOT()
-	if goroot == "" {
-		return false
-	}
-	cleanRoot := filepath.Clean(goroot)
+// compileValueFlags lists Go `compile` flags that consume the following argument as their value.
+var compileValueFlags = map[string]bool{
+	"-D": true, "-I": true, "-o": true, "-p": true, "-trimpath": true,
+	"-buildid": true, "-goversion": true, "-lang": true, "-importcfg": true,
+	"-embedcfg": true, "-linkobj": true, "-symabis": true, "-asmhdr": true,
+	"-cpuprofile": true, "-memprofile": true, "-traceprofile": true,
+	"-blockprofile": true, "-mutexprofile": true, "-bench": true,
+	"-pgoprofile": true, "-d": true, "-c": true, "-gcflags": true,
+	"-installsuffix": true, "-dwarf": true, "-spectre": true,
+}
 
-	// 1. Pure Go standard library: ALL source files in goFiles must reside in GOROOT.
-	// (Handles 371/375 stdlib packages in standard go toolchain).
-	allInGoroot := len(goFiles) > 0
-	for _, f := range goFiles {
-		if !fileOriginatesInDir(f, cleanRoot) {
-			allInGoroot = false
-			break
-		}
-	}
-	if allInGoroot {
-		return true
-	}
-
-	// 2. For cgo standard library packages where files passed to compile reside in temporary
-	// directories ($WORK/bXXX/*.cgo1.go, _cgo_gotypes.go), verify package path (-p) is a standard
-	// import path, exists in $GOROOT/src, and //line directives in *.cgo1.go originate in GOROOT.
-	pkgPath := getPkgPath(args)
-	if pkgPath != "" && isStandardImportPath(pkgPath) {
-		stdDir := filepath.Join(cleanRoot, "src", filepath.FromSlash(pkgPath))
-		if fi, err := os.Stat(stdDir); err == nil && fi.IsDir() {
-			for _, f := range goFiles {
-				if strings.HasSuffix(f, ".cgo1.go") {
-					if cgoFileOriginatesFromGoroot(f, cleanRoot) {
-						return true
-					}
+func parseCompileArgs(args []string) compileArgs {
+	var ca compileArgs
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			for _, rest := range args[i+1:] {
+				if strings.HasSuffix(rest, ".go") {
+					ca.goFiles = append(ca.goFiles, rest)
 				}
 			}
+			break
 		}
-	}
-
-	return false
-}
-
-func getPkgPath(args []string) string {
-	for i := 0; i < len(args); i++ {
-		if args[i] == "-p" && i+1 < len(args) {
-			return args[i+1]
-		}
-		if strings.HasPrefix(args[i], "-p=") {
-			return strings.TrimPrefix(args[i], "-p=")
-		}
-	}
-	return ""
-}
-
-func isStandardImportPath(path string) bool {
-	i := strings.Index(path, "/")
-	if i < 0 {
-		i = len(path)
-	}
-	elem := path[:i]
-	return !strings.Contains(elem, ".")
-}
-
-func cgoFileOriginatesFromGoroot(file, cleanRoot string) bool {
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return false
-	}
-	for _, l := range strings.Split(string(data), "\n") {
-		l = strings.TrimSpace(l)
-		if strings.HasPrefix(l, "//line ") {
-			target := strings.TrimPrefix(l, "//line ")
-			if colon := strings.IndexByte(target, ':'); colon != -1 {
-				target = target[:colon]
+		if strings.HasPrefix(a, "-") {
+			// Handle -flag=value form.
+			if k, v, hasEq := strings.Cut(a, "="); hasEq {
+				switch k {
+				case "-p":
+					ca.pkgPath = v
+				case "-lang":
+					ca.lang = v
+				case "-importcfg":
+					ca.importCfg = v
+				case "-buildid":
+					ca.buildID = v
+				}
+				continue
 			}
-			target = strings.TrimSpace(target)
-			if target != "" && fileOriginatesInDir(target, cleanRoot) {
-				return true
+			// Handle -flag value form.
+			if compileValueFlags[a] && i+1 < len(args) {
+				v := args[i+1]
+				switch a {
+				case "-p":
+					ca.pkgPath = v
+				case "-lang":
+					ca.lang = v
+				case "-importcfg":
+					ca.importCfg = v
+				case "-buildid":
+					ca.buildID = v
+				}
+				i++
 			}
+			continue
+		}
+		if strings.HasSuffix(a, ".go") {
+			ca.goFiles = append(ca.goFiles, a)
 		}
 	}
-	return false
-}
-
-func findGosreeBin() string {
-	if bin := os.Getenv("GOSREE_BIN"); bin != "" {
-		if fi, err := os.Stat(bin); err == nil && !fi.IsDir() {
-			return bin
-		}
-	}
-	self, err := os.Executable()
-	if err == nil {
-		adj := filepath.Join(filepath.Dir(self), "gosree")
-		if fi, err := os.Stat(adj); err == nil && !fi.IsDir() {
-			return adj
-		}
-	}
-	if p, err := exec.LookPath("gosree"); err == nil {
-		return p
-	}
-	return ""
+	return ca
 }
 
 func cleanEnv() []string {
@@ -260,73 +295,6 @@ func cleanEnv() []string {
 		}
 	}
 	return env
-}
-
-func runGoSreeAnalysis(goFiles []string) error {
-	gosreeBin := findGosreeBin()
-	if gosreeBin != "" {
-		cmd := exec.Command(gosreeBin, goFiles...)
-		cmd.Env = cleanEnv()
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			return err
-		}
-		return nil
-	}
-
-	// Fallback to in-process analysis using the registered analysis passes.
-	return runInProcessAnalysis(goFiles)
-}
-
-func runInProcessAnalysis(goFiles []string) error {
-	var absFiles []string
-	for _, f := range goFiles {
-		abs, err := filepath.Abs(f)
-		if err == nil {
-			absFiles = append(absFiles, abs)
-		} else {
-			absFiles = append(absFiles, f)
-		}
-	}
-	dir := filepath.Dir(absFiles[0])
-	cfg := &packages.Config{
-		Mode: packages.LoadAllSyntax,
-		Dir:  dir,
-	}
-	pkgs, err := packages.Load(cfg, absFiles...)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "gosree-gate: failed to load package: %v\n", err)
-		return err
-	}
-	analyzers := []*analysis.Analyzer{
-		annot.Analyzer,
-		unsafeban.Analyzer,
-		ownership.Analyzer,
-		borrow.Analyzer,
-		errcheck.Analyzer,
-	}
-	graph, err := checker.Analyze(analyzers, pkgs, nil)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "gosree-gate: analysis failed: %v\n", err)
-		return err
-	}
-	var diags int
-	for _, act := range graph.Roots {
-		if act.Err != nil {
-			fmt.Fprintf(os.Stderr, "gosree-gate: %s error: %v\n", act.Analyzer.Name, act.Err)
-			return act.Err
-		}
-		for _, d := range act.Diagnostics {
-			diags++
-			pos := act.Package.Fset.Position(d.Pos)
-			fmt.Fprintf(os.Stderr, "%s: %s\n", pos, d.Message)
-		}
-	}
-	if diags > 0 {
-		return errors.New("safety findings detected")
-	}
-	return nil
 }
 
 func execTool(tool string, args []string) {
