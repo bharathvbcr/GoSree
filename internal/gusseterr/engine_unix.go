@@ -1,5 +1,7 @@
 //go:build unix && cgo
 
+//go:generate go run github.com/bharathvbcr/gusset/tools/gussetstage -in ../../rust/target/release/libgusset.a -out ../../rust/target/gusset -pkg .
+
 package gusseterr
 
 /*

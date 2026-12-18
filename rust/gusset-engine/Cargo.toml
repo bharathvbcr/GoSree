@@ -13,5 +13,5 @@ name = "gusset"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-gusset_core = { package = "gusset", path = "../../../gusset/crates/gusset" }
+gusset_core = { package = "gusset", version = "0.0.3" }
 gosree-errsolve = { path = "../gosree-errsolve" }
