@@ -105,7 +105,8 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 		if e.desc == what {
 			why = "the caller still holds it (mark the parameter //gosree:iso to take ownership)"
 		}
-		st.report(t.pos, NotOwned, fmt.Sprintf("%s is %s but is not owned here: %s", what, t.what, why))
+		hint := st.autoSyncHintForValue(t.v)
+		st.report(t.pos, NotOwned, fmt.Sprintf("%s is %s but is not owned here: %s%s", what, t.what, why, hint))
 	}
 	if !borrowEscaped && len(escape) > 0 {
 		e := st.earliest(escape)

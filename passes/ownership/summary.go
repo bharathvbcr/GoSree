@@ -226,6 +226,29 @@ func (f *ImmFact) GobDecode(data []byte) error {
 	return nil
 }
 
+// AutoSyncFact marks a named type whose //gosree:autosync annotation passed verification.
+type AutoSyncFact struct{ AutoSync bool }
+
+// AFact marks AutoSyncFact as an analysis fact.
+func (*AutoSyncFact) AFact() {}
+
+func (f *AutoSyncFact) String() string { return "autosync" }
+
+func (f *AutoSyncFact) GobEncode() ([]byte, error) {
+	if f.AutoSync {
+		return []byte{1}, nil
+	}
+	return []byte{0}, nil
+}
+
+func (f *AutoSyncFact) GobDecode(data []byte) error {
+	if len(data) != 1 {
+		return errors.New("invalid AutoSyncFact payload")
+	}
+	f.AutoSync = data[0] != 0
+	return nil
+}
+
 type summary struct {
 	leakParam []bool
 	// leakBesides[i]: the function does something with argument i that leaks it and that its

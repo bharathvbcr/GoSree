@@ -6,6 +6,7 @@
 //	//gosree:unsafe <reason>   exempts the statement or declaration it is attached to from every gosree rule
 //	//gosree:iso p, q          on a func: parameters p and q are owned; passing an argument to them moves it
 //	//gosree:imm               on a type: values of the type are deeply immutable
+//	//gosree:autosync          on a type: values of the type are verified self-synchronizing
 //	//gosree:guarded_by mu     on a struct field, package variable or local: every access must hold mu, a
 //	                           sibling field, package variable or local in scope of type sync.Mutex or sync.RWMutex
 //	//gosree:holds mu          on a func: callers must hold mu (a receiver field or package variable)
@@ -87,6 +88,9 @@ type Index struct {
 	// ImmTypes holds the types annotated //gosree:imm. They are candidates: the ownership pass decides
 	// whether each one actually satisfies the imm rules.
 	ImmTypes map[*types.TypeName]token.Pos
+	// AutoSyncTypes holds the types annotated //gosree:autosync. They are candidates: the ownership pass
+	// verifies field-projected lock discipline and interior non-escape for each one.
+	AutoSyncTypes map[*types.TypeName]token.Pos
 	// Guarded maps a struct field, package variable or local variable annotated //gosree:guarded_by to
 	// the mutex that guards it.
 	Guarded map[*types.Var]*types.Var
@@ -208,13 +212,14 @@ var Analyzer = &analysis.Analyzer{
 
 func run(pass *analysis.Pass) (any, error) {
 	ix := &Index{
-		IsoVars:  map[*types.Var]bool{},
-		ImmTypes: map[*types.TypeName]token.Pos{},
-		Guarded:  map[*types.Var]*types.Var{},
-		Holds:    map[*types.Func][]*types.Var{},
-		MubVars:  map[*types.Var]bool{},
-		RobVars:  map[*types.Var]bool{},
-		Borrows:  map[token.Pos]BorrowKind{},
+		IsoVars:       map[*types.Var]bool{},
+		ImmTypes:      map[*types.TypeName]token.Pos{},
+		AutoSyncTypes: map[*types.TypeName]token.Pos{},
+		Guarded:       map[*types.Var]*types.Var{},
+		Holds:         map[*types.Func][]*types.Var{},
+		MubVars:       map[*types.Var]bool{},
+		RobVars:       map[*types.Var]bool{},
+		Borrows:       map[token.Pos]BorrowKind{},
 	}
 	a := &applier{
 		pass:   pass,
@@ -348,6 +353,8 @@ func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target as
 			return
 		}
 		ix.ImmTypes[tn] = ts.Pos()
+	case "autosync":
+		applyAutoSync(pass, ix, target, args, a.malformed)
 	case "guarded_by":
 		applyGuardedBy(pass, ix, target, args, structOf, a.malformed)
 	case "holds":

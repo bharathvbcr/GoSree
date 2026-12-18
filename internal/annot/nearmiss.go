@@ -7,7 +7,7 @@ import (
 )
 
 // verbs lists every directive verb, in the order the unknown-directive message names them.
-var verbs = []string{"unsafe", "iso", "imm", "guarded_by", "holds", "mub", "rob", "mut", "ref"}
+var verbs = []string{"unsafe", "iso", "imm", "autosync", "guarded_by", "holds", "mub", "rob", "mut", "ref"}
 
 // A comment that parseDirective does not accept but that a reader takes for a directive is a near
 // miss, and it is reported, because a directive that silently does nothing is a check the author
