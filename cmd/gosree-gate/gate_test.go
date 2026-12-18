@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -403,4 +406,342 @@ func main() {
 	if _, err := os.Stat(outObj); !os.IsNotExist(err) {
 		t.Errorf("gate breached: object file %s was created despite SAFE001 violation with symlink stdlib evasion!", outObj)
 	}
+}
+
+func getGoTool(t *testing.T, name string) string {
+	t.Helper()
+	out, err := exec.Command("go", "tool", "-n", name).CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to locate go tool %s: %v\noutput: %s", name, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestGateCgoVersionAndPassthrough(t *testing.T) {
+	cgoTool := getGoTool(t, "cgo")
+	wantOut, err := exec.Command(cgoTool, "-V=full").CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to run cgo -V=full: %v", err)
+	}
+
+	stdout, stderr, code := runGate(t, nil, "", cgoTool, "-V=full")
+	if code != 0 {
+		t.Fatalf("expected exit 0 for cgo -V=full, got %d\nstderr: %s", code, stderr)
+	}
+	if stdout != string(wantOut) {
+		t.Errorf("cgo version output mismatch:\ngot:  %q\nwant: %q", stdout, string(wantOut))
+	}
+
+	// Pass-2 cgo (-dynimport) must pass through untouched.
+	if err := checkCgoInvocation([]string{"-dynpackage", "gusseterr", "-dynimport", "/tmp/_cgo_.o", "-dynout", "/tmp/_cgo_import.go"}); err != nil {
+		t.Errorf("expected -dynimport passthrough, got err: %v", err)
+	}
+
+	// Stdlib cgo files under GOROOT must pass through untouched.
+	goroot := runtime.GOROOT()
+	if goroot != "" {
+		stdCgo := filepath.Join(goroot, "src", "runtime", "cgo", "cgo.go")
+		if _, err := os.Stat(stdCgo); err == nil {
+			if err := checkCgoInvocation([]string{"-importpath", "runtime/cgo", "--", stdCgo}); err != nil {
+				t.Errorf("expected stdlib cgo passthrough, got err: %v", err)
+			}
+		}
+	}
+
+	// User package without exports.txt must pass through untouched.
+	tmpDir := t.TempDir()
+	noExportsFile := filepath.Join(tmpDir, "plain.go")
+	if err := os.WriteFile(noExportsFile, []byte("package plain\n\n/*\nint foo(void);\n*/\nimport \"C\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCgoInvocation([]string{"--", noExportsFile}); err != nil {
+		t.Errorf("expected package without exports.txt to pass through, got err: %v", err)
+	}
+}
+
+func TestGateCgoCleanInternalGusseterr(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("failed to resolve repo root: %v", err)
+	}
+	engineUnix := filepath.Join(repoRoot, "internal", "gusseterr", "engine_unix.go")
+	if err := checkCgoInvocation([]string{"-importpath", "github.com/bharathvbcr/gosree/internal/gusseterr", "--", engineUnix}); err != nil {
+		t.Fatalf("expected clean internal/gusseterr to pass cgo gate, got: %v", err)
+	}
+}
+
+func setupTempFFIModule(t *testing.T, exportsTxt, shimGo, extraGo string) (string, string) {
+	t.Helper()
+	modRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modRoot, "go.mod"), []byte("module example.com/ffitest\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pkgDir := filepath.Join(modRoot, "ffi")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "exports.txt"), []byte(exportsTxt), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	shimPath := filepath.Join(pkgDir, "shim.go")
+	if err := os.WriteFile(shimPath, []byte(shimGo), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if extraGo != "" {
+		if err := os.WriteFile(filepath.Join(modRoot, "extra.go"), []byte(extraGo), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return modRoot, shimPath
+}
+
+func TestGateCgoRejectsFFIViolations(t *testing.T) {
+	cgoTool := getGoTool(t, "cgo")
+
+	cases := []struct {
+		name       string
+		exportsTxt string
+		shimGo     string
+		extraGo    string
+		wantSubstr string
+	}{
+		{
+			name:       "missing_noescape",
+			exportsTxt: "demo_init\n",
+			shimGo: `package ffi
+
+/*
+#include <stdint.h>
+#cgo nocallback demo_init
+int32_t demo_init(void);
+*/
+import "C"
+
+func Init() int32 { return int32(C.demo_init()) }
+`,
+			wantSubstr: "#cgo noescape demo_init",
+		},
+		{
+			name:       "missing_nocallback",
+			exportsTxt: "demo_init\n",
+			shimGo: `package ffi
+
+/*
+#include <stdint.h>
+#cgo noescape demo_init
+int32_t demo_init(void);
+*/
+import "C"
+
+func Init() int32 { return int32(C.demo_init()) }
+`,
+			wantSubstr: "#cgo nocallback demo_init",
+		},
+		{
+			name:       "export_callback",
+			exportsTxt: "demo_init\n",
+			shimGo: `package ffi
+
+/*
+#include <stdint.h>
+#cgo noescape demo_init
+#cgo nocallback demo_init
+int32_t demo_init(void);
+*/
+import "C"
+
+func Init() int32 { return int32(C.demo_init()) }
+`,
+			extraGo: `package ffitest
+
+//export badCallback
+func badCallback() {}
+`,
+			wantSubstr: "//export",
+		},
+		{
+			name:       "c_free_violation",
+			exportsTxt: "demo_init\n",
+			shimGo: `package ffi
+
+/*
+#include <stdint.h>
+#include <stdlib.h>
+#cgo noescape demo_init
+#cgo nocallback demo_init
+int32_t demo_init(void);
+*/
+import "C"
+
+func Init() int32 {
+	C.free(nil)
+	return int32(C.demo_init())
+}
+`,
+			wantSubstr: "R4: C.free",
+		},
+		{
+			name:       "missing_wrapper_r1",
+			exportsTxt: "demo_init\ndemo_unused\n",
+			shimGo: `package ffi
+
+/*
+#include <stdint.h>
+#cgo noescape demo_init
+#cgo nocallback demo_init
+int32_t demo_init(void);
+*/
+import "C"
+
+func Init() int32 { return int32(C.demo_init()) }
+`,
+			wantSubstr: "R1: export demo_unused has no Go wrapper",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			modRoot, shimPath := setupTempFFIModule(t, tc.exportsTxt, tc.shimGo, tc.extraGo)
+			outDir := filepath.Join(modRoot, "obj")
+			if err := os.MkdirAll(outDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			_, stderr, code := runGate(t, nil, filepath.Dir(shimPath), cgoTool, "-objdir", outDir, "--", shimPath)
+			if code != 3 {
+				t.Fatalf("expected exit code 3 for %s, got %d\nstderr:\n%s", tc.name, code, stderr)
+			}
+			if !strings.Contains(stderr, tc.wantSubstr) {
+				t.Errorf("expected stderr to contain %q, got:\n%s", tc.wantSubstr, stderr)
+			}
+		})
+	}
+}
+
+func TestGateLinkVersionAndPassthrough(t *testing.T) {
+	linkTool := getGoTool(t, "link")
+	wantOut, err := exec.Command(linkTool, "-V=full").CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to run link -V=full: %v", err)
+	}
+
+	stdout, stderr, code := runGate(t, nil, "", linkTool, "-V=full")
+	if code != 0 {
+		t.Fatalf("expected exit 0 for link -V=full, got %d\nstderr: %s", code, stderr)
+	}
+	if stdout != string(wantOut) {
+		t.Errorf("link version output mismatch:\ngot:  %q\nwant: %q", stdout, string(wantOut))
+	}
+
+	// Unrelated link invocation without rust/target/gusset must pass through.
+	if err := checkLinkInvocation([]string{"-o", "/tmp/unrelated", "-L", "/usr/lib", "/tmp/_pkg_.a"}); err != nil {
+		t.Errorf("expected unrelated link invocation to pass through, got: %v", err)
+	}
+}
+
+func writeArchiveHashFile(t *testing.T, path, hash string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := fmt.Sprintf("package gusseterr\n\nconst ArchiveHash = %q\n", hash)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGateLinkRejectsStaleLTOAndMissingSymbol(t *testing.T) {
+	linkTool := getGoTool(t, "link")
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("failed to resolve repo root: %v", err)
+	}
+	stagedArchive := filepath.Join(repoRoot, "rust", "target", "gusset", "libgusset.a")
+	stagedData, err := os.ReadFile(stagedArchive)
+	if err != nil {
+		t.Skipf("staged archive %s not present (run cargo build --release && scripts/stage-gusset.sh): %v", stagedArchive, err)
+	}
+	stagedSum := sha256.Sum256(stagedData)
+	stagedHash := hex.EncodeToString(stagedSum[:])
+
+	// Positive check: real staged archive passes checkLinkInvocation.
+	if err := checkLinkInvocation([]string{"-L", filepath.Dir(stagedArchive)}); err != nil {
+		t.Fatalf("expected real staged archive to pass link check, got: %v", err)
+	}
+
+	makeFakeRepo := func(t *testing.T, archiveBytes []byte, hashValue, exportsTxt string) (string, string) {
+		t.Helper()
+		root := t.TempDir()
+		gussetDir := filepath.Join(root, "rust", "target", "gusset")
+		if err := os.MkdirAll(gussetDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(gussetDir, "libgusset.a"), archiveBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeArchiveHashFile(t, filepath.Join(root, "internal", "gusseterr", "zz_archive_hash.go"), hashValue)
+		if err := os.WriteFile(filepath.Join(root, "internal", "gusseterr", "exports.txt"), []byte(exportsTxt), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return root, gussetDir
+	}
+
+	t.Run("sha256_mismatch", func(t *testing.T) {
+		_, gussetDir := makeFakeRepo(t, stagedData, strings.Repeat("0", 64), "gosree_gusset_init\n")
+		_, stderr, code := runGate(t, nil, "", linkTool, "-L", gussetDir, "-o", filepath.Join(gussetDir, "out"))
+		if code != 3 {
+			t.Fatalf("expected exit code 3 on SHA-256 mismatch, got %d\nstderr:\n%s", code, stderr)
+		}
+		if !strings.Contains(stderr, "SHA-256 mismatch") {
+			t.Errorf("expected SHA-256 mismatch diagnostic, got:\n%s", stderr)
+		}
+	})
+
+	t.Run("missing_exported_symbol", func(t *testing.T) {
+		_, gussetDir := makeFakeRepo(t, stagedData, stagedHash, "gosree_gusset_init\ngosree_nonexistent_export\n")
+		_, stderr, code := runGate(t, nil, "", linkTool, "-L", gussetDir, "-o", filepath.Join(gussetDir, "out"))
+		if code != 3 {
+			t.Fatalf("expected exit code 3 on missing symbol, got %d\nstderr:\n%s", code, stderr)
+		}
+		if !strings.Contains(stderr, "missing exported symbol") {
+			t.Errorf("expected missing exported symbol diagnostic, got:\n%s", stderr)
+		}
+	})
+
+	t.Run("importcfg_detection", func(t *testing.T) {
+		root, gussetDir := makeFakeRepo(t, stagedData, strings.Repeat("f", 64), "gosree_gusset_init\n")
+		fakePkgArchive := filepath.Join(root, "_pkg_.a")
+		payload := fmt.Sprintf(`[["cgo_ldflag","-L%s"]]`, gussetDir)
+		if err := os.WriteFile(fakePkgArchive, []byte(payload), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		importCfg := filepath.Join(root, "importcfg.link")
+		cfgLine := fmt.Sprintf("packagefile github.com/bharathvbcr/gosree/internal/gusseterr=%s\n", fakePkgArchive)
+		if err := os.WriteFile(importCfg, []byte(cfgLine), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, stderr, code := runGate(t, nil, "", linkTool, "-importcfg", importCfg, "-o", filepath.Join(root, "out"))
+		if code != 3 {
+			t.Fatalf("expected exit code 3 via -importcfg on hash mismatch, got %d\nstderr:\n%s", code, stderr)
+		}
+		if !strings.Contains(stderr, "SHA-256 mismatch") {
+			t.Errorf("expected SHA-256 mismatch diagnostic via -importcfg, got:\n%s", stderr)
+		}
+	})
+
+	t.Run("lto_section_rejected", func(t *testing.T) {
+		unstrippedArchive := filepath.Join(repoRoot, "rust", "target", "release", "libgusset.a")
+		unstrippedData, err := os.ReadFile(unstrippedArchive)
+		if err != nil {
+			t.Skipf("unstripped archive %s not present: %v", unstrippedArchive, err)
+		}
+		sum := sha256.Sum256(unstrippedData)
+		_, gussetDir := makeFakeRepo(t, unstrippedData, hex.EncodeToString(sum[:]), "gosree_gusset_init\n")
+		_, stderr, code := runGate(t, nil, "", linkTool, "-L", gussetDir, "-o", filepath.Join(gussetDir, "out"))
+		if code != 3 {
+			t.Fatalf("expected exit code 3 on archive with LTO sections, got %d\nstderr:\n%s", code, stderr)
+		}
+		if !strings.Contains(stderr, ".llvmbc") && !strings.Contains(stderr, "disallowed LTO section") {
+			t.Errorf("expected LTO section diagnostic, got:\n%s", stderr)
+		}
+	})
 }

@@ -15,3 +15,11 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 gusset_core = { package = "gusset", path = "../../../gusset/crates/gusset" }
 gosree-errsolve = { path = "../gosree-errsolve" }
+
+[[test]]
+name = "exports_match"
+path = "tests/exports_match.rs"
+
+[[test]]
+name = "header_match"
+path = "tests/header_match.rs"
