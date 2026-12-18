@@ -412,136 +412,234 @@ func funcWireSize(fn *FuncIR) uint64 {
 	return size
 }
 
-// encodePackage is EncodePackage with an explicit frame-size bound (tests pass a small one). Each
-// function is sized before it is appended and the buffer is grown to exactly what it needs, never
-// past the bound, so an oversized package is refused before the frame passes the bound and the
-// encoder never allocates beyond it.
-func encodePackage(funcs []FuncIR, maxFrameBytes int) ([]byte, error) {
+// packageWireSize validates funcs against the top-level GSE1 limits and returns the exact
+// encoded frame length in bytes without allocating, so callers can reject oversized frames
+// before allocating a Go slice or a Rust-owned buffer.
+func packageWireSize(funcs []FuncIR, maxFrameBytes int) (int, error) {
 	if len(funcs) > MaxFuncs {
-		return nil, fmt.Errorf("gusseterr: func count %d exceeds %d", len(funcs), MaxFuncs)
+		return 0, fmt.Errorf("gusseterr: func count %d exceeds %d", len(funcs), MaxFuncs)
 	}
 	if maxFrameBytes < 8 {
-		return nil, fmt.Errorf("%w: frame bytes 8 over the bound of %d", ErrLimitExceeded, maxFrameBytes)
+		return 0, fmt.Errorf("%w: frame bytes 8 over the bound of %d", ErrLimitExceeded, maxFrameBytes)
 	}
-	buf := make([]byte, 0, min(64+len(funcs)*128, maxFrameBytes))
-	buf = append(buf, reqMagic[:]...)
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(funcs)))
-
-	for fi, fn := range funcs {
+	total := uint64(8)
+	limit := uint64(maxFrameBytes)
+	for fi := range funcs {
+		fn := &funcs[fi]
 		if len(fn.SlotFlags) > MaxSlots {
-			return nil, fmt.Errorf("gusseterr: func %d slots %d exceeds %d", fi, len(fn.SlotFlags), MaxSlots)
+			return 0, fmt.Errorf("gusseterr: func %d slots %d exceeds %d", fi, len(fn.SlotFlags), MaxSlots)
 		}
 		if len(fn.Tuples) > MaxTuples {
-			return nil, fmt.Errorf("gusseterr: func %d tuples %d exceeds %d", fi, len(fn.Tuples), MaxTuples)
+			return 0, fmt.Errorf("gusseterr: func %d tuples %d exceeds %d", fi, len(fn.Tuples), MaxTuples)
 		}
 		if len(fn.Blocks) > MaxBlocks {
-			return nil, fmt.Errorf("gusseterr: func %d blocks %d exceeds %d", fi, len(fn.Blocks), MaxBlocks)
+			return 0, fmt.Errorf("gusseterr: func %d blocks %d exceeds %d", fi, len(fn.Blocks), MaxBlocks)
 		}
 		if err := checkStateCells(uint64(len(fn.Blocks)), uint64(len(fn.SlotFlags))); err != nil {
-			return nil, fmt.Errorf("func %d: %w", fi, err)
+			return 0, fmt.Errorf("func %d: %w", fi, err)
 		}
-		size := funcWireSize(&fn)
-		if uint64(len(buf))+size > uint64(maxFrameBytes) {
-			return nil, fmt.Errorf("%w: frame bytes %d with func %d over the bound of %d", ErrLimitExceeded, uint64(len(buf))+size, fi, maxFrameBytes)
+		size := funcWireSize(fn)
+		if size > limit-total {
+			return 0, fmt.Errorf("%w: frame bytes %d with func %d over the bound of %d", ErrLimitExceeded, total+size, fi, maxFrameBytes)
 		}
-		if need := len(buf) + int(size); need > cap(buf) {
-			grown := make([]byte, len(buf), min(max(need, 2*cap(buf)), maxFrameBytes))
-			copy(grown, buf)
-			buf = grown
-		}
-		buf = append(buf, fn.Flags)
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(fn.SlotFlags)))
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(fn.Tuples)))
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(fn.Blocks)))
-		buf = append(buf, fn.SlotFlags...)
+		total += size
+	}
+	return int(total), nil
+}
 
-		for _, t := range fn.Tuples {
-			buf = binary.LittleEndian.AppendUint32(buf, t.ErrSlot)
-			buf = binary.LittleEndian.AppendUint32(buf, t.CallSiteID)
-			buf = append(buf, t.Flags)
+// encodePackageInto writes the GSE1 binary request frame for funcs directly into dst while
+// enforcing every limit in encodePackage, returning the number of bytes written.
+func encodePackageInto(dst []byte, funcs []FuncIR, maxFrameBytes int) (int, error) {
+	if len(funcs) > MaxFuncs {
+		return 0, fmt.Errorf("gusseterr: func count %d exceeds %d", len(funcs), MaxFuncs)
+	}
+	if maxFrameBytes < 8 {
+		return 0, fmt.Errorf("%w: frame bytes 8 over the bound of %d", ErrLimitExceeded, maxFrameBytes)
+	}
+	if len(dst) < 8 {
+		return 0, fmt.Errorf("gusseterr: destination buffer %d too small for GSE1 header", len(dst))
+	}
+
+	copy(dst[0:4], reqMagic[:])
+	binary.LittleEndian.PutUint32(dst[4:8], uint32(len(funcs)))
+	off := 8
+	limit := uint64(maxFrameBytes)
+
+	for fi := range funcs {
+		fn := &funcs[fi]
+		if len(fn.SlotFlags) > MaxSlots {
+			return 0, fmt.Errorf("gusseterr: func %d slots %d exceeds %d", fi, len(fn.SlotFlags), MaxSlots)
+		}
+		if len(fn.Tuples) > MaxTuples {
+			return 0, fmt.Errorf("gusseterr: func %d tuples %d exceeds %d", fi, len(fn.Tuples), MaxTuples)
+		}
+		if len(fn.Blocks) > MaxBlocks {
+			return 0, fmt.Errorf("gusseterr: func %d blocks %d exceeds %d", fi, len(fn.Blocks), MaxBlocks)
+		}
+		if err := checkStateCells(uint64(len(fn.Blocks)), uint64(len(fn.SlotFlags))); err != nil {
+			return 0, fmt.Errorf("func %d: %w", fi, err)
+		}
+		size := funcWireSize(fn)
+		if size > limit-uint64(off) {
+			return 0, fmt.Errorf("%w: frame bytes %d with func %d over the bound of %d", ErrLimitExceeded, uint64(off)+size, fi, maxFrameBytes)
+		}
+		if size > uint64(len(dst)-off) {
+			return 0, fmt.Errorf("gusseterr: destination buffer %d too small for func %d (%d bytes needed)", len(dst), fi, uint64(off)+size)
 		}
 
-		for bi, b := range fn.Blocks {
+		dst[off] = fn.Flags
+		off++
+		binary.LittleEndian.PutUint32(dst[off:], uint32(len(fn.SlotFlags)))
+		off += 4
+		binary.LittleEndian.PutUint32(dst[off:], uint32(len(fn.Tuples)))
+		off += 4
+		binary.LittleEndian.PutUint32(dst[off:], uint32(len(fn.Blocks)))
+		off += 4
+		off += copy(dst[off:], fn.SlotFlags)
+
+		for ti := range fn.Tuples {
+			t := &fn.Tuples[ti]
+			binary.LittleEndian.PutUint32(dst[off:], t.ErrSlot)
+			off += 4
+			binary.LittleEndian.PutUint32(dst[off:], t.CallSiteID)
+			off += 4
+			dst[off] = t.Flags
+			off++
+		}
+
+		for bi := range fn.Blocks {
+			b := &fn.Blocks[bi]
 			switch b.Term.Kind {
 			case TermJump:
-				buf = append(buf, TermJump)
-				buf = binary.LittleEndian.AppendUint32(buf, b.Term.Target)
+				dst[off] = TermJump
+				off++
+				binary.LittleEndian.PutUint32(dst[off:], b.Term.Target)
+				off += 4
 			case TermCond:
-				buf = append(buf, TermCond)
-				buf = binary.LittleEndian.AppendUint32(buf, b.Term.Target)
-				buf = binary.LittleEndian.AppendUint32(buf, b.Term.FalseBB)
-				buf = append(buf, b.Term.CondKind)
-				buf = binary.LittleEndian.AppendUint32(buf, b.Term.CondSlot)
+				dst[off] = TermCond
+				off++
+				binary.LittleEndian.PutUint32(dst[off:], b.Term.Target)
+				off += 4
+				binary.LittleEndian.PutUint32(dst[off:], b.Term.FalseBB)
+				off += 4
+				dst[off] = b.Term.CondKind
+				off++
+				binary.LittleEndian.PutUint32(dst[off:], b.Term.CondSlot)
+				off += 4
 			case TermReturn:
-				buf = append(buf, TermReturn)
-				buf = binary.LittleEndian.AppendUint32(buf, b.Term.SiteID)
-				buf = binary.LittleEndian.AppendUint32(buf, b.Term.RetSlot)
-				buf = append(buf, b.Term.RetFlags)
+				dst[off] = TermReturn
+				off++
+				binary.LittleEndian.PutUint32(dst[off:], b.Term.SiteID)
+				off += 4
+				binary.LittleEndian.PutUint32(dst[off:], b.Term.RetSlot)
+				off += 4
+				dst[off] = b.Term.RetFlags
+				off++
 			case TermStop:
-				buf = append(buf, TermStop)
+				dst[off] = TermStop
+				off++
 			default:
-				return nil, fmt.Errorf("gusseterr: func %d block %d invalid terminator %d", fi, bi, b.Term.Kind)
+				return 0, fmt.Errorf("gusseterr: func %d block %d invalid terminator %d", fi, bi, b.Term.Kind)
 			}
 
 			if len(b.Phis) > MaxPhisPerBlock {
-				return nil, fmt.Errorf("gusseterr: func %d block %d phis %d exceeds %d", fi, bi, len(b.Phis), MaxPhisPerBlock)
+				return 0, fmt.Errorf("gusseterr: func %d block %d phis %d exceeds %d", fi, bi, len(b.Phis), MaxPhisPerBlock)
 			}
-			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(b.Phis)))
-			for _, phi := range b.Phis {
+			binary.LittleEndian.PutUint32(dst[off:], uint32(len(b.Phis)))
+			off += 4
+			for pi := range b.Phis {
+				phi := &b.Phis[pi]
 				if len(phi.Incoming) > MaxPhiArity {
-					return nil, fmt.Errorf("gusseterr: func %d block %d phi arity %d exceeds %d", fi, bi, len(phi.Incoming), MaxPhiArity)
+					return 0, fmt.Errorf("gusseterr: func %d block %d phi arity %d exceeds %d", fi, bi, len(phi.Incoming), MaxPhiArity)
 				}
-				buf = binary.LittleEndian.AppendUint32(buf, phi.DstSlot)
-				buf = binary.LittleEndian.AppendUint16(buf, uint16(len(phi.Incoming)))
+				binary.LittleEndian.PutUint32(dst[off:], phi.DstSlot)
+				off += 4
+				binary.LittleEndian.PutUint16(dst[off:], uint16(len(phi.Incoming)))
+				off += 2
 				for _, inc := range phi.Incoming {
-					buf = binary.LittleEndian.AppendUint32(buf, inc.PredBB)
-					buf = binary.LittleEndian.AppendUint32(buf, inc.SrcSlot)
+					binary.LittleEndian.PutUint32(dst[off:], inc.PredBB)
+					off += 4
+					binary.LittleEndian.PutUint32(dst[off:], inc.SrcSlot)
+					off += 4
 				}
 			}
 
 			if len(b.Ops) > MaxOpsPerBlock {
-				return nil, fmt.Errorf("gusseterr: func %d block %d ops %d exceeds %d", fi, bi, len(b.Ops), MaxOpsPerBlock)
+				return 0, fmt.Errorf("gusseterr: func %d block %d ops %d exceeds %d", fi, bi, len(b.Ops), MaxOpsPerBlock)
 			}
-			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(b.Ops)))
-			for oi, op := range b.Ops {
-				buf = append(buf, op.Kind)
-				buf = binary.LittleEndian.AppendUint32(buf, op.SiteID)
+			binary.LittleEndian.PutUint32(dst[off:], uint32(len(b.Ops)))
+			off += 4
+			for oi := range b.Ops {
+				op := &b.Ops[oi]
+				dst[off] = op.Kind
+				off++
+				binary.LittleEndian.PutUint32(dst[off:], op.SiteID)
+				off += 4
 				switch op.Kind {
 				case OpUnhandledErr:
 					// No extra payload.
 				case OpBindTuple:
 					if len(op.Companions) > MaxCompanions {
-						return nil, fmt.Errorf("gusseterr: func %d block %d op %d companions %d exceeds %d", fi, bi, oi, len(op.Companions), MaxCompanions)
+						return 0, fmt.Errorf("gusseterr: func %d block %d op %d companions %d exceeds %d", fi, bi, oi, len(op.Companions), MaxCompanions)
 					}
-					buf = binary.LittleEndian.AppendUint32(buf, op.TupleID)
-					buf = binary.LittleEndian.AppendUint32(buf, op.SlotA)
-					buf = binary.LittleEndian.AppendUint16(buf, uint16(len(op.Companions)))
+					binary.LittleEndian.PutUint32(dst[off:], op.TupleID)
+					off += 4
+					binary.LittleEndian.PutUint32(dst[off:], op.SlotA)
+					off += 4
+					binary.LittleEndian.PutUint16(dst[off:], uint16(len(op.Companions)))
+					off += 2
 					for _, cs := range op.Companions {
-						buf = binary.LittleEndian.AppendUint32(buf, cs)
+						binary.LittleEndian.PutUint32(dst[off:], cs)
+						off += 4
 					}
 				case OpBindErr, OpObserveErr, OpUseCompanion, OpBoxConcreteErr, OpMarkWritable:
-					buf = binary.LittleEndian.AppendUint32(buf, op.SlotA)
+					binary.LittleEndian.PutUint32(dst[off:], op.SlotA)
+					off += 4
 				case OpAssignSlot:
-					buf = binary.LittleEndian.AppendUint32(buf, op.SlotA)
-					buf = binary.LittleEndian.AppendUint32(buf, op.SlotB)
-					buf = append(buf, op.NilHint, op.WritableHint)
+					binary.LittleEndian.PutUint32(dst[off:], op.SlotA)
+					off += 4
+					binary.LittleEndian.PutUint32(dst[off:], op.SlotB)
+					off += 4
+					dst[off] = op.NilHint
+					dst[off+1] = op.WritableHint
+					off += 2
 				case OpCallConcretePtr, OpShadowErr:
-					buf = binary.LittleEndian.AppendUint32(buf, op.SlotA)
-					buf = binary.LittleEndian.AppendUint32(buf, op.SlotB)
+					binary.LittleEndian.PutUint32(dst[off:], op.SlotA)
+					off += 4
+					binary.LittleEndian.PutUint32(dst[off:], op.SlotB)
+					off += 4
 				case OpUnhandledClose:
-					buf = binary.LittleEndian.AppendUint32(buf, op.SlotA)
+					binary.LittleEndian.PutUint32(dst[off:], op.SlotA)
+					off += 4
 					if op.IsDefer {
-						buf = append(buf, 1)
+						dst[off] = 1
 					} else {
-						buf = append(buf, 0)
+						dst[off] = 0
 					}
+					off++
 				default:
-					return nil, fmt.Errorf("gusseterr: func %d block %d op %d invalid kind %d", fi, bi, oi, op.Kind)
+					return 0, fmt.Errorf("gusseterr: func %d block %d op %d invalid kind %d", fi, bi, oi, op.Kind)
 				}
 			}
 		}
 	}
-	return buf, nil
+	return off, nil
+}
+
+// encodePackage is EncodePackage with an explicit frame-size bound (tests pass a small one). The
+// frame is sized before allocating so an oversized package is refused with zero frame allocations
+// and the buffer is allocated to the exact frame length.
+func encodePackage(funcs []FuncIR, maxFrameBytes int) ([]byte, error) {
+	size, err := packageWireSize(funcs, maxFrameBytes)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, size)
+	n, err := encodePackageInto(buf, funcs, maxFrameBytes)
+	if err != nil {
+		return nil, err
+	}
+	return buf[:n], nil
 }
 
 // encodedResultLen is the length of the GSR1 frame EncodeResult produces for res.
