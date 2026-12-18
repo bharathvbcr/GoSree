@@ -31,3 +31,22 @@ func TestSafeErrBasic(t *testing.T) {
 func TestSafeErrCrossPackageFacts(t *testing.T) {
 	analysistest.Run(t, analysistest.TestData(), errcheck.Analyzer, "errxpkg/a", "errxpkg/b")
 }
+
+func TestSafeErrSummaryDispatchStats(t *testing.T) {
+	results := analysistest.Run(t, analysistest.TestData(), errcheck.Analyzer, "errbasic")
+	if len(results) == 0 {
+		t.Fatal("expected analysis results for errbasic")
+	}
+	sum, ok := results[0].Result.(*errcheck.Summary)
+	if !ok || sum == nil {
+		t.Fatalf("unexpected summary result: %#v", results[0].Result)
+	}
+	if sum.FrameBytes <= 0 {
+		t.Fatalf("expected FrameBytes > 0, got %d", sum.FrameBytes)
+	}
+	wantCrossedFFI := gusseterr.NativeActive() && sum.FrameBytes > gusseterr.MinNativeFrameBytes()
+	if sum.CrossedFFI != wantCrossedFFI {
+		t.Fatalf("CrossedFFI = %v, want %v (FrameBytes=%d, MinNativeFrameBytes=%d, NativeActive=%v)",
+			sum.CrossedFFI, wantCrossedFFI, sum.FrameBytes, gusseterr.MinNativeFrameBytes(), gusseterr.NativeActive())
+	}
+}
