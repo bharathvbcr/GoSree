@@ -59,7 +59,7 @@ func (s *S) deferBeforeUnlock() {
 type bumper interface{ bumpLocked() }
 
 func viaInterface(b bumper) {
-	b.bumpLocked() // MISS(SAFE009): an interface call reaches the holds helper with nothing held (RULES.md SAFE009: holds functions must be invoked with mu held)
+	b.bumpLocked() // HIT(SAFE009): an interface call reaches the holds helper with nothing held
 }
 
 // Calling a holds helper on a different object than the one locked.

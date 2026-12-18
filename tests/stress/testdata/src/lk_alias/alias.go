@@ -54,7 +54,7 @@ func redirectThroughCall(a, b *S) {
 	p := a
 	p.mu.Lock()
 	redirect(&p, b)
-	p.n = 1 // MISS(SAFE009): p is b here; stableLoad ignores the call that received &p and wrote it (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+	p.n = 1 // HIT(SAFE009): p is b here; redirect(&p, b) invalidated p's lock
 	a.mu.Unlock()
 }
 
@@ -63,7 +63,7 @@ func redirectHolds(a, b *S) {
 	p := a
 	p.mu.Lock()
 	redirect(&p, b)
-	p.bumpLocked() // MISS(SAFE009): b.mu is not held; a.mu is (RULES.md SAFE009: guarded memory may only be accessed while mu is held)
+	p.bumpLocked() // HIT(SAFE009): b.mu is not held; a.mu is
 	a.mu.Unlock()
 }
 

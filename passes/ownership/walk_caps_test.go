@@ -331,10 +331,9 @@ func near() {
 // TestLockWalksEndOnLoopCarriedCells: the walks along a lock's path and from a branch condition have
 // no step limit, and end because each step goes to a value defined strictly earlier (an operand, or
 // what a store that comes before the load put in the variable). A variable assigned inside a loop
-// from a value read from itself is the shape that would go round for ever if that were wrong. The
-// findings are today's answers for these loops, the same with and without the old limits (the lock
-// taken through a variable the loop reassigns is not followed, so walk and single are reported
-// although they lock); what the test pins is that the analysis ends, with these answers.
+// from a value read from itself is the shape that would go round for ever if that were wrong. With
+// flow-sensitive cell-write invalidation, walk and single are accepted (p is only reassigned after
+// cur.mu.Unlock()), while condTry is still reported; what the test pins is that the analysis ends.
 func TestLockWalksEndOnLoopCarriedCells(t *testing.T) {
 	analyseWalk(t, `package walk
 
@@ -354,7 +353,7 @@ func walk(start *holder) {
 	for p != nil {
 		cur := p
 		cur.mu.Lock()
-		cur.n++ // want `+"`is guarded by mu but is written here without holding it`"+`
+		cur.n++
 		cur.mu.Unlock()
 		p = cur.next
 	}
@@ -368,7 +367,7 @@ func single(k int) {
 		cur := p
 		if cur != nil {
 			cur.mu.Lock()
-			cur.n++ // want `+"`is guarded by mu but is written here without holding it`"+`
+			cur.n++
 			cur.mu.Unlock()
 		}
 		p = cur.next

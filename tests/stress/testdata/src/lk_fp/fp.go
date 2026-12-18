@@ -56,7 +56,7 @@ func (s *S) sortUnderLock() {
 // The textbook sync.Cond wait loop: Cond.L is &s.mu.
 func (s *S) waitReady() {
 	s.cond.L.Lock()
-	for !s.ready { // FP(SAFE009): s.cond.L is &s.mu, locked on the line above
+	for !s.ready { // s.cond.L is &s.mu, locked on the line above
 		s.cond.Wait()
 	}
 	s.cond.L.Unlock()
