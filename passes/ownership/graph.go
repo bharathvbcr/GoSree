@@ -34,6 +34,12 @@ const (
 	// evWrite: memory is written through a value of the class (writeOf), here or in a callee. It is
 	// not a leak; summaries read it along the forward pointee chain only (pointsTo).
 	evWrite
+	// evRead: memory is read through a value of the class (accessesOf), here or in a callee.
+	evRead
+	// evReflectStruct: a value of the class is inspected via reflection (e.g. reflect.ValueOf, fmt).
+	evReflectStruct
+	// evRelease: a mutex reachable from a value of the class may be unlocked here or in a callee.
+	evRelease
 )
 
 type event struct {
@@ -107,16 +113,23 @@ type graph struct {
 	// cutCalls are the calls whose callees could not all be found while they pass an argument one
 	// of them could publish (applyCallContract). checkTransfers reports them (TransferCut).
 	cutCalls []ssa.Instruction
+	// releaseParams / releaseFree / releasesGlobal track mutex unlocks reachable from parameters,
+	// free variables, or package globals even when the mutex or struct type is shareable.
+	releaseParams  []bool
+	releaseFree    []bool
+	releasesGlobal bool
 }
 
 func (st *state) buildGraph(fn *ssa.Function) *graph {
 	g := &graph{
-		st:         st,
-		fn:         fn,
-		nodes:      map[ssa.Value]*node{},
-		idx:        map[ssa.Instruction]int{},
-		regions:    map[*node]map[*node]bool{},
-		regionVals: map[*node][]ssa.Value{},
+		st:            st,
+		fn:            fn,
+		nodes:         map[ssa.Value]*node{},
+		idx:           map[ssa.Instruction]int{},
+		regions:       map[*node]map[*node]bool{},
+		regionVals:    map[*node][]ssa.Value{},
+		releaseParams: make([]bool, len(fn.Params)),
+		releaseFree:   make([]bool, len(fn.FreeVars)),
 	}
 	for _, b := range fn.Blocks {
 		for i, ins := range b.Instrs {
@@ -310,6 +323,93 @@ func (g *graph) written(ins ssa.Instruction, v ssa.Value, desc string) {
 	g.add(g.val(v), ev(evWrite, ins, desc))
 }
 
+// read records that ins reads through v.
+func (g *graph) read(ins ssa.Instruction, v ssa.Value, desc string) {
+	g.add(g.val(v), ev(evRead, ins, desc))
+}
+
+// reflectStruct records that ins inspects fields of v (and any values carried inside a variadic or
+// literal slice argument) via reflection.
+func (g *graph) reflectStruct(ins ssa.Instruction, v ssa.Value, desc string) {
+	for _, u := range argValues(v) {
+		if n := g.val(u); n != nil {
+			g.add(n, ev(evReflectStruct, ins, desc))
+		}
+	}
+	if n := g.val(v); n != nil {
+		g.add(n, ev(evReflectStruct, ins, desc))
+	}
+}
+
+// released records that ins may unlock a mutex reachable from v. Because mutexes (and //gosree:imm
+// structs containing them) are shareable and have no Steensgaard node of their own, this walks v
+// back through derivations, loads, container indexing, phis, and local alloc stores to mark the
+// originating parameters, free variables, and globals directly as well as recording evRelease on any
+// non-shareable alias nodes along the way.
+func (g *graph) released(ins ssa.Instruction, v ssa.Value, desc string) {
+	seen := map[ssa.Value]bool{}
+	var walk func(cur ssa.Value)
+	walk = func(cur ssa.Value) {
+		if cur == nil || seen[cur] || len(seen) >= 256 {
+			return
+		}
+		seen[cur] = true
+		if n := g.val(cur); n != nil {
+			g.add(n, ev(evRelease, ins, desc))
+		}
+		switch x := cur.(type) {
+		case *ssa.Parameter:
+			if i := slices.Index(g.fn.Params, x); i >= 0 && i < len(g.releaseParams) {
+				g.releaseParams[i] = true
+			}
+		case *ssa.FreeVar:
+			if j := slices.Index(g.fn.FreeVars, x); j >= 0 && j < len(g.releaseFree) {
+				g.releaseFree[j] = true
+			}
+		case *ssa.Global:
+			g.releasesGlobal = true
+		case *ssa.FieldAddr:
+			walk(x.X)
+		case *ssa.Field:
+			walk(x.X)
+		case *ssa.IndexAddr:
+			walk(x.X)
+		case *ssa.Index:
+			walk(x.X)
+		case *ssa.Lookup:
+			walk(x.X)
+		case *ssa.Slice:
+			walk(x.X)
+		case *ssa.ChangeType:
+			walk(x.X)
+		case *ssa.MakeInterface:
+			walk(x.X)
+		case *ssa.ChangeInterface:
+			walk(x.X)
+		case *ssa.TypeAssert:
+			walk(x.X)
+		case *ssa.Extract:
+			walk(x.Tuple)
+		case *ssa.Phi:
+			for _, e := range x.Edges {
+				walk(e)
+			}
+		case *ssa.UnOp:
+			if x.Op == token.MUL {
+				if a, ok := x.X.(*ssa.Alloc); ok && a.Referrers() != nil {
+					for _, ref := range *a.Referrers() {
+						if st, ok := ref.(*ssa.Store); ok && st.Addr == a {
+							walk(st.Val)
+						}
+					}
+				}
+				walk(x.X)
+			}
+		}
+	}
+	walk(v)
+}
+
 // writtenCaptures records a write through every value closure v captured: a function value whose
 // body runs where gosree cannot see it may write all of them.
 func (g *graph) writtenCaptures(ins ssa.Instruction, v ssa.Value, desc string) {
@@ -321,8 +421,13 @@ func (g *graph) writtenCaptures(ins ssa.Instruction, v ssa.Value, desc string) {
 }
 
 func (g *graph) instr(ins ssa.Instruction) {
-	if w, ok := writeOf(ins); ok {
-		g.written(ins, w.addr, "written here")
+	for _, acc := range accessesOf(ins) {
+		switch acc.kind {
+		case accessWrite:
+			g.written(ins, acc.addr, "written here")
+		case accessRead:
+			g.read(ins, acc.addr, "read here")
+		}
 	}
 	switch ins := ins.(type) {
 	case *ssa.Alloc, *ssa.MakeSlice, *ssa.MakeMap:
@@ -1285,6 +1390,10 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		wdesc := "passed to interface method " + cc.Method.Name() + ", which may write it"
 		g.add(g.val(cc.Value), ev(evEscape, ins, desc))
 		g.written(ins, cc.Value, wdesc)
+		g.read(ins, cc.Value, "passed to interface method "+cc.Method.Name()+", which may read it")
+		if cc.Method.Name() == "Unlock" || cc.Method.Name() == "RUnlock" {
+			g.released(ins, cc.Value, "unlocked via interface method "+cc.Method.Name())
+		}
 		for i, a := range cc.Args {
 			switch {
 			case !published[i]:
@@ -1296,6 +1405,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			if !hasContract || !rc.suppressWrite {
 				g.written(ins, a, wdesc)
 			}
+			g.read(ins, a, "passed to interface method "+cc.Method.Name()+", which may read it")
 		}
 		if result != nil && (!hasContract || !rc.freshResult) {
 			g.add(g.val(result), ev(evForeign, ins, "result of interface method "+cc.Method.Name()))
@@ -1317,6 +1427,18 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				if yieldSum.writesFree(j) {
 					g.written(ins, b, "captured by a range-over-func loop body that may write it")
 				}
+				if yieldSum.readsFree(j) {
+					g.read(ins, b, "captured by a range-over-func loop body that may read it")
+				}
+				if yieldSum.reflectsStructFree(j) {
+					g.reflectStruct(ins, b, "captured by a range-over-func loop body that may reflect on it")
+				}
+				if yieldSum.releasesFree(j) {
+					g.released(ins, b, "captured by a range-over-func loop body that may unlock it")
+				}
+			}
+			if yieldSum.releasesGlobal {
+				g.releasesGlobal = true
 			}
 			g.written(ins, cc.Value, "called dynamically; its captures may be written")
 			return
@@ -1337,6 +1459,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			if !hasContract || !rc.suppressWrite {
 				g.written(ins, a, "passed to a dynamic function call, which may write it")
 			}
+			g.read(ins, a, "passed to a dynamic function call, which may read it")
 		}
 		g.written(ins, cc.Value, "called dynamically; its captures may be written")
 		if result != nil && (!hasContract || !rc.freshResult) {
@@ -1365,12 +1488,21 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		g.transfer(ins, sp.fn, sp.what(sp.fn))
 		g.writtenCaptures(ins, sp.fn, "captured by a callback started by "+sp.via+", which may write it")
 	}
+	if k, recv := lockOp(cc); k == opUnlock {
+		g.released(ins, recv, "unlocked here")
+	}
 	published, rc, hasContract := g.applyCallContract(ins, cc)
 	sum := g.st.summary(fn)
 	name := calleeName(fn)
 	note := sum.unavailable()
+	if sum.releasesGlobal {
+		g.releasesGlobal = true
+	}
 	g.link(cc, sum, result, spawned)
 	for i, a := range cc.Args {
+		if i != spawned && sum.releases(i) {
+			g.released(ins, a, "passed to "+name+", which may unlock it")
+		}
 		an := g.val(a)
 		if an == nil || i == spawned {
 			continue
@@ -1403,6 +1535,12 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		if sum.writes(i) && (!hasContract || !rc.suppressWrite) {
 			g.written(ins, a, "passed to "+name+", which may write it"+note)
 		}
+		if sum.reads(i) {
+			g.read(ins, a, "passed to "+name+", which may read it"+note)
+		}
+		if sum.reflectsStruct(i) {
+			g.reflectStruct(ins, a, "passed to "+name+", which may reflect on it")
+		}
 	}
 	if mc, ok := cc.Value.(*ssa.MakeClosure); ok {
 		// What the closure publishes of what it captured is published here, by this call, and the
@@ -1432,6 +1570,15 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			}
 			if sum.writesFree(j) {
 				g.written(ins, b, "captured by a closure that may write it")
+			}
+			if sum.readsFree(j) {
+				g.read(ins, b, "captured by a closure that may read it")
+			}
+			if sum.reflectsStructFree(j) {
+				g.reflectStruct(ins, b, "captured by a closure that may reflect on it")
+			}
+			if sum.releasesFree(j) {
+				g.released(ins, b, "captured by a closure that may unlock it")
 			}
 		}
 	}
@@ -1505,6 +1652,9 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 	sums := make([]*summary, len(targets))
 	for k, t := range targets {
 		sums[k] = g.st.summary(t.fn)
+		if sums[k].releasesGlobal {
+			g.releasesGlobal = true
+		}
 		g.link(cc, sums[k], result, -1)
 	}
 	// which names the first target that does something with an argument, for the report.
@@ -1556,6 +1706,15 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 		}
 		if name, ok := which(func(s *summary) bool { return s.writes(i) }); ok && (!hasContract || !rc.suppressWrite) {
 			g.written(ins, a, "passed to "+name+", which may write it")
+		}
+		if name, ok := which(func(s *summary) bool { return s.reads(i) }); ok {
+			g.read(ins, a, "passed to "+name+", which may read it")
+		}
+		if name, ok := which(func(s *summary) bool { return s.reflectsStruct(i) }); ok {
+			g.reflectStruct(ins, a, "passed to "+name+", which may reflect on it")
+		}
+		if name, ok := which(func(s *summary) bool { return s.releases(i) }); ok {
+			g.released(ins, a, "passed to "+name+", which may unlock it")
 		}
 	}
 	for k, t := range targets {
