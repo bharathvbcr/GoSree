@@ -61,6 +61,7 @@ func TestGosreeFlags(t *testing.T) {
 		"safeannot":     false,
 		"safeerr":       false,
 		"safeownership": false,
+		"safestale":     false,
 		"safeunsafe":    false,
 	}
 	for _, f := range flags {
@@ -82,7 +83,7 @@ func TestGosreeHelp(t *testing.T) {
 	out, _ := cmd.CombinedOutput()
 	helpStr := string(out)
 
-	analyzers := []string{"borrow", "safeannot", "safeerr", "safeownership", "safeunsafe"}
+	analyzers := []string{"borrow", "safeannot", "safeerr", "safeownership", "safestale", "safeunsafe"}
 	for _, a := range analyzers {
 		if !strings.Contains(helpStr, "-"+a) {
 			t.Errorf("help output missing flag -%s", a)
@@ -384,6 +385,43 @@ func TestInVariant(t *testing.T) {
 	for k, n := range counts {
 		if n > 1 {
 			t.Errorf("duplicate finding emitted %d times in -json output: %s", n, k)
+		}
+	}
+}
+
+// TestGosreeStaleHatch verifies that gosree exits with code 3 and emits SAFE007 on an unused
+// //gosree:unsafe directive in both text and -json modes.
+func TestGosreeStaleHatch(t *testing.T) {
+	bin := getGosreeBin(t)
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module example.com/stale\n\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := `package stale
+
+func clean() int {
+	//gosree:unsafe SAFE001 nothing here is unsafe
+	return 42
+}
+`
+	if err := os.WriteFile(filepath.Join(tmpDir, "stale.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, extra := range [][]string{nil, {"-json"}} {
+		args := append(extra, "./...")
+		cmd := exec.Command(bin, args...)
+		cmd.Dir = tmpDir
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("gosree %v: expected exit 3 on stale hatch, got exit 0\noutput:\n%s", args, string(out))
+		}
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok || exitErr.ExitCode() != 3 {
+			t.Fatalf("gosree %v: expected exit code 3, got %v\noutput:\n%s", args, err, string(out))
+		}
+		if !strings.Contains(string(out), "SAFE007") || !strings.Contains(string(out), "stale escape hatch") {
+			t.Errorf("gosree %v: expected SAFE007 stale escape hatch diagnostic, got:\n%s", args, string(out))
 		}
 	}
 }

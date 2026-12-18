@@ -18,10 +18,21 @@ type hatch struct {
 	holes []span
 	// at and atEnd delimit the directive comment, where a stale hatch is reported.
 	at, atEnd token.Pos
+	// rules are the normalized rule IDs this hatch suppresses, in source order.
+	rules   []string
+	ruleSet map[string]bool
 }
 
-// Hatch is a //gosree:unsafe directive: Pos and End delimit its comment.
-type Hatch struct{ Pos, End token.Pos }
+// Hatch is a //gosree:unsafe directive: Pos and End delimit its comment, and UnusedRules lists
+// the rule IDs on the directive that muted no finding.
+type Hatch struct {
+	Pos, End    token.Pos
+	UnusedRules []string
+}
+
+func (h *hatch) coversRule(rule string) bool {
+	return h.ruleSet[rule]
+}
 
 func (h *hatch) covers(pos token.Pos) bool {
 	if pos < h.start || pos >= h.end {

@@ -5,7 +5,11 @@ package unsafeban
 
 import (
 	"go/ast"
+	"go/parser"
 	"go/types"
+	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -31,10 +35,37 @@ var unsafeMembers = map[string]bool{
 	"Pointer": true, "Add": true, "Slice": true, "SliceData": true, "String": true, "StringData": true,
 }
 
+// rawSyscallFuncs are the raw syscall entry points in syscall and golang.org/x/sys/*
+// that accept unchecked uintptr pointer arguments and bypass Go's memory safety.
+var rawSyscallFuncs = map[string]bool{
+	"Syscall": true, "Syscall6": true, "Syscall9": true, "Syscall12": true,
+	"Syscall15": true, "Syscall18": true, "SyscallN": true, "SyscallNoError": true,
+	"RawSyscall": true, "RawSyscall6": true, "RawSyscall9": true, "RawSyscall12": true,
+	"RawSyscall15": true, "RawSyscall18": true, "RawSyscallN": true, "RawSyscallNoError": true,
+}
+
+func isRawSyscallPkg(path string) bool {
+	return path == "syscall" || strings.HasPrefix(path, "golang.org/x/sys/")
+}
+
+func rawSyscallSymbol(obj types.Object) string {
+	fn, ok := obj.(*types.Func)
+	if !ok || fn.Pkg() == nil || !isRawSyscallPkg(fn.Pkg().Path()) {
+		return ""
+	}
+	if fn.Signature().Recv() != nil {
+		return ""
+	}
+	if !rawSyscallFuncs[fn.Name()] {
+		return ""
+	}
+	return fn.Pkg().Name() + "." + fn.Name()
+}
+
 func run(pass *analysis.Pass) (any, error) {
 	ix := pass.ResultOf[annot.Analyzer].(*annot.Index)
 	report := func(n ast.Node, msg string) {
-		if ix.Mute(n.Pos()) {
+		if ix.Mute(n.Pos(), Category) {
 			return
 		}
 		pass.Report(analysis.Diagnostic{Pos: n.Pos(), End: n.End(), Category: Category, Message: Category + ": " + msg})
@@ -81,7 +112,9 @@ func run(pass *analysis.Pass) (any, error) {
 				// Matching the identifier, not a selector, also catches a dot import of unsafe or reflect,
 				// as well as cross-package aliases/wrappers exposing unsafe.Pointer without importing "unsafe".
 				if obj, ok := pass.TypesInfo.Uses[n]; ok && obj.Pkg() != nil && obj.Pkg().Path() == "unsafe" && unsafeMembers[obj.Name()] {
-					report(n, "unsafe."+obj.Name()+" bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>")
+					report(n, "unsafe."+obj.Name()+" bypasses Go's memory safety; wrap it in //gosree:unsafe SAFE001 <reason>")
+				} else if name := rawSyscallSymbol(pass.TypesInfo.Uses[n]); name != "" {
+					report(n, name+" invokes a raw syscall and bypasses Go's memory safety; wrap it in //gosree:unsafe SAFE001 <reason>")
 				} else if msg := unsafeExposure(pass, pass.TypesInfo.Uses[n]); msg != "" {
 					report(n, msg)
 				} else if !handledIdent[n] {
@@ -111,7 +144,251 @@ func run(pass *analysis.Pass) (any, error) {
 			return true
 		})
 	}
+	scanExcludedFiles(pass)
 	return nil, nil
+}
+
+// scanExcludedFiles parses build-excluded .go files in each analyzed package directory and reports
+// SAFE001 findings without requiring cross-compilation toolchains.
+func scanExcludedFiles(pass *analysis.Pass) {
+	loadedFiles := map[string]bool{}
+	dirSet := map[string]bool{}
+	hasTestFiles := false
+	isExternalTest := pass.Pkg != nil && strings.HasSuffix(pass.Pkg.Name(), "_test")
+
+	for _, file := range pass.Files {
+		filename := pass.Fset.PositionFor(file.Pos(), false).Filename
+		if filename == "" {
+			continue
+		}
+		clean := filepath.Clean(filename)
+		loadedFiles[clean] = true
+		if strings.HasSuffix(clean, "_test.go") {
+			hasTestFiles = true
+		}
+		dir := filepath.Dir(clean)
+		if dir != "" && dir != "." {
+			dirSet[dir] = true
+		}
+	}
+
+	dirs := make([]string, 0, len(dirSet))
+	for d := range dirSet {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if !strings.HasSuffix(name, ".go") || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || strings.HasSuffix(name, ".cgo1.go") {
+				continue
+			}
+			isTestFile := strings.HasSuffix(name, "_test.go")
+			if isExternalTest && !isTestFile {
+				continue
+			}
+			if !isExternalTest && isTestFile && !hasTestFiles {
+				continue
+			}
+			fullPath := filepath.Clean(filepath.Join(dir, name))
+			if loadedFiles[fullPath] {
+				continue
+			}
+			f, _ := parser.ParseFile(pass.Fset, fullPath, nil, parser.ParseComments)
+			if f == nil || f.Name == nil {
+				continue
+			}
+			if isExternalTest && f.Name.Name != pass.Pkg.Name() {
+				continue
+			}
+			if !isExternalTest && strings.HasSuffix(f.Name.Name, "_test") {
+				continue
+			}
+			scanExcludedAST(pass, f)
+		}
+	}
+}
+
+func scanExcludedAST(pass *analysis.Pass, file *ast.File) {
+	report := func(n ast.Node, msg string) {
+		pass.Report(analysis.Diagnostic{Pos: n.Pos(), End: n.End(), Category: Category, Message: Category + ": " + msg})
+	}
+
+	unsafeAliases := map[string]bool{}
+	syscallAliases := map[string]string{}
+	reflectAliases := map[string]bool{}
+	var dotUnsafe, dotSyscall, dotReflect bool
+	var unsafeImportSpec *ast.ImportSpec
+
+	for _, imp := range file.Imports {
+		path, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		if path == "C" {
+			report(imp, `cgo (import "C") bypasses Go's memory safety; wrap it in //gosree:unsafe SAFE001 <reason>`)
+			continue
+		}
+		localName := ""
+		if imp.Name != nil {
+			localName = imp.Name.Name
+		} else {
+			if idx := strings.LastIndex(path, "/"); idx >= 0 {
+				localName = path[idx+1:]
+			} else {
+				localName = path
+			}
+		}
+		switch {
+		case path == "unsafe":
+			if localName == "." {
+				dotUnsafe = true
+				unsafeImportSpec = imp
+			} else if localName != "_" {
+				unsafeAliases[localName] = true
+				unsafeImportSpec = imp
+			}
+		case isRawSyscallPkg(path):
+			if localName == "." {
+				dotSyscall = true
+			} else if localName != "_" {
+				syscallAliases[localName] = localName
+			}
+		case path == "reflect":
+			if localName == "." {
+				dotReflect = true
+			} else if localName != "_" {
+				reflectAliases[localName] = true
+			}
+		}
+	}
+
+	for _, cg := range file.Comments {
+		for _, c := range cg.List {
+			if strings.HasPrefix(c.Text, "//go:linkname") {
+				report(c, "//go:linkname reaches unexported symbols and bypasses type safety")
+			} else if strings.HasPrefix(c.Text, "//go:noescape") {
+				report(c, "//go:noescape disables escape analysis and bypasses Go's memory safety")
+			}
+		}
+	}
+
+	hasReflectImport := len(reflectAliases) > 0 || dotReflect
+	selIdents := map[*ast.Ident]bool{}
+	ast.Inspect(file, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok {
+			selIdents[sel.Sel] = true
+		}
+		return true
+	})
+
+	reportedUnsafeUse := false
+	usedSafeUnsafe := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.FuncDecl:
+			if x.Body == nil {
+				report(x, "function "+x.Name.Name+" has no Go body: it is implemented in assembly or linked in, which bypasses Go's memory safety")
+			}
+		case *ast.SelectorExpr:
+			if id, ok := ast.Unparen(x.X).(*ast.Ident); ok {
+				if unsafeAliases[id.Name] {
+					if unsafeMembers[x.Sel.Name] {
+						report(x.Sel, "unsafe."+x.Sel.Name+" bypasses Go's memory safety; wrap it in //gosree:unsafe SAFE001 <reason>")
+						reportedUnsafeUse = true
+					} else if x.Sel.Name == "Sizeof" || x.Sel.Name == "Alignof" || x.Sel.Name == "Offsetof" {
+						usedSafeUnsafe = true
+					}
+					return true
+				}
+				if pkgName, ok := syscallAliases[id.Name]; ok && rawSyscallFuncs[x.Sel.Name] {
+					report(x.Sel, pkgName+"."+x.Sel.Name+" invokes a raw syscall and bypasses Go's memory safety; wrap it in //gosree:unsafe SAFE001 <reason>")
+					return true
+				}
+				if reflectAliases[id.Name] && isReflectPkgUnsafeSymbol(x.Sel.Name) {
+					report(x, "reflect."+x.Sel.Name+" writes or exposes memory through reflection")
+					return true
+				}
+			}
+			if hasReflectImport && isExcludedReflectValueMethod(x, reflectAliases, dotReflect) {
+				report(x, "reflect.Value."+x.Sel.Name+" writes or exposes memory through reflection")
+			}
+		case *ast.Ident:
+			if selIdents[x] {
+				return true
+			}
+			if dotUnsafe && unsafeMembers[x.Name] {
+				report(x, "unsafe."+x.Name+" bypasses Go's memory safety; wrap it in //gosree:unsafe SAFE001 <reason>")
+				reportedUnsafeUse = true
+			} else if dotUnsafe && (x.Name == "Sizeof" || x.Name == "Alignof" || x.Name == "Offsetof") {
+				usedSafeUnsafe = true
+			} else if dotSyscall && rawSyscallFuncs[x.Name] {
+				report(x, "syscall."+x.Name+" invokes a raw syscall and bypasses Go's memory safety; wrap it in //gosree:unsafe SAFE001 <reason>")
+			} else if dotReflect && isReflectPkgUnsafeSymbol(x.Name) {
+				report(x, "reflect."+x.Name+" writes or exposes memory through reflection")
+			}
+		}
+		return true
+	})
+
+	if unsafeImportSpec != nil && !reportedUnsafeUse && !usedSafeUnsafe {
+		report(unsafeImportSpec, `import "unsafe" in build-excluded file bypasses Go's memory safety`)
+	}
+}
+
+func isReflectPkgUnsafeSymbol(name string) bool {
+	switch name {
+	case "NewAt", "Copy", "Swapper", "SliceAt", "SliceHeader", "StringHeader":
+		return true
+	}
+	return false
+}
+
+func isExcludedReflectValueMethod(sel *ast.SelectorExpr, reflectAliases map[string]bool, dotReflect bool) bool {
+	name := sel.Sel.Name
+	switch name {
+	case "UnsafeAddr", "UnsafePointer", "SetPointer", "SetIterKey", "SetIterValue",
+		"SetInt", "SetUint", "SetFloat", "SetString", "SetBool", "SetBytes", "SetComplex",
+		"SetLen", "SetCap", "SetMapIndex", "SetZero":
+		return true
+	case "Set", "Pointer", "Addr", "Clear", "Grow", "Send", "TrySend":
+		return isReflectValueChain(sel.X, reflectAliases, dotReflect)
+	}
+	return false
+}
+
+func isReflectValueChain(e ast.Expr, reflectAliases map[string]bool, dotReflect bool) bool {
+	e = ast.Unparen(e)
+	call, ok := e.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	switch fun := ast.Unparen(call.Fun).(type) {
+	case *ast.SelectorExpr:
+		if id, ok := ast.Unparen(fun.X).(*ast.Ident); ok && reflectAliases[id.Name] {
+			switch fun.Sel.Name {
+			case "ValueOf", "New", "NewAt", "Zero", "Indirect", "MakeSlice", "MakeMap", "MakeChan", "Append", "SliceAt":
+				return true
+			}
+		}
+		return isReflectValueChain(fun.X, reflectAliases, dotReflect)
+	case *ast.Ident:
+		if dotReflect {
+			switch fun.Name {
+			case "ValueOf", "New", "NewAt", "Zero", "Indirect", "MakeSlice", "MakeMap", "MakeChan", "Append", "SliceAt":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // reflectWrite names a call to reflect.NewAt/Copy/Swapper or to a reflect.Value method that writes or exposes

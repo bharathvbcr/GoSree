@@ -56,7 +56,7 @@ func addGuarded() {
 
 // The escape hatch on the declaration accepts it.
 //
-//gosree:unsafe a test seam, only reassigned by tests that run sequentially
+//gosree:unsafe SAFE006 a test seam, only reassigned by tests that run sequentially
 var now = func() int { return 0 }
 
 func stubNow() { now = func() int { return 1 } }
