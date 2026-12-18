@@ -30,14 +30,10 @@ import (
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/unitchecker"
 
-	"github.com/bharathvbcr/gosree/internal/annot"
-	"github.com/bharathvbcr/gosree/passes/borrow"
-	"github.com/bharathvbcr/gosree/passes/errcheck"
-	"github.com/bharathvbcr/gosree/passes/ownership"
-	"github.com/bharathvbcr/gosree/passes/unsafeban"
+	"github.com/bharathvbcr/gosree/internal/pipeline"
 )
 
-var analyzers = []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, borrow.Analyzer, errcheck.Analyzer}
+var analyzers = pipeline.Analyzers()
 
 func main() {
 	var names []string
@@ -47,7 +43,7 @@ func main() {
 	p, err := parseCommandLine(os.Args[1:], names)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, usage(err))
-		os.Exit(exitUsage)
+		os.Exit(pipeline.ExitUsage)
 	}
 	if !vetxOnly(p.args) {
 		for _, w := range p.warnings {
@@ -68,7 +64,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "gosree: no package arguments provided")
 			fmt.Fprintln(os.Stderr, "Usage: gosree [flags] [packages...]")
 			fmt.Fprintln(os.Stderr, "Run 'gosree help' for more detail.")
-			os.Exit(exitUsage)
+			os.Exit(pipeline.ExitUsage)
 		}
 	}
 	for _, pat := range unmatchedWildcards(p.args, func(pats []string) (map[string]bool, error) {
@@ -257,20 +253,20 @@ func dedupJSON(data []byte) []byte {
 // either a list of findings or an {"error": ...} object. Output it cannot read is a failure.
 func jsonExit(data []byte) int {
 	if len(bytes.TrimSpace(data)) == 0 {
-		return exitClean
+		return pipeline.ExitClean
 	}
 	var tree map[string]map[string]any
 	if err := json.Unmarshal(data, &tree); err != nil {
 		fmt.Fprintln(os.Stderr, "gosree: cannot read the driver's -json output:", err)
-		return exitFailed
+		return pipeline.ExitFailed
 	}
-	code, failed := exitClean, false
+	code, failed := pipeline.ExitClean, false
 	for _, byAnalyzer := range tree {
 		for _, v := range byAnalyzer {
 			switch v := v.(type) {
 			case []any:
 				if len(v) > 0 {
-					code = max(code, exitFindings)
+					code = max(code, pipeline.ExitFindings)
 				}
 			case map[string]any:
 				if _, isErr := v["error"]; isErr {
@@ -280,7 +276,7 @@ func jsonExit(data []byte) int {
 		}
 	}
 	if failed {
-		return exitFailed // as the text mode: a failed analysis outranks findings
+		return pipeline.ExitFailed // as the text mode: a failed analysis outranks findings
 	}
 	return code
 }
