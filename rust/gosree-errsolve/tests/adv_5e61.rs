@@ -135,8 +135,8 @@ fn per_scc_cap_matches_the_oracle() {
         solve_package_capped(&call_cycle(9), &mut || true, 2),
         Err(SolveError::CallgraphBudgetExceeded(2))
     ));
-    // 40 pairs A_i <-> B_i, A_i returns A_{i+1}, B_i returns A_i, the last A is a nil source.
-    let k = 40usize;
+    // 40 pairs A_i <-> B_i (4 under Miri), A_i returns A_{i+1}, B_i returns A_i, the last A is a nil source.
+    let k = if cfg!(miri) { 4usize } else { 40usize };
     let mut v: Vec<FuncIR> = Vec::new();
     for i in 0..k {
         let (a, b) = (2 * i as u32, 2 * i as u32 + 1);
@@ -185,7 +185,8 @@ fn per_scc_cap_matches_the_oracle() {
 #[test]
 fn cancellation_on_a_max_funcs_chain() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let funcs = call_chain(MAX_FUNCS);
+    let chain_len = if cfg!(miri) { 32 } else { MAX_FUNCS };
+    let funcs = call_chain(chain_len);
     let mut calls = 0usize;
     solve_package(&funcs, &mut || {
         calls += 1;
@@ -193,11 +194,15 @@ fn cancellation_on_a_max_funcs_chain() {
     })
     .expect("chain solves");
     assert!(
-        calls >= MAX_FUNCS,
-        "{calls} polls for {MAX_FUNCS} components"
+        calls >= chain_len,
+        "{calls} polls for {chain_len} components"
     );
-    let mut points = vec![1, 2, 3, 10, 100, calls / 4, calls / 2, calls - 100, calls];
-    points.retain(|&p| p >= 1);
+    let mut points = if cfg!(miri) {
+        vec![1, 2, calls / 2, calls]
+    } else {
+        vec![1, 2, 3, 10, 100, calls / 4, calls / 2, calls - 100, calls]
+    };
+    points.retain(|&p| p >= 1 && p <= calls);
     for at in points {
         let mut n = 0usize;
         let mut after = 0usize;
@@ -226,7 +231,8 @@ fn cancellation_on_a_max_funcs_chain() {
 #[test]
 fn polls_inside_a_giant_cycle_sweep() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let funcs = call_cycle(20_000);
+    let n = if cfg!(miri) { 32 } else { 20_000 };
+    let funcs = call_cycle(n);
     let mut calls = 0usize;
     solve_package(&funcs, &mut || {
         calls += 1;
@@ -303,7 +309,7 @@ fn hostile_claims_at_every_bound() {
 #[test]
 fn decoded_heap_against_charge() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    const BLOCKS: usize = 6000;
+    const BLOCKS: usize = if cfg!(miri) { 8 } else { 6000 };
     const OPS: usize = 129;
     let blocks: Vec<BlockIR> = (0..BLOCKS)
         .map(|_| BlockIR {
@@ -348,6 +354,16 @@ fn decoded_heap_against_charge() {
 #[test]
 fn budget_refusal_text_is_stable() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if cfg!(miri) {
+        let err = SolveError::WorkBudgetExceeded(PHASE1_WORK_FLOOR + 1, PHASE1_WORK_FLOOR);
+        let text = err.to_string();
+        assert!(text.starts_with("phase-1 work budget exceeded: "), "{text}");
+        assert_eq!(err.code(), "work_budget_exceeded");
+        assert!(err
+            .wire_message()
+            .starts_with("work_budget_exceeded: phase-1 work budget exceeded: "));
+        return;
+    }
     let n = 2048usize;
     let m = n - 1;
     let mut hub_ops: Vec<OpIR> = (1..=m as u32)
