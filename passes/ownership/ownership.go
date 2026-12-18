@@ -12,6 +12,7 @@
 //	SAFE006  a package variable is written outside initialisation and not //gosree:guarded_by
 //	SAFE008  a handler writes memory it shares with its other invocations (handlerwrite.go)
 //	SAFE009  an access to //gosree:guarded_by memory without holding its mutex (lockset.go)
+//	SAFE010  a plain access to memory also written via sync/atomic (atomic.go)
 //	CAP003   a stack-scoped borrow (\mub or \rob) crosses a goroutine boundary
 //
 // A value crosses to another goroutine when it is an argument of a go statement, the closure a go
@@ -48,6 +49,8 @@ const (
 	HandlerWrite = "SAFE008"
 	// GuardViolation is an access to //gosree:guarded_by memory without its mutex (lockset.go).
 	GuardViolation = "SAFE009"
+	// AtomicDiscipline is a plain read or write to memory also written via sync/atomic (atomic.go).
+	AtomicDiscipline = "SAFE010"
 	// BorrowEscape is a stack-scoped borrow crossing a goroutine boundary.
 	BorrowEscape = "CAP003"
 	// UseAfterSynced is reported for SAFE003 uses that every path reaches only after a
@@ -78,7 +81,7 @@ const TransferRelated = "the transfer that causes this finding"
 // Analyzer is the ownership checker.
 var Analyzer = &analysis.Analyzer{
 	Name:      "safeownership",
-	Doc:       "check moves of memory between goroutines, package-variable mutation, //gosree:imm types, handler writes, and borrow escapes (SAFE002-SAFE006, SAFE008, SAFE009, CAP003)",
+	Doc:       "check moves of memory between goroutines, package-variable mutation, //gosree:imm types, handler writes, atomic discipline, and borrow escapes (SAFE002-SAFE006, SAFE008-SAFE010, CAP003)",
 	Run:       run,
 	Requires:  []*analysis.Analyzer{annot.Analyzer, buildssa.Analyzer},
 	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(InterfaceFact), new(GlobalFact)},
@@ -345,6 +348,7 @@ func run(pass *analysis.Pass) (any, error) {
 	st.checkSharedLoadWrites(fns)
 	st.checkGlobals()
 	st.checkGuarded(fns)
+	st.checkAtomicDiscipline(fns)
 	return st.stats, nil
 }
 
