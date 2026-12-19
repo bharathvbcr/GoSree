@@ -787,8 +787,6 @@ func stripDirectives(src []byte) []byte {
 	return append(res, src[at:]...)
 }
 
-func printUnifiedDiff(orig, newStr string) { writeUnifiedDiff(os.Stdout, orig, newStr) }
-
 func writeUnifiedDiff(w io.Writer, orig, newStr string) {
 	origLines := strings.Split(orig, "\n")
 	newLines := strings.Split(newStr, "\n")

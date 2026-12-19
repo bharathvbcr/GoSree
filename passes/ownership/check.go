@@ -412,10 +412,6 @@ func (st *state) borrowVarFromIdent(id *ast.Ident) *types.Var {
 	return nil
 }
 
-func (st *state) borrowFromExpr(expr ast.Expr) (*types.Var, string, string) {
-	return st.borrowFromExprInSyntax(expr, nil, nil)
-}
-
 // borrowFromExprInSyntax finds the borrow expr carries: a borrow variable at its root, one a
 // variable at its root was assigned from (looked up in syntax), or one passed to a call that hands
 // a parameter back. resolved holds the variables whose assignments have been looked at; nil starts
@@ -543,10 +539,6 @@ func (st *state) resolveBorrowVarInSyntax(vr *types.Var, syntax ast.Node, resolv
 		return true
 	})
 	return foundVr, foundName, foundKind
-}
-
-func (st *state) extractBorrowFromSend(snd *ast.SendStmt) (*types.Var, string, string) {
-	return st.extractBorrowFromSendInSyntax(snd, nil)
 }
 
 func (st *state) extractBorrowFromSendInSyntax(snd *ast.SendStmt, syntax ast.Node) (*types.Var, string, string) {
@@ -842,10 +834,6 @@ type capturedBorrow struct {
 	kindStr string
 }
 
-func (st *state) findBorrowsInLit(fl *ast.FuncLit) []capturedBorrow {
-	return st.findBorrowsInLitInSyntax(fl, nil, nil)
-}
-
 // litKey identifies one findBorrowsInLitInSyntax search from the top.
 type litKey struct {
 	fl    *ast.FuncLit
@@ -960,14 +948,6 @@ func (st *state) findBorrowsInLitInSyntax(fl *ast.FuncLit, outerSyntax ast.Node,
 	return res
 }
 
-func (st *state) identifyCapturedBorrows(g *graph, goIns *ssa.Go) []capturedBorrow {
-	sp, ok := spawnOf(goIns)
-	if !ok {
-		return nil
-	}
-	return st.identifyCapturedBorrowsSpawn(g, sp)
-}
-
 func (st *state) identifyCapturedBorrowsSpawn(g *graph, sp spawnSite) []capturedBorrow {
 	syntax := g.fn.Syntax()
 	if syntax == nil || sp.ins == nil {
@@ -1047,14 +1027,6 @@ func (st *state) identifyCapturedBorrowsSpawn(g *graph, sp spawnSite) []captured
 		})
 	}
 	return foundBorrows
-}
-
-func (st *state) identifyCapturedBorrow(g *graph, goIns *ssa.Go) (*types.Var, string, string) {
-	borrows := st.identifyCapturedBorrows(g, goIns)
-	if len(borrows) > 0 {
-		return borrows[0].vr, borrows[0].name, borrows[0].kindStr
-	}
-	return nil, "", ""
 }
 
 func rootIdent(e ast.Expr) *ast.Ident {
