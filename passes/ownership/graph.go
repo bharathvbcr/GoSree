@@ -119,6 +119,9 @@ type graph struct {
 	releaseParams  []bool
 	releaseFree    []bool
 	releasesGlobal bool
+	// fieldSpawns are struct-field stores that register concurrent callbacks/handlers (e.g.
+	// http.Server.Handler, http.Server.ConnState, sync.Pool.New, httptrace.ClientTrace hooks).
+	fieldSpawns []spawnSite
 }
 
 func (st *state) buildGraph(fn *ssa.Function) *graph {
@@ -510,6 +513,9 @@ func (g *graph) instr(ins ssa.Instruction) {
 			}
 		}
 	case *ssa.Store:
+		if sp, ok := fieldSpawnOf(ins); ok {
+			g.fieldSpawns = append(g.fieldSpawns, sp)
+		}
 		vn := g.val(ins.Val)
 		if vn == nil {
 			return
@@ -1600,6 +1606,13 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		spawned = sp.arg
 		g.transfer(ins, sp.fn, sp.what(sp.fn))
 		g.writtenCaptures(ins, sp.fn, "captured by a callback started by "+sp.via+", which may write it")
+	} else if callIns, ok := ins.(*ssa.Call); ok && isExecCmdStart(callIns) && len(cc.Args) > 0 {
+		if writers := execCmdWriters(cc.Args[0]); len(writers) > 0 {
+			spawned = 0
+			for _, w := range writers {
+				g.transfer(ins, w.val, "assigned to "+w.field+" of os/exec.Cmd started by (*os/exec.Cmd).Start")
+			}
+		}
 	}
 	if k, recv := lockOp(cc); k == opUnlock {
 		g.released(ins, recv, "unlocked here")
