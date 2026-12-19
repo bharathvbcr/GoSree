@@ -1953,9 +1953,8 @@ func (st *question) resolveCallContract(caller *ssa.Function, cc *ssa.CallCommon
 }
 
 type sharedLoadOrigin struct {
-	desc  string
-	pos   token.Pos
-	muted bool
+	desc string
+	pos  token.Pos
 }
 
 // checkSharedLoadWrites enforces the read-only `\imm` capability on values loaded from shared
@@ -1968,10 +1967,6 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 	var queue []*ssa.Function
 	enqueued := map[*ssa.Function]bool{}
 
-	// A value is muted only while every origin that reaches it is muted: a //gosree:unsafe on one
-	// Load never covers what another, unhatched Load reaches. An origin therefore changes at most
-	// once (muted to unmuted), so each (function, value) pair is queued at most twice and the
-	// worklist below terminates without a step cap.
 	add := func(fn *ssa.Function, v ssa.Value, orig sharedLoadOrigin) {
 		if fn == nil || v == nil || st.cls.Shareable(v.Type()) {
 			return
@@ -1980,7 +1975,7 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 			shared[fn] = map[ssa.Value]sharedLoadOrigin{}
 			order = append(order, fn)
 		}
-		if prev, exists := shared[fn][v]; exists && (!prev.muted || orig.muted) {
+		if _, exists := shared[fn][v]; exists {
 			return
 		}
 		shared[fn][v] = orig
@@ -2034,9 +2029,8 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 				desc = "shared atomic load"
 			}
 			seedCallResult(fn, callIns, sharedLoadOrigin{
-				desc:  desc,
-				pos:   callIns.Pos(),
-				muted: st.ix.Suppressed(callIns.Pos()),
+				desc: desc,
+				pos:  callIns.Pos(),
 			})
 		})
 	}
@@ -2044,17 +2038,14 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 		return
 	}
 
-	// A line is reported once per mutedness, so a muted report made before an unmuted origin
-	// arrived does not swallow the unmuted one.
 	type lineKey struct {
-		file  string
-		line  int
-		muted bool
+		file string
+		line int
 	}
 	reported := map[lineKey]bool{}
-	once := func(pos token.Pos, muted bool) bool {
+	once := func(pos token.Pos) bool {
 		p := st.pass.Fset.Position(pos)
-		k := lineKey{p.Filename, p.Line, muted}
+		k := lineKey{p.Filename, p.Line}
 		if reported[k] {
 			return false
 		}
@@ -2066,17 +2057,13 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 		// Where ins has no position (sharedLoadPos), the finding is reported at the Load, and that
 		// line does not tell two findings apart: their messages do (reportRelated).
 		pos, located, ok := st.sharedLoadPos(ins, orig)
-		if !ok || (located && !once(pos, orig.muted)) {
+		if !ok || (located && !once(pos)) {
 			return
 		}
-		prevMuted, prevAt := st.muted, st.transferAt
-		before := st.mutedFindings
-		st.muted, st.transferAt = orig.muted, orig.pos
+		prevAt := st.transferAt
+		st.transferAt = orig.pos
 		st.report(pos, Imm, detail)
-		st.muted, st.transferAt = prevMuted, prevAt
-		if orig.muted && st.mutedFindings > before {
-			st.ix.Mute(orig.pos)
-		}
+		st.transferAt = prevAt
 	}
 
 	// Findings are emitted only after the origins reach their fixpoint: a hatch is recorded as used
@@ -2096,19 +2083,10 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 		}
 		origins := shared[fn]
 		roots := make(map[ssa.Value]string, len(origins))
-		unmuted := make(map[ssa.Value]string, len(origins))
 		for v, o := range origins {
 			roots[v] = o.desc
-			if !o.muted {
-				unmuted[v] = o.desc
-			}
 		}
-		// rootOf prefers an unmuted origin: a value that several Loads reach (through a phi, or a
-		// cell stored on two paths) is muted only when no unhatched Load reaches it.
 		rootOf := func(v ssa.Value) (ssa.Value, bool) {
-			if r, ok := st.sharedLoadRoot(v, unmuted); ok {
-				return r, true
-			}
 			return st.sharedLoadRoot(v, roots)
 		}
 

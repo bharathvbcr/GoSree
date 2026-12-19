@@ -22,7 +22,7 @@ func UnsafeEscapeHatch() {
 	x := 10
 	//gosree:mut
 	b1 := &x
-	//gosree:unsafe deliberate alias test for benchmarking
+	//gosree:unsafe(BORROW002) deliberate alias test for benchmarking
 	//gosree:mut
 	b2 := &x
 	*b1 = 20

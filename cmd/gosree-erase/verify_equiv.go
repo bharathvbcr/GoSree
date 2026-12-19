@@ -1429,8 +1429,75 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		instFields := fields[3:]
+		if pc, err := strconv.ParseUint(fields[1][2:], 16, 64); err == nil {
+			instFields = normalizePCTargets(pc, instFields)
+		}
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(instFields, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func isBranchOrCallMnemonic(mn string) bool {
+	switch mn {
+	case "CALL", "B", "BL", "CBZ", "CBNZ", "TBZ", "TBNZ":
+		return true
+	}
+	if strings.HasPrefix(mn, "J") || strings.HasPrefix(mn, "B.") {
+		return true
+	}
+	if len(mn) >= 2 && mn[0] == 'B' {
+		switch mn {
+		case "BT", "BTC", "BTR", "BTS", "BSF", "BSR", "BSWAP", "BIC", "BFI", "BFXIL", "BLR", "BR":
+			return false
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// normalizePCTargets rewrites bare hex target addresses (e.g. `0x3c9d` in `JBE 0x3c9d`
+// or `CALL 0x3c59 [1:5]R_CALL:...`) on branch/call instructions into PC-relative offsets
+// (`pc+0x...` / `pc-0x...`) using the instruction's own PC. Go 1.27+ `go tool objdump`
+// on .a archives reports archive-relative symbol PCs instead of 0-based function offsets,
+// so raw target addresses shift when the original package imports cap helpers.
+func normalizePCTargets(pc uint64, fields []string) []string {
+	if len(fields) < 2 || !isBranchOrCallMnemonic(fields[0]) {
+		return fields
+	}
+	var out []string
+	for i := 1; i < len(fields); i++ {
+		tok := fields[i]
+		if strings.HasPrefix(tok, "[") {
+			break
+		}
+		trimmed := strings.TrimSuffix(tok, ",")
+		if !strings.HasPrefix(trimmed, "0x") {
+			continue
+		}
+		target, err := strconv.ParseUint(trimmed[2:], 16, 64)
+		if err != nil {
+			continue
+		}
+		if out == nil {
+			out = append([]string(nil), fields...)
+		}
+		delta := int64(target) - int64(pc)
+		var repl string
+		if delta >= 0 {
+			repl = fmt.Sprintf("pc+0x%x", delta)
+		} else {
+			repl = fmt.Sprintf("pc-0x%x", -delta)
+		}
+		if strings.HasSuffix(tok, ",") {
+			repl += ","
+		}
+		out[i] = repl
+	}
+	if out != nil {
+		return out
+	}
+	return fields
 }

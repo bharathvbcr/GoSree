@@ -404,3 +404,82 @@ func main() {
 		t.Errorf("gate breached: object file %s was created despite SAFE001 violation with symlink stdlib evasion!", outObj)
 	}
 }
+
+// TestGateHaltOnStaleAndBareHatch verifies that gosree-gate runs safestale and halts
+// compilation on unused hatches, unused rule tags inside multi-rule hatches, and bare hatches.
+func TestGateHaltOnStaleAndBareHatch(t *testing.T) {
+	compileTool := getGoCompileTool(t)
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("failed to resolve repo root: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		code     string
+		wantDiag []string
+	}{
+		{
+			name: "unused_hatch",
+			code: `package main
+
+func main() {
+	//gosree:unsafe(SAFE001) nothing unsafe here
+	_ = 1
+}
+`,
+			wantDiag: []string{"SAFE007: stale escape hatch:"},
+		},
+		{
+			name: "partial_multi_rule_hatch",
+			code: `package main
+
+import "unsafe"
+
+func main() {
+	var x int
+	//gosree:unsafe(SAFE001,SAFE003) only SAFE001 fires
+	_ = unsafe.Pointer(&x)
+}
+`,
+			wantDiag: []string{"SAFE007: stale escape hatch rule SAFE003"},
+		},
+		{
+			name: "bare_hatch",
+			code: `package main
+
+import "unsafe"
+
+func main() {
+	var x int
+	//gosree:unsafe bare hatch must not mute
+	_ = unsafe.Pointer(&x)
+}
+`,
+			wantDiag: []string{"SAFE007: //gosree:unsafe requires explicit rule tag(s)", "SAFE001:"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			srcFile := filepath.Join(tmpDir, "main.go")
+			if err := os.WriteFile(srcFile, []byte(tc.code), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			outObj := filepath.Join(tmpDir, "_pkg_.a")
+			_, stderr, code := runGate(t, nil, repoRoot, compileTool, "-o", outObj, "-p", "main", srcFile)
+			if code != 3 {
+				t.Fatalf("expected exit code 3, got %d\nstderr:\n%s", code, stderr)
+			}
+			for _, want := range tc.wantDiag {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("expected %q in stderr, got:\n%s", want, stderr)
+				}
+			}
+			if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+				t.Errorf("object file %s was created despite SAFE007/SAFE001 violation", outObj)
+			}
+		})
+	}
+}
