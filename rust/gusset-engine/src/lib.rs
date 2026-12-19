@@ -90,6 +90,9 @@ mod tests {
         let raw = Arc::as_ptr(handle) as *mut Handle;
         let (mut buf_id, mut out_ptr, mut out_len) = (0u64, std::ptr::null_mut(), 0usize);
         let mut st = FfiStatus::ok();
+        // SAFETY: `raw` comes from a live `Arc<Handle>` borrowed for this call, and
+        // `gusset_take` only reads it as `&Handle`. `buf_id`, `out_ptr`, `out_len` and
+        // `st` are locals, so every out-pointer is valid and writable (its `# Safety`).
         let rc = unsafe {
             gusset_take(
                 raw,
@@ -103,9 +106,13 @@ mod tests {
         let msg = if st.msg.is_null() {
             String::new()
         } else {
+            // SAFETY: `st.msg` is non-null here and was set by `gusset_take` to a
+            // Rust-allocated message of `st.msg_len` bytes, live until
+            // `gusset_status_free` below.
             String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(st.msg, st.msg_len) })
                 .into_owned()
         };
+        // SAFETY: `st` is a valid local `FfiStatus`, freed exactly once.
         unsafe { gusset_status_free(&mut st) };
         (rc, msg)
     }
@@ -148,6 +155,7 @@ mod tests {
 
     #[test]
     fn timeout_is_classified_by_runtime_and_engine_errors_stay_ffi_err() {
+        // SAFETY: `gosree_gusset_init` takes no pointers and is idempotent (`OnceLock`).
         assert_eq!(unsafe { gosree_gusset_init() }, 0);
 
         const SPOOF_OPCODE: u32 = 0x7fff_0002;
