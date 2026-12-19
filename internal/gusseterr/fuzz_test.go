@@ -40,6 +40,9 @@ func assertErrorParity(t *testing.T, label string, gotErr, oracleErr error) {
 				label, s.name, gotIs, oracleIs, gotErr, oracleErr)
 		}
 	}
+	if gotErr.Error() != oracleErr.Error() {
+		t.Fatalf("%s: engines disagree on error text: engine=%q, oracle=%q", label, gotErr.Error(), oracleErr.Error())
+	}
 }
 
 // FuzzDecoders feeds arbitrary bytes to every decoder and engine. The property is that nothing
