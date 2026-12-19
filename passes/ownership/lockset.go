@@ -1824,36 +1824,13 @@ func (st *state) guardExempt(gs *guardState, fn *ssa.Function, ins ssa.Instructi
 		}
 	}
 	g := st.graphOf(fn)
-	n := g.val(root)
-	if n == nil {
-		return false
-	}
-	cur := n
+	derefs := 0
 	for i := 0; i < len(s.base.steps); i++ {
-		if s.base.steps[i] != '*' {
-			continue
-		}
-		if cur.pointee == nil {
-			return false
-		}
-		cur = cur.pointee.find()
-		for _, e := range cur.events {
-			if e.kind == evForeign {
-				return false
-			}
+		if s.base.steps[i] == '*' {
+			derefs++
 		}
 	}
-	for c := range g.region(cur) {
-		for _, e := range c.events {
-			switch e.kind {
-			case evEscape, evTransfer, evReturn:
-				if e.instr == nil || e.instr == ins || reachableAfter(e.instr)(ins) {
-					return false
-				}
-			}
-		}
-	}
-	return true
+	return g.isLocalInitClean(root, derefs, ins)
 }
 
 // checkLeaves reports non-shareable values read from guarded memory that leave the lock.

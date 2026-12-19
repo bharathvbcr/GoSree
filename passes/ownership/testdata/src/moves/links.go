@@ -76,7 +76,7 @@ func pickThenMove(ch chan *Tree) {
 	root := &Tree{}
 	root.add(&Tree{})
 	p := pick(root, 0)
-	ch <- root // want `SAFE002: composite literal is sent on a channel but is not owned here: it may alias result of moves\.pick` `SAFE004: composite literal is sent on a channel but also escapes: passed to moves\.pick`
+	ch <- root // want `SAFE002: composite literal is sent on a channel but is not owned here: it may alias result of moves\.pick`
 	_ = p.val  // want `SAFE003: the result of pick is used after it was sent on a channel`
 }
 

@@ -308,8 +308,16 @@ var walkBounds = map[string]string{
 	"sharedRootSeen: rootWalkBudget":       "the walk reports where it stopped (SAFE008-incomplete or SAFE005-incomplete, by the check that asked)",
 	"checkHandlerWrites: handlerStepLimit": "the handler is reported as not fully examined (SAFE008-incomplete)",
 	"root: globalWalkBudget":               "the walk reports where it stopped (SAFE006-incomplete) and the write is not attributed either way",
-	"immReturns: immMaxRounds":             "the result that has not settled is used as it stands and reported (SAFE005-incomplete)",
-	"GobDecode: for range 4":               "not a walk: a function fact holds four lists of bits and each is decoded",
+	"immReturns: immMaxRounds":                "the result that has not settled is used as it stands and reported (SAFE005-incomplete)",
+	"GobDecode: for range 4":                  "not a walk: a function fact holds four lists of bits and each is decoded",
+	"closureFieldPaths: maxFieldDepth":        "returns ok=false so checkHandlerWrites treats the whole captured object as shared rather than suppressing SAFE008 (errs toward reporting)",
+	"copyAggregateFields: maxAndersenNodes":   "stops field expansion early so solve() immediately exceeds maxAndersenNodes and falls back to Steensgaard unification without dropping constraints",
+	"copyAggregateFields: maxFieldDepth":      "stops recursing into nested struct fields; direct pointees are already linked and fieldLoc collapses deeper fields into the parent location",
+	"derefLoc: maxDerefDepth":                 "returns the parent location itself as a self-loop pointee, conservatively over-approximating deeper pointer chains",
+	"fieldLoc: maxFieldDepth":                 "returns the parent location itself, conservatively collapsing deeper nested fields into one location",
+	"mayCarryPointer: maxFieldDepth":          "returns true past maxFieldDepth, conservatively assuming deeply nested aggregates may carry pointers",
+	"solve: maxAndersenNodes":                 "calls fallbackToSteensgaard to conservatively unify all nodes and constraints without dropping any constraint",
+	"solve: maxAndersenSteps":                 "calls fallbackToSteensgaard to conservatively unify all nodes and constraints without dropping any constraint",
 }
 
 var boundName = regexp.MustCompile(`(Budget|Depth|Limit|Rounds)$|^max[A-Z]`)

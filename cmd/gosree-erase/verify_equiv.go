@@ -1429,8 +1429,42 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
+		if pc, err := strconv.ParseUint(strings.TrimPrefix(fields[1], "0x"), 16, 64); err == nil && isPCRelControlMnemonic(mnemonic) {
+			for i := 4; i < len(fields); i++ {
+				if strings.HasPrefix(fields[i], "[") {
+					break
+				}
+				if strings.HasPrefix(fields[i], "0x") {
+					if target, err := strconv.ParseUint(strings.TrimPrefix(fields[i], "0x"), 16, 64); err == nil {
+						rel := int64(target) - int64(pc)
+						if rel >= 0 {
+							fields[i] = fmt.Sprintf("pc+0x%x", rel)
+						} else {
+							fields[i] = fmt.Sprintf("pc-0x%x", -rel)
+						}
+					}
+				}
+			}
+		}
 		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func isPCRelControlMnemonic(m string) bool {
+	if m == "CALL" || m == "B" || m == "BL" {
+		return true
+	}
+	if strings.HasPrefix(m, "J") || strings.HasPrefix(m, "LOOP") {
+		return true
+	}
+	if strings.HasPrefix(m, "CB") || strings.HasPrefix(m, "TB") || strings.HasPrefix(m, "B.") {
+		return true
+	}
+	switch m {
+	case "BEQ", "BNE", "BGE", "BLT", "BGT", "BLE", "BHI", "BHS", "BLO", "BLS", "BMI", "BPL", "BVS", "BVC":
+		return true
+	}
+	return false
 }
