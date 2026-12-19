@@ -5,7 +5,6 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
-	"strings"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/buildssa"
@@ -1629,30 +1628,28 @@ func (bc *borrowChecker) checkOwnerMutation() {
 				}
 			}
 			// C. cap.Move(x) while x is borrowed
-			if sel, ok := unparen(stmt.Fun).(*ast.SelectorExpr); ok && sel.Sel.Name == "Move" && len(stmt.Args) == 1 {
-				if xId, ok := unparen(sel.X).(*ast.Ident); ok && xId.Name == "cap" {
-					if argId := rootIdent(stmt.Args[0]); argId != nil {
-						var argVar *types.Var
-						if v, ok := bc.pass.TypesInfo.Uses[argId].(*types.Var); ok {
-							argVar = v
-						} else if v, ok := bc.pass.TypesInfo.Defs[argId].(*types.Var); ok {
-							argVar = v
+			if len(stmt.Args) == 1 && annot.IsCapMoveFunc(annot.ResolveCapCallFunc(bc.pass.TypesInfo, stmt.Fun)) {
+				if argId := rootIdent(stmt.Args[0]); argId != nil {
+					var argVar *types.Var
+					if v, ok := bc.pass.TypesInfo.Uses[argId].(*types.Var); ok {
+						argVar = v
+					} else if v, ok := bc.pass.TypesInfo.Defs[argId].(*types.Var); ok {
+						argVar = v
+					}
+					for _, brw := range bc.borrows {
+						if argVar != nil && brw.Var == argVar {
+							continue
 						}
-						for _, brw := range bc.borrows {
-							if argVar != nil && brw.Var == argVar {
-								continue
-							}
-							isOwner := false
-							if brw.OwnerVar != nil && argVar != nil {
-								isOwner = (brw.OwnerVar == argVar)
-							} else if brw.OwnerName == argId.Name {
-								isOwner = true
-							}
-							if isOwner && bc.mayExecuteAfterBorrow(brw, stmt.Pos(), ins) && bc.isBorrowActiveAt(brw, stmt.Pos(), ins) {
-								bc.report(stmt.Pos(), OwnerInvalidation, fmt.Sprintf(
-									"cannot move '%s' because it is borrowed at line %d",
-									brw.OwnerName, brw.Line))
-							}
+						isOwner := false
+						if brw.OwnerVar != nil && argVar != nil {
+							isOwner = (brw.OwnerVar == argVar)
+						} else if brw.OwnerName == argId.Name {
+							isOwner = true
+						}
+						if isOwner && bc.mayExecuteAfterBorrow(brw, stmt.Pos(), ins) && bc.isBorrowActiveAt(brw, stmt.Pos(), ins) {
+							bc.report(stmt.Pos(), OwnerInvalidation, fmt.Sprintf(
+								"cannot move '%s' because it is borrowed at line %d",
+								brw.OwnerName, brw.Line))
 						}
 					}
 				}
@@ -2028,16 +2025,7 @@ func calleeReturnedParamIndex(callee *ssa.Function) int {
 	if callee == nil || len(callee.Blocks) == 0 || len(callee.Params) == 0 {
 		return -1
 	}
-	var pkg *types.Package
-	if callee.Pkg != nil {
-		pkg = callee.Pkg.Pkg
-	} else if callee.Object() != nil {
-		pkg = callee.Object().Pkg()
-	}
-	if pkg != nil && (pkg.Name() == "cap" || strings.HasSuffix(pkg.Path(), "/cap")) {
-		return -1
-	}
-	if strings.Contains(callee.String(), "/cap.Borrow") || strings.HasPrefix(callee.String(), "cap.Borrow") {
+	if fnObj := ssaFuncObj(callee); fnObj != nil && fnObj.Pkg() != nil && fnObj.Pkg().Path() == annot.CapPkgPath {
 		return -1
 	}
 	for _, b := range callee.Blocks {
