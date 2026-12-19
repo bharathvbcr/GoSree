@@ -38,8 +38,7 @@ pub unsafe extern "C" fn gosree_gusset_init() -> i32 {
     *INIT_STATUS.get_or_init(|| {
         set_engine_handler(
             |ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
-                ctx.check()
-                    .map_err(|reason| format!("cancelled: {reason:?}"))?;
+                ctx.check().map_err(|_| "job cancelled".to_string())?;
                 gosree_errsolve::solve_frame(input, || ctx.check().is_ok())
                     .map_err(|err| err.wire_message())
             },
@@ -58,6 +57,42 @@ pub unsafe extern "C" fn gosree_gusset_init() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gusset_core::ffi::{gusset_status_free, gusset_take};
+    use gusset_core::pool::JobResult;
+    use gusset_core::{CallHeader, CancelReason, FfiStatus, Handle, FFI_ERR};
+    use std::io::Read;
+    use std::os::fd::IntoRawFd;
+    use std::sync::Arc;
+
+    fn read_ticket(r: &mut std::io::PipeReader) -> u64 {
+        let mut buf = [0u8; 8];
+        r.read_exact(&mut buf).expect("read completion ticket");
+        u64::from_ne_bytes(buf)
+    }
+
+    fn take_code_and_msg(handle: &Arc<Handle>, ticket: u64) -> (i32, String) {
+        let raw = Arc::as_ptr(handle) as *mut Handle;
+        let (mut buf_id, mut out_ptr, mut out_len) = (0u64, std::ptr::null_mut(), 0usize);
+        let mut st = FfiStatus::ok();
+        let rc = unsafe {
+            gusset_take(
+                raw,
+                ticket,
+                &mut buf_id,
+                &mut out_ptr,
+                &mut out_len,
+                &mut st,
+            )
+        };
+        let msg = if st.msg.is_null() {
+            String::new()
+        } else {
+            String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(st.msg, st.msg_len) })
+                .into_owned()
+        };
+        unsafe { gusset_status_free(&mut st) };
+        (rc, msg)
+    }
 
     #[test]
     fn init_is_idempotent_and_succeeds() {
@@ -72,5 +107,65 @@ mod tests {
         let frame = gosree_errsolve::encode_package(&[]);
         let resp = gosree_errsolve::solve_frame(&frame, || true).expect("empty solve");
         assert_eq!(&resp[0..4], b"GSR1");
+    }
+
+    #[test]
+    fn timeout_is_classified_by_runtime_and_engine_errors_stay_ffi_err() {
+        assert_eq!(unsafe { gosree_gusset_init() }, 0);
+
+        const SPOOF_OPCODE: u32 = 0x7fff_0002;
+        let _ = register_engine(SPOOF_OPCODE, |_ctx, input| -> Result<Vec<u8>, String> {
+            Err(String::from_utf8_lossy(input).into_owned())
+        });
+
+        let (mut r, w) = std::io::pipe().expect("pipe");
+        let handle = Handle::open(1, w.into_raw_fd()).expect("open handle");
+
+        // 1. A real deadline expiry on opcode 0 must be classified as
+        // JobResult::Cancelled(CancelReason::DeadlineExceeded) by the runtime
+        // rather than JobResult::Err("job cancelled").
+        let dl_header = CallHeader {
+            timeout_ns: 1,
+            ..Default::default()
+        };
+        let frame = gosree_errsolve::encode_package(&[]);
+        let ticket = handle.submit(dl_header, &frame, 0).expect("submit");
+        assert_eq!(read_ticket(&mut r), ticket);
+        let res = handle.take(ticket).expect("take deadline result");
+        assert!(
+            matches!(res, JobResult::Cancelled(CancelReason::DeadlineExceeded)),
+            "expired deadline must yield JobResult::Cancelled(DeadlineExceeded), got {res:?}"
+        );
+
+        // 2. A malformed frame on opcode 0 must return FFI_ERR, never a runtime cancel/shutdown code.
+        let ticket = handle
+            .submit(CallHeader::default(), b"BAD!", 0)
+            .expect("submit bad frame");
+        assert_eq!(read_ticket(&mut r), ticket);
+        let (rc, _msg) = take_code_and_msg(&handle, ticket);
+        assert_eq!(rc, FFI_ERR, "malformed frame must return FFI_ERR, got {rc}");
+
+        // 3. Spoofed cancellation/shutdown strings returned as Err(String) must stay FFI_ERR.
+        for spoof in [
+            "cancelled: DeadlineExceeded",
+            "cancelled: Explicit",
+            "cancelled: Shutdown",
+            "gusset runtime is shutting down",
+            "shutdown drain budget expired with work in flight",
+        ] {
+            let hdr = CallHeader {
+                reserved: SPOOF_OPCODE,
+                ..Default::default()
+            };
+            let ticket = handle
+                .submit(hdr, spoof.as_bytes(), 0)
+                .expect("submit spoof");
+            assert_eq!(read_ticket(&mut r), ticket);
+            let (rc, got_msg) = take_code_and_msg(&handle, ticket);
+            assert_eq!(rc, FFI_ERR, "spoof {spoof:?} must stay FFI_ERR, got {rc}");
+            assert_eq!(got_msg, spoof);
+        }
+
+        assert!(handle.close().is_ok());
     }
 }
