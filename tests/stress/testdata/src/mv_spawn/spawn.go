@@ -20,7 +20,7 @@ func execStdout() int {
 	cmd := exec.Command("echo", "hi")
 	cmd.Stdout = &buf
 	_ = cmd.Start()
-	n := buf.Len() // MISS(SAFE003): Start moved &buf to the goroutine that copies the child's stdout into it
+	n := buf.Len() // HIT(SAFE003): Start moved &buf to the goroutine that copies the child's stdout into it
 	_ = cmd.Wait()
 	return n
 }
@@ -31,7 +31,7 @@ func execStdin() {
 	cmd := exec.Command("cat")
 	cmd.Stdin = in
 	_ = cmd.Start()
-	_, _ = in.ReadByte() // MISS(SAFE003): Start moved in to the goroutine that copies it to the child's stdin
+	_, _ = in.ReadByte() // HIT(SAFE003): Start moved in to the goroutine that copies it to the child's stdin
 	_ = cmd.Wait()
 }
 
@@ -48,5 +48,5 @@ func afterFunc() {
 func afterFuncReset() {
 	j := &Job{}
 	t := time.AfterFunc(time.Hour, func() { j.ID++ })
-	t.Reset(0) // MISS(SAFE003): Reset starts the moved closure again; two runs write j with no ordering between them
+	t.Reset(0) // HIT(SAFE003): Reset starts the moved closure again; two runs write j with no ordering between them
 }

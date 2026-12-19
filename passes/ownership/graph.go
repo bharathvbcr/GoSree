@@ -101,6 +101,10 @@ type graph struct {
 	// cutCalls are the calls whose callees could not all be found while they pass an argument one
 	// of them could publish (applyCallContract). checkTransfers reports them (TransferCut).
 	cutCalls []ssa.Instruction
+	// fieldSinks are stores into registered struct-field callback sinks (such as
+	// http.Server.Handler, http.Server.ConnState, sync.Pool.New, httptrace.ClientTrace.*)
+	// checked for SAFE008 in checkTransfers.
+	fieldSinks []spawnSite
 }
 
 func (st *state) buildGraph(fn *ssa.Function) *graph {
@@ -368,6 +372,24 @@ func (g *graph) instr(ins ssa.Instruction) {
 			}
 		}
 	case *ssa.Store:
+		if m, ok := lookupFieldSink(ins.Addr); ok {
+			if m.contract.activatedBy != "" {
+				// Deferred-activation field sinks (e.g. os/exec.Cmd.Stdin/Stdout/Stderr) are
+				// transferred directly at the activating call (Cmd.Start) rather than unified
+				// into the Cmd struct's own alias class.
+				return
+			}
+			if m.sink.mult == multRepeated {
+				g.fieldSinks = append(g.fieldSinks, spawnSite{
+					ins:         ins,
+					fn:          ins.Val,
+					arg:         -1,
+					via:         m.via,
+					repeated:    true,
+					ifaceMethod: ifaceMethodFor(m.sink.ifaceEntry),
+				})
+			}
+		}
 		vn := g.val(ins.Val)
 		if vn == nil {
 			return
@@ -1325,9 +1347,19 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 	// Its argument is then a transfer and not also an escape into the callee.
 	spawned := -1
 	if sp, ok := spawnOf(ins); ok && sp.via != "" {
-		spawned = sp.arg
-		g.transfer(ins, sp.fn, sp.what(sp.fn))
-		g.writtenCaptures(ins, sp.fn, "captured by a callback started by "+sp.via+", which may write it")
+		switch {
+		case sp.handlerOnly:
+			g.fieldSinks = append(g.fieldSinks, sp)
+		case sp.activatesFields != "":
+			for _, fv := range activatedFieldValues(sp) {
+				g.transfer(ins, fv, sp.what(fv))
+				g.written(ins, fv, "handed to a goroutine started by "+sp.via+", which may write it")
+			}
+		default:
+			spawned = sp.arg
+			g.transfer(ins, sp.fn, sp.what(sp.fn))
+			g.writtenCaptures(ins, sp.fn, "captured by a callback started by "+sp.via+", which may write it")
+		}
 	}
 	published, rc, hasContract := g.applyCallContract(ins, cc)
 	sum := g.st.summary(fn)

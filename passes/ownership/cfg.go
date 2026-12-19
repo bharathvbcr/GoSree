@@ -586,7 +586,7 @@ func closureIsGoroutineBody(fn *ssa.Function) bool {
 					continue
 				}
 				sp, ok := spawnOf(r)
-				if !ok || sp.fn != mc || sp.repeated || usedAsArg(r, mc, sp.arg) {
+				if !ok || sp.fn != mc || sp.repeated || spawnInvalidated(sp) || usedAsArg(r, mc, sp.arg) {
 					return false
 				}
 			}
