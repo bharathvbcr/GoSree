@@ -65,8 +65,11 @@ const (
 	// because the trace of a called value was cut (originDepth, originBudget) while it passes an
 	// argument one of them could publish: whether the call gives that argument away is known only
 	// for the callees reached, so the transfer checks (SAFE002, SAFE003, SAFE004) did not run for
-	// the others.
+	// the others. It is also reported at a transfer whose alias region exceeds regionNodeBudget.
 	TransferCut = "SAFE002-incomplete"
+	// UseAfterCut is reported, under SAFE003, at a transfer whose use-after-transfer BFS walk
+	// reached useAfterStepBudget before ruling out a subsequent use.
+	UseAfterCut = "SAFE003-incomplete"
 )
 
 // TransferRelated is the message of the related position a finding carries when the transfer that
@@ -186,6 +189,9 @@ type state struct {
 	// enclosing function is walked once, not once per identifier.
 	litBindings map[ast.Node]map[*types.Var][]*ast.FuncLit
 	litBorrows  map[litKey][]capturedBorrow
+
+	// budgets tracks walk-budget exhaustion counts and high-water marks for this package.
+	budgets BudgetMetrics
 }
 
 // graphOf returns fn's alias graph. Call it only after computeSummaries: graphs built during the
@@ -254,6 +260,7 @@ func run(pass *analysis.Pass) (any, error) {
 	st.checkSharedLoadWrites(fns)
 	st.checkGlobals()
 	st.checkGuarded(fns)
+	emitBudgetMetrics(st.pass.Pkg, st.budgets)
 	return st.stats, nil
 }
 

@@ -1380,9 +1380,14 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	bareHexAddrRe   = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
+
+func isPCRelBranchOrCall(mnemonic string) bool {
+	return mnemonic == "CALL" || strings.HasPrefix(mnemonic, "J")
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1396,6 +1401,8 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 	}
 	funcs := make(map[string][]string)
 	var curFn string
+	var curFnBase uint64
+	var haveFnBase bool
 	for _, raw := range strings.Split(string(out), "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
@@ -1408,9 +1415,11 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 			}
 			if !strings.HasPrefix(fullSym, symPrefix) {
 				curFn = ""
+				haveFnBase = false
 				continue
 			}
 			curFn = strings.TrimPrefix(fullSym, symPrefix)
+			haveFnBase = false
 			if _, exists := funcs[curFn]; !exists {
 				funcs[curFn] = nil
 			}
@@ -1425,9 +1434,24 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
 			continue
 		}
+		if !haveFnBase {
+			if pc, err := strconv.ParseUint(fields[1], 0, 64); err == nil {
+				curFnBase = pc
+				haveFnBase = true
+			}
+		}
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
+		}
+		if haveFnBase && len(fields) >= 5 && isPCRelBranchOrCall(mnemonic) && bareHexAddrRe.MatchString(fields[4]) {
+			if target, err := strconv.ParseUint(fields[4], 0, 64); err == nil {
+				if target >= curFnBase {
+					fields[4] = fmt.Sprintf("PC+0x%x", target-curFnBase)
+				} else {
+					fields[4] = fmt.Sprintf("PC-0x%x", curFnBase-target)
+				}
+			}
 		}
 		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)

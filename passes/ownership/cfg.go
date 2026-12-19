@@ -134,7 +134,8 @@ type use struct {
 // if every such use is preceded by synchronisation, the returned use has synced set. A join (see
 // forkjoin.go) hands the moved memory back, so paths stop there like at a redefinition.
 func useAfter(s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins map[ssa.Instruction]bool) (use, bool) {
-	return useAfterForGraph(nil, s, cb, w, joins, nil)
+	u, ok, _ := useAfterForGraph(nil, s, cb, w, joins, nil)
+	return u, ok
 }
 
 func hasReachableReferrer(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, reachMask []bool) bool {
@@ -180,7 +181,7 @@ func hasReachableReferrer(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 	return false
 }
 
-func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins map[ssa.Instruction]bool, reachMask []bool) (use, bool) {
+func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins map[ssa.Instruction]bool, reachMask []bool) (use, bool, bool) {
 	def, _ := w.(ssa.Instruction)
 	fn := s.Parent()
 	startBlock := s.Block()
@@ -192,14 +193,23 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 	if def != nil && def.Block() != nil && fn != nil && startBlock != fn.Recover {
 		if cb != nil {
 			if def.Block() == cb || !def.Block().Dominates(cb) {
-				return use{}, false
+				return use{}, false, false
 			}
 		} else if def != s && !g.dominates(def, s) {
-			return use{}, false
+			return use{}, false, false
 		}
 	}
 	if reachMask != nil && !hasReachableReferrer(g, s, cb, w, reachMask) {
-		return use{}, false
+		return use{}, false, false
+	}
+
+	var localSteps int
+	steps := &localSteps
+	if g != nil {
+		steps = &g.bfsSteps
+	}
+	if *steps >= useAfterStepBudget {
+		return use{}, false, true
 	}
 
 	var found *use
@@ -243,6 +253,10 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 		queue = append(queue, item{s.Block(), g.idxOf(s) + 1, false})
 	}
 	for len(queue) > 0 {
+		if *steps >= useAfterStepBudget {
+			return use{}, false, true
+		}
+		*steps++
 		it := queue[0]
 		queue = queue[1:]
 		synced := it.synced
@@ -257,7 +271,7 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 				if _, dbg := ins.(*ssa.DebugRef); !dbg && usesValue(ins, w) {
 					u := use{at: ins, pos: posOfWithGraph(g, ins, s), synced: synced}
 					if !synced {
-						return u, true
+						return u, true, false
 					}
 					if found == nil {
 						found = &u
@@ -299,7 +313,7 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 					if phi.Edges[pi] == w {
 						u := use{at: phi, pos: posOfWithGraph(g, lastInstr(it.b), s), synced: synced}
 						if !synced {
-							return u, true
+							return u, true, false
 						}
 						if found == nil {
 							found = &u
@@ -313,9 +327,9 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 		}
 	}
 	if found != nil {
-		return *found, true
+		return *found, true, false
 	}
-	return use{}, false
+	return use{}, false, false
 }
 
 func lastInstr(b *ssa.BasicBlock) ssa.Instruction { return b.Instrs[len(b.Instrs)-1] }
