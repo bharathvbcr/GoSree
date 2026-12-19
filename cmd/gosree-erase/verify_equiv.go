@@ -1396,12 +1396,16 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 	}
 	funcs := make(map[string][]string)
 	var curFn string
+	var curFnBase uint64
+	var curFnHasBase bool
 	for _, raw := range strings.Split(string(out), "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
 		}
 		if m := anyTextHeaderRe.FindStringSubmatch(line); m != nil {
+			curFnBase = 0
+			curFnHasBase = false
 			fullSym := m[1]
 			if forbidCapSymbols && (strings.HasPrefix(fullSym, capPath+".") || (forbidGosreeRoot && strings.HasPrefix(fullSym, rootPath+"/"))) {
 				return nil, fmt.Errorf("erased archive retained forbidden gosree symbol %s", fullSym)
@@ -1425,12 +1429,77 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
 			continue
 		}
+		if !curFnHasBase {
+			if pc, parseErr := strconv.ParseUint(fields[1], 0, 64); parseErr == nil {
+				curFnBase = pc
+				curFnHasBase = true
+			}
+		}
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		instrFields := fields[3:]
+		if curFnHasBase && curFnBase > 0 {
+			instrFields = normalizeBranchTargetPC(instrFields, curFnBase)
+		}
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(instrFields, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+// isPCRelativeBranchMnemonic reports whether mnemonic is an x86-64 or arm64
+// PC-relative branch or call instruction whose target operand is printed by
+// `go tool objdump` as an archive-relative hex address (which Go 1.27+ offsets
+// by the function's position inside the object archive).
+func isPCRelativeBranchMnemonic(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "JMP" || mnemonic == "B" || mnemonic == "BL" {
+		return true
+	}
+	if strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "LOOP") {
+		return true
+	}
+	if strings.HasPrefix(mnemonic, "B.") ||
+		mnemonic == "BEQ" || mnemonic == "BNE" ||
+		mnemonic == "BLT" || mnemonic == "BLE" ||
+		mnemonic == "BGT" || mnemonic == "BGE" ||
+		mnemonic == "BLO" || mnemonic == "BLS" ||
+		mnemonic == "BHI" || mnemonic == "BHS" ||
+		mnemonic == "BMI" || mnemonic == "BPL" ||
+		mnemonic == "BVS" || mnemonic == "BVC" ||
+		mnemonic == "CBZ" || mnemonic == "CBNZ" ||
+		mnemonic == "TBZ" || mnemonic == "TBNZ" {
+		return true
+	}
+	return false
+}
+
+// normalizeBranchTargetPC rewrites archive-offset PC targets (e.g. `JBE 0x3c9d`)
+// into function-relative offsets (`JBE 0x5d`) by subtracting the function's
+// base address `fnBase`, preserving exact relative branch/call displacement
+// checks across archives whose section offsets differ.
+func normalizeBranchTargetPC(instrFields []string, fnBase uint64) []string {
+	if len(instrFields) < 2 || !isPCRelativeBranchMnemonic(instrFields[0]) {
+		return instrFields
+	}
+	var out []string
+	for i := 1; i < len(instrFields); i++ {
+		tok := instrFields[i]
+		if strings.HasPrefix(tok, "[") {
+			break
+		}
+		if strings.HasPrefix(tok, "0x") {
+			if addr, err := strconv.ParseUint(tok, 0, 64); err == nil && addr >= fnBase {
+				if out == nil {
+					out = append([]string(nil), instrFields...)
+				}
+				out[i] = fmt.Sprintf("0x%x", addr-fnBase)
+			}
+		}
+	}
+	if out != nil {
+		return out
+	}
+	return instrFields
 }

@@ -230,3 +230,45 @@ func TestVerifyDirectoriesCancelled(t *testing.T) {
 		t.Errorf("pre-cancelled: err %v, %d calls", err, calls)
 	}
 }
+
+func TestNormalizeBranchTargetPC(t *testing.T) {
+	cases := []struct {
+		name   string
+		fields []string
+		fnBase uint64
+		want   string
+	}{
+		{
+			name:   "x86_jbe_shifted_archive_offset",
+			fields: []string{"JBE", "0x3c9d"},
+			fnBase: 0x3c40,
+			want:   "JBE 0x5d",
+		},
+		{
+			name:   "x86_call_with_relocation",
+			fields: []string{"CALL", "0x3c59", "[1:5]R_CALL:runtime.convT64<1>"},
+			fnBase: 0x3c40,
+			want:   "CALL 0x19 [1:5]R_CALL:runtime.convT64<1>",
+		},
+		{
+			name:   "arm64_cbz_target",
+			fields: []string{"CBZ", "R0,", "0x1234"},
+			fnBase: 0x1200,
+			want:   "CBZ R0, 0x34",
+		},
+		{
+			name:   "non_branch_immediate_and_displacement_unchanged",
+			fields: []string{"MOVQ", "$0x3c9d,", "0x3c50(SP)"},
+			fnBase: 0x3c40,
+			want:   "MOVQ $0x3c9d, 0x3c50(SP)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := strings.Join(normalizeBranchTargetPC(tc.fields, tc.fnBase), " ")
+			if got != tc.want {
+				t.Errorf("normalizeBranchTargetPC(%v, 0x%x) = %q, want %q", tc.fields, tc.fnBase, got, tc.want)
+			}
+		})
+	}
+}
