@@ -1380,9 +1380,69 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)(?:\s|$)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	bareHexAddrRe   = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
+
+func isPCRelativeBranchOrCall(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "B" || mnemonic == "BL" ||
+		mnemonic == "CBZ" || mnemonic == "CBNZ" || mnemonic == "TBZ" || mnemonic == "TBNZ" {
+		return true
+	}
+	if strings.HasPrefix(mnemonic, "J") {
+		return true
+	}
+	if strings.HasPrefix(mnemonic, "B.") ||
+		mnemonic == "BEQ" || mnemonic == "BNE" || mnemonic == "BLT" || mnemonic == "BGT" ||
+		mnemonic == "BLE" || mnemonic == "BGE" || mnemonic == "BLO" || mnemonic == "BHI" ||
+		mnemonic == "BLS" || mnemonic == "BHS" {
+		return true
+	}
+	return false
+}
+
+// normalizeObjdumpInstruction canonicalizes compiler-generated temporary names
+// and rewrites archive-offset branch/call targets (as emitted by Go 1.27+
+// `go tool objdump` on `.a` archives) into instruction-relative displacements
+// (`pc+0x...` / `pc-0x...`) so identical functions placed at different archive
+// offsets compare equal while distinct jump targets still mismatch.
+func normalizeObjdumpInstruction(pcField string, instrFields []string) string {
+	fields := instrFields
+	if len(instrFields) > 1 && isPCRelativeBranchOrCall(instrFields[0]) {
+		if instrPC, err := strconv.ParseUint(strings.TrimPrefix(pcField, "0x"), 16, 64); err == nil {
+			var copied []string
+			for i := 1; i < len(instrFields); i++ {
+				tok := instrFields[i]
+				comma := ""
+				if strings.HasSuffix(tok, ",") {
+					tok = strings.TrimSuffix(tok, ",")
+					comma = ","
+				}
+				if !bareHexAddrRe.MatchString(tok) {
+					continue
+				}
+				targetPC, err := strconv.ParseUint(strings.TrimPrefix(tok, "0x"), 16, 64)
+				if err != nil {
+					continue
+				}
+				if copied == nil {
+					copied = append([]string(nil), instrFields...)
+				}
+				delta := int64(targetPC) - int64(instrPC)
+				if delta >= 0 {
+					copied[i] = fmt.Sprintf("pc+0x%x%s", delta, comma)
+				} else {
+					copied[i] = fmt.Sprintf("pc-0x%x%s", -delta, comma)
+				}
+			}
+			if copied != nil {
+				fields = copied
+			}
+		}
+	}
+	return stmpCounterRe.ReplaceAllString(strings.Join(fields, " "), "..stmp")
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1429,7 +1489,7 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		normalized := normalizeObjdumpInstruction(fields[1], fields[3:])
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil

@@ -26,8 +26,8 @@ static INIT_STATUS: OnceLock<i32> = OnceLock::new();
 /// (opcode 0) and registers `OPCODE_SELF_TEST_PANIC`.
 ///
 /// Idempotent: safe if invoked more than once in the same process.
-/// Returns `0` when all opcodes registered cleanly, or the count of failed
-/// registrations otherwise.
+/// Returns `0` when all opcodes registered cleanly, the positive count of
+/// failed registrations otherwise, or `-1` if initialization panicked.
 ///
 /// # Safety
 ///
@@ -35,6 +35,14 @@ static INIT_STATUS: OnceLock<i32> = OnceLock::new();
 /// `gusset.Open` submission.
 #[no_mangle]
 pub unsafe extern "C" fn gosree_gusset_init() -> i32 {
+    catch_init_panic(init_engines)
+}
+
+fn catch_init_panic<F: FnOnce() -> i32>(f: F) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(-1)
+}
+
+fn init_engines() -> i32 {
     *INIT_STATUS.get_or_init(|| {
         set_engine_handler(
             |ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
@@ -65,6 +73,16 @@ mod tests {
         let rc2 = unsafe { gosree_gusset_init() };
         assert_eq!(rc1, 0);
         assert_eq!(rc2, 0);
+    }
+
+    #[test]
+    fn catch_init_panic_returns_minus_one_on_panic() {
+        assert_eq!(catch_init_panic(|| 0), 0);
+        assert_eq!(catch_init_panic(|| 2), 2);
+        assert_eq!(
+            catch_init_panic(|| -> i32 { panic!("simulated gosree_gusset_init panic") }),
+            -1
+        );
     }
 
     #[test]
