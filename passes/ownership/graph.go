@@ -57,6 +57,7 @@ func (e event) accountedTo(param int) bool { return e.byContract == param+1 }
 type node struct {
 	parent  *node
 	pointee *node
+	fields  map[int]*node
 	events  []event
 	size    uint32
 }
@@ -226,8 +227,49 @@ func (g *graph) union(a, b *node) {
 		a.pointee = pb
 	case pb != nil:
 		g.union(pa, pb)
+		a = a.find()
 		a.pointee = pa.find()
 	}
+	if len(b.fields) > 0 {
+		bf := b.fields
+		b.fields = nil
+		a = a.find()
+		if a.fields == nil {
+			a.fields = bf
+		} else {
+			keys := make([]int, 0, len(bf))
+			for k := range bf {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			for _, k := range keys {
+				fb := bf[k]
+				a = a.find()
+				if fa, ok := a.fields[k]; ok {
+					g.union(fa, fb)
+					a = a.find()
+					a.fields[k] = fa.find()
+				} else {
+					a.fields[k] = fb.find()
+				}
+			}
+		}
+	}
+}
+
+func (g *graph) fieldNode(n *node, field int) *node {
+	n = n.find()
+	if n.fields == nil {
+		n.fields = map[int]*node{}
+	}
+	if f, ok := n.fields[field]; ok {
+		f = f.find()
+		n.fields[field] = f
+		return f
+	}
+	f := g.newNode()
+	n.fields[field] = f
+	return f
 }
 
 func (g *graph) pointee(n *node) *node {
@@ -306,9 +348,9 @@ func (g *graph) instr(ins ssa.Instruction) {
 	// A field or element of a shared value (one with no class: an imm or shared-by-design type) is
 	// shared memory too, not a fresh value; a load through a shared pointer is treated the same way.
 	case *ssa.FieldAddr:
-		g.deriveOrForeign(ins, ins.X, "a field of shared value "+ins.X.Type().String())
+		g.deriveFieldAddr(ins, ins.X, ins.Field, "a field of shared value "+ins.X.Type().String())
 	case *ssa.Field:
-		g.deriveOrForeign(ins, ins.X, "a field of shared value "+ins.X.Type().String())
+		g.deriveField(ins, ins.X, ins.Field, "a field of shared value "+ins.X.Type().String())
 	case *ssa.IndexAddr:
 		g.deriveOrForeign(ins, ins.X, "an element of shared value "+ins.X.Type().String())
 	case *ssa.Index:
@@ -420,6 +462,37 @@ func (g *graph) deriveOrForeign(v, x ssa.Value, desc string) {
 	}
 	if xn := g.val(x); xn != nil {
 		g.union(vn, xn)
+		return
+	}
+	g.add(vn, ev(evForeign, v.(ssa.Instruction), desc))
+}
+
+// deriveFieldAddr connects &x.f to a field-specific child node of x (Tier 1 field sensitivity)
+// while keeping pointee(&x.f) unified with pointee(x).fields[f] so (*x).f and x.f share one class.
+func (g *graph) deriveFieldAddr(v, x ssa.Value, field int, desc string) {
+	vn := g.val(v)
+	if vn == nil {
+		return
+	}
+	if xn := g.val(x); xn != nil {
+		fa := g.fieldNode(xn, field)
+		g.union(vn, fa)
+		valField := g.fieldNode(g.pointee(xn), field)
+		g.union(g.pointee(vn), valField)
+		return
+	}
+	g.add(vn, ev(evForeign, v.(ssa.Instruction), desc))
+}
+
+// deriveField connects struct-value field projection x.f to x.fields[f] (Tier 1 field sensitivity).
+func (g *graph) deriveField(v, x ssa.Value, field int, desc string) {
+	vn := g.val(v)
+	if vn == nil {
+		return
+	}
+	if xn := g.val(x); xn != nil {
+		fn := g.fieldNode(xn, field)
+		g.union(vn, fn)
 		return
 	}
 	g.add(vn, ev(evForeign, v.(ssa.Instruction), desc))
@@ -1651,18 +1724,70 @@ func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip in
 
 // meetDepth returns how many pointers below a and below b their pointee chains first meet, if they
 // do. Two classes whose regions hold each other's events always meet: one reaches the other's
-// memory, or a container of it.
+// memory, or a container of it. Field projections have pointer depth cost 0; pointee steps cost 1.
 func (g *graph) meetDepth(a, b *node) (int, int, bool) {
-	at := map[*node]int{}
-	for i, c := range g.pointsTo(a) {
-		at[c] = i
-	}
-	for j, c := range g.pointsTo(b) {
-		if i, ok := at[c]; ok {
-			return i, j, true
+	at := g.pointsToDepths(a)
+	bt := g.pointsToDepths(b)
+	bestA, bestB := 0, 0
+	found := false
+	for c, da := range at {
+		if db, ok := bt[c]; ok {
+			if !found || da+db < bestA+bestB || (da+db == bestA+bestB && (da < bestA || (da == bestA && db < bestB))) {
+				bestA, bestB = da, db
+				found = true
+			}
 		}
 	}
-	return 0, 0, false
+	return bestA, bestB, found
+}
+
+// pointsToDepths returns the minimum pointer dereference depth from n to each reachable node
+// (field projections have cost 0; pointee dereferences have cost 1) using 0-1 BFS.
+func (g *graph) pointsToDepths(n *node) map[*node]int {
+	dist := map[*node]int{}
+	if n == nil {
+		return dist
+	}
+	type item struct {
+		c *node
+		d int
+	}
+	start := n.find()
+	dist[start] = 0
+	// Simple deque using two slices: front for 0-cost edges, back for 1-cost edges.
+	front := []item{{start, 0}}
+	var back []item
+	for len(front) > 0 || len(back) > 0 {
+		var cur item
+		if len(front) > 0 {
+			cur = front[len(front)-1]
+			front = front[:len(front)-1]
+		} else {
+			cur = back[0]
+			back = back[1:]
+		}
+		if cur.d > dist[cur.c] {
+			continue
+		}
+		if len(cur.c.fields) > 0 {
+			for _, f := range cur.c.fields {
+				fn := f.find()
+				if prev, ok := dist[fn]; !ok || cur.d < prev {
+					dist[fn] = cur.d
+					front = append(front, item{fn, cur.d})
+				}
+			}
+		}
+		if cur.c.pointee != nil {
+			p := cur.c.pointee.find()
+			nd := cur.d + 1
+			if prev, ok := dist[p]; !ok || nd < prev {
+				dist[p] = nd
+				back = append(back, item{p, nd})
+			}
+		}
+	}
+	return dist
 }
 
 func (g *graph) builtin(ins ssa.Instruction, b *ssa.Builtin, args []ssa.Value, result ssa.Value) {
@@ -1714,20 +1839,45 @@ func calleeName(fn *ssa.Function) string {
 	return fn.String()
 }
 
-// pointsTo returns n's class and every class reachable from it through pointees: the memory a value
-// of n can reach, and so write. It is region without the containers: because Steensgaard unification
-// joins a stored pointer with the cell it is stored into, region would count a struct or variadic
-// slice holding a pointer to p as part of p, and writing that container is not writing p.
+// pointsTo returns n's class and every class reachable from it through pointees and struct fields:
+// the memory a value of n can reach, and so write. It is region without the containers: because
+// Steensgaard unification joins a stored pointer with the cell it is stored into, region would count
+// a struct or variadic slice holding a pointer to p as part of p, and writing that container is not
+// writing p.
 func (g *graph) pointsTo(n *node) []*node {
+	if n == nil {
+		return nil
+	}
 	var out []*node
 	seen := map[*node]bool{}
-	for c := n.find(); c != nil && !seen[c]; {
+	stack := []*node{n.find()}
+	for len(stack) > 0 {
+		c := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if c == nil || seen[c] {
+			continue
+		}
 		seen[c] = true
 		out = append(out, c)
-		if c.pointee == nil {
-			break
+		if c.pointee != nil {
+			p := c.pointee.find()
+			if !seen[p] {
+				stack = append(stack, p)
+			}
 		}
-		c = c.pointee.find()
+		if len(c.fields) > 0 {
+			keys := make([]int, 0, len(c.fields))
+			for k := range c.fields {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			for i := len(keys) - 1; i >= 0; i-- {
+				f := c.fields[keys[i]].find()
+				if !seen[f] {
+					stack = append(stack, f)
+				}
+			}
+		}
 	}
 	return out
 }
@@ -1765,19 +1915,35 @@ func (g *graph) buildRev() {
 	}
 	g.rev = map[*node][]*node{}
 	seen := map[*node]bool{}
+	var stack []*node
 	for _, n := range g.nodes {
 		if n == nil {
 			continue
 		}
-		// Walk the whole pointee chain: intermediate classes need not belong to any SSA value.
-		for r := n.find(); !seen[r]; {
+		r := n.find()
+		if !seen[r] {
 			seen[r] = true
-			if r.pointee == nil {
-				break
-			}
+			stack = append(stack, r)
+		}
+	}
+	for len(stack) > 0 {
+		r := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if r.pointee != nil {
 			p := r.pointee.find()
 			g.rev[p] = append(g.rev[p], r)
-			r = p
+			if !seen[p] {
+				seen[p] = true
+				stack = append(stack, p)
+			}
+		}
+		for _, f := range r.fields {
+			fn := f.find()
+			g.rev[fn] = append(g.rev[fn], r)
+			if !seen[fn] {
+				seen[fn] = true
+				stack = append(stack, fn)
+			}
 		}
 	}
 }

@@ -85,6 +85,9 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 			}
 		}
 	}
+	if len(foreign) > 0 || len(escape) > 0 {
+		foreign, escape = st.refineForeignAndEscape(g, t, foreign, escape)
+	}
 	what := describe(t.v)
 	isForwardedCallback := false
 	if param, ok := t.v.(*ssa.Parameter); ok {
@@ -135,6 +138,7 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		}
 	}
 	joins := st.joins(g, t)
+	var uses []foundUse
 	for _, w := range vals {
 		if t.freezesToImm && st.directInitOnlyGlobal(w) {
 			continue
@@ -143,6 +147,18 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		if !ok {
 			continue
 		}
+		uses = append(uses, foundUse{w: w, u: u})
+	}
+	var cleared map[int]bool
+	var clearDefers bool
+	if len(uses) > 0 || len(g.defers) > 0 {
+		cleared, clearDefers = st.refineUseAfter(g, t, uses, joins, reachMask)
+	}
+	for i, fu := range uses {
+		if cleared[i] {
+			continue
+		}
+		w, u := fu.w, fu.u
 		cat := UseAfter
 		note := ""
 		if u.synced {
@@ -152,7 +168,9 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		st.report(u.pos, cat, fmt.Sprintf("%s is used after it was %s%s%s",
 			describe(w), t.what, st.at(t.pos), note))
 	}
-	st.checkDeferredUse(g, t, reg, after)
+	if !clearDefers {
+		st.checkDeferredUse(g, t, reg, after)
+	}
 }
 
 func compareSSAValOrder(g *graph, a, b ssa.Value) int {

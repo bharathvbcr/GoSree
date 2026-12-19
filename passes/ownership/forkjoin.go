@@ -81,6 +81,9 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 	}
 	for c := range region {
 		for _, e := range c.events {
+			if e.kind == evEscape && isScalarAtomicEvent(e) {
+				continue
+			}
 			if e.kind == evEscape || e.kind == evTransfer {
 				// Moved on or kept elsewhere: someone still holds it after F's release.
 				return nil
@@ -139,15 +142,261 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 			continue
 		}
 		if so.isChan && len(so.releases) != 1 {
-			// Another goroutine (or the parent) also sends on or closes the channel, so a receive
-			// does not say which sender it synchronised with.
+			// Another goroutine (or the parent) also sends on or closes the channel. An acquire `a`
+			// is still a sound join for `f` if the parent never sends/closes and every other
+			// releasing goroutine is spawned strictly after `a` (so it cannot have started yet).
+			if len(so.releases[g.fn]) > 0 {
+				continue
+			}
+			for _, a := range so.acquires {
+				if chanAcquireBeforeOtherSpawns(g, so, f, a) {
+					join(a)
+				}
+			}
 			continue
 		}
 		for _, a := range so.acquires {
 			join(a)
 		}
 	}
+	// Atomic spin-wait release-acquire join: if `f` releases via an atomic write on a local
+	// scalar variable after its last access to the moved memory, and the parent spins until an
+	// atomic load/CAS observes the release, the spin-loop atomic call is a sound happens-before join
+	// provided the loop-staying body does not touch any moved memory.
+	movedParent := map[*node]bool{}
+	for _, b := range mc.Bindings {
+		if bn := g.val(b); bn != nil {
+			for c := range g.region(bn) {
+				movedParent[c] = true
+			}
+		}
+	}
+	for _, a := range sp.args {
+		if an := g.val(a); an != nil {
+			for c := range g.region(an) {
+				movedParent[c] = true
+			}
+		}
+	}
+	for j, b := range mc.Bindings {
+		if j >= len(f.FreeVars) {
+			continue
+		}
+		for _, aj := range atomicSpinJoins(g, f, b, f.FreeVars[j], sp.ins, accesses, defers, movedParent) {
+			join(aj)
+		}
+	}
 	return out
+}
+
+// chanAcquireBeforeOtherSpawns reports whether acquire `a` in g.fn executes strictly before every
+// other releasing goroutine in `so` (other than `f`) is spawned, so `a` can only observe `f`.
+func chanAcquireBeforeOtherSpawns(g *graph, so *syncObj, f *ssa.Function, a ssa.Instruction) bool {
+	if a == nil || a.Block() == nil {
+		return false
+	}
+	for otherFn := range so.releases {
+		if otherFn == f {
+			continue
+		}
+		otherMC := so.closures[otherFn]
+		if otherMC == nil {
+			return false
+		}
+		otherSpawn := soleSpawn(otherMC, true)
+		if otherSpawn == nil {
+			return false
+		}
+		if !g.dominates(a, otherSpawn) || reachableAfter(otherSpawn)(a) {
+			return false
+		}
+	}
+	return true
+}
+
+// atomicSpinJoins returns parent atomic spin-loop calls that observe an atomic release in `f` on
+// local scalar `parentCell` (captured as `childVar`).
+func atomicSpinJoins(g *graph, f *ssa.Function, parentCell ssa.Value, childVar *ssa.FreeVar, spawnIns ssa.Instruction, accesses []ssa.Instruction, defers []*ssa.Defer, movedParent map[*node]bool) []ssa.Instruction {
+	alloc, ok := parentCell.(*ssa.Alloc)
+	if !ok {
+		return nil
+	}
+	ptr, ok := alloc.Type().Underlying().(*types.Pointer)
+	if !ok {
+		return nil
+	}
+	basic, ok := ptr.Elem().Underlying().(*types.Basic)
+	if !ok || (basic.Info()&types.IsInteger) == 0 {
+		return nil
+	}
+	// Collect atomic release writes in `f` on childVar; reject if childVar has any non-atomic use.
+	var rels []ssa.Instruction
+	if childVar.Referrers() == nil {
+		return nil
+	}
+	for _, ref := range *childVar.Referrers() {
+		if _, dbg := ref.(*ssa.DebugRef); dbg {
+			continue
+		}
+		call, ok := ref.(*ssa.Call)
+		if !ok {
+			if d, isDef := ref.(*ssa.Defer); isDef && isAtomicWriteCall(d.Common(), childVar) {
+				rels = append(rels, d)
+				continue
+			}
+			return nil
+		}
+		if isAtomicWriteCall(call.Common(), childVar) {
+			rels = append(rels, call)
+		} else if !isAtomicReadCall(call.Common(), childVar) {
+			return nil
+		}
+	}
+	if len(rels) == 0 || !releasedClean(rels, accesses, defers) {
+		return nil
+	}
+	// Verify every use of alloc in parent (other than capture by f and pre-spawn init store) is an
+	// atomic load/CAS, and collect spin-loop calls.
+	if alloc.Referrers() == nil {
+		return nil
+	}
+	var spinCalls []*ssa.Call
+	for _, ref := range *alloc.Referrers() {
+		switch r := ref.(type) {
+		case *ssa.DebugRef:
+		case *ssa.MakeClosure:
+			if r.Fn != f {
+				return nil // another goroutine also captures the atomic flag
+			}
+		case *ssa.Store:
+			// Allow initial store in parent before spawn.
+			if r.Addr != alloc || reachableAfter(spawnIns)(r) {
+				return nil
+			}
+		case *ssa.Call:
+			if isAtomicReadCall(r.Common(), alloc) || isAtomicWriteCall(r.Common(), alloc) {
+				if reachableAfter(spawnIns)(r) {
+					spinCalls = append(spinCalls, r)
+				}
+			} else {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+	if len(spinCalls) == 0 {
+		return nil
+	}
+	allocNode := g.val(alloc)
+	var out []ssa.Instruction
+	for _, sc := range spinCalls {
+		b := sc.Block()
+		if b == nil || !reachableAfter(sc)(sc) || len(b.Instrs) == 0 {
+			continue
+		}
+		iff, ok := b.Instrs[len(b.Instrs)-1].(*ssa.If)
+		if !ok || len(b.Succs) != 2 || !dependsOnValue(iff.Cond, sc, 4) {
+			continue
+		}
+		s0Reaches := blockReaches(b.Succs[0], b)
+		s1Reaches := blockReaches(b.Succs[1], b)
+		var loopBody *ssa.BasicBlock
+		if s0Reaches && !s1Reaches {
+			loopBody = b.Succs[0]
+		} else if s1Reaches && !s0Reaches {
+			loopBody = b.Succs[1]
+		} else {
+			continue
+		}
+		// Ensure the spin-loop body does not touch any moved memory (other than alloc itself).
+		if spinBodyClean(g, loopBody, b, movedParent, allocNode) {
+			out = append(out, sc)
+		}
+	}
+	return out
+}
+
+func spinBodyClean(g *graph, start, header *ssa.BasicBlock, moved map[*node]bool, skip *node) bool {
+	seen := map[*ssa.BasicBlock]bool{header: true}
+	stack := []*ssa.BasicBlock{start}
+	for len(stack) > 0 {
+		b := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if seen[b] {
+			continue
+		}
+		seen[b] = true
+		for _, ins := range b.Instrs {
+			if _, dbg := ins.(*ssa.DebugRef); dbg {
+				continue
+			}
+			for _, op := range ins.Operands(nil) {
+				if op == nil || *op == nil {
+					continue
+				}
+				if n := g.nodes[*op]; n != nil {
+					nf := n.find()
+					if nf != skip && moved[nf] {
+						return false
+					}
+				}
+			}
+		}
+		for _, succ := range b.Succs {
+			if !seen[succ] && blockReaches(succ, header) {
+				stack = append(stack, succ)
+			}
+		}
+	}
+	return true
+}
+
+func isAtomicWriteCall(cc *ssa.CallCommon, target ssa.Value) bool {
+	if !isAtomicCall(cc) || len(cc.Args) == 0 || cc.Args[0] != target {
+		return false
+	}
+	name := cc.StaticCallee().Name()
+	return len(name) >= 3 && (name[:3] == "Add" || name[:4] == "Swap" ||
+		(len(name) >= 5 && name[:5] == "Store") ||
+		(len(name) >= 7 && name[:7] == "Compare"))
+}
+
+func isAtomicReadCall(cc *ssa.CallCommon, target ssa.Value) bool {
+	if !isAtomicCall(cc) || len(cc.Args) == 0 || cc.Args[0] != target {
+		return false
+	}
+	name := cc.StaticCallee().Name()
+	return (len(name) >= 4 && name[:4] == "Load") || (len(name) >= 7 && name[:7] == "Compare")
+}
+
+func dependsOnValue(v, target ssa.Value, depth int) bool {
+	if v == nil || depth < 0 {
+		return false
+	}
+	if v == target {
+		return true
+	}
+	switch x := v.(type) {
+	case *ssa.BinOp:
+		return dependsOnValue(x.X, target, depth-1) || dependsOnValue(x.Y, target, depth-1)
+	case *ssa.UnOp:
+		return dependsOnValue(x.X, target, depth-1)
+	case *ssa.Convert:
+		return dependsOnValue(x.X, target, depth-1)
+	}
+	return false
+}
+
+func blockReaches(from, target *ssa.BasicBlock) bool {
+	if from == nil || target == nil || from.Parent() == nil {
+		return false
+	}
+	if from == target {
+		return true
+	}
+	mask := reachableBlockMask(from.Parent(), []*ssa.BasicBlock{from})
+	return blockInMask(mask, target)
 }
 
 // waitCalls returns the non-deferred calls to the wait method on recv in fn. The receiver must be
