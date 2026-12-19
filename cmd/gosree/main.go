@@ -29,19 +29,14 @@ import (
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/multichecker"
 
-	"github.com/bharathvbcr/gosree/internal/annot"
-	"github.com/bharathvbcr/gosree/passes/borrow"
-	"github.com/bharathvbcr/gosree/passes/errcheck"
-	"github.com/bharathvbcr/gosree/passes/ownership"
-	"github.com/bharathvbcr/gosree/passes/unsafeban"
+	"github.com/bharathvbcr/gosree/internal/pipeline"
 )
 
 // childEnv marks the process that runs the driver for a -json parent.
 const childEnv = "GOSREE_JSON_CHILD"
 
-var analyzers = []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, borrow.Analyzer, errcheck.Analyzer}
-
 func main() {
+	analyzers := pipeline.Analyzers()
 	if os.Getenv(childEnv) == "" {
 		var names []string
 		for _, a := range analyzers {
@@ -50,7 +45,7 @@ func main() {
 		p, err := parseCommandLine(os.Args[1:], names)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, usage(err))
-			os.Exit(exitUsage)
+			os.Exit(pipeline.ExitUsage)
 		}
 		if !vetxOnly(p.args) {
 			for _, w := range p.warnings {
@@ -63,7 +58,7 @@ func main() {
 				fmt.Fprintln(os.Stderr, "gosree: no package arguments provided")
 				fmt.Fprintln(os.Stderr, "Usage: gosree [flags] [packages...]")
 				fmt.Fprintln(os.Stderr, "Run 'gosree help' for more detail.")
-				os.Exit(exitUsage)
+				os.Exit(pipeline.ExitUsage)
 			}
 		}
 		if !unitcheckerMode(p.args) && p.goflags != "" {
@@ -189,7 +184,7 @@ func runJSON(args []string) int {
 	self, err := os.Executable()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gosree: cannot locate itself to run -json:", err)
-		return exitFailed
+		return pipeline.ExitFailed
 	}
 	cmd := exec.Command(self, args...)
 	cmd.Env = append(os.Environ(), childEnv+"=1")
@@ -202,12 +197,12 @@ func runJSON(args []string) int {
 			code = ee.ExitCode()
 		} else {
 			fmt.Fprintln(os.Stderr, "gosree: cannot run the driver for -json:", err)
-			return exitFailed
+			return pipeline.ExitFailed
 		}
 	}
 	cleaned := dedupJSON(out.Bytes())
 	os.Stdout.Write(cleaned)
-	if code != exitClean {
+	if code != pipeline.ExitClean {
 		return code
 	}
 	return jsonExit(cleaned)
@@ -291,20 +286,20 @@ func dedupJSON(data []byte) []byte {
 // either a list of findings or an {"error": ...} object. Output it cannot read is a failure.
 func jsonExit(data []byte) int {
 	if len(bytes.TrimSpace(data)) == 0 {
-		return exitClean
+		return pipeline.ExitClean
 	}
 	var tree map[string]map[string]any
 	if err := json.Unmarshal(data, &tree); err != nil {
 		fmt.Fprintln(os.Stderr, "gosree: cannot read the driver's -json output:", err)
-		return exitFailed
+		return pipeline.ExitFailed
 	}
-	code, failed := exitClean, false
+	code, failed := pipeline.ExitClean, false
 	for _, byAnalyzer := range tree {
 		for _, v := range byAnalyzer {
 			switch v := v.(type) {
 			case []any:
 				if len(v) > 0 {
-					code = max(code, exitFindings)
+					code = max(code, pipeline.ExitFindings)
 				}
 			case map[string]any:
 				if _, isErr := v["error"]; isErr {
@@ -314,7 +309,7 @@ func jsonExit(data []byte) int {
 		}
 	}
 	if failed {
-		return exitFailed // as the text mode: a failed analysis outranks findings
+		return pipeline.ExitFailed // as the text mode: a failed analysis outranks findings
 	}
 	return code
 }

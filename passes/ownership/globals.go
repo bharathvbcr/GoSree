@@ -9,6 +9,8 @@ import (
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // checkGlobals reports SAFE006 at the declaration of every package variable of this package that is
@@ -28,7 +30,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		if initOnly[fn] {
 			continue
 		}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			if w, ok := writeOf(ins); ok {
 				addr := w.addr
 				g, ok := st.globalRoot(addr)
@@ -108,7 +110,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		}
 		for _, fn := range scanFns {
 			exportedFn := fn.Parent() == nil && token.IsExported(fn.Name())
-			forEachInstr(fn, func(ins ssa.Instruction) {
+			ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 				switch x := ins.(type) {
 				case *ssa.Return:
 					if !exportedFn {
@@ -488,7 +490,7 @@ func (st *state) initFuncs(fns []*ssa.Function) map[*ssa.Function]bool {
 	taken := map[*ssa.Function]bool{}
 	var opBuf [8]*ssa.Value
 	for _, fn := range scanFns {
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			var static *ssa.Function
 			switch c := ins.(type) {
 			case *ssa.Call, *ssa.Defer:
@@ -572,14 +574,6 @@ func isInit(fn *ssa.Function) bool {
 		return true
 	}
 	return false
-}
-
-func forEachInstr(fn *ssa.Function, f func(ssa.Instruction)) {
-	for _, b := range fn.Blocks {
-		for _, ins := range b.Instrs {
-			f(ins)
-		}
-	}
 }
 
 func (st *state) globalMutArg(v ssa.Value) (*ssa.Global, bool) {

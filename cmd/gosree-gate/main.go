@@ -19,28 +19,16 @@ import (
 	"runtime"
 	"strings"
 
-	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/checker"
 	"golang.org/x/tools/go/packages"
 
-	"github.com/bharathvbcr/gosree/internal/annot"
-	"github.com/bharathvbcr/gosree/passes/borrow"
-	"github.com/bharathvbcr/gosree/passes/errcheck"
-	"github.com/bharathvbcr/gosree/passes/ownership"
-	"github.com/bharathvbcr/gosree/passes/unsafeban"
-)
-
-const (
-	exitClean    = 0
-	exitFailed   = 1
-	exitUsage    = 2
-	exitFindings = 3
+	"github.com/bharathvbcr/gosree/internal/pipeline"
 )
 
 func main() {
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "Usage: gosree-gate <tool> [args...]")
-		os.Exit(exitUsage)
+		os.Exit(pipeline.ExitUsage)
 	}
 
 	tool := os.Args[1]
@@ -76,7 +64,7 @@ func main() {
 	// 5. Execute GoSree analysis passes against the package compilation unit.
 	if err := runGoSreeAnalysis(goFiles); err != nil {
 		// Compilation halted: suppress object emission and abort the build.
-		os.Exit(exitFindings)
+		os.Exit(pipeline.ExitFindings)
 	}
 
 	// 6. Clean analysis: transparently execute the underlying compiler.
@@ -299,14 +287,7 @@ func runInProcessAnalysis(goFiles []string) error {
 		fmt.Fprintf(os.Stderr, "gosree-gate: failed to load package: %v\n", err)
 		return err
 	}
-	analyzers := []*analysis.Analyzer{
-		annot.Analyzer,
-		unsafeban.Analyzer,
-		ownership.Analyzer,
-		borrow.Analyzer,
-		errcheck.Analyzer,
-	}
-	graph, err := checker.Analyze(analyzers, pkgs, nil)
+	graph, err := checker.Analyze(pipeline.Analyzers(), pkgs, nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gosree-gate: analysis failed: %v\n", err)
 		return err
@@ -339,7 +320,7 @@ func execTool(tool string, args []string) {
 			os.Exit(ee.ExitCode())
 		}
 		fmt.Fprintf(os.Stderr, "gosree-gate: failed to execute %s: %v\n", tool, err)
-		os.Exit(exitFailed)
+		os.Exit(pipeline.ExitFailed)
 	}
-	os.Exit(exitClean)
+	os.Exit(pipeline.ExitClean)
 }
