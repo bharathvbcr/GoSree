@@ -296,7 +296,12 @@ func cellKeyOf(addr ssa.Value) (cellKey, bool) {
 
 func (res *poloniusResult) evalOrigins(cur blockOrigins, v ssa.Value, depth int) map[originFact]bool {
 	out := map[originFact]bool{}
-	if v == nil || depth > 16 {
+	if v == nil {
+		return out
+	}
+	if depth > 16 {
+		// Fail closed: mark as both foreign and escaped so Tier 2 never clears Tier 1 diagnostics.
+		out[originFact{root: v, foreign: true, escape: true}] = true
 		return out
 	}
 	switch x := v.(type) {
@@ -626,6 +631,25 @@ func (st *state) refineUseAfter(g *graph, t transfer, uses []foundUse, joins map
 
 	// Check whether this spawn has a valid join (for scoped read-only clearance).
 	hasJoin := len(joins) > 0
+
+	// If an explicit goroutine argument is completely unused in the child body and unjoined,
+	// keep Tier 1 SAFE003 rather than clearing the transfer on an empty footprint.
+	if t.what == "passed to a goroutine" && !hasJoin {
+		tn := g.val(t.v)
+		touched := false
+		if tn != nil {
+			tReg := g.region(tn)
+			for _, ca := range childAccesses {
+				if cn := g.val(ca.place.root); cn != nil && tReg[cn] {
+					touched = true
+					break
+				}
+			}
+		}
+		if !touched {
+			return cleared, false
+		}
+	}
 
 	// Check each flagged parent use against childAccesses.
 	for i, fu := range uses {
@@ -1200,7 +1224,10 @@ func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins 
 			}
 		}
 		// Follow same-package helper or synthetic promoted/bound method wrapper if not already visiting.
-		if st.followable(callee) && len(callee.Blocks) > 0 && !seenFns[callee] && depth < tier2MaxAccessDepth {
+		if st.followable(callee) && len(callee.Blocks) > 0 && !seenFns[callee] {
+			if depth >= tier2MaxAccessDepth {
+				return false
+			}
 			subMap := map[ssa.Value]place{}
 			anyMapped := false
 			for i, a := range cc.Args {
