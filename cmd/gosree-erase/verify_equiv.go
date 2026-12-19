@@ -1429,8 +1429,61 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		insFields := normalizePCRelTarget(fields[1], fields[3:])
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(insFields, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func isPCRelBranchOrCall(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "JMP" || mnemonic == "B" || mnemonic == "BL" ||
+		mnemonic == "CBZ" || mnemonic == "CBNZ" || mnemonic == "TBZ" || mnemonic == "TBNZ" ||
+		strings.HasPrefix(mnemonic, "B.") || strings.HasPrefix(mnemonic, "LOOP") {
+		return true
+	}
+	// x86-64 conditional jump mnemonics (JE, JNE, JBE, JLE, JA, JB, JG, JL, etc.).
+	return len(mnemonic) >= 2 && mnemonic[0] == 'J'
+}
+
+// normalizePCRelTarget rewrites archive-absolute hex targets on PC-relative
+// branch/call instructions (e.g. "JBE 0x3c9d", "CALL 0x3c59 [1:5]R_CALL:...")
+// into PC-relative displacements ("PC+0x5d", "PC+0x5"). go tool objdump on .a
+// archives displays targets relative to the archive's section offset, which
+// shifts whenever imports or metadata change even when the compiled machine
+// code is identical.
+func normalizePCRelTarget(pcField string, insFields []string) []string {
+	if len(insFields) < 2 || !isPCRelBranchOrCall(insFields[0]) {
+		return insFields
+	}
+	curPC, err := strconv.ParseUint(pcField, 0, 64)
+	if err != nil {
+		return insFields
+	}
+	var out []string
+	for i := 1; i < len(insFields); i++ {
+		tok := insFields[i]
+		if strings.HasPrefix(tok, "[") {
+			break
+		}
+		if !strings.HasPrefix(tok, "0x") {
+			continue
+		}
+		targetPC, err := strconv.ParseUint(tok, 0, 64)
+		if err != nil {
+			continue
+		}
+		if out == nil {
+			out = append([]string(nil), insFields...)
+		}
+		if targetPC >= curPC {
+			out[i] = fmt.Sprintf("PC+0x%x", targetPC-curPC)
+		} else {
+			out[i] = fmt.Sprintf("PC-0x%x", curPC-targetPC)
+		}
+	}
+	if out == nil {
+		return insFields
+	}
+	return out
 }

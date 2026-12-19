@@ -9,13 +9,24 @@ import (
 	"time"
 )
 
-var crossings atomic.Int64
+var (
+	crossings    atomic.Int64
+	oracleSolves atomic.Int64
+)
 
 // NativeActive reports whether the in-process Rust Gusset engine is linked.
 func NativeActive() bool { return false }
 
+// MinNativeFrameBytes reports 0 on non-unix / non-cgo builds because every
+// solve runs on the pure-Go fallback oracle.
+func MinNativeFrameBytes() int { return 0 }
+
 // Crossings reports the number of SolveFrame calls made.
 func Crossings() int64 { return crossings.Load() }
+
+// OracleSolves reports the number of Solve calls executed locally via the
+// pure-Go reference oracle.
+func OracleSolves() int64 { return oracleSolves.Load() }
 
 // Opens reports 0 when running on the pure-Go fallback.
 func Opens() int64 { return 0 }
@@ -26,19 +37,28 @@ func SolveFrame(ctx context.Context, frame []byte) ([]byte, error) {
 	return SolveFrameOracle(ctx, frame)
 }
 
+// SolveWithStats encodes funcs, solves the frame with the pure-Go reference
+// oracle, and returns the decoded result along with dispatch statistics.
+func SolveWithStats(ctx context.Context, funcs []FuncIR) (PackageResult, SolveStats, error) {
+	req, err := EncodePackage(funcs)
+	if err != nil {
+		return PackageResult{}, SolveStats{}, err
+	}
+	oracleSolves.Add(1)
+	resp, err := SolveFrame(ctx, req)
+	if err != nil {
+		return PackageResult{}, SolveStats{FrameBytes: len(req), UsedNativeFFI: false}, err
+	}
+	res, err := DecodeResult(resp)
+	return res, SolveStats{FrameBytes: len(req), UsedNativeFFI: false}, err
+}
+
 // Solve encodes funcs, solves the frame with the pure-Go reference oracle, and decodes the
 // response: the same encode, validate and decode path as the native engine, so every limit in
 // wire.go holds on this build too rather than only with cgo.
 func Solve(ctx context.Context, funcs []FuncIR) (PackageResult, error) {
-	req, err := EncodePackage(funcs)
-	if err != nil {
-		return PackageResult{}, err
-	}
-	resp, err := SolveFrame(ctx, req)
-	if err != nil {
-		return PackageResult{}, err
-	}
-	return DecodeResult(resp)
+	res, _, err := SolveWithStats(ctx, funcs)
+	return res, err
 }
 
 // Check verifies the pure-Go fallback solver.

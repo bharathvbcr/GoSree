@@ -459,3 +459,57 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizePCRelTarget(t *testing.T) {
+	cases := []struct {
+		name string
+		pc   string
+		in   string
+		want string
+	}{
+		{
+			name: "x86 forward jbe",
+			pc:   "0x3c40",
+			in:   "JBE 0x3c9d",
+			want: "JBE PC+0x5d",
+		},
+		{
+			name: "x86 backward jmp",
+			pc:   "0x3c9d",
+			in:   "JMP 0x3c40",
+			want: "JMP PC-0x5d",
+		},
+		{
+			name: "x86 relocatable call preserves relocation",
+			pc:   "0x3c54",
+			in:   "CALL 0x3c59 [1:5]R_CALL:fmt.Fprintf",
+			want: "CALL PC+0x5 [1:5]R_CALL:fmt.Fprintf",
+		},
+		{
+			name: "x86 non-branch untouched",
+			pc:   "0x3c40",
+			in:   "CMPQ SP, 0x10(R14)",
+			want: "CMPQ SP, 0x10(R14)",
+		},
+		{
+			name: "arm64 cbz forward branch",
+			pc:   "0x1004",
+			in:   "CBZ R0, 0x1020",
+			want: "CBZ R0, PC+0x1c",
+		},
+		{
+			name: "indirect call untouched",
+			pc:   "0x75d0",
+			in:   "CALL CX [0:0]R_CALLIND",
+			want: "CALL CX [0:0]R_CALLIND",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := strings.Join(normalizePCRelTarget(tc.pc, strings.Fields(tc.in)), " ")
+			if got != tc.want {
+				t.Fatalf("normalizePCRelTarget(%q, %q) = %q, want %q", tc.pc, tc.in, got, tc.want)
+			}
+		})
+	}
+}

@@ -365,6 +365,15 @@ type PackageResult struct {
 	Findings     []Finding
 }
 
+// SolveStats reports how Solve dispatched a package frame.
+type SolveStats struct {
+	// FrameBytes is the encoded GSE1 request frame length in bytes.
+	FrameBytes int
+	// UsedNativeFFI reports whether the frame crossed the Rust FFI boundary via
+	// SolveFrame (true) or was solved locally by the pure-Go oracle (false).
+	UsedNativeFFI bool
+}
+
 // EncodePackage serializes funcs into a GSE1 binary request frame.
 func EncodePackage(funcs []FuncIR) ([]byte, error) {
 	return encodePackage(funcs, MaxFrameBytes)

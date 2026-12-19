@@ -26,18 +26,26 @@ const (
 	opcodeSolve         uint32 = 0
 	opcodeSelfTestPanic uint32 = 0x7fff_0001
 	maxInlineFrame             = 4096
-	poolSize                   = 4
+	// minNativeFrameBytes is the minimum encoded GSE1 frame size that Solve
+	// dispatches across the Rust FFI boundary. Frames at or below this threshold
+	// (matching Gusset's 4 KiB inline path) are solved locally via the bit-exact
+	// pure-Go oracle to avoid FFI round-trip overhead on tiny and small packages
+	// (up to 12 functions / ~3.7 KiB), while larger packages retain Rust-over-Gusset
+	// speedups and low Go heap pressure. Backed by docs/benchmarks/solver-crossover-2026-12-18.txt.
+	minNativeFrameBytes = maxInlineFrame
+	poolSize            = 4
 )
 
 var (
 	registerOnce sync.Once
 	registerErr  error
 
-	engineMu  sync.Mutex
-	current   atomic.Pointer[gusset.Handle]
-	closed    atomic.Bool
-	opens     atomic.Int64
-	crossings atomic.Int64
+	engineMu     sync.Mutex
+	current      atomic.Pointer[gusset.Handle]
+	closed       atomic.Bool
+	opens        atomic.Int64
+	crossings    atomic.Int64
+	oracleSolves atomic.Int64
 
 	// bufferMem orders reads/writes of Rust-owned Buffer slices against Handle.Close.
 	bufferMem sync.RWMutex
@@ -53,8 +61,20 @@ func register() error {
 // NativeActive reports whether the in-process Rust Gusset engine is linked.
 func NativeActive() bool { return true }
 
-// Crossings reports the total number of FFI crossings performed on the shared handle.
+// MinNativeFrameBytes reports the encoded GSE1 frame byte threshold above which
+// Solve dispatches across the Rust FFI boundary. Frames with len(req) <=
+// MinNativeFrameBytes() are solved locally by SolveFrameOracle.
+func MinNativeFrameBytes() int { return minNativeFrameBytes }
+
+// Crossings reports the total number of FFI crossings performed on the shared
+// Rust Gusset handle (via SolveFrame, Check, or Solve on frames larger than
+// MinNativeFrameBytes()). Local pure-Go oracle solves are counted separately
+// by OracleSolves.
 func Crossings() int64 { return crossings.Load() }
+
+// OracleSolves reports the total number of Solve calls routed locally to the
+// pure-Go reference oracle (frames with len(req) <= MinNativeFrameBytes()).
+func OracleSolves() int64 { return oracleSolves.Load() }
 
 // Opens reports the total number of shared handles opened in this process.
 func Opens() int64 { return opens.Load() }
@@ -179,22 +199,50 @@ func SolveFrame(ctx context.Context, frame []byte) ([]byte, error) {
 	return nil, ErrClosed
 }
 
-// Solve encodes funcs into one batched GSE1 frame, solves the entire package in
-// Rust over Gusset in a single FFI crossing, and decodes the GSR1 response.
-func Solve(ctx context.Context, funcs []FuncIR) (PackageResult, error) {
+// SolveWithStats encodes funcs into one batched GSE1 frame, routes frames with
+// len(req) <= minNativeFrameBytes locally to the bit-exact pure-Go oracle and
+// larger frames to Rust over Gusset via SolveFrame, and returns the decoded
+// result alongside dispatch statistics.
+func SolveWithStats(ctx context.Context, funcs []FuncIR) (PackageResult, SolveStats, error) {
+	if ctx == nil {
+		return PackageResult{}, SolveStats{}, errors.New("gusseterr: nil context")
+	}
 	req, err := EncodePackage(funcs)
 	if err != nil {
-		return PackageResult{}, err
+		return PackageResult{}, SolveStats{}, err
+	}
+	if len(req) <= minNativeFrameBytes {
+		if closed.Load() {
+			return PackageResult{}, SolveStats{FrameBytes: len(req), UsedNativeFFI: false}, ErrClosed
+		}
+		oracleSolves.Add(1)
+		resp, err := SolveFrameOracle(ctx, req)
+		if err != nil {
+			return PackageResult{}, SolveStats{FrameBytes: len(req), UsedNativeFFI: false}, err
+		}
+		res, err := DecodeResult(resp)
+		return res, SolveStats{FrameBytes: len(req), UsedNativeFFI: false}, err
 	}
 	resp, err := SolveFrame(ctx, req)
 	if err != nil {
-		return PackageResult{}, err
+		return PackageResult{}, SolveStats{FrameBytes: len(req), UsedNativeFFI: true}, err
 	}
-	return DecodeResult(resp)
+	res, err := DecodeResult(resp)
+	return res, SolveStats{FrameBytes: len(req), UsedNativeFFI: true}, err
 }
 
-// Check verifies the linked libgusset.a umbrella answers both empty and
-// non-trivial CFG frames accurately without triggering any panic.
+// Solve encodes funcs into one batched GSE1 frame, routes tiny frames
+// (len(req) <= minNativeFrameBytes) to the bit-exact pure-Go oracle and larger
+// frames to Rust over Gusset in a single FFI crossing, and decodes the GSR1 response.
+func Solve(ctx context.Context, funcs []FuncIR) (PackageResult, error) {
+	res, _, err := SolveWithStats(ctx, funcs)
+	return res, err
+}
+
+// Check verifies the linked libgusset.a umbrella answers a non-trivial CFG
+// frame accurately without triggering any panic. It calls SolveFrame directly
+// (bypassing Solve's tiny-frame oracle route) so Check and SelfTest always
+// exercise the native Rust engine.
 func Check(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("gusseterr: nil context")
@@ -211,15 +259,23 @@ func Check(ctx context.Context) error {
 			},
 		},
 	}
-	got, err := Solve(ctx, sample)
+	req, err := EncodePackage(sample)
+	if err != nil {
+		return fmt.Errorf("gusseterr check encode: %w", err)
+	}
+	resp, err := SolveFrame(ctx, req)
 	if err != nil {
 		return fmt.Errorf("gusseterr check solve: %w", err)
+	}
+	got, err := DecodeResult(resp)
+	if err != nil {
+		return fmt.Errorf("gusseterr check decode: %w", err)
 	}
 	want, err := SolveOracle(ctx, sample)
 	if err != nil {
 		return fmt.Errorf("gusseterr check oracle: %w", err)
 	}
-	if len(got.Findings) != len(want.Findings) || got.Findings[0] != want.Findings[0] {
+	if len(got.Findings) != len(want.Findings) || len(got.Findings) == 0 || got.Findings[0] != want.Findings[0] {
 		return fmt.Errorf("gusseterr check mismatch: got %+v, want %+v", got, want)
 	}
 	return nil

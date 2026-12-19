@@ -65,7 +65,17 @@ type Summary struct {
 	// because there is nothing in the source to point at; they are counted here so that this is
 	// visible and not a finding that silently went missing.
 	FindingsUnsited int
-	UsedRustGusset  bool
+	// UsedRustGusset reports whether the in-process Rust Gusset engine is linked
+	// in this build (gusseterr.NativeActive()). Small packages whose encoded
+	// GSE1 frame is at or below gusseterr.MinNativeFrameBytes() are solved
+	// locally by the bit-exact pure-Go oracle; see CrossedFFI to distinguish
+	// per-package FFI crossings from local oracle solves.
+	UsedRustGusset bool
+	// CrossedFFI reports whether this package was solved across the Rust FFI
+	// boundary (true) or locally via the pure-Go oracle (false).
+	CrossedFFI bool
+	// FrameBytes is the encoded GSE1 request frame size for this package.
+	FrameBytes int
 }
 
 // Analyzer is the GoSree error-discipline analyzer ("safeerr").
@@ -120,10 +130,12 @@ func run(pass *analysis.Pass) (any, error) {
 		closurePlanWorkHook(b.planWork)
 	}
 
-	res, err := gusseterr.Solve(context.Background(), irFuncs)
+	res, stats, err := gusseterr.SolveWithStats(context.Background(), irFuncs)
 	if err != nil {
 		return nil, fmt.Errorf("safeerr solver failed on package %s: %w", pass.Pkg.Path(), err)
 	}
+	summary.CrossedFFI = stats.UsedNativeFFI
+	summary.FrameBytes = stats.FrameBytes
 
 	// Export cross-package FuncFacts for exported concrete-error-pointer functions so
 	// downstream packages distinguish proven-non-nil from may-return-nil and from
