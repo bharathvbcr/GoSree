@@ -1396,6 +1396,8 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 	}
 	funcs := make(map[string][]string)
 	var curFn string
+	var funcBase uint64
+	var hasBase bool
 	for _, raw := range strings.Split(string(out), "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
@@ -1408,9 +1410,11 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 			}
 			if !strings.HasPrefix(fullSym, symPrefix) {
 				curFn = ""
+				hasBase = false
 				continue
 			}
 			curFn = strings.TrimPrefix(fullSym, symPrefix)
+			hasBase = false
 			if _, exists := funcs[curFn]; !exists {
 				funcs[curFn] = nil
 			}
@@ -1425,12 +1429,31 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
 			continue
 		}
+		if !hasBase {
+			if addr, err := strconv.ParseUint(strings.TrimPrefix(fields[1], "0x"), 16, 64); err == nil {
+				funcBase = addr
+				hasBase = true
+			}
+		}
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
+		}
+		if hasBase && len(fields) >= 5 && isBranchOrCallMnemonic(mnemonic) && strings.HasPrefix(fields[4], "0x") {
+			if target, err := strconv.ParseUint(strings.TrimPrefix(fields[4], "0x"), 16, 64); err == nil {
+				if target >= funcBase {
+					fields[4] = fmt.Sprintf("+0x%x", target-funcBase)
+				} else {
+					fields[4] = fmt.Sprintf("-0x%x", funcBase-target)
+				}
+			}
 		}
 		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func isBranchOrCallMnemonic(mnemonic string) bool {
+	return mnemonic == "CALL" || strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "LOOP")
 }

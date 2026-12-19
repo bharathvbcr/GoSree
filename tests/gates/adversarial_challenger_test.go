@@ -520,7 +520,7 @@ func Exploit() {
 		}
 
 		targetBin := filepath.Join(tmpDir, "evaded_race_bin")
-		res := runCommand(t, tmpDir, []string{"GOSREE_BIN=" + gosreeBin},
+		res := runCommand(t, tmpDir, []string{"GOSREE_BIN=" + gosreeBin, "CGO_ENABLED=1"},
 			"go", "build", "-race", "-toolexec="+gateBin, "-a", "-gcflags=-std", "-o", targetBin, ".")
 
 		if res.code == 0 {

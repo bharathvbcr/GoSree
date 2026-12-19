@@ -29,7 +29,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
-          ref: 0ab48cae95fe126b94cc02189b88f47f36da19f1
+          ref: 6c4bc7c1bb91bdde869b3d3978832f9536470ba3
           path: third_party/gusset
           persist-credentials: false
 
@@ -49,7 +49,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          components: clippy, rustfmt, llvm-tools
+          components: clippy, rustfmt
 
       - name: Setup Go toolchain
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
@@ -71,7 +71,7 @@ jobs:
           [[ "$pinned" =~ ^[0-9a-f]{12}$ ]] || { echo "gusset pin $version is not a pseudo-version"; exit 1; }
           test "$pinned" = "$checkout"
 
-      - name: Rust solver format, clippy, test, and release archive
+      - name: Rust solver format, clippy, test, and shared library
         shell: bash
         run: |
           set -euo pipefail
@@ -79,18 +79,17 @@ jobs:
           cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
           cargo test --manifest-path rust/Cargo.toml --locked --workspace
           cargo build --manifest-path rust/Cargo.toml --locked --release
-          test -f rust/target/release/libgusset.a
-          bash scripts/stage-gusset.sh
-          test -f rust/target/gusset/libgusset.a
+          test -f rust/target/release/libgusset.so
 
       - name: Go vet and full test suite
         shell: bash
         env:
+          CGO_ENABLED: "0"
           GOWORK: "off"
         run: |
           set -euo pipefail
-          go vet ./...
-          go test -timeout 30m -count=1 ./...
+          go vet -tags gusset_cdylib ./...
+          GUSSET_LIB_PATH="$PWD/rust/target/release/libgusset.so" go test -tags gusset_cdylib -timeout 30m -count=1 ./...
 
       - name: Install pinned Lean 4 kernel and lean4checker
         shell: bash

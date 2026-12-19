@@ -219,8 +219,12 @@ func runWitness(gopath, srcDir, pkg, kind string) (convicted bool, output string
 	}
 	cmd := exec.CommandContext(ctx, "go", append(args, pkg)...)
 	cmd.Dir = srcDir
-	cmd.Env = append(os.Environ(),
+	env := append(os.Environ(),
 		"GOPATH="+gopath, "GO111MODULE=off", "GOPROXY=off", "GOWORK=off", "GOFLAGS=", "GORACE=halt_on_error=1")
+	if kind == "race" {
+		env = append(env, "CGO_ENABLED=1")
+	}
+	cmd.Env = env
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	runErr := cmd.Run()
