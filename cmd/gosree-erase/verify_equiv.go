@@ -1380,9 +1380,51 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	bareHexAddrRe   = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
+
+func isBranchOrCallMnemonic(mn string) bool {
+	if mn == "CALL" || mn == "B" || mn == "BL" ||
+		strings.HasPrefix(mn, "J") || strings.HasPrefix(mn, "LOOP") || strings.HasPrefix(mn, "B.") {
+		return true
+	}
+	switch mn {
+	case "CBZ", "CBNZ", "TBZ", "TBNZ", "BEQ", "BNE", "BLT", "BGE", "BLTU", "BGEU", "JAL", "BC":
+		return true
+	}
+	return false
+}
+
+// normalizeObjdumpInst rewrites absolute archive-offset targets on PC-relative
+// branch/call instructions (e.g. amd64 `JBE 0x3c9d` or `CALL 0x3c59 [1:5]R_CALL:...`)
+// into PC-relative deltas (`PC+0x5d`, `PC+0x5`) so identical machine code at
+// different object-file offsets compares equal while still catching any real
+// branch-target or relocation drift.
+func normalizeObjdumpInst(instAddrStr string, instFields []string) string {
+	if len(instFields) > 1 && isBranchOrCallMnemonic(instFields[0]) {
+		if instPC, err := strconv.ParseUint(instAddrStr, 0, 64); err == nil {
+			rewritten := make([]string, len(instFields))
+			copy(rewritten, instFields)
+			for i := 1; i < len(rewritten); i++ {
+				if !bareHexAddrRe.MatchString(rewritten[i]) {
+					continue
+				}
+				if target, err := strconv.ParseUint(rewritten[i], 0, 64); err == nil {
+					delta := int64(target) - int64(instPC)
+					if delta >= 0 {
+						rewritten[i] = fmt.Sprintf("PC+0x%x", delta)
+					} else {
+						rewritten[i] = fmt.Sprintf("PC-0x%x", -delta)
+					}
+				}
+			}
+			instFields = rewritten
+		}
+	}
+	return stmpCounterRe.ReplaceAllString(strings.Join(instFields, " "), "..stmp")
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1429,7 +1471,7 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		normalized := normalizeObjdumpInst(fields[1], fields[3:])
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
