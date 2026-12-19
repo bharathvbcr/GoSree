@@ -72,7 +72,7 @@ func calledOnOneBranch(w io.WriteCloser, c bool) {
 	if c {
 		write()
 	}
-	w.Close() // MISS: the call does not dominate the return
+	w.Close() // want "ERR005"
 }
 
 // The closure value is used more than once, escapes, or is run some other way: not replayed.
@@ -80,7 +80,7 @@ func calledTwice(w io.WriteCloser) {
 	write := func() { _, _ = w.Write(nil) }
 	write()
 	write()
-	w.Close() // MISS
+	w.Close() // want "ERR005"
 }
 
 func passedToCall(w io.WriteCloser) {
@@ -110,18 +110,18 @@ func goClosure(w io.WriteCloser, done chan struct{}) {
 
 func closureClosesDeferred(w io.WriteCloser) {
 	_, _ = w.Write(nil)
-	defer func() { w.Close() }() // MISS
+	defer func() { w.Close() }() // want "ERR005"
 }
 
 func closureClosesStored(w io.WriteCloser, h *holder) {
 	_, _ = w.Write(nil)
-	h.cb = func() { w.Close() } // MISS
+	h.cb = func() { w.Close() } // want "ERR005"
 	h.cb()
 }
 
 func returned(w io.WriteCloser) func() {
 	_, _ = w.Write(nil)
-	return func() { w.Close() } // MISS
+	return func() { w.Close() } // want "ERR005"
 }
 
 // The address of the captured variable is taken in the closure.

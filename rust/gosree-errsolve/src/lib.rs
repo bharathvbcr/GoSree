@@ -11,14 +11,14 @@
 //! - `ERR004`: Typed-nil concrete pointer (`*T` implementing `error`) boxed into `error` interface.
 //! - `ERR005`: Swallowed `Close()` error on a writable or written-to resource.
 //!
-//! Wire format: little-endian `GSE1` request frame -> `GSR1` response frame.
+//! Wire format: little-endian `GSE2` request frame -> `GSR2` response frame.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::fmt;
 
-pub const REQ_MAGIC: [u8; 4] = *b"GSE1";
-pub const RESP_MAGIC: [u8; 4] = *b"GSR1";
+pub const REQ_MAGIC: [u8; 4] = *b"GSE2";
+pub const RESP_MAGIC: [u8; 4] = *b"GSR2";
 
 pub const NONE_U32: u32 = u32::MAX;
 
@@ -42,6 +42,8 @@ pub const MAX_PHIS_PER_BLOCK: usize = 16_384;
 pub const MAX_PHI_ARITY: usize = 4_096;
 pub const MAX_OPS_PER_BLOCK: usize = 262_144;
 pub const MAX_COMPANIONS: usize = 256;
+pub const MAX_PATHS_PER_FUNC: usize = 128;
+pub const MAX_CLOSURE_EFFECTS_PER_FUNC: usize = 512;
 pub const MAX_ITERATIONS_PER_FUNC: usize = 250_000;
 
 /// Per-function solver-state budget: `num_blocks * num_slots` may not exceed this.
@@ -65,7 +67,7 @@ pub const MAX_FRAME_BYTES: usize = 1 << 30;
 /// before each structure is allocated: 2 GiB, twice `MAX_FRAME_BYTES`. A frame byte can decode
 /// to many more bytes (a 5-byte op decodes to a `DECODED_OP_BYTES` record, a 9-byte empty block
 /// to `DECODED_BLOCK_BYTES`), so the frame bound alone does not bound memory: a 100 MiB frame
-/// of ops decoded to 1,139 MiB in the Go oracle. The worst case is 11.2 decoded bytes per frame
+/// of ops decoded to 1,139 MiB in the Go oracle. The worst case is 12.8 decoded bytes per frame
 /// byte, so a densely packed frame over about 190 MiB is refused and any frame of 1 GiB that
 /// is mostly slot flags or phi edges is accepted. `MaxDecodedBytes` in
 /// `internal/gusseterr/wire.go` is the mirror.
@@ -74,19 +76,23 @@ pub const MAX_DECODED_BYTES: u64 = 1 << 31;
 /// Decoded-size cost model, mirrored by the `Decoded*Bytes` constants in
 /// `internal/gusseterr/wire.go`. Each is at least the in-memory size of the record in both
 /// engines (asserted by tests): the Go record is the larger one, so the model charges Go's sizes.
-pub const DECODED_FUNC_BYTES: u64 = 96;
+pub const DECODED_FUNC_BYTES: u64 = 128;
 pub const DECODED_TUPLE_BYTES: u64 = 12;
+pub const DECODED_PATH_BYTES: u64 = 16;
+pub const DECODED_CLOSURE_EFFECT_BYTES: u64 = 24;
 pub const DECODED_BLOCK_BYTES: u64 = 96;
 pub const DECODED_PHI_BYTES: u64 = 32;
 pub const DECODED_PHI_EDGE_BYTES: u64 = 8;
-pub const DECODED_OP_BYTES: u64 = 56;
+pub const DECODED_OP_BYTES: u64 = 64;
 pub const DECODED_COMPANION_BYTES: u64 = 4;
 
-/// Fewest wire bytes of each record a count in the frame can claim: a function header, a tuple, a
-/// block (terminator tag, phi count, op count), a phi (slot and arity), a phi edge, an op (kind
-/// and site id) and a companion slot.
-const MIN_FUNC_WIRE_BYTES: usize = 13;
+/// Fewest wire bytes of each record a count in the frame can claim: a function header, a tuple,
+/// a path entry, a closure effect edge, a block (terminator tag, phi count, op count), a phi
+/// (slot and arity), a phi edge, an op (kind and site id) and a companion slot.
+const MIN_FUNC_WIRE_BYTES: usize = 21;
 const TUPLE_WIRE_BYTES: usize = 9;
+const PATH_WIRE_BYTES: usize = 12;
+const CLOSURE_EFFECT_WIRE_BYTES: usize = 21;
 const MIN_BLOCK_WIRE_BYTES: usize = 9;
 const MIN_PHI_WIRE_BYTES: usize = 6;
 const PHI_EDGE_WIRE_BYTES: usize = 8;
@@ -113,6 +119,8 @@ pub const PHASE1_WORK_FLOOR: u64 = 1 << 20;
 pub const FUNC_RETURNS_ERROR: u8 = 1 << 0;
 pub const FUNC_RETURNS_CONCRETE_ERR_PTR: u8 = 1 << 1;
 pub const FUNC_EXTERNAL_MAY_NIL: u8 = 1 << 2;
+pub const FUNC_RETURNS_BOXED_ERR_ANY: u8 = 1 << 3;
+pub const FUNC_EXTERNAL_BOXED_MAY_NIL: u8 = 1 << 4;
 
 // Slot flags.
 pub const SLOT_IS_ERROR: u8 = 1 << 0;
@@ -138,6 +146,7 @@ pub const COND_GT_ZERO: u8 = 3;
 // Return flags.
 pub const RET_LITERAL_NIL_ERR: u8 = 1 << 0;
 pub const RET_CONCRETE_LITERAL_NIL: u8 = 1 << 1;
+pub const RET_BOXED_CONCRETE_ERR: u8 = 1 << 2;
 
 // Operation kinds.
 pub const OP_UNHANDLED_ERR: u8 = 1;
@@ -151,6 +160,13 @@ pub const OP_SHADOW_ERR: u8 = 8;
 pub const OP_BOX_CONCRETE_ERR: u8 = 9;
 pub const OP_MARK_WRITABLE: u8 = 10;
 pub const OP_UNHANDLED_CLOSE: u8 = 11;
+pub const OP_CALL_BOXED_ANY: u8 = 12;
+pub const OP_KILL_PATH: u8 = 13;
+
+// Closure effect edge kinds.
+pub const CLOSURE_EFFECT_WRITE_OUT: u8 = 1;
+pub const CLOSURE_EFFECT_DEFER_CLOSE: u8 = 2;
+pub const CLOSURE_EFFECT_CAPTURE_IN: u8 = 3;
 
 // Nil assignment hints for OP_ASSIGN_SLOT.
 pub const ASSIGN_NIL_COPY: u8 = 0;
@@ -200,12 +216,12 @@ pub enum SolveError {
 impl fmt::Display for SolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SolveError::BadMagic => write!(f, "invalid GSE1 frame magic"),
-            SolveError::Truncated => write!(f, "truncated GSE1 frame"),
-            SolveError::TrailingBytes(n) => write!(f, "GSE1 frame has {n} trailing bytes"),
+            SolveError::BadMagic => write!(f, "invalid GSE2 frame magic"),
+            SolveError::Truncated => write!(f, "truncated GSE2 frame"),
+            SolveError::TrailingBytes(n) => write!(f, "GSE2 frame has {n} trailing bytes"),
             SolveError::LimitExceeded(what) => match limit_bound(what) {
-                Some(bound) => write!(f, "GSE1 limit exceeded: {what} over the bound of {bound}"),
-                None => write!(f, "GSE1 limit exceeded: {what}"),
+                Some(bound) => write!(f, "GSE2 limit exceeded: {what} over the bound of {bound}"),
+                None => write!(f, "GSE2 limit exceeded: {what}"),
             },
             SolveError::InvalidEnum(what, v) => write!(f, "invalid {what} tag: {v}"),
             SolveError::IndexOutOfBounds(what, idx, max) => {
@@ -244,6 +260,8 @@ fn limit_bound(what: &str) -> Option<u64> {
         "num_funcs" => MAX_FUNCS as u64,
         "num_slots" => MAX_SLOTS as u64,
         "num_tuples" => MAX_TUPLES as u64,
+        "num_paths" => MAX_PATHS_PER_FUNC as u64,
+        "num_closure_effects" => MAX_CLOSURE_EFFECTS_PER_FUNC as u64,
         "num_blocks" => MAX_BLOCKS as u64,
         "state cells (blocks x slots)" => MAX_STATE_CELLS_PER_FUNC,
         "num_phis" => MAX_PHIS_PER_BLOCK as u64,
@@ -292,7 +310,24 @@ pub struct Finding {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageResult {
     pub may_return_nil: Vec<bool>,
+    pub may_return_boxed_nil: Vec<bool>,
     pub findings: Vec<Finding>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathEntry {
+    pub root_slot: u32,
+    pub step_hash: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClosureEffectEdge {
+    pub kind: u8,
+    pub target_func: u32,
+    pub local_slot: u32,
+    pub remote_slot: u32,
+    pub site_id: u32,
+    pub block_idx: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -348,8 +383,14 @@ pub enum OpIR {
         src_slot: u32,
         nil_hint: u8,
         writable_hint: u8,
+        synthetic_copy: u8,
     },
     CallConcretePtr {
+        site_id: u32,
+        dst_slot: u32,
+        callee_idx: u32,
+    },
+    CallBoxedAny {
         site_id: u32,
         dst_slot: u32,
         callee_idx: u32,
@@ -374,11 +415,20 @@ pub enum OpIR {
     MarkWritable {
         site_id: u32,
         res_slot: u32,
+        path_id: u32,
+    },
+    KillPath {
+        site_id: u32,
+        path_id: u32,
+        root_slot: u32,
     },
     UnhandledClose {
         site_id: u32,
         res_slot: u32,
         is_defer: bool,
+        path_id: u32,
+        defer_scope_func_idx: u32,
+        defer_scope_slot: u32,
     },
 }
 
@@ -394,6 +444,8 @@ pub struct FuncIR {
     pub flags: u8,
     pub slot_flags: Vec<u8>,
     pub tuples: Vec<TupleMeta>,
+    pub paths: Vec<PathEntry>,
+    pub closure_effects: Vec<ClosureEffectEdge>,
     pub blocks: Vec<BlockIR>,
 }
 
@@ -444,6 +496,13 @@ impl<'a> Cursor<'a> {
         let b = self.read_exact(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
+
+    fn read_u64(&mut self) -> Result<u64, SolveError> {
+        let b = self.read_exact(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
 }
 
 fn check_slot(slot: u32, num_slots: u32, allow_none: bool) -> Result<(), SolveError> {
@@ -459,6 +518,16 @@ fn check_slot(slot: u32, num_slots: u32, allow_none: bool) -> Result<(), SolveEr
 fn check_block(bb: u32, num_blocks: u32) -> Result<(), SolveError> {
     if bb >= num_blocks {
         return Err(SolveError::IndexOutOfBounds("block", bb, num_blocks));
+    }
+    Ok(())
+}
+
+fn check_path(pid: u32, num_paths: u32, allow_none: bool) -> Result<(), SolveError> {
+    if allow_none && pid == NONE_U32 {
+        return Ok(());
+    }
+    if pid >= num_paths {
+        return Err(SolveError::IndexOutOfBounds("path", pid, num_paths));
     }
     Ok(())
 }
@@ -490,7 +559,9 @@ pub fn decoded_bytes(funcs: &[FuncIR]) -> u64 {
     for f in funcs {
         total += DECODED_FUNC_BYTES
             + f.slot_flags.len() as u64
-            + f.tuples.len() as u64 * DECODED_TUPLE_BYTES;
+            + f.tuples.len() as u64 * DECODED_TUPLE_BYTES
+            + f.paths.len() as u64 * DECODED_PATH_BYTES
+            + f.closure_effects.len() as u64 * DECODED_CLOSURE_EFFECT_BYTES;
         for b in &f.blocks {
             total += DECODED_BLOCK_BYTES + b.phis.len() as u64 * DECODED_PHI_BYTES;
             for phi in &b.phis {
@@ -507,7 +578,7 @@ pub fn decoded_bytes(funcs: &[FuncIR]) -> u64 {
     total
 }
 
-/// Decodes a `GSE1` binary request frame into validated `FuncIR` records.
+/// Decodes a `GSE2` binary request frame into validated `FuncIR` records.
 pub fn decode_package(frame: &[u8]) -> Result<Vec<FuncIR>, SolveError> {
     decode_package_bounded(frame, MAX_DECODED_BYTES)
 }
@@ -550,17 +621,31 @@ pub fn decode_package_bounded(
         if num_tuples > MAX_TUPLES {
             return Err(SolveError::LimitExceeded("num_tuples"));
         }
+        let num_paths_u32 = cur.read_u32()?;
+        let num_paths = num_paths_u32 as usize;
+        if num_paths > MAX_PATHS_PER_FUNC {
+            return Err(SolveError::LimitExceeded("num_paths"));
+        }
+        let num_closure_effects_u32 = cur.read_u32()?;
+        let num_closure_effects = num_closure_effects_u32 as usize;
+        if num_closure_effects > MAX_CLOSURE_EFFECTS_PER_FUNC {
+            return Err(SolveError::LimitExceeded("num_closure_effects"));
+        }
         let num_blocks_u32 = cur.read_u32()?;
         let num_blocks = num_blocks_u32 as usize;
         if num_blocks > MAX_BLOCKS {
             return Err(SolveError::LimitExceeded("num_blocks"));
         }
-        if (num_blocks as u64) * (num_slots as u64) > MAX_STATE_CELLS_PER_FUNC {
+        if (num_blocks as u64) * ((num_slots as u64) + (num_paths as u64))
+            > MAX_STATE_CELLS_PER_FUNC
+        {
             return Err(SolveError::LimitExceeded("state cells (blocks x slots)"));
         }
         budget.charge(1, DECODED_FUNC_BYTES)?;
         budget.charge(num_slots as u64, 1)?;
         budget.charge(num_tuples as u64, DECODED_TUPLE_BYTES)?;
+        budget.charge(num_paths as u64, DECODED_PATH_BYTES)?;
+        budget.charge(num_closure_effects as u64, DECODED_CLOSURE_EFFECT_BYTES)?;
 
         let slot_flags = cur.read_exact(num_slots)?.to_vec();
 
@@ -575,6 +660,51 @@ pub fn decode_package_bounded(
                 err_slot,
                 call_site_id,
                 flags: tflags,
+            });
+        }
+
+        cur.need(num_paths, PATH_WIRE_BYTES)?;
+        let mut paths = Vec::with_capacity(num_paths);
+        for _ in 0..num_paths {
+            let root_slot = cur.read_u32()?;
+            check_slot(root_slot, num_slots_u32, false)?;
+            let step_hash = cur.read_u64()?;
+            paths.push(PathEntry {
+                root_slot,
+                step_hash,
+            });
+        }
+
+        cur.need(num_closure_effects, CLOSURE_EFFECT_WIRE_BYTES)?;
+        let mut closure_effects = Vec::with_capacity(num_closure_effects);
+        for _ in 0..num_closure_effects {
+            let kind = cur.read_u8()?;
+            if !(CLOSURE_EFFECT_WRITE_OUT..=CLOSURE_EFFECT_CAPTURE_IN).contains(&kind) {
+                return Err(SolveError::InvalidEnum("closure_effect_kind", kind));
+            }
+            let target_func = cur.read_u32()?;
+            if target_func >= num_funcs_u32 {
+                return Err(SolveError::IndexOutOfBounds(
+                    "closure_target_func",
+                    target_func,
+                    num_funcs_u32,
+                ));
+            }
+            let local_slot = cur.read_u32()?;
+            check_slot(local_slot, num_slots_u32, false)?;
+            let remote_slot = cur.read_u32()?;
+            let site_id = cur.read_u32()?;
+            let block_idx = cur.read_u32()?;
+            if kind != CLOSURE_EFFECT_CAPTURE_IN && num_blocks_u32 > 0 {
+                check_block(block_idx, num_blocks_u32)?;
+            }
+            closure_effects.push(ClosureEffectEdge {
+                kind,
+                target_func,
+                local_slot,
+                remote_slot,
+                site_id,
+                block_idx,
             });
         }
 
@@ -710,12 +840,20 @@ pub fn decode_package_bounded(
                         if writable_hint > 1 {
                             return Err(SolveError::InvalidEnum("writable_hint", writable_hint));
                         }
+                        let synthetic_copy = cur.read_u8()?;
+                        if synthetic_copy > 1 {
+                            return Err(SolveError::InvalidEnum("synthetic_copy", synthetic_copy));
+                        }
+                        if synthetic_copy == 0 && site_id == 0 {
+                            return Err(SolveError::InvalidEnum("assign_slot_site_id", 0));
+                        }
                         OpIR::AssignSlot {
                             site_id,
                             dst_slot,
                             src_slot,
                             nil_hint,
                             writable_hint,
+                            synthetic_copy,
                         }
                     }
                     OP_CALL_CONCRETE_PTR => {
@@ -730,6 +868,23 @@ pub fn decode_package_bounded(
                             ));
                         }
                         OpIR::CallConcretePtr {
+                            site_id,
+                            dst_slot,
+                            callee_idx,
+                        }
+                    }
+                    OP_CALL_BOXED_ANY => {
+                        let dst_slot = cur.read_u32()?;
+                        check_slot(dst_slot, num_slots_u32, false)?;
+                        let callee_idx = cur.read_u32()?;
+                        if callee_idx >= num_funcs_u32 {
+                            return Err(SolveError::IndexOutOfBounds(
+                                "callee_func",
+                                callee_idx,
+                                num_funcs_u32,
+                            ));
+                        }
+                        OpIR::CallBoxedAny {
                             site_id,
                             dst_slot,
                             callee_idx,
@@ -764,7 +919,24 @@ pub fn decode_package_bounded(
                     OP_MARK_WRITABLE => {
                         let res_slot = cur.read_u32()?;
                         check_slot(res_slot, num_slots_u32, false)?;
-                        OpIR::MarkWritable { site_id, res_slot }
+                        let path_id = cur.read_u32()?;
+                        check_path(path_id, num_paths_u32, true)?;
+                        OpIR::MarkWritable {
+                            site_id,
+                            res_slot,
+                            path_id,
+                        }
+                    }
+                    OP_KILL_PATH => {
+                        let path_id = cur.read_u32()?;
+                        check_path(path_id, num_paths_u32, true)?;
+                        let root_slot = cur.read_u32()?;
+                        check_slot(root_slot, num_slots_u32, true)?;
+                        OpIR::KillPath {
+                            site_id,
+                            path_id,
+                            root_slot,
+                        }
                     }
                     OP_UNHANDLED_CLOSE => {
                         let res_slot = cur.read_u32()?;
@@ -773,10 +945,29 @@ pub fn decode_package_bounded(
                         if is_defer > 1 {
                             return Err(SolveError::InvalidEnum("is_defer", is_defer));
                         }
+                        let path_id = cur.read_u32()?;
+                        check_path(path_id, num_paths_u32, true)?;
+                        let defer_scope_func_idx = cur.read_u32()?;
+                        if defer_scope_func_idx != NONE_U32 {
+                            if is_defer == 0 {
+                                return Err(SolveError::InvalidEnum("defer_scope", 1));
+                            }
+                            if defer_scope_func_idx >= num_funcs_u32 {
+                                return Err(SolveError::IndexOutOfBounds(
+                                    "defer_scope_func",
+                                    defer_scope_func_idx,
+                                    num_funcs_u32,
+                                ));
+                            }
+                        }
+                        let defer_scope_slot = cur.read_u32()?;
                         OpIR::UnhandledClose {
                             site_id,
                             res_slot,
                             is_defer: is_defer != 0,
+                            path_id,
+                            defer_scope_func_idx,
+                            defer_scope_slot,
                         }
                     }
                     other => return Err(SolveError::InvalidEnum("op_kind", other)),
@@ -791,6 +982,8 @@ pub fn decode_package_bounded(
             flags,
             slot_flags,
             tuples,
+            paths,
+            closure_effects,
             blocks,
         });
     }
@@ -798,20 +991,50 @@ pub fn decode_package_bounded(
     if cur.remaining() != 0 {
         return Err(SolveError::TrailingBytes(cur.remaining()));
     }
+
+    // Cross-function index validation once all functions are decoded.
+    for fn_ir in &funcs {
+        for ce in &fn_ir.closure_effects {
+            let target = &funcs[ce.target_func as usize];
+            check_slot(ce.remote_slot, target.slot_flags.len() as u32, false)?;
+            if ce.kind == CLOSURE_EFFECT_CAPTURE_IN && !target.blocks.is_empty() {
+                check_block(ce.block_idx, target.blocks.len() as u32)?;
+            }
+        }
+        for block in &fn_ir.blocks {
+            for op in &block.ops {
+                if let OpIR::UnhandledClose {
+                    defer_scope_func_idx,
+                    defer_scope_slot,
+                    ..
+                } = *op
+                {
+                    if defer_scope_func_idx != NONE_U32 {
+                        let target = &funcs[defer_scope_func_idx as usize];
+                        check_slot(defer_scope_slot, target.slot_flags.len() as u32, false)?;
+                    }
+                }
+            }
+        }
+    }
     Ok(funcs)
 }
 
-/// Length in bytes of the `GSR1` frame `encode_result` produces for `res`.
+/// Length in bytes of the `GSR2` frame `encode_result` produces for `res`.
 pub fn encoded_result_len(res: &PackageResult) -> usize {
-    4 + 4 + res.may_return_nil.len() + 4 + res.findings.len().saturating_mul(12)
+    4 + 4 + res.may_return_nil.len().saturating_mul(2) + 4 + res.findings.len().saturating_mul(12)
 }
 
-/// Encodes a `PackageResult` into a deterministic `GSR1` binary response frame.
+/// Encodes a `PackageResult` into a deterministic `GSR2` binary response frame.
 pub fn encode_result(res: &PackageResult) -> Vec<u8> {
     let mut out = Vec::with_capacity(encoded_result_len(res));
     out.extend_from_slice(&RESP_MAGIC);
     out.extend_from_slice(&(res.may_return_nil.len() as u32).to_le_bytes());
     for &b in &res.may_return_nil {
+        out.push(u8::from(b));
+    }
+    for i in 0..res.may_return_nil.len() {
+        let b = res.may_return_boxed_nil.get(i).copied().unwrap_or(false);
         out.push(u8::from(b));
     }
     out.extend_from_slice(&(res.findings.len() as u32).to_le_bytes());
@@ -1006,6 +1229,7 @@ impl SlotCell {
 struct State {
     reachable: bool,
     cells: Vec<SlotCell>,
+    path_writable: Vec<WriteMode>,
 }
 
 /// Allocates `n` elements without aborting the process when the allocator refuses.
@@ -1017,16 +1241,19 @@ fn try_vec<T>(n: usize, what: &'static str) -> Result<Vec<T>, SolveError> {
 }
 
 impl State {
-    fn try_bottom(num_slots: usize) -> Result<Self, SolveError> {
+    fn try_bottom(num_slots: usize, num_paths: usize) -> Result<Self, SolveError> {
         let mut cells = try_vec(num_slots, "block state")?;
         cells.resize(num_slots, SlotCell::BOT);
+        let mut path_writable = try_vec(num_paths, "block path state")?;
+        path_writable.resize(num_paths, WriteMode::Bot);
         Ok(Self {
             reachable: false,
             cells,
+            path_writable,
         })
     }
 
-    fn try_entry(slot_flags: &[u8]) -> Result<Self, SolveError> {
+    fn try_entry(slot_flags: &[u8], num_paths: usize) -> Result<Self, SolveError> {
         let mut cells = try_vec(slot_flags.len(), "entry state")?;
         for &sf in slot_flags {
             cells.push(SlotCell {
@@ -1041,15 +1268,19 @@ impl State {
                 err_link: ErrLink::None,
             });
         }
+        let mut path_writable = try_vec(num_paths, "entry path state")?;
+        path_writable.resize(num_paths, WriteMode::ReadOnly);
         Ok(Self {
             reachable: true,
             cells,
+            path_writable,
         })
     }
 
     fn copy_from(&mut self, other: &State) {
         self.reachable = other.reachable;
         self.cells.copy_from_slice(&other.cells);
+        self.path_writable.copy_from_slice(&other.path_writable);
     }
 
     fn join_from(&mut self, incoming: &State) -> bool {
@@ -1062,6 +1293,17 @@ impl State {
             changed = true;
         }
         for (dst, &inc) in self.cells.iter_mut().zip(incoming.cells.iter()) {
+            let joined = dst.join(inc);
+            if joined != *dst {
+                *dst = joined;
+                changed = true;
+            }
+        }
+        for (dst, &inc) in self
+            .path_writable
+            .iter_mut()
+            .zip(incoming.path_writable.iter())
+        {
             let joined = dst.join(inc);
             if joined != *dst {
                 *dst = joined;
@@ -1369,6 +1611,40 @@ where
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct BlockSlotKey {
+    bb: u32,
+    slot: u32,
+}
+
+struct Phase1Summaries {
+    may_return_nil: Vec<bool>,
+    may_return_boxed_nil: Vec<bool>,
+    exit_slots: Vec<Vec<u32>>,
+    exit_vals: Vec<Vec<bool>>,
+    block_keys: Vec<Vec<BlockSlotKey>>,
+    block_vals: Vec<Vec<bool>>,
+}
+
+impl Phase1Summaries {
+    fn is_exit_writable(&self, func_idx: u32, slot: u32) -> bool {
+        let f = func_idx as usize;
+        match self.exit_slots[f].binary_search(&slot) {
+            Ok(i) => self.exit_vals[f][i],
+            Err(_) => false,
+        }
+    }
+
+    fn is_block_writable(&self, func_idx: u32, bb: u32, slot: u32) -> bool {
+        let f = func_idx as usize;
+        let key = BlockSlotKey { bb, slot };
+        match self.block_keys[f].binary_search(&key) {
+            Ok(i) => self.block_vals[f][i],
+            Err(_) => false,
+        }
+    }
+}
+
 fn solve_package_limited<F>(
     funcs: &[FuncIR],
     check_cancel: &mut F,
@@ -1392,57 +1668,100 @@ where
     let funcs = funcs_view.as_slice();
     let n_funcs = funcs.len();
     let mut may_return_nil = vec![false; n_funcs];
+    let mut may_return_boxed_nil = vec![false; n_funcs];
 
-    // Seed external / bodyless functions that may return nil concrete error pointers.
+    // Seed external / bodyless functions that may return nil concrete error pointers or boxed nil.
     for (idx, fn_ir) in funcs.iter().copied().enumerate() {
         if (fn_ir.flags & FUNC_EXTERNAL_MAY_NIL != 0)
             || ((fn_ir.flags & FUNC_RETURNS_CONCRETE_ERR_PTR != 0) && fn_ir.blocks.is_empty())
         {
             may_return_nil[idx] = true;
         }
+        if fn_ir.flags & FUNC_EXTERNAL_BOXED_MAY_NIL != 0 {
+            may_return_boxed_nil[idx] = true;
+        }
     }
 
-    // Phase 1: Interprocedural call-graph fixpoint for concrete error pointer returns.
-    // The summaries only flip false -> true, and a function's result depends on nothing but its
-    // callees' summaries, so the least fixpoint is unique and any order that ends with every
-    // function stable under the final summaries reaches it. Missing the sweep cap would export
-    // optimistic (too-small) summaries that hide ERR004 findings, so it is an error.
-    //
-    // The order is callee-first: the call graph's strongly connected components are solved in
-    // reverse topological order, so every callee outside a component is final before any of its
-    // callers is first solved, and a function outside a cycle is solved exactly once. (In index
-    // order a function calling every member of a caller-first chain was re-solved after each
-    // member flipped: O(n^2), 186 s at 262,144 functions.) Inside a component the dirty-worklist
-    // sweeps of the index-order phase are kept: `this_sweep` holds the dirty members still ahead
-    // of the sweep's position and `next_sweep` those behind it, both min-heaps, so a sweep
-    // visits them in index order and costs O((solves + call edges) x log functions). `dirty[i]`
-    // is true while `i` is in a heap, when `i` can never be solved again (its summary is already
-    // may-nil or it returns no concrete error pointer), and while `i` has not been reached yet
-    // (a flipped callee's callers in later components are solved when their turn comes), so no
-    // index is queued twice. Only functions that can still flip are graph nodes: an inactive
-    // function is never solved, so an edge through it carries no information.
-    //
-    // A component that is itself a cycle can still cost O(n^2) (a hub calling every member of a
-    // chain that closes back on the hub), so the solves are also bounded by a whole-package
-    // work budget in a deterministic unit: the ops plus state cells (blocks x max(slots, 1))
-    // of each function per solve, against `work_factor` x the package's total of that (at least `work_floor`). The unit
-    // is the same in both engines, so both refuse the same packages at the same solve. Cap
-    // and budget are checked after every solve, and `check_cancel` is polled per component and
-    // per sweep.
+    // Build summary tracking tables for closure-effect edges and cross-closure defer scopes.
+    let mut exit_slots: Vec<Vec<u32>> = vec![Vec::new(); n_funcs];
+    let mut block_keys: Vec<Vec<BlockSlotKey>> = vec![Vec::new(); n_funcs];
+    for fn_ir in funcs.iter().copied() {
+        for ce in &fn_ir.closure_effects {
+            match ce.kind {
+                CLOSURE_EFFECT_WRITE_OUT => {
+                    exit_slots[ce.target_func as usize].push(ce.remote_slot);
+                }
+                CLOSURE_EFFECT_CAPTURE_IN => {
+                    block_keys[ce.target_func as usize].push(BlockSlotKey {
+                        bb: ce.block_idx,
+                        slot: ce.remote_slot,
+                    });
+                }
+                _ => {}
+            }
+        }
+        for block in &fn_ir.blocks {
+            for op in &block.ops {
+                if let OpIR::UnhandledClose {
+                    defer_scope_func_idx,
+                    defer_scope_slot,
+                    ..
+                } = *op
+                {
+                    if defer_scope_func_idx != NONE_U32 {
+                        exit_slots[defer_scope_func_idx as usize].push(defer_scope_slot);
+                    }
+                }
+            }
+        }
+    }
+    let mut exit_vals: Vec<Vec<bool>> = vec![Vec::new(); n_funcs];
+    let mut block_vals: Vec<Vec<bool>> = vec![Vec::new(); n_funcs];
+    for i in 0..n_funcs {
+        if !exit_slots[i].is_empty() {
+            exit_slots[i].sort_unstable();
+            exit_slots[i].dedup();
+            exit_vals[i] = vec![false; exit_slots[i].len()];
+        }
+        if !block_keys[i].is_empty() {
+            block_keys[i].sort_unstable();
+            block_keys[i].dedup();
+            block_vals[i] = vec![false; block_keys[i].len()];
+        }
+    }
+    let mut summaries = Phase1Summaries {
+        may_return_nil,
+        may_return_boxed_nil,
+        exit_slots,
+        exit_vals,
+        block_keys,
+        block_vals,
+    };
+
     let mut callers: Vec<Vec<u32>> = vec![Vec::new(); n_funcs];
     let mut unit_work: Vec<u64> = Vec::with_capacity(n_funcs);
     for (idx, fn_ir) in funcs.iter().copied().enumerate() {
-        // Solve cost scales with the state cells (blocks x slots) the solver holds, which is what
-        // MAX_STATE_CELLS_PER_FUNC bounds, plus one step per op.
         let mut work = fn_ir.blocks.len() as u64 * (fn_ir.slot_flags.len() as u64).max(1);
         for block in &fn_ir.blocks {
             work += block.ops.len() as u64;
             for op in &block.ops {
-                if let OpIR::CallConcretePtr { callee_idx, .. } = op {
-                    let v = &mut callers[*callee_idx as usize];
-                    if v.last() != Some(&(idx as u32)) {
-                        v.push(idx as u32);
+                match *op {
+                    OpIR::CallConcretePtr { callee_idx, .. }
+                    | OpIR::CallBoxedAny { callee_idx, .. } => {
+                        let v = &mut callers[callee_idx as usize];
+                        if v.last() != Some(&(idx as u32)) {
+                            v.push(idx as u32);
+                        }
                     }
+                    _ => {}
+                }
+            }
+        }
+        for ce in &fn_ir.closure_effects {
+            if ce.kind == CLOSURE_EFFECT_WRITE_OUT || ce.kind == CLOSURE_EFFECT_CAPTURE_IN {
+                let v = &mut callers[ce.target_func as usize];
+                if v.last() != Some(&(idx as u32)) {
+                    v.push(idx as u32);
                 }
             }
         }
@@ -1450,14 +1769,22 @@ where
     }
     let size: u64 = unit_work.iter().sum();
     let budget = size.saturating_mul(work_factor).max(work_floor);
-    let active: Vec<bool> = funcs
-        .iter()
-        .zip(&may_return_nil)
-        .map(|(f, &nil)| !nil && f.flags & FUNC_RETURNS_CONCRETE_ERR_PTR != 0)
+    let active: Vec<bool> = (0..n_funcs)
+        .map(|i| {
+            let f = funcs[i];
+            if f.blocks.is_empty() {
+                return false;
+            }
+            let has_concrete =
+                !summaries.may_return_nil[i] && f.flags & FUNC_RETURNS_CONCRETE_ERR_PTR != 0;
+            let has_boxed =
+                !summaries.may_return_boxed_nil[i] && f.flags & FUNC_RETURNS_BOXED_ERR_ANY != 0;
+            let has_closure =
+                !summaries.exit_slots[i].is_empty() || !summaries.block_keys[i].is_empty();
+            has_concrete || has_boxed || has_closure
+        })
         .collect();
     let (order, scc_ends) = call_sccs(&callers, &active, check_cancel)?;
-    // rank[f] is f's position in the solve order; the sweep heaps hold ranks, so a sweep visits
-    // the dirty members of a component in that order and not in function-index order.
     let mut rank = vec![0u32; n_funcs];
     for (pos, &f) in order.iter().enumerate() {
         rank[f as usize] = pos as u32;
@@ -1483,25 +1810,42 @@ where
                 let idx32 = order[pos as usize];
                 let idx = idx32 as usize;
                 let fn_ir = funcs[idx];
-                if may_return_nil[idx] || !dirty[idx] {
+                if !dirty[idx] {
+                    continue;
+                }
+                let has_closure_track =
+                    !summaries.exit_slots[idx].is_empty() || !summaries.block_keys[idx].is_empty();
+                let need_concrete = !summaries.may_return_nil[idx]
+                    && fn_ir.flags & FUNC_RETURNS_CONCRETE_ERR_PTR != 0;
+                let need_boxed = !summaries.may_return_boxed_nil[idx]
+                    && fn_ir.flags & FUNC_RETURNS_BOXED_ERR_ANY != 0;
+                if !need_concrete && !need_boxed && !has_closure_track {
                     continue;
                 }
                 if !check_cancel() {
                     return Err(SolveError::Cancelled);
                 }
                 dirty[idx] = false;
-                let solved = solve_function(idx32, fn_ir, &may_return_nil, false, check_cancel)?;
+                let solved = solve_function(idx32, fn_ir, &mut summaries, false, check_cancel)?;
                 stats.solves += 1;
                 work_done = work_done.saturating_add(unit_work[idx]);
                 stats.work = work_done;
                 if work_done > budget {
                     return Err(SolveError::WorkBudgetExceeded(work_done, budget));
                 }
-                if solved.func_may_return_nil {
-                    may_return_nil[idx] = true;
+                let mut changed = solved.closure_changed;
+                if solved.func_may_return_nil && !summaries.may_return_nil[idx] {
+                    summaries.may_return_nil[idx] = true;
+                    changed = true;
+                }
+                if solved.func_may_return_boxed_nil && !summaries.may_return_boxed_nil[idx] {
+                    summaries.may_return_boxed_nil[idx] = true;
+                    changed = true;
+                }
+                if changed {
                     any_changed = true;
                     for &c in &callers[idx] {
-                        if dirty[c as usize] {
+                        if dirty[c as usize] || !active[c as usize] {
                             continue;
                         }
                         dirty[c as usize] = true;
@@ -1534,7 +1878,7 @@ where
         if fn_ir.blocks.is_empty() {
             continue;
         }
-        let solved = solve_function(idx as u32, fn_ir, &may_return_nil, true, check_cancel)?;
+        let solved = solve_function(idx as u32, fn_ir, &mut summaries, true, check_cancel)?;
         findings.extend(solved.findings);
     }
 
@@ -1542,13 +1886,16 @@ where
     findings.dedup();
 
     Ok(PackageResult {
-        may_return_nil,
+        may_return_nil: summaries.may_return_nil,
+        may_return_boxed_nil: summaries.may_return_boxed_nil,
         findings,
     })
 }
 
 struct FuncSolved {
     func_may_return_nil: bool,
+    func_may_return_boxed_nil: bool,
+    closure_changed: bool,
     findings: Vec<Finding>,
 }
 
@@ -1594,18 +1941,30 @@ fn apply_phis_into(
     }
 }
 
+struct DeferCloseRec {
+    bb: u32,
+    op_idx: usize,
+    site_id: u32,
+    res_slot: u32,
+    path_id: u32,
+    defer_scope_func_idx: u32,
+    defer_scope_slot: u32,
+    writable_at_reg: bool,
+}
+
 struct DiagSink<'a> {
     func_idx: u32,
     bb: u32,
     findings: &'a mut Vec<Finding>,
-    deferred_closes: &'a mut Vec<(u32, u32, u32, bool)>,
+    deferred_closes: &'a mut Vec<DeferCloseRec>,
 }
 
 fn step_op(
     op: &OpIR,
+    op_idx: usize,
     st: &mut State,
     fn_ir: &FuncIR,
-    may_return_nil: &[bool],
+    summaries: &Phase1Summaries,
     sink: Option<&mut DiagSink<'_>>,
 ) {
     match op {
@@ -1686,12 +2045,12 @@ fn step_op(
             src_slot,
             nil_hint,
             writable_hint,
+            synthetic_copy,
         } => {
             let d = *dst_slot as usize;
             if *src_slot == NONE_U32 {
-                // Overwriting an unread error variable with a constant (e.g., err = nil) loses it.
                 let dc = &mut st.cells[d];
-                if matches!(dc.err_var, ErrVar::Unread(_)) {
+                if *synthetic_copy == 0 && matches!(dc.err_var, ErrVar::Unread(_)) {
                     if let Some(s) = sink {
                         s.findings.push(Finding {
                             func_idx: s.func_idx,
@@ -1718,7 +2077,10 @@ fn step_op(
                 let s_idx = *src_slot as usize;
                 let src_cell = st.cells[s_idx];
 
-                if d != s_idx && matches!(st.cells[d].err_var, ErrVar::Unread(_)) {
+                if *synthetic_copy == 0
+                    && d != s_idx
+                    && matches!(st.cells[d].err_var, ErrVar::Unread(_))
+                {
                     if let Some(s) = sink {
                         s.findings.push(Finding {
                             func_idx: s.func_idx,
@@ -1758,7 +2120,23 @@ fn step_op(
             dc.err_var = ErrVar::Clean;
             dc.err_link = ErrLink::None;
             dc.writable = WriteMode::ReadOnly;
-            dc.nil = if may_return_nil[*callee_idx as usize] {
+            dc.nil = if summaries.may_return_nil[*callee_idx as usize] {
+                NilVal::MayNil
+            } else {
+                NilVal::NonNil
+            };
+        }
+        OpIR::CallBoxedAny {
+            dst_slot,
+            callee_idx,
+            ..
+        } => {
+            let dc = &mut st.cells[*dst_slot as usize];
+            dc.origin = Origin::Safe;
+            dc.err_var = ErrVar::Clean;
+            dc.err_link = ErrLink::None;
+            dc.writable = WriteMode::ReadOnly;
+            dc.nil = if summaries.may_return_boxed_nil[*callee_idx as usize] {
                 NilVal::MayNil
             } else {
                 NilVal::NonNil
@@ -1830,19 +2208,52 @@ fn step_op(
             }
             NilVal::Bot | NilVal::NonNil | NilVal::NonNilChecked => {}
         },
-        OpIR::MarkWritable { res_slot, .. } => {
+        OpIR::MarkWritable {
+            res_slot, path_id, ..
+        } => {
             st.cells[*res_slot as usize].writable = WriteMode::Writable;
+            if *path_id != NONE_U32 {
+                st.path_writable[*path_id as usize] = WriteMode::Writable;
+            }
+        }
+        OpIR::KillPath {
+            path_id, root_slot, ..
+        } => {
+            if *path_id != NONE_U32 {
+                st.path_writable[*path_id as usize] = WriteMode::ReadOnly;
+            } else if *root_slot != NONE_U32 {
+                for (p, pe) in fn_ir.paths.iter().enumerate() {
+                    if pe.root_slot == *root_slot {
+                        st.path_writable[p] = WriteMode::ReadOnly;
+                    }
+                }
+            } else {
+                st.path_writable.fill(WriteMode::ReadOnly);
+            }
         }
         OpIR::UnhandledClose {
             site_id,
             res_slot,
             is_defer,
+            path_id,
+            defer_scope_func_idx,
+            defer_scope_slot,
         } => {
-            let now_writable = st.cells[*res_slot as usize].writable == WriteMode::Writable;
+            let now_writable = st.cells[*res_slot as usize].writable == WriteMode::Writable
+                || (*path_id != NONE_U32
+                    && st.path_writable[*path_id as usize] == WriteMode::Writable);
             if *is_defer {
                 if let Some(s) = sink {
-                    s.deferred_closes
-                        .push((s.bb, *site_id, *res_slot, now_writable));
+                    s.deferred_closes.push(DeferCloseRec {
+                        bb: s.bb,
+                        op_idx,
+                        site_id: *site_id,
+                        res_slot: *res_slot,
+                        path_id: *path_id,
+                        defer_scope_func_idx: *defer_scope_func_idx,
+                        defer_scope_slot: *defer_scope_slot,
+                        writable_at_reg: now_writable,
+                    });
                 }
             } else if now_writable {
                 if let Some(s) = sink {
@@ -1969,10 +2380,89 @@ fn reachable_blocks_from(fn_ir: &FuncIR, start_bb: u32) -> Vec<bool> {
     seen
 }
 
+fn op_kills_path(op: &OpIR, fn_ir: &FuncIR, target_path_id: u32) -> bool {
+    if let OpIR::KillPath {
+        path_id, root_slot, ..
+    } = *op
+    {
+        if path_id != NONE_U32 {
+            return path_id == target_path_id;
+        }
+        if root_slot != NONE_U32 {
+            return fn_ir.paths[target_path_id as usize].root_slot == root_slot;
+        }
+        return true;
+    }
+    false
+}
+
+fn path_written_before_kill(
+    fn_ir: &FuncIR,
+    in_states: &[State],
+    start_bb: u32,
+    start_op_idx: usize,
+    target_path_id: u32,
+) -> bool {
+    let start_ops = &fn_ir.blocks[start_bb as usize].ops;
+    for op in start_ops.iter().skip(start_op_idx) {
+        if op_kills_path(op, fn_ir, target_path_id) {
+            return false;
+        }
+        if let OpIR::MarkWritable { path_id, .. } = *op {
+            if path_id == target_path_id {
+                return true;
+            }
+        }
+    }
+    let mut seen = vec![false; fn_ir.blocks.len()];
+    let mut q = VecDeque::new();
+    let enqueue_succs =
+        |bb: u32, seen: &mut [bool], q: &mut VecDeque<u32>| match fn_ir.blocks[bb as usize].term {
+            Terminator::Jump { target } => {
+                if !seen[target as usize] && in_states[target as usize].reachable {
+                    seen[target as usize] = true;
+                    q.push_back(target);
+                }
+            }
+            Terminator::Cond {
+                true_bb, false_bb, ..
+            } => {
+                if !seen[true_bb as usize] && in_states[true_bb as usize].reachable {
+                    seen[true_bb as usize] = true;
+                    q.push_back(true_bb);
+                }
+                if !seen[false_bb as usize] && in_states[false_bb as usize].reachable {
+                    seen[false_bb as usize] = true;
+                    q.push_back(false_bb);
+                }
+            }
+            Terminator::Return { .. } | Terminator::Stop => {}
+        };
+    enqueue_succs(start_bb, &mut seen, &mut q);
+    while let Some(bb) = q.pop_front() {
+        let mut killed = false;
+        for op in &fn_ir.blocks[bb as usize].ops {
+            if op_kills_path(op, fn_ir, target_path_id) {
+                killed = true;
+                break;
+            }
+            if let OpIR::MarkWritable { path_id, .. } = *op {
+                if path_id == target_path_id {
+                    return true;
+                }
+            }
+        }
+        if !killed {
+            enqueue_succs(bb, &mut seen, &mut q);
+        }
+    }
+    false
+}
+
 fn solve_function<F>(
     func_idx: u32,
     fn_ir: &FuncIR,
-    may_return_nil: &[bool],
+    summaries: &mut Phase1Summaries,
     collect_findings: bool,
     check_cancel: &mut F,
 ) -> Result<FuncSolved, SolveError>
@@ -1981,35 +2471,42 @@ where
 {
     let n_blocks = fn_ir.blocks.len();
     let n_slots = fn_ir.slot_flags.len();
+    let n_paths = fn_ir.paths.len();
 
-    // Every state vector below is allocated fallibly: with the per-function budget in
-    // `decode_package` this is at most `MAX_STATE_CELLS_PER_FUNC * 112` bytes, and a refusal
-    // from the allocator fails the package instead of aborting the process.
     let mut in_states: Vec<State> = try_vec(n_blocks, "block entry states")?;
     let mut end_states: Vec<State> = try_vec(n_blocks, "block exit states")?;
     let mut out_edges: Vec<Vec<(u32, State)>> = try_vec(n_blocks, "edge states")?;
     for b in &fn_ir.blocks {
-        in_states.push(State::try_bottom(n_slots)?);
-        end_states.push(State::try_bottom(n_slots)?);
+        in_states.push(State::try_bottom(n_slots, n_paths)?);
+        end_states.push(State::try_bottom(n_slots, n_paths)?);
         let mut edges: Vec<(u32, State)> = try_vec(2, "edge states")?;
         match b.term {
-            Terminator::Jump { target } => edges.push((target, State::try_bottom(n_slots)?)),
+            Terminator::Jump { target } => {
+                edges.push((target, State::try_bottom(n_slots, n_paths)?))
+            }
             Terminator::Cond {
                 true_bb, false_bb, ..
             } => {
-                edges.push((true_bb, State::try_bottom(n_slots)?));
-                edges.push((false_bb, State::try_bottom(n_slots)?));
+                edges.push((true_bb, State::try_bottom(n_slots, n_paths)?));
+                edges.push((false_bb, State::try_bottom(n_slots, n_paths)?));
             }
             Terminator::Return { .. } | Terminator::Stop => {}
         }
         out_edges.push(edges);
     }
 
-    in_states[0] = State::try_entry(&fn_ir.slot_flags)?;
-    let mut scratch = State::try_bottom(n_slots)?;
+    in_states[0] = State::try_entry(&fn_ir.slot_flags, n_paths)?;
+    for ce in &fn_ir.closure_effects {
+        if ce.kind == CLOSURE_EFFECT_CAPTURE_IN
+            && summaries.is_block_writable(ce.target_func, ce.block_idx, ce.remote_slot)
+        {
+            in_states[0].cells[ce.local_slot as usize].writable = WriteMode::Writable;
+        }
+    }
+    let mut scratch = State::try_bottom(n_slots, n_paths)?;
     let mut edge_scratch = [
-        (0u32, State::try_bottom(n_slots)?),
-        (0u32, State::try_bottom(n_slots)?),
+        (0u32, State::try_bottom(n_slots, n_paths)?),
+        (0u32, State::try_bottom(n_slots, n_paths)?),
     ];
 
     let mut in_queue = vec![false; n_blocks];
@@ -2037,8 +2534,26 @@ where
         if !scratch.reachable {
             continue;
         }
-        for op in &block.ops {
-            step_op(op, &mut scratch, fn_ir, may_return_nil, None);
+        for (op_idx, op) in block.ops.iter().enumerate() {
+            step_op(op, op_idx, &mut scratch, fn_ir, summaries, None);
+            for ce in &fn_ir.closure_effects {
+                if ce.kind == CLOSURE_EFFECT_WRITE_OUT
+                    && ce.block_idx == bb
+                    && ce.site_id == (op_idx as u32 + 1)
+                    && summaries.is_exit_writable(ce.target_func, ce.remote_slot)
+                {
+                    scratch.cells[ce.local_slot as usize].writable = WriteMode::Writable;
+                }
+            }
+        }
+        for ce in &fn_ir.closure_effects {
+            if ce.kind == CLOSURE_EFFECT_WRITE_OUT
+                && ce.block_idx == bb
+                && (ce.site_id == 0 || ce.site_id as usize > block.ops.len())
+                && summaries.is_exit_writable(ce.target_func, ce.remote_slot)
+            {
+                scratch.cells[ce.local_slot as usize].writable = WriteMode::Writable;
+            }
         }
         let arity = out_edges[bb_usize].len();
         write_outgoing_edges(&mut edge_scratch[..arity], block, &scratch, fn_ir);
@@ -2085,16 +2600,79 @@ where
         }
     }
 
+    // Determine whether this function may return a boxed nil concrete error in `any`.
+    let mut func_may_return_boxed_nil = false;
+    if (fn_ir.flags & FUNC_RETURNS_BOXED_ERR_ANY) != 0 {
+        for (bb_idx, block) in fn_ir.blocks.iter().enumerate() {
+            let st = &end_states[bb_idx];
+            if !st.reachable {
+                continue;
+            }
+            if let Terminator::Return {
+                ret_slot, flags, ..
+            } = block.term
+            {
+                if (flags & RET_BOXED_CONCRETE_ERR) != 0 && ret_slot != NONE_U32 {
+                    match st.cells[ret_slot as usize].nil {
+                        NilVal::MustNil | NilVal::MayNil => {
+                            func_may_return_boxed_nil = true;
+                            break;
+                        }
+                        NilVal::Bot | NilVal::NonNil | NilVal::NonNilChecked => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Update closure-effect summaries for this function.
+    let mut closure_changed = false;
+    let fidx = func_idx as usize;
+    if !summaries.exit_slots[fidx].is_empty() {
+        for (i, &slot) in summaries.exit_slots[fidx].iter().enumerate() {
+            if summaries.exit_vals[fidx][i] {
+                continue;
+            }
+            for (bb_idx, block) in fn_ir.blocks.iter().enumerate() {
+                if end_states[bb_idx].reachable
+                    && matches!(block.term, Terminator::Return { .. })
+                    && end_states[bb_idx].cells[slot as usize].writable == WriteMode::Writable
+                {
+                    summaries.exit_vals[fidx][i] = true;
+                    closure_changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !summaries.block_keys[fidx].is_empty() {
+        for (i, &key) in summaries.block_keys[fidx].iter().enumerate() {
+            if summaries.block_vals[fidx][i] {
+                continue;
+            }
+            let bbi = key.bb as usize;
+            if bbi < end_states.len()
+                && end_states[bbi].reachable
+                && end_states[bbi].cells[key.slot as usize].writable == WriteMode::Writable
+            {
+                summaries.block_vals[fidx][i] = true;
+                closure_changed = true;
+            }
+        }
+    }
+
     if !collect_findings {
         return Ok(FuncSolved {
             func_may_return_nil,
+            func_may_return_boxed_nil,
+            closure_changed,
             findings: Vec::new(),
         });
     }
 
     // Single diagnostic extraction pass over converged block states.
     let mut findings = Vec::new();
-    let mut deferred_closes: Vec<(u32, u32, u32, bool)> = Vec::new();
+    let mut deferred_closes: Vec<DeferCloseRec> = Vec::new();
 
     for (bb_idx, block) in fn_ir.blocks.iter().enumerate() {
         let bb = bb_idx as u32;
@@ -2102,14 +2680,34 @@ where
             continue;
         }
         apply_phis_into(&mut scratch, block, &in_states[bb_idx], &out_edges, bb);
-        let mut sink = DiagSink {
-            func_idx,
-            bb,
-            findings: &mut findings,
-            deferred_closes: &mut deferred_closes,
-        };
-        for op in &block.ops {
-            step_op(op, &mut scratch, fn_ir, may_return_nil, Some(&mut sink));
+        {
+            let mut sink = DiagSink {
+                func_idx,
+                bb,
+                findings: &mut findings,
+                deferred_closes: &mut deferred_closes,
+            };
+            for (op_idx, op) in block.ops.iter().enumerate() {
+                step_op(op, op_idx, &mut scratch, fn_ir, summaries, Some(&mut sink));
+                for ce in &fn_ir.closure_effects {
+                    if ce.kind == CLOSURE_EFFECT_WRITE_OUT
+                        && ce.block_idx == bb
+                        && ce.site_id == (op_idx as u32 + 1)
+                        && summaries.is_exit_writable(ce.target_func, ce.remote_slot)
+                    {
+                        scratch.cells[ce.local_slot as usize].writable = WriteMode::Writable;
+                    }
+                }
+            }
+        }
+        for ce in &fn_ir.closure_effects {
+            if ce.kind == CLOSURE_EFFECT_WRITE_OUT
+                && ce.block_idx == bb
+                && (ce.site_id == 0 || ce.site_id as usize > block.ops.len())
+                && summaries.is_exit_writable(ce.target_func, ce.remote_slot)
+            {
+                scratch.cells[ce.local_slot as usize].writable = WriteMode::Writable;
+            }
         }
 
         // Check Return-level nilerr (`if err != nil { return nil }`).
@@ -2142,17 +2740,63 @@ where
         }
     }
 
-    // Evaluate deferred Close() calls against reachable Return blocks (and registration state).
-    for (defer_bb, site_id, res_slot, writable_at_reg) in deferred_closes {
-        let mut writable_on_exit = writable_at_reg;
+    // Evaluate deferred Close() calls against reachable Return blocks, cross-closure defer scopes,
+    // and path write-before-kill reachability.
+    for dc in deferred_closes {
+        let mut writable_on_exit = dc.writable_at_reg;
+        if !writable_on_exit && dc.defer_scope_func_idx != NONE_U32 {
+            writable_on_exit =
+                summaries.is_exit_writable(dc.defer_scope_func_idx, dc.defer_scope_slot);
+        }
         if !writable_on_exit {
-            let reach = reachable_blocks_from(fn_ir, defer_bb);
+            let reach = reachable_blocks_from(fn_ir, dc.bb);
             for (bb_idx, &can_reach) in reach.iter().enumerate() {
                 if !can_reach || !end_states[bb_idx].reachable {
                     continue;
                 }
                 if matches!(fn_ir.blocks[bb_idx].term, Terminator::Return { .. })
-                    && end_states[bb_idx].cells[res_slot as usize].writable == WriteMode::Writable
+                    && end_states[bb_idx].cells[dc.res_slot as usize].writable
+                        == WriteMode::Writable
+                {
+                    writable_on_exit = true;
+                    break;
+                }
+            }
+        }
+        if !writable_on_exit && dc.path_id != NONE_U32 {
+            writable_on_exit =
+                path_written_before_kill(fn_ir, &in_states, dc.bb, dc.op_idx + 1, dc.path_id);
+        }
+        if writable_on_exit {
+            findings.push(Finding {
+                func_idx,
+                site_id: dc.site_id,
+                rule_code: RULE_ERR005,
+                sub_kind: SUB_ERR005_DEFER_CLOSE,
+            });
+        }
+    }
+
+    // Evaluate ClosureEffectDeferClose edges (e.g. `defer func() { w.Close() }()`).
+    for ce in &fn_ir.closure_effects {
+        if ce.kind != CLOSURE_EFFECT_DEFER_CLOSE {
+            continue;
+        }
+        let bbi = ce.block_idx as usize;
+        if bbi >= in_states.len() || !in_states[bbi].reachable {
+            continue;
+        }
+        let mut writable_on_exit =
+            end_states[bbi].cells[ce.local_slot as usize].writable == WriteMode::Writable;
+        if !writable_on_exit {
+            let reach = reachable_blocks_from(fn_ir, ce.block_idx);
+            for (bb_idx, &can_reach) in reach.iter().enumerate() {
+                if !can_reach || !end_states[bb_idx].reachable {
+                    continue;
+                }
+                if matches!(fn_ir.blocks[bb_idx].term, Terminator::Return { .. })
+                    && end_states[bb_idx].cells[ce.local_slot as usize].writable
+                        == WriteMode::Writable
                 {
                     writable_on_exit = true;
                     break;
@@ -2161,8 +2805,8 @@ where
         }
         if writable_on_exit {
             findings.push(Finding {
-                func_idx,
-                site_id,
+                func_idx: ce.target_func,
+                site_id: ce.site_id,
                 rule_code: RULE_ERR005,
                 sub_kind: SUB_ERR005_DEFER_CLOSE,
             });
@@ -2171,11 +2815,13 @@ where
 
     Ok(FuncSolved {
         func_may_return_nil,
+        func_may_return_boxed_nil,
+        closure_changed,
         findings,
     })
 }
 
-/// Encodes `FuncIR` list into a `GSE1` binary request frame (used by Rust tests and fuzzing).
+/// Encodes `FuncIR` list into a `GSE2` binary request frame (used by Rust tests and fuzzing).
 pub fn encode_package(funcs: &[FuncIR]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&REQ_MAGIC);
@@ -2184,12 +2830,26 @@ pub fn encode_package(funcs: &[FuncIR]) -> Vec<u8> {
         out.push(fn_ir.flags);
         out.extend_from_slice(&(fn_ir.slot_flags.len() as u32).to_le_bytes());
         out.extend_from_slice(&(fn_ir.tuples.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(fn_ir.paths.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(fn_ir.closure_effects.len() as u32).to_le_bytes());
         out.extend_from_slice(&(fn_ir.blocks.len() as u32).to_le_bytes());
         out.extend_from_slice(&fn_ir.slot_flags);
         for t in &fn_ir.tuples {
             out.extend_from_slice(&t.err_slot.to_le_bytes());
             out.extend_from_slice(&t.call_site_id.to_le_bytes());
             out.push(t.flags);
+        }
+        for p in &fn_ir.paths {
+            out.extend_from_slice(&p.root_slot.to_le_bytes());
+            out.extend_from_slice(&p.step_hash.to_le_bytes());
+        }
+        for ce in &fn_ir.closure_effects {
+            out.push(ce.kind);
+            out.extend_from_slice(&ce.target_func.to_le_bytes());
+            out.extend_from_slice(&ce.local_slot.to_le_bytes());
+            out.extend_from_slice(&ce.remote_slot.to_le_bytes());
+            out.extend_from_slice(&ce.site_id.to_le_bytes());
+            out.extend_from_slice(&ce.block_idx.to_le_bytes());
         }
         for b in &fn_ir.blocks {
             match b.term {
@@ -2265,6 +2925,7 @@ pub fn encode_package(funcs: &[FuncIR]) -> Vec<u8> {
                         src_slot,
                         nil_hint,
                         writable_hint,
+                        synthetic_copy,
                     } => {
                         out.push(OP_ASSIGN_SLOT);
                         out.extend_from_slice(&site_id.to_le_bytes());
@@ -2272,6 +2933,7 @@ pub fn encode_package(funcs: &[FuncIR]) -> Vec<u8> {
                         out.extend_from_slice(&src_slot.to_le_bytes());
                         out.push(*nil_hint);
                         out.push(*writable_hint);
+                        out.push(*synthetic_copy);
                     }
                     OpIR::CallConcretePtr {
                         site_id,
@@ -2279,6 +2941,16 @@ pub fn encode_package(funcs: &[FuncIR]) -> Vec<u8> {
                         callee_idx,
                     } => {
                         out.push(OP_CALL_CONCRETE_PTR);
+                        out.extend_from_slice(&site_id.to_le_bytes());
+                        out.extend_from_slice(&dst_slot.to_le_bytes());
+                        out.extend_from_slice(&callee_idx.to_le_bytes());
+                    }
+                    OpIR::CallBoxedAny {
+                        site_id,
+                        dst_slot,
+                        callee_idx,
+                    } => {
+                        out.push(OP_CALL_BOXED_ANY);
                         out.extend_from_slice(&site_id.to_le_bytes());
                         out.extend_from_slice(&dst_slot.to_le_bytes());
                         out.extend_from_slice(&callee_idx.to_le_bytes());
@@ -2308,20 +2980,41 @@ pub fn encode_package(funcs: &[FuncIR]) -> Vec<u8> {
                         out.extend_from_slice(&site_id.to_le_bytes());
                         out.extend_from_slice(&ptr_slot.to_le_bytes());
                     }
-                    OpIR::MarkWritable { site_id, res_slot } => {
+                    OpIR::MarkWritable {
+                        site_id,
+                        res_slot,
+                        path_id,
+                    } => {
                         out.push(OP_MARK_WRITABLE);
                         out.extend_from_slice(&site_id.to_le_bytes());
                         out.extend_from_slice(&res_slot.to_le_bytes());
+                        out.extend_from_slice(&path_id.to_le_bytes());
+                    }
+                    OpIR::KillPath {
+                        site_id,
+                        path_id,
+                        root_slot,
+                    } => {
+                        out.push(OP_KILL_PATH);
+                        out.extend_from_slice(&site_id.to_le_bytes());
+                        out.extend_from_slice(&path_id.to_le_bytes());
+                        out.extend_from_slice(&root_slot.to_le_bytes());
                     }
                     OpIR::UnhandledClose {
                         site_id,
                         res_slot,
                         is_defer,
+                        path_id,
+                        defer_scope_func_idx,
+                        defer_scope_slot,
                     } => {
                         out.push(OP_UNHANDLED_CLOSE);
                         out.extend_from_slice(&site_id.to_le_bytes());
                         out.extend_from_slice(&res_slot.to_le_bytes());
                         out.push(u8::from(*is_defer));
+                        out.extend_from_slice(&path_id.to_le_bytes());
+                        out.extend_from_slice(&defer_scope_func_idx.to_le_bytes());
+                        out.extend_from_slice(&defer_scope_slot.to_le_bytes());
                     }
                 }
             }
@@ -2341,12 +3034,17 @@ mod tests {
             solve_frame(b"NOPE\x00\x00\x00\x00", || true),
             Err(SolveError::BadMagic)
         );
+        // GSE1 magic is rejected loudly.
         assert_eq!(
-            solve_frame(b"GSE1\x00\x00\x00\x00extra", || true),
+            solve_frame(b"GSE1\x00\x00\x00\x00", || true),
+            Err(SolveError::BadMagic)
+        );
+        assert_eq!(
+            solve_frame(b"GSE2\x00\x00\x00\x00extra", || true),
             Err(SolveError::TrailingBytes(5))
         );
         // Oversized num_funcs.
-        let mut huge = Vec::from(&b"GSE1"[..]);
+        let mut huge = Vec::from(&b"GSE2"[..]);
         huge.extend_from_slice(&(MAX_FUNCS as u32 + 1).to_le_bytes());
         assert_eq!(
             solve_frame(&huge, || true),
@@ -2358,7 +3056,7 @@ mod tests {
     fn empty_package_roundtrip() {
         let frame = encode_package(&[]);
         let out = solve_frame(&frame, || true).expect("solve empty");
-        assert_eq!(&out[0..4], b"GSR1");
+        assert_eq!(&out[0..4], b"GSR2");
         assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()), 0);
         assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 0);
     }
@@ -2369,6 +3067,8 @@ mod tests {
             flags: 0,
             slot_flags: vec![0],
             tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
             blocks: vec![BlockIR {
                 phis: vec![],
                 ops: vec![OpIR::UnhandledErr { site_id: 1 }],
@@ -2394,6 +3094,8 @@ mod tests {
                 call_site_id: 10,
                 flags: 0,
             }],
+            paths: vec![],
+            closure_effects: vec![],
             blocks: vec![
                 // bb0: fi, err := os.Stat(path); if err != nil -> bb1 else bb2
                 BlockIR {
@@ -2442,6 +3144,8 @@ mod tests {
                 call_site_id: 30,
                 flags: 0,
             }],
+            paths: vec![],
+            closure_effects: vec![],
             blocks: vec![
                 BlockIR {
                     phis: vec![],
@@ -2466,6 +3170,7 @@ mod tests {
                         src_slot: NONE_U32,
                         nil_hint: ASSIGN_NIL_NON_NIL,
                         writable_hint: 0,
+                        synthetic_copy: 0,
                     }],
                     term: Terminator::Jump { target: 2 },
                 },
@@ -2503,6 +3208,8 @@ mod tests {
             flags: FUNC_RETURNS_ERROR,
             slot_flags: vec![SLOT_IS_ERROR],
             tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
             blocks: vec![
                 BlockIR {
                     phis: vec![],
@@ -2543,6 +3250,8 @@ mod tests {
             flags: FUNC_RETURNS_ERROR,
             slot_flags: vec![SLOT_IS_ERROR, SLOT_IS_ERROR],
             tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
             blocks: vec![
                 BlockIR {
                     phis: vec![],
@@ -2613,6 +3322,8 @@ mod tests {
             flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
             slot_flags: vec![SLOT_IS_ERROR],
             tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
             blocks: vec![BlockIR {
                 phis: vec![],
                 ops: vec![],
@@ -2628,6 +3339,8 @@ mod tests {
             flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
             slot_flags: vec![SLOT_IS_ERROR],
             tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
             blocks: vec![BlockIR {
                 phis: vec![],
                 ops: vec![OpIR::CallConcretePtr {
@@ -2647,6 +3360,8 @@ mod tests {
             flags: FUNC_RETURNS_ERROR,
             slot_flags: vec![SLOT_IS_ERROR],
             tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
             blocks: vec![BlockIR {
                 phis: vec![],
                 ops: vec![
@@ -2688,6 +3403,8 @@ mod tests {
             flags: 0,
             slot_flags: vec![0],
             tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
             blocks: vec![
                 BlockIR {
                     phis: vec![],
@@ -2695,6 +3412,9 @@ mod tests {
                         site_id: 77,
                         res_slot: 0,
                         is_defer: true,
+                        path_id: NONE_U32,
+                        defer_scope_func_idx: NONE_U32,
+                        defer_scope_slot: NONE_U32,
                     }],
                     term: Terminator::Jump { target: 1 },
                 },
@@ -2703,6 +3423,7 @@ mod tests {
                     ops: vec![OpIR::MarkWritable {
                         site_id: 78,
                         res_slot: 0,
+                        path_id: NONE_U32,
                     }],
                     term: Terminator::Return {
                         site_id: 79,
@@ -2840,14 +3561,14 @@ mod tests {
     fn state_allocation_failure_is_an_error_not_an_abort() {
         // A request no allocator can satisfy must come back as Err, never abort the process.
         assert_eq!(
-            State::try_bottom(usize::MAX / 8).err(),
+            State::try_bottom(usize::MAX / 8, 0).err(),
             Some(SolveError::AllocationFailed("block state"))
         );
         assert_eq!(
             try_vec::<SlotCell>(usize::MAX / 2, "x").err(),
             Some(SolveError::AllocationFailed("x"))
         );
-        assert!(State::try_bottom(16).is_ok());
+        assert!(State::try_bottom(16, 4).is_ok());
     }
 
     #[test]
@@ -2900,6 +3621,8 @@ mod tests {
                     flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
                     slot_flags: vec![0],
                     tuples: vec![],
+                    paths: vec![],
+                    closure_effects: vec![],
                     blocks: one_block(ops, term),
                 }
             })
@@ -2924,11 +3647,14 @@ mod tests {
             src_slot: NONE_U32,
             nil_hint: ASSIGN_NIL_NON_NIL,
             writable_hint: 0,
+            synthetic_copy: 0,
         });
         funcs[hub] = Some(FuncIR {
             flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
             slot_flags: vec![0, 0],
             tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
             blocks: one_block(hub_ops, term_return(1, 1, 0)),
         });
         for j in 0..m {
@@ -2946,6 +3672,8 @@ mod tests {
                 flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
                 slot_flags: vec![0],
                 tuples: vec![],
+                paths: vec![],
+                closure_effects: vec![],
                 blocks: one_block(ops, term),
             });
         }
@@ -2980,11 +3708,14 @@ mod tests {
             src_slot: NONE_U32,
             nil_hint: ASSIGN_NIL_NON_NIL,
             writable_hint: 0,
+            synthetic_copy: 0,
         });
         let mut funcs = vec![FuncIR {
             flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
             slot_flags: vec![0, 0],
             tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
             blocks: one_block(hub_ops, term_return(1, 1, 0)),
         }];
         for j in 1..=m {
@@ -3010,6 +3741,8 @@ mod tests {
                 flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
                 slot_flags: vec![0, 0, 0],
                 tuples: vec![],
+                paths: vec![],
+                closure_effects: vec![],
                 blocks: one_block(ops, term),
             });
         }
@@ -3036,27 +3769,37 @@ mod tests {
     /// The phase-1 reference the callee-first order replaced: re-solve every unsettled function
     /// on every sweep until a sweep changes nothing.
     fn naive_summaries(funcs: &[FuncIR]) -> Vec<bool> {
-        let mut nil: Vec<bool> = funcs
+        let n = funcs.len();
+        let nil: Vec<bool> = funcs
             .iter()
             .map(|f| {
                 f.flags & FUNC_EXTERNAL_MAY_NIL != 0
                     || (f.flags & FUNC_RETURNS_CONCRETE_ERR_PTR != 0 && f.blocks.is_empty())
             })
             .collect();
+        let mut summaries = Phase1Summaries {
+            may_return_nil: nil,
+            may_return_boxed_nil: vec![false; n],
+            exit_slots: vec![Vec::new(); n],
+            exit_vals: vec![Vec::new(); n],
+            block_keys: vec![Vec::new(); n],
+            block_vals: vec![Vec::new(); n],
+        };
         loop {
             let mut changed = false;
             for (i, f) in funcs.iter().enumerate() {
-                if nil[i] || f.flags & FUNC_RETURNS_CONCRETE_ERR_PTR == 0 {
+                if summaries.may_return_nil[i] || f.flags & FUNC_RETURNS_CONCRETE_ERR_PTR == 0 {
                     continue;
                 }
-                let solved = solve_function(i as u32, f, &nil, false, &mut || true).expect("solve");
+                let solved = solve_function(i as u32, f, &mut summaries, false, &mut || true)
+                    .expect("solve");
                 if solved.func_may_return_nil {
-                    nil[i] = true;
+                    summaries.may_return_nil[i] = true;
                     changed = true;
                 }
             }
             if !changed {
-                return nil;
+                return summaries.may_return_nil;
             }
         }
     }
@@ -3124,6 +3867,8 @@ mod tests {
                         flags,
                         slot_flags: vec![0],
                         tuples: vec![],
+                        paths: vec![],
+                        closure_effects: vec![],
                         blocks: if flags & FUNC_EXTERNAL_MAY_NIL != 0 {
                             vec![]
                         } else {
@@ -3162,6 +3907,8 @@ mod tests {
             flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
             slot_flags: vec![0],
             tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
             blocks: one_block(vec![call_op(1, 0)], term_return(2, 0, 0)),
         }];
         assert_eq!(naive_summaries(&selfrec), [false]);
@@ -3241,6 +3988,8 @@ mod tests {
             flags: FUNC_RETURNS_CONCRETE_ERR_PTR | FUNC_EXTERNAL_MAY_NIL,
             slot_flags: vec![],
             tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
             blocks: vec![],
         };
         let (res, stats) = limited(&funcs, 0, 18);
@@ -3335,6 +4084,8 @@ mod tests {
                     flags: 0,
                 },
             ],
+            paths: vec![],
+            closure_effects: vec![],
             blocks: vec![
                 BlockIR {
                     phis: vec![],
@@ -3389,8 +4140,8 @@ mod tests {
         let mut f = REQ_MAGIC.to_vec();
         f.extend_from_slice(&1u32.to_le_bytes());
         f.push(0);
-        for v in [0u32, 0, 1] {
-            f.extend_from_slice(&v.to_le_bytes()); // slots, tuples, blocks
+        for v in [0u32, 0, 0, 0, 1] {
+            f.extend_from_slice(&v.to_le_bytes()); // slots, tuples, paths, closure_effects, blocks
         }
         f.push(TERM_STOP);
         f.extend_from_slice(&0u32.to_le_bytes()); // phis
@@ -3422,6 +4173,8 @@ mod tests {
         use std::mem::size_of;
         assert!(size_of::<FuncIR>() as u64 <= DECODED_FUNC_BYTES);
         assert!(size_of::<TupleMeta>() as u64 <= DECODED_TUPLE_BYTES);
+        assert!(size_of::<PathEntry>() as u64 <= DECODED_PATH_BYTES);
+        assert!(size_of::<ClosureEffectEdge>() as u64 <= DECODED_CLOSURE_EFFECT_BYTES);
         assert!(size_of::<BlockIR>() as u64 <= DECODED_BLOCK_BYTES);
         assert!(size_of::<PhiIR>() as u64 <= DECODED_PHI_BYTES);
         assert!(size_of::<(u32, u32)>() as u64 <= DECODED_PHI_EDGE_BYTES);
@@ -3463,11 +4216,11 @@ mod tests {
         let frame = encode_package(&funcs);
         assert_eq!(
             (decoded_bytes(&funcs), frame.len(), package_size(&funcs)),
-            (30_389, 5_785, 299)
+            (35_173, 6_586, 299)
         );
-        assert!(decode_package_bounded(&frame, 30_389).is_ok());
+        assert!(decode_package_bounded(&frame, 35_173).is_ok());
         assert_eq!(
-            decode_package_bounded(&frame, 30_388).err(),
+            decode_package_bounded(&frame, 35_172).err(),
             Some(SolveError::LimitExceeded("decoded_bytes"))
         );
     }
@@ -3480,6 +4233,8 @@ mod tests {
             ("num_funcs", MAX_FUNCS as u64),
             ("num_slots", MAX_SLOTS as u64),
             ("num_tuples", MAX_TUPLES as u64),
+            ("num_paths", MAX_PATHS_PER_FUNC as u64),
+            ("num_closure_effects", MAX_CLOSURE_EFFECTS_PER_FUNC as u64),
             ("num_blocks", MAX_BLOCKS as u64),
             ("state cells (blocks x slots)", MAX_STATE_CELLS_PER_FUNC),
             ("num_phis", MAX_PHIS_PER_BLOCK as u64),
@@ -3489,7 +4244,7 @@ mod tests {
         ] {
             assert_eq!(
                 SolveError::LimitExceeded(what).to_string(),
-                format!("GSE1 limit exceeded: {what} over the bound of {bound}")
+                format!("GSE2 limit exceeded: {what} over the bound of {bound}")
             );
         }
         assert!(SolveError::IterationBudgetExceeded(3)
@@ -3498,7 +4253,7 @@ mod tests {
         assert_eq!(
             SolveError::LimitExceeded("decoded_bytes").wire_message(),
             format!(
-                "decoded_bytes_exceeded: GSE1 limit exceeded: decoded_bytes over the bound of {MAX_DECODED_BYTES}"
+                "decoded_bytes_exceeded: GSE2 limit exceeded: decoded_bytes over the bound of {MAX_DECODED_BYTES}"
             )
         );
     }
@@ -3520,6 +4275,8 @@ mod tests {
                 flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
                 slot_flags: vec![0; slots],
                 tuples: vec![],
+                paths: vec![],
+                closure_effects: vec![],
                 blocks: bl,
             };
             let (res, stats) = limited(
@@ -3532,5 +4289,182 @@ mod tests {
             assert_eq!(stats.work, want, "{blocks} blocks x {slots} slots");
             assert_eq!(package_size(std::slice::from_ref(&f)), want);
         }
+    }
+
+    #[test]
+    fn gse2_synthetic_copy_and_validation() {
+        // SyntheticCopy == 1 skips ERR003 overwrite and allows site_id == 0.
+        let syn_fn = FuncIR {
+            flags: 0,
+            slot_flags: vec![SLOT_IS_ERROR, SLOT_IS_ERROR],
+            tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
+            blocks: vec![BlockIR {
+                phis: vec![],
+                ops: vec![
+                    OpIR::BindErr {
+                        site_id: 1,
+                        err_slot: 0,
+                    },
+                    OpIR::AssignSlot {
+                        site_id: 0,
+                        dst_slot: 0,
+                        src_slot: 1,
+                        nil_hint: ASSIGN_NIL_COPY,
+                        writable_hint: 0,
+                        synthetic_copy: 1,
+                    },
+                ],
+                term: Terminator::Stop,
+            }],
+        };
+        let frame = encode_package(&[syn_fn]);
+        let decoded = decode_package(&frame).expect("synthetic copy with site_id 0 decodes");
+        let res = solve_package(&decoded, &mut || true).expect("solves");
+        assert!(
+            res.findings.is_empty(),
+            "synthetic copy must not emit ERR003"
+        );
+
+        // SyntheticCopy == 0 with site_id == 0 is rejected at decode time.
+        let bad_fn = FuncIR {
+            flags: 0,
+            slot_flags: vec![SLOT_IS_ERROR],
+            tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
+            blocks: vec![BlockIR {
+                phis: vec![],
+                ops: vec![OpIR::AssignSlot {
+                    site_id: 0,
+                    dst_slot: 0,
+                    src_slot: NONE_U32,
+                    nil_hint: ASSIGN_NIL_MUST_NIL,
+                    writable_hint: 0,
+                    synthetic_copy: 0,
+                }],
+                term: Terminator::Stop,
+            }],
+        };
+        assert_eq!(
+            decode_package(&encode_package(&[bad_fn])).unwrap_err(),
+            SolveError::InvalidEnum("assign_slot_site_id", 0)
+        );
+    }
+
+    #[test]
+    fn gse2_paths_boxed_any_and_closure_effects() {
+        // 1. Path writability + OpKillPath.
+        let path_fn = FuncIR {
+            flags: 0,
+            slot_flags: vec![0, 0, 0],
+            tuples: vec![],
+            paths: vec![PathEntry {
+                root_slot: 0,
+                step_hash: 0xdead_beef,
+            }],
+            closure_effects: vec![],
+            blocks: vec![BlockIR {
+                phis: vec![],
+                ops: vec![
+                    OpIR::MarkWritable {
+                        site_id: 1,
+                        res_slot: 1,
+                        path_id: 0,
+                    },
+                    OpIR::UnhandledClose {
+                        site_id: 2,
+                        res_slot: 2,
+                        is_defer: false,
+                        path_id: 0,
+                        defer_scope_func_idx: NONE_U32,
+                        defer_scope_slot: NONE_U32,
+                    },
+                    OpIR::KillPath {
+                        site_id: 3,
+                        path_id: 0,
+                        root_slot: NONE_U32,
+                    },
+                    OpIR::UnhandledClose {
+                        site_id: 4,
+                        res_slot: 2,
+                        is_defer: false,
+                        path_id: 0,
+                        defer_scope_func_idx: NONE_U32,
+                        defer_scope_slot: NONE_U32,
+                    },
+                ],
+                term: Terminator::Stop,
+            }],
+        };
+        let res = solve_package(&[path_fn], &mut || true).expect("path solve");
+        assert_eq!(
+            res.findings,
+            vec![Finding {
+                func_idx: 0,
+                site_id: 2,
+                rule_code: RULE_ERR005,
+                sub_kind: SUB_ERR005_SYNC_CLOSE,
+            }]
+        );
+
+        // 2. Boxed-any concrete error interprocedural summary.
+        let helper = FuncIR {
+            flags: FUNC_RETURNS_BOXED_ERR_ANY,
+            slot_flags: vec![0],
+            tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
+            blocks: vec![BlockIR {
+                phis: vec![],
+                ops: vec![OpIR::AssignSlot {
+                    site_id: 1,
+                    dst_slot: 0,
+                    src_slot: NONE_U32,
+                    nil_hint: ASSIGN_NIL_MUST_NIL,
+                    writable_hint: 0,
+                    synthetic_copy: 0,
+                }],
+                term: Terminator::Return {
+                    site_id: 2,
+                    ret_slot: 0,
+                    flags: RET_BOXED_CONCRETE_ERR,
+                },
+            }],
+        };
+        let caller = FuncIR {
+            flags: FUNC_RETURNS_ERROR,
+            slot_flags: vec![0],
+            tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
+            blocks: vec![BlockIR {
+                phis: vec![],
+                ops: vec![
+                    OpIR::CallBoxedAny {
+                        site_id: 3,
+                        dst_slot: 0,
+                        callee_idx: 0,
+                    },
+                    OpIR::BoxConcreteErr {
+                        site_id: 4,
+                        ptr_slot: 0,
+                    },
+                ],
+                term: Terminator::Stop,
+            }],
+        };
+        let res2 = solve_package(&[helper, caller], &mut || true).expect("boxed any solve");
+        assert_eq!(res2.may_return_boxed_nil, vec![true, false]);
+        assert_eq!(
+            res2.findings,
+            vec![Finding {
+                func_idx: 1,
+                site_id: 4,
+                rule_code: RULE_ERR004,
+                sub_kind: SUB_ERR004_MAY_NIL,
+            }]
+        );
     }
 }

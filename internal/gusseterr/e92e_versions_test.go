@@ -25,15 +25,15 @@ func versionCond(t, f uint32) gusseterr.Terminator {
 }
 
 func versionReset(slot uint32) gusseterr.OpIR {
-	return gusseterr.OpIR{Kind: gusseterr.OpAssignSlot, SlotA: slot, SlotB: gusseterr.NoneU32, NilHint: gusseterr.AssignNilMayNil}
+	return gusseterr.OpIR{Kind: gusseterr.OpAssignSlot, SlotA: slot, SlotB: gusseterr.NoneU32, NilHint: gusseterr.AssignNilMayNil, SyntheticCopy: 1}
 }
 
 func versionWrite(slot uint32) gusseterr.OpIR {
-	return gusseterr.OpIR{Kind: gusseterr.OpMarkWritable, SlotA: slot}
+	return gusseterr.OpIR{Kind: gusseterr.OpMarkWritable, SlotA: slot, PathID: gusseterr.NoneU32}
 }
 
 func versionClose(site, slot uint32) gusseterr.OpIR {
-	return gusseterr.OpIR{Kind: gusseterr.OpUnhandledClose, SiteID: site, SlotA: slot}
+	return gusseterr.OpIR{Kind: gusseterr.OpUnhandledClose, SiteID: site, SlotA: slot, PathID: gusseterr.NoneU32, DeferScopeFuncIdx: gusseterr.NoneU32, DeferScopeSlot: gusseterr.NoneU32}
 }
 
 func TestE92eVersionShapesRunInBothEngines(t *testing.T) {

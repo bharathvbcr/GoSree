@@ -106,11 +106,13 @@ func TestDecodedBoundExactAndOneOver(t *testing.T) {
 // allocated), and under the real bound it is a truncation or limit error that allocates little.
 func TestHostileCountsAreRefusedBeforeTheyAllocate(t *testing.T) {
 	// One function with MaxOpsPerBlock ops claimed in its only block and none of them present.
-	f := []byte("GSE1")
+	f := []byte("GSE2")
 	f = binary.LittleEndian.AppendUint32(f, 1)
 	f = append(f, 0)
 	f = binary.LittleEndian.AppendUint32(f, 0) // slots
 	f = binary.LittleEndian.AppendUint32(f, 0) // tuples
+	f = binary.LittleEndian.AppendUint32(f, 0) // paths
+	f = binary.LittleEndian.AppendUint32(f, 0) // closure_effects
 	f = binary.LittleEndian.AppendUint32(f, 1) // blocks
 	f = append(f, TermStop)
 	f = binary.LittleEndian.AppendUint32(f, 0) // phis
@@ -165,8 +167,8 @@ func TestFuncWireSizeMatchesEncodedLength(t *testing.T) {
 			t.Fatalf("%s: frame is %d bytes, the sizes add up to %d", name, len(frame), want)
 		}
 	}
-	all := OpIR{}
-	for _, kind := range []uint8{OpUnhandledErr, OpBindTuple, OpBindErr, OpAssignSlot, OpCallConcretePtr, OpObserveErr, OpUseCompanion, OpShadowErr, OpBoxConcreteErr, OpMarkWritable, OpUnhandledClose} {
+	all := OpIR{SiteID: 1, PathID: NoneU32, DeferScopeFuncIdx: NoneU32, DeferScopeSlot: NoneU32}
+	for _, kind := range []uint8{OpUnhandledErr, OpBindTuple, OpBindErr, OpAssignSlot, OpCallConcretePtr, OpCallBoxedAny, OpObserveErr, OpUseCompanion, OpShadowErr, OpBoxConcreteErr, OpMarkWritable, OpKillPath, OpUnhandledClose} {
 		all.Kind = kind
 		all.Companions = []uint32{0, 0, 0}
 		fn := FuncIR{SlotFlags: []uint8{0}, Blocks: []BlockIR{{Ops: []OpIR{all}, Term: Terminator{Kind: TermStop}}}}
@@ -264,8 +266,8 @@ func TestOracleResponseCap(t *testing.T) {
 // byte count (the bound check itself is exact in each: TestDecodedBoundExactAndOneOver and
 // decoded_bound_exact_and_one_over).
 const (
-	modelGoldenCost  = 30389
-	modelGoldenFrame = 5785
+	modelGoldenCost  = 35173
+	modelGoldenFrame = 6586
 	modelGoldenSize  = 299
 )
 
@@ -294,13 +296,15 @@ func TestRefusalsNameTheirBoundAndSentinel(t *testing.T) {
 		bound uint64
 		kind  error
 	}{
-		"num_funcs":   {rawFrame(MaxFuncs + 1), MaxFuncs, ErrLimitExceeded},
-		"num_slots":   {rawFrame(1, []byte{0}, le32(MaxSlots+1, 0, 0)), MaxSlots, ErrLimitExceeded},
-		"num_tuples":  {rawFrame(1, []byte{0}, le32(0, MaxTuples+1, 0)), MaxTuples, ErrLimitExceeded},
-		"num_blocks":  {rawFrame(1, []byte{0}, le32(0, 0, MaxBlocks+1)), MaxBlocks, ErrLimitExceeded},
-		"num_phis":    {rawFrame(1, []byte{0}, le32(0, 0, 1), []byte{TermStop}, le32(MaxPhisPerBlock+1), make([]byte, 16)), MaxPhisPerBlock, ErrLimitExceeded},
-		"num_ops":     {rawFrame(1, []byte{0}, le32(0, 0, 1), []byte{TermStop}, le32(0, MaxOpsPerBlock+1), make([]byte, 16)), MaxOpsPerBlock, ErrLimitExceeded},
-		"state cells": {rawFrame(1, []byte{0}, le32(4096, 0, 2049)), MaxStateCells, ErrLimitExceeded},
+		"num_funcs":           {rawFrame(MaxFuncs + 1), MaxFuncs, ErrLimitExceeded},
+		"num_slots":           {rawFrame(1, []byte{0}, le32(MaxSlots+1, 0, 0, 0, 0)), MaxSlots, ErrLimitExceeded},
+		"num_tuples":          {rawFrame(1, []byte{0}, le32(0, MaxTuples+1, 0, 0, 0)), MaxTuples, ErrLimitExceeded},
+		"num_paths":           {rawFrame(1, []byte{0}, le32(0, 0, MaxPathsPerFunc+1, 0, 0)), MaxPathsPerFunc, ErrLimitExceeded},
+		"num_closure_effects": {rawFrame(1, []byte{0}, le32(0, 0, 0, MaxClosureEffectsPerFunc+1, 0)), MaxClosureEffectsPerFunc, ErrLimitExceeded},
+		"num_blocks":          {rawFrame(1, []byte{0}, le32(0, 0, 0, 0, MaxBlocks+1)), MaxBlocks, ErrLimitExceeded},
+		"num_phis":            {rawFrame(1, []byte{0}, le32(0, 0, 0, 0, 1), []byte{TermStop}, le32(MaxPhisPerBlock+1), make([]byte, 16)), MaxPhisPerBlock, ErrLimitExceeded},
+		"num_ops":             {rawFrame(1, []byte{0}, le32(0, 0, 0, 0, 1), []byte{TermStop}, le32(0, MaxOpsPerBlock+1), make([]byte, 16)), MaxOpsPerBlock, ErrLimitExceeded},
+		"state cells":         {rawFrame(1, []byte{0}, le32(4096, 0, 0, 0, 2049)), MaxStateCells, ErrLimitExceeded},
 	} {
 		_, err := decodePackage(c.frame, MaxDecodedBytes)
 		want := fmt.Sprintf("over the bound of %d", c.bound)

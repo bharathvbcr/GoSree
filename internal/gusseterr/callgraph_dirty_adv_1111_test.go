@@ -20,13 +20,23 @@ func naiveSolve(ctx context.Context, funcsIn []FuncIR) (PackageResult, error) {
 			return PackageResult{}, err
 		}
 	}
-	mayReturnNil := make([]bool, len(funcs))
+	n := len(funcs)
+	mayReturnNil := make([]bool, n)
+	mayReturnBoxedNil := make([]bool, n)
 	for i, fn := range funcs {
 		if fn.Flags&FuncExternalMayNil != 0 {
 			mayReturnNil[i] = true
 		} else if fn.Flags&FuncReturnsConcreteErrPtr != 0 && len(fn.Blocks) == 0 {
 			mayReturnNil[i] = true
 		}
+	}
+	summaries := &phase1Summaries{
+		mayReturnNil:      mayReturnNil,
+		mayReturnBoxedNil: mayReturnBoxedNil,
+		exitSlots:         make([][]uint32, n),
+		exitVals:          make([][]bool, n),
+		blockKeys:         make([][]blockSlotKey, n),
+		blockVals:         make([][]bool, n),
 	}
 	for {
 		anyChanged := false
@@ -39,7 +49,7 @@ func naiveSolve(ctx context.Context, funcsIn []FuncIR) (PackageResult, error) {
 				anyChanged = true
 				continue
 			}
-			fnMayNil, _, err := solveFuncOracle(ctx, uint32(idx), &funcs[idx], mayReturnNil, false)
+			fnMayNil, _, _, _, err := solveFuncOracle(ctx, uint32(idx), &funcs[idx], summaries, false)
 			if err != nil {
 				return PackageResult{}, err
 			}
@@ -57,7 +67,7 @@ func naiveSolve(ctx context.Context, funcsIn []FuncIR) (PackageResult, error) {
 		if len(funcs[idx].Blocks) == 0 {
 			continue
 		}
-		_, fds, err := solveFuncOracle(ctx, uint32(idx), &funcs[idx], mayReturnNil, true)
+		_, _, _, fds, err := solveFuncOracle(ctx, uint32(idx), &funcs[idx], summaries, true)
 		if err != nil {
 			return PackageResult{}, err
 		}
@@ -76,7 +86,7 @@ func naiveSolve(ctx context.Context, funcsIn []FuncIR) (PackageResult, error) {
 		return cmp.Compare(a.SubKind, b.SubKind)
 	})
 	findings = slices.Compact(findings)
-	return PackageResult{MayReturnNil: mayReturnNil, Findings: findings}, nil
+	return PackageResult{MayReturnNil: mayReturnNil, MayReturnBoxedNil: mayReturnBoxedNil, Findings: findings}, nil
 }
 
 // advCallGraph builds a random package whose functions call each other (self, mutual, cycles,

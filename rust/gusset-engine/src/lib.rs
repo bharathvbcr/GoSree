@@ -71,6 +71,6 @@ mod tests {
     fn solve_roundtrip_from_umbrella() {
         let frame = gosree_errsolve::encode_package(&[]);
         let resp = gosree_errsolve::solve_frame(&frame, || true).expect("empty solve");
-        assert_eq!(&resp[0..4], b"GSR1");
+        assert_eq!(&resp[0..4], b"GSR2");
     }
 }

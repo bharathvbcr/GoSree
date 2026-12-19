@@ -38,6 +38,8 @@ fn decoder_rejects_function_over_the_state_cell_budget() {
         flags: 0,
         slot_flags: vec![0; 4_096],
         tuples: vec![],
+        paths: vec![],
+        closure_effects: vec![],
         blocks: (0..n_blocks)
             .map(|_| block(vec![], Terminator::Stop))
             .collect(),
@@ -57,6 +59,8 @@ fn decoder_rejects_function_over_the_state_cell_budget() {
         flags: 0,
         slot_flags: vec![0; 4_096],
         tuples: vec![],
+        paths: vec![],
+        closure_effects: vec![],
         blocks: (0..2_048)
             .map(|_| block(vec![], Terminator::Stop))
             .collect(),
@@ -76,6 +80,8 @@ fn call_chain(n: usize) -> Vec<FuncIR> {
                 flags: FUNC_RETURNS_CONCRETE_ERR_PTR | FUNC_EXTERNAL_MAY_NIL,
                 slot_flags: vec![],
                 tuples: vec![],
+                paths: vec![],
+                closure_effects: vec![],
                 blocks: vec![],
             });
         } else {
@@ -83,6 +89,8 @@ fn call_chain(n: usize) -> Vec<FuncIR> {
                 flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
                 slot_flags: vec![0],
                 tuples: vec![],
+                paths: vec![],
+                closure_effects: vec![],
                 blocks: vec![block(
                     vec![OpIR::CallConcretePtr {
                         site_id: 1,
@@ -107,6 +115,8 @@ fn call_cycle(n: usize) -> Vec<FuncIR> {
         flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
         slot_flags: vec![0],
         tuples: vec![],
+        paths: vec![],
+        closure_effects: vec![],
         blocks: vec![block(
             vec![OpIR::CallConcretePtr {
                 site_id: 1,
@@ -257,6 +267,8 @@ fn two_branch_tuple(with_check: bool) -> FuncIR {
         flags: 0,
         slot_flags,
         tuples,
+        paths: vec![],
+        closure_effects: vec![],
         blocks,
     }
 }
@@ -301,6 +313,7 @@ fn loop_phi_over_error_value_requeues_the_header_when_the_back_edge_changes() {
                 src_slot: NONE_U32,
                 nil_hint: ASSIGN_NIL_NON_NIL,
                 writable_hint: 0,
+                synthetic_copy: 0,
             }],
             Terminator::Jump { target: 1 },
         ),
@@ -325,12 +338,16 @@ fn loop_phi_over_error_value_requeues_the_header_when_the_back_edge_changes() {
         flags: FUNC_RETURNS_CONCRETE_ERR_PTR | FUNC_EXTERNAL_MAY_NIL,
         slot_flags: vec![],
         tuples: vec![],
+        paths: vec![],
+        closure_effects: vec![],
         blocks: vec![],
     };
     let f = FuncIR {
         flags: FUNC_RETURNS_ERROR,
         slot_flags,
         tuples: vec![],
+        paths: vec![],
+        closure_effects: vec![],
         blocks,
     };
     let res = solve(&[f, lookup]);
@@ -408,6 +425,8 @@ fn scattered_two_chain_package(n: usize) -> (Vec<FuncIR>, Vec<bool>) {
                 flags: FUNC_RETURNS_CONCRETE_ERR_PTR | FUNC_EXTERNAL_MAY_NIL,
                 slot_flags: vec![],
                 tuples: vec![],
+                paths: vec![],
+                closure_effects: vec![],
                 blocks: vec![],
             }
         } else if k == chain_end {
@@ -415,6 +434,8 @@ fn scattered_two_chain_package(n: usize) -> (Vec<FuncIR>, Vec<bool>) {
                 flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
                 slot_flags: vec![0],
                 tuples: vec![],
+                paths: vec![],
+                closure_effects: vec![],
                 blocks: vec![block(
                     vec![OpIR::AssignSlot {
                         site_id: 1,
@@ -422,6 +443,7 @@ fn scattered_two_chain_package(n: usize) -> (Vec<FuncIR>, Vec<bool>) {
                         src_slot: NONE_U32,
                         nil_hint: ASSIGN_NIL_NON_NIL,
                         writable_hint: 0,
+                        synthetic_copy: 0,
                     }],
                     ret(2, 0),
                 )],
@@ -431,6 +453,8 @@ fn scattered_two_chain_package(n: usize) -> (Vec<FuncIR>, Vec<bool>) {
                 flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
                 slot_flags: vec![0],
                 tuples: vec![],
+                paths: vec![],
+                closure_effects: vec![],
                 blocks: vec![block(
                     vec![
                         OpIR::CallConcretePtr {
@@ -467,7 +491,7 @@ fn package_over_the_old_function_limit_solves_with_cross_function_errors() {
     let (funcs, in_a) = scattered_two_chain_package(n);
     let frame = encode_package(&funcs);
     let resp = solve_frame(&frame, || true).expect("a 20,480-function package solves");
-    assert_eq!(&resp[0..4], b"GSR1");
+    assert_eq!(&resp[0..4], b"GSR2");
     let res = solve(&funcs);
     assert_eq!(
         res.may_return_nil, in_a,
@@ -498,6 +522,8 @@ fn function_count_limit_is_exact() {
         flags: 0,
         slot_flags: vec![],
         tuples: vec![],
+        paths: vec![],
+        closure_effects: vec![],
         blocks: vec![],
     };
     let at = vec![leaf.clone(); MAX_FUNCS];
