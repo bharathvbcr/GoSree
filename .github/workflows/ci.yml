@@ -90,6 +90,7 @@ jobs:
         run: |
           set -euo pipefail
           go vet ./...
+          go run github.com/bharathvbcr/gusset/tools/gussetvet internal/gusseterr
           go test -timeout 30m -count=1 ./...
 
       - name: Install pinned Lean 4 kernel and lean4checker
