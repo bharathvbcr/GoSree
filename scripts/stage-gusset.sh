@@ -134,9 +134,17 @@ find_nm() {
   exit 1
 }
 
+safe_path() {
+  case "$1" in
+    -*) printf './%s\n' "$1" ;;
+    *)  printf '%s\n' "$1" ;;
+  esac
+}
+
 extract_defined_globals() {
-  local nm_tool="$1" archive="$2" out_file="$3" raw_file="$4"
-  if ! "$nm_tool" -g -P -- "$archive" >"$raw_file"; then
+  local nm_tool="$1" archive="$2" out_file="$3" raw_file="$4" safe_archive
+  safe_archive="$(safe_path "$archive")"
+  if ! "$nm_tool" -g -P "$safe_archive" >"$raw_file"; then
     echo "stage-gusset.sh: $nm_tool failed inspecting $archive" >&2
     return 1
   fi
@@ -162,17 +170,18 @@ extract_defined_globals() {
 
 verify_stripped() {
   local src="$1" stripped="$2" work_dir="$3"
-  local inspector kind tool nm_tool sec_out bad_secs src_raw tmp_raw src_syms tmp_syms
+  local inspector kind tool nm_tool sec_out bad_secs src_raw tmp_raw src_syms tmp_syms safe_stripped
 
   inspector="$(find_section_inspector)"
   kind="${inspector%%:*}"
   tool="${inspector#*:}"
   nm_tool="$(find_nm)"
+  safe_stripped="$(safe_path "$stripped")"
 
   sec_out="$work_dir/sections.txt"
   case "$kind" in
     readelf)
-      if ! "$tool" -S -W -- "$stripped" >"$sec_out"; then
+      if ! "$tool" -S -W "$safe_stripped" >"$sec_out"; then
         echo "stage-gusset.sh: $tool failed inspecting $stripped" >&2
         return 1
       fi
@@ -189,7 +198,7 @@ verify_stripped() {
       ' "$sec_out")"
       ;;
     llvm-readobj)
-      if ! "$tool" --sections -- "$stripped" >"$sec_out"; then
+      if ! "$tool" --sections "$safe_stripped" >"$sec_out"; then
         echo "stage-gusset.sh: $tool failed inspecting $stripped" >&2
         return 1
       fi
@@ -209,7 +218,7 @@ verify_stripped() {
       ' "$sec_out")"
       ;;
     otool)
-      if ! "$tool" -l -- "$stripped" >"$sec_out"; then
+      if ! "$tool" -l "$safe_stripped" >"$sec_out"; then
         echo "stage-gusset.sh: $tool failed inspecting $stripped" >&2
         return 1
       fi
@@ -252,10 +261,7 @@ verify_stripped() {
 TOOL="$(find_objcopy)"
 mkdir -p -- "$DST_DIR"
 
-MKTEMP_DIR="$DST_DIR"
-case "$MKTEMP_DIR" in
-  -*) MKTEMP_DIR="./$MKTEMP_DIR" ;;
-esac
+MKTEMP_DIR="$(safe_path "$DST_DIR")"
 TMP="$(mktemp "$MKTEMP_DIR/.libgusset.a.XXXXXX")"
 VERIFY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/stage-gusset-verify.XXXXXX")"
 cleanup() {
