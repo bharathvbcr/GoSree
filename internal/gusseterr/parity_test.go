@@ -37,8 +37,9 @@ func TestMalformedFramesFailClosedWithoutPoisoning(t *testing.T) {
 		nil,
 		{},
 		[]byte("BAD!"),
-		[]byte("GSE1\xff\xff\xff\x7f"),
-		[]byte("GSE1\x00\x00\x00\x00trailing"),
+		[]byte("GSE1\x00\x00\x00\x00"),
+		[]byte("GSE2\xff\xff\xff\x7f"),
+		[]byte("GSE2\x00\x00\x00\x00trailing"),
 	}
 	for i, bf := range badFrames {
 		if _, err := gusseterr.SolveFrame(ctx, bf); err == nil {
@@ -187,6 +188,21 @@ func buildRandomPackage(rng *rand.Rand, nFuncs, maxBlocks int) []gusseterr.FuncI
 		if rng.IntN(6) == 0 {
 			flags |= gusseterr.FuncExternalMayNil
 		}
+		if rng.IntN(3) == 0 {
+			flags |= gusseterr.FuncReturnsBoxedErrAny
+		}
+		if rng.IntN(6) == 0 {
+			flags |= gusseterr.FuncExternalBoxedMayNil
+		}
+
+		nPaths := rng.IntN(4)
+		paths := make([]gusseterr.PathEntry, nPaths)
+		for pi := range nPaths {
+			paths[pi] = gusseterr.PathEntry{
+				RootSlot: uint32(rng.IntN(nSlots)),
+				StepHash: rng.Uint64(),
+			}
+		}
 
 		nTuples := 1 + rng.IntN(4)
 		tuples := make([]gusseterr.TupleMeta, nTuples)
@@ -234,7 +250,7 @@ func buildRandomPackage(rng *rand.Rand, nFuncs, maxBlocks int) []gusseterr.FuncI
 				siteSeq++
 				sA := uint32(rng.IntN(nSlots))
 				sB := uint32(rng.IntN(nSlots))
-				switch rng.IntN(11) {
+				switch rng.IntN(13) {
 				case 0:
 					ops = append(ops, gusseterr.OpIR{Kind: gusseterr.OpUnhandledErr, SiteID: siteSeq})
 				case 1:
@@ -255,13 +271,19 @@ func buildRandomPackage(rng *rand.Rand, nFuncs, maxBlocks int) []gusseterr.FuncI
 					if rng.IntN(3) == 0 {
 						src = gusseterr.NoneU32
 					}
+					syn := uint8(rng.IntN(2))
+					sid := siteSeq
+					if syn == 1 && rng.IntN(2) == 0 {
+						sid = 0
+					}
 					ops = append(ops, gusseterr.OpIR{
-						Kind:         gusseterr.OpAssignSlot,
-						SiteID:       siteSeq,
-						SlotA:        sA,
-						SlotB:        src,
-						NilHint:      uint8(rng.IntN(4)),
-						WritableHint: uint8(rng.IntN(2)),
+						Kind:          gusseterr.OpAssignSlot,
+						SiteID:        sid,
+						SlotA:         sA,
+						SlotB:         src,
+						NilHint:       uint8(rng.IntN(4)),
+						WritableHint:  uint8(rng.IntN(2)),
+						SyntheticCopy: syn,
 					})
 				case 4:
 					callee := uint32(rng.IntN(nFuncs))
@@ -280,13 +302,49 @@ func buildRandomPackage(rng *rand.Rand, nFuncs, maxBlocks int) []gusseterr.FuncI
 				case 8:
 					ops = append(ops, gusseterr.OpIR{Kind: gusseterr.OpBoxConcreteErr, SiteID: siteSeq, SlotA: sA})
 				case 9:
-					ops = append(ops, gusseterr.OpIR{Kind: gusseterr.OpMarkWritable, SiteID: siteSeq, SlotA: sA})
+					pid := gusseterr.NoneU32
+					if nPaths > 0 && rng.IntN(2) == 0 {
+						pid = uint32(rng.IntN(nPaths))
+					}
+					ops = append(ops, gusseterr.OpIR{Kind: gusseterr.OpMarkWritable, SiteID: siteSeq, SlotA: sA, PathID: pid})
 				case 10:
+					pid := gusseterr.NoneU32
+					if nPaths > 0 && rng.IntN(2) == 0 {
+						pid = uint32(rng.IntN(nPaths))
+					}
 					ops = append(ops, gusseterr.OpIR{
-						Kind:    gusseterr.OpUnhandledClose,
-						SiteID:  siteSeq,
-						SlotA:   sA,
-						IsDefer: rng.IntN(2) == 0,
+						Kind:              gusseterr.OpUnhandledClose,
+						SiteID:            siteSeq,
+						SlotA:             sA,
+						IsDefer:           rng.IntN(2) == 0,
+						PathID:            pid,
+						DeferScopeFuncIdx: gusseterr.NoneU32,
+						DeferScopeSlot:    gusseterr.NoneU32,
+					})
+				case 11:
+					callee := uint32(rng.IntN(nFuncs))
+					ops = append(ops, gusseterr.OpIR{
+						Kind:   gusseterr.OpCallBoxedAny,
+						SiteID: siteSeq,
+						SlotA:  sA,
+						SlotB:  callee,
+					})
+				case 12:
+					pid := gusseterr.NoneU32
+					rs := gusseterr.NoneU32
+					switch rng.IntN(3) {
+					case 0:
+						if nPaths > 0 {
+							pid = uint32(rng.IntN(nPaths))
+						}
+					case 1:
+						rs = sA
+					}
+					ops = append(ops, gusseterr.OpIR{
+						Kind:   gusseterr.OpKillPath,
+						SiteID: siteSeq,
+						SlotA:  pid,
+						SlotB:  rs,
 					})
 				}
 			}
@@ -300,6 +358,9 @@ func buildRandomPackage(rng *rand.Rand, nFuncs, maxBlocks int) []gusseterr.FuncI
 				}
 				if rng.IntN(3) == 0 {
 					rf |= gusseterr.RetConcreteLiteralNil
+				}
+				if rng.IntN(3) == 0 {
+					rf |= gusseterr.RetBoxedConcreteErr
 				}
 				retSlot := uint32(rng.IntN(nSlots))
 				if rng.IntN(4) == 0 {
@@ -350,6 +411,7 @@ func buildRandomPackage(rng *rand.Rand, nFuncs, maxBlocks int) []gusseterr.FuncI
 			Flags:     flags,
 			SlotFlags: slotFlags,
 			Tuples:    tuples,
+			Paths:     paths,
 			Blocks:    blocks,
 		}
 	}

@@ -71,6 +71,14 @@ func oldPhase1(ctx context.Context, funcsIn []FuncIR, maxIters int) oldPhase1Res
 	var next u32MinHeap
 	r := oldPhase1Result{mayNil: may}
 	converged := false
+	summaries := &phase1Summaries{
+		mayReturnNil:      may,
+		mayReturnBoxedNil: make([]bool, n),
+		exitSlots:         make([][]uint32, n),
+		exitVals:          make([][]bool, n),
+		blockKeys:         make([][]blockSlotKey, n),
+		blockVals:         make([][]bool, n),
+	}
 	for range maxIters {
 		r.sweeps++
 		any := false
@@ -85,7 +93,7 @@ func oldPhase1(ctx context.Context, funcsIn []FuncIR, maxIters int) oldPhase1Res
 				any = true
 				continue
 			}
-			f, _, err := solveFuncOracle(ctx, idx, &funcs[idx], may, false)
+			f, _, _, _, err := solveFuncOracle(ctx, idx, &funcs[idx], summaries, false)
 			if err != nil {
 				r.err = err
 				return r
@@ -595,7 +603,7 @@ func TestAdv5e61RefusalErrorShape(t *testing.T) {
 // ---------------------------------------------------------------------------------------------
 
 func rawFrame(nFuncs uint32, body ...[]byte) []byte {
-	f := append([]byte("GSE1"), binary.LittleEndian.AppendUint32(nil, nFuncs)...)
+	f := append([]byte("GSE2"), binary.LittleEndian.AppendUint32(nil, nFuncs)...)
 	for _, b := range body {
 		f = append(f, b...)
 	}
@@ -615,12 +623,12 @@ func le32(vs ...uint32) []byte {
 // truncated, never accepted, never allocates near the claim.
 func TestAdv5e61HostileClaimsAtEveryBound(t *testing.T) {
 	frames := map[string][]byte{
-		"max ops":        rawFrame(1, []byte{0}, le32(0, 0, 1), []byte{TermStop}, le32(0), le32(MaxOpsPerBlock)),
-		"max phis":       rawFrame(1, []byte{0}, le32(1, 0, 1), []byte{TermStop}, le32(MaxPhisPerBlock)),
-		"max slots":      rawFrame(1, []byte{0}, le32(MaxSlots, 0, 0)),
-		"max tuples":     rawFrame(1, []byte{0}, le32(0, MaxTuples, 0)),
-		"max blocks":     rawFrame(1, []byte{0}, le32(0, 0, MaxBlocks)),
-		"max funcs":      rawFrame(MaxFuncs, []byte{0}, le32(0, 0, 0)),
+		"max ops":        rawFrame(1, []byte{0}, le32(0, 0, 0, 0, 1), []byte{TermStop}, le32(0), le32(MaxOpsPerBlock)),
+		"max phis":       rawFrame(1, []byte{0}, le32(1, 0, 0, 0, 1), []byte{TermStop}, le32(MaxPhisPerBlock)),
+		"max slots":      rawFrame(1, []byte{0}, le32(MaxSlots, 0, 0, 0, 0)),
+		"max tuples":     rawFrame(1, []byte{0}, le32(0, MaxTuples, 0, 0, 0)),
+		"max blocks":     rawFrame(1, []byte{0}, le32(0, 0, 0, 0, MaxBlocks)),
+		"max funcs":      rawFrame(MaxFuncs, []byte{0}, le32(0, 0, 0, 0, 0)),
 		"over max funcs": rawFrame(MaxFuncs + 1),
 	}
 	var before, after runtime.MemStats
@@ -696,8 +704,8 @@ func TestAdv5e61ModelPassesBoundWhileFrameIsSmall(t *testing.T) {
 		cost := decodedBytesOf([]FuncIR{fn})
 		ratio := float64(cost) / float64(len(frame))
 		t.Logf("%s: frame %d bytes, model %d decoded bytes (%.2fx)", name, len(frame), cost, ratio)
-		if ratio > 11.25 {
-			t.Errorf("%s: decoded/frame ratio %.2f exceeds the documented worst case of 11.2", name, ratio)
+		if ratio > 12.85 {
+			t.Errorf("%s: decoded/frame ratio %.2f exceeds the documented worst case of 12.8", name, ratio)
 		}
 		if _, err := decodePackage(frame, cost); err != nil {
 			t.Errorf("%s at the bound: %v", name, err)

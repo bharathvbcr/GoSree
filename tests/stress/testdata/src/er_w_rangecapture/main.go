@@ -37,7 +37,7 @@ func writtenInBody(w io.WriteCloser) {
 // The write is after the loop but runs before the deferred close.
 func writtenAfterLoop(w io.WriteCloser) {
 	for range seq(2) {
-		defer w.Close() // MISS(ERR005): the body's deferred close is resolved at the yield function's return, which does not see the write after the loop
+		defer w.Close() // HIT(ERR005): GSE2 DeferScopeFuncIdx resolves yield-body defer at enclosing function exit
 	}
 	_, _ = w.Write(nil)
 }

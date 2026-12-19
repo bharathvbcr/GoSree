@@ -55,6 +55,14 @@ func sigReturnsConcreteErrPtr(sig *types.Signature) bool {
 	return isConcreteErrPtr(sig.Results().At(0).Type())
 }
 
+func sigReturnsNonErrorInterface(sig *types.Signature) bool {
+	if sig == nil || sig.Results() == nil || sig.Results().Len() != 1 {
+		return false
+	}
+	t := sig.Results().At(0).Type()
+	return types.IsInterface(t) && !implementsError(t)
+}
+
 type unhandledCallAST struct {
 	pos  token.Pos
 	desc string

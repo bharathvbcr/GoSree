@@ -43,16 +43,26 @@ type FuncFact struct {
 	// pointer type *T implementing error has any reachable return path that can
 	// yield nil.
 	MayReturnNilConcrete bool
+	// MayReturnBoxedNilConcrete reports whether a function whose result is a
+	// non-error interface (such as any) has any reachable return path that boxes
+	// a concrete pointer type *T implementing error that may be nil.
+	MayReturnBoxedNilConcrete bool
 }
 
 // AFact marks FuncFact as a go/analysis fact.
 func (*FuncFact) AFact() {}
 
 func (f *FuncFact) String() string {
-	if f.MayReturnNilConcrete {
+	switch {
+	case f.MayReturnNilConcrete && f.MayReturnBoxedNilConcrete:
+		return "may_return_nil_concrete_err,may_return_boxed_nil_concrete_err"
+	case f.MayReturnNilConcrete:
 		return "may_return_nil_concrete_err"
+	case f.MayReturnBoxedNilConcrete:
+		return "may_return_boxed_nil_concrete_err"
+	default:
+		return "non_nil_concrete_err"
 	}
-	return "non_nil_concrete_err"
 }
 
 // Summary reports per-package solver counts for harnesses and tests.
@@ -125,14 +135,30 @@ func run(pass *analysis.Pass) (any, error) {
 		return nil, fmt.Errorf("safeerr solver failed on package %s: %w", pass.Pkg.Path(), err)
 	}
 
-	// Export cross-package FuncFacts for exported concrete-error-pointer functions so
-	// downstream packages distinguish proven-non-nil from may-return-nil and from
-	// unanalyzed external stubs.
+	// Export cross-package FuncFacts for exported concrete-error-pointer functions and
+	// non-error-interface (e.g. `any`) functions that may return a boxed nil concrete error.
 	for idx, fn := range funcs {
-		if idx < len(res.MayReturnNil) && fn.Synthetic == "" && sigReturnsConcreteErrPtr(fn.Signature) {
-			if obj := fn.Object(); obj != nil && obj.Pkg() == pass.Pkg && obj.Exported() {
-				pass.ExportObjectFact(obj, &FuncFact{MayReturnNilConcrete: res.MayReturnNil[idx]})
-			}
+		if fn.Synthetic != "" {
+			continue
+		}
+		retConcrete := sigReturnsConcreteErrPtr(fn.Signature)
+		retAny := sigReturnsNonErrorInterface(fn.Signature)
+		if !retConcrete && !retAny {
+			continue
+		}
+		obj := fn.Object()
+		if obj == nil || obj.Pkg() != pass.Pkg || !obj.Exported() {
+			continue
+		}
+		fact := &FuncFact{}
+		if retConcrete && idx < len(res.MayReturnNil) {
+			fact.MayReturnNilConcrete = res.MayReturnNil[idx]
+		}
+		if retAny && idx < len(res.MayReturnBoxedNil) {
+			fact.MayReturnBoxedNilConcrete = res.MayReturnBoxedNil[idx]
+		}
+		if retConcrete || fact.MayReturnBoxedNilConcrete {
+			pass.ExportObjectFact(obj, fact)
 		}
 	}
 

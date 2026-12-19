@@ -29,7 +29,7 @@ func mulSat(a, b uint64) uint64 {
 	return lo
 }
 
-// DecodePackage decodes and validates a GSE1 binary request frame (matching
+// DecodePackage decodes and validates a GSE2 binary request frame (matching
 // gosree_errsolve::decode_package).
 func DecodePackage(frame []byte) ([]FuncIR, error) {
 	return decodePackage(frame, MaxDecodedBytes)
@@ -60,15 +60,15 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 		return nil, limitErr("frame_bytes")
 	}
 	if len(frame) < 8 {
-		return nil, errors.New("truncated GSE1 frame")
+		return nil, errors.New("truncated GSE2 frame")
 	}
 	if !bytes.Equal(frame[:4], reqMagic[:]) {
-		return nil, errors.New("invalid GSE1 frame magic")
+		return nil, errors.New("invalid GSE2 frame magic")
 	}
 	pos := 4
 	readU8 := func() (uint8, error) {
 		if pos+1 > len(frame) {
-			return 0, errors.New("truncated GSE1 frame")
+			return 0, errors.New("truncated GSE2 frame")
 		}
 		v := frame[pos]
 		pos++
@@ -76,7 +76,7 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 	}
 	readU16 := func() (uint16, error) {
 		if pos+2 > len(frame) {
-			return 0, errors.New("truncated GSE1 frame")
+			return 0, errors.New("truncated GSE2 frame")
 		}
 		v := binary.LittleEndian.Uint16(frame[pos : pos+2])
 		pos += 2
@@ -84,10 +84,18 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 	}
 	readU32 := func() (uint32, error) {
 		if pos+4 > len(frame) {
-			return 0, errors.New("truncated GSE1 frame")
+			return 0, errors.New("truncated GSE2 frame")
 		}
 		v := binary.LittleEndian.Uint32(frame[pos : pos+4])
 		pos += 4
+		return v, nil
+	}
+	readU64 := func() (uint64, error) {
+		if pos+8 > len(frame) {
+			return 0, errors.New("truncated GSE2 frame")
+		}
+		v := binary.LittleEndian.Uint64(frame[pos : pos+8])
+		pos += 8
 		return v, nil
 	}
 
@@ -104,7 +112,7 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 	// count the remaining bytes cannot back is refused before anything is allocated.
 	need := func(count int, unit int) error {
 		if len(frame)-pos < count*unit {
-			return errors.New("truncated GSE1 frame")
+			return errors.New("truncated GSE2 frame")
 		}
 		return nil
 	}
@@ -128,6 +136,15 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 		}
 		return nil
 	}
+	checkPath := func(pid, nPaths uint32, allowNone bool) error {
+		if allowNone && pid == NoneU32 {
+			return nil
+		}
+		if pid >= nPaths {
+			return fmt.Errorf("path index %d out of bounds (len %d)", pid, nPaths)
+		}
+		return nil
+	}
 
 	for range numFuncs {
 		flags, err := readU8()
@@ -148,6 +165,20 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 		if numTuples > MaxTuples {
 			return nil, limitErr("num_tuples")
 		}
+		numPaths, err := readU32()
+		if err != nil {
+			return nil, err
+		}
+		if numPaths > MaxPathsPerFunc {
+			return nil, limitErr("num_paths")
+		}
+		numClosureEffects, err := readU32()
+		if err != nil {
+			return nil, err
+		}
+		if numClosureEffects > MaxClosureEffectsPerFunc {
+			return nil, limitErr("num_closure_effects")
+		}
 		numBlocks, err := readU32()
 		if err != nil {
 			return nil, err
@@ -155,17 +186,23 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 		if numBlocks > MaxBlocks {
 			return nil, limitErr("num_blocks")
 		}
-		if err := checkStateCells(uint64(numBlocks), uint64(numSlots)); err != nil {
+		if err := checkStateCells(uint64(numBlocks), uint64(numSlots), uint64(numPaths)); err != nil {
 			return nil, err
 		}
-		for _, c := range [][2]uint64{{1, DecodedFuncBytes}, {uint64(numSlots), 1}, {uint64(numTuples), DecodedTupleBytes}} {
+		for _, c := range [][2]uint64{
+			{1, DecodedFuncBytes},
+			{uint64(numSlots), 1},
+			{uint64(numTuples), DecodedTupleBytes},
+			{uint64(numPaths), DecodedPathBytes},
+			{uint64(numClosureEffects), DecodedClosureEffectBytes},
+		} {
 			if err := budget.charge(c[0], c[1]); err != nil {
 				return nil, err
 			}
 		}
 
 		if pos+int(numSlots) > len(frame) {
-			return nil, errors.New("truncated GSE1 frame")
+			return nil, errors.New("truncated GSE2 frame")
 		}
 		slotFlags := append([]uint8(nil), frame[pos:pos+int(numSlots)]...)
 		pos += int(numSlots)
@@ -191,6 +228,78 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 				return nil, err
 			}
 			tuples = append(tuples, TupleMeta{ErrSlot: errSlot, CallSiteID: callSite, Flags: tf})
+		}
+
+		if err := need(int(numPaths), pathWireBytes); err != nil {
+			return nil, err
+		}
+		paths := make([]PathEntry, 0, int(numPaths))
+		for range int(numPaths) {
+			rootSlot, err := readU32()
+			if err != nil {
+				return nil, err
+			}
+			if err := checkSlot(rootSlot, numSlots, false); err != nil {
+				return nil, err
+			}
+			stepHash, err := readU64()
+			if err != nil {
+				return nil, err
+			}
+			paths = append(paths, PathEntry{RootSlot: rootSlot, StepHash: stepHash})
+		}
+
+		if err := need(int(numClosureEffects), closureEffectWireBytes); err != nil {
+			return nil, err
+		}
+		closureEffects := make([]ClosureEffectEdge, 0, int(numClosureEffects))
+		for range int(numClosureEffects) {
+			kind, err := readU8()
+			if err != nil {
+				return nil, err
+			}
+			if kind < ClosureEffectWriteOut || kind > ClosureEffectCaptureIn {
+				return nil, fmt.Errorf("invalid closure_effect_kind tag: %d", kind)
+			}
+			targetFunc, err := readU32()
+			if err != nil {
+				return nil, err
+			}
+			if targetFunc >= numFuncsU32 {
+				return nil, fmt.Errorf("closure_target_func index %d out of bounds (len %d)", targetFunc, numFuncsU32)
+			}
+			localSlot, err := readU32()
+			if err != nil {
+				return nil, err
+			}
+			if err := checkSlot(localSlot, numSlots, false); err != nil {
+				return nil, err
+			}
+			remoteSlot, err := readU32()
+			if err != nil {
+				return nil, err
+			}
+			siteID, err := readU32()
+			if err != nil {
+				return nil, err
+			}
+			blockIdx, err := readU32()
+			if err != nil {
+				return nil, err
+			}
+			if kind != ClosureEffectCaptureIn && numBlocks > 0 {
+				if err := checkBlock(blockIdx, numBlocks); err != nil {
+					return nil, err
+				}
+			}
+			closureEffects = append(closureEffects, ClosureEffectEdge{
+				Kind:       kind,
+				TargetFunc: targetFunc,
+				LocalSlot:  localSlot,
+				RemoteSlot: remoteSlot,
+				SiteID:     siteID,
+				BlockIdx:   blockIdx,
+			})
 		}
 
 		if err := need(int(numBlocks), minBlockWireBytes); err != nil {
@@ -398,7 +507,7 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 					op.TupleID = tid
 					op.SlotA = es
 					op.Companions = comps
-				case OpBindErr, OpObserveErr, OpUseCompanion, OpBoxConcreteErr, OpMarkWritable:
+				case OpBindErr, OpObserveErr, OpUseCompanion, OpBoxConcreteErr:
 					s, err := readU32()
 					if err != nil {
 						return nil, err
@@ -407,6 +516,23 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 						return nil, err
 					}
 					op.SlotA = s
+				case OpMarkWritable:
+					s, err := readU32()
+					if err != nil {
+						return nil, err
+					}
+					if err := checkSlot(s, numSlots, false); err != nil {
+						return nil, err
+					}
+					pid, err := readU32()
+					if err != nil {
+						return nil, err
+					}
+					if err := checkPath(pid, numPaths, true); err != nil {
+						return nil, err
+					}
+					op.SlotA = s
+					op.PathID = pid
 				case OpAssignSlot:
 					dst, err := readU32()
 					if err != nil {
@@ -436,11 +562,22 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 					if wh > 1 {
 						return nil, fmt.Errorf("invalid writable_hint tag: %d", wh)
 					}
+					sc, err := readU8()
+					if err != nil {
+						return nil, err
+					}
+					if sc > 1 {
+						return nil, fmt.Errorf("invalid synthetic_copy tag: %d", sc)
+					}
+					if sc == 0 && sid == 0 {
+						return nil, fmt.Errorf("invalid assign_slot_site_id tag: %d", 0)
+					}
 					op.SlotA = dst
 					op.SlotB = src
 					op.NilHint = nh
 					op.WritableHint = wh
-				case OpCallConcretePtr:
+					op.SyntheticCopy = sc
+				case OpCallConcretePtr, OpCallBoxedAny:
 					dst, err := readU32()
 					if err != nil {
 						return nil, err
@@ -453,10 +590,27 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 						return nil, err
 					}
 					if callee >= numFuncsU32 {
-						return nil, fmt.Errorf("callee_func index %d out of bounds", callee)
+						return nil, fmt.Errorf("callee_func index %d out of bounds (len %d)", callee, numFuncsU32)
 					}
 					op.SlotA = dst
 					op.SlotB = callee
+				case OpKillPath:
+					pid, err := readU32()
+					if err != nil {
+						return nil, err
+					}
+					if err := checkPath(pid, numPaths, true); err != nil {
+						return nil, err
+					}
+					rs, err := readU32()
+					if err != nil {
+						return nil, err
+					}
+					if err := checkSlot(rs, numSlots, true); err != nil {
+						return nil, err
+					}
+					op.SlotA = pid
+					op.SlotB = rs
 				case OpShadowErr:
 					inS, err := readU32()
 					if err != nil {
@@ -489,8 +643,34 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 					if df > 1 {
 						return nil, fmt.Errorf("invalid is_defer tag: %d", df)
 					}
+					pid, err := readU32()
+					if err != nil {
+						return nil, err
+					}
+					if err := checkPath(pid, numPaths, true); err != nil {
+						return nil, err
+					}
+					dsFunc, err := readU32()
+					if err != nil {
+						return nil, err
+					}
+					if dsFunc != NoneU32 {
+						if df == 0 {
+							return nil, fmt.Errorf("invalid defer_scope tag: %d", 1)
+						}
+						if dsFunc >= numFuncsU32 {
+							return nil, fmt.Errorf("defer_scope_func index %d out of bounds (len %d)", dsFunc, numFuncsU32)
+						}
+					}
+					dsSlot, err := readU32()
+					if err != nil {
+						return nil, err
+					}
 					op.SlotA = rs
 					op.IsDefer = df != 0
+					op.PathID = pid
+					op.DeferScopeFuncIdx = dsFunc
+					op.DeferScopeSlot = dsSlot
 				default:
 					return nil, fmt.Errorf("invalid op_kind tag: %d", okind)
 				}
@@ -498,11 +678,45 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 			}
 			blocks = append(blocks, BlockIR{Phis: phis, Ops: ops, Term: term})
 		}
-		funcs = append(funcs, FuncIR{Flags: flags, SlotFlags: slotFlags, Tuples: tuples, Blocks: blocks})
+		funcs = append(funcs, FuncIR{
+			Flags:          flags,
+			SlotFlags:      slotFlags,
+			Tuples:         tuples,
+			Paths:          paths,
+			ClosureEffects: closureEffects,
+			Blocks:         blocks,
+		})
 	}
 
 	if pos != len(frame) {
-		return nil, fmt.Errorf("GSE1 frame has %d trailing bytes", len(frame)-pos)
+		return nil, fmt.Errorf("GSE2 frame has %d trailing bytes", len(frame)-pos)
+	}
+
+	// Cross-function index validation once all functions are decoded.
+	for i := range funcs {
+		fn := &funcs[i]
+		for _, ce := range fn.ClosureEffects {
+			target := &funcs[ce.TargetFunc]
+			if err := checkSlot(ce.RemoteSlot, uint32(len(target.SlotFlags)), false); err != nil {
+				return nil, err
+			}
+			if ce.Kind == ClosureEffectCaptureIn && len(target.Blocks) > 0 {
+				if err := checkBlock(ce.BlockIdx, uint32(len(target.Blocks))); err != nil {
+					return nil, err
+				}
+			}
+		}
+		for bi := range fn.Blocks {
+			for oi := range fn.Blocks[bi].Ops {
+				op := &fn.Blocks[bi].Ops[oi]
+				if op.Kind == OpUnhandledClose && op.DeferScopeFuncIdx != NoneU32 {
+					target := &funcs[op.DeferScopeFuncIdx]
+					if err := checkSlot(op.DeferScopeSlot, uint32(len(target.SlotFlags)), false); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
 	}
 	return funcs, nil
 }
@@ -708,33 +922,36 @@ func (a errLinkVal) join(b errLinkVal) errLinkVal {
 }
 
 type absState struct {
-	reachable bool
-	origin    []originVal
-	nilv      []nilKind
-	errVar    []errVarVal
-	writable  []writableKind
-	errLink   []errLinkVal
+	reachable    bool
+	origin       []originVal
+	nilv         []nilKind
+	errVar       []errVarVal
+	writable     []writableKind
+	errLink      []errLinkVal
+	pathWritable []writableKind
 }
 
-func bottomState(n int) absState {
+func bottomState(nSlots, nPaths int) absState {
 	return absState{
-		origin:   make([]originVal, n),
-		nilv:     make([]nilKind, n),
-		errVar:   make([]errVarVal, n),
-		writable: make([]writableKind, n),
-		errLink:  make([]errLinkVal, n),
+		origin:       make([]originVal, nSlots),
+		nilv:         make([]nilKind, nSlots),
+		errVar:       make([]errVarVal, nSlots),
+		writable:     make([]writableKind, nSlots),
+		errLink:      make([]errLinkVal, nSlots),
+		pathWritable: make([]writableKind, nPaths),
 	}
 }
 
-func entryState(slotFlags []uint8) absState {
+func entryState(slotFlags []uint8, nPaths int) absState {
 	n := len(slotFlags)
 	st := absState{
-		reachable: true,
-		origin:    make([]originVal, n),
-		nilv:      make([]nilKind, n),
-		errVar:    make([]errVarVal, n),
-		writable:  make([]writableKind, n),
-		errLink:   make([]errLinkVal, n),
+		reachable:    true,
+		origin:       make([]originVal, n),
+		nilv:         make([]nilKind, n),
+		errVar:       make([]errVarVal, n),
+		writable:     make([]writableKind, n),
+		errLink:      make([]errLinkVal, n),
+		pathWritable: make([]writableKind, nPaths),
 	}
 	for i, sf := range slotFlags {
 		st.origin[i] = originVal{kind: originSafe}
@@ -747,17 +964,21 @@ func entryState(slotFlags []uint8) absState {
 		}
 		st.errLink[i] = errLinkVal{kind: errLinkNone}
 	}
+	for i := range st.pathWritable {
+		st.pathWritable[i] = writableReadOnly
+	}
 	return st
 }
 
 func (st absState) clone() absState {
 	return absState{
-		reachable: st.reachable,
-		origin:    slices.Clone(st.origin),
-		nilv:      slices.Clone(st.nilv),
-		errVar:    slices.Clone(st.errVar),
-		writable:  slices.Clone(st.writable),
-		errLink:   slices.Clone(st.errLink),
+		reachable:    st.reachable,
+		origin:       slices.Clone(st.origin),
+		nilv:         slices.Clone(st.nilv),
+		errVar:       slices.Clone(st.errVar),
+		writable:     slices.Clone(st.writable),
+		errLink:      slices.Clone(st.errLink),
+		pathWritable: slices.Clone(st.pathWritable),
 	}
 }
 
@@ -792,6 +1013,12 @@ func (st *absState) joinFrom(inc *absState) bool {
 			changed = true
 		}
 	}
+	for i := range st.pathWritable {
+		if w := st.pathWritable[i].join(inc.pathWritable[i]); w != st.pathWritable[i] {
+			st.pathWritable[i] = w
+			changed = true
+		}
+	}
 	return changed
 }
 
@@ -815,10 +1042,52 @@ type edgePair struct {
 }
 
 type deferCloseRec struct {
-	bb            uint32
-	siteID        uint32
-	resSlot       uint32
-	writableAtReg bool
+	bb                uint32
+	opIdx             int
+	siteID            uint32
+	resSlot           uint32
+	pathID            uint32
+	deferScopeFuncIdx uint32
+	deferScopeSlot    uint32
+	writableAtReg     bool
+}
+
+type blockSlotKey struct {
+	bb   uint32
+	slot uint32
+}
+
+type phase1Summaries struct {
+	mayReturnNil      []bool
+	mayReturnBoxedNil []bool
+	exitSlots         [][]uint32
+	exitVals          [][]bool
+	blockKeys         [][]blockSlotKey
+	blockVals         [][]bool
+}
+
+func (s *phase1Summaries) isExitWritable(funcIdx, slot uint32) bool {
+	slots := s.exitSlots[funcIdx]
+	i, ok := slices.BinarySearch(slots, slot)
+	if !ok {
+		return false
+	}
+	return s.exitVals[funcIdx][i]
+}
+
+func (s *phase1Summaries) isBlockWritable(funcIdx, bb, slot uint32) bool {
+	keys := s.blockKeys[funcIdx]
+	target := blockSlotKey{bb: bb, slot: slot}
+	i, ok := slices.BinarySearchFunc(keys, target, func(a, b blockSlotKey) int {
+		if c := cmp.Compare(a.bb, b.bb); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.slot, b.slot)
+	})
+	if !ok {
+		return false
+	}
+	return s.blockVals[funcIdx][i]
 }
 
 // SolveOracle runs the pure-Go reference abstract-interpretation solver,
@@ -1163,42 +1432,73 @@ func solveOracleLimited(ctx context.Context, funcsIn []FuncIR, maxCallgraphIters
 	}
 	nFuncs := len(funcs)
 	mayReturnNil := make([]bool, nFuncs)
+	mayReturnBoxedNil := make([]bool, nFuncs)
 	for i, fn := range funcs {
 		if fn.Flags&FuncExternalMayNil != 0 {
 			mayReturnNil[i] = true
 		} else if fn.Flags&FuncReturnsConcreteErrPtr != 0 && len(fn.Blocks) == 0 {
 			mayReturnNil[i] = true
 		}
+		if fn.Flags&FuncExternalBoxedMayNil != 0 {
+			mayReturnBoxedNil[i] = true
+		}
 	}
 
-	// Phase 1: Interprocedural call-graph fixpoint.
-	// The summaries only flip false -> true, and a function's result depends on nothing but its
-	// callees' summaries, so the least fixpoint is unique and any order that ends with every
-	// function stable under the final summaries reaches it. Missing the sweep cap would export
-	// optimistic summaries that hide ERR004 findings, so it is an error.
-	//
-	// The order is callee-first: the call graph's strongly connected components are solved in
-	// reverse topological order, so every callee outside a component is final before any of its
-	// callers is first solved, and a function outside a cycle is solved exactly once. (In index
-	// order a function calling every member of a caller-first chain was re-solved after each
-	// member flipped: O(n^2), 186 s at 262,144 functions.) Inside a component the dirty-worklist
-	// sweeps of the index-order phase are kept: thisSweep holds the dirty members still ahead of
-	// the sweep's position and nextSweep those behind it, both min-heaps, so a sweep visits them
-	// in index order and costs O((solves + call edges) x log functions). dirty[i] is true while i
-	// is queued, when i can never be solved again (its summary is already may-nil or it returns
-	// no concrete error pointer), and while i has not been reached yet (a flipped callee's
-	// callers in later components are solved when their turn comes), so no index is queued
-	// twice. Only functions that can still flip are graph nodes: an inactive function is never
-	// solved, so an edge through it carries no information.
-	//
-	// A component that is itself a cycle can still cost O(n^2) (a hub calling every member of a
-	// chain that closes back on the hub), so the solves are also bounded by a whole-package work
-	// budget in a deterministic unit: the ops plus state cells (blocks x max(slots, 1)) of each
-	// function per solve, against workFactor x the package's total of that (at least workFloor). The unit is the same in
-	// both engines, so both refuse the same packages at the same solve. Cap and budget are
-	// checked after every solve, and the context is polled per component and per sweep. Mirrors
-	// solve_package_limited in rust/gosree-errsolve/src/lib.rs.
+	// Build summary tracking tables for closure-effect edges and cross-closure defer scopes.
+	exitSlots := make([][]uint32, nFuncs)
+	blockKeys := make([][]blockSlotKey, nFuncs)
+	for idx := range funcs {
+		for _, ce := range funcs[idx].ClosureEffects {
+			switch ce.Kind {
+			case ClosureEffectWriteOut:
+				exitSlots[ce.TargetFunc] = append(exitSlots[ce.TargetFunc], ce.RemoteSlot)
+			case ClosureEffectCaptureIn:
+				blockKeys[ce.TargetFunc] = append(blockKeys[ce.TargetFunc], blockSlotKey{bb: ce.BlockIdx, slot: ce.RemoteSlot})
+			}
+		}
+		for bi := range funcs[idx].Blocks {
+			for oi := range funcs[idx].Blocks[bi].Ops {
+				op := &funcs[idx].Blocks[bi].Ops[oi]
+				if op.Kind == OpUnhandledClose && op.DeferScopeFuncIdx != NoneU32 {
+					exitSlots[op.DeferScopeFuncIdx] = append(exitSlots[op.DeferScopeFuncIdx], op.DeferScopeSlot)
+				}
+			}
+		}
+	}
+	exitVals := make([][]bool, nFuncs)
+	blockVals := make([][]bool, nFuncs)
+	for i := range nFuncs {
+		if len(exitSlots[i]) > 0 {
+			slices.Sort(exitSlots[i])
+			exitSlots[i] = slices.Compact(exitSlots[i])
+			exitVals[i] = make([]bool, len(exitSlots[i]))
+		}
+		if len(blockKeys[i]) > 0 {
+			slices.SortFunc(blockKeys[i], func(a, b blockSlotKey) int {
+				if c := cmp.Compare(a.bb, b.bb); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.slot, b.slot)
+			})
+			blockKeys[i] = slices.Compact(blockKeys[i])
+			blockVals[i] = make([]bool, len(blockKeys[i]))
+		}
+	}
+	summaries := &phase1Summaries{
+		mayReturnNil:      mayReturnNil,
+		mayReturnBoxedNil: mayReturnBoxedNil,
+		exitSlots:         exitSlots,
+		exitVals:          exitVals,
+		blockKeys:         blockKeys,
+		blockVals:         blockVals,
+	}
+
 	callers := make([][]uint32, nFuncs)
+	addCaller := func(callee, caller uint32) {
+		if n := len(callers[callee]); n == 0 || callers[callee][n-1] != caller {
+			callers[callee] = append(callers[callee], caller)
+		}
+	}
 	unitWork := make([]uint64, nFuncs)
 	var size uint64
 	for idx := range funcs {
@@ -1209,13 +1509,14 @@ func solveOracleLimited(ctx context.Context, funcsIn []FuncIR, maxCallgraphIters
 			work += uint64(len(funcs[idx].Blocks[bi].Ops))
 			for oi := range funcs[idx].Blocks[bi].Ops {
 				op := &funcs[idx].Blocks[bi].Ops[oi]
-				if op.Kind != OpCallConcretePtr {
-					continue
+				if op.Kind == OpCallConcretePtr || op.Kind == OpCallBoxedAny {
+					addCaller(op.SlotB, uint32(idx))
 				}
-				c := op.SlotB
-				if n := len(callers[c]); n == 0 || callers[c][n-1] != uint32(idx) {
-					callers[c] = append(callers[c], uint32(idx))
-				}
+			}
+		}
+		for _, ce := range funcs[idx].ClosureEffects {
+			if ce.Kind == ClosureEffectWriteOut || ce.Kind == ClosureEffectCaptureIn {
+				addCaller(ce.TargetFunc, uint32(idx))
 			}
 		}
 		unitWork[idx] = work
@@ -1224,7 +1525,13 @@ func solveOracleLimited(ctx context.Context, funcsIn []FuncIR, maxCallgraphIters
 	budget := max(workFloor, mulSat(size, workFactor))
 	active := make([]bool, nFuncs)
 	for i := range funcs {
-		active[i] = !mayReturnNil[i] && funcs[i].Flags&FuncReturnsConcreteErrPtr != 0
+		if len(funcs[i].Blocks) == 0 {
+			continue
+		}
+		hasConcrete := !mayReturnNil[i] && funcs[i].Flags&FuncReturnsConcreteErrPtr != 0
+		hasBoxed := !mayReturnBoxedNil[i] && funcs[i].Flags&FuncReturnsBoxedErrAny != 0
+		hasClosure := len(exitSlots[i]) > 0 || len(blockKeys[i]) > 0
+		active[i] = hasConcrete || hasBoxed || hasClosure
 	}
 	order, sccEnds, err := callSCCs(ctx, callers, active)
 	if err != nil {
@@ -1260,14 +1567,21 @@ func solveOracleLimited(ctx context.Context, funcsIn []FuncIR, maxCallgraphIters
 			for len(thisSweep) > 0 {
 				pos := thisSweep.pop()
 				idx := order[pos]
-				if mayReturnNil[idx] || !dirty[idx] {
+				if !dirty[idx] {
+					continue
+				}
+				// Fast skip if this function only tracks mayReturnNil/mayReturnBoxedNil and all are saturated.
+				hasClosureTrack := len(exitSlots[idx]) > 0 || len(blockKeys[idx]) > 0
+				needConcrete := !mayReturnNil[idx] && funcs[idx].Flags&FuncReturnsConcreteErrPtr != 0
+				needBoxed := !mayReturnBoxedNil[idx] && funcs[idx].Flags&FuncReturnsBoxedErrAny != 0
+				if !needConcrete && !needBoxed && !hasClosureTrack {
 					continue
 				}
 				if err := ctx.Err(); err != nil {
 					return PackageResult{}, err
 				}
 				dirty[idx] = false
-				fnMayNil, _, err := solveFuncOracle(ctx, idx, &funcs[idx], mayReturnNil, false)
+				fnMayNil, fnMayBoxed, closureChanged, _, err := solveFuncOracle(ctx, idx, &funcs[idx], summaries, false)
 				if err != nil {
 					return PackageResult{}, err
 				}
@@ -1277,11 +1591,19 @@ func solveOracleLimited(ctx context.Context, funcsIn []FuncIR, maxCallgraphIters
 				if workDone > budget {
 					return PackageResult{}, refuse(ErrWorkBudgetExceeded, "phase-1 work budget exceeded: %d work units against a budget of %d (ops plus blocks x max(slots, 1) of every function solved; the budget is %d times the package's total of that, at least %d)", workDone, budget, Phase1WorkFactor, Phase1WorkFloor)
 				}
-				if fnMayNil {
+				changed := closureChanged
+				if fnMayNil && !mayReturnNil[idx] {
 					mayReturnNil[idx] = true
+					changed = true
+				}
+				if fnMayBoxed && !mayReturnBoxedNil[idx] {
+					mayReturnBoxedNil[idx] = true
+					changed = true
+				}
+				if changed {
 					anyChanged = true
 					for _, c := range callers[idx] {
-						if dirty[c] {
+						if dirty[c] || !active[c] {
 							continue
 						}
 						dirty[c] = true
@@ -1313,7 +1635,7 @@ func solveOracleLimited(ctx context.Context, funcsIn []FuncIR, maxCallgraphIters
 		if len(funcs[idx].Blocks) == 0 {
 			continue
 		}
-		_, fds, err := solveFuncOracle(ctx, uint32(idx), &funcs[idx], mayReturnNil, true)
+		_, _, _, fds, err := solveFuncOracle(ctx, uint32(idx), &funcs[idx], summaries, true)
 		if err != nil {
 			return PackageResult{}, err
 		}
@@ -1334,7 +1656,7 @@ func solveOracleLimited(ctx context.Context, funcsIn []FuncIR, maxCallgraphIters
 	})
 	findings = slices.Compact(findings)
 
-	return PackageResult{MayReturnNil: mayReturnNil, Findings: findings}, nil
+	return PackageResult{MayReturnNil: mayReturnNil, MayReturnBoxedNil: mayReturnBoxedNil, Findings: findings}, nil
 }
 
 func applyPhisOracle(block *BlockIR, base *absState, outEdges [][]edgePair, bb uint32) absState {
@@ -1384,9 +1706,10 @@ func applyPhisOracle(block *BlockIR, base *absState, outEdges [][]edgePair, bb u
 
 func stepOpOracle(
 	op *OpIR,
+	opIdx int,
 	st *absState,
 	fn *FuncIR,
-	mayReturnNil []bool,
+	summaries *phase1Summaries,
 	funcIdx uint32,
 	emit *[]Finding,
 	defers *[]deferCloseRec,
@@ -1435,7 +1758,7 @@ func stepOpOracle(
 	case OpAssignSlot:
 		d := int(op.SlotA)
 		if op.SlotB == NoneU32 {
-			if st.errVar[d].kind == errVarUnread && emit != nil {
+			if op.SyntheticCopy == 0 && st.errVar[d].kind == errVarUnread && emit != nil {
 				*emit = append(*emit, Finding{FuncIdx: funcIdx, SiteID: op.SiteID, RuleCode: RuleERR003, SubKind: SubERR003Overwritten})
 			}
 			st.origin[d] = originVal{kind: originSafe}
@@ -1461,7 +1784,7 @@ func stepOpOracle(
 			srcEv := st.errVar[s]
 			srcW := st.writable[s]
 			srcEl := st.errLink[s]
-			if d != s && st.errVar[d].kind == errVarUnread && emit != nil {
+			if op.SyntheticCopy == 0 && d != s && st.errVar[d].kind == errVarUnread && emit != nil {
 				*emit = append(*emit, Finding{FuncIdx: funcIdx, SiteID: op.SiteID, RuleCode: RuleERR003, SubKind: SubERR003Overwritten})
 			}
 			if d != s {
@@ -1492,7 +1815,18 @@ func stepOpOracle(
 		st.errVar[d] = errVarVal{kind: errVarClean}
 		st.errLink[d] = errLinkVal{kind: errLinkNone}
 		st.writable[d] = writableReadOnly
-		if mayReturnNil[op.SlotB] {
+		if summaries.mayReturnNil[op.SlotB] {
+			st.nilv[d] = nilMayNil
+		} else {
+			st.nilv[d] = nilNonNil
+		}
+	case OpCallBoxedAny:
+		d := int(op.SlotA)
+		st.origin[d] = originVal{kind: originSafe}
+		st.errVar[d] = errVarVal{kind: errVarClean}
+		st.errLink[d] = errLinkVal{kind: errLinkNone}
+		st.writable[d] = writableReadOnly
+		if summaries.mayReturnBoxedNil[op.SlotB] {
 			st.nilv[d] = nilMayNil
 		} else {
 			st.nilv[d] = nilNonNil
@@ -1531,12 +1865,38 @@ func stepOpOracle(
 		}
 	case OpMarkWritable:
 		st.writable[op.SlotA] = writableWritable
+		if op.PathID != NoneU32 {
+			st.pathWritable[op.PathID] = writableWritable
+		}
+	case OpKillPath:
+		if op.SlotA != NoneU32 {
+			st.pathWritable[op.SlotA] = writableReadOnly
+		} else if op.SlotB != NoneU32 {
+			for p := range fn.Paths {
+				if fn.Paths[p].RootSlot == op.SlotB {
+					st.pathWritable[p] = writableReadOnly
+				}
+			}
+		} else {
+			for p := range st.pathWritable {
+				st.pathWritable[p] = writableReadOnly
+			}
+		}
 	case OpUnhandledClose:
 		r := int(op.SlotA)
-		nowWritable := st.writable[r] == writableWritable
+		nowWritable := st.writable[r] == writableWritable || (op.PathID != NoneU32 && st.pathWritable[op.PathID] == writableWritable)
 		if op.IsDefer {
 			if defers != nil {
-				*defers = append(*defers, deferCloseRec{bb: bb, siteID: op.SiteID, resSlot: op.SlotA, writableAtReg: nowWritable})
+				*defers = append(*defers, deferCloseRec{
+					bb:                bb,
+					opIdx:             opIdx,
+					siteID:            op.SiteID,
+					resSlot:           op.SlotA,
+					pathID:            op.PathID,
+					deferScopeFuncIdx: op.DeferScopeFuncIdx,
+					deferScopeSlot:    op.DeferScopeSlot,
+					writableAtReg:     nowWritable,
+				})
 			}
 		} else if nowWritable && emit != nil {
 			*emit = append(*emit, Finding{FuncIdx: funcIdx, SiteID: op.SiteID, RuleCode: RuleERR005, SubKind: SubERR005SyncClose})
@@ -1627,36 +1987,111 @@ func reachableBlocksFromOracle(fn *FuncIR, start uint32) []bool {
 	return seen
 }
 
+func opKillsPath(op *OpIR, fn *FuncIR, pathID uint32) bool {
+	if op.Kind != OpKillPath {
+		return false
+	}
+	if op.SlotA != NoneU32 {
+		return op.SlotA == pathID
+	}
+	if op.SlotB != NoneU32 {
+		return fn.Paths[pathID].RootSlot == op.SlotB
+	}
+	return true
+}
+
+func pathWrittenBeforeKillOracle(fn *FuncIR, inStates []absState, startBB uint32, startOpIdx int, pathID uint32) bool {
+	// Scan remaining ops in startBB after the defer registration.
+	startOps := fn.Blocks[startBB].Ops
+	for i := startOpIdx; i < len(startOps); i++ {
+		op := &startOps[i]
+		if opKillsPath(op, fn, pathID) {
+			return false
+		}
+		if op.Kind == OpMarkWritable && op.PathID == pathID {
+			return true
+		}
+	}
+	// Propagate through reachable successor blocks while pathID remains unkilled.
+	seen := make([]bool, len(fn.Blocks))
+	var q []uint32
+	enqueueSuccs := func(bb uint32) {
+		term := fn.Blocks[bb].Term
+		switch term.Kind {
+		case TermJump:
+			if !seen[term.Target] && inStates[term.Target].reachable {
+				seen[term.Target] = true
+				q = append(q, term.Target)
+			}
+		case TermCond:
+			if !seen[term.Target] && inStates[term.Target].reachable {
+				seen[term.Target] = true
+				q = append(q, term.Target)
+			}
+			if !seen[term.FalseBB] && inStates[term.FalseBB].reachable {
+				seen[term.FalseBB] = true
+				q = append(q, term.FalseBB)
+			}
+		}
+	}
+	enqueueSuccs(startBB)
+	for len(q) > 0 {
+		bb := q[0]
+		q = q[1:]
+		killed := false
+		for i := range fn.Blocks[bb].Ops {
+			op := &fn.Blocks[bb].Ops[i]
+			if opKillsPath(op, fn, pathID) {
+				killed = true
+				break
+			}
+			if op.Kind == OpMarkWritable && op.PathID == pathID {
+				return true
+			}
+		}
+		if !killed {
+			enqueueSuccs(bb)
+		}
+	}
+	return false
+}
+
 func solveFuncOracle(
 	ctx context.Context,
 	funcIdx uint32,
 	fn *FuncIR,
-	mayReturnNil []bool,
+	summaries *phase1Summaries,
 	collectFindings bool,
-) (bool, []Finding, error) {
+) (bool, bool, bool, []Finding, error) {
 	nBlocks := len(fn.Blocks)
 	nSlots := len(fn.SlotFlags)
+	nPaths := len(fn.Paths)
 
 	inStates := make([]absState, nBlocks)
 	endStates := make([]absState, nBlocks)
 	for i := range nBlocks {
-		inStates[i] = bottomState(nSlots)
-		endStates[i] = bottomState(nSlots)
+		inStates[i] = bottomState(nSlots, nPaths)
+		endStates[i] = bottomState(nSlots, nPaths)
 	}
 	outEdges := make([][]edgePair, nBlocks)
 	for i := range nBlocks {
 		switch fn.Blocks[i].Term.Kind {
 		case TermJump:
-			outEdges[i] = []edgePair{{target: fn.Blocks[i].Term.Target, state: bottomState(nSlots)}}
+			outEdges[i] = []edgePair{{target: fn.Blocks[i].Term.Target, state: bottomState(nSlots, nPaths)}}
 		case TermCond:
 			outEdges[i] = []edgePair{
-				{target: fn.Blocks[i].Term.Target, state: bottomState(nSlots)},
-				{target: fn.Blocks[i].Term.FalseBB, state: bottomState(nSlots)},
+				{target: fn.Blocks[i].Term.Target, state: bottomState(nSlots, nPaths)},
+				{target: fn.Blocks[i].Term.FalseBB, state: bottomState(nSlots, nPaths)},
 			}
 		}
 	}
 
-	inStates[0] = entryState(fn.SlotFlags)
+	inStates[0] = entryState(fn.SlotFlags, nPaths)
+	for _, ce := range fn.ClosureEffects {
+		if ce.Kind == ClosureEffectCaptureIn && summaries.isBlockWritable(ce.TargetFunc, ce.BlockIdx, ce.RemoteSlot) {
+			inStates[0].writable[ce.LocalSlot] = writableWritable
+		}
+	}
 	inQueue := make([]bool, nBlocks)
 	worklist := []uint32{0}
 	inQueue[0] = true
@@ -1668,11 +2103,11 @@ func solveFuncOracle(
 		inQueue[bb] = false
 		steps++
 		if steps > MaxIterationsPerFunc {
-			return false, nil, refuse(ErrIterationBudgetExceeded, "CFG worklist iteration budget exceeded in func %d (bound %d steps)", funcIdx, MaxIterationsPerFunc)
+			return false, false, false, nil, refuse(ErrIterationBudgetExceeded, "CFG worklist iteration budget exceeded in func %d (bound %d steps)", funcIdx, MaxIterationsPerFunc)
 		}
 		if (steps & 63) == 0 {
 			if err := ctx.Err(); err != nil {
-				return false, nil, err
+				return false, false, false, nil, err
 			}
 		}
 
@@ -1682,7 +2117,17 @@ func solveFuncOracle(
 			continue
 		}
 		for i := range block.Ops {
-			stepOpOracle(&block.Ops[i], &st, fn, mayReturnNil, funcIdx, nil, nil, bb)
+			stepOpOracle(&block.Ops[i], i, &st, fn, summaries, funcIdx, nil, nil, bb)
+			for _, ce := range fn.ClosureEffects {
+				if ce.Kind == ClosureEffectWriteOut && ce.BlockIdx == bb && ce.SiteID == uint32(i+1) && summaries.isExitWritable(ce.TargetFunc, ce.RemoteSlot) {
+					st.writable[ce.LocalSlot] = writableWritable
+				}
+			}
+		}
+		for _, ce := range fn.ClosureEffects {
+			if ce.Kind == ClosureEffectWriteOut && ce.BlockIdx == bb && (ce.SiteID == 0 || int(ce.SiteID) > len(block.Ops)) && summaries.isExitWritable(ce.TargetFunc, ce.RemoteSlot) {
+				st.writable[ce.LocalSlot] = writableWritable
+			}
 		}
 		edges := outgoingEdgesOracle(block, &st, fn)
 		endStates[bb] = st
@@ -1722,8 +2167,53 @@ func solveFuncOracle(
 		}
 	}
 
+	funcMayBoxedNil := false
+	if fn.Flags&FuncReturnsBoxedErrAny != 0 {
+		for bbIdx := range fn.Blocks {
+			st := &endStates[bbIdx]
+			if !st.reachable {
+				continue
+			}
+			term := fn.Blocks[bbIdx].Term
+			if term.Kind == TermReturn && term.RetFlags&RetBoxedConcreteErr != 0 && term.RetSlot != NoneU32 {
+				nv := st.nilv[term.RetSlot]
+				if nv == nilMustNil || nv == nilMayNil {
+					funcMayBoxedNil = true
+					break
+				}
+			}
+		}
+	}
+
+	closureChanged := false
+	if len(summaries.exitSlots[funcIdx]) > 0 {
+		for i, slot := range summaries.exitSlots[funcIdx] {
+			if summaries.exitVals[funcIdx][i] {
+				continue
+			}
+			for bbIdx := range fn.Blocks {
+				if endStates[bbIdx].reachable && fn.Blocks[bbIdx].Term.Kind == TermReturn && endStates[bbIdx].writable[slot] == writableWritable {
+					summaries.exitVals[funcIdx][i] = true
+					closureChanged = true
+					break
+				}
+			}
+		}
+	}
+	if len(summaries.blockKeys[funcIdx]) > 0 {
+		for i, key := range summaries.blockKeys[funcIdx] {
+			if summaries.blockVals[funcIdx][i] {
+				continue
+			}
+			if int(key.bb) < len(endStates) && endStates[key.bb].reachable && endStates[key.bb].writable[key.slot] == writableWritable {
+				summaries.blockVals[funcIdx][i] = true
+				closureChanged = true
+			}
+		}
+	}
+
 	if !collectFindings {
-		return funcMayNil, nil, nil
+		return funcMayNil, funcMayBoxedNil, closureChanged, nil, nil
 	}
 
 	var findings []Finding
@@ -1737,7 +2227,17 @@ func solveFuncOracle(
 		block := &fn.Blocks[bbIdx]
 		st := applyPhisOracle(block, &inStates[bbIdx], outEdges, bb)
 		for i := range block.Ops {
-			stepOpOracle(&block.Ops[i], &st, fn, mayReturnNil, funcIdx, &findings, &defers, bb)
+			stepOpOracle(&block.Ops[i], i, &st, fn, summaries, funcIdx, &findings, &defers, bb)
+			for _, ce := range fn.ClosureEffects {
+				if ce.Kind == ClosureEffectWriteOut && ce.BlockIdx == bb && ce.SiteID == uint32(i+1) && summaries.isExitWritable(ce.TargetFunc, ce.RemoteSlot) {
+					st.writable[ce.LocalSlot] = writableWritable
+				}
+			}
+		}
+		for _, ce := range fn.ClosureEffects {
+			if ce.Kind == ClosureEffectWriteOut && ce.BlockIdx == bb && (ce.SiteID == 0 || int(ce.SiteID) > len(block.Ops)) && summaries.isExitWritable(ce.TargetFunc, ce.RemoteSlot) {
+				st.writable[ce.LocalSlot] = writableWritable
+			}
 		}
 		if block.Term.Kind == TermReturn && (fn.Flags&FuncReturnsError) != 0 && (block.Term.RetFlags&RetLiteralNilErr) != 0 {
 			activeChecked := false
@@ -1760,6 +2260,9 @@ func solveFuncOracle(
 
 	for _, dc := range defers {
 		writableOnExit := dc.writableAtReg
+		if !writableOnExit && dc.deferScopeFuncIdx != NoneU32 {
+			writableOnExit = summaries.isExitWritable(dc.deferScopeFuncIdx, dc.deferScopeSlot)
+		}
 		if !writableOnExit {
 			reach := reachableBlocksFromOracle(fn, dc.bb)
 			for bbIdx, canReach := range reach {
@@ -1772,6 +2275,9 @@ func solveFuncOracle(
 				}
 			}
 		}
+		if !writableOnExit && dc.pathID != NoneU32 {
+			writableOnExit = pathWrittenBeforeKillOracle(fn, inStates, dc.bb, dc.opIdx+1, dc.pathID)
+		}
 		if writableOnExit {
 			findings = append(findings, Finding{
 				FuncIdx:  funcIdx,
@@ -1782,5 +2288,35 @@ func solveFuncOracle(
 		}
 	}
 
-	return funcMayNil, findings, nil
+	for _, ce := range fn.ClosureEffects {
+		if ce.Kind != ClosureEffectDeferClose {
+			continue
+		}
+		if int(ce.BlockIdx) >= len(inStates) || !inStates[ce.BlockIdx].reachable {
+			continue
+		}
+		writableOnExit := endStates[ce.BlockIdx].writable[ce.LocalSlot] == writableWritable
+		if !writableOnExit {
+			reach := reachableBlocksFromOracle(fn, ce.BlockIdx)
+			for bbIdx, canReach := range reach {
+				if !canReach || !endStates[bbIdx].reachable {
+					continue
+				}
+				if fn.Blocks[bbIdx].Term.Kind == TermReturn && endStates[bbIdx].writable[ce.LocalSlot] == writableWritable {
+					writableOnExit = true
+					break
+				}
+			}
+		}
+		if writableOnExit {
+			findings = append(findings, Finding{
+				FuncIdx:  ce.TargetFunc,
+				SiteID:   ce.SiteID,
+				RuleCode: RuleERR005,
+				SubKind:  SubERR005DeferClose,
+			})
+		}
+	}
+
+	return funcMayNil, funcMayBoxedNil, closureChanged, findings, nil
 }

@@ -179,7 +179,7 @@ func TestPhase1ShapesMatchNaiveAndEngine(t *testing.T) {
 	mutual[1].Blocks[1].Term.RetFlags = 0 // only function 0 can return nil by itself
 	shapes := map[string][]FuncIR{
 		"empty":               nil,
-		"single non-nil":      {{Flags: FuncReturnsConcreteErrPtr, SlotFlags: []uint8{0}, Blocks: []BlockIR{{Ops: []OpIR{{Kind: OpAssignSlot, SlotA: 0, SlotB: NoneU32, NilHint: AssignNilNonNil}}, Term: Terminator{Kind: TermReturn, RetSlot: 0}}}}},
+		"single non-nil":      {{Flags: FuncReturnsConcreteErrPtr, SlotFlags: []uint8{0}, Blocks: []BlockIR{{Ops: []OpIR{{Kind: OpAssignSlot, SiteID: 1, SlotA: 0, SlotB: NoneU32, NilHint: AssignNilNonNil}}, Term: Terminator{Kind: TermReturn, RetSlot: 0}}}}},
 		"self recursive":      {selfRecursive()},
 		"mutual recursion":    mutual,
 		"cycle of 1000":       callCycle(1000),

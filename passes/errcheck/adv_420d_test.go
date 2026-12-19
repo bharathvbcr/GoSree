@@ -91,8 +91,8 @@ func TestAdv420dClosurePlanScaling(t *testing.T) {
 			if d := time.Since(start); d < best {
 				best = d
 			}
-			if len(rec.msgs) == 0 || !strings.Contains(rec.msgs[0], "GSE1 limit exceeded") {
-				t.Fatalf("n=%d: want the loud GSE1 refusal first, got %q", n, rec.msgs)
+			if len(rec.msgs) == 0 || !strings.Contains(rec.msgs[0], "GSE2 limit exceeded") {
+				t.Fatalf("n=%d: want the loud GSE2 refusal first, got %q", n, rec.msgs)
 			}
 		}
 		t.Logf("n=%d closures: best of 3 %v", n, best)

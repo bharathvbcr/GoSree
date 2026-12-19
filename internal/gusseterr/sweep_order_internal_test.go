@@ -43,6 +43,14 @@ func scanSweeps(t *testing.T, funcsIn []FuncIR) ([]bool, int) {
 	for i := range dirty {
 		dirty[i] = true
 	}
+	summaries := &phase1Summaries{
+		mayReturnNil:      mayReturnNil,
+		mayReturnBoxedNil: make([]bool, n),
+		exitSlots:         make([][]uint32, n),
+		exitVals:          make([][]bool, n),
+		blockKeys:         make([][]blockSlotKey, n),
+		blockVals:         make([][]bool, n),
+	}
 	for sweeps := 1; ; sweeps++ {
 		anyChanged := false
 		for idx := range funcs {
@@ -50,7 +58,7 @@ func scanSweeps(t *testing.T, funcsIn []FuncIR) ([]bool, int) {
 				continue
 			}
 			dirty[idx] = false
-			fnMayNil, _, err := solveFuncOracle(ctx, uint32(idx), &funcs[idx], mayReturnNil, false)
+			fnMayNil, _, _, _, err := solveFuncOracle(ctx, uint32(idx), &funcs[idx], summaries, false)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -46,6 +46,8 @@ fn call_ret(callee: u32) -> FuncIR {
         flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
         slot_flags: vec![0],
         tuples: vec![],
+        paths: vec![],
+        closure_effects: vec![],
         blocks: vec![BlockIR {
             phis: vec![],
             ops: vec![OpIR::CallConcretePtr {
@@ -67,6 +69,8 @@ fn nil_source(callee: Option<u32>) -> FuncIR {
         flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
         slot_flags: vec![0],
         tuples: vec![],
+        paths: vec![],
+        closure_effects: vec![],
         blocks: vec![BlockIR {
             phis: vec![],
             ops: callee
@@ -142,6 +146,8 @@ fn per_scc_cap_matches_the_oracle() {
             flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
             slot_flags: vec![0, 0],
             tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
             blocks: vec![BlockIR {
                 phis: vec![],
                 ops: vec![
@@ -239,32 +245,32 @@ fn le32(vs: &[u32]) -> Vec<u8> {
 
 fn hostile_frames() -> Vec<(&'static str, Vec<u8>)> {
     let head = |n: u32| {
-        let mut f = b"GSE1".to_vec();
+        let mut f = b"GSE2".to_vec();
         f.extend(n.to_le_bytes());
         f
     };
     let mut max_ops = head(1);
     max_ops.push(0);
-    max_ops.extend(le32(&[0, 0, 1]));
+    max_ops.extend(le32(&[0, 0, 0, 0, 1]));
     max_ops.push(TERM_STOP);
     max_ops.extend(le32(&[0, MAX_OPS_PER_BLOCK as u32]));
     let mut max_phis = head(1);
     max_phis.push(0);
-    max_phis.extend(le32(&[1, 0, 1]));
+    max_phis.extend(le32(&[1, 0, 0, 0, 1]));
     max_phis.push(TERM_STOP);
     max_phis.extend(le32(&[MAX_PHIS_PER_BLOCK as u32]));
     let mut slots = head(1);
     slots.push(0);
-    slots.extend(le32(&[MAX_SLOTS as u32, 0, 0]));
+    slots.extend(le32(&[MAX_SLOTS as u32, 0, 0, 0, 0]));
     let mut tuples = head(1);
     tuples.push(0);
-    tuples.extend(le32(&[0, MAX_TUPLES as u32, 0]));
+    tuples.extend(le32(&[0, MAX_TUPLES as u32, 0, 0, 0]));
     let mut blocks = head(1);
     blocks.push(0);
-    blocks.extend(le32(&[0, 0, MAX_BLOCKS as u32]));
+    blocks.extend(le32(&[0, 0, 0, 0, MAX_BLOCKS as u32]));
     let mut funcs = head(MAX_FUNCS as u32);
     funcs.push(0);
-    funcs.extend(le32(&[0, 0, 0]));
+    funcs.extend(le32(&[0, 0, 0, 0, 0]));
     vec![
         ("max ops", max_ops),
         ("max phis", max_phis),
@@ -315,6 +321,8 @@ fn decoded_heap_against_charge() {
         flags: 0,
         slot_flags: vec![0],
         tuples: vec![],
+        paths: vec![],
+        closure_effects: vec![],
         blocks,
     };
     let frame = encode_package(std::slice::from_ref(&f));
@@ -360,6 +368,7 @@ fn budget_refusal_text_is_stable() {
         src_slot: NONE_U32,
         nil_hint: ASSIGN_NIL_NON_NIL,
         writable_hint: 0,
+        synthetic_copy: 0,
     });
     let ret = |slot: u32, flags: u8| Terminator::Return {
         site_id: 4,
@@ -375,6 +384,8 @@ fn budget_refusal_text_is_stable() {
         flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
         slot_flags: vec![0, 0],
         tuples: vec![],
+        paths: vec![],
+        closure_effects: vec![],
         blocks: vec![BlockIR {
             phis: vec![],
             ops: hub_ops,
@@ -400,6 +411,8 @@ fn budget_refusal_text_is_stable() {
             flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
             slot_flags: vec![0, 0, 0],
             tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
             blocks: vec![BlockIR {
                 phis: vec![],
                 ops,

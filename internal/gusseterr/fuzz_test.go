@@ -17,8 +17,9 @@ func FuzzDecoders(f *testing.F) {
 	ctx := context.Background()
 	f.Add([]byte(nil))
 	f.Add([]byte("GSE1"))
-	f.Add([]byte("GSR1"))
-	f.Add([]byte("GSE1\x00\x00\x00\x00"))
+	f.Add([]byte("GSE2"))
+	f.Add([]byte("GSR2"))
+	f.Add([]byte("GSE2\x00\x00\x00\x00"))
 	f.Add(headerOnlyFrame(4096, 0, 2049))
 	f.Add(headerOnlyFrame(1, 1, 1))
 	// Hostile counts with few bytes: the largest claimed counts at each level the decoded-size
@@ -29,8 +30,8 @@ func FuzzDecoders(f *testing.F) {
 	f.Add(claimFrame(gusseterr.MaxPhisPerBlock, gusseterr.MaxOpsPerBlock))
 	f.Add(claimFrame(0, gusseterr.MaxOpsPerBlock))
 	f.Add(claimFrame(1, 0))
-	f.Add(binary.LittleEndian.AppendUint32([]byte("GSE1"), gusseterr.MaxFuncs))
-	f.Add(binary.LittleEndian.AppendUint32([]byte("GSE1"), gusseterr.MaxFuncs+1))
+	f.Add(binary.LittleEndian.AppendUint32([]byte("GSE2"), gusseterr.MaxFuncs))
+	f.Add(binary.LittleEndian.AppendUint32([]byte("GSE2"), gusseterr.MaxFuncs+1))
 	for _, pkg := range [][]gusseterr.FuncIR{
 		errPhiLoopPackage(),
 		twoBranchTuplePackage(true),
@@ -96,7 +97,7 @@ func TestDecodersRejectRandomFramesWithoutPanicking(t *testing.T) {
 				frame[j] = byte(rng.IntN(256))
 			}
 		case 1:
-			frame = []byte("GSE1")
+			frame = []byte("GSE2")
 			for range rng.IntN(200) {
 				frame = append(frame, byte(rng.IntN(256)))
 			}
@@ -153,8 +154,8 @@ func TestHostileClaimFramesAgreeAcrossEngines(t *testing.T) {
 		"max blocks":            headerOnlyFrame(0, 0, gusseterr.MaxBlocks),
 		"max phis":              claimFrame(gusseterr.MaxPhisPerBlock, 0),
 		"max ops":               claimFrame(0, gusseterr.MaxOpsPerBlock),
-		"max funcs":             binary.LittleEndian.AppendUint32([]byte("GSE1"), gusseterr.MaxFuncs),
-		"one func over the max": binary.LittleEndian.AppendUint32([]byte("GSE1"), gusseterr.MaxFuncs+1),
+		"max funcs":             binary.LittleEndian.AppendUint32([]byte("GSE2"), gusseterr.MaxFuncs),
+		"one func over the max": binary.LittleEndian.AppendUint32([]byte("GSE2"), gusseterr.MaxFuncs+1),
 	} {
 		_, oErr := gusseterr.SolveFrameOracle(ctx, frame)
 		_, err := gusseterr.SolveFrame(ctx, frame)

@@ -15,17 +15,19 @@ import (
 const NoneU32 uint32 = ^uint32(0)
 
 // Fewest wire bytes of each record a count in the frame can claim, mirroring the *_WIRE_BYTES
-// constants in rust/gosree-errsolve/src/lib.rs: a function header, a tuple, a block (terminator
-// tag, phi count, op count), a phi (slot and arity), a phi edge, an op (kind and site id) and a
-// companion slot.
+// constants in rust/gosree-errsolve/src/lib.rs: a function header, a tuple, a path entry, a
+// closure-effect edge, a block (terminator tag, phi count, op count), a phi (slot and arity),
+// a phi edge, an op (kind and site id) and a companion slot.
 const (
-	minFuncWireBytes   = 13
-	tupleWireBytes     = 9
-	minBlockWireBytes  = 9
-	minPhiWireBytes    = 6
-	phiEdgeWireBytes   = 8
-	minOpWireBytes     = 5
-	companionWireBytes = 4
+	minFuncWireBytes       = 21
+	tupleWireBytes         = 9
+	pathWireBytes          = 12
+	closureEffectWireBytes = 21
+	minBlockWireBytes      = 9
+	minPhiWireBytes        = 6
+	phiEdgeWireBytes       = 8
+	minOpWireBytes         = 5
+	companionWireBytes     = 4
 )
 
 // Limits matching rust/gosree-errsolve/src/lib.rs.
@@ -41,15 +43,17 @@ const (
 	// docs/ERROR_DISCIPLINE.md). Since 2026-11-12 it runs the call graph's strongly connected
 	// components callees first, so that function is solved once, and Phase1WorkFactor bounds what
 	// a cycle can still cost. Mirrors MAX_FUNCS in rust/gosree-errsolve/src/lib.rs.
-	MaxFuncs             = 262_144
-	MaxSlots             = 262_144
-	MaxTuples            = 16_384
-	MaxBlocks            = 32_768
-	MaxPhisPerBlock      = 16_384
-	MaxPhiArity          = 4_096
-	MaxOpsPerBlock       = 262_144
-	MaxCompanions        = 256
-	MaxIterationsPerFunc = 250_000
+	MaxFuncs                 = 262_144
+	MaxSlots                 = 262_144
+	MaxTuples                = 16_384
+	MaxPathsPerFunc          = 128
+	MaxClosureEffectsPerFunc = 512
+	MaxBlocks                = 32_768
+	MaxPhisPerBlock          = 16_384
+	MaxPhiArity              = 4_096
+	MaxOpsPerBlock           = 262_144
+	MaxCompanions            = 256
+	MaxIterationsPerFunc     = 250_000
 
 	// MaxStateCells bounds blocks x slots for one function. The solver holds four full
 	// abstract states per block (entry, exit and up to two outgoing edges): 4 x 28 = 112 bytes
@@ -71,7 +75,7 @@ const (
 	// below charges before each structure is allocated: 2 GiB, twice MaxFrameBytes. A frame byte
 	// can decode to many more bytes (a 5-byte op to a DecodedOpBytes record, a 9-byte empty
 	// block to DecodedBlockBytes), so the frame bound alone does not bound memory: a 100 MiB
-	// frame of ops decoded to 1,139 MiB. The worst case is 11.2 decoded bytes per frame byte,
+	// frame of ops decoded to 1,139 MiB. The worst case is 12.8 decoded bytes per frame byte,
 	// so a densely packed frame over about 190 MiB is refused, and a 1 GiB frame that is mostly
 	// slot flags or phi edges is accepted. Mirrors MAX_DECODED_BYTES in
 	// rust/gosree-errsolve/src/lib.rs.
@@ -80,13 +84,15 @@ const (
 	// The decoded-size cost model, mirrored by the DECODED_*_BYTES constants in
 	// rust/gosree-errsolve/src/lib.rs. Each is at least the in-memory size of the record in both
 	// engines (asserted by tests); Go's records are the larger, so the model charges Go's sizes.
-	DecodedFuncBytes      = 96
-	DecodedTupleBytes     = 12
-	DecodedBlockBytes     = 96
-	DecodedPhiBytes       = 32
-	DecodedPhiEdgeBytes   = 8
-	DecodedOpBytes        = 56
-	DecodedCompanionBytes = 4
+	DecodedFuncBytes          = 128
+	DecodedTupleBytes         = 12
+	DecodedPathBytes          = 16
+	DecodedClosureEffectBytes = 24
+	DecodedBlockBytes         = 96
+	DecodedPhiBytes           = 32
+	DecodedPhiEdgeBytes       = 8
+	DecodedOpBytes            = 64
+	DecodedCompanionBytes     = 4
 
 	// MaxResponseBytes bounds a GSR1 response: 1 GiB, gusset.MaxBufferBytes, which the native
 	// path refuses an engine output over with "output N bytes exceeds maximum M bytes". The
@@ -107,8 +113,8 @@ const (
 
 // checkStateCells enforces MaxStateCells for one function; every encoder and decoder uses it so
 // both engines apply the identical rule.
-func checkStateCells(nBlocks, nSlots uint64) error {
-	if nBlocks*nSlots > MaxStateCells {
+func checkStateCells(nBlocks, nSlots, nPaths uint64) error {
+	if nBlocks*(nSlots+nPaths) > MaxStateCells {
 		return limitErr("state cells (blocks x slots)")
 	}
 	return nil
@@ -126,10 +132,10 @@ var (
 	ErrCallgraphBudgetExceeded = errors.New("gusseterr: call-graph sweep cap exceeded")
 	// ErrIterationBudgetExceeded: a function's CFG worklist ran past MaxIterationsPerFunc.
 	ErrIterationBudgetExceeded = errors.New("gusseterr: CFG worklist budget exceeded")
-	// ErrResponseTooLarge: the GSR1 response would be over MaxResponseBytes.
+	// ErrResponseTooLarge: the GSR2 response would be over MaxResponseBytes.
 	ErrResponseTooLarge = errors.New("gusseterr: response over MaxResponseBytes")
 	// ErrLimitExceeded: a count, size or frame bound of Section 3.3 of the design doc was passed.
-	ErrLimitExceeded = errors.New("gusseterr: GSE1 limit exceeded")
+	ErrLimitExceeded = errors.New("gusseterr: GSE2 limit exceeded")
 )
 
 // refusal is an error whose text is exactly msg and which matches kind (and cause, if any).
@@ -166,6 +172,10 @@ func limitBound(what string) (uint64, bool) {
 		return MaxSlots, true
 	case "num_tuples":
 		return MaxTuples, true
+	case "num_paths":
+		return MaxPathsPerFunc, true
+	case "num_closure_effects":
+		return MaxClosureEffectsPerFunc, true
 	case "num_blocks":
 		return MaxBlocks, true
 	case "state cells (blocks x slots)":
@@ -183,7 +193,7 @@ func limitBound(what string) (uint64, bool) {
 }
 
 // limitErr is the error for passing the limit named what, with the text of
-// SolveError::LimitExceeded in the Rust engine: "GSE1 limit exceeded: <what> over the bound of <n>".
+// SolveError::LimitExceeded in the Rust engine: "GSE2 limit exceeded: <what> over the bound of <n>".
 // The decoded-size limit has its own sentinel.
 func limitErr(what string) error {
 	kind := ErrLimitExceeded
@@ -191,9 +201,9 @@ func limitErr(what string) error {
 		kind = ErrDecodedBytesExceeded
 	}
 	if bound, ok := limitBound(what); ok {
-		return refuse(kind, "GSE1 limit exceeded: %s over the bound of %d", what, bound)
+		return refuse(kind, "GSE2 limit exceeded: %s over the bound of %d", what, bound)
 	}
-	return refuse(kind, "GSE1 limit exceeded: %s", what)
+	return refuse(kind, "GSE2 limit exceeded: %s", what)
 }
 
 // Function flags.
@@ -201,6 +211,8 @@ const (
 	FuncReturnsError          uint8 = 1 << 0
 	FuncReturnsConcreteErrPtr uint8 = 1 << 1
 	FuncExternalMayNil        uint8 = 1 << 2
+	FuncReturnsBoxedErrAny    uint8 = 1 << 3
+	FuncExternalBoxedMayNil   uint8 = 1 << 4
 )
 
 // Slot flags.
@@ -236,6 +248,7 @@ const (
 const (
 	RetLiteralNilErr      uint8 = 1 << 0
 	RetConcreteLiteralNil uint8 = 1 << 1
+	RetBoxedConcreteErr   uint8 = 1 << 2
 )
 
 // Operation kinds.
@@ -251,6 +264,15 @@ const (
 	OpBoxConcreteErr  uint8 = 9
 	OpMarkWritable    uint8 = 10
 	OpUnhandledClose  uint8 = 11
+	OpCallBoxedAny    uint8 = 12
+	OpKillPath        uint8 = 13
+)
+
+// ClosureEffectEdge kinds.
+const (
+	ClosureEffectWriteOut   uint8 = 1
+	ClosureEffectDeferClose uint8 = 2
+	ClosureEffectCaptureIn  uint8 = 3
 )
 
 // Nil assignment hints.
@@ -285,12 +307,28 @@ const (
 )
 
 var (
-	reqMagic  = [4]byte{'G', 'S', 'E', '1'}
-	respMagic = [4]byte{'G', 'S', 'R', '1'}
+	reqMagic  = [4]byte{'G', 'S', 'E', '2'}
+	respMagic = [4]byte{'G', 'S', 'R', '2'}
 
 	// ErrClosed reports a call made after Close or Shutdown.
 	ErrClosed = errors.New("gusseterr: engine closed")
 )
+
+// PathEntry defines one tracked field/deref access path rooted at RootSlot.
+type PathEntry struct {
+	RootSlot uint32
+	StepHash uint64
+}
+
+// ClosureEffectEdge links writable/deferred-close state across closure boundaries in phase 1.
+type ClosureEffectEdge struct {
+	Kind       uint8
+	TargetFunc uint32
+	LocalSlot  uint32
+	RemoteSlot uint32
+	SiteID     uint32
+	BlockIdx   uint32
+}
 
 // TupleMeta describes one (T..., error) call tuple in a function.
 type TupleMeta struct {
@@ -325,15 +363,19 @@ type Terminator struct {
 
 // OpIR is one abstract-interpretation transfer instruction inside a block.
 type OpIR struct {
-	Kind         uint8
-	SiteID       uint32
-	TupleID      uint32
-	SlotA        uint32 // ErrSlot / DstSlot / Slot / InnerSlot / PtrSlot / ResSlot
-	SlotB        uint32 // SrcSlot / CalleeIdx / OuterSlot
-	Companions   []uint32
-	NilHint      uint8
-	WritableHint uint8
-	IsDefer      bool
+	Kind              uint8
+	SiteID            uint32
+	TupleID           uint32
+	SlotA             uint32 // ErrSlot / DstSlot / Slot / InnerSlot / PtrSlot / ResSlot / PathID(OpKillPath)
+	SlotB             uint32 // SrcSlot / CalleeIdx / OuterSlot / RootSlot(OpKillPath)
+	PathID            uint32 // Tracked path index (NoneU32 if none) for OpMarkWritable / OpUnhandledClose
+	DeferScopeFuncIdx uint32 // Enclosing defer-scope func index (NoneU32 if local) for OpUnhandledClose
+	DeferScopeSlot    uint32 // Slot in DeferScopeFuncIdx (NoneU32 if local) for OpUnhandledClose
+	Companions        []uint32
+	NilHint           uint8
+	WritableHint      uint8
+	SyntheticCopy     uint8
+	IsDefer           bool
 }
 
 // BlockIR is one basic block of a function's lowered CFG.
@@ -345,10 +387,12 @@ type BlockIR struct {
 
 // FuncIR is one function's lowered CFG and metadata for the batch package solver.
 type FuncIR struct {
-	Flags     uint8
-	SlotFlags []uint8
-	Tuples    []TupleMeta
-	Blocks    []BlockIR
+	Flags          uint8
+	SlotFlags      []uint8
+	Tuples         []TupleMeta
+	Paths          []PathEntry
+	ClosureEffects []ClosureEffectEdge
+	Blocks         []BlockIR
 }
 
 // Finding is one deduplicated solver diagnostic in canonical order.
@@ -361,11 +405,12 @@ type Finding struct {
 
 // PackageResult holds the converged interprocedural summaries and diagnostics.
 type PackageResult struct {
-	MayReturnNil []bool
-	Findings     []Finding
+	MayReturnNil      []bool
+	MayReturnBoxedNil []bool
+	Findings          []Finding
 }
 
-// EncodePackage serializes funcs into a GSE1 binary request frame.
+// EncodePackage serializes funcs into a GSE2 binary request frame.
 func EncodePackage(funcs []FuncIR) ([]byte, error) {
 	return encodePackage(funcs, MaxFrameBytes)
 }
@@ -374,7 +419,11 @@ func EncodePackage(funcs []FuncIR) ([]byte, error) {
 // so a function that would pass the frame bound is refused before any of it is written. An
 // invalid terminator or op kind has no size here; encodePackage reports it.
 func funcWireSize(fn *FuncIR) uint64 {
-	size := 13 + uint64(len(fn.SlotFlags)) + 9*uint64(len(fn.Tuples))
+	size := uint64(minFuncWireBytes) +
+		uint64(len(fn.SlotFlags)) +
+		tupleWireBytes*uint64(len(fn.Tuples)) +
+		pathWireBytes*uint64(len(fn.Paths)) +
+		closureEffectWireBytes*uint64(len(fn.ClosureEffects))
 	for bi := range fn.Blocks {
 		b := &fn.Blocks[bi]
 		switch b.Term.Kind {
@@ -398,14 +447,14 @@ func funcWireSize(fn *FuncIR) uint64 {
 			switch op.Kind {
 			case OpBindTuple:
 				size += 10 + 4*uint64(len(op.Companions))
-			case OpBindErr, OpObserveErr, OpUseCompanion, OpBoxConcreteErr, OpMarkWritable:
+			case OpBindErr, OpObserveErr, OpUseCompanion, OpBoxConcreteErr:
 				size += 4
 			case OpAssignSlot:
-				size += 10
-			case OpCallConcretePtr, OpShadowErr:
+				size += 11
+			case OpCallConcretePtr, OpCallBoxedAny, OpShadowErr, OpMarkWritable, OpKillPath:
 				size += 8
 			case OpUnhandledClose:
-				size += 5
+				size += 17
 			}
 		}
 	}
@@ -434,10 +483,16 @@ func encodePackage(funcs []FuncIR, maxFrameBytes int) ([]byte, error) {
 		if len(fn.Tuples) > MaxTuples {
 			return nil, fmt.Errorf("gusseterr: func %d tuples %d exceeds %d", fi, len(fn.Tuples), MaxTuples)
 		}
+		if len(fn.Paths) > MaxPathsPerFunc {
+			return nil, fmt.Errorf("gusseterr: func %d paths %d exceeds %d", fi, len(fn.Paths), MaxPathsPerFunc)
+		}
+		if len(fn.ClosureEffects) > MaxClosureEffectsPerFunc {
+			return nil, fmt.Errorf("gusseterr: func %d closure effects %d exceeds %d", fi, len(fn.ClosureEffects), MaxClosureEffectsPerFunc)
+		}
 		if len(fn.Blocks) > MaxBlocks {
 			return nil, fmt.Errorf("gusseterr: func %d blocks %d exceeds %d", fi, len(fn.Blocks), MaxBlocks)
 		}
-		if err := checkStateCells(uint64(len(fn.Blocks)), uint64(len(fn.SlotFlags))); err != nil {
+		if err := checkStateCells(uint64(len(fn.Blocks)), uint64(len(fn.SlotFlags)), uint64(len(fn.Paths))); err != nil {
 			return nil, fmt.Errorf("func %d: %w", fi, err)
 		}
 		size := funcWireSize(&fn)
@@ -452,6 +507,8 @@ func encodePackage(funcs []FuncIR, maxFrameBytes int) ([]byte, error) {
 		buf = append(buf, fn.Flags)
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(fn.SlotFlags)))
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(fn.Tuples)))
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(fn.Paths)))
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(fn.ClosureEffects)))
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(fn.Blocks)))
 		buf = append(buf, fn.SlotFlags...)
 
@@ -459,6 +516,20 @@ func encodePackage(funcs []FuncIR, maxFrameBytes int) ([]byte, error) {
 			buf = binary.LittleEndian.AppendUint32(buf, t.ErrSlot)
 			buf = binary.LittleEndian.AppendUint32(buf, t.CallSiteID)
 			buf = append(buf, t.Flags)
+		}
+
+		for _, p := range fn.Paths {
+			buf = binary.LittleEndian.AppendUint32(buf, p.RootSlot)
+			buf = binary.LittleEndian.AppendUint64(buf, p.StepHash)
+		}
+
+		for _, ce := range fn.ClosureEffects {
+			buf = append(buf, ce.Kind)
+			buf = binary.LittleEndian.AppendUint32(buf, ce.TargetFunc)
+			buf = binary.LittleEndian.AppendUint32(buf, ce.LocalSlot)
+			buf = binary.LittleEndian.AppendUint32(buf, ce.RemoteSlot)
+			buf = binary.LittleEndian.AppendUint32(buf, ce.SiteID)
+			buf = binary.LittleEndian.AppendUint32(buf, ce.BlockIdx)
 		}
 
 		for bi, b := range fn.Blocks {
@@ -519,13 +590,16 @@ func encodePackage(funcs []FuncIR, maxFrameBytes int) ([]byte, error) {
 					for _, cs := range op.Companions {
 						buf = binary.LittleEndian.AppendUint32(buf, cs)
 					}
-				case OpBindErr, OpObserveErr, OpUseCompanion, OpBoxConcreteErr, OpMarkWritable:
+				case OpBindErr, OpObserveErr, OpUseCompanion, OpBoxConcreteErr:
 					buf = binary.LittleEndian.AppendUint32(buf, op.SlotA)
+				case OpMarkWritable:
+					buf = binary.LittleEndian.AppendUint32(buf, op.SlotA)
+					buf = binary.LittleEndian.AppendUint32(buf, op.PathID)
 				case OpAssignSlot:
 					buf = binary.LittleEndian.AppendUint32(buf, op.SlotA)
 					buf = binary.LittleEndian.AppendUint32(buf, op.SlotB)
-					buf = append(buf, op.NilHint, op.WritableHint)
-				case OpCallConcretePtr, OpShadowErr:
+					buf = append(buf, op.NilHint, op.WritableHint, op.SyntheticCopy)
+				case OpCallConcretePtr, OpCallBoxedAny, OpShadowErr, OpKillPath:
 					buf = binary.LittleEndian.AppendUint32(buf, op.SlotA)
 					buf = binary.LittleEndian.AppendUint32(buf, op.SlotB)
 				case OpUnhandledClose:
@@ -535,6 +609,9 @@ func encodePackage(funcs []FuncIR, maxFrameBytes int) ([]byte, error) {
 					} else {
 						buf = append(buf, 0)
 					}
+					buf = binary.LittleEndian.AppendUint32(buf, op.PathID)
+					buf = binary.LittleEndian.AppendUint32(buf, op.DeferScopeFuncIdx)
+					buf = binary.LittleEndian.AppendUint32(buf, op.DeferScopeSlot)
 				default:
 					return nil, fmt.Errorf("gusseterr: func %d block %d op %d invalid kind %d", fi, bi, oi, op.Kind)
 				}
@@ -544,17 +621,31 @@ func encodePackage(funcs []FuncIR, maxFrameBytes int) ([]byte, error) {
 	return buf, nil
 }
 
-// encodedResultLen is the length of the GSR1 frame EncodeResult produces for res.
+// encodedResultLen is the length of the GSR2 frame EncodeResult produces for res.
 func encodedResultLen(res PackageResult) int {
-	return 12 + len(res.MayReturnNil) + len(res.Findings)*12
+	return 12 + len(res.MayReturnNil) + len(res.MayReturnBoxedNil) + len(res.Findings)*12
 }
 
-// EncodeResult serializes res into a GSR1 binary response frame.
+// EncodeResult serializes res into a GSR2 binary response frame.
 func EncodeResult(res PackageResult) []byte {
-	buf := make([]byte, 0, encodedResultLen(res))
+	n := len(res.MayReturnNil)
+	boxed := res.MayReturnBoxedNil
+	if len(boxed) < n {
+		padded := make([]bool, n)
+		copy(padded, boxed)
+		boxed = padded
+	}
+	buf := make([]byte, 0, 12+2*n+len(res.Findings)*12)
 	buf = append(buf, respMagic[:]...)
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(res.MayReturnNil)))
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(n))
 	for _, b := range res.MayReturnNil {
+		if b {
+			buf = append(buf, 1)
+		} else {
+			buf = append(buf, 0)
+		}
+	}
+	for _, b := range boxed[:n] {
 		if b {
 			buf = append(buf, 1)
 		} else {
@@ -570,17 +661,17 @@ func EncodeResult(res PackageResult) []byte {
 	return buf
 }
 
-// DecodeResult parses a GSR1 binary response frame returned by the solver.
+// DecodeResult parses a GSR2 binary response frame returned by the solver.
 func DecodeResult(frame []byte) (PackageResult, error) {
 	if len(frame) < 12 {
-		return PackageResult{}, errors.New("gusseterr: truncated GSR1 response header")
+		return PackageResult{}, errors.New("gusseterr: truncated GSR2 response header")
 	}
 	if !bytes.Equal(frame[:4], respMagic[:]) {
-		return PackageResult{}, fmt.Errorf("gusseterr: invalid GSR1 response magic %q", frame[:4])
+		return PackageResult{}, fmt.Errorf("gusseterr: invalid GSR2 response magic %q", frame[:4])
 	}
 	nFuncs := int(binary.LittleEndian.Uint32(frame[4:8]))
-	if nFuncs > MaxFuncs || 8+nFuncs+4 > len(frame) {
-		return PackageResult{}, errors.New("gusseterr: invalid GSR1 func summary section")
+	if nFuncs > MaxFuncs || 8+2*nFuncs+4 > len(frame) {
+		return PackageResult{}, errors.New("gusseterr: invalid GSR2 func summary section")
 	}
 	mayNil := make([]bool, nFuncs)
 	for i := range nFuncs {
@@ -593,11 +684,23 @@ func DecodeResult(frame []byte) (PackageResult, error) {
 			return PackageResult{}, fmt.Errorf("gusseterr: invalid may_return_nil byte %d", frame[8+i])
 		}
 	}
-	off := 8 + nFuncs
+	mayBoxedNil := make([]bool, nFuncs)
+	boxedOff := 8 + nFuncs
+	for i := range nFuncs {
+		switch frame[boxedOff+i] {
+		case 0:
+			mayBoxedNil[i] = false
+		case 1:
+			mayBoxedNil[i] = true
+		default:
+			return PackageResult{}, fmt.Errorf("gusseterr: invalid may_return_boxed_nil byte %d", frame[boxedOff+i])
+		}
+	}
+	off := 8 + 2*nFuncs
 	nFindings := int(binary.LittleEndian.Uint32(frame[off : off+4]))
 	off += 4
 	if nFindings < 0 || nFindings > (len(frame)-off)/12 || off+nFindings*12 != len(frame) {
-		return PackageResult{}, errors.New("gusseterr: invalid GSR1 findings section length")
+		return PackageResult{}, errors.New("gusseterr: invalid GSR2 findings section length")
 	}
 	findings := make([]Finding, nFindings)
 	for i := range nFindings {
@@ -609,7 +712,7 @@ func DecodeResult(frame []byte) (PackageResult, error) {
 			SubKind:  frame[base+9],
 		}
 	}
-	return PackageResult{MayReturnNil: mayNil, Findings: findings}, nil
+	return PackageResult{MayReturnNil: mayNil, MayReturnBoxedNil: mayBoxedNil, Findings: findings}, nil
 }
 
 // engineKinds maps the code the Rust engine puts in front of its message (SolveError::code,

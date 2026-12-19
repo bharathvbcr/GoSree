@@ -11,14 +11,16 @@ import (
 	"github.com/bharathvbcr/gosree/internal/gusseterr"
 )
 
-// headerOnlyFrame is a GSE1 frame that declares one function with the given counts and then
+// headerOnlyFrame is a GSE2 frame that declares one function with the given counts and then
 // stops. The decoders must reject an over-budget header before they read any body.
 func headerOnlyFrame(slots, tuples, blocks uint32) []byte {
-	f := []byte("GSE1")
+	f := []byte("GSE2")
 	f = binary.LittleEndian.AppendUint32(f, 1)
 	f = append(f, 0)
 	f = binary.LittleEndian.AppendUint32(f, slots)
 	f = binary.LittleEndian.AppendUint32(f, tuples)
+	f = binary.LittleEndian.AppendUint32(f, 0) // paths
+	f = binary.LittleEndian.AppendUint32(f, 0) // closure_effects
 	f = binary.LittleEndian.AppendUint32(f, blocks)
 	return f
 }

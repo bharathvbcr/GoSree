@@ -27,6 +27,8 @@ fn diamond_phi_late_predecessor_propagates_to_downstream_err004_and_err002() {
         flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
         slot_flags: vec![0, 0, 0],
         tuples: vec![],
+        paths: vec![],
+        closure_effects: vec![],
         blocks: vec![
             // bb0: s0 = NonNil; s1 = MustNil; branch true->bb2 (popped first!), false->bb1
             BlockIR {
@@ -38,6 +40,7 @@ fn diamond_phi_late_predecessor_propagates_to_downstream_err004_and_err002() {
                         src_slot: NONE_U32,
                         nil_hint: ASSIGN_NIL_NON_NIL,
                         writable_hint: 0,
+                        synthetic_copy: 0,
                     },
                     OpIR::AssignSlot {
                         site_id: 2,
@@ -45,6 +48,7 @@ fn diamond_phi_late_predecessor_propagates_to_downstream_err004_and_err002() {
                         src_slot: NONE_U32,
                         nil_hint: ASSIGN_NIL_MUST_NIL,
                         writable_hint: 0,
+                        synthetic_copy: 0,
                     },
                 ],
                 term: Terminator::Cond {
@@ -112,6 +116,8 @@ fn diamond_phi_late_predecessor_propagates_to_downstream_err004_and_err002() {
             call_site_id: 10,
             flags: 0,
         }],
+        paths: vec![],
+        closure_effects: vec![],
         blocks: vec![
             BlockIR {
                 phis: vec![],
@@ -190,6 +196,8 @@ fn cyclic_err_link_invalidation_converges_monotonically_without_oscillation() {
             call_site_id: 1,
             flags: 0,
         }],
+        paths: vec![],
+        closure_effects: vec![],
         blocks: vec![
             BlockIR {
                 phis: vec![],
@@ -222,6 +230,7 @@ fn cyclic_err_link_invalidation_converges_monotonically_without_oscillation() {
                     src_slot: NONE_U32,
                     nil_hint: ASSIGN_NIL_MUST_NIL, // err = nil (unlinked from tuple 0!)
                     writable_hint: 0,
+                    synthetic_copy: 0,
                 }],
                 term: Terminator::Cond {
                     true_bb: 1,
@@ -293,15 +302,16 @@ fn gse1_gsr1_binary_protocol_enforces_exact_framing_and_determinism() {
 
     // Disproof 3: Corrupted magic MUST fail closed with `BadMagic`.
     let mut bad_magic = valid_empty;
-    bad_magic[3] = b'2';
+    bad_magic[3] = b'1';
     assert_eq!(
         decode_package(&bad_magic).unwrap_err(),
         SolveError::BadMagic
     );
 
-    // Deterministic `GSR1` encoding check
+    // Deterministic `GSR2` encoding check
     let pkg_res = PackageResult {
         may_return_nil: vec![true, false],
+        may_return_boxed_nil: vec![false, true],
         findings: vec![Finding {
             func_idx: 0,
             site_id: 42,
