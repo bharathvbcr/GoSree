@@ -1380,9 +1380,46 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)(?:\s|$)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
 )
+
+func isRelativeTargetMnemonic(mn string) bool {
+	if mn == "CALL" || mn == "B" || mn == "BL" || mn == "CBZ" || mn == "CBNZ" || mn == "TBZ" || mn == "TBNZ" {
+		return true
+	}
+	if strings.HasPrefix(mn, "J") || strings.HasPrefix(mn, "LOOP") || strings.HasPrefix(mn, "B.") {
+		return true
+	}
+	switch mn {
+	case "BEQ", "BNE", "BCS", "BHS", "BCC", "BLO", "BMI", "BPL", "BVS", "BVC", "BHI", "BLS", "BGE", "BLT", "BGT", "BLE":
+		return true
+	}
+	return false
+}
+
+func normalizeObjdumpInstruction(instrFields []string, baseAddr uint64, hasBase bool) string {
+	if hasBase && baseAddr > 0 && len(instrFields) > 1 && isRelativeTargetMnemonic(instrFields[0]) {
+		rebased := make([]string, len(instrFields))
+		copy(rebased, instrFields)
+		for i := 1; i < len(rebased); i++ {
+			tok := rebased[i]
+			trailingComma := strings.HasSuffix(tok, ",")
+			core := strings.TrimSuffix(tok, ",")
+			if strings.HasPrefix(core, "0x") {
+				if target, err := strconv.ParseUint(core[2:], 16, 64); err == nil && target >= baseAddr {
+					core = fmt.Sprintf("0x%x", target-baseAddr)
+					if trailingComma {
+						core += ","
+					}
+					rebased[i] = core
+				}
+			}
+		}
+		instrFields = rebased
+	}
+	return stmpCounterRe.ReplaceAllString(strings.Join(instrFields, " "), "..stmp")
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1394,15 +1431,23 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		}
 		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
+	return parseObjdumpPackageText(string(out), symPrefix, forbidCapSymbols, forbidGosreeRoot)
+}
+
+func parseObjdumpPackageText(objdumpOut, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	funcs := make(map[string][]string)
 	var curFn string
-	for _, raw := range strings.Split(string(out), "\n") {
+	var baseAddr uint64
+	var hasBase bool
+	for _, raw := range strings.Split(objdumpOut, "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
 		}
 		if m := anyTextHeaderRe.FindStringSubmatch(line); m != nil {
 			fullSym := m[1]
+			hasBase = false
+			baseAddr = 0
 			if forbidCapSymbols && (strings.HasPrefix(fullSym, capPath+".") || (forbidGosreeRoot && strings.HasPrefix(fullSym, rootPath+"/"))) {
 				return nil, fmt.Errorf("erased archive retained forbidden gosree symbol %s", fullSym)
 			}
@@ -1425,11 +1470,17 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
 			continue
 		}
+		if !hasBase {
+			if addr, parseErr := strconv.ParseUint(strings.TrimPrefix(fields[1], "0x"), 16, 64); parseErr == nil {
+				baseAddr = addr
+				hasBase = true
+			}
+		}
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		normalized := normalizeObjdumpInstruction(fields[3:], baseAddr, hasBase)
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil

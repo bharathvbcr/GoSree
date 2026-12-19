@@ -459,3 +459,65 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestParseObjdumpPackageTextRebasesAddressesAndMatchesComplexHeaders(t *testing.T) {
+	// Go 1.27 objdump on .a archives emits archive-global instruction addresses
+	// rather than 0-based function-relative addresses, and generic/method TEXT
+	// headers contain parentheses and spaces.
+	origDump := `
+TEXT main.main(SB) /tmp/orig/main.go
+  main.go:10	0x3c40	493b6610		CMPQ SP, 0x10(R14)
+  main.go:10	0x3c44	7657			JBE 0x3c9d
+  main.go:11	0x3c46	b810000000		MOVL $0x10, AX
+  main.go:11	0x3c54	e800000000		CALL 0x3c59	[1:5]R_CALL:runtime.convT64<1>
+  main.go:12	0x3c9d	e800000000		CALL 0x3ca2	[1:5]R_CALL:runtime.morestack_noctxt
+  main.go:12	0x3ca2	eb9c			JMP main.main(SB)
+
+TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go
+  type.go:1	0x8900	493b6610		CMPQ SP, 0x10(R14)
+  type.go:1	0x8904	760a			JBE 0x8910
+`
+	erasedDump := `
+TEXT main.main(SB) /tmp/erased/main.go
+  main.go:10	0x2f75	493b6610		CMPQ SP, 0x10(R14)
+  main.go:10	0x2f79	7657			JBE 0x2fd2
+  main.go:11	0x2f7b	b810000000		MOVL $0x10, AX
+  main.go:11	0x2f89	e800000000		CALL 0x2f8e	[1:5]R_CALL:runtime.convT64<1>
+  main.go:12	0x2fd2	e800000000		CALL 0x2fd7	[1:5]R_CALL:runtime.morestack_noctxt
+  main.go:12	0x2fd7	eb9c			JMP main.main(SB)
+
+TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go
+  type.go:1	0x7100	493b6610		CMPQ SP, 0x10(R14)
+  type.go:1	0x7104	760a			JBE 0x7110
+`
+	origFuncs, err := parseObjdumpPackageText(origDump, "main.", false, false)
+	if err != nil {
+		t.Fatalf("parseObjdumpPackageText(orig) failed: %v", err)
+	}
+	erasedFuncs, err := parseObjdumpPackageText(erasedDump, "main.", true, true)
+	if err != nil {
+		t.Fatalf("parseObjdumpPackageText(erased) failed: %v", err)
+	}
+	if len(origFuncs["main"]) != 6 {
+		t.Fatalf("expected 6 instructions in main (without leaking sync/atomic), got %d: %v", len(origFuncs["main"]), origFuncs["main"])
+	}
+	if strings.Join(origFuncs["main"], "\n") != strings.Join(erasedFuncs["main"], "\n") {
+		t.Fatalf("rebased instructions should match:\norig:   %v\nerased: %v", origFuncs["main"], erasedFuncs["main"])
+	}
+	if origFuncs["main"][1] != "JBE 0x5d" {
+		t.Fatalf("expected rebased JBE target 0x5d, got %q", origFuncs["main"][1])
+	}
+	if origFuncs["main"][2] != "MOVL $0x10, AX" {
+		t.Fatalf("immediate operand must not be rebased, got %q", origFuncs["main"][2])
+	}
+
+	// Distinct relative branch target must still differ after rebasing.
+	driftedDump := strings.Replace(erasedDump, "JBE 0x2fd2", "JBE 0x2fd4", 1)
+	driftedFuncs, err := parseObjdumpPackageText(driftedDump, "main.", true, true)
+	if err != nil {
+		t.Fatalf("parseObjdumpPackageText(drifted) failed: %v", err)
+	}
+	if strings.Join(origFuncs["main"], "\n") == strings.Join(driftedFuncs["main"], "\n") {
+		t.Fatalf("drifted relative branch target must not compare equal")
+	}
+}
