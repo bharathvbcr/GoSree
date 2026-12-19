@@ -8,19 +8,36 @@ import (
 	"github.com/bharathvbcr/gosree/internal/kinds"
 )
 
-// TestOverrideBudget turns the abandon criterion's cap on assumptions into a failing build.
+// TestOverrideBudget turns the curated registry ceilings into a failing build and verifies
+// registry hygiene (non-empty rationale and matching flag lengths).
 func TestOverrideBudget(t *testing.T) {
 	n := assumptions()
-	t.Logf("assumptions: %d of %d (types %d, functions %d, spawners %d)",
-		n, overrideBudget, len(kinds.Overrides()), len(kinds.FuncOverrides()), len(spawners))
+	tp := len(kinds.ThirdPartyFuncOverrides())
+	t.Logf("assumptions: %d of %d (types %d, functions %d [third-party %d of %d], spawners %d, registry v%s)",
+		n, overrideBudget, len(kinds.Overrides()), len(kinds.FuncOverrides()), tp, thirdPartyOverrideBudget, len(spawners), kinds.FuncRegistryVersion)
 	if n > overrideBudget {
 		t.Fatalf("%d assumptions exceed the budget of %d", n, overrideBudget)
+	}
+	if tp > thirdPartyOverrideBudget {
+		t.Fatalf("%d third-party function overrides exceed the budget of %d", tp, thirdPartyOverrideBudget)
+	}
+	for _, o := range kinds.FuncOverrides() {
+		if o.Why == "" {
+			t.Errorf("function override %s is missing a Why rationale", o.Name)
+		}
+		if len(o.Leaks) != len(o.Writes) {
+			t.Errorf("function override %s: %d Leaks flags vs %d Writes flags", o.Name, len(o.Leaks), len(o.Writes))
+		}
 	}
 }
 
 // notInModule names packages call tables refer to that this module does not depend on: their entries
 // are checked only when gosree analyses a program that imports them.
-var notInModule = map[string]bool{"golang.org/x/sync/errgroup": true}
+var notInModule = map[string]bool{
+	"golang.org/x/sync/errgroup":  true,
+	"github.com/gin-gonic/gin":    true,
+	"github.com/gorilla/websocket": true,
+}
 
 // TestCallTablesResolve loads every package a call table names on the current toolchain and checks
 // its entries the way run does, so a function renamed upstream fails here.

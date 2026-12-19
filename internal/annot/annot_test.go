@@ -166,3 +166,32 @@ func TestBorrowDirectives(t *testing.T) {
 		t.Errorf("UnsafeScopes: got %d, want 1", got)
 	}
 }
+
+func TestIfaceEffectDirectives(t *testing.T) {
+	results := analysistest.Run(t, analysistest.TestData(), annot.Analyzer, "iface", "ifaceuser")
+	if len(results) != 2 {
+		t.Fatalf("got %d results, want 2", len(results))
+	}
+	ix := results[0].Result.(*annot.Index)
+	// Info, Emit, Peek, Request, Dup (first valid directive kept) = 5 annotated methods.
+	if got := len(ix.IfaceEffects); got != 5 {
+		t.Errorf("IfaceEffects: got %d, want 5", got)
+	}
+	for fn, eff := range ix.IfaceEffects {
+		switch fn.Name() {
+		case "Info":
+			if len(eff.NoEscape) != 2 || !eff.NoEscape[0] || !eff.NoEscape[1] || !eff.ReadOnly[0] || !eff.ReadOnly[1] {
+				t.Errorf("Info effect = %+v, want all true", eff)
+			}
+		case "Request":
+			if len(eff.NoEscape) != 3 || eff.NoEscape[0] || !eff.NoEscape[1] || eff.NoEscape[2] ||
+				eff.ReadOnly[0] || !eff.ReadOnly[1] || eff.ReadOnly[2] {
+				t.Errorf("Request effect = %+v, want only param 1 (req) true", eff)
+			}
+		}
+	}
+	userIx := results[1].Result.(*annot.Index)
+	if got := len(userIx.AllIfaceEffects()); got < 4 {
+		t.Errorf("ifaceuser imported AllIfaceEffects: got %d, want >= 4", got)
+	}
+}

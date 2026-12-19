@@ -13,6 +13,8 @@
 //	//gosree:rob p, q          on a func: parameters p and q are read-only second-class borrows (\rob / &T)
 //	//gosree:mut               on a local assignment b := &x: marks b as an active mutable borrow
 //	//gosree:rob               on a local assignment b := &x: marks b as an active read-only borrow
+//	//gosree:readonly [p, q]   on an interface method: implementations must not write through receiver/params (or named params)
+//	//gosree:noescape [p, q]   on an interface method: implementations must not retain/leak receiver/params (or named params)
 //
 // The inline block form (/*gosree:mut*/, /*gosree:rob*/) is read the same way.
 // A directive attaches to the declaration whose doc comment it is in, to the statement, spec or
@@ -98,6 +100,43 @@ type Index struct {
 	RobVars map[*types.Var]bool
 	// Borrows maps AST positions of borrow statements/expressions to their BorrowKind.
 	Borrows map[token.Pos]BorrowKind
+	// IfaceEffects maps interface method *types.Func declarations in this package to their
+	// //gosree:readonly and //gosree:noescape annotations.
+	IfaceEffects map[*types.Func]IfaceEffect
+	// importedIfaceEffects maps imported interface method *types.Func objects to their
+	// imported IfaceEffectFact values for O(1) lookup by downstream analyzers.
+	importedIfaceEffects map[*types.Func]IfaceEffect
+}
+
+// IfaceEffectFor returns the interface effect annotation on fn (local or imported) in O(1) time.
+func (ix *Index) IfaceEffectFor(fn *types.Func) (IfaceEffect, bool) {
+	if ix == nil || fn == nil {
+		return IfaceEffect{}, false
+	}
+	orig := fn.Origin()
+	if eff, ok := ix.IfaceEffects[orig]; ok {
+		return eff, true
+	}
+	if eff, ok := ix.importedIfaceEffects[orig]; ok {
+		return eff, true
+	}
+	return IfaceEffect{}, false
+}
+
+// AllIfaceEffects returns a combined map of all local and imported interface method effect
+// annotations visible in this package.
+func (ix *Index) AllIfaceEffects() map[*types.Func]IfaceEffect {
+	if ix == nil || (len(ix.IfaceEffects) == 0 && len(ix.importedIfaceEffects) == 0) {
+		return nil
+	}
+	out := make(map[*types.Func]IfaceEffect, len(ix.IfaceEffects)+len(ix.importedIfaceEffects))
+	for fn, eff := range ix.importedIfaceEffects {
+		out[fn] = eff
+	}
+	for fn, eff := range ix.IfaceEffects {
+		out[fn] = eff
+	}
+	return out
 }
 
 // HoldsDirectives counts the //gosree:holds directives.
@@ -203,18 +242,32 @@ var Analyzer = &analysis.Analyzer{
 	Name:       "safeannot",
 	Doc:        "parse //gosree: directives (reports malformed ones as " + CategoryMalformed + ")",
 	Run:        run,
+	FactTypes:  []analysis.Fact{new(IfaceEffectFact)},
 	ResultType: reflect.TypeFor[*Index](),
 }
 
 func run(pass *analysis.Pass) (any, error) {
 	ix := &Index{
-		IsoVars:  map[*types.Var]bool{},
-		ImmTypes: map[*types.TypeName]token.Pos{},
-		Guarded:  map[*types.Var]*types.Var{},
-		Holds:    map[*types.Func][]*types.Var{},
-		MubVars:  map[*types.Var]bool{},
-		RobVars:  map[*types.Var]bool{},
-		Borrows:  map[token.Pos]BorrowKind{},
+		IsoVars:              map[*types.Var]bool{},
+		ImmTypes:             map[*types.TypeName]token.Pos{},
+		Guarded:              map[*types.Var]*types.Var{},
+		Holds:                map[*types.Func][]*types.Var{},
+		MubVars:              map[*types.Var]bool{},
+		RobVars:              map[*types.Var]bool{},
+		Borrows:              map[token.Pos]BorrowKind{},
+		IfaceEffects:         map[*types.Func]IfaceEffect{},
+		importedIfaceEffects: map[*types.Func]IfaceEffect{},
+	}
+	for _, of := range pass.AllObjectFacts() {
+		if f, ok := of.Fact.(*IfaceEffectFact); ok {
+			if fn, ok := of.Object.(*types.Func); ok && fn.Pkg() != pass.Pkg {
+				ix.importedIfaceEffects[fn.Origin()] = IfaceEffect{
+					NoEscape: append([]bool(nil), f.NoEscape...),
+					ReadOnly: append([]bool(nil), f.ReadOnly...),
+					Pos:      fn.Pos(),
+				}
+			}
+		}
 	}
 	a := &applier{
 		pass:   pass,
@@ -242,7 +295,7 @@ func run(pass *analysis.Pass) (any, error) {
 			scanCapMarkers(pass, ix, file)
 			continue
 		}
-		starts, ends, structOf := lineStarts(pass.Fset, file)
+		starts, ends, structOf, ifaceOf := lineStarts(pass.Fset, file)
 		inField := fieldListsOf(file, dirs)
 		for _, cg := range file.Comments {
 			for _, c := range cg.List {
@@ -256,10 +309,18 @@ func run(pass *analysis.Pass) (any, error) {
 					continue
 				}
 				target, inline := attach(pass.Fset, cg, c, starts, ends)
-				a.apply(cg, lead, verb, args, target, inline, structOf)
+				a.apply(cg, lead, verb, args, target, inline, structOf, ifaceOf)
 			}
 		}
 		scanCapMarkers(pass, ix, file)
+	}
+	for fn, eff := range ix.IfaceEffects {
+		if fn.Pkg() == pass.Pkg {
+			pass.ExportObjectFact(fn, &IfaceEffectFact{
+				NoEscape: append([]bool(nil), eff.NoEscape...),
+				ReadOnly: append([]bool(nil), eff.ReadOnly...),
+			})
+		}
 	}
 	return ix, nil
 }
@@ -315,7 +376,7 @@ func visibleReason(s string) bool {
 
 // apply applies one directive outside a field list. A directive that is reported as malformed has no
 // effect at all: every check below runs before the Index changes.
-func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target ast.Node, inline bool, structOf map[*ast.Field]*ast.StructType) {
+func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target ast.Node, inline bool, structOf map[*ast.Field]*ast.StructType, ifaceOf map[*ast.Field]*ast.InterfaceType) {
 	pass, ix := a.pass, a.ix
 	switch verb {
 	case "unsafe":
@@ -356,6 +417,8 @@ func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target as
 		a.applyBorrow(lead, verb, args, target, BorrowMut)
 	case "rob", "ref":
 		a.applyBorrow(lead, verb, args, target, BorrowRob)
+	case "readonly", "noescape":
+		applyIfaceEffect(pass, ix, target, lead, verb, args, ifaceOf, a.malformed)
 	default:
 		a.unknown(lead, verb)
 	}
@@ -618,12 +681,14 @@ func typeSpec(n ast.Node) *ast.TypeSpec {
 	return nil
 }
 
-// lineStarts maps each line to the outermost statement, declaration, spec or struct field that starts
-// on it (and ends on it, for multi-line statements), and records the struct each field belongs to.
-func lineStarts(fset *token.FileSet, file *ast.File) (map[int]ast.Node, map[int]ast.Node, map[*ast.Field]*ast.StructType) {
+// lineStarts maps each line to the outermost statement, declaration, spec, struct field, or
+// interface method that starts on it (and ends on it, for multi-line statements), and records the
+// struct or interface each field belongs to.
+func lineStarts(fset *token.FileSet, file *ast.File) (map[int]ast.Node, map[int]ast.Node, map[*ast.Field]*ast.StructType, map[*ast.Field]*ast.InterfaceType) {
 	starts := map[int]ast.Node{}
 	ends := map[int]ast.Node{}
 	structOf := map[*ast.Field]*ast.StructType{}
+	ifaceOf := map[*ast.Field]*ast.InterfaceType{}
 	mark := func(n ast.Node) {
 		line := physLine(fset, n.Pos())
 		if _, seen := starts[line]; !seen {
@@ -652,10 +717,16 @@ func lineStarts(fset *token.FileSet, file *ast.File) (map[int]ast.Node, map[int]
 				mark(f)
 				markEnd(f)
 			}
+		case *ast.InterfaceType:
+			for _, f := range n.Methods.List {
+				ifaceOf[f] = n
+				mark(f)
+				markEnd(f)
+			}
 		}
 		return true
 	})
-	return starts, ends, structOf
+	return starts, ends, structOf, ifaceOf
 }
 
 // attach finds the node a directive applies to: a node starting or ending on the same line (inline is

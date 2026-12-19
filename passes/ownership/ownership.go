@@ -46,6 +46,9 @@ const (
 	HandlerWrite = "SAFE008"
 	// GuardViolation is an access to //gosree:guarded_by memory without its mutex (lockset.go).
 	GuardViolation = "SAFE009"
+	// IfaceEffect is a concrete method violating a //gosree:readonly or //gosree:noescape contract
+	// declared on an interface method it implements (iface.go).
+	IfaceEffect = "SAFE010"
 	// BorrowEscape is a stack-scoped borrow crossing a goroutine boundary.
 	BorrowEscape = "CAP003"
 	// UseAfterSynced is reported for SAFE003 uses that every path reaches only after a
@@ -241,6 +244,7 @@ func run(pass *analysis.Pass) (any, error) {
 	st.contracts = st.buildContractIndex(fns)
 	st.computeSummaries(fns)
 	st.exportFacts(fns)
+	st.checkIfaceConformance(fns)
 	st.collectGlobalMutations(fns)
 
 	for _, fn := range fns {

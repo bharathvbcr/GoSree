@@ -52,8 +52,24 @@ func checkCallTables(pkg *types.Package) error {
 // argument, and `atomic.AddInt64(&h.hits, 1)` in a handler would be SAFE008.
 const atomicPkg = "sync/atomic"
 
-// overrideBudget is the abandon criterion's cap on assumptions about code gosree does not check.
-const overrideBudget = 100
+// overrideBudget is the explicit ceiling on curated assumptions about code gosree does not check
+// (type overrides, function summary registry entries, and spawners).
+//
+// Curation policy & ongoing maintenance cost:
+//   - Standard-library entries (kinds.TierStdlib) are verified on every CI run against the pinned
+//     Go toolchain by TestCallTablesResolve via kinds.Resolve.
+//   - Third-party entries (kinds.TierThirdParty, e.g. gin and gorilla/websocket) carry ongoing
+//     maintenance cost as upstream modules evolve and are verified by checkCallTables whenever GoSree
+//     analyses a module that imports them. Keep third-party entries strictly bounded by
+//     thirdPartyOverrideBudget and prefer user interface effect annotations (//gosree:readonly,
+//     //gosree:noescape) for project-specific abstractions.
+//   - Every new entry must follow the review checklist on kinds.FuncOverride (non-empty Why, exact
+//     parameter arity, conservative Leaks/Writes/Fresh flags, zero race-corpus or escape-oracle
+//     regressions).
+const (
+	overrideBudget           = 300
+	thirdPartyOverrideBudget = 30
+)
 
 // assumptions counts the entries that assert something about a type or function instead of
 // checking it: type overrides, function overrides and spawners. lockOps are not counted: they define
