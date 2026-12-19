@@ -21,6 +21,7 @@ This document provides a comprehensive reference for all diagnostic codes emitte
 | **[SAFE007](#safe007-malformed-directive)** | `internal/annot` | Malformed, mispositioned, unknown, or unresolvable directive (and, only when the `safestale` analyzer is run, a stale `//gosree:unsafe`) |
 | **[SAFE008](#safe008-self-racing-handler-writes)** | `passes/ownership` | HTTP handler writes shared receiver or captured memory |
 | **[SAFE009](#safe009-guarded-memory-access-violation)** | `passes/ownership` | Guarded memory accessed without holding required mutex |
+| **[SAFE010](#safe010-synchronization-primitive-protocol-violation)** | `passes/ownership` | Unsafe concurrent operation on a channel, mutex, or `sync.WaitGroup` |
 | **[BORROW001](#borrow001-second-class-borrow-storage-violation)** | `passes/borrow` | Second-class borrow stored in struct field or package global |
 | **[BORROW002](#borrow002-conflicting-borrows)** | `passes/borrow` | Conflicting simultaneous mutable or aliased borrows (NLL) |
 | **[BORROW003](#borrow003-owner-mutation-during-active-borrow)** | `passes/borrow` | Owner mutated or moved while active borrow exists |
@@ -423,6 +424,68 @@ func (s *SafeMap) Get(key string) int {
     s.mu.RLock()
     defer s.mu.RUnlock()
     return s.data[key] // OK: s.mu held via RLock
+}
+```
+
+---
+
+## SAFE010: Synchronization Primitive Protocol Violation
+
+### Semantics
+Channels, `*sync.Mutex` / `*sync.RWMutex`, and `*sync.WaitGroup` are treated as shareable by assumption in `internal/kinds` so valid concurrent usage does not trigger `SAFE002`/`SAFE003`. `SAFE010` checks three intra-procedural lifecycle invariants on local synchronization primitives shared with directly captured closures:
+- **Concurrent channel send vs close**: Calling `close(c)` in one goroutine while another goroutine (or the parent) sends on `c` (via `c <- v` or a send case in `select`) without a proven happens-before barrier (such as sending strictly before spawning the closer, or joining the sender before closing). Concurrent `close(c)` with receive (`<-c`), `len(c)`, and `cap(c)` remains allowed.
+- **Overwriting a shared mutex**: Assigning to a local `sync.Mutex` or `sync.RWMutex` cell (`mu = sync.Mutex{}`) that is shared with a spawned goroutine (either inside a spawned goroutine or in the parent after spawning a goroutine that uses the mutex). Initial setup stores before spawning and overwrites of unshared local mutexes remain allowed.
+- **Unsafe `WaitGroup.Add` in a goroutine**: Calling `wg.Add(delta)` (with positive or non-constant `delta`) inside a spawned goroutine while the parent or another goroutine calls `wg.Wait()` on the same `sync.WaitGroup` without a proven synchronization barrier ordering `Add` before `Wait`. Channel handshakes where the child calls `Add` before sending on a channel that the parent receives from before calling `Wait` remain allowed.
+
+Messages:
+- `SAFE010: channel close may race with concurrent send on the same channel`
+- `SAFE010: overwriting shared sync.Mutex may race with concurrent use` (or `sync.RWMutex`)
+- `SAFE010: WaitGroup.Add called in a goroutine may race with Wait; call Add before starting the goroutine or synchronize before Wait`
+
+### Failing Example
+```go
+package example
+
+import "sync"
+
+func BadSync() {
+    c := make(chan int, 1)
+    go func() {
+        close(c) // SAFE010: channel close may race with concurrent send on the same channel
+    }()
+    c <- 1
+
+    var mu sync.Mutex
+    go func() {
+        mu = sync.Mutex{} // SAFE010: overwriting shared sync.Mutex may race with concurrent use
+    }()
+    mu.Lock()
+
+    var wg sync.WaitGroup
+    go func() {
+        wg.Add(1) // SAFE010: WaitGroup.Add called in a goroutine may race with Wait; call Add before starting the goroutine or synchronize before Wait
+        wg.Done()
+    }()
+    wg.Wait()
+}
+```
+
+### Passing Remediation
+```go
+package example
+
+import "sync"
+
+func GoodSync() {
+    c := make(chan int, 1)
+    var wg sync.WaitGroup
+    wg.Add(1)
+    go func() {
+        c <- 1
+        wg.Done()
+    }()
+    wg.Wait()
+    close(c) // OK: sender joined before close
 }
 ```
 

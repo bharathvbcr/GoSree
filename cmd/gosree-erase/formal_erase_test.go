@@ -459,3 +459,63 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestRebaseBranchTarget(t *testing.T) {
+	cases := []struct {
+		name string
+		pc   string
+		in   []string
+		want string
+	}{
+		{
+			name: "forward_jbe_rebased",
+			pc:   "0x3c43",
+			in:   []string{"JBE", "0x3c9d"},
+			want: "JBE PC+0x5a",
+		},
+		{
+			name: "forward_jbe_shifted_archive_offset_matches",
+			pc:   "0x2f78",
+			in:   []string{"JBE", "0x2fd2"},
+			want: "JBE PC+0x5a",
+		},
+		{
+			name: "backward_jmp_rebased",
+			pc:   "0x24b90",
+			in:   []string{"JMP", "0x24b80"},
+			want: "JMP PC-0x10",
+		},
+		{
+			name: "call_rebased_preserves_relocation",
+			pc:   "0x3c54",
+			in:   []string{"CALL", "0x3c59", "[1:5]R_CALL:runtime.convT64<1>"},
+			want: "CALL PC+0x5 [1:5]R_CALL:runtime.convT64<1>",
+		},
+		{
+			name: "indirect_call_untouched",
+			pc:   "0x2d60",
+			in:   []string{"CALL", "CX", "[0:0]R_CALLIND"},
+			want: "CALL CX [0:0]R_CALLIND",
+		},
+		{
+			name: "immediate_operand_untouched",
+			pc:   "0x3c50",
+			in:   []string{"MOVL", "$0x10,", "AX"},
+			want: "MOVL $0x10, AX",
+		},
+		{
+			name: "memory_displacement_untouched",
+			pc:   "0x3c40",
+			in:   []string{"CMPQ", "SP,", "0x10(R14)"},
+			want: "CMPQ SP, 0x10(R14)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := strings.Join(rebaseBranchTarget(tc.pc, tc.in), " ")
+			if got != tc.want {
+				t.Fatalf("rebaseBranchTarget(%q, %v) = %q, want %q", tc.pc, tc.in, got, tc.want)
+			}
+		})
+	}
+}
