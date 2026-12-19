@@ -459,3 +459,42 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizePCRelativeOperands(t *testing.T) {
+	// Identical forward/backward branches and relocated calls at different archive base PCs
+	// must normalize to identical PC-relative displacements.
+	origFwd := strings.Join(normalizePCRelativeOperands(0x3c42, []string{"JBE", "0x3c9d"}), " ")
+	erasedFwd := strings.Join(normalizePCRelativeOperands(0x2f77, []string{"JBE", "0x2fd2"}), " ")
+	if origFwd != "JBE pc+0x5b" || origFwd != erasedFwd {
+		t.Fatalf("forward branch mismatch: orig=%q erased=%q", origFwd, erasedFwd)
+	}
+
+	origBack := strings.Join(normalizePCRelativeOperands(0x1fd0e, []string{"JE", "0x1fc36"}), " ")
+	erasedBack := strings.Join(normalizePCRelativeOperands(0x10d0e, []string{"JE", "0x10c36"}), " ")
+	if origBack != "JE pc-0xd8" || origBack != erasedBack {
+		t.Fatalf("backward branch mismatch: orig=%q erased=%q", origBack, erasedBack)
+	}
+
+	origCall := strings.Join(normalizePCRelativeOperands(0x3c54, []string{"CALL", "0x3c59", "[1:5]R_CALL:runtime.convT64<1>"}), " ")
+	erasedCall := strings.Join(normalizePCRelativeOperands(0x2f89, []string{"CALL", "0x2f8e", "[1:5]R_CALL:runtime.convT64<1>"}), " ")
+	if origCall != "CALL pc+0x5 [1:5]R_CALL:runtime.convT64<1>" || origCall != erasedCall {
+		t.Fatalf("call normalization mismatch: orig=%q erased=%q", origCall, erasedCall)
+	}
+
+	armCBZ := strings.Join(normalizePCRelativeOperands(0x1000, []string{"CBZ", "R0,", "0x1018"}), " ")
+	if armCBZ != "CBZ R0, pc+0x18" {
+		t.Fatalf("arm64 CBZ normalization = %q, want %q", armCBZ, "CBZ R0, pc+0x18")
+	}
+
+	// A 1-byte shift in branch target must remain distinct.
+	driftedFwd := strings.Join(normalizePCRelativeOperands(0x2f77, []string{"JBE", "0x2fd3"}), " ")
+	if driftedFwd == origFwd {
+		t.Fatalf("expected 1-byte branch target drift to produce distinct token, got %q", driftedFwd)
+	}
+
+	// Non-branch instructions and immediate/memory operands must be untouched.
+	nonBranch := strings.Join(normalizePCRelativeOperands(0x3c42, []string{"MOVL", "$0x10,", "AX"}), " ")
+	if nonBranch != "MOVL $0x10, AX" {
+		t.Fatalf("non-branch instruction altered: %q", nonBranch)
+	}
+}
