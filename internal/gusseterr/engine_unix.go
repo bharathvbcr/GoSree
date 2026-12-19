@@ -3,10 +3,7 @@
 package gusseterr
 
 /*
-#cgo noescape gosree_gusset_init
-#cgo nocallback gosree_gusset_init
 #cgo LDFLAGS: -L${SRCDIR}/../../rust/target/gusset
-int gosree_gusset_init(void);
 */
 import "C"
 
@@ -23,16 +20,13 @@ import (
 )
 
 const (
-	opcodeSolve         uint32 = 0
-	opcodeSelfTestPanic uint32 = 0x7fff_0001
-	maxInlineFrame             = 4096
-	poolSize                   = 4
+	engineSolver   = "solver"
+	engineSelfTest = "selftest"
+	maxInlineFrame = 4096
+	poolSize       = 4
 )
 
 var (
-	registerOnce sync.Once
-	registerErr  error
-
 	engineMu  sync.Mutex
 	current   atomic.Pointer[gusset.Handle]
 	closed    atomic.Bool
@@ -42,13 +36,6 @@ var (
 	// bufferMem orders reads/writes of Rust-owned Buffer slices against Handle.Close.
 	bufferMem sync.RWMutex
 )
-
-func register() error {
-	if n := C.gosree_gusset_init(); n != 0 {
-		return fmt.Errorf("gusseterr: %d engine opcodes failed to register", int(n))
-	}
-	return nil
-}
 
 // NativeActive reports whether the in-process Rust Gusset engine is linked.
 func NativeActive() bool { return true }
@@ -71,11 +58,10 @@ func sharedHandle() (*gusset.Handle, error) {
 	if h := current.Load(); h != nil {
 		return h, nil
 	}
-	registerOnce.Do(func() { registerErr = register() })
-	if registerErr != nil {
-		return nil, registerErr
-	}
-	h, err := gusset.Open(gusset.WithPoolSize(poolSize))
+	h, err := gusset.Open(
+		gusset.WithPoolSize(poolSize),
+		gusset.WithEngineName(engineSolver),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -149,8 +135,8 @@ func SolveFrame(ctx context.Context, frame []byte) ([]byte, error) {
 	if ctx == nil {
 		return nil, errors.New("gusseterr: nil context")
 	}
-	// Pin opcode 0 so no caller context carrying opcodeSelfTestPanic can reach the shared handle.
-	sctx := gusset.ContextWithOpcode(ctx, opcodeSolve)
+	// Pin the solver engine name so no caller context carrying the self-test opcode can reach the shared handle.
+	sctx := gusset.ContextWithEngineName(ctx, engineSolver)
 	for attempt := range 2 {
 		h, err := sharedHandle()
 		if err != nil {
@@ -235,7 +221,7 @@ func SelfTest(ctx context.Context) error {
 	if _, err := sharedHandle(); err != nil {
 		return err
 	}
-	h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithOpcode(opcodeSelfTestPanic))
+	h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithEngineName(engineSelfTest))
 	if err != nil {
 		return fmt.Errorf("gusseterr self-test open: %w", err)
 	}
