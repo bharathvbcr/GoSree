@@ -253,10 +253,12 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 	// channel) can be mutated concurrently by external callers and is not init-only immutable.
 	leaksMutable := false
 	if st.ssa.Pkg != nil && (st.ssa.Pkg.Pkg == nil || st.ssa.Pkg.Pkg.Name() != "main") {
-		markEscape := func(orig globalOrigin) {
+		markEscape := func(orig globalOrigin, exportedBoundary bool) {
 			if orig.global != nil && orig.global.Pkg == st.ssa.Pkg {
 				mutated[orig.global] = true
-				leaksMutable = true
+				if exportedBoundary {
+					leaksMutable = true
+				}
 			}
 		}
 		for _, mem := range st.ssa.Pkg.Members {
@@ -285,7 +287,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 					}
 					for _, r := range x.Results {
 						if orig, ok := st.globalMutArgOrigin(r); ok {
-							markEscape(orig)
+							markEscape(orig, true)
 						}
 					}
 				case *ssa.Store:
@@ -294,11 +296,11 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 						return
 					}
 					if dstG, ok := st.globalRoot(x.Addr); ok && dstG.Pkg == st.ssa.Pkg && token.IsExported(dstG.Name()) {
-						markEscape(orig)
+						markEscape(orig, true)
 						return
 					}
 					if exportedFn && rootsAtParam(x.Addr, fn) {
-						markEscape(orig)
+						markEscape(orig, true)
 					}
 				case *ssa.MapUpdate:
 					orig, ok := st.globalMutArgOrigin(x.Value)
@@ -306,15 +308,21 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 						return
 					}
 					if dstG, ok := st.globalRoot(x.Map); ok && dstG.Pkg == st.ssa.Pkg && token.IsExported(dstG.Name()) {
-						markEscape(orig)
+						markEscape(orig, true)
 						return
 					}
 					if exportedFn && rootsAtParam(x.Map, fn) {
-						markEscape(orig)
+						markEscape(orig, true)
 					}
 				case *ssa.Send:
 					if orig, ok := st.globalMutArgOrigin(x.X); ok {
-						markEscape(orig)
+						exportedChan := exportedFn
+						if !exportedChan {
+							if dstG, ok := st.globalRoot(x.Chan); ok && dstG.Pkg == st.ssa.Pkg && token.IsExported(dstG.Name()) {
+								exportedChan = true
+							}
+						}
+						markEscape(orig, exportedChan)
 					}
 				}
 			})
@@ -986,6 +994,9 @@ func (w *globalWalk) root(v ssa.Value) (globalOrigin, bool) {
 func (w *globalWalk) callResult(x *ssa.Call, resIdx int) (globalOrigin, bool) {
 	callee := x.Call.StaticCallee()
 	if callee == nil || resIdx < 0 {
+		return globalOrigin{}, false
+	}
+	if callee.Pkg != nil && callee.Pkg.Pkg != nil && callee.Pkg.Pkg.Path() == "testing" && callee.Name() == "MainStart" {
 		return globalOrigin{}, false
 	}
 	if len(callee.Blocks) == 0 {

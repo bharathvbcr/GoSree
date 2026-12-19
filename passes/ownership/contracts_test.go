@@ -10,7 +10,7 @@ import (
 
 func TestStdlibCapabilityContracts(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
-		"capcontracts/capcontracts.go": `package capcontracts
+		"capcontracts/capcontracts.go": `package capcontracts // want package:"global pkg"
 
 import (
 	"bytes"
@@ -44,7 +44,7 @@ var (
 	initOnlyRoutes = map[string]int{"health": 1}
 	mutableRoutes  = map[string]int{"mut": 1} // want "SAFE006"
 	escapedRoutes  = map[string]int{"esc": 1}
-	appendBuf      = make([]int, 0, 4)
+	appendBuf      = make([]int, 0, 4) // want "SAFE006"
 	liveSlice      atomic.Pointer[SliceSnap]
 )
 

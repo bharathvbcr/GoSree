@@ -368,7 +368,7 @@ var kept []map[string]int // want "SAFE006"
 
 func Keep(m map[string]int) { kept = append(kept, m) } // want Keep:"ownership summary"
 `,
-		"p/p.go": `package p
+		"p/p.go": `package p // want package:"global pkg"
 
 import (
 	"keeper"
