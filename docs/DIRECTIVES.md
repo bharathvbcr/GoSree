@@ -169,7 +169,7 @@ type SafeCounter struct {
 ```
 
 - **Scope:** Unexported struct fields, unexported package variables, local variables. The mutex must be a sibling field, a package variable, or a local in scope, of type `sync.Mutex`/`sync.RWMutex`. Guarding an exported name, guarding the mutex itself, an embedded field, or a second guard on one variable is `SAFE007`.
-- **Several names on one declaration:** extra names after the mutex (`//gosree:guarded_by mu a`) restrict the guard to those names.
+- **Several names on one declaration:** extra names after the mutex (`//gosree:guarded_by mu a`) restrict the guard to those names. Filter matching is **fail-closed**: every listed identifier must match a declared field or variable on that declaration, and at least one variable must be guarded; otherwise `SAFE007` is reported and no partial guard is recorded.
 - **Access Discipline (`SAFE009`):**
   - Read access requires `mu.Lock()` or `mu.RLock()`.
   - Write access requires `mu.Lock()`.
@@ -194,22 +194,25 @@ func (s *SafeCounter) incrementLocked() {
 
 ---
 
-### 2.7 `//gosree:unsafe <reason>` (Scoped Escape Hatch)
+### 2.7 `//gosree:unsafe(RULE1,RULE2) <reason>` (Rule-Scoped Escape Hatch)
 
-Selectively suppresses diagnostics for the attached statement, spec, or function declaration.
+Selectively suppresses diagnostics of the listed rule(s) for the attached statement, spec, or function declaration.
 
 ```go
-//gosree:unsafe legacy interop with external library
+//gosree:unsafe(SAFE001) legacy interop with external library
 externalLibrary.UnsafeCall(ptr)
 ```
 
-- **Requirement:** A reason with at least one letter or digit. A missing or invisible-only reason, an unattached hatch, a hatch on the line of a multi-line block's opening brace, or an exact duplicate scope is `SAFE007`.
-- **Coverage:** On its own line above a statement, or in a declaration's doc comment, it covers the whole statement or declaration. At the end of a code line it covers that line's statement except the bodies of multi-line blocks in it.
-- **Borrow-conflict span:** `BORROW002` is reported at the second borrow of a pair. A hatch whose coverage (above) contains the statement of *either* borrow of the pair mutes it, so a hatch on the first borrow silences a conflict reported at the second; a hatch on some other statement between them does not. Both hatches are recorded as used when both cover a borrow site.
-- **Shared-load writes (`SAFE005`):** a write through a value loaded from an atomic container (`atomic.Pointer.Load`, `atomic.Value.Load`) is muted by a hatch on the `Load` only while *every* `Load` that reaches the written value is hatched. If an unhatched `Load` of the same container reaches the same write, even through a different chain of calls (directly or through helpers), the write is reported and the hatch on the other `Load` mutes nothing for it. Reaching is followed to a fixpoint before anything is reported, so the verdict, and whether `safestale` counts the hatch as used, does not depend on how many calls lie between a `Load` and the write. A hatch that mutes nothing else is then stale.
-- **Which passes honor it:** `unsafeban`, `ownership`, `borrow` (`passes/borrow/check.go`, `passes/borrow/storage.go`) and `errcheck` (mutes `ERR001`-`ERR005`, `passes/errcheck/errcheck.go`). Each pass reports a muted finding through `Index.Mute`, which is what marks the hatch as used. An escape hatch that mutes only a `BORROW004` or `ERR001` finding is properly recorded as used and is never falsely flagged as stale (`RB-STALE`).
+- **Requirement:** Every escape hatch must list one or more comma-separated, valid suppressible rule identifiers in parentheses (`SAFE001`-`SAFE006`, `SAFE008`-`SAFE010`, `BORROW001`-`BORROW004`, `ERR001`-`ERR005`) followed by whitespace and a reason containing at least one letter or digit.
+  - Bare `//gosree:unsafe <reason>` (without a rule list), unknown rule names, duplicate rules within one hatch, and `SAFE007` (which cannot be suppressed) are rejected with `SAFE007` and mute nothing.
+  - A missing or invisible-only reason, an unattached hatch, a hatch on the line of a multi-line block's opening brace, or a duplicate hatch covering an overlapping rule on the exact same AST span is `SAFE007`.
+  - Multiple hatches on the same AST span are permitted when their rule sets are disjoint (for example, `//gosree:unsafe(SAFE001)` and `//gosree:unsafe(SAFE003)` on the same statement).
+- **Coverage & Local-Only Muting:** On its own line above a statement, or in a declaration's doc comment, a hatch covers the whole statement or declaration. At the end of a code line it covers that line's statement except the bodies of multi-line blocks in it.
+  - Muting is **strictly local** to the diagnostic's reported source position. A hatch on a channel send, goroutine launch, `iso` call, `atomic.Pointer.Load`/`atomic.Value.Load`, or first borrow does **not** propagate to silence downstream findings reported at later statements (such as post-move `SAFE003`, downstream shared-load `SAFE005`, or a `BORROW002` conflict reported at the second borrow).
+  - For `BORROW002`, which is reported at the second conflicting borrow, only a hatch covering that second borrow's position mutes the conflict.
+- **Which passes honor it:** `unsafeban`, `ownership`, `borrow` (`passes/borrow/check.go`, `passes/borrow/storage.go`) and `errcheck` (mutes `ERR001`-`ERR005`, `passes/errcheck/errcheck.go`). Each pass queries `Index.Mute(pos, rule)` with the diagnostic's rule code, which marks that `(hatch, rule)` entry as used.
 - **Auditability:** `cmd/gosree-corpus` reports a hatch ratio (suppressed transfers over all transfers, `hatch_ratio` in its JSON).
-- **Stale Detection:** The `safestale` analyzer (`internal/annot/stale`) reports a hatch that mutes nothing as `SAFE007` (`stale escape hatch: this //gosree:unsafe mutes no finding of any rule; remove it`), but `cmd/gosree` does not register it, so the shipped binary does not emit that diagnostic. The ownership pass still counts such scopes in its stats (`UnsafeStale`).
+- **Stale Detection:** The `safestale` analyzer (`internal/annot/stale`) is registered in both `cmd/gosree` and `cmd/gosree-gate`. It reports `SAFE007` for every hatch that mutes no finding (`stale escape hatch: ...`) and for every unused rule entry inside a multi-rule hatch (`stale escape hatch rule ...`). The ownership pass also counts unused scopes in its stats (`UnsafeStale`).
 
 ---
 
