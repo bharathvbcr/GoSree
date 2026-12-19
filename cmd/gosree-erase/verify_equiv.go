@@ -1429,8 +1429,36 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		ops := append([]string(nil), fields[3:]...)
+		normalizePCRelTarget(fields[1], ops)
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(ops, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func isPCRelBranchOrCall(mnemonic string) bool {
+	return mnemonic == "CALL" || strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "LOOP")
+}
+
+// normalizePCRelTarget converts an absolute archive-offset branch or call target
+// (e.g. `JBE 0x75da` or `CALL 0x75e4` emitted by `go tool objdump` on amd64
+// object archives) into a PC-relative offset (`PC+0x...` / `PC-0x...`). Archive
+// layout shifts when erased packages omit cap symbols, moving every function's
+// base offset by a constant while preserving exact relative branch displacements.
+func normalizePCRelTarget(pcField string, ops []string) {
+	if len(ops) < 2 || !isPCRelBranchOrCall(ops[0]) || !strings.HasPrefix(ops[1], "0x") {
+		return
+	}
+	instrPC, err1 := strconv.ParseUint(pcField[2:], 16, 64)
+	targetPC, err2 := strconv.ParseUint(ops[1][2:], 16, 64)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	delta := int64(targetPC - instrPC)
+	if delta >= 0 {
+		ops[1] = fmt.Sprintf("PC+0x%x", delta)
+	} else {
+		ops[1] = fmt.Sprintf("PC-0x%x", -delta)
+	}
 }
