@@ -1380,9 +1380,41 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
 )
+
+func parseBareHexAddr(s string) (uint64, bool) {
+	if !strings.HasPrefix(s, "0x") || len(s) <= 2 {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(s[2:], 16, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func normalizeObjdumpInst(pcStr string, instFields []string) string {
+	// Convert absolute hex branch/call target addresses (e.g. "JBE 0x3c9d",
+	// "CALL 0x3c59 [1:5]R_CALL:...") emitted by go tool objdump on amd64 into
+	// exact PC-relative offsets ("PC+0x59", "PC-0x10") so identical functions
+	// placed at different archive offsets compare equal while any genuine
+	// control-flow or operand drift still fails.
+	if len(instFields) >= 2 && (instFields[0] == "CALL" || strings.HasPrefix(instFields[0], "J")) {
+		if target, ok := parseBareHexAddr(instFields[1]); ok {
+			if pc, ok := parseBareHexAddr(pcStr); ok {
+				instFields = append([]string(nil), instFields...)
+				if target >= pc {
+					instFields[1] = fmt.Sprintf("PC+0x%x", target-pc)
+				} else {
+					instFields[1] = fmt.Sprintf("PC-0x%x", pc-target)
+				}
+			}
+		}
+	}
+	return stmpCounterRe.ReplaceAllString(strings.Join(instFields, " "), "..stmp")
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1429,7 +1461,7 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		normalized := normalizeObjdumpInst(fields[1], fields[3:])
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil

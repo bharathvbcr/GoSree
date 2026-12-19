@@ -33,7 +33,7 @@ func viaReflect(v reflect.Value) {
 	_ = swap
 }
 
-type intSetter interface {
+type intSetter interface { // want intSetter:"reflect_value_iface"
 	SetInt(int64)
 	Pointer() uintptr
 }

@@ -459,3 +459,59 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizeObjdumpInstAndTextHeader(t *testing.T) {
+	headers := []struct {
+		line string
+		want string
+	}{
+		{
+			line: "TEXT example.com/equivprobe.LoadSlot(SB) gofile../tmp/sample.go",
+			want: "example.com/equivprobe.LoadSlot",
+		},
+		{
+			line: "TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) gofile../usr/local/go/src/sync/atomic/type.go",
+			want: "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap",
+		},
+		{
+			line: "TEXT example.com/equivprobe.(*Box).Get(SB) gofile../tmp/box.go",
+			want: "example.com/equivprobe.(*Box).Get",
+		},
+	}
+	for _, tc := range headers {
+		m := anyTextHeaderRe.FindStringSubmatch(tc.line)
+		if m == nil || m[1] != tc.want {
+			t.Fatalf("anyTextHeaderRe(%q) = %v, want %q", tc.line, m, tc.want)
+		}
+	}
+
+	// Same relative jump offset at two different archive addresses must normalize identically.
+	a := normalizeObjdumpInst("0x3c44", []string{"JBE", "0x3c9d"})
+	b := normalizeObjdumpInst("0x2f79", []string{"JBE", "0x2fd2"})
+	if a != "JBE PC+0x59" || a != b {
+		t.Fatalf("forward branch normalization mismatch: a=%q b=%q", a, b)
+	}
+
+	// Different relative jump offset must NOT normalize identically.
+	c := normalizeObjdumpInst("0x2f79", []string{"JBE", "0x2fd4"})
+	if c == a {
+		t.Fatalf("distinct relative branch targets must differ: %q vs %q", a, c)
+	}
+
+	// Backward branch and CALL with relocation.
+	back := normalizeObjdumpInst("0x2100", []string{"JMP", "0x20f0"})
+	if back != "JMP PC-0x10" {
+		t.Fatalf("backward branch = %q, want %q", back, "JMP PC-0x10")
+	}
+	callA := normalizeObjdumpInst("0x3c54", []string{"CALL", "0x3c59", "[1:5]R_CALL:runtime.convT64<1>"})
+	callB := normalizeObjdumpInst("0x2f89", []string{"CALL", "0x2f8e", "[1:5]R_CALL:runtime.convT64<1>"})
+	if callA != "CALL PC+0x5 [1:5]R_CALL:runtime.convT64<1>" || callA != callB {
+		t.Fatalf("CALL normalization mismatch: a=%q b=%q", callA, callB)
+	}
+
+	// Immediate operands must remain untouched.
+	imm := normalizeObjdumpInst("0x2000", []string{"MOVL", "$0x10,", "AX"})
+	if imm != "MOVL $0x10, AX" {
+		t.Fatalf("immediate operand altered: %q", imm)
+	}
+}
