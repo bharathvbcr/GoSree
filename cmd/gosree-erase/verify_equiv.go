@@ -1429,8 +1429,60 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		instrFields := fields[3:]
+		if pc, err := strconv.ParseUint(fields[1][2:], 16, 64); err == nil && isPCRelativeBranchOrCall(mnemonic) {
+			instrFields = normalizePCRelativeTargets(instrFields, pc)
+		}
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(instrFields, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func isPCRelativeBranchOrCall(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "B" || mnemonic == "BL" {
+		return true
+	}
+	if strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "LOOP") ||
+		strings.HasPrefix(mnemonic, "B.") ||
+		strings.HasPrefix(mnemonic, "CBZ") || strings.HasPrefix(mnemonic, "CBNZ") ||
+		strings.HasPrefix(mnemonic, "TBZ") || strings.HasPrefix(mnemonic, "TBNZ") {
+		return true
+	}
+	switch mnemonic {
+	case "BEQ", "BNE", "BLT", "BLE", "BGT", "BGE", "BHI", "BHS", "BLO", "BLS", "BMI", "BPL", "BVS", "BVC":
+		return true
+	}
+	return false
+}
+
+func normalizePCRelativeTargets(instrFields []string, pc uint64) []string {
+	out := make([]string, len(instrFields))
+	copy(out, instrFields)
+	for i := 1; i < len(out); i++ {
+		tok := out[i]
+		if strings.HasPrefix(tok, "[") {
+			break
+		}
+		trailingComma := strings.HasSuffix(tok, ",")
+		bare := strings.TrimSuffix(tok, ",")
+		if !strings.HasPrefix(bare, "0x") || len(bare) <= 2 {
+			continue
+		}
+		target, err := strconv.ParseUint(bare[2:], 16, 64)
+		if err != nil {
+			continue
+		}
+		var repl string
+		if target >= pc {
+			repl = fmt.Sprintf("pc+0x%x", target-pc)
+		} else {
+			repl = fmt.Sprintf("pc-0x%x", pc-target)
+		}
+		if trailingComma {
+			repl += ","
+		}
+		out[i] = repl
+	}
+	return out
 }
