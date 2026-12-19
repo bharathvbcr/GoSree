@@ -605,7 +605,12 @@ func (st *state) globalMutArg(v ssa.Value) (*ssa.Global, bool) {
 // is reported (GlobalCut) where v is computed: with the budget of 64 values this had, it stopped
 // thousands of times on one service and each time read as "not a package variable".
 func (st *state) globalRoot(v ssa.Value) (*ssa.Global, bool) {
-	w := globalWalk{seen: map[ssa.Value]bool{}}
+	if st.globalSeen == nil {
+		st.globalSeen = map[ssa.Value]bool{}
+	} else {
+		clear(st.globalSeen)
+	}
+	w := globalWalk{seen: st.globalSeen}
 	g, ok := w.root(v)
 	if !ok && w.cut {
 		pos := v.Pos()
