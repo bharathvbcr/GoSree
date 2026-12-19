@@ -459,3 +459,65 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizeObjdumpInstruction(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		want string
+	}{
+		{
+			name: "forward jump orig offset",
+			line: "main.go:42 0x75b4 7624 JBE 0x75da",
+			want: "JBE pc+0x26",
+		},
+		{
+			name: "forward jump erased offset",
+			line: "main.go:42 0x4b90 7624 JBE 0x4bb6",
+			want: "JBE pc+0x26",
+		},
+		{
+			name: "backward jump",
+			line: "main.go:49 0x1fc34 ebca JMP 0x1fc00",
+			want: "JMP pc-0x34",
+		},
+		{
+			name: "call with relocation",
+			line: "main.go:42 0x75df e800000000 CALL 0x75e4 [1:5]R_CALL:runtime.morestack_noctxt",
+			want: "CALL pc+0x5 [1:5]R_CALL:runtime.morestack_noctxt",
+		},
+		{
+			name: "indirect call untouched",
+			line: "main.go:45 0x75d0 ffd1 CALL CX [0:0]R_CALLIND",
+			want: "CALL CX [0:0]R_CALLIND",
+		},
+		{
+			name: "symbolic jump untouched",
+			line: "main.go:42 0x75e9 e900000000 JMP main.ShadowedLocalCap(SB)",
+			want: "JMP main.ShadowedLocalCap(SB)",
+		},
+		{
+			name: "immediate and memory operands untouched",
+			line: "main.go:42 0x75b0 493b6610 CMPQ SP, 0x10(R14)",
+			want: "CMPQ SP, 0x10(R14)",
+		},
+		{
+			name: "arm64 cbz target normalized",
+			line: "main.go:10 0x1200 b40001a0 CBZ R0, 0x1234",
+			want: "CBZ R0, pc+0x34",
+		},
+		{
+			name: "stmp counter still normalized",
+			line: "main.go:10 0x1200 488d0500000000 LEAQ 0(IP), AX [3:7]R_PCREL:main..stmp_42",
+			want: "LEAQ 0(IP), AX [3:7]R_PCREL:main..stmp",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := normalizeObjdumpInstruction(strings.Fields(tc.line))
+			if got != tc.want {
+				t.Fatalf("normalizeObjdumpInstruction(%q) = %q, want %q", tc.line, got, tc.want)
+			}
+		})
+	}
+}
