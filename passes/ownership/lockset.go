@@ -1822,7 +1822,7 @@ func killCondLocker(s lockset, v ssa.Value) {
 	seen := map[ssa.Value]bool{}
 	var walk func(cur ssa.Value)
 	walk = func(cur ssa.Value) {
-		if cur == nil || seen[cur] || len(seen) >= 64 {
+		if cur == nil || seen[cur] {
 			return
 		}
 		seen[cur] = true
@@ -1929,7 +1929,7 @@ func argValues(v ssa.Value) []ssa.Value {
 	seen := map[ssa.Value]bool{}
 	var walk func(cur ssa.Value)
 	walk = func(cur ssa.Value) {
-		if cur == nil || seen[cur] || len(seen) >= 128 {
+		if cur == nil || seen[cur] {
 			return
 		}
 		seen[cur] = true
