@@ -1382,6 +1382,7 @@ func compareArchiveTextEquivalence(
 var (
 	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	bareHexAddrRe   = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
@@ -1428,6 +1429,23 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
+		}
+		// Rebase bare hex branch/call target addresses relative to the
+		// instruction PC so Go 1.27+ archive-offset objdump addresses
+		// compare equal when symbol layout shifts between archives.
+		if instrAddr, err := strconv.ParseUint(fields[1], 0, 64); err == nil {
+			for i := 4; i < len(fields); i++ {
+				if bareHexAddrRe.MatchString(fields[i]) {
+					if targetAddr, err := strconv.ParseUint(fields[i], 0, 64); err == nil {
+						delta := int64(targetAddr) - int64(instrAddr)
+						if delta >= 0 {
+							fields[i] = fmt.Sprintf("PC+%#x", delta)
+						} else {
+							fields[i] = fmt.Sprintf("PC-%#x", -delta)
+						}
+					}
+				}
+			}
 		}
 		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
