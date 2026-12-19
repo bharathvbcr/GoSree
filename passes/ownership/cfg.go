@@ -84,10 +84,6 @@ func reachableAfterTransferWithMask(g *graph, t transfer, seen []bool) func(ssa.
 	}
 }
 
-func reachableAfterTransfer(t transfer) func(ssa.Instruction) bool {
-	return reachableAfterTransferWithMask(nil, t, reachableBlocksForTransfer(t))
-}
-
 func usesValue(ins ssa.Instruction, w ssa.Value) bool {
 	var buf [8]*ssa.Value
 	for _, op := range ins.Operands(buf[:0]) {
@@ -127,14 +123,6 @@ type use struct {
 	at     ssa.Instruction
 	pos    token.Pos
 	synced bool
-}
-
-// useAfter finds a use of w that can execute after s without w being redefined first. It prefers a
-// path with no synchronisation (channel receive, select, WaitGroup.Wait, Lock) between s and the use;
-// if every such use is preceded by synchronisation, the returned use has synced set. A join (see
-// forkjoin.go) hands the moved memory back, so paths stop there like at a redefinition.
-func useAfter(s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins map[ssa.Instruction]bool) (use, bool) {
-	return useAfterForGraph(nil, s, cb, w, joins, nil)
 }
 
 func hasReachableReferrer(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, reachMask []bool) bool {

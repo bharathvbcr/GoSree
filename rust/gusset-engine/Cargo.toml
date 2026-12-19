@@ -2,6 +2,7 @@
 name = "gosree-gusset-engine"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 publish = false
 description = "Umbrella staticlib linking gusset with GoSree's Rust error-discipline CFG solver"
 

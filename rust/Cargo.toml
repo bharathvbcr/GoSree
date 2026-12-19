@@ -4,6 +4,10 @@ resolver = "2"
 
 [profile.dev]
 panic = "unwind"
+overflow-checks = true
 
 [profile.release]
 panic = "unwind"
+
+[profile.test]
+overflow-checks = true

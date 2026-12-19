@@ -472,10 +472,10 @@ func scaleChain(n int, calleeFirst bool) string {
 
 // scaleRow is the measurement of one shape at one size.
 type scaleRow struct {
-	n             int
-	gosree, ssa   time.Duration // gosree's analyzers; buildssa alone (its prerequisite) on the same packages
-	alloc         uint64
-	diags, rounds int
+	n           int
+	gosree, ssa time.Duration // gosree's analyzers; buildssa alone (its prerequisite) on the same packages
+	alloc       uint64
+	diags       int
 }
 
 // scaleMeasureShape measures a shape at the given sizes, min of reps runs each.
