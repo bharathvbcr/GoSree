@@ -1429,8 +1429,66 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		instFields := rebaseBranchTarget(fields[1], fields[3:])
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(instFields, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+// isPCRelativeBranchOrCall reports whether mnemonic is a branch, jump, or call
+// instruction whose target operand may be printed by `go tool objdump` as an
+// absolute archive/section hex address (e.g. `JBE 0x3c9d`, `CALL 0x3c59` on
+// amd64) rather than a PC-relative offset.
+func isPCRelativeBranchOrCall(mn string) bool {
+	if mn == "CALL" || mn == "JMP" || mn == "B" || mn == "BL" ||
+		mn == "CBZ" || mn == "CBNZ" || mn == "TBZ" || mn == "TBNZ" {
+		return true
+	}
+	return strings.HasPrefix(mn, "J") || strings.HasPrefix(mn, "LOOP") || strings.HasPrefix(mn, "B.")
+}
+
+// rebaseBranchTarget converts an absolute hex branch/call target address into
+// an exact PC-relative offset (`PC+0x...` / `PC-0x...`) using the instruction's
+// own PC. On amd64, `go tool objdump` on `.a` package archives renders
+// PC-relative jump/call targets using the archive member's offset, which shifts
+// uniformly between annotated and erased builds even when the machine code is
+// byte-for-byte identical. Immediate operands (`$0x...`), memory displacements
+// (`0x10(SP)`), and relocations (`[1:5]R_CALL:...`) are left untouched.
+func rebaseBranchTarget(pcField string, instFields []string) []string {
+	if len(instFields) < 2 || !isPCRelativeBranchOrCall(instFields[0]) {
+		return instFields
+	}
+	instPC, err := strconv.ParseUint(strings.TrimPrefix(pcField, "0x"), 16, 64)
+	if err != nil {
+		return instFields
+	}
+	var out []string
+	for i := 1; i < len(instFields); i++ {
+		tok := instFields[i]
+		if strings.HasPrefix(tok, "[") {
+			break
+		}
+		if !strings.HasPrefix(tok, "0x") {
+			continue
+		}
+		targetAddr, err := strconv.ParseUint(strings.TrimPrefix(tok, "0x"), 16, 64)
+		if err != nil {
+			continue
+		}
+		if out == nil {
+			out = make([]string, len(instFields))
+			copy(out, instFields)
+		}
+		delta := int64(targetAddr) - int64(instPC)
+		if delta >= 0 {
+			out[i] = fmt.Sprintf("PC+0x%x", delta)
+		} else {
+			out[i] = fmt.Sprintf("PC-0x%x", -delta)
+		}
+	}
+	if out == nil {
+		return instFields
+	}
+	return out
 }
