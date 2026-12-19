@@ -25,6 +25,7 @@ import (
 	"go/token"
 	"go/types"
 	"reflect"
+	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -131,9 +132,10 @@ type state struct {
 	pass *analysis.Pass
 	ix   *annot.Index
 	ssa  *buildssa.SSA
-	cls  *kinds.Classifier
-	imm  map[*types.TypeName]bool
-	sums map[*ssa.Function]*summary
+	cls    *kinds.Classifier
+	imm    map[*types.TypeName]bool
+	hasImm bool
+	sums   map[*ssa.Function]*summary
 	// sumFor is the function whose summary is being worked out, and sumReaders the functions
 	// that read each summary while theirs was (summaryRead). A summary that changes sends its
 	// readers round again (computeSummaries).
@@ -167,14 +169,6 @@ type state struct {
 	// the first time globalEscapes is asked, and is nil until then.
 	globalFns      []*ssa.Function
 	escapedGlobals map[*ssa.Global]bool
-	// immRets caches what each callee's single-result returns trace to (see immReturns); only
-	// final results are kept here. immScratch holds provisional ones until the outermost trace
-	// returns, tagged with immRound; immStack and immBusy are the traces in progress.
-	immRets    map[*ssa.Function][]immRet
-	immScratch map[*ssa.Function]immScratchEntry
-	immRound   int
-	immStack   []immFrame
-	immBusy    map[*ssa.Function]int
 	// immIn caches immInValueType: the imm type each type holds by value, or nil.
 	immIn map[types.Type]types.Type
 	// loadWalk is the walk the shared-load check follows values back with, and forwardedCalls are
@@ -232,6 +226,15 @@ func run(pass *analysis.Pass) (any, error) {
 	for _, ok := range st.imm {
 		if ok {
 			st.stats.Imm++
+			st.hasImm = true
+		}
+	}
+	if !st.hasImm {
+		for _, f := range pass.AllObjectFacts() {
+			if imf, ok := f.Fact.(*ImmFact); ok && imf.Imm {
+				st.hasImm = true
+				break
+			}
 		}
 	}
 	st.cls = st.newClassifier()
@@ -349,6 +352,11 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.Links = append([]Link(nil), s.links...)
 			f.Fresh = s.fresh
 			f.FreshResult = append([]bool(nil), s.freshResult...)
+			if slices.Contains(s.frozenResult, true) || !slices.Equal(s.frozenWriteParam, s.writeParam) || !slices.Equal(s.frozenLinks, s.links) {
+				f.FrozenWrites = append([]bool(nil), s.frozenWriteParam...)
+				f.FrozenResult = append([]bool(nil), s.frozenResult...)
+				f.FrozenLinks = append([]Link(nil), s.frozenLinks...)
+			}
 			if acq != nil {
 				f.Acquires = append([]acquire(nil), acq[fn]...)
 			}

@@ -1380,9 +1380,13 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
 )
+
+func isPCRelTargetMnemonic(mn string) bool {
+	return mn == "CALL" || strings.HasPrefix(mn, "J") || strings.HasPrefix(mn, "LOOP")
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1428,6 +1432,24 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
+		}
+		// On amd64, go tool objdump renders PC-relative branch/call targets as
+		// absolute section offsets (e.g. "JBE 0x3c9d", "CALL 0x3c59"), which
+		// shift when a function's placement in the archive changes between the
+		// original and erased builds. Normalize them relative to the
+		// instruction PC so identical code compares equal while any real
+		// branch/target drift still fails.
+		if len(fields) >= 5 && isPCRelTargetMnemonic(mnemonic) && strings.HasPrefix(fields[4], "0x") {
+			if pc, err1 := strconv.ParseUint(strings.TrimPrefix(fields[1], "0x"), 16, 64); err1 == nil {
+				if target, err2 := strconv.ParseUint(strings.TrimPrefix(fields[4], "0x"), 16, 64); err2 == nil {
+					delta := int64(target) - int64(pc)
+					if delta >= 0 {
+						fields[4] = fmt.Sprintf("pc+0x%x", delta)
+					} else {
+						fields[4] = fmt.Sprintf("pc-0x%x", -delta)
+					}
+				}
+			}
 		}
 		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)

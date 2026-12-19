@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/kinds"
 )
 
 // The alias analysis is per-function Steensgaard unification: every pointer-bearing SSA value has a
@@ -32,16 +34,23 @@ const (
 	// evWrite: memory is written through a value of the class (writeOf), here or in a callee. It is
 	// not a leak; summaries read it along the forward pointee chain only (pointsTo).
 	evWrite
+	// evFrozen: the class carries //gosree:imm provenance in the frozen-value graph.
+	evFrozen
 )
 
 type event struct {
-	kind   eventKind
-	instr  ssa.Instruction // nil for parameters and free variables
-	pos    token.Pos
-	desc   string
-	param  int         // index of the parameter (or -1); the parameter's own foreign event is not a leak of itself
-	free   int         // index of the free variable (or -1)
-	global *ssa.Global // set when the event originates from a package variable
+	kind      eventKind
+	instr     ssa.Instruction // nil for parameters and free variables
+	pos       token.Pos
+	desc      string
+	param     int         // index of the parameter (or -1); the parameter's own foreign event is not a leak of itself
+	free      int         // index of the free variable (or -1)
+	global    *ssa.Global // set when the event originates from a package variable
+	immType   types.Type  // set on evFrozen: the //gosree:imm type whose memory this class reaches
+	origin    ssa.Value   // set on evFrozen: the SSA value introducing frozen provenance
+	writeAddr ssa.Value   // set on evWrite in frozen mode: the address/argument written
+	callWrite bool        // set on evWrite in frozen mode: true for writes via calls (may write pointsTo(c))
+	leakOnly  bool        // set on evWrite in frozen mode: true when triggered only by leaking a non-shareable field addr
 	// byContract is 1 + the index of the parameter whose contract at a call of this function
 	// accounts for this event, or 0. Two kinds of event are accounted for: a publish of the
 	// parameter that the index records for the function (directPublish, or a callForwards rule
@@ -89,6 +98,7 @@ type transfer struct {
 type graph struct {
 	st         *state
 	fn         *ssa.Function
+	frozen     bool
 	nodes      map[ssa.Value]*node
 	transfers  []transfer
 	final      map[ssa.Value]bool
@@ -144,6 +154,46 @@ func (st *state) buildGraph(fn *ssa.Function) *graph {
 	return g
 }
 
+// buildFrozenGraph builds a Steensgaard alias graph in frozen-value mode: it tracks //gosree:imm
+// values, imm-bearing containers, and non-deeply-immutable values (such as error) so that writes
+// through aliases, captures, type assertions, containers, and multi-value returns are caught as
+// SAFE005 without affecting ownership transfer tracking (SAFE002/SAFE003/SAFE004).
+func (st *state) buildFrozenGraph(fn *ssa.Function) *graph {
+	g := &graph{
+		st:         st,
+		fn:         fn,
+		frozen:     true,
+		nodes:      map[ssa.Value]*node{},
+		idx:        map[ssa.Instruction]int{},
+		regions:    map[*node]map[*node]bool{},
+		regionVals: map[*node][]ssa.Value{},
+	}
+	for _, b := range fn.Blocks {
+		for i, ins := range b.Instrs {
+			g.idx[ins] = i
+			if d, ok := ins.(*ssa.Defer); ok {
+				g.defers = append(g.defers, d)
+			}
+		}
+	}
+	for i, p := range fn.Params {
+		if n := g.val(p); n != nil {
+			n.events = append(n.events, event{kind: evForeign, pos: p.Pos(), desc: "parameter " + p.Name(), param: i, free: -1})
+		}
+	}
+	for i, fv := range fn.FreeVars {
+		if n := g.val(fv); n != nil {
+			n.events = append(n.events, event{kind: evForeign, pos: fv.Pos(), desc: "captured variable " + fv.Name(), param: -1, free: i})
+		}
+	}
+	for _, b := range fn.Blocks {
+		for _, ins := range b.Instrs {
+			g.instr(ins)
+		}
+	}
+	return g
+}
+
 func (g *graph) idxOf(ins ssa.Instruction) int {
 	if g != nil {
 		if i, ok := g.idx[ins]; ok {
@@ -176,9 +226,51 @@ func (g *graph) val(v ssa.Value) *node {
 		g.nodes[v] = nil
 		return nil
 	}
-	if g.final[v] {
+	if !g.frozen && g.final[v] {
 		g.nodes[v] = nil
 		return nil
+	}
+	if g.frozen {
+		switch v := v.(type) {
+		case *ssa.Const, *ssa.Function, *ssa.Builtin:
+		default:
+			if kinds.IsPointerOverride(v.Type()) {
+				g.nodes[v] = nil
+				return nil
+			}
+			pt := pointee(v.Type())
+			var immT types.Type
+			if pt != nil {
+				immT = g.st.immInValueType(pt)
+			}
+			isImmPtr := immT != nil
+			if !g.st.cls.DeeplyImmutable(v.Type()) || isImmPtr {
+				n = g.newNode()
+				if isImmPtr {
+					n.events = append(n.events, event{
+						kind:    evFrozen,
+						pos:     v.Pos(),
+						immType: immT,
+						origin:  v,
+						param:   -1,
+						free:    -1,
+					})
+				} else if sl, ok := v.Type().Underlying().(*types.Slice); ok {
+					if it := g.st.immInValueType(sl.Elem()); it != nil {
+						n.events = append(n.events, event{
+							kind:    evFrozen,
+							pos:     v.Pos(),
+							immType: it,
+							origin:  v,
+							param:   -1,
+							free:    -1,
+						})
+					}
+				}
+			}
+		}
+		g.nodes[v] = n
+		return n
 	}
 	switch v := v.(type) {
 	case *ssa.Const, *ssa.Function, *ssa.Builtin:
@@ -271,7 +363,28 @@ func (g *graph) written(ins ssa.Instruction, v ssa.Value, desc string) {
 	if _, guarded := g.st.slotOf(v); guarded {
 		return
 	}
-	g.add(g.val(v), ev(evWrite, ins, desc))
+	e := ev(evWrite, ins, desc)
+	if g.frozen {
+		e.writeAddr = v
+	}
+	g.add(g.val(v), e)
+}
+
+func (g *graph) callWritten(ins ssa.Instruction, v ssa.Value, desc string) {
+	g.callWrittenKind(ins, v, desc, false)
+}
+
+func (g *graph) callWrittenKind(ins ssa.Instruction, v ssa.Value, desc string, leakOnly bool) {
+	if _, guarded := g.st.slotOf(v); guarded {
+		return
+	}
+	e := ev(evWrite, ins, desc)
+	if g.frozen {
+		e.writeAddr = v
+		e.callWrite = true
+		e.leakOnly = leakOnly
+	}
+	g.add(g.val(v), e)
 }
 
 // writtenCaptures records a write through every value closure v captured: a function value whose
@@ -292,6 +405,12 @@ func (g *graph) instr(ins ssa.Instruction) {
 	case *ssa.Alloc, *ssa.MakeSlice, *ssa.MakeMap:
 		g.val(ins.(ssa.Value))
 	case *ssa.MakeClosure:
+		if g.frozen {
+			// Do not merge unrelated captured variables (e.g. a *sync.WaitGroup or mutable local
+			// alongside a frozen *Config) into one class; closure captures are tracked per-binding
+			// at call sites and by allocEscapedBefore.
+			return
+		}
 		c := g.val(ins)
 		for _, b := range ins.Bindings {
 			if bn := g.val(b); bn != nil && c != nil {
@@ -306,6 +425,16 @@ func (g *graph) instr(ins ssa.Instruction) {
 	// A field or element of a shared value (one with no class: an imm or shared-by-design type) is
 	// shared memory too, not a fresh value; a load through a shared pointer is treated the same way.
 	case *ssa.FieldAddr:
+		if g.frozen {
+			if _, guarded := g.st.guardedAt(ins); guarded {
+				return
+			}
+			if kinds.IsPointerOverride(ins.Type()) {
+				return
+			}
+			g.join(ins, ins.X)
+			return
+		}
 		g.deriveOrForeign(ins, ins.X, "a field of shared value "+ins.X.Type().String())
 	case *ssa.Field:
 		g.deriveOrForeign(ins, ins.X, "a field of shared value "+ins.X.Type().String())
@@ -1182,9 +1311,18 @@ func (g *graph) goStmt(ins *ssa.Go) {
 	}
 	for i, a := range cc.Args {
 		g.transferWithOp(ins, a, token.NoPos, i, "passed to a goroutine")
-		g.written(ins, a, "passed to a goroutine, which may write it")
+		if g.frozen {
+			fn := cc.StaticCallee()
+			if fn == nil || g.st.summary(fn).writes(i) || g.st.summary(fn).frozenWrites(i) {
+				g.callWritten(ins, a, "passed to a goroutine, which may write it")
+			}
+		} else {
+			g.written(ins, a, "passed to a goroutine, which may write it")
+		}
 	}
-	g.writtenCaptures(ins, cc.Value, "captured by a goroutine, which may write it")
+	if !g.frozen {
+		g.writtenCaptures(ins, cc.Value, "captured by a goroutine, which may write it")
+	}
 }
 
 func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[int]bool, resolvedCallContract, bool) {
@@ -1248,7 +1386,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		desc := "passed to interface method " + cc.Method.Name() + " (dynamic dispatch may retain it)"
 		wdesc := "passed to interface method " + cc.Method.Name() + ", which may write it"
 		g.add(g.val(cc.Value), ev(evEscape, ins, desc))
-		g.written(ins, cc.Value, wdesc)
+		g.callWritten(ins, cc.Value, wdesc)
 		for i, a := range cc.Args {
 			switch {
 			case !published[i]:
@@ -1258,7 +1396,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				g.add(g.val(a), ev(evEscape, ins, desc))
 			}
 			if !hasContract || !rc.suppressWrite {
-				g.written(ins, a, wdesc)
+				g.callWritten(ins, a, wdesc)
 			}
 		}
 		if result != nil && (!hasContract || !rc.freshResult) {
@@ -1299,10 +1437,10 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				g.add(g.val(a), ev(evEscape, ins, "passed to a dynamic function call"))
 			}
 			if !hasContract || !rc.suppressWrite {
-				g.written(ins, a, "passed to a dynamic function call, which may write it")
+				g.callWritten(ins, a, "passed to a dynamic function call, which may write it")
 			}
 		}
-		g.written(ins, cc.Value, "called dynamically; its captures may be written")
+		g.callWritten(ins, cc.Value, "called dynamically; its captures may be written")
 		if result != nil && (!hasContract || !rc.freshResult) {
 			g.add(g.val(result), ev(evForeign, ins, "result of a dynamic function call"))
 		}
@@ -1327,7 +1465,9 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 	if sp, ok := spawnOf(ins); ok && sp.via != "" {
 		spawned = sp.arg
 		g.transfer(ins, sp.fn, sp.what(sp.fn))
-		g.writtenCaptures(ins, sp.fn, "captured by a callback started by "+sp.via+", which may write it")
+		if !g.frozen {
+			g.writtenCaptures(ins, sp.fn, "captured by a callback started by "+sp.via+", which may write it")
+		}
 	}
 	published, rc, hasContract := g.applyCallContract(ins, cc)
 	sum := g.st.summary(fn)
@@ -1349,14 +1489,18 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			}
 		case sum.isIso(i):
 			g.transferWithOp(ins, a, token.NoPos, i, fmt.Sprintf("passed to owned parameter %d of %s", i, name))
-			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
+			if !g.frozen {
+				g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
+			}
 		case sum.spawns(i):
 			what := "started on a goroutine by " + name
 			if _, closure := a.(*ssa.MakeClosure); closure {
 				what = "captured by a goroutine started by " + name
 			}
 			g.transferWithOp(ins, a, token.NoPos, i, what)
-			g.writtenCaptures(ins, a, "captured by a callback started by "+name+", which may write it")
+			if !g.frozen {
+				g.writtenCaptures(ins, a, "captured by a callback started by "+name+", which may write it")
+			}
 		case sum.leaks(i):
 			e := ev(evEscape, ins, "passed to "+name+", which may retain or share it"+note)
 			if !sum.leaksBesidesContract(i) {
@@ -1364,7 +1508,11 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			}
 			g.add(an, e)
 		}
-		if sum.writes(i) && (!hasContract || !rc.suppressWrite) {
+		if g.frozen {
+			if writes, leakOnly := g.frozenCallWritesArg(fn, sum, i, a); writes && (!hasContract || !rc.suppressWrite) {
+				g.callWrittenKind(ins, a, "passed to "+name+", which may write it"+note, leakOnly)
+			}
+		} else if sum.writes(i) && (!hasContract || !rc.suppressWrite) {
 			g.written(ins, a, "passed to "+name+", which may write it"+note)
 		}
 	}
@@ -1394,12 +1542,15 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				}
 				g.add(g.val(b), e)
 			}
-			if sum.writesFree(j) {
-				g.written(ins, b, "captured by a closure that may write it")
+			if sum.writesFree(j) || (g.frozen && sum.frozenWritesFree(j)) {
+				g.callWritten(ins, b, "captured by a closure that may write it")
 			}
 		}
 	}
 	if result != nil {
+		if g.frozen {
+			g.markFrozenResults(ins, cc, sum, result)
+		}
 		if cc.Signature().Results().Len() > 1 && result.Referrers() != nil {
 			for _, r := range *result.Referrers() {
 				if ext, ok := r.(*ssa.Extract); ok && ext.Tuple == result && !sum.isFreshResult(ext.Index) && !(ext.Index == 0 && hasContract && rc.freshResult) {
@@ -1518,8 +1669,8 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 		} else if name, ok := which(func(s *summary) bool { return s.leaks(i) }); ok {
 			g.add(an, g.forwardedEscape(ins, cc, i, a, "passed to "+name+", which may retain or share it"))
 		}
-		if name, ok := which(func(s *summary) bool { return s.writes(i) }); ok && (!hasContract || !rc.suppressWrite) {
-			g.written(ins, a, "passed to "+name+", which may write it")
+		if name, ok := which(func(s *summary) bool { return s.writes(i) || (g.frozen && s.frozenWrites(i)) }); ok && (!hasContract || !rc.suppressWrite) {
+			g.callWritten(ins, a, "passed to "+name+", which may write it")
 		}
 	}
 	for k, t := range targets {
@@ -1528,10 +1679,10 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 		}
 		writes := false
 		for j := range t.mc.Bindings {
-			writes = writes || sums[k].writesFree(j)
+			writes = writes || sums[k].writesFree(j) || (g.frozen && sums[k].frozenWritesFree(j))
 		}
 		if writes {
-			g.written(ins, cc.Value, "called dynamically; its captures may be written")
+			g.callWritten(ins, cc.Value, "called dynamically; its captures may be written")
 			break
 		}
 	}
@@ -1539,6 +1690,11 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 	// it is linked to, which the links above have joined to it.
 	if result == nil {
 		return
+	}
+	if g.frozen {
+		for _, s := range sums {
+			g.markFrozenResults(ins, cc, s, result)
+		}
 	}
 	fresh := func(k int) bool {
 		return !slices.ContainsFunc(sums, func(s *summary) bool { return !s.isFreshResult(k) })
@@ -1641,11 +1797,95 @@ func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip in
 		}
 		return c
 	}
-	for _, l := range sum.links {
+	links := sum.links
+	if g.frozen {
+		links = sum.frozenLinks
+	}
+	for _, l := range links {
 		a, b := at(l.A, l.DepthA), at(l.B, l.DepthB)
 		if a != nil && b != nil {
 			g.union(a, b)
 		}
+	}
+}
+
+// frozenCallWritesArg reports whether calling fn with argument a at parameter i may write or leak
+// non-shareable frozen memory. Read-only borrows (//gosree:rob) cannot write; mutable borrows
+// (//gosree:mub) are reported by checkImmBorrows with a dedicated diagnostic.
+func (g *graph) frozenCallWritesArg(fn *ssa.Function, sum *summary, i int, a ssa.Value) (writes bool, leakOnly bool) {
+	if fn != nil && i < len(fn.Params) {
+		if vr, ok := fn.Params[i].Object().(*types.Var); ok {
+			if g.st.ix.IsRob(vr) || g.st.ix.IsMub(vr) {
+				return false, false
+			}
+		}
+	}
+	if fn != nil && !sum.pessimistic && i < len(fn.Params) && a != nil {
+		if pt := pointee(a.Type()); pt != nil {
+			if ppt := pointee(pt); ppt != nil && g.st.immInValueType(ppt) != nil {
+				// Passing **Imm (the address of a *Imm pointer variable) to a known callee:
+				// reassigning the pointer variable (*pp = to) does not mutate the imm value, and
+				// any write through *pp into the imm value is checked inside fn itself.
+				return false, false
+			}
+		}
+	}
+	if sum.writes(i) || sum.frozenWrites(i) {
+		return true, false
+	}
+	if fn != nil {
+		if obj, ok := fn.Object().(*types.Func); ok && obj.Pkg() != nil && obj.Pkg().Path() == atomicPkg {
+			return true, false
+		}
+	}
+	// Passing the address of a non-shareable field of an imm struct to a callee that retains/leaks
+	// it exposes that field to external mutation.
+	if fa, ok := a.(*ssa.FieldAddr); ok && !g.st.cls.Shareable(fa.Type()) && sum.leaks(i) {
+		if pt := pointee(fa.X.Type()); pt != nil && g.st.isImmNamed(pt) {
+			return true, true
+		}
+	}
+	return false, false
+}
+
+// markFrozenResults attaches evFrozen to any call result (including multi-value Extract results)
+// that the callee's summary marks as carrying frozen provenance.
+func (g *graph) markFrozenResults(ins ssa.Instruction, cc *ssa.CallCommon, sum *summary, result ssa.Value) {
+	if result == nil || (len(sum.frozenResult) == 0 && len(sum.frozenResultType) == 0) {
+		return
+	}
+	mark := func(v ssa.Value, k int) {
+		if v == nil || !sum.isFrozenResult(k) {
+			return
+		}
+		n := g.val(v)
+		if n == nil {
+			return
+		}
+		var immT types.Type
+		if k >= 0 && k < len(sum.frozenResultType) {
+			immT = sum.frozenResultType[k]
+		}
+		g.add(n, event{
+			kind:    evFrozen,
+			instr:   ins,
+			pos:     ins.Pos(),
+			immType: immT,
+			origin:  v,
+			param:   -1,
+			free:    -1,
+		})
+	}
+	if cc.Signature().Results().Len() > 1 {
+		if result.Referrers() != nil {
+			for _, r := range *result.Referrers() {
+				if ext, ok := r.(*ssa.Extract); ok && ext.Tuple == result {
+					mark(ext, ext.Index)
+				}
+			}
+		}
+	} else {
+		mark(result, 0)
 	}
 }
 

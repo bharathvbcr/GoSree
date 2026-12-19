@@ -49,6 +49,16 @@ func (st *state) validateImm() {
 			}
 		}
 	}
+	for _, tn := range slices.SortedFunc(maps.Keys(st.imm), func(a, b *types.TypeName) int {
+		return cmp.Or(cmp.Compare(st.ix.ImmTypes[a], st.ix.ImmTypes[b]), strings.Compare(a.Name(), b.Name()))
+	}) {
+		if !st.imm[tn] {
+			continue
+		}
+		if msg := immPromotedExportedProblem(tn, st.ix.Guarded); msg != "" {
+			problems[tn] = msg
+		}
+	}
 	bad := slices.SortedFunc(maps.Keys(problems), func(a, b *types.TypeName) int {
 		return cmp.Or(cmp.Compare(st.ix.ImmTypes[a], st.ix.ImmTypes[b]), strings.Compare(a.Name(), b.Name()))
 	})
@@ -56,6 +66,52 @@ func (st *state) validateImm() {
 		prefix := annot.Prefix + "imm"
 		st.report(st.ix.ImmTypes[tn], Imm, fmt.Sprintf("%s type %s is not immutable: %s", prefix, tn.Name(), problems[tn]))
 	}
+}
+
+// immPromotedExportedProblem walks embedded structs recursively to detect exported fields promoted
+// from unexported embedded structs (e.g. `type inner struct{ Port int }; type Config struct{ inner }`).
+func immPromotedExportedProblem(tn *types.TypeName, guarded map[*types.Var]*types.Var) string {
+	s, ok := tn.Type().Underlying().(*types.Struct)
+	if !ok {
+		return ""
+	}
+	return walkEmbeddedExported("", s, guarded, map[types.Type]bool{types.Unalias(tn.Type()): true})
+}
+
+func walkEmbeddedExported(prefix string, s *types.Struct, guarded map[*types.Var]*types.Var, seen map[types.Type]bool) string {
+	for f := range s.Fields() {
+		if guarded[f.Origin()] != nil {
+			continue
+		}
+		if !f.Embedded() {
+			continue
+		}
+		ft := types.Unalias(f.Type())
+		if p, ok := ft.Underlying().(*types.Pointer); ok {
+			ft = types.Unalias(p.Elem())
+		}
+		if seen[ft] {
+			continue
+		}
+		es, ok := ft.Underlying().(*types.Struct)
+		if !ok {
+			continue
+		}
+		seen[ft] = true
+		path := f.Name()
+		if prefix != "" {
+			path = prefix + "." + f.Name()
+		}
+		for ef := range es.Fields() {
+			if ef.Exported() {
+				return fmt.Sprintf("field %s.%s is exported, so other packages could write it", path, ef.Name())
+			}
+		}
+		if prob := walkEmbeddedExported(path, es, guarded, seen); prob != "" {
+			return prob
+		}
+	}
+	return ""
 }
 
 func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type, cls *kinds.Classifier, seen map[types.Type]bool) string {
@@ -138,25 +194,73 @@ func pointee(t types.Type) types.Type {
 	return nil
 }
 
-// checkImmStores reports SAFE005 for writes into imm memory outside its composite literal, for
-// taking the address of an imm variable (which would let it be reassigned under a sharer), and for
-// mutable borrows targeting fields of immutable types.
+// checkImmStores reports SAFE005 for writes into frozen (//gosree:imm) regions outside their
+// composite literal using the unified frozen Steensgaard alias graph, for taking the address of
+// an imm variable, and for mutable borrows targeting fields of immutable types.
 func (st *state) checkImmStores(fn *ssa.Function) {
+	fg := st.buildFrozenGraph(fn)
+	st.checkFrozenWrites(fg)
 	forEachInstr(fn, func(ins ssa.Instruction) {
-		switch ins := ins.(type) {
-		case *ssa.Store:
-			st.checkImmStore(ins)
-		case *ssa.Alloc:
-			st.checkImmAddr(ins)
-		case *ssa.FieldAddr:
-			st.checkImmFieldCall(ins)
-		default:
-			if w, ok := writeOf(ins); ok {
-				st.checkImmWrite(ins, w.addr)
-			}
+		if a, ok := ins.(*ssa.Alloc); ok {
+			st.checkImmAddr(a)
 		}
 	})
 	st.checkImmBorrows(fn)
+}
+
+// frozenNodes returns every class in g reachable along forward pointee chains (pointsTo) from any
+// evFrozen event, mapped to its deterministic imm type (or nil when imported via FuncFact without
+// a local type name).
+func (g *graph) frozenNodes() map[*node]types.Type {
+	out := map[*node]types.Type{}
+	if g == nil || !g.frozen {
+		return out
+	}
+	// Collect unique root nodes in deterministic order: params, freevars, then instructions.
+	seenRoots := map[*node]bool{}
+	visit := func(v ssa.Value) {
+		n := g.nodes[v]
+		if n == nil {
+			return
+		}
+		r := n.find()
+		if seenRoots[r] {
+			return
+		}
+		seenRoots[r] = true
+		var found bool
+		var immT types.Type
+		for _, e := range r.events {
+			if e.kind == evFrozen {
+				found = true
+				if immT == nil && e.immType != nil {
+					immT = e.immType
+				}
+			}
+		}
+		if !found {
+			return
+		}
+		for _, c := range g.pointsTo(r) {
+			if cur, ok := out[c]; !ok || (cur == nil && immT != nil) {
+				out[c] = immT
+			}
+		}
+	}
+	for _, p := range g.fn.Params {
+		visit(p)
+	}
+	for _, fv := range g.fn.FreeVars {
+		visit(fv)
+	}
+	for _, b := range g.fn.Blocks {
+		for _, ins := range b.Instrs {
+			if v, ok := ins.(ssa.Value); ok {
+				visit(v)
+			}
+		}
+	}
+	return out
 }
 
 // immInValueType returns the first imm type a value of type t holds by value (t itself, an array
@@ -195,208 +299,131 @@ func (st *state) immInValueType(t types.Type) types.Type {
 	return it
 }
 
-func (st *state) checkImmWrite(ins ssa.Instruction, addr ssa.Value) {
-	immType, x, firstPos := st.traceImmAddr(addr, map[ssa.Value]bool{})
-	if immType == nil && addr != nil && addr.Type() != nil {
-		if sl, ok := addr.Type().Underlying().(*types.Slice); ok {
-			immType = st.immInValueType(sl.Elem())
-		}
-	}
-	if immType == nil {
+// checkFrozenWrites emits SAFE005 for every non-complit evWrite in fg that targets a frozen region.
+func (st *state) checkFrozenWrites(fg *graph) {
+	frozenMap := fg.frozenNodes()
+	if len(frozenMap) == 0 {
 		return
 	}
-	if a, ok := x.(*ssa.Alloc); ok && a.Comment == "complit" && st.inComplit(a, firstPos) {
-		return
+	type writeItem struct {
+		node *node
+		ev   event
 	}
-	pos := ins.Pos()
-	if !pos.IsValid() {
-		pos = firstPos
-	}
-	prefix := annot.Prefix + "imm"
-	st.report(pos, Imm, fmt.Sprintf("write to a field of %s, which is %s; imm values are only written by their composite literal", typeName(immType), prefix))
-}
-
-// immRet is what one single-result return of a function traces to: the imm type met on the way,
-// if any, and the value the trace stopped at. isParam is set when that value is a parameter, and
-// param is its index in the function's Params (-1 if it is another function's parameter).
-type immRet struct {
-	immType types.Type
-	root    ssa.Value
-	isParam bool
-	param   int
-}
-
-// immReturns says what each single-result return of callee traces to, computing it once per pass
-// where it can. Tracing each return afresh at every call site, with a copy of the caller's seen
-// set, explored every ordering of a recursive function's returns: exponential in the number of
-// recursive return sites.
-//
-// Recursion is solved as a fixpoint. A call to a function whose returns are still being traced
-// reads its partial result (empty at first). A trace that read its own partial result is repeated
-// from its latest result until that result stops changing (at most immMaxRounds rounds), so a
-// self-recursive function that passes an imm address down through a parameter is still followed.
-// A trace that read the partial result of a function further out (a member of a larger cycle) is
-// provisional: it is kept, with the round it was made in, only until the outermost trace returns,
-// and a trace that starts at that function later computes it whole. Caching provisional results
-// for the pass made the reported findings depend on which store was checked first.
-func (st *state) immReturns(callee *ssa.Function) []immRet {
-	if rs, ok := st.immRets[callee]; ok {
-		return rs
-	}
-	if i, busy := st.immBusy[callee]; busy {
-		st.readOpen(i) // the frames above i read callee before its returns were known
-		return st.immStack[i].partial
-	}
-	prev, seen := st.immScratch[callee]
-	if seen && prev.round == st.immRound {
-		// A provisional result stands for a read of the frame it depends on, and only that frame
-		// and those above it become provisional. Marking every frame provisional stopped the
-		// cycle head after one round whenever a cycle member was called twice in a round.
-		if i := st.openDep(prev); i >= 0 {
-			st.readOpen(i)
+	var writes []writeItem
+	seenRoots := map[*node]bool{}
+	collect := func(v ssa.Value) {
+		n := fg.nodes[v]
+		if n == nil {
+			return
 		}
-		return prev.rets
-	}
-	if st.immRets == nil {
-		st.immRets = map[*ssa.Function][]immRet{}
-		st.immScratch = map[*ssa.Function]immScratchEntry{}
-		st.immBusy = map[*ssa.Function]int{}
-	}
-	top := len(st.immStack)
-	st.immBusy[callee] = top
-	st.immStack = append(st.immStack, immFrame{fn: callee, partial: prev.rets, dep: -1})
-	defer func() {
-		delete(st.immBusy, callee)
-		if len(st.immStack) == 0 {
-			clear(st.immScratch)
+		r := n.find()
+		if seenRoots[r] {
+			return
 		}
-	}()
-	var rs []immRet
-	for round := 1; ; round++ {
-		st.immStack[top].read, st.immStack[top].dep = false, -1
-		rs = st.traceReturns(callee)
-		f := st.immStack[top]
-		if !f.read || f.dep >= 0 || immRetsEqual(rs, f.partial) {
-			break
+		seenRoots[r] = true
+		for _, e := range r.events {
+			if e.kind == evWrite {
+				writes = append(writes, writeItem{node: r, ev: e})
+			}
 		}
-		if round == immMaxRounds {
-			st.report(callee.Pos(), ImmCut, fmt.Sprintf(
-				"what %s returns did not settle after %d passes over its recursive calls, so the result of the last pass is used: a write through what it returns may be missed, or reported against the wrong value",
-				callee.Name(), immMaxRounds))
-			st.immRound++ // results read from the unsettled partial result are stale
-			break
-		}
-		st.immStack[top].partial = rs
-		st.immRound++ // results computed from the old partial result are stale
 	}
-	dep := st.immStack[top].dep
-	st.immStack = st.immStack[:top]
-	if dep >= 0 {
-		st.immScratch[callee] = immScratchEntry{rets: rs, round: st.immRound, dep: st.immStack[dep].fn}
-	} else {
-		st.immRets[callee] = rs
+	for _, p := range fg.fn.Params {
+		collect(p)
 	}
-	return rs
-}
-
-// immMaxRounds bounds the fixpoint for one recursive function. The rounds need not settle: each
-// return takes the first entry of the previous result that fits, so a function that calls itself
-// with two parameters swapped can alternate between two results for ever. A result that has not
-// settled by then is used as it stands and reported (ImmCut), never passed as final.
-const immMaxRounds = 8
-
-func (st *state) traceReturns(callee *ssa.Function) []immRet {
-	var rs []immRet
-	for _, b := range callee.Blocks {
+	for _, fv := range fg.fn.FreeVars {
+		collect(fv)
+	}
+	for _, b := range fg.fn.Blocks {
 		for _, ins := range b.Instrs {
-			ret, ok := ins.(*ssa.Return)
-			if !ok || len(ret.Results) != 1 {
+			if v, ok := ins.(ssa.Value); ok {
+				collect(v)
+			}
+		}
+	}
+	slices.SortStableFunc(writes, func(a, b writeItem) int {
+		return cmp.Or(st.comparePos(a.ev.pos, b.ev.pos), strings.Compare(a.ev.desc, b.ev.desc))
+	})
+	frozenSet := make(map[*node]bool, len(frozenMap))
+	for c := range frozenMap {
+		frozenSet[c] = true
+	}
+	for _, w := range writes {
+		e := w.ev
+		var (
+			immType  types.Type
+			isFrozen bool
+		)
+		if !e.callWrite {
+			immType, isFrozen = frozenMap[w.node.find()]
+		} else {
+			if fg.formatsOnly(e, frozenSet) {
 				continue
 			}
-			it, root, _ := st.traceImmAddr(ret.Results[0], map[ssa.Value]bool{})
-			r := immRet{immType: it, root: root, param: -1}
-			if p, ok := root.(*ssa.Parameter); ok {
-				r.isParam, r.param = true, slices.Index(callee.Params, p)
+			for _, c := range fg.pointsTo(w.node.find()) {
+				if it, ok := frozenMap[c]; ok {
+					immType, isFrozen = it, true
+					break
+				}
 			}
-			rs = append(rs, r)
 		}
+		if !isFrozen {
+			continue
+		}
+		if st.isComplitInitWrite(e.instr, e.writeAddr) {
+			continue
+		}
+		if !e.callWrite {
+			if store, ok := e.instr.(*ssa.Store); ok {
+				if a, ok := store.Addr.(*ssa.Alloc); ok && a.Comment != "complit" && a.Comment != "new" {
+					if !fg.allocEscapedBefore(a, store) {
+						continue
+					}
+				}
+			}
+		}
+		pos := e.pos
+		if !pos.IsValid() && e.writeAddr != nil {
+			pos = e.writeAddr.Pos()
+		}
+		if !e.callWrite {
+			if store, ok := e.instr.(*ssa.Store); ok {
+				if pt := pointee(store.Addr.Type()); pt != nil && st.immInValueType(pt) != nil {
+					st.report(pos, Imm, fmt.Sprintf("store through a *%s overwrites an immutable value", typeName(pt)))
+					continue
+				}
+			}
+		}
+		if fa, ok := e.writeAddr.(*ssa.FieldAddr); ok {
+			if pt := pointee(fa.X.Type()); pt != nil && st.isImmNamed(pt) {
+				immType = pt
+			}
+		}
+		name := "immutable memory"
+		if immType != nil {
+			name = typeName(immType)
+		}
+		prefix := annot.Prefix + "imm"
+		st.report(pos, Imm, fmt.Sprintf("write to a field of %s, which is %s; imm values are only written by their composite literal", name, prefix))
 	}
-	return rs
 }
 
-func immRetsEqual(a, b []immRet) bool {
-	return slices.EqualFunc(a, b, func(x, y immRet) bool {
-		sameType := x.immType == y.immType || (x.immType != nil && y.immType != nil && types.Identical(x.immType, y.immType))
-		return sameType && x.root == y.root && x.isParam == y.isParam && x.param == y.param
-	})
-}
-
-// immFrame is one immReturns trace in progress. partial is its latest result, read by recursive
-// calls; read says a recursive call read it this round. dep is the outermost frame further out
-// whose partial result this round's trace read, directly or through a scratch entry, or -1: a
-// frame with a dep is provisional, its result not final.
-type immFrame struct {
-	fn      *ssa.Function
-	partial []immRet
-	read    bool
-	dep     int
-}
-
-// immScratchEntry is a provisional result, the round it was computed in, and the function in
-// progress, further out, whose partial result it read.
-type immScratchEntry struct {
-	rets  []immRet
-	round int
-	dep   *ssa.Function
-}
-
-// readOpen records that the trace on top read the partial result of frame i: frame i repeats
-// until that result settles, and every frame above it depends on it.
-func (st *state) readOpen(i int) {
-	st.immStack[i].read = true
-	for j := i + 1; j < len(st.immStack); j++ {
-		if d := st.immStack[j].dep; d < 0 || i < d {
-			st.immStack[j].dep = i
-		}
+// isComplitInitWrite reports whether ins writing through addr is part of a composite literal's own
+// initialization.
+func (st *state) isComplitInitWrite(ins ssa.Instruction, addr ssa.Value) bool {
+	if addr == nil {
+		return false
 	}
-}
-
-// openDep is the frame in progress that a scratch entry of this round depends on, or -1 if none
-// is in progress. A dependency that has finished is followed through its own scratch entry when
-// it was provisional (it stopped without settling because it read a frame further out), so the
-// read lands on that frame. A dependency that finished final in this round ended on the partial
-// result the entry read: a frame that went on to another round would have started a new round,
-// which makes the entry stale.
-func (st *state) openDep(e immScratchEntry) int {
-	for fn := e.dep; fn != nil; {
-		if i, busy := st.immBusy[fn]; busy {
-			return i
-		}
-		next, ok := st.immScratch[fn]
-		if !ok || next.round != st.immRound {
-			return -1
-		}
-		fn = next.dep
+	if a, ok := addr.(*ssa.Alloc); ok {
+		return a.Comment == "complit" && st.inComplit(a, ins.Pos())
 	}
-	return -1
-}
-
-func (st *state) traceImmAddr(v ssa.Value, seen map[ssa.Value]bool) (types.Type, ssa.Value, token.Pos) {
-	var immType types.Type
-	x := v
+	// Walk direct field/index/slice derivations back to a complit Alloc of an imm type.
+	x := addr
 	firstPos := token.NoPos
-	// Every step goes to a value not seen before, in this function (a call is answered from
-	// immReturns, not walked into), so the walk ends when the function's values run out.
+	seen := map[ssa.Value]bool{}
 	for x != nil && !seen[x] {
 		seen[x] = true
 		switch a := x.(type) {
 		case *ssa.FieldAddr:
-			if _, guarded := st.guardedAt(a); guarded {
-				return nil, nil, token.NoPos // a guarded field is written under its mutex; SAFE009 checks it
-			}
-			if t := pointee(a.X.Type()); t != nil && st.isImmNamed(t) && immType == nil {
-				immType = t
-			}
 			if !firstPos.IsValid() {
 				firstPos = a.Pos()
 			}
@@ -412,184 +439,93 @@ func (st *state) traceImmAddr(v ssa.Value, seen map[ssa.Value]bool) (types.Type,
 			}
 			x = a.X
 		case *ssa.ChangeType:
-			if t := pointee(a.X.Type()); t != nil && st.isImmNamed(t) && immType == nil {
-				immType = t
-			}
-			if !firstPos.IsValid() {
-				firstPos = a.Pos()
-			}
 			x = a.X
 		case *ssa.Convert:
 			x = a.X
-		case *ssa.Call:
-			if callee := a.Call.StaticCallee(); callee != nil && len(callee.Blocks) > 0 {
-				for _, r := range st.immReturns(callee) {
-					switch {
-					case r.isParam:
-						if r.param < 0 || r.param >= len(a.Call.Args) {
-							continue
-						}
-						if r.immType != nil {
-							if !firstPos.IsValid() {
-								firstPos = a.Pos()
-							}
-							return r.immType, a.Call.Args[r.param], firstPos
-						}
-						if argIt, argRoot, _ := st.traceImmAddr(a.Call.Args[r.param], seen); argIt != nil {
-							if !firstPos.IsValid() {
-								firstPos = a.Pos()
-							}
-							return argIt, argRoot, firstPos
-						}
-					case r.immType != nil:
-						if !firstPos.IsValid() {
-							firstPos = a.Pos()
-						}
-						return r.immType, r.root, firstPos
-					}
-				}
+		case *ssa.Alloc:
+			if a.Comment != "complit" {
+				return false
 			}
-			return immType, x, firstPos
-		case *ssa.Phi:
-			for _, e := range a.Edges {
-				if it, root, fp := st.traceImmAddr(e, seen); it != nil {
-					if !firstPos.IsValid() {
-						firstPos = fp
-					}
-					return it, root, firstPos
-				}
+			pt := pointee(a.Type())
+			if pt == nil || !st.isImmNamed(pt) {
+				return false
 			}
-			return immType, x, firstPos
-		case *ssa.UnOp:
-			if a.Op == token.MUL && a.X != nil && a.X.Referrers() != nil {
-				for _, ref := range *a.X.Referrers() {
-					if store, ok := ref.(*ssa.Store); ok && store.Addr == a.X {
-						if it, root, fp := st.traceImmAddr(store.Val, seen); it != nil {
-							if !firstPos.IsValid() {
-								firstPos = fp
-							}
-							return it, root, firstPos
-						}
-					}
-				}
+			pos := firstPos
+			if !pos.IsValid() {
+				pos = ins.Pos()
 			}
-			return immType, x, firstPos
+			return st.inComplit(a, pos)
 		default:
-			return immType, x, firstPos
+			return false
 		}
 	}
-	return immType, x, firstPos
+	return false
 }
 
-func (st *state) checkImmFieldCall(fa *ssa.FieldAddr) {
-	if _, guarded := st.guardedAt(fa); guarded {
-		return
+// allocEscapedBefore reports whether local variable alloc has been captured by a closure or had its
+// address/element-address taken by an instruction that can reach store in the CFG.
+func (g *graph) allocEscapedBefore(a *ssa.Alloc, store *ssa.Store) bool {
+	if a.Referrers() == nil {
+		return false
 	}
-	if st.cls != nil && st.cls.Shareable(fa.Type()) {
-		return
-	}
-	immType := pointee(fa.X.Type())
-	if immType == nil || !st.isImmNamed(immType) {
-		return
-	}
-	if a, ok := fa.X.(*ssa.Alloc); ok && a.Comment == "complit" && st.inComplit(a, fa.Pos()) {
-		return
-	}
-	st.checkImmDerivedCalls(fa, immType, fa, map[ssa.Value]bool{})
-}
-
-func (st *state) checkImmDerivedCalls(fa *ssa.FieldAddr, immType types.Type, val ssa.Value, seen map[ssa.Value]bool) {
-	// The walk follows the uses of val forward inside one function and visits each value once.
-	if val == nil || seen[val] || val.Referrers() == nil {
-		return
-	}
-	seen[val] = true
-	for _, ref := range *val.Referrers() {
-		switch r := ref.(type) {
-		case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Slice, *ssa.ChangeType, *ssa.Convert, *ssa.MakeInterface, *ssa.ChangeInterface, *ssa.Phi, *ssa.UnOp:
-			st.checkImmDerivedCalls(fa, immType, r.(ssa.Value), seen)
+	for _, r := range *a.Referrers() {
+		switch r := r.(type) {
 		case *ssa.Store:
-			if r.Val == val {
-				if ia, ok := r.Addr.(*ssa.IndexAddr); ok {
-					st.checkImmDerivedCalls(fa, immType, ia.X, seen)
-				} else if alloc, ok := r.Addr.(*ssa.Alloc); ok {
-					st.checkImmDerivedCalls(fa, immType, alloc, seen)
-				}
-			}
-		case *ssa.Call:
-			cc := r.Common()
-			if _, isBuiltin := cc.Value.(*ssa.Builtin); isBuiltin {
+			if r.Addr == a {
 				continue
 			}
-			callee := cc.StaticCallee()
-			if isCapBorrowHelper(callee) {
+			if g.canReach(r, store) {
+				return true
+			}
+		case *ssa.UnOp:
+			if r.Op == token.MUL {
 				continue
 			}
-			for i, arg := range cc.Args {
-				if arg != val {
-					continue
-				}
-				if callee != nil && i < len(callee.Params) {
-					if vr, ok := callee.Params[i].Object().(*types.Var); ok {
-						if st.ix.IsRob(vr) {
-							continue
-						}
-						if st.ix.IsMub(vr) {
-							continue // checkImmBorrows reports this
-						}
-					}
-					if sum := st.sums[callee]; sum != nil && !sum.pessimistic {
-						if i < len(sum.writeParam) && !sum.writeParam[i] && i < len(sum.leakParam) && !sum.leakParam[i] {
-							nArgs := len(cc.Args)
-							for _, l := range sum.links {
-								if (l.A == i && l.B >= nArgs) || (l.B == i && l.A >= nArgs) {
-									st.checkImmDerivedCalls(fa, immType, r, seen)
-									break
-								}
-							}
-							continue
-						}
-					}
-				}
-				pos := r.Pos()
-				if !pos.IsValid() {
-					pos = fa.Pos()
-				}
-				prefix := annot.Prefix + "imm"
-				st.report(pos, Imm, fmt.Sprintf("write to a field of %s, which is %s; imm values are only written by their composite literal", typeName(immType), prefix))
+			if g.canReach(r, store) {
+				return true
+			}
+		case *ssa.DebugRef:
+			continue
+		case *ssa.MakeClosure:
+			if slices.Contains(r.Bindings, ssa.Value(a)) && g.canReach(r, store) {
+				return true
+			}
+		case *ssa.FieldAddr:
+			if !onlyReads(r) && g.canReach(r, store) {
+				return true
+			}
+		default:
+			if ins, ok := r.(ssa.Instruction); ok && g.canReach(ins, store) {
+				return true
 			}
 		}
 	}
+	return false
 }
 
-func (st *state) checkImmStore(s *ssa.Store) {
-	// Direct store into a variable of imm type (or a struct/array containing an imm value):
-	// reassigning a local variable is allowed; storing through any other pointer is a write to shared immutable memory.
-	if pt := pointee(s.Addr.Type()); pt != nil {
-		if t := st.immInValueType(pt); t != nil {
-			if a, ok := s.Addr.(*ssa.Alloc); ok {
-				if a.Comment != "complit" || st.inComplit(a, s.Pos()) {
-					return
-				}
-			}
-			st.report(s.Pos(), Imm, fmt.Sprintf("store through a *%s overwrites an immutable value", typeName(pt)))
-			return
+// canReach reports whether instruction to is reachable from instruction from in the function CFG.
+func (g *graph) canReach(from, to ssa.Instruction) bool {
+	if from == nil || to == nil || from.Block() == nil || to.Block() == nil {
+		return false
+	}
+	if from.Block() == to.Block() && g.idxOf(from) < g.idxOf(to) {
+		return true
+	}
+	seen := map[*ssa.BasicBlock]bool{}
+	queue := append([]*ssa.BasicBlock(nil), from.Block().Succs...)
+	for len(queue) > 0 {
+		b := queue[0]
+		queue = queue[1:]
+		if b == to.Block() {
+			return true
 		}
+		if seen[b] {
+			continue
+		}
+		seen[b] = true
+		queue = append(queue, b.Succs...)
 	}
-	// Field or element store: walk back to the root, noting whether any step goes through imm memory.
-	immType, x, firstPos := st.traceImmAddr(s.Addr, map[ssa.Value]bool{})
-	if immType == nil {
-		return
-	}
-	if a, ok := x.(*ssa.Alloc); ok && a.Comment == "complit" && st.inComplit(a, firstPos) {
-		return
-	}
-	pos := s.Pos()
-	if !pos.IsValid() {
-		pos = firstPos
-	}
-	prefix := annot.Prefix + "imm"
-	st.report(pos, Imm, fmt.Sprintf("write to a field of %s, which is %s; imm values are only written by their composite literal", typeName(immType), prefix))
+	return false
 }
 
 func (st *state) checkImmAddr(a *ssa.Alloc) {

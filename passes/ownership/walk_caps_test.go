@@ -208,17 +208,16 @@ func TestImmCallThroughManySlices(t *testing.T) {
 		"func near(c *cfg) {\n\ts := c.arr[:]\n\tfill(s) // want `SAFE005`\n}\n")
 }
 
-// TestImmReturnsThatDoNotSettle: pick calls itself with its two parameters swapped, so what its
-// returns point at alternates between two answers and never settles. The rounds stop at
-// immMaxRounds; that used to pass without a word and now is reported at the function. The write
-// through its result is found either way.
+// TestImmReturnsThatDoNotSettle: pick calls itself with its two parameters swapped. With frozen
+// provenance unified into summary.frozenLinks, the monotone summary fixpoint settles cleanly and
+// reports the write through pick's result without needing an immMaxRounds cut.
 func TestImmReturnsThatDoNotSettle(t *testing.T) {
 	analyseWalk(t, `package walk
 
 //gosree:imm
 type cfg struct{ x int }
 
-func pick(a, b *cfg, swap bool) *int { // want `+"`SAFE005: what pick returns did not settle after 8 passes over its recursive calls`"+`
+func pick(a, b *cfg, swap bool) *int {
 	if swap {
 		return pick(b, a, false)
 	}

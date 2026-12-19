@@ -90,7 +90,7 @@ type Rec struct {
 type Tags []string // HIT(SAFE005)
 
 func errMutate(h *ErrHolder) {
-	h.err.(*counter).n++ // MISS(SAFE005): the error override lets an imm value reach a *counter that is then written; kinds.go overrides "error" is assumed, not checked (witness: im_w_errfield)
+	h.err.(*counter).n++ // HIT(SAFE005): writes memory reachable from a shared imm value through its error field (witness: im_w_errfield)
 }
 
 func useAll(c *ChanChan, f *FuncHolder, p *ChanPtr, m *MuHolder, b *BufHolder, s *BuilderHolder, x *Pair[int], y *Box[int], r *Rec, t Tags) {
