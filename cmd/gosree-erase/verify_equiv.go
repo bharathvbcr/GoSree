@@ -1429,8 +1429,27 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
+		if isBranchOrCallMnemonic(mnemonic) {
+			if pc, err := strconv.ParseUint(strings.TrimPrefix(fields[1], "0x"), 16, 64); err == nil {
+				for i := 4; i < len(fields); i++ {
+					if !strings.HasPrefix(fields[i], "0x") {
+						continue
+					}
+					if target, err := strconv.ParseUint(strings.TrimPrefix(fields[i], "0x"), 16, 64); err == nil {
+						fields[i] = fmt.Sprintf("pc%+d", int64(target)-int64(pc))
+					}
+				}
+			}
+		}
 		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func isBranchOrCallMnemonic(m string) bool {
+	return m == "CALL" ||
+		strings.HasPrefix(m, "J") ||
+		m == "B" || m == "BL" || strings.HasPrefix(m, "B.") ||
+		m == "CBZ" || m == "CBNZ" || m == "TBZ" || m == "TBNZ"
 }
