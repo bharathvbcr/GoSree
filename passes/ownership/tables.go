@@ -15,15 +15,9 @@ import (
 // function of it, or the analysis fails. A renamed function is an error, never an entry that
 // silently stops matching.
 
-// callTableNames returns every FullName the spawner and lock tables refer to, sorted.
+// callTableNames returns every FullName the concurrency contract and lock tables refer to, sorted.
 func callTableNames() []string {
-	var out []string
-	for name, sp := range spawners {
-		out = append(out, name)
-		if sp.wait != "" {
-			out = append(out, sp.wait)
-		}
-	}
+	out := concurrencyContractCallNames()
 	for name := range lockOps {
 		out = append(out, name)
 	}
@@ -32,7 +26,7 @@ func callTableNames() []string {
 	return out
 }
 
-// checkCallTables checks the entries of every call table that belong to pkg.
+// checkCallTables checks the entries of every call table and concurrency contract that belong to pkg.
 func checkCallTables(pkg *types.Package) error {
 	for _, name := range callTableNames() {
 		if kinds.PackageOf(name) != pkg.Path() {
@@ -41,6 +35,9 @@ func checkCallTables(pkg *types.Package) error {
 		if _, err := kinds.Resolve(pkg, name); err != nil {
 			return fmt.Errorf("call table: %w", err)
 		}
+	}
+	if err := checkConcurrencyContracts(pkg); err != nil {
+		return err
 	}
 	return kinds.CheckFuncOverrides(pkg, kinds.FuncOverrides())
 }
@@ -56,8 +53,8 @@ const atomicPkg = "sync/atomic"
 const overrideBudget = 100
 
 // assumptions counts the entries that assert something about a type or function instead of
-// checking it: type overrides, function overrides and spawners. lockOps are not counted: they define
-// what SAFE009 understands as locking, rather than vouch that a callee is safe.
+// checking it: type overrides, function overrides and concurrency contracts. lockOps are not
+// counted: they define what SAFE009 understands as locking, rather than vouch that a callee is safe.
 func assumptions() int {
-	return len(kinds.Overrides()) + len(kinds.FuncOverrides()) + len(spawners)
+	return len(kinds.Overrides()) + len(kinds.FuncOverrides()) + concurrencyContractAssumptions()
 }

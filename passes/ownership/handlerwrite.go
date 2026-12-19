@@ -76,7 +76,13 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 	// per value scanned a function with a hundred shared parameters a hundred times.
 	var queue []frame
 	queued := map[frame]bool{}
-	for _, h := range handlerRoots(st.ssa.Pkg.Prog, sp) {
+	bodies, cut := handlerRoots(st.ssa.Pkg.Prog, sp)
+	if cut {
+		st.report(regPos, HandlerWriteCut, fmt.Sprintf(
+			"the handler registered with %s could not be resolved to the end (more than %d values lead to it), so a write by it to memory shared with every concurrent request may be unreported",
+			sp.via, rootWalkBudget))
+	}
+	for _, h := range bodies {
 		if start := (frame{fn: h.fn}); len(h.roots) > 0 {
 			shared[start] = h.roots
 			queue = append(queue, start)
@@ -160,7 +166,11 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				}
 			}
 			if cc.IsInvoke() {
-				for _, v := range append([]ssa.Value{cc.Value}, cc.Args...) {
+				vals := cc.Args
+				if !isConcurrentIfaceInvoke(cc.Value.Type(), cc.Method.Name()) {
+					vals = append([]ssa.Value{cc.Value}, cc.Args...)
+				}
+				for _, v := range vals {
 					if _, guarded := st.slotOf(v); guarded {
 						continue
 					}
@@ -321,16 +331,17 @@ type handlerBody struct {
 	roots map[ssa.Value]string
 }
 
-// handlerRoots returns the functions a repeated spawner may run, each with its shared roots.
-// Handlers that do not resolve to a function body of this program give nothing. A factory is
-// followed through every one of its returns, so an early `return nil` guard does not hide the
-// handler it builds further down; a result that is not a function (nil, an error) adds nothing.
-// Each value is looked at once, so the walk ends without a count: a constructor that leads back
-// to a value already visited (one that only ever returns its own result) builds no handler.
-func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
+// handlerRoots returns the functions a repeated spawner or struct-field sink may run, each with
+// its shared roots, and whether the walk hit rootWalkBudget before finishing. Handlers that do not
+// resolve to a function body of this program give nothing. A factory is followed through every one
+// of its returns, so an early `return nil` guard does not hide the handler it builds further down;
+// a result that is not a function (nil, an error) adds nothing. Container-backed handlers (map
+// iterations/lookups, slice literals, local cells, phis) are resolved within rootWalkBudget.
+func handlerRoots(prog *ssa.Program, sp spawnSite) ([]handlerBody, bool) {
 	if !sp.repeated {
-		return nil
+		return nil, false
 	}
+	ifaceMethod := sp.ifaceMethod
 	var out []handlerBody
 	index := map[*ssa.Function]int{}
 	add := func(fn *ssa.Function, roots map[ssa.Value]string) {
@@ -346,15 +357,98 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 		out = append(out, handlerBody{fn, roots})
 	}
 	seen := map[ssa.Value]bool{}
+	cut := false
 	var resolve func(v ssa.Value)
+	resolveMapValues := func(m ssa.Value) {
+		if m == nil || m.Referrers() == nil {
+			return
+		}
+		for _, ref := range *m.Referrers() {
+			if mu, ok := ref.(*ssa.MapUpdate); ok && mu.Map == m {
+				resolve(mu.Value)
+			}
+		}
+	}
+	resolveSliceValues := func(base ssa.Value) {
+		for {
+			if sl, ok := base.(*ssa.Slice); ok {
+				base = sl.X
+				continue
+			}
+			break
+		}
+		if base == nil || base.Referrers() == nil {
+			return
+		}
+		for _, ref := range *base.Referrers() {
+			ia, ok := ref.(*ssa.IndexAddr)
+			if !ok || ia.X != base || ia.Referrers() == nil {
+				continue
+			}
+			for _, iref := range *ia.Referrers() {
+				if st, ok := iref.(*ssa.Store); ok && st.Addr == ia {
+					resolve(st.Val)
+				}
+			}
+		}
+	}
 	resolve = func(v ssa.Value) {
 		if v == nil || seen[v] {
+			return
+		}
+		if len(seen) >= rootWalkBudget {
+			cut = true
 			return
 		}
 		seen[v] = true
 		switch x := v.(type) {
 		case *ssa.ChangeType:
 			resolve(x.X)
+		case *ssa.Phi:
+			for _, edge := range x.Edges {
+				resolve(edge)
+			}
+		case *ssa.Extract:
+			switch tup := x.Tuple.(type) {
+			case *ssa.Next:
+				if x.Index == 2 {
+					if rng, ok := tup.Iter.(*ssa.Range); ok {
+						resolveMapValues(rng.X)
+					}
+				}
+			case *ssa.Lookup:
+				if x.Index == 0 {
+					resolveMapValues(tup.X)
+				}
+			case *ssa.Call:
+				if callee := tup.Call.StaticCallee(); callee != nil && len(callee.Blocks) > 0 {
+					for _, b := range callee.Blocks {
+						for _, ins := range b.Instrs {
+							if ret, ok := ins.(*ssa.Return); ok && x.Index >= 0 && x.Index < len(ret.Results) {
+								resolve(ret.Results[x.Index])
+							}
+						}
+					}
+				}
+			}
+		case *ssa.Lookup:
+			resolveMapValues(x.X)
+		case *ssa.UnOp:
+			if x.Op != token.MUL {
+				return
+			}
+			switch addr := x.X.(type) {
+			case *ssa.IndexAddr:
+				resolveSliceValues(addr.X)
+			case *ssa.Alloc:
+				if addr.Referrers() != nil {
+					for _, ref := range *addr.Referrers() {
+						if st, ok := ref.(*ssa.Store); ok && st.Addr == addr {
+							resolve(st.Val)
+						}
+					}
+				}
+			}
 		case *ssa.Call:
 			if callee := x.Call.StaticCallee(); callee != nil && len(callee.Blocks) > 0 {
 				returned := false
@@ -371,15 +465,15 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 				}
 			}
 			for _, a := range x.Call.Args {
-				if spawnedFunc(prog, a, true) != nil {
+				if spawnedFunc(prog, a, ifaceMethod) != nil {
 					resolve(a)
 					return
 				}
 			}
 		case *ssa.MakeInterface:
-			if fn := spawnedFunc(prog, x, true); fn != nil {
+			if fn := spawnedFunc(prog, x, ifaceMethod); fn != nil {
 				if _, isClosure := unwrapToClosure(x); !isClosure {
-					// A handler value: ServeHTTP shares its receiver.
+					// A concrete interface value: its concurrent entry method shares its receiver.
 					if len(fn.Params) > 0 {
 						add(fn, map[ssa.Value]string{fn.Params[0]: "receiver " + fn.Params[0].Name()})
 					}
@@ -401,7 +495,7 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 		}
 	}
 	resolve(sp.fn)
-	return out
+	return out, cut
 }
 
 // unwrapToClosure reports whether a boxed handler is a converted function value (http.HandlerFunc).

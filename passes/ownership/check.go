@@ -41,6 +41,17 @@ func (st *state) checkTransfers(g *graph) {
 			st.ix.Mute(t.pos)
 		}
 	}
+	for _, fs := range g.fieldSinks {
+		pos := posOf(fs.ins, fs.ins)
+		muted := st.ix.Suppressed(pos)
+		before := st.mutedFindings
+		st.muted, st.transferAt = muted, pos
+		st.checkHandlerWrites(fs, pos)
+		st.muted, st.transferAt = false, token.NoPos
+		if muted && st.mutedFindings > before {
+			st.ix.Mute(pos)
+		}
+	}
 }
 
 func (st *state) checkTransfer(g *graph, t transfer) {
@@ -152,7 +163,48 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		st.report(u.pos, cat, fmt.Sprintf("%s is used after it was %s%s%s",
 			describe(w), t.what, st.at(t.pos), note))
 	}
+	st.checkSpawnInvalidators(g, t, after)
 	st.checkDeferredUse(g, t, reg, after)
+}
+
+// checkSpawnInvalidators reports SAFE003 when an invalidating method (such as (*time.Timer).Reset
+// on a time.AfterFunc handle) re-invokes a moved callback that captured mutable memory.
+func (st *state) checkSpawnInvalidators(g *graph, t transfer, after func(ssa.Instruction) bool) {
+	sp, ok := spawnOf(t.instr)
+	if !ok || len(sp.invalidators) == 0 || t.v != sp.fn {
+		return
+	}
+	if !hasMutableCapture(g, sp.fn) {
+		return
+	}
+	for _, inv := range invalidatorCalls(g.fn, sp) {
+		if !after(inv) {
+			continue
+		}
+		invName := ""
+		if callee := inv.Call.StaticCallee(); callee != nil {
+			if obj, ok := callee.Object().(*types.Func); ok {
+				invName = funcFullName(obj)
+			}
+		}
+		st.report(posOf(inv, inv), UseAfter, fmt.Sprintf("%s is re-started by %s after it was %s%s",
+			describe(sp.fn), invName, t.what, st.at(t.pos)))
+	}
+}
+
+func hasMutableCapture(g *graph, v ssa.Value) bool {
+	if mc, ok := v.(*ssa.MakeClosure); ok {
+		for _, b := range mc.Bindings {
+			if g.val(b) != nil {
+				return true
+			}
+		}
+		return false
+	}
+	if _, isFn := v.(*ssa.Function); isFn {
+		return false
+	}
+	return g.val(v) != nil
 }
 
 func compareSSAValOrder(g *graph, a, b ssa.Value) int {

@@ -26,5 +26,5 @@ func main() {
 
 func attach(j *Job) {
 	k := new([64]byte)
-	runtime.AddCleanup(k, func(int) { j.ID = 2 }, 0)
+	runtime.AddCleanup(k, func(int) { j.ID = 2 }, 0) // HIT(SAFE002): closure captures non-owned parameter j for cleanup goroutine
 }

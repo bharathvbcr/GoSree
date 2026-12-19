@@ -11,8 +11,8 @@ import (
 // TestOverrideBudget turns the abandon criterion's cap on assumptions into a failing build.
 func TestOverrideBudget(t *testing.T) {
 	n := assumptions()
-	t.Logf("assumptions: %d of %d (types %d, functions %d, spawners %d)",
-		n, overrideBudget, len(kinds.Overrides()), len(kinds.FuncOverrides()), len(spawners))
+	t.Logf("assumptions: %d of %d (types %d, functions %d, concurrency contracts %d)",
+		n, overrideBudget, len(kinds.Overrides()), len(kinds.FuncOverrides()), concurrencyContractAssumptions())
 	if n > overrideBudget {
 		t.Fatalf("%d assumptions exceed the budget of %d", n, overrideBudget)
 	}
@@ -22,12 +22,16 @@ func TestOverrideBudget(t *testing.T) {
 // are checked only when gosree analyses a program that imports them.
 var notInModule = map[string]bool{"golang.org/x/sync/errgroup": true}
 
-// TestCallTablesResolve loads every package a call table names on the current toolchain and checks
-// its entries the way run does, so a function renamed upstream fails here.
+// TestCallTablesResolve loads every package a call table or concurrency contract names on the
+// current toolchain and checks its entries the way run does, so a function or struct field renamed
+// upstream fails here.
 func TestCallTablesResolve(t *testing.T) {
 	paths := map[string]bool{}
 	for _, name := range callTableNames() {
 		paths[kinds.PackageOf(name)] = true
+	}
+	for _, p := range concurrencyContractPackages() {
+		paths[p] = true
 	}
 	for _, o := range kinds.FuncOverrides() {
 		paths[kinds.PackageOf(o.Name)] = true

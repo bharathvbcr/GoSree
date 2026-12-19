@@ -36,7 +36,7 @@ func stripped(mux *http.ServeMux) {
 type Served struct{ n int }
 
 func (c *Served) ServeHTTP(http.ResponseWriter, *http.Request) {
-	c.n++ // MISS(SAFE008): http.Server.Handler serves every connection concurrently; the field store is not a listed registration (RULES.md SAFE008 covers any net/http.Handler)
+	c.n++ // HIT(SAFE008): http.Server.Handler serves every connection concurrently
 }
 
 // A handler handed to an http.Server: not a listed registration.
@@ -69,7 +69,7 @@ func routes(mux *http.ServeMux) {
 	seen := 0
 	table := map[string]http.HandlerFunc{
 		"/a": func(http.ResponseWriter, *http.Request) {
-			seen++ // MISS(SAFE008): registered from a route table in a loop; the handler value is a map iteration result (RULES.md SAFE008 covers any net/http.Handler)
+			seen++ // HIT(SAFE008): registered from a route table in a loop; resolved through map iteration
 		},
 	}
 	for p, h := range table {

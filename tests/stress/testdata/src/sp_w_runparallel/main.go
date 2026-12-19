@@ -17,7 +17,7 @@ func main() {
 		b.SetParallelism(2)
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
-				n++ // MISS(SAFE008): every RunParallel goroutine writes n
+				n++ // HIT(SAFE008): every RunParallel goroutine writes n
 			}
 		})
 	})

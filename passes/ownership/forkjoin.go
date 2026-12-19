@@ -50,6 +50,23 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 		// A handler runs again on the next request: it never hands anything back.
 		return nil
 	}
+	// Field-activating spawners (such as (*os/exec.Cmd).Start) have no user closure body; their
+	// copying goroutine finishes when waitMethod ((*os/exec.Cmd).Wait) returns on the same receiver.
+	if sp.activatesFields != "" {
+		if sp.join == joinReceiverWait {
+			if recv := sp.receiver(); recv != nil {
+				ws := waitCalls(g.fn, recv, sp.waitMethod)
+				if len(ws) > 0 {
+					out := make(map[ssa.Instruction]bool, len(ws))
+					for _, w := range ws {
+						out[w] = true
+					}
+					return out
+				}
+			}
+		}
+		return nil
+	}
 	f, mc := sp.closure()
 	if f == nil {
 		return nil
@@ -114,19 +131,30 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 		}
 		out[ins] = true
 	}
-	if recv := sp.receiver(); recv != nil {
-		// Every access of F happens before F returns, so no release check is needed.
-		for _, w := range waitCalls(g.fn, recv, sp.wait) {
-			join(w)
+	switch sp.join {
+	case joinBalancedWaitGroup:
+		if recv := sp.receiver(); recv != nil && waitGroupGoBalanced(g.fn, recv) {
+			for _, w := range waitCalls(g.fn, recv, sp.waitMethod) {
+				join(w)
+			}
+		}
+	case joinReceiverWait:
+		if recv := sp.receiver(); recv != nil {
+			// Every access of F happens before F returns, so no release check is needed.
+			for _, w := range waitCalls(g.fn, recv, sp.waitMethod) {
+				join(w)
+			}
 		}
 	}
 	if soleSpawn(mc, true) == nil {
 		// In a loop, a receive or Done does not say which instance of F it synchronised with.
 		return out
 	}
-	if callIns, ok := sp.ins.(*ssa.Call); ok && (sp.via == "time.AfterFunc" || sp.via == "context.AfterFunc") {
-		for _, iff := range stopIfJoins(g.fn, callIns, sp.via) {
-			join(iff)
+	if sp.join == joinStopIf && !spawnInvalidated(sp) {
+		if callIns, ok := sp.ins.(*ssa.Call); ok {
+			for _, iff := range stopIfJoins(g.fn, callIns, sp) {
+				join(iff)
+			}
 		}
 	}
 	for _, b := range mc.Bindings {
@@ -150,6 +178,54 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 	return out
 }
 
+// waitGroupGoBalanced reports whether a WaitGroup used with WaitGroup.Go has no unbalancing
+// operations (such as a stray Done, a non-positive or non-constant Add, or an escaping use that
+// could decrement the counter early).
+func waitGroupGoBalanced(fn *ssa.Function, recv ssa.Value) bool {
+	refs := recv.Referrers()
+	if refs == nil {
+		return false
+	}
+	for _, r := range *refs {
+		switch r := r.(type) {
+		case *ssa.DebugRef:
+			continue
+		case *ssa.Call, *ssa.Defer:
+			cc := r.(ssa.CallInstruction).Common()
+			if cc.IsInvoke() || len(cc.Args) == 0 || cc.Args[0] != recv || slices.Contains(cc.Args[1:], recv) {
+				return false
+			}
+			callee := cc.StaticCallee()
+			if callee == nil {
+				return false
+			}
+			obj, ok := callee.Object().(*types.Func)
+			if !ok {
+				return false
+			}
+			switch funcFullName(obj) {
+			case "(*sync.WaitGroup).Go", "(*sync.WaitGroup).Wait":
+				// Go balances its own counter; Wait does not decrement it.
+			case "(*sync.WaitGroup).Add":
+				if len(cc.Args) < 2 {
+					return false
+				}
+				c, ok := cc.Args[1].(*ssa.Const)
+				if !ok || c.Value == nil || c.Int64() <= 0 {
+					return false
+				}
+			default:
+				// Includes (*sync.WaitGroup).Done and any unrecognized method.
+				return false
+			}
+		default:
+			// Escaping stores, captures, or conversions could call Done/Add(-1) elsewhere.
+			return false
+		}
+	}
+	return true
+}
+
 // waitCalls returns the non-deferred calls to the wait method on recv in fn. The receiver must be
 // the very value the spawner was called on, so both calls reach the same object.
 func waitCalls(fn *ssa.Function, recv ssa.Value, wait string) []ssa.Instruction {
@@ -163,7 +239,7 @@ func waitCalls(fn *ssa.Function, recv ssa.Value, wait string) []ssa.Instruction 
 		if callee == nil {
 			continue
 		}
-		if obj, ok := callee.Object().(*types.Func); ok && obj.FullName() == wait {
+		if obj, ok := callee.Object().(*types.Func); ok && funcFullName(obj) == wait {
 			out = append(out, c)
 		}
 	}
@@ -171,29 +247,18 @@ func waitCalls(fn *ssa.Function, recv ssa.Value, wait string) []ssa.Instruction 
 }
 
 // stopIfJoins returns the *ssa.If instructions in fn whose branch condition checks the boolean
-// result of (*time.Timer).Stop (for time.AfterFunc) or stop() (for context.AfterFunc) on spawnCall.
-// When Stop() returns true, the callback was stopped before starting and never runs.
-func stopIfJoins(fn *ssa.Function, spawnCall *ssa.Call, via string) []*ssa.If {
+// result of sp.stopMethod (e.g. (*time.Timer).Stop for time.AfterFunc) or the returned stop
+// function (for context.AfterFunc) on spawnCall. When Stop() returns true, the callback was
+// stopped before starting and never runs.
+func stopIfJoins(fn *ssa.Function, spawnCall *ssa.Call, sp spawnSite) []*ssa.If {
 	var out []*ssa.If
-	isSpawnHandle := func(v ssa.Value) bool {
-		if v == spawnCall {
-			return true
-		}
-		if u, ok := v.(*ssa.UnOp); ok && u.Op == token.MUL {
-			if sv := uncapturedSingleStore(u); sv == spawnCall {
-				return true
-			}
-		}
-		return false
-	}
 	isStopCall := func(v ssa.Value) bool {
 		c, ok := v.(*ssa.Call)
 		if !ok || c.Call.IsInvoke() || c.Parent() != fn {
 			return false
 		}
-		switch via {
-		case "time.AfterFunc":
-			if len(c.Call.Args) != 1 || !isSpawnHandle(c.Call.Args[0]) {
+		if sp.stopMethod != "" {
+			if len(c.Call.Args) != 1 || !isSpawnHandle(c.Call.Args[0], spawnCall) {
 				return false
 			}
 			callee := c.Call.StaticCallee()
@@ -201,11 +266,9 @@ func stopIfJoins(fn *ssa.Function, spawnCall *ssa.Call, via string) []*ssa.If {
 				return false
 			}
 			obj, ok := callee.Object().(*types.Func)
-			return ok && obj.FullName() == "(*time.Timer).Stop"
-		case "context.AfterFunc":
-			return len(c.Call.Args) == 0 && isSpawnHandle(c.Call.Value)
+			return ok && funcFullName(obj) == sp.stopMethod
 		}
-		return false
+		return len(c.Call.Args) == 0 && isSpawnHandle(c.Call.Value, spawnCall)
 	}
 	for _, b := range fn.Blocks {
 		if len(b.Instrs) == 0 {
