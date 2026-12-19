@@ -459,3 +459,52 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizeBranchTargetPC(t *testing.T) {
+	cases := []struct {
+		name   string
+		instPC uint64
+		in     []string
+		want   string
+	}{
+		{
+			name:   "forward_jbe",
+			instPC: 0x75b0,
+			in:     []string{"JBE", "0x75da"},
+			want:   "JBE pc+42",
+		},
+		{
+			name:   "backward_jne",
+			instPC: 0x8d0,
+			in:     []string{"JNE", "0x8c0"},
+			want:   "JNE pc-16",
+		},
+		{
+			name:   "call_with_reloc",
+			instPC: 0x75df,
+			in:     []string{"CALL", "0x75e4", "[1:5]R_CALL:runtime.morestack_noctxt"},
+			want:   "CALL pc+5 [1:5]R_CALL:runtime.morestack_noctxt",
+		},
+		{
+			name:   "arm64_cbz",
+			instPC: 0x1000,
+			in:     []string{"CBZ", "R0,", "0x1014"},
+			want:   "CBZ R0, pc+20",
+		},
+		{
+			name:   "non_branch_untouched",
+			instPC: 0x1000,
+			in:     []string{"MOVL", "$0x10,", "AX"},
+			want:   "MOVL $0x10, AX",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := append([]string(nil), tc.in...)
+			normalizeBranchTargetPC(tc.instPC, fields)
+			if got := strings.Join(fields, " "); got != tc.want {
+				t.Fatalf("normalizeBranchTargetPC(%#x, %v) = %q, want %q", tc.instPC, tc.in, got, tc.want)
+			}
+		})
+	}
+}
