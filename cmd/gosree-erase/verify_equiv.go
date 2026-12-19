@@ -1429,8 +1429,40 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		opFields := fields[3:]
+		if pc, ok := parseHexAddr(fields[1]); ok && len(opFields) >= 2 && isBranchOrCallMnemonic(mnemonic) {
+			if target, ok := parseHexAddr(opFields[1]); ok {
+				opFields = append([]string(nil), opFields...)
+				opFields[1] = formatPCRelativeOffset(pc, target)
+			}
+		}
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(opFields, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func isBranchOrCallMnemonic(mn string) bool {
+	if mn == "CALL" || mn == "JMP" || mn == "B" || mn == "BL" {
+		return true
+	}
+	return strings.HasPrefix(mn, "J") || strings.HasPrefix(mn, "LOOP") || strings.HasPrefix(mn, "B.")
+}
+
+func parseHexAddr(s string) (uint64, bool) {
+	if !strings.HasPrefix(s, "0x") || len(s) <= 2 {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(s[2:], 16, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func formatPCRelativeOffset(pc, target uint64) string {
+	if target >= pc {
+		return fmt.Sprintf("+0x%x(PC)", target-pc)
+	}
+	return fmt.Sprintf("-0x%x(PC)", pc-target)
 }

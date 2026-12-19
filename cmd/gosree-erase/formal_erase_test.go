@@ -459,3 +459,30 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizePCRelativeObjdumpOffsets(t *testing.T) {
+	if got := formatPCRelativeOffset(0x75aa, 0x75da); got != "+0x30(PC)" {
+		t.Fatalf("forward branch = %q, want +0x30(PC)", got)
+	}
+	if got := formatPCRelativeOffset(0x4b86, 0x4bb6); got != "+0x30(PC)" {
+		t.Fatalf("shifted forward branch = %q, want +0x30(PC)", got)
+	}
+	if got := formatPCRelativeOffset(0xdbf9e, 0xdbf80); got != "-0x1e(PC)" {
+		t.Fatalf("backward branch = %q, want -0x1e(PC)", got)
+	}
+	for _, mn := range []string{"CALL", "JMP", "JBE", "JE", "JNE", "LOOP", "B", "BL", "B.EQ"} {
+		if !isBranchOrCallMnemonic(mn) {
+			t.Errorf("isBranchOrCallMnemonic(%q) = false, want true", mn)
+		}
+	}
+	for _, mn := range []string{"MOVQ", "MOVL", "LEAQ", "ADDQ", "CMPQ"} {
+		if isBranchOrCallMnemonic(mn) {
+			t.Errorf("isBranchOrCallMnemonic(%q) = true, want false", mn)
+		}
+	}
+	for _, bad := range []string{"$0x10", "0x8(SP)", "CX", "main.foo(SB)", "0x"} {
+		if _, ok := parseHexAddr(bad); ok {
+			t.Errorf("parseHexAddr(%q) = true, want false", bad)
+		}
+	}
+}
