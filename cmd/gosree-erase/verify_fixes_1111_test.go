@@ -230,3 +230,32 @@ func TestVerifyDirectoriesCancelled(t *testing.T) {
 		t.Errorf("pre-cancelled: err %v, %d calls", err, calls)
 	}
 }
+
+func TestNormalizeObjdumpArchiveOffsetsAndTextHeaders(t *testing.T) {
+	// Identical PC-relative branch/call targets shifted by different archive base PCs
+	// (Go 1.27 objdump format) must normalize to the same function-relative offsets.
+	origJbe := normalizeObjdumpInstruction([]string{"JBE", "0x3c9d"}, 0x3c40, true)
+	erasedJbe := normalizeObjdumpInstruction([]string{"JBE", "0x2fd2"}, 0x2f75, true)
+	if origJbe != erasedJbe || origJbe != "JBE 0x5d" {
+		t.Fatalf("shifted JBE mismatch: orig=%q erased=%q, want %q", origJbe, erasedJbe, "JBE 0x5d")
+	}
+
+	origCall := normalizeObjdumpInstruction([]string{"CALL", "0x3c59", "[1:5]R_CALL:runtime.convT64<1>"}, 0x3c40, true)
+	erasedCall := normalizeObjdumpInstruction([]string{"CALL", "0x2f8e", "[1:5]R_CALL:runtime.convT64<1>"}, 0x2f75, true)
+	if origCall != erasedCall || origCall != "CALL 0x19 [1:5]R_CALL:runtime.convT64<1>" {
+		t.Fatalf("shifted CALL mismatch: orig=%q erased=%q", origCall, erasedCall)
+	}
+
+	// Real branch-target drift must still produce distinct normalized instructions.
+	driftedJbe := normalizeObjdumpInstruction([]string{"JBE", "0x2fd6"}, 0x2f75, true)
+	if driftedJbe == origJbe {
+		t.Fatalf("drifted JBE unexpectedly matched orig: %q", driftedJbe)
+	}
+
+	// Pointer-receiver and generic shape TEXT headers (containing '(' and spaces) must match.
+	header := "TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go"
+	m := anyTextHeaderRe.FindStringSubmatch(header)
+	if m == nil || m[1] != "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap" {
+		t.Fatalf("anyTextHeaderRe failed to parse generic pointer-receiver header: %v", m)
+	}
+}
