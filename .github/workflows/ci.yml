@@ -90,8 +90,13 @@ jobs:
         run: |
           set -euo pipefail
           go vet ./...
-          (cd third_party/gusset/tools/gussetvet && go build -o "${RUNNER_TEMP:-/tmp}/gussetvet" .)
-          go vet -vettool="${RUNNER_TEMP:-/tmp}/gussetvet" ./...
+          gussetvet="${RUNNER_TEMP:-/tmp}/gussetvet"
+          (cd third_party/gusset/tools/gussetvet && go build -o "$gussetvet" .)
+          if "$gussetvet" -flags >/dev/null 2>&1; then
+            go vet -vettool="$gussetvet" ./...
+          else
+            "$gussetvet" -exports internal/gusseterr/exports.txt internal/gusseterr
+          fi
           go test -timeout 30m -count=1 ./...
 
       - name: Install pinned Lean 4 kernel and lean4checker
