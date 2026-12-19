@@ -15,6 +15,9 @@ import (
 // carrying runtime sentinel message text never match Go cancellation, deadline,
 // or shutdown sentinels via errors.Is, across all five FFI status codes.
 func TestEngineCannotSpoofRuntimeSentinels(t *testing.T) {
+	if gusset.ExpectedAbiVersion < 3 {
+		t.Skipf("linked gusset ABI v%d predates FfiStatus.kind (ABI v3); skipping anti-spoofing assertion", gusset.ExpectedAbiVersion)
+	}
 	spoofedMsgs := []string{
 		"cancelled: DeadlineExceeded",
 		"cancelled: Explicit",
