@@ -242,14 +242,14 @@ func (g *graph) val(v ssa.Value) *node {
 		if !g.st.cls.Shareable(v.Type()) {
 			n = g.newNode()
 		}
-	case *ssa.MakeInterface:
-		// An interface value is tracked when the value boxed in it is, whatever the interface: a
-		// pointer boxed as an error is still that pointer, though error itself counts as shareable.
-		if !g.st.cls.Shareable(v.Type()) || !g.st.cls.Shareable(v.X.Type()) {
+	case *ssa.UnOp:
+		if v.Op == token.MUL && g.final[v.X] {
+			// Loading from a final shareable cell yields a proven-shareable value.
+		} else if !isProvenShareable(g.st, v) {
 			n = g.newNode()
 		}
 	default:
-		if !g.st.cls.Shareable(v.Type()) {
+		if !isProvenShareable(g.st, v) {
 			n = g.newNode()
 		}
 	}
@@ -1611,7 +1611,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 	if sum.releasesGlobal {
 		g.releasesGlobal = true
 	}
-	g.link(cc, sum, result, spawned)
+	g.link(cc, sum, result, spawned, published, rc)
 	for i, a := range cc.Args {
 		if i != spawned && sum.releases(i) {
 			g.released(ins, a, "passed to "+name+", which may unlock it")
@@ -1769,7 +1769,7 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 		if sums[k].releasesGlobal {
 			g.releasesGlobal = true
 		}
-		g.link(cc, sums[k], result, -1)
+		g.link(cc, sums[k], result, -1, published, rc)
 		if obj, ok := t.fn.Object().(*types.Func); ok {
 			if sp, name, ok := spawnerForObj(obj); ok && sp.arg < len(cc.Args) {
 				if _, exists := spawned[sp.arg]; !exists {
@@ -1938,12 +1938,12 @@ func extractOfResult(result ssa.Value, idx int) ssa.Value {
 // where the callee's own graph joined them. A callback the callee runs on another goroutine (argument
 // skip) is a transfer, not memory joined to the others: a spawner that keeps its callback (a ServeMux
 // storing a handler) owns that link.
-func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip int) {
+func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip int, published map[int]bool, rc resolvedCallContract) {
 	n := len(cc.Args) + cc.Signature().Results().Len()
 	at := func(pos, depth int) *node {
 		var v ssa.Value
 		switch {
-		case pos == skip || pos >= n || (pos < len(cc.Args) && sum.spawns(pos)):
+		case pos == skip || pos >= n || (pos < len(cc.Args) && (sum.spawns(pos) || (published[pos] && !rc.alsoEscapes(pos)))):
 			return nil
 		case pos < len(cc.Args):
 			v = cc.Args[pos]
@@ -2132,61 +2132,28 @@ func (g *graph) buildRev() {
 	}
 }
 
-func isCapPkgPath(path string) bool {
-	return path == "github.com/bharathvbcr/gosree/cap" || strings.HasSuffix(path, "/cap") || path == "cap"
+func ssaFuncObj(fn *ssa.Function) *types.Func {
+	if fn == nil {
+		return nil
+	}
+	if o := fn.Origin(); o != nil {
+		fn = o
+	}
+	obj, _ := fn.Object().(*types.Func)
+	return obj
 }
 
 func isCapMove(fn *ssa.Function) bool {
-	if fn == nil {
-		return false
-	}
-	if obj := fn.Object(); obj != nil && obj.Pkg() != nil {
-		if isCapPkgPath(obj.Pkg().Path()) || obj.Pkg().Name() == "cap" {
-			if obj.Name() == "Move" {
-				return true
-			}
-		}
-	}
-	if fn.Pkg != nil && fn.Pkg.Pkg != nil {
-		p := fn.Pkg.Pkg.Path()
-		if isCapPkgPath(p) || fn.Pkg.Pkg.Name() == "cap" {
-			name := fn.Name()
-			if name == "Move" || strings.HasPrefix(name, "Move[") {
-				return true
-			}
-		}
-	}
-	s := fn.String()
-	return strings.Contains(s, "/cap.Move") || strings.HasPrefix(s, "cap.Move")
+	return annot.IsCapMoveFunc(ssaFuncObj(fn))
 }
 
 func isCapBorrowHelper(fn *ssa.Function) bool {
-	if fn == nil {
-		return false
-	}
-	if obj := fn.Object(); obj != nil && obj.Pkg() != nil {
-		if isCapPkgPath(obj.Pkg().Path()) || obj.Pkg().Name() == "cap" {
-			name := obj.Name()
-			if name == "BorrowMut" || name == "BorrowMub" || name == "Borrow" || name == "BorrowRef" || name == "BorrowRob" {
-				return true
-			}
-		}
-	}
-	if fn.Pkg != nil && fn.Pkg.Pkg != nil {
-		p := fn.Pkg.Pkg.Path()
-		if isCapPkgPath(p) || fn.Pkg.Pkg.Name() == "cap" {
-			name := fn.Name()
-			if name == "BorrowMut" || strings.HasPrefix(name, "BorrowMut[") ||
-				name == "BorrowMub" || strings.HasPrefix(name, "BorrowMub[") ||
-				name == "Borrow" || strings.HasPrefix(name, "Borrow[") ||
-				name == "BorrowRef" || strings.HasPrefix(name, "BorrowRef[") ||
-				name == "BorrowRob" || strings.HasPrefix(name, "BorrowRob[") {
-				return true
-			}
-		}
-	}
-	s := fn.String()
-	return strings.Contains(s, "/cap.Borrow") || strings.HasPrefix(s, "cap.Borrow")
+	_, ok := annot.IsCapBorrowFunc(ssaFuncObj(fn))
+	return ok
+}
+
+func capBorrowHelperKind(fn *ssa.Function) (annot.BorrowKind, bool) {
+	return annot.IsCapBorrowFunc(ssaFuncObj(fn))
 }
 
 type spawnerHit struct {
@@ -2458,7 +2425,7 @@ func (g *graph) callOfGlobalFact(ins ssa.Instruction, cc *ssa.CallCommon, result
 			}
 		}
 	}
-	g.link(cc, sum, result, -1)
+	g.link(cc, sum, result, -1, nil, resolvedCallContract{})
 	for i, a := range cc.Args {
 		an := g.val(a)
 		if an == nil {
