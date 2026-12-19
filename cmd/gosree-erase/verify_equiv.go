@@ -1380,9 +1380,34 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)(?:\s|$)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	hexAddrRe       = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
+
+func isPCRelBranchOrCall(mnemonic string) bool {
+	return mnemonic == "CALL" ||
+		mnemonic == "JMP" ||
+		strings.HasPrefix(mnemonic, "J") ||
+		strings.HasPrefix(mnemonic, "LOOP")
+}
+
+func normalizePCRelTarget(fields []string) {
+	if len(fields) < 5 || !isPCRelBranchOrCall(fields[3]) || !hexAddrRe.MatchString(fields[4]) {
+		return
+	}
+	instrPC, err1 := strconv.ParseUint(fields[1], 0, 64)
+	targetPC, err2 := strconv.ParseUint(fields[4], 0, 64)
+	if err1 != nil || err2 != nil || targetPC == 0 {
+		return
+	}
+	delta := int64(targetPC) - int64(instrPC)
+	if delta >= 0 {
+		fields[4] = fmt.Sprintf("PC+0x%x", delta)
+	} else {
+		fields[4] = fmt.Sprintf("PC-0x%x", -delta)
+	}
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1429,6 +1454,7 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
+		normalizePCRelTarget(fields)
 		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
