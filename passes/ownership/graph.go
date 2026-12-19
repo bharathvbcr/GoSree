@@ -314,7 +314,7 @@ func (g *graph) released(ins ssa.Instruction, v ssa.Value, desc string) {
 	seen := map[ssa.Value]bool{}
 	var walk func(cur ssa.Value)
 	walk = func(cur ssa.Value) {
-		if cur == nil || seen[cur] || len(seen) >= 256 {
+		if cur == nil || seen[cur] {
 			return
 		}
 		seen[cur] = true
