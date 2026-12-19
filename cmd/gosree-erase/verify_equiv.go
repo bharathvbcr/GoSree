@@ -1380,9 +1380,57 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)(?:\s|$)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	bareHexAddrRe   = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
+
+func isBranchOrCallMnemonic(mn string) bool {
+	if mn == "CALL" || mn == "B" || mn == "BL" || mn == "CBZ" || mn == "CBNZ" || mn == "TBZ" || mn == "TBNZ" || mn == "ADR" || mn == "ADRP" {
+		return true
+	}
+	if strings.HasPrefix(mn, "J") || strings.HasPrefix(mn, "LOOP") || strings.HasPrefix(mn, "B.") {
+		return true
+	}
+	if len(mn) == 3 && mn[0] == 'B' {
+		switch mn {
+		case "BEQ", "BNE", "BLT", "BLE", "BGT", "BGE", "BLO", "BLS", "BHI", "BHS", "BMI", "BPL", "BVS", "BVC":
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeObjdumpInstruction normalizes an objdump instruction's fields
+// (`MNEMONIC operands... [relocations...]`) so that Go 1.27+ non-zero
+// archive-offset PCs in branch/call targets are rebased relative to the
+// function's starting PC (`basePC`), preserving exact intra-function target
+// offsets while remaining invariant to archive section placement.
+func normalizeObjdumpInstruction(instFields []string, basePC uint64, hasBasePC bool) string {
+	norm := instFields
+	if hasBasePC && basePC != 0 && len(instFields) > 1 && isBranchOrCallMnemonic(instFields[0]) {
+		copied := make([]string, len(instFields))
+		copy(copied, instFields)
+		for i := 1; i < len(copied); i++ {
+			tok := copied[i]
+			if strings.HasPrefix(tok, "[") {
+				break
+			}
+			trimmed := strings.TrimSuffix(tok, ",")
+			if bareHexAddrRe.MatchString(trimmed) {
+				if addr, err := strconv.ParseUint(trimmed[2:], 16, 64); err == nil && addr >= basePC {
+					rebased := fmt.Sprintf("0x%x", addr-basePC)
+					if len(trimmed) < len(tok) {
+						rebased += ","
+					}
+					copied[i] = rebased
+				}
+			}
+		}
+		norm = copied
+	}
+	return stmpCounterRe.ReplaceAllString(strings.Join(norm, " "), "..stmp")
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1396,6 +1444,8 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 	}
 	funcs := make(map[string][]string)
 	var curFn string
+	var curBasePC uint64
+	var hasBasePC bool
 	for _, raw := range strings.Split(string(out), "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
@@ -1403,6 +1453,8 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		}
 		if m := anyTextHeaderRe.FindStringSubmatch(line); m != nil {
 			fullSym := m[1]
+			hasBasePC = false
+			curBasePC = 0
 			if forbidCapSymbols && (strings.HasPrefix(fullSym, capPath+".") || (forbidGosreeRoot && strings.HasPrefix(fullSym, rootPath+"/"))) {
 				return nil, fmt.Errorf("erased archive retained forbidden gosree symbol %s", fullSym)
 			}
@@ -1425,11 +1477,17 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
 			continue
 		}
+		if !hasBasePC {
+			if pc, parseErr := strconv.ParseUint(fields[1][2:], 16, 64); parseErr == nil {
+				curBasePC = pc
+				hasBasePC = true
+			}
+		}
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		normalized := normalizeObjdumpInstruction(fields[3:], curBasePC, hasBasePC)
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
