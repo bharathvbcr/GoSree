@@ -240,3 +240,77 @@ func TestSolveAfterCloseReturnsErrClosed(t *testing.T) {
 		t.Fatalf("subprocess TestSolveAfterCloseReturnsErrClosed failed: %v\n%s", err, out)
 	}
 }
+
+func TestSolveLocalOracleValidationParity(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		pkg  []gusseterr.FuncIR
+	}{
+		{
+			name: "out-of-bounds slot in op",
+			pkg: []gusseterr.FuncIR{{
+				SlotFlags: []uint8{gusseterr.SlotIsError},
+				Blocks: []gusseterr.BlockIR{{
+					Ops:  []gusseterr.OpIR{{Kind: gusseterr.OpBindErr, SlotA: 99}},
+					Term: gusseterr.Terminator{Kind: gusseterr.TermStop},
+				}},
+			}},
+		},
+		{
+			name: "out-of-bounds jump target",
+			pkg: []gusseterr.FuncIR{{
+				SlotFlags: []uint8{gusseterr.SlotIsError},
+				Blocks: []gusseterr.BlockIR{{
+					Term: gusseterr.Terminator{Kind: gusseterr.TermJump, Target: 5},
+				}},
+			}},
+		},
+		{
+			name: "invalid terminator kind",
+			pkg: []gusseterr.FuncIR{{
+				SlotFlags: []uint8{gusseterr.SlotIsError},
+				Blocks: []gusseterr.BlockIR{{
+					Term: gusseterr.Terminator{Kind: 99},
+				}},
+			}},
+		},
+		{
+			name: "invalid op kind",
+			pkg: []gusseterr.FuncIR{{
+				SlotFlags: []uint8{gusseterr.SlotIsError},
+				Blocks: []gusseterr.BlockIR{{
+					Ops:  []gusseterr.OpIR{{Kind: 99}},
+					Term: gusseterr.Terminator{Kind: gusseterr.TermStop},
+				}},
+			}},
+		},
+		{
+			name: "out-of-bounds callee index",
+			pkg: []gusseterr.FuncIR{{
+				SlotFlags: []uint8{gusseterr.SlotIsError},
+				Blocks: []gusseterr.BlockIR{{
+					Ops:  []gusseterr.OpIR{{Kind: gusseterr.OpCallConcretePtr, SlotA: 0, SlotB: 3}},
+					Term: gusseterr.Terminator{Kind: gusseterr.TermStop},
+				}},
+			}},
+		},
+		{
+			name: "invalid cond kind",
+			pkg: []gusseterr.FuncIR{{
+				SlotFlags: []uint8{gusseterr.SlotIsError},
+				Blocks: []gusseterr.BlockIR{{
+					Term: gusseterr.Terminator{Kind: gusseterr.TermCond, Target: 0, FalseBB: 0, CondKind: 99, CondSlot: 0},
+				}},
+			}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := gusseterr.Solve(ctx, tc.pkg); err == nil {
+				t.Fatalf("Solve(%s) succeeded, want validation error", tc.name)
+			}
+		})
+	}
+}

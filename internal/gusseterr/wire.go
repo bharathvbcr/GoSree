@@ -421,6 +421,188 @@ func funcWireSize(fn *FuncIR) uint64 {
 	return size
 }
 
+// sizeAndValidateLocalPackage computes the exact GSE1 wire frame length for
+// funcs and validates all wire/decoder invariants in a single zero-allocation
+// pass. If limit > 0 and the running wire size exceeds limit, it stops early
+// and returns (size, true, nil) so callers can dispatch large packages directly
+// to EncodePackage + SolveFrame.
+//
+// Because limit (16 KiB) is orders of magnitude below MaxDecodedBytes (2 GiB;
+// worst-case expansion is 11.2x wire bytes, ~180 KiB at 16 KiB), decoded-byte
+// budget accounting is guaranteed not to overflow on the local path.
+func sizeAndValidateLocalPackage(funcs []FuncIR, limit uint64) (uint64, bool, error) {
+	if len(funcs) > MaxFuncs {
+		return 0, false, fmt.Errorf("gusseterr: func count %d exceeds %d", len(funcs), MaxFuncs)
+	}
+	numFuncsU32 := uint32(len(funcs))
+	total := uint64(8) // 4-byte magic + 4-byte numFuncs
+
+	for fi := range funcs {
+		fn := &funcs[fi]
+		nSlotsInt := len(fn.SlotFlags)
+		nTuplesInt := len(fn.Tuples)
+		nBlocksInt := len(fn.Blocks)
+		if nSlotsInt > MaxSlots {
+			return 0, false, fmt.Errorf("gusseterr: func %d slots %d exceeds %d", fi, nSlotsInt, MaxSlots)
+		}
+		if nTuplesInt > MaxTuples {
+			return 0, false, fmt.Errorf("gusseterr: func %d tuples %d exceeds %d", fi, nTuplesInt, MaxTuples)
+		}
+		if nBlocksInt > MaxBlocks {
+			return 0, false, fmt.Errorf("gusseterr: func %d blocks %d exceeds %d", fi, nBlocksInt, MaxBlocks)
+		}
+		if err := checkStateCells(uint64(nBlocksInt), uint64(nSlotsInt)); err != nil {
+			return 0, false, fmt.Errorf("func %d: %w", fi, err)
+		}
+
+		total += 13 + uint64(nSlotsInt) + 9*uint64(nTuplesInt)
+		if limit > 0 && total > limit {
+			return total, true, nil
+		}
+
+		nSlots := uint32(nSlotsInt)
+		nTuples := uint32(nTuplesInt)
+		nBlocks := uint32(nBlocksInt)
+
+		for ti := range fn.Tuples {
+			if s := fn.Tuples[ti].ErrSlot; s != NoneU32 && s >= nSlots {
+				return 0, false, fmt.Errorf("slot index %d out of bounds (len %d)", s, nSlots)
+			}
+		}
+
+		for bi := range fn.Blocks {
+			b := &fn.Blocks[bi]
+			switch b.Term.Kind {
+			case TermJump:
+				total += 5
+				if b.Term.Target >= nBlocks {
+					return 0, false, fmt.Errorf("block index %d out of bounds (len %d)", b.Term.Target, nBlocks)
+				}
+			case TermCond:
+				total += 14
+				if b.Term.Target >= nBlocks {
+					return 0, false, fmt.Errorf("block index %d out of bounds (len %d)", b.Term.Target, nBlocks)
+				}
+				if b.Term.FalseBB >= nBlocks {
+					return 0, false, fmt.Errorf("block index %d out of bounds (len %d)", b.Term.FalseBB, nBlocks)
+				}
+				if b.Term.CondKind > CondGtZero {
+					return 0, false, fmt.Errorf("invalid cond_kind tag: %d", b.Term.CondKind)
+				}
+				if s := b.Term.CondSlot; !(b.Term.CondKind == CondOpaque && s == NoneU32) && s >= nSlots {
+					return 0, false, fmt.Errorf("slot index %d out of bounds (len %d)", s, nSlots)
+				}
+			case TermReturn:
+				total += 10
+				if s := b.Term.RetSlot; s != NoneU32 && s >= nSlots {
+					return 0, false, fmt.Errorf("slot index %d out of bounds (len %d)", s, nSlots)
+				}
+			case TermStop:
+				total++
+			default:
+				return 0, false, fmt.Errorf("gusseterr: func %d block %d invalid terminator %d", fi, bi, b.Term.Kind)
+			}
+
+			if len(b.Phis) > MaxPhisPerBlock {
+				return 0, false, fmt.Errorf("gusseterr: func %d block %d phis %d exceeds %d", fi, bi, len(b.Phis), MaxPhisPerBlock)
+			}
+			total += 4
+			for pi := range b.Phis {
+				phi := &b.Phis[pi]
+				if len(phi.Incoming) > MaxPhiArity {
+					return 0, false, fmt.Errorf("gusseterr: func %d block %d phi arity %d exceeds %d", fi, bi, len(phi.Incoming), MaxPhiArity)
+				}
+				total += 6 + 8*uint64(len(phi.Incoming))
+				if phi.DstSlot >= nSlots {
+					return 0, false, fmt.Errorf("slot index %d out of bounds (len %d)", phi.DstSlot, nSlots)
+				}
+				for ei := range phi.Incoming {
+					if pred := phi.Incoming[ei].PredBB; pred >= nBlocks {
+						return 0, false, fmt.Errorf("block index %d out of bounds (len %d)", pred, nBlocks)
+					}
+					if src := phi.Incoming[ei].SrcSlot; src >= nSlots {
+						return 0, false, fmt.Errorf("slot index %d out of bounds (len %d)", src, nSlots)
+					}
+				}
+			}
+
+			if len(b.Ops) > MaxOpsPerBlock {
+				return 0, false, fmt.Errorf("gusseterr: func %d block %d ops %d exceeds %d", fi, bi, len(b.Ops), MaxOpsPerBlock)
+			}
+			total += 4
+			for oi := range b.Ops {
+				op := &b.Ops[oi]
+				total += 5
+				switch op.Kind {
+				case OpUnhandledErr:
+				case OpBindTuple:
+					if len(op.Companions) > MaxCompanions {
+						return 0, false, fmt.Errorf("gusseterr: func %d block %d op %d companions %d exceeds %d", fi, bi, oi, len(op.Companions), MaxCompanions)
+					}
+					total += 10 + 4*uint64(len(op.Companions))
+					if op.TupleID >= nTuples {
+						return 0, false, fmt.Errorf("tuple index %d out of bounds", op.TupleID)
+					}
+					if op.SlotA != NoneU32 && op.SlotA >= nSlots {
+						return 0, false, fmt.Errorf("slot index %d out of bounds (len %d)", op.SlotA, nSlots)
+					}
+					for _, cs := range op.Companions {
+						if cs >= nSlots {
+							return 0, false, fmt.Errorf("slot index %d out of bounds (len %d)", cs, nSlots)
+						}
+					}
+				case OpBindErr, OpObserveErr, OpUseCompanion, OpBoxConcreteErr, OpMarkWritable:
+					total += 4
+					if op.SlotA >= nSlots {
+						return 0, false, fmt.Errorf("slot index %d out of bounds (len %d)", op.SlotA, nSlots)
+					}
+				case OpAssignSlot:
+					total += 10
+					if op.SlotA >= nSlots {
+						return 0, false, fmt.Errorf("slot index %d out of bounds (len %d)", op.SlotA, nSlots)
+					}
+					if op.SlotB != NoneU32 && op.SlotB >= nSlots {
+						return 0, false, fmt.Errorf("slot index %d out of bounds (len %d)", op.SlotB, nSlots)
+					}
+					if op.NilHint > AssignNilMustNil {
+						return 0, false, fmt.Errorf("invalid nil_hint tag: %d", op.NilHint)
+					}
+					if op.WritableHint > 1 {
+						return 0, false, fmt.Errorf("invalid writable_hint tag: %d", op.WritableHint)
+					}
+				case OpCallConcretePtr:
+					total += 8
+					if op.SlotA >= nSlots {
+						return 0, false, fmt.Errorf("slot index %d out of bounds (len %d)", op.SlotA, nSlots)
+					}
+					if op.SlotB >= numFuncsU32 {
+						return 0, false, fmt.Errorf("callee_func index %d out of bounds", op.SlotB)
+					}
+				case OpShadowErr:
+					total += 8
+					if op.SlotA >= nSlots {
+						return 0, false, fmt.Errorf("slot index %d out of bounds (len %d)", op.SlotA, nSlots)
+					}
+					if op.SlotB >= nSlots {
+						return 0, false, fmt.Errorf("slot index %d out of bounds (len %d)", op.SlotB, nSlots)
+					}
+				case OpUnhandledClose:
+					total += 5
+					if op.SlotA >= nSlots {
+						return 0, false, fmt.Errorf("slot index %d out of bounds (len %d)", op.SlotA, nSlots)
+					}
+				default:
+					return 0, false, fmt.Errorf("gusseterr: func %d block %d op %d invalid kind %d", fi, bi, oi, op.Kind)
+				}
+			}
+			if limit > 0 && total > limit {
+				return total, true, nil
+			}
+		}
+	}
+	return total, false, nil
+}
+
 // encodePackage is EncodePackage with an explicit frame-size bound (tests pass a small one). Each
 // function is sized before it is appended and the buffer is grown to exactly what it needs, never
 // past the bound, so an oversized package is refused before the frame passes the bound and the

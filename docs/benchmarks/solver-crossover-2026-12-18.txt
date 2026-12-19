@@ -1,36 +1,53 @@
 # GoSree gusseterr Interleaved Benchmark Report
 
-- Timestamp (UTC): 2026-12-18T20:29:23Z
+- Timestamp (UTC): 2026-12-19T19:58:19Z
 - Host: Linux x86_64 (4 logical CPUs)
 - Go: go version go1.27.0 linux/amd64
 - Rust: rustc 1.100.1 (20ddd0171 2026-11-25)
 - Rounds: 10 interleaved (alternating arm order per round), benchtime=200ms
 - Statistics: median, IQR (Q3-Q1), relative IQR noise floor (IQR/median), SNR (|med_B - med_A| / max(IQR_A, IQR_B)), two-sided Mann-Whitney U p-value
 
-## Engine A/B: GoOracle (SolveFrameOracle) vs RustGusset (SolveFrame)
+## Raw-Frame Engine A/B: GoOracle (SolveFrameOracle) vs RustGusset (SolveFrame)
 
 | Case                   |    Frame | GoOracle med | GoOracle IQR | RustGusset med | RustGusset IQR | Ratio B/A |   Noise |    SNR |  p-value |         B/op (A -> B) | Verdict            |
 |------------------------|----------:|-------------:|----------:|-------------:|----------:|-----------:|---------:|--------:|----------:|-----------------------:|--------------------|
-| TinyPkg_1Func          |    271 B |     6.39 us |     1.4% |    11.81 us |    12.0% |     1.85x |   12.0% |   3.84 |   0.0000 |       5.1 KiB -> 80 B | GoOracle faster    |
-| SmallPkg_4Funcs        |  1.5 KiB |    77.52 us |     3.5% |    48.99 us |     9.2% |     0.63x |    9.2% |   6.30 |   0.0000 |     52.6 KiB -> 304 B | RustGusset faster  |
-| SmallPkg_8Funcs        |  2.0 KiB |    85.01 us |     2.5% |    66.92 us |    12.2% |     0.79x |   12.2% |   2.21 |   0.0000 |     55.4 KiB -> 432 B | RustGusset faster  |
-| SmallPkg_12Funcs       |  3.6 KiB |   179.12 us |     3.7% |   125.32 us |    13.0% |     0.70x |   13.0% |   3.30 |   0.0000 |    126.2 KiB -> 688 B | RustGusset faster  |
-| CrossoverPkg_16Funcs   |  7.0 KiB |   320.14 us |     2.9% |   298.12 us |     9.3% |     0.93x |    9.3% |   0.80 |   0.0892 |  231.0 KiB -> 1.5 KiB | within noise       |
-| CrossoverPkg_24Funcs   | 12.7 KiB |   846.67 us |     5.9% |   681.35 us |     8.7% |     0.80x |    8.7% |   2.77 |   0.0015 |  551.7 KiB -> 4.3 KiB | RustGusset faster  |
-| MediumPkg_50Funcs      | 28.2 KiB |     1.83 ms |     2.8% |     1.21 ms |     4.7% |     0.66x |    4.7% |  10.90 |   0.0007 |   1.13 MiB -> 8.3 KiB | RustGusset faster  |
-| LargePkg_200Funcs      | 129.0 KiB |     9.26 ms |     6.3% |     4.83 ms |     4.6% |     0.52x |    6.3% |   7.65 |   0.0000 |  5.34 MiB -> 16.3 KiB | RustGusset faster  |
+| TinyPkg_1Func          |    271 B |     6.61 us |     4.6% |    11.17 us |     4.9% |     1.69x |    4.9% |   8.35 |   0.0000 |       5.1 KiB -> 80 B | GoOracle faster    |
+| SmallPkg_4Funcs        |  1.5 KiB |    78.43 us |     4.3% |    50.89 us |    15.4% |     0.65x |   15.4% |   3.52 |   0.0000 |     52.6 KiB -> 304 B | RustGusset faster  |
+| SmallPkg_8Funcs        |  2.0 KiB |    88.43 us |     5.8% |    63.10 us |    12.4% |     0.71x |   12.4% |   3.23 |   0.0000 |     55.4 KiB -> 432 B | RustGusset faster  |
+| SmallPkg_12Funcs       |  3.6 KiB |   183.47 us |     3.6% |   123.66 us |    11.6% |     0.67x |   11.6% |   4.17 |   0.0000 |    126.2 KiB -> 688 B | RustGusset faster  |
+| CrossoverPkg_16Funcs   |  7.0 KiB |   338.51 us |     6.3% |   331.72 us |     7.6% |     0.98x |    7.6% |   0.27 |   0.3527 |  231.0 KiB -> 1.5 KiB | within noise       |
+| CrossoverPkg_24Funcs   | 12.7 KiB |   868.65 us |     3.9% |   691.32 us |     5.9% |     0.80x |    5.9% |   4.38 |   0.0000 |  551.7 KiB -> 4.3 KiB | RustGusset faster  |
+| MediumPkg_50Funcs      | 28.2 KiB |     1.90 ms |     2.5% |     1.22 ms |     5.1% |     0.64x |    5.1% |  10.97 |   0.0000 |   1.13 MiB -> 8.3 KiB | RustGusset faster  |
+| LargePkg_200Funcs      | 129.0 KiB |     9.47 ms |     9.5% |     4.84 ms |     2.9% |     0.51x |    9.5% |   5.12 |   0.0000 |  5.34 MiB -> 16.3 KiB | RustGusset faster  |
 
 Empirical crossover: GoOracle is faster or within noise up to 271 B (271 B); RustGusset decisively wins starting at 1498 B (1.5 KiB) (p < 0.05, SNR > 1.0).
+Note: Raw-frame A/B compares pre-encoded GSE1 -> GSR1 frames where both arms pay wire decode/encode. It isolates FFI round-trip cost, but does NOT govern `gusseterr.Solve` routing because `SolveOracle` operates directly on `[]FuncIR` without GSE1 encode or GSR1 decode.
 
-## End-to-End Routing: SolveOracle vs Solve (routed)
+## End-to-End Unrouted A/B: SolveOracle vs SolveNative (governing crossover for Solve)
+
+| Case                   |    Frame | SolveOracle med | SolveOracle IQR | SolveNative med | SolveNative IQR | Ratio B/A |   Noise |    SNR |  p-value |         B/op (A -> B) | Verdict            |
+|------------------------|----------:|-------------:|----------:|-------------:|----------:|-----------:|---------:|--------:|----------:|-----------------------:|--------------------|
+| TinyPkg_1Func          |    271 B |     4.58 us |     6.6% |    15.72 us |    10.8% |     3.43x |   10.8% |   6.56 |   0.0000 |      3.8 KiB -> 672 B | SolveOracle faster |
+| SmallPkg_4Funcs        |  1.5 KiB |    67.02 us |     3.6% |    64.56 us |    10.2% |     0.96x |   10.2% |   0.37 |   0.2475 |   45.6 KiB -> 4.5 KiB | within noise       |
+| SmallPkg_8Funcs        |  2.0 KiB |    69.81 us |     4.1% |    79.02 us |    24.5% |     1.13x |   24.5% |   0.48 |   0.0147 |   45.5 KiB -> 4.1 KiB | within noise       |
+| SmallPkg_12Funcs       |  3.6 KiB |   151.04 us |     2.4% |   165.32 us |    17.5% |     1.09x |   17.5% |   0.49 |   0.1431 | 108.9 KiB -> 12.5 KiB | within noise       |
+| CrossoverPkg_16Funcs   |  7.0 KiB |   265.38 us |     1.3% |   399.17 us |     7.7% |     1.50x |    7.7% |   4.33 |   0.0000 | 196.5 KiB -> 18.4 KiB | SolveOracle faster |
+| CrossoverPkg_24Funcs   | 12.7 KiB |   754.21 us |     4.3% |   775.65 us |     3.6% |     1.03x |    4.3% |   0.66 |   0.7394 | 488.6 KiB -> 55.4 KiB | within noise       |
+| MediumPkg_50Funcs      | 28.2 KiB |     1.67 ms |     2.1% |     1.36 ms |     5.0% |     0.82x |    5.0% |   4.55 |   0.0000 | 1017.8 KiB -> 114.6 KiB | SolveNative faster |
+| LargePkg_200Funcs      | 129.0 KiB |     8.71 ms |     6.9% |     5.40 ms |     2.1% |     0.62x |    6.9% |   5.50 |   0.0000 | 4.72 MiB -> 425.1 KiB | SolveNative faster |
+
+Empirical crossover: SolveOracle is faster or within noise up to 12981 B (12.7 KiB); SolveNative decisively wins starting at 28904 B (28.2 KiB) (p < 0.05, SNR > 1.0).
+Note: End-to-end unrouted A/B compares `SolveOracle([]FuncIR)` directly against `EncodePackage + SolveFrame + DecodeResult`. Because `SolveOracle` skips GSE1 encode and GSR1 decode, this crossover governs `minNativeFrameBytes` in `internal/gusseterr/engine_unix.go`.
+
+## End-to-End Routed Verification: SolveOracle vs Solve (routed)
 
 | Case                   |    Frame | SolveOracle med | SolveOracle IQR |   Solve med | Solve IQR | Ratio B/A |   Noise |    SNR |  p-value |         B/op (A -> B) | Verdict            |
 |------------------------|----------:|-------------:|----------:|-------------:|----------:|-----------:|---------:|--------:|----------:|-----------------------:|--------------------|
-| TinyPkg_1Func          |    271 B |     4.62 us |     5.7% |     7.25 us |     2.6% |     1.57x |    5.7% |  10.08 |   0.0000 |    3.8 KiB -> 5.7 KiB | SolveOracle faster |
-| SmallPkg_4Funcs        |  1.5 KiB |    67.26 us |     3.4% |    83.98 us |     2.3% |     1.25x |    3.4% |   7.38 |   0.0000 |  45.6 KiB -> 56.8 KiB | SolveOracle faster |
-| SmallPkg_8Funcs        |  2.0 KiB |    72.41 us |     4.0% |    92.26 us |     1.7% |     1.27x |    4.0% |   6.92 |   0.0000 |  45.5 KiB -> 59.1 KiB | SolveOracle faster |
-| SmallPkg_12Funcs       |  3.6 KiB |   153.52 us |     3.3% |   200.57 us |     2.6% |     1.31x |    3.3% |   8.90 |   0.0000 | 108.9 KiB -> 138.1 KiB | SolveOracle faster |
-| CrossoverPkg_16Funcs   |  7.0 KiB |   270.81 us |     8.2% |   365.02 us |     7.4% |     1.35x |    8.2% |   3.48 |   0.0000 | 196.5 KiB -> 18.4 KiB | SolveOracle faster |
-| CrossoverPkg_24Funcs   | 12.7 KiB |   743.51 us |     4.3% |   728.62 us |     4.5% |     0.98x |    4.5% |   0.45 |   0.1051 | 488.6 KiB -> 55.4 KiB | within noise       |
-| MediumPkg_50Funcs      | 28.2 KiB |     1.62 ms |     2.4% |     1.35 ms |     2.1% |     0.83x |    2.4% |   7.22 |   0.0000 | 1017.8 KiB -> 114.6 KiB | Solve faster       |
-| LargePkg_200Funcs      | 129.0 KiB |     8.14 ms |     5.4% |     5.54 ms |     1.6% |     0.68x |    5.4% |   5.97 |   0.0000 | 4.72 MiB -> 425.1 KiB | Solve faster       |
+| TinyPkg_1Func          |    271 B |     4.61 us |     7.5% |     4.93 us |     7.6% |     1.07x |    7.6% |   0.86 |   0.1655 |    3.8 KiB -> 3.8 KiB | within noise       |
+| SmallPkg_4Funcs        |  1.5 KiB |    67.45 us |     5.6% |    68.01 us |     9.1% |     1.01x |    9.1% |   0.09 |   0.6305 |  45.6 KiB -> 45.6 KiB | within noise       |
+| SmallPkg_8Funcs        |  2.0 KiB |    72.09 us |     3.9% |    71.59 us |     3.3% |     0.99x |    3.9% |   0.18 |   0.7394 |  45.5 KiB -> 45.5 KiB | within noise       |
+| SmallPkg_12Funcs       |  3.6 KiB |   154.62 us |     8.8% |   154.72 us |     7.3% |     1.00x |    8.8% |   0.01 |   0.7394 | 108.9 KiB -> 108.9 KiB | within noise       |
+| CrossoverPkg_16Funcs   |  7.0 KiB |   269.43 us |     8.2% |   279.47 us |     4.3% |     1.04x |    8.2% |   0.45 |   0.1903 | 196.5 KiB -> 196.5 KiB | within noise       |
+| CrossoverPkg_24Funcs   | 12.7 KiB |   751.20 us |     5.8% |   782.00 us |     5.4% |     1.04x |    5.8% |   0.71 |   0.1431 | 488.6 KiB -> 488.6 KiB | within noise       |
+| MediumPkg_50Funcs      | 28.2 KiB |     1.63 ms |    12.4% |     1.46 ms |     5.1% |     0.89x |   12.4% |   0.87 |   0.0000 | 1017.8 KiB -> 114.6 KiB | within noise       |
+| LargePkg_200Funcs      | 129.0 KiB |     8.64 ms |    11.9% |     5.62 ms |     3.0% |     0.65x |   11.9% |   2.92 |   0.0000 | 4.72 MiB -> 425.1 KiB | Solve faster       |

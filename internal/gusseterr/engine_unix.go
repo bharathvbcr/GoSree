@@ -25,14 +25,16 @@ import (
 const (
 	opcodeSolve         uint32 = 0
 	opcodeSelfTestPanic uint32 = 0x7fff_0001
-	maxInlineFrame             = 4096
+	maxInlineFrame = 4096
 	// minNativeFrameBytes is the minimum encoded GSE1 frame size that Solve
 	// dispatches across the Rust FFI boundary. Frames at or below this threshold
-	// (matching Gusset's 4 KiB inline path) are solved locally via the bit-exact
-	// pure-Go oracle to avoid FFI round-trip overhead on tiny and small packages
-	// (up to 12 functions / ~3.7 KiB), while larger packages retain Rust-over-Gusset
-	// speedups and low Go heap pressure. Backed by docs/benchmarks/solver-crossover-2026-12-18.txt.
-	minNativeFrameBytes = maxInlineFrame
+	// (16 KiB) are sized and validated in-memory without wire encoding and solved
+	// directly via SolveOracle, avoiding both FFI round-trip and GSE1/GSR1
+	// encode/decode overhead. Larger packages encode once and cross into Rust
+	// over Gusset, retaining Rust's end-to-end speedup and ~10x lower Go heap
+	// allocations. Threshold chosen from the end-to-end SolveOracle vs SolveNative
+	// crossover in docs/benchmarks/solver-crossover-2026-12-18.txt (see DECISIONS.md).
+	minNativeFrameBytes = 16384
 	poolSize            = 4
 )
 
@@ -199,29 +201,38 @@ func SolveFrame(ctx context.Context, frame []byte) ([]byte, error) {
 	return nil, ErrClosed
 }
 
-// SolveWithStats encodes funcs into one batched GSE1 frame, routes frames with
-// len(req) <= minNativeFrameBytes locally to the bit-exact pure-Go oracle and
-// larger frames to Rust over Gusset via SolveFrame, and returns the decoded
-// result alongside dispatch statistics.
+// SolveWithStats routes packages whose GSE1 wire size is <= minNativeFrameBytes
+// directly to the bit-exact pure-Go oracle (after zero-allocation sizing and
+// in-memory validation, avoiding GSE1/GSR1 encode/decode overhead) and encodes
+// larger packages into one batched GSE1 frame for Rust over Gusset via
+// SolveFrame, returning the decoded result alongside dispatch statistics.
 func SolveWithStats(ctx context.Context, funcs []FuncIR) (PackageResult, SolveStats, error) {
 	if ctx == nil {
 		return PackageResult{}, SolveStats{}, errors.New("gusseterr: nil context")
 	}
-	req, err := EncodePackage(funcs)
+	wireBytes, overThreshold, err := sizeAndValidateLocalPackage(funcs, minNativeFrameBytes)
 	if err != nil {
 		return PackageResult{}, SolveStats{}, err
 	}
-	if len(req) <= minNativeFrameBytes {
+	if !overThreshold {
+		frameBytes := int(wireBytes)
 		if closed.Load() {
-			return PackageResult{}, SolveStats{FrameBytes: len(req), UsedNativeFFI: false}, ErrClosed
+			return PackageResult{}, SolveStats{FrameBytes: frameBytes, UsedNativeFFI: false}, ErrClosed
 		}
 		oracleSolves.Add(1)
-		resp, err := SolveFrameOracle(ctx, req)
+		res, err := SolveOracle(ctx, funcs)
 		if err != nil {
-			return PackageResult{}, SolveStats{FrameBytes: len(req), UsedNativeFFI: false}, err
+			return PackageResult{}, SolveStats{FrameBytes: frameBytes, UsedNativeFFI: false}, err
 		}
-		res, err := DecodeResult(resp)
-		return res, SolveStats{FrameBytes: len(req), UsedNativeFFI: false}, err
+		if n := encodedResultLen(res); n > MaxResponseBytes {
+			return PackageResult{}, SolveStats{FrameBytes: frameBytes, UsedNativeFFI: false},
+				refuse(ErrResponseTooLarge, "output %d bytes exceeds maximum %d bytes", n, MaxResponseBytes)
+		}
+		return res, SolveStats{FrameBytes: frameBytes, UsedNativeFFI: false}, nil
+	}
+	req, err := EncodePackage(funcs)
+	if err != nil {
+		return PackageResult{}, SolveStats{}, err
 	}
 	resp, err := SolveFrame(ctx, req)
 	if err != nil {

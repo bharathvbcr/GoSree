@@ -501,7 +501,7 @@ def main() -> None:
             args.benchtime,
         )
         table, _ = format_ab_table(
-            "Engine A/B: GoOracle (SolveFrameOracle) vs RustGusset (SolveFrame)",
+            "Raw-Frame Engine A/B: GoOracle (SolveFrameOracle) vs RustGusset (SolveFrame)",
             case_order,
             data,
             "GoOracle",
@@ -509,8 +509,37 @@ def main() -> None:
             compute_crossover=True,
         )
         report_sections.append(table)
+        report_sections.append(
+            "Note: Raw-frame A/B compares pre-encoded GSE1 -> GSR1 frames where both arms pay wire decode/encode. "
+            "It isolates FFI round-trip cost, but does NOT govern `gusseterr.Solve` routing because `SolveOracle` "
+            "operates directly on `[]FuncIR` without GSE1 encode or GSR1 decode."
+        )
 
         if args.include_e2e:
+            report_sections.append("")
+            unrouted_order, unrouted_data = run_engine_ab(
+                args.go_bin,
+                "BenchmarkSolveEndToEnd",
+                "SolveOracle",
+                "SolveNative",
+                args.rounds,
+                args.benchtime,
+            )
+            unrouted_table, _ = format_ab_table(
+                "End-to-End Unrouted A/B: SolveOracle vs SolveNative (governing crossover for Solve)",
+                unrouted_order,
+                unrouted_data,
+                "SolveOracle",
+                "SolveNative",
+                compute_crossover=True,
+            )
+            report_sections.append(unrouted_table)
+            report_sections.append(
+                "Note: End-to-end unrouted A/B compares `SolveOracle([]FuncIR)` directly against "
+                "`EncodePackage + SolveFrame + DecodeResult`. Because `SolveOracle` skips GSE1 encode "
+                "and GSR1 decode, this crossover governs `minNativeFrameBytes` in `internal/gusseterr/engine_unix.go`."
+            )
+
             report_sections.append("")
             e2e_order, e2e_data = run_engine_ab(
                 args.go_bin,
@@ -521,7 +550,7 @@ def main() -> None:
                 args.benchtime,
             )
             e2e_table, _ = format_ab_table(
-                "End-to-End Routing: SolveOracle vs Solve (routed)",
+                "End-to-End Routed Verification: SolveOracle vs Solve (routed)",
                 e2e_order,
                 e2e_data,
                 "SolveOracle",

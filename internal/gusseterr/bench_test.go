@@ -90,6 +90,25 @@ func BenchmarkSolveEndToEnd(b *testing.B) {
 			b.ReportMetric(float64(len(req)), "frame-B")
 		})
 
+		b.Run(tc.name+"/SolveNative", func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(req)))
+			for b.Loop() {
+				enc, err := gusseterr.EncodePackage(pkg)
+				if err != nil {
+					b.Fatalf("EncodePackage failed: %v", err)
+				}
+				resp, err := gusseterr.SolveFrame(ctx, enc)
+				if err != nil {
+					b.Fatalf("SolveFrame failed: %v", err)
+				}
+				if _, err := gusseterr.DecodeResult(resp); err != nil {
+					b.Fatalf("DecodeResult failed: %v", err)
+				}
+			}
+			b.ReportMetric(float64(len(req)), "frame-B")
+		})
+
 		b.Run(tc.name+"/Solve", func(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(len(req)))
