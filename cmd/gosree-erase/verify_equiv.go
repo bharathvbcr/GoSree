@@ -1380,9 +1380,51 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	bareHexAddrRe   = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
+
+func isPCRelBranchOrCall(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "JMP" || mnemonic == "B" || mnemonic == "BL" ||
+		mnemonic == "CBZ" || mnemonic == "CBNZ" || mnemonic == "TBZ" || mnemonic == "TBNZ" ||
+		mnemonic == "ADR" || mnemonic == "ADRP" {
+		return true
+	}
+	if strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "B.") || strings.HasPrefix(mnemonic, "LOOP") {
+		return true
+	}
+	return false
+}
+
+func normalizePCRelTargets(fields []string, insnPC uint64) []string {
+	if len(fields) < 2 || !isPCRelBranchOrCall(fields[0]) {
+		return fields
+	}
+	out := make([]string, len(fields))
+	out[0] = fields[0]
+	for i := 1; i < len(fields); i++ {
+		tok := fields[i]
+		trailing := ""
+		if strings.HasSuffix(tok, ",") {
+			tok = tok[:len(tok)-1]
+			trailing = ","
+		}
+		if bareHexAddrRe.MatchString(tok) {
+			if target, err := strconv.ParseUint(tok[2:], 16, 64); err == nil {
+				delta := int64(target) - int64(insnPC)
+				if delta >= 0 {
+					out[i] = fmt.Sprintf("pc+0x%x%s", delta, trailing)
+				} else {
+					out[i] = fmt.Sprintf("pc-0x%x%s", -delta, trailing)
+				}
+				continue
+			}
+		}
+		out[i] = fields[i]
+	}
+	return out
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1429,7 +1471,11 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		opFields := fields[3:]
+		if insnPC, err := strconv.ParseUint(fields[1][2:], 16, 64); err == nil {
+			opFields = normalizePCRelTargets(opFields, insnPC)
+		}
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(opFields, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
