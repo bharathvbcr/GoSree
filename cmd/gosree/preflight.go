@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -72,10 +73,29 @@ func (f cmdFlag) truthy() bool {
 	return err != nil || b
 }
 
+// buildTag is what a //go:build expression accepts as a tag.
+var buildTag = regexp.MustCompile(`^[A-Za-z0-9_.]+$`)
+
+// parseTags splits a -tags value on commas, dropping empty entries, and validates every tag
+// against buildTag. Anything else is rejected as a usage error.
+func parseTags(s string) ([]string, error) {
+	var tags []string
+	for _, t := range strings.Split(s, ",") {
+		if t == "" {
+			continue
+		}
+		if !buildTag.MatchString(t) {
+			return nil, fmt.Errorf("-tags takes a comma-separated list of build tags: %q is not a valid build tag", t)
+		}
+		tags = append(tags, t)
+	}
+	return tags, nil
+}
+
 // plan is what gosree does with its command line before the driver sees it.
 type plan struct {
 	args     []string // the arguments the driver gets (without argv[0])
-	goflags  string   // text appended to GOFLAGS, so go list honours -tags
+	tags     []string // validated build tags from -tags
 	json     bool     // -json: the driver exits 0 even with findings, so gosree re-derives the exit code
 	warnings []string // printed to stderr before the run
 }
@@ -106,6 +126,7 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 		given[name] = v
 	}
 	printFlags := false // the last value of -flags
+	var rawTags []string
 	flags, end := scanFlags(args)
 	for _, f := range flags {
 		name := f.name
@@ -130,12 +151,7 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 				return plan{}, errors.New("-" + name + " is not supported: gosree offers no suggested fixes, and the driver exits 0 and prints no findings in this mode, so a gate would pass code that has findings")
 			}
 		case name == "tags":
-			if v := strings.TrimSpace(f.value); v != "" {
-				if strings.ContainsAny(v, " \t") {
-					return plan{}, errors.New("-tags takes a comma-separated list; a space-separated list is not supported")
-				}
-				p.goflags += " -tags=" + v
-			}
+			rawTags = append(rawTags, f.value)
 			continue // consumed here: the driver would accept it and ignore it
 		case name == "json":
 			p.json = truthy()
@@ -154,6 +170,17 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 	p.args = append(kept, args[end:]...)
 	if printFlags {
 		return plan{args: args}, nil // the driver prints its flags and exits without analysing
+	}
+	for _, raw := range rawTags {
+		tags, err := parseTags(raw)
+		if err != nil {
+			return plan{}, err
+		}
+		for _, t := range tags {
+			if !slices.Contains(p.tags, t) {
+				p.tags = append(p.tags, t)
+			}
+		}
 	}
 
 	for _, name := range changed {

@@ -13,13 +13,15 @@ func TestParseCommandLine(t *testing.T) {
 		name     string
 		args     []string
 		want     []string // arguments left for the driver
-		goflags  string
+		tags     []string
 		json     bool
 		warnWith []string // a substring of each warning, in order
 	}{
 		{name: "plain", args: []string{"./..."}, want: []string{"./..."}},
-		{name: "tags equals", args: []string{"-tags=a,b", "./..."}, want: []string{"./..."}, goflags: " -tags=a,b"},
-		{name: "tags space", args: []string{"-tags", "a", "-c", "2", "./..."}, want: []string{"-c", "2", "./..."}, goflags: " -tags=a"},
+		{name: "tags equals", args: []string{"-tags=a,b", "./..."}, want: []string{"./..."}, tags: []string{"a", "b"}},
+		{name: "tags space", args: []string{"-tags", "a", "-c", "2", "./..."}, want: []string{"-c", "2", "./..."}, tags: []string{"a"}},
+		{name: "tags repeated merged and deduped", args: []string{"-tags=foo,bar", "-tags", "bar,baz_1.2", "./..."}, want: []string{"./..."}, tags: []string{"foo", "bar", "baz_1.2"}},
+		{name: "tags empty skipped", args: []string{"-tags=", "-tags=,,", "./..."}, want: []string{"./..."}},
 		{name: "json", args: []string{"-json", "./..."}, want: []string{"-json", "./..."}, json: true},
 		{name: "json false", args: []string{"-json=false", "./..."}, want: []string{"-json=false", "./..."}},
 		{name: "tests off", args: []string{"-test=false", "./..."}, want: []string{"-test=false", "./..."}, warnWith: []string{"-test=false"}},
@@ -30,12 +32,13 @@ func TestParseCommandLine(t *testing.T) {
 		{name: "flags after the pattern are packages", args: []string{"./...", "-fix"}, want: []string{"./...", "-fix"}},
 		{name: "version", args: []string{"-V=full"}, want: []string{"-V=full"}},
 		{name: "flags", args: []string{"-flags"}, want: []string{"-flags"}},
+		{name: "flags with tags value still prints flags", args: []string{"-flags", "-tags", "-flags=false"}, want: []string{"-flags", "-tags", "-flags=false"}},
 		{name: "help", args: []string{"-h"}, want: []string{"-h"}},
 		{name: "help false is dropped", args: []string{"-h=false", "-json", "./..."}, want: []string{"-json", "./..."}, json: true},
 		{name: "long help false is dropped", args: []string{"--help=0", "./..."}, want: []string{"./..."}},
-		{name: "flags false keeps checking", args: []string{"-flags=false", "-json", "-tags=a", "./..."}, want: []string{"-flags=false", "-json", "./..."}, goflags: " -tags=a", json: true},
+		{name: "flags false keeps checking", args: []string{"-flags=false", "-json", "-tags=a", "./..."}, want: []string{"-flags=false", "-json", "./..."}, tags: []string{"a"}, json: true},
 		// The driver reads -flags after parsing the whole command line, so its last value decides.
-		{name: "flags then flags false keeps checking", args: []string{"-flags", "-flags=false", "-json", "-tags=foo", "./..."}, want: []string{"-flags", "-flags=false", "-json", "./..."}, goflags: " -tags=foo", json: true},
+		{name: "flags then flags false keeps checking", args: []string{"-flags", "-flags=false", "-json", "-tags=foo", "./..."}, want: []string{"-flags", "-flags=false", "-json", "./..."}, tags: []string{"foo"}, json: true},
 		{name: "flags then flags false still warns", args: []string{"-flags=1", "-flags=0", "-test=false", "./..."}, want: []string{"-flags=1", "-flags=0", "-test=false", "./..."}, warnWith: []string{"-test=false"}},
 		{name: "flags last true prints flags", args: []string{"-flags=false", "-json", "-flags"}, want: []string{"-flags=false", "-json", "-flags"}},
 	} {
@@ -44,8 +47,8 @@ func TestParseCommandLine(t *testing.T) {
 			t.Errorf("%s: %v", c.name, err)
 			continue
 		}
-		if !slices.Equal(p.args, c.want) || p.goflags != c.goflags || p.json != c.json {
-			t.Errorf("%s: args %q goflags %q json %v; want %q %q %v", c.name, p.args, p.goflags, p.json, c.want, c.goflags, c.json)
+		if !slices.Equal(p.args, c.want) || !slices.Equal(p.tags, c.tags) || p.json != c.json {
+			t.Errorf("%s: args %q tags %q json %v; want %q %q %v", c.name, p.args, p.tags, p.json, c.want, c.tags, c.json)
 		}
 		if len(p.warnings) != len(c.warnWith) {
 			t.Errorf("%s: warnings %q, want %d", c.name, p.warnings, len(c.warnWith))
@@ -63,6 +66,22 @@ func TestParseCommandLineRefusals(t *testing.T) {
 	for _, args := range [][]string{
 		{"-fix", "./..."}, {"--fix", "./..."}, {"-fix=true", "./..."}, {"-diff", "./..."}, {"-fix", "-diff", "./..."},
 		{"-tags", "a b", "./..."},
+		{"-tags", "a\tb", "./..."},
+		{"-tags", "foo\n-toolexec=/bin/true", "./..."},
+		{"-tags=foo\nbar", "./..."},
+		{"-tags", "foo\r-toolexec=/bin/true", "./..."},
+		{"-tags", "foo\vbar", "./..."},
+		{"-tags", "foo\fbar", "./..."},
+		{"-tags", "foo\u00a0-toolexec=/bin/true", "./..."},
+		{"-tags", "foo\u2000bar", "./..."},
+		{"-tags", "foo'bar", "./..."},
+		{"-tags", `foo"bar`, "./..."},
+		{"-tags", "-toolexec=/bin/true", "./..."},
+		{"-tags=-toolexec=/bin/true", "./..."},
+		{"-tags", " ", "./..."},
+		{"-tags", "\n", "./..."},
+		{"-tags=foo", "-tags=bar\n-toolexec=/bin/true", "./..."},
+		{"-flags", "-tags", "-flags=false", "-flags=false", "./..."},
 		{"-flags=false", "-fix", "./..."}, {"--flags=0", "-diff", "./..."}, {"-help=false", "-fix", "./..."},
 		{"-flags", "-flags=false", "-fix", "./..."}, {"-flags=true", "-flags=0", "-diff", "./..."},
 	} {

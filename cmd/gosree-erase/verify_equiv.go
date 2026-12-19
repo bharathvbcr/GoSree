@@ -1382,7 +1382,47 @@ func compareArchiveTextEquivalence(
 var (
 	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	bareHexAddrRe   = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
+
+func isPCRelBranchOrCall(mnemonic string) bool {
+	if mnemonic == "" {
+		return false
+	}
+	if mnemonic[0] == 'J' {
+		return true
+	}
+	switch mnemonic {
+	case "CALL", "LOOP", "LOOPE", "LOOPNE", "XBEGIN",
+		"B", "BL", "CBZ", "CBNZ", "TBZ", "TBNZ", "ADR", "ADRP":
+		return true
+	}
+	return strings.HasPrefix(mnemonic, "B.")
+}
+
+func normalizeObjdumpInstruction(fields []string) string {
+	ops := make([]string, len(fields)-3)
+	copy(ops, fields[3:])
+	if isPCRelBranchOrCall(ops[0]) {
+		if instrPC, err := strconv.ParseUint(fields[1][2:], 16, 64); err == nil {
+			for i := 1; i < len(ops); i++ {
+				if strings.HasPrefix(ops[i], "[") {
+					break
+				}
+				if bareHexAddrRe.MatchString(ops[i]) {
+					if targetPC, err := strconv.ParseUint(ops[i][2:], 16, 64); err == nil {
+						if targetPC >= instrPC {
+							ops[i] = fmt.Sprintf("pc+0x%x", targetPC-instrPC)
+						} else {
+							ops[i] = fmt.Sprintf("pc-0x%x", instrPC-targetPC)
+						}
+					}
+				}
+			}
+		}
+	}
+	return stmpCounterRe.ReplaceAllString(strings.Join(ops, " "), "..stmp")
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1429,7 +1469,7 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		normalized := normalizeObjdumpInstruction(fields)
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
