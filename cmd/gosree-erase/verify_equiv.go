@@ -1380,8 +1380,9 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	bareHexAddrRe   = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
@@ -1394,14 +1395,22 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		}
 		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
+	return parseObjdumpText(string(out), symPrefix, forbidCapSymbols, forbidGosreeRoot)
+}
+
+func parseObjdumpText(out, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	funcs := make(map[string][]string)
 	var curFn string
-	for _, raw := range strings.Split(string(out), "\n") {
+	var fnBase uint64
+	var hasFnBase bool
+	for _, raw := range strings.Split(out, "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
 		}
 		if m := anyTextHeaderRe.FindStringSubmatch(line); m != nil {
+			fnBase = 0
+			hasFnBase = false
 			fullSym := m[1]
 			if forbidCapSymbols && (strings.HasPrefix(fullSym, capPath+".") || (forbidGosreeRoot && strings.HasPrefix(fullSym, rootPath+"/"))) {
 				return nil, fmt.Errorf("erased archive retained forbidden gosree symbol %s", fullSym)
@@ -1425,9 +1434,24 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
 			continue
 		}
+		if !hasFnBase {
+			if pc, parseErr := strconv.ParseUint(fields[1], 0, 64); parseErr == nil {
+				fnBase = pc
+				hasFnBase = true
+			}
+		}
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
+		}
+		if hasFnBase && fnBase > 0 {
+			for i := 4; i < len(fields); i++ {
+				if bareHexAddrRe.MatchString(fields[i]) {
+					if addr, parseErr := strconv.ParseUint(fields[i], 0, 64); parseErr == nil && addr >= fnBase {
+						fields[i] = fmt.Sprintf("0x%x", addr-fnBase)
+					}
+				}
+			}
 		}
 		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
