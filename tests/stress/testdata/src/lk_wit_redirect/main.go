@@ -21,7 +21,7 @@ func bump(a, b *S) {
 	p := a
 	p.mu.Lock()
 	redirect(&p, b)
-	p.n++ // MISS(SAFE009): p is b; b.mu is not held
+	p.n++ // HIT(SAFE009)
 	a.mu.Unlock()
 }
 
