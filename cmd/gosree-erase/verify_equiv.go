@@ -1380,9 +1380,51 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)(?:\s|$)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	bareHexAddrRe   = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
+
+func isBranchOrCallMnemonic(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "JMP" || mnemonic == "B" || mnemonic == "BL" ||
+		mnemonic == "CBZ" || mnemonic == "CBNZ" || mnemonic == "TBZ" || mnemonic == "TBNZ" {
+		return true
+	}
+	if strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "LOOP") {
+		return true
+	}
+	if strings.HasPrefix(mnemonic, "B.") ||
+		(len(mnemonic) == 3 && strings.HasPrefix(mnemonic, "B")) {
+		return true
+	}
+	return false
+}
+
+func normalizeBranchTargetOperands(mnemonic string, operands []string, funcBase uint64) []string {
+	if !isBranchOrCallMnemonic(mnemonic) || len(operands) == 0 {
+		return operands
+	}
+	out := make([]string, len(operands))
+	copy(out, operands)
+	for i, tok := range out {
+		if strings.HasPrefix(tok, "[") {
+			break
+		}
+		if !bareHexAddrRe.MatchString(tok) {
+			continue
+		}
+		target, err := strconv.ParseUint(tok[2:], 16, 64)
+		if err != nil {
+			continue
+		}
+		if target >= funcBase {
+			out[i] = fmt.Sprintf("func+0x%x", target-funcBase)
+		} else {
+			out[i] = fmt.Sprintf("func-0x%x", funcBase-target)
+		}
+	}
+	return out
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1396,6 +1438,8 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 	}
 	funcs := make(map[string][]string)
 	var curFn string
+	var funcBase uint64
+	var hasFuncBase bool
 	for _, raw := range strings.Split(string(out), "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
@@ -1408,9 +1452,11 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 			}
 			if !strings.HasPrefix(fullSym, symPrefix) {
 				curFn = ""
+				hasFuncBase = false
 				continue
 			}
 			curFn = strings.TrimPrefix(fullSym, symPrefix)
+			hasFuncBase = false
 			if _, exists := funcs[curFn]; !exists {
 				funcs[curFn] = nil
 			}
@@ -1425,11 +1471,22 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
 			continue
 		}
+		if !hasFuncBase {
+			if addr, parseErr := strconv.ParseUint(fields[1][2:], 16, 64); parseErr == nil {
+				funcBase = addr
+				hasFuncBase = true
+			}
+		}
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		instrTokens := fields[3:]
+		if hasFuncBase && len(fields) > 4 {
+			normOps := normalizeBranchTargetOperands(mnemonic, fields[4:], funcBase)
+			instrTokens = append([]string{mnemonic}, normOps...)
+		}
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(instrTokens, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil

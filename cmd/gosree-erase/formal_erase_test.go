@@ -459,3 +459,53 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizeObjdumpBranchTargetsAndHeaders(t *testing.T) {
+	// Generic and pointer-receiver TEXT headers must match anyTextHeaderRe so
+	// unrelated stdlib/generic functions do not bleed into the previous symbol.
+	headers := []struct {
+		line string
+		want string
+	}{
+		{"TEXT main.main(SB) /tmp/main.go", "main.main"},
+		{"TEXT example.com/p.(*Box).Get(SB) /tmp/p.go", "example.com/p.(*Box).Get"},
+		{"TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go",
+			"sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap"},
+	}
+	for _, tc := range headers {
+		m := anyTextHeaderRe.FindStringSubmatch(tc.line)
+		if m == nil || m[1] != tc.want {
+			t.Fatalf("anyTextHeaderRe(%q) = %v, want %q", tc.line, m, tc.want)
+		}
+	}
+
+	// Archive-shifted branch/call targets must normalize identically relative to funcBase,
+	// while non-branch instructions (immediates, stack offsets) must remain untouched.
+	origCall := normalizeBranchTargetOperands("CALL", []string{"0x3c59", "[1:5]R_CALL:runtime.convT64<1>"}, 0x3c40)
+	erasedCall := normalizeBranchTargetOperands("CALL", []string{"0x2f8e", "[1:5]R_CALL:runtime.convT64<1>"}, 0x2f75)
+	if strings.Join(origCall, " ") != strings.Join(erasedCall, " ") {
+		t.Fatalf("shifted CALL targets did not normalize identically: %v vs %v", origCall, erasedCall)
+	}
+	if origCall[0] != "func+0x19" {
+		t.Fatalf("expected func+0x19, got %q", origCall[0])
+	}
+
+	origJbe := normalizeBranchTargetOperands("JBE", []string{"0x3c9d"}, 0x3c40)
+	erasedJbe := normalizeBranchTargetOperands("JBE", []string{"0x2fd2"}, 0x2f75)
+	if strings.Join(origJbe, " ") != strings.Join(erasedJbe, " ") {
+		t.Fatalf("shifted JBE targets did not normalize identically: %v vs %v", origJbe, erasedJbe)
+	}
+
+	// Drift in relative branch offset must remain distinguishable.
+	driftedJbe := normalizeBranchTargetOperands("JBE", []string{"0x2fd6"}, 0x2f75)
+	if strings.Join(origJbe, " ") == strings.Join(driftedJbe, " ") {
+		t.Fatalf("expected drifted JBE target to differ, both normalized to %v", origJbe)
+	}
+
+	// Immediate operands on non-branch instructions must not be altered.
+	movOps := normalizeBranchTargetOperands("MOVL", []string{"$0x10,", "AX"}, 0x3c40)
+	if strings.Join(movOps, " ") != "$0x10, AX" {
+		t.Fatalf("MOVL operands were unexpectedly modified: %v", movOps)
+	}
+}
+
