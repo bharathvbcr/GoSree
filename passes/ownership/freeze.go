@@ -358,18 +358,10 @@ func (st *state) isFrozenTransfer(g *graph, t transfer, tIdx int) bool {
 			}
 		}
 	}
-	// Check Polonius exit-liveness: is any real write to region r reachable after t?
-	if !fi.writeReachableAfter(t, r) {
-		return true
-	}
-	// If a write is reachable after t, check if every such write is strictly behind a verified
-	// fork-join for t (e.g. parent reads concurrently with goroutine, joins via <-ch or wg.Wait,
-	// and only mutates after the join).
-	joins := st.joins(g, t)
-	if len(joins) == 0 {
-		return false
-	}
-	return !fi.writeReachableBeforeJoin(t, r, joins)
+	// Check Polonius exit-liveness: freeze (iso -> val) is irreversible, so no real write
+	// to region r may be reachable anywhere after t (including after a fork-join; fork-join
+	// ownership restoration for mutable iso values is handled separately by st.joins).
+	return !fi.writeReachableAfter(t, r)
 }
 
 // writeReachableAfter checks in O(writes in block) + O(1) bitvector lookup whether any real write
@@ -399,69 +391,6 @@ func (fi *freezeInfo) writeReachableAfter(t transfer, r int) bool {
 		}
 	}
 	return hasBit(fi.liveWriteOut[bi], r)
-}
-
-// writeReachableBeforeJoin reports whether any real write to region r is reachable after transfer t
-// along a CFG path that does not first pass through a verified fork-join instruction in joins.
-func (fi *freezeInfo) writeReachableBeforeJoin(t transfer, r int, joins map[ssa.Instruction]bool) bool {
-	fn := fi.g.fn
-	nBlocks := len(fn.Blocks)
-	visited := make([]bool, nBlocks)
-	type item struct {
-		b    *ssa.BasicBlock
-		from int
-	}
-	var qBuf [16]item
-	queue := qBuf[:0]
-	if t.caseBlock != nil {
-		queue = append(queue, item{t.caseBlock, 0})
-	} else {
-		queue = append(queue, item{t.instr.Block(), fi.g.idxOf(t.instr) + 1})
-	}
-	for len(queue) > 0 {
-		it := queue[0]
-		queue = queue[1:]
-		bi := it.b.Index
-		// Check writes and joins in order within it.b starting from it.from.
-		wPos := 0
-		bw := fi.blockWrites[bi]
-		for wPos < len(bw) && bw[wPos].idx < it.from {
-			wPos++
-		}
-		killed := false
-		for i := it.from; i < len(it.b.Instrs); i++ {
-			ins := it.b.Instrs[i]
-			if wPos < len(bw) && bw[wPos].idx == i {
-				if hasBit(bw[wPos].mask, r) {
-					return true
-				}
-				wPos++
-			}
-			if joins[ins] {
-				if _, isIf := ins.(*ssa.If); !isIf {
-					killed = true
-					break
-				}
-			}
-		}
-		if killed {
-			continue
-		}
-		for si, succ := range it.b.Succs {
-			if iff, ok := lastInstr(it.b).(*ssa.If); ok && joins[iff] {
-				_, negated := unwrapBoolCond(iff.Cond)
-				if (si == 0) != negated {
-					continue
-				}
-			}
-			siIdx := succ.Index
-			if siIdx >= 0 && siIdx < nBlocks && !visited[siIdx] {
-				visited[siIdx] = true
-				queue = append(queue, item{succ, 0})
-			}
-		}
-	}
-	return false
 }
 
 // isReadOnlyConsumer reports whether transfer t is a proven read-only concurrent consumer of

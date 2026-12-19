@@ -176,6 +176,27 @@ func F() {
 }
 `,
 		},
+		{
+			name: "write after fork-join loop",
+			src: `package p
+
+import "sync"
+
+type Job struct {
+	ID int
+}
+
+func F() {
+	var wg sync.WaitGroup
+	j := &Job{}
+	for i := 0; i < 3; i++ {
+		wg.Go(func() { _ = j.ID })
+	}
+	wg.Wait()
+	j.ID = 1
+}
+`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
