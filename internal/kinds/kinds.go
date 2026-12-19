@@ -60,6 +60,13 @@ func Overrides() []Override {
 var (
 	pointerOverride = map[string]bool{}
 	valueOverride   = map[string]bool{}
+	// deeplyImmutableValueOverride lists value overrides whose instances are truly immutable
+	// (no hidden mutable state behind an interface or closure). By contrast, "error" is only
+	// shareable by convention and may box mutable concrete pointers.
+	deeplyImmutableValueOverride = map[string]bool{
+		"time.Time":    true,
+		"reflect.Type": true,
+	}
 )
 
 func init() {
@@ -72,16 +79,31 @@ func init() {
 	}
 }
 
-// Classifier answers Shareable for one package's view of the world.
+// IsPointerOverride reports whether t is a pointer to a type in the pointer override table
+// (e.g. *sync.Mutex, *atomic.Int64, *sync.Map).
+func IsPointerOverride(t types.Type) bool {
+	p, ok := types.Unalias(t).Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	return pointerOverride[QualifiedName(types.Unalias(p.Elem()))]
+}
+
+// Classifier answers Shareable and DeeplyImmutable for one package's view of the world.
 type Classifier struct {
 	// IsImm reports whether a named type is a verified //gosree:imm type.
-	IsImm func(*types.TypeName) bool
-	memo  map[types.Type]bool
+	IsImm       func(*types.TypeName) bool
+	memo        map[types.Type]bool
+	deepImmMemo map[types.Type]bool
 }
 
 // NewClassifier returns a Classifier that consults isImm for //gosree:imm types.
 func NewClassifier(isImm func(*types.TypeName) bool) *Classifier {
-	return &Classifier{IsImm: isImm, memo: map[types.Type]bool{}}
+	return &Classifier{
+		IsImm:       isImm,
+		memo:        map[types.Type]bool{},
+		deepImmMemo: map[types.Type]bool{},
+	}
 }
 
 // QualifiedName returns "pkgpath.Name" for a named type, or "" for other types.
@@ -109,6 +131,62 @@ func (c *Classifier) Shareable(t types.Type) bool {
 	v := c.shareable(t)
 	c.memo[t] = v
 	return v
+}
+
+// DeeplyImmutable reports whether values of type t are provably unable to reach mutable memory
+// without needing frozen-region tracking. Unlike Shareable, it excludes unverified convention
+// overrides such as error (which may box mutable concrete pointers) and synchronized mutable
+// pointer overrides such as *sync.Mutex or *atomic.Int64.
+func (c *Classifier) DeeplyImmutable(t types.Type) bool {
+	if c.deepImmMemo == nil {
+		c.deepImmMemo = make(map[types.Type]bool)
+	} else if v, ok := c.deepImmMemo[t]; ok {
+		return v
+	}
+	// Guard against recursive types before recursing into fields.
+	c.deepImmMemo[t] = false
+	v := c.deeplyImmutable(t)
+	c.deepImmMemo[t] = v
+	return v
+}
+
+func (c *Classifier) deeplyImmutable(t types.Type) bool {
+	t = types.Unalias(t)
+	if name := QualifiedName(t); name != "" {
+		if deeplyImmutableValueOverride[name] {
+			return true
+		}
+		if valueOverride[name] {
+			return false
+		}
+		if c.imm(t) {
+			return true
+		}
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		return u.Kind() != types.UnsafePointer
+	case *types.Pointer:
+		elem := types.Unalias(u.Elem())
+		return c.imm(elem)
+	case *types.Struct:
+		for f := range u.Fields() {
+			if !c.DeeplyImmutable(f.Type()) {
+				return false
+			}
+		}
+		return true
+	case *types.Array:
+		return c.DeeplyImmutable(u.Elem())
+	case *types.Tuple:
+		for v := range u.Variables() {
+			if !c.DeeplyImmutable(v.Type()) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func (c *Classifier) shareable(t types.Type) bool {

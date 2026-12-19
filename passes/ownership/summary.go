@@ -41,6 +41,14 @@ type FuncFact struct {
 	// Unknown: gosree could not analyse the function (it has no body, or depends on one that could
 	// not be), so Leaks and Writes are all set by assumption, not because it was seen to do either.
 	Unknown bool
+	// FrozenWrites[i]: in the frozen-value graph, the function may write memory reachable from
+	// argument i (including through imm/error fields).
+	FrozenWrites []bool
+	// FrozenResult[k]: result k carries frozen (//gosree:imm) provenance created by the callee.
+	FrozenResult []bool
+	// FrozenLinks are the parameters and results whose memory the function joins in the frozen-value
+	// graph (e.g. an accessor returning &c.port or a multi-value (*int, bool) return).
+	FrozenLinks []Link
 }
 
 // AFact marks FuncFact as an analysis fact.
@@ -114,6 +122,17 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = binary.AppendUvarint(buf, uint64(len(a.Steps)))
 		buf = append(buf, a.Steps...)
 		buf = append(buf, byte(a.Mode))
+	}
+	if len(f.FrozenWrites) > 0 || len(f.FrozenResult) > 0 || len(f.FrozenLinks) > 0 {
+		buf = appendBoolBits(buf, f.FrozenWrites)
+		buf = appendBoolBits(buf, f.FrozenResult)
+		buf = binary.AppendUvarint(buf, uint64(len(f.FrozenLinks)))
+		for _, l := range f.FrozenLinks {
+			buf = binary.AppendVarint(buf, int64(l.A))
+			buf = binary.AppendVarint(buf, int64(l.DepthA))
+			buf = binary.AppendVarint(buf, int64(l.B))
+			buf = binary.AppendVarint(buf, int64(l.DepthB))
+		}
 	}
 	return buf, nil
 }
@@ -200,6 +219,40 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.Acquires = nil
 	}
+	if len(rest) > 0 {
+		if f.FrozenWrites, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if f.FrozenResult, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		nFL, r := binary.Uvarint(rest)
+		if r <= 0 || nFL > 1<<20 || nFL > uint64(len(rest)-r)/4 {
+			return errors.New("corrupt FuncFact frozen links length")
+		}
+		rest = rest[r:]
+		if nFL > 0 {
+			f.FrozenLinks = make([]Link, int(nFL))
+			for i := range f.FrozenLinks {
+				var vals [4]int64
+				for k := range 4 {
+					v, nr := binary.Varint(rest)
+					if nr <= 0 {
+						return errors.New("truncated FuncFact frozen link")
+					}
+					vals[k] = v
+					rest = rest[nr:]
+				}
+				f.FrozenLinks[i] = Link{A: int(vals[0]), DepthA: int(vals[1]), B: int(vals[2]), DepthB: int(vals[3])}
+			}
+		} else {
+			f.FrozenLinks = nil
+		}
+	} else {
+		f.FrozenWrites = nil
+		f.FrozenResult = nil
+		f.FrozenLinks = nil
+	}
 	return nil
 }
 
@@ -244,6 +297,12 @@ type summary struct {
 	// links are the parameters and results the function joins (FuncFact.Links).
 	links    []Link
 	acquires []acquire
+	// frozen-value graph summary fields (for SAFE005).
+	frozenWriteParam []bool
+	frozenWriteFree  []bool
+	frozenResult     []bool
+	frozenResultType []types.Type
+	frozenLinks      []Link
 	// pessimistic marks a summary for a function gosree could not analyse.
 	pessimistic bool
 }
@@ -289,6 +348,27 @@ func (s *summary) writesFree(j int) bool {
 	return s.writeFree[j]
 }
 
+func (s *summary) frozenWrites(i int) bool {
+	if s.pessimistic {
+		return true
+	}
+	return i >= 0 && i < len(s.frozenWriteParam) && s.frozenWriteParam[i]
+}
+
+func (s *summary) frozenWritesFree(j int) bool {
+	if s.pessimistic {
+		return true
+	}
+	return j >= 0 && j < len(s.frozenWriteFree) && s.frozenWriteFree[j]
+}
+
+func (s *summary) isFrozenResult(k int) bool {
+	if s.pessimistic {
+		return false
+	}
+	return k >= 0 && k < len(s.frozenResult) && s.frozenResult[k]
+}
+
 func (s *summary) isFreshResult(k int) bool {
 	if s.pessimistic {
 		return false
@@ -327,10 +407,14 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		spawnParam:  make([]bool, len(fn.Params)),
 		leakFree:    make([]bool, len(fn.FreeVars)),
 
-		writeParam:  make([]bool, len(fn.Params)),
-		writeFree:   make([]bool, len(fn.FreeVars)),
-		fresh:       true,
-		freshResult: fr,
+		writeParam:       make([]bool, len(fn.Params)),
+		writeFree:        make([]bool, len(fn.FreeVars)),
+		frozenWriteParam: make([]bool, len(fn.Params)),
+		frozenWriteFree:  make([]bool, len(fn.FreeVars)),
+		frozenResult:     make([]bool, nRes),
+		frozenResultType: make([]types.Type, nRes),
+		fresh:            true,
+		freshResult:      fr,
 	}
 	for i, p := range fn.Params {
 		s.isoParam[i] = st.isIsoParam(p)
@@ -410,15 +494,24 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		}
 		return pessimistic
 	}
+	frozenWrites := f.FrozenWrites
+	frozenLinks := f.FrozenLinks
+	if frozenWrites == nil && f.FrozenResult == nil && frozenLinks == nil {
+		frozenWrites = f.Writes
+		frozenLinks = f.Links
+	}
 	s := &summary{
-		leakParam:   f.Leaks,
-		isoParam:    f.Iso,
-		spawnParam:  f.Spawns,
-		writeParam:  f.Writes,
-		fresh:       f.Fresh,
-		freshResult: f.FreshResult,
-		links:       f.Links,
-		acquires:    f.Acquires,
+		leakParam:        f.Leaks,
+		isoParam:         f.Iso,
+		spawnParam:       f.Spawns,
+		writeParam:       f.Writes,
+		fresh:            f.Fresh,
+		freshResult:      f.FreshResult,
+		links:            f.Links,
+		acquires:         f.Acquires,
+		frozenWriteParam: frozenWrites,
+		frozenResult:     f.FrozenResult,
+		frozenLinks:      frozenLinks,
 	}
 	if c, ok := capContracts[obj.FullName()]; ok && c.freshResult {
 		s.fresh = true
@@ -454,15 +547,19 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 	}
 	n := len(w.Params)
 	s := &summary{
-		leakParam:   make([]bool, n),
-		leakBesides: make([]bool, n),
-		isoParam:    make([]bool, n),
-		spawnParam:  make([]bool, n),
-		writeParam:  make([]bool, n),
-		leakFree:    make([]bool, len(w.FreeVars)),
-		writeFree:   make([]bool, len(w.FreeVars)),
-		fresh:       ms.fresh,
-		freshResult: slices.Clone(ms.freshResult),
+		leakParam:        make([]bool, n),
+		leakBesides:      make([]bool, n),
+		isoParam:         make([]bool, n),
+		spawnParam:       make([]bool, n),
+		writeParam:       make([]bool, n),
+		leakFree:         make([]bool, len(w.FreeVars)),
+		writeFree:        make([]bool, len(w.FreeVars)),
+		frozenWriteParam: make([]bool, n),
+		frozenWriteFree:  make([]bool, len(w.FreeVars)),
+		frozenResult:     slices.Clone(ms.frozenResult),
+		frozenResultType: slices.Clone(ms.frozenResultType),
+		fresh:            ms.fresh,
+		freshResult:      slices.Clone(ms.freshResult),
 	}
 	for i := range n {
 		s.leakParam[i] = ms.leaks(i + shift)
@@ -470,6 +567,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		s.isoParam[i] = ms.isIso(i + shift)
 		s.spawnParam[i] = ms.spawns(i + shift)
 		s.writeParam[i] = ms.writes(i + shift)
+		s.frozenWriteParam[i] = ms.frozenWrites(i + shift)
 	}
 	keepReceiver := func() {
 		switch {
@@ -484,6 +582,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		// called; a captured variable has no such fact, so it is retained.
 		s.leakFree[0] = ms.leaks(0) || ms.isIso(0) || ms.spawns(0)
 		s.writeFree[0] = ms.writes(0)
+		s.frozenWriteFree[0] = ms.frozenWrites(0)
 	}
 	sameReceiver := shift == 0 && n > 0 && len(method.Params) > 0 && types.Identical(w.Params[0].Type(), method.Params[0].Type())
 	var links []Link
@@ -506,6 +605,13 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		}
 	}
 	s.links = mergeLinks(nil, links)
+	var flinks []Link
+	for _, l := range ms.frozenLinks {
+		if l.A != 0 || sameReceiver {
+			flinks = append(flinks, newLink(l.A-shift, l.DepthA, l.B-shift, l.DepthB))
+		}
+	}
+	s.frozenLinks = mergeLinks(nil, flinks)
 	return s
 }
 
@@ -520,7 +626,7 @@ func (st *state) summaryRead(fn *ssa.Function) *summary {
 	if !ok {
 		return nil
 	}
-	if st.sumFor != nil && st.sumFor != fn {
+	if st.sumFor != nil {
 		readers := st.sumReaders[fn]
 		if readers == nil {
 			readers = map[*ssa.Function]bool{}
@@ -688,7 +794,113 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 		}
 	}
 	s.links = mergeLinks(nil, links)
+	if st.needsFrozenSummary(fn) {
+		summariseFrozen(fn, st.buildFrozenGraph(fn), s)
+	} else {
+		s.frozenWriteParam = s.writeParam
+		s.frozenWriteFree = s.writeFree
+		s.frozenLinks = s.links
+	}
 	return s
+}
+
+// needsFrozenSummary reports whether fn may have different write/link behavior in the frozen graph
+// than in the ownership graph: when the package declares or imports //gosree:imm types, or when fn
+// accepts a shareable-but-not-deeply-immutable parameter/capture (such as error).
+func (st *state) needsFrozenSummary(fn *ssa.Function) bool {
+	if st.hasImm {
+		return true
+	}
+	for _, p := range fn.Params {
+		if st.cls.Shareable(p.Type()) && !st.cls.DeeplyImmutable(p.Type()) {
+			return true
+		}
+	}
+	for _, fv := range fn.FreeVars {
+		if st.cls.Shareable(fv.Type()) && !st.cls.DeeplyImmutable(fv.Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+// summariseFrozen populates the frozen-value summary fields (frozenLinks, frozenResult,
+// frozenResultType, frozenWriteParam, frozenWriteFree) from fn's frozen Steensgaard graph.
+func summariseFrozen(fn *ssa.Function, fg *graph, s *summary) {
+	np := len(fn.Params)
+	var flinks []Link
+	linkFrozen := func(pos int, n *node, param int) {
+		if pos == param || param < 0 || param >= np {
+			return
+		}
+		pn := fg.val(fn.Params[param])
+		if pn == nil {
+			return
+		}
+		if d, e, ok := fg.meetDepth(n, pn); ok {
+			flinks = append(flinks, newLink(pos, d, param, e))
+		}
+	}
+	isWrite := func(e event) bool { return e.kind == evWrite && !e.leakOnly }
+	for i, p := range fn.Params {
+		if n := fg.val(p); n != nil {
+			// A write to an imm-typed parameter is already reported inside fn itself; propagate
+			// frozenWriteParam only for non-imm parameters (such as error or interface parameters)
+			// whose callers may pass frozen memory into them.
+			if pt := pointee(p.Type()); pt == nil || fg.st.immInValueType(pt) == nil {
+				s.frozenWriteParam[i] = fwdHas(fg, n, isWrite)
+			}
+			regionScan(fg, n, func(e event) bool {
+				if e.kind == evForeign && e.param >= 0 {
+					linkFrozen(i, n, e.param)
+				}
+				return false
+			})
+		}
+	}
+	for j, fv := range fn.FreeVars {
+		if n := fg.val(fv); n != nil {
+			s.frozenWriteFree[j] = fwdHas(fg, n, isWrite)
+		}
+	}
+	frozenMap := fg.frozenNodes()
+	for _, b := range fn.Blocks {
+		if len(b.Instrs) == 0 {
+			continue
+		}
+		ret, ok := b.Instrs[len(b.Instrs)-1].(*ssa.Return)
+		if !ok {
+			continue
+		}
+		for k, r := range ret.Results {
+			n := fg.val(r)
+			if n == nil {
+				continue
+			}
+			for k2 := k + 1; k2 < len(ret.Results); k2++ {
+				if n2 := fg.val(ret.Results[k2]); n2 != nil {
+					if d, e, ok := fg.meetDepth(n, n2); ok {
+						flinks = append(flinks, newLink(np+k, d, np+k2, e))
+					}
+				}
+			}
+			regionScan(fg, n, func(e event) bool {
+				if e.kind == evForeign && e.param >= 0 {
+					linkFrozen(np+k, n, e.param)
+				}
+				return false
+			})
+			if immT, isFrozen := frozenMap[n.find()]; isFrozen {
+				if k < len(s.frozenResult) {
+					s.frozenResult[k] = true
+				}
+				if k < len(s.frozenResultType) && s.frozenResultType[k] == nil && immT != nil {
+					s.frozenResultType[k] = immT
+				}
+			}
+		}
+	}
+	s.frozenLinks = mergeLinks(nil, flinks)
 }
 
 // Link says a function joins the memory of two of its parameters or results: positions index the
@@ -757,7 +969,9 @@ func sameSummary(a, b *summary) bool {
 		slices.Equal(a.leakParam, b.leakParam) && slices.Equal(a.spawnParam, b.spawnParam) &&
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
-		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) && slices.Equal(a.links, b.links)
+		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) && slices.Equal(a.links, b.links) &&
+		slices.Equal(a.frozenWriteParam, b.frozenWriteParam) && slices.Equal(a.frozenWriteFree, b.frozenWriteFree) &&
+		slices.Equal(a.frozenResult, b.frozenResult) && slices.Equal(a.frozenLinks, b.frozenLinks)
 }
 
 // orInto returns next with every flag prev set also set.
@@ -904,5 +1118,26 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)
 	out.links = mergeLinks(prev.links, next.links)
+	out.frozenWriteParam = orInto(prev.frozenWriteParam, next.frozenWriteParam)
+	out.frozenWriteFree = orInto(prev.frozenWriteFree, next.frozenWriteFree)
+	out.frozenResult = orInto(prev.frozenResult, next.frozenResult)
+	out.frozenResultType = mergeTypes(prev.frozenResultType, next.frozenResultType)
+	out.frozenLinks = mergeLinks(prev.frozenLinks, next.frozenLinks)
 	return &out
+}
+
+func mergeTypes(prev, next []types.Type) []types.Type {
+	n := max(len(prev), len(next))
+	if n == 0 {
+		return nil
+	}
+	out := make([]types.Type, n)
+	for i := range out {
+		if i < len(prev) && prev[i] != nil {
+			out[i] = prev[i]
+		} else if i < len(next) {
+			out[i] = next[i]
+		}
+	}
+	return out
 }
