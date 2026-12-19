@@ -123,7 +123,7 @@ func runModule(o moduleOpts) {
 	if len(patterns) == 0 {
 		patterns = []string{"./..."}
 	}
-	cfg := &packages.Config{Mode: packages.LoadAllSyntax, Tests: tests, Dir: abs}
+	cfg := &packages.Config{Mode: packageLoadMode, Tests: tests, Dir: abs}
 	pkgs, err := packages.Load(cfg, patterns...)
 	if err != nil {
 		log.Fatalf("load %s: %v", abs, err)

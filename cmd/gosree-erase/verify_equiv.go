@@ -1382,7 +1382,62 @@ func compareArchiveTextEquivalence(
 var (
 	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	bareHexAddrRe   = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
+
+func isPCRelativeBranchOrCall(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "B" || mnemonic == "BL" ||
+		mnemonic == "CBZ" || mnemonic == "CBNZ" || mnemonic == "TBZ" || mnemonic == "TBNZ" {
+		return true
+	}
+	if strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "LOOP") || strings.HasPrefix(mnemonic, "B.") {
+		return true
+	}
+	// ARM64 conditional branches (BEQ, BNE, BLT, BGE, BGT, BLE, BHI, BLS, BHS, BLO, BMI, BPL, BVS, BVC).
+	if len(mnemonic) == 3 && mnemonic[0] == 'B' {
+		switch mnemonic {
+		case "BEQ", "BNE", "BHS", "BLO", "BMI", "BPL", "BVS", "BVC", "BHI", "BLS", "BGE", "BLT", "BGT", "BLE":
+			return true
+		}
+	}
+	return false
+}
+
+// normalizePCRelativeTargets rewrites bare hex target PCs (e.g., `0x2d6b` in
+// `JBE 0x2d6b` or `CALL 0x2d75 [1:5]R_CALL:...`) into PC-relative offsets
+// (`pc+0x...` / `pc-0x...`) using the instruction's own PC address. Go 1.27's
+// `go tool objdump` on `.a` archives bases addresses at the symbol's archive
+// offset, which differs between original and erased archives even when the
+// generated machine code is byte-for-byte identical.
+func normalizePCRelativeTargets(insnFields []string, insnPC uint64) []string {
+	if len(insnFields) < 2 || !isPCRelativeBranchOrCall(insnFields[0]) {
+		return insnFields
+	}
+	out := make([]string, len(insnFields))
+	out[0] = insnFields[0]
+	for i := 1; i < len(insnFields); i++ {
+		tok := insnFields[i]
+		trailingComma := strings.HasSuffix(tok, ",")
+		bare := strings.TrimSuffix(tok, ",")
+		if bareHexAddrRe.MatchString(bare) {
+			if target, err := strconv.ParseUint(bare, 0, 64); err == nil {
+				var rel string
+				if target >= insnPC {
+					rel = fmt.Sprintf("pc+0x%x", target-insnPC)
+				} else {
+					rel = fmt.Sprintf("pc-0x%x", insnPC-target)
+				}
+				if trailingComma {
+					rel += ","
+				}
+				out[i] = rel
+				continue
+			}
+		}
+		out[i] = tok
+	}
+	return out
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1429,7 +1484,11 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		insnFields := fields[3:]
+		if insnPC, err := strconv.ParseUint(fields[1], 0, 64); err == nil {
+			insnFields = normalizePCRelativeTargets(insnFields, insnPC)
+		}
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(insnFields, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil

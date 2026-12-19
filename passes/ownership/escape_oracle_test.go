@@ -231,7 +231,17 @@ func TestEscapeOracleNoFreshOrWritesOracle(t *testing.T) {
 		t.Fatalf("no leaking-param lines in the compiler output; the format changed?\n%.2000s", out)
 	}
 
-	pkgs, err := packages.Load(&packages.Config{Mode: packages.LoadAllSyntax}, oraclePackages...)
+	pkgs, err := packages.Load(&packages.Config{
+		Mode: packages.NeedName |
+			packages.NeedFiles |
+			packages.NeedCompiledGoFiles |
+			packages.NeedImports |
+			packages.NeedDeps |
+			packages.NeedTypes |
+			packages.NeedSyntax |
+			packages.NeedTypesInfo |
+			packages.NeedTypesSizes,
+	}, oraclePackages...)
 	if err != nil {
 		t.Fatal(err)
 	}
