@@ -1429,8 +1429,67 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		instrTokens := fields[3:]
+		if pc, err := strconv.ParseUint(fields[1], 0, 64); err == nil {
+			instrTokens = normalizePCRelativeBranchTargets(pc, instrTokens)
+		}
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(instrTokens, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+// isPCRelativeBranchMnemonic reports whether an objdump mnemonic encodes a
+// PC-relative branch or call whose numeric hex target is printed as an
+// absolute object-file offset by `go tool objdump` (e.g. Go 1.27+).
+func isPCRelativeBranchMnemonic(m string) bool {
+	if m == "CALL" || m == "B" || m == "BL" || m == "CBZ" || m == "CBNZ" || m == "TBZ" || m == "TBNZ" {
+		return true
+	}
+	if strings.HasPrefix(m, "J") || strings.HasPrefix(m, "B.") {
+		return true
+	}
+	switch m {
+	case "BEQ", "BNE", "BLT", "BLE", "BGT", "BGE", "BLO", "BLS", "BHI", "BHS", "BMI", "BPL", "BVS", "BVC":
+		return true
+	}
+	return false
+}
+
+// normalizePCRelativeBranchTargets rewrites bare `0x<addr>` branch/call targets
+// to signed PC-relative displacements (`pc+0x...` / `pc-0x...`) so identical
+// functions placed at different offsets in original vs. erased `.a` archives
+// compare equal while any actual branch-target or instruction-length drift
+// remains a mismatch.
+func normalizePCRelativeBranchTargets(pc uint64, tokens []string) []string {
+	if len(tokens) < 2 || !isPCRelativeBranchMnemonic(tokens[0]) {
+		return tokens
+	}
+	var out []string
+	for i := 1; i < len(tokens); i++ {
+		tok := tokens[i]
+		if strings.HasPrefix(tok, "[") {
+			break
+		}
+		if !strings.HasPrefix(tok, "0x") {
+			continue
+		}
+		target, err := strconv.ParseUint(tok, 0, 64)
+		if err != nil {
+			continue
+		}
+		if out == nil {
+			out = append([]string(nil), tokens...)
+		}
+		delta := int64(target) - int64(pc)
+		if delta >= 0 {
+			out[i] = fmt.Sprintf("pc+0x%x", delta)
+		} else {
+			out[i] = fmt.Sprintf("pc-0x%x", -delta)
+		}
+	}
+	if out == nil {
+		return tokens
+	}
+	return out
 }
