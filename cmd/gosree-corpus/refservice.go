@@ -25,17 +25,40 @@ import (
 // with -tests a single changed test file changes the denominator. The archive reads the repository's
 // object store only, so the repository itself is left untouched.
 
+// resolveCommit validates rev and resolves it to a full commit SHA in repo.
+// Empty or dash-prefixed revisions are rejected before invoking git, and
+// --end-of-options prevents git rev-parse from interpreting rev as a flag.
+func resolveCommit(repo, rev string) (string, error) {
+	if rev == "" || strings.HasPrefix(rev, "-") {
+		return "", fmt.Errorf("invalid git revision %q", rev)
+	}
+	out, err := exec.Command("git", "-C", repo, "rev-parse", "--verify", "--end-of-options", rev+"^{commit}").Output()
+	if err != nil {
+		return "", fmt.Errorf("git rev-parse %s in %s: %w", rev, repo, err)
+	}
+	sha := strings.TrimSpace(string(out))
+	if len(sha) < 12 {
+		return "", fmt.Errorf("git rev-parse %s in %s: unexpected commit SHA %q", rev, repo, sha)
+	}
+	for i := 0; i < len(sha); i++ {
+		c := sha[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return "", fmt.Errorf("git rev-parse %s in %s: unexpected commit SHA %q", rev, repo, sha)
+		}
+	}
+	return sha, nil
+}
+
 // archiveRev extracts subdir of repo at rev into dst (replacing it) and returns the commit's full SHA.
 // When the archive held symlink or hard-link entries, which are skipped, one line on diag says how many.
 func archiveRev(repo, rev, subdir, dst string, diag io.Writer) (string, error) {
 	if diag == nil {
 		return "", errors.New("archiveRev: no diagnostic writer: the count of skipped links would go nowhere")
 	}
-	out, err := exec.Command("git", "-C", repo, "rev-parse", "--verify", rev+"^{commit}").Output()
+	sha, err := resolveCommit(repo, rev)
 	if err != nil {
-		return "", fmt.Errorf("git rev-parse %s in %s: %w", rev, repo, err)
+		return "", err
 	}
-	sha := strings.TrimSpace(string(out))
 	if err := os.RemoveAll(dst); err != nil {
 		return "", err
 	}
@@ -54,14 +77,24 @@ func archiveRev(repo, rev, subdir, dst string, diag io.Writer) (string, error) {
 		return "", err
 	}
 	res, xerr := extractTar(pipe, prefix, dst)
-	if _, err := io.Copy(io.Discard, pipe); err != nil && xerr == nil {
-		xerr = err
+	if xerr != nil {
+		_ = pipe.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		return "", xerr
+	}
+	if _, err := io.Copy(io.Discard, pipe); err != nil {
+		_ = pipe.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		return "", err
 	}
 	if err := cmd.Wait(); err != nil {
 		return "", fmt.Errorf("git archive %s %s: %w: %s", sha, prefix, err, stderr.String())
-	}
-	if xerr != nil {
-		return "", xerr
 	}
 	if res.files == 0 {
 		if res.rootLink {
@@ -96,6 +129,13 @@ const maxEntryName = 4096
 // about 1/250 of the 2048-level case.
 const maxEntryDepth = 128
 
+// maxEntryBytes and maxArchiveBytes bound regular-file payload bytes written from a single entry
+// and across the entire extracted archive, respectively. They are vars so tests can lower them.
+var (
+	maxEntryBytes   int64 = 64 << 20
+	maxArchiveBytes int64 = 512 << 20
+)
+
 // extractTar writes the entries under prefix to dst, with prefix stripped, and counts the files.
 // Every write goes through an os.Root on dst. Symlink and hard-link entries are never created: they
 // are skipped and counted, because a link in an archived tree is either irrelevant to the analysis or
@@ -111,6 +151,7 @@ func extractTar(r io.Reader, prefix, dst string) (extraction, error) {
 	defer root.Close()
 	tr := tar.NewReader(r)
 	var res extraction
+	var totalBytes int64
 	skipped := map[string]struct{}{}
 	for {
 		h, err := tr.Next()
@@ -161,6 +202,15 @@ func extractTar(r io.Reader, prefix, dst string) (extraction, error) {
 				return res, err
 			}
 		case tar.TypeReg:
+			if h.Size < 0 {
+				return res, fmt.Errorf("archive entry %q has negative size %d", h.Name, h.Size)
+			}
+			if h.Size > maxEntryBytes {
+				return res, fmt.Errorf("archive entry %q is %d bytes, over the %d-byte per-file bound", h.Name, h.Size, maxEntryBytes)
+			}
+			if h.Size > maxArchiveBytes-totalBytes {
+				return res, fmt.Errorf("archive entry %q would bring extracted size to %d bytes, over the %d-byte archive bound", h.Name, totalBytes+h.Size, maxArchiveBytes)
+			}
 			if err := root.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return res, err
 			}
@@ -168,12 +218,24 @@ func extractTar(r io.Reader, prefix, dst string) (extraction, error) {
 			if err != nil {
 				return res, err
 			}
-			if _, err := io.Copy(f, tr); err != nil {
-				return res, errors.Join(err, f.Close())
+			remaining := min(maxEntryBytes, maxArchiveBytes-totalBytes)
+			n, err := io.Copy(f, io.LimitReader(tr, remaining+1))
+			if err != nil {
+				return res, errors.Join(err, f.Close(), root.Remove(target))
+			}
+			if n > remaining {
+				_ = f.Close()
+				_ = root.Remove(target)
+				if n > maxEntryBytes {
+					return res, fmt.Errorf("archive entry %q exceeds the %d-byte per-file bound", h.Name, maxEntryBytes)
+				}
+				return res, fmt.Errorf("archive exceeds the %d-byte total bound at %q", maxArchiveBytes, h.Name)
 			}
 			if err := f.Close(); err != nil {
+				_ = root.Remove(target)
 				return res, err
 			}
+			totalBytes += n
 			res.files++
 		case tar.TypeSymlink, tar.TypeLink:
 			skipped[clean] = struct{}{}

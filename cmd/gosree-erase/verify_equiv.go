@@ -1429,8 +1429,57 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
+		if instrPC, err := strconv.ParseUint(strings.TrimPrefix(fields[1], "0x"), 16, 64); err == nil {
+			normalizeBranchTargets(fields[3:], instrPC)
+		}
 		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func isBranchOrCallMnemonic(mn string) bool {
+	if mn == "CALL" || mn == "B" || mn == "BL" ||
+		mn == "LOOP" || mn == "LOOPE" || mn == "LOOPNE" ||
+		mn == "CBZ" || mn == "CBNZ" || mn == "TBZ" || mn == "TBNZ" {
+		return true
+	}
+	return strings.HasPrefix(mn, "J") || strings.HasPrefix(mn, "B.")
+}
+
+// normalizeBranchTargets converts resolved absolute hex branch/call target
+// addresses emitted by `go tool objdump` on package archives (e.g. `JBE 0x75da`,
+// `CALL 0x75e4`) into PC-relative displacements (`pc+0x...` / `pc-0x...`).
+// Go 1.27's objdump reports archive-wide .text offsets rather than per-function
+// 0-based offsets, so identical functions at different archive offsets differ in
+// raw target hex while having identical PC-relative displacements.
+func normalizeBranchTargets(instrFields []string, instrPC uint64) {
+	if len(instrFields) < 2 || !isBranchOrCallMnemonic(instrFields[0]) {
+		return
+	}
+	for i := 1; i < len(instrFields); i++ {
+		tok := instrFields[i]
+		if strings.HasPrefix(tok, "[") {
+			break
+		}
+		trailingComma := strings.HasSuffix(tok, ",")
+		core := strings.TrimSuffix(tok, ",")
+		if !strings.HasPrefix(core, "0x") {
+			continue
+		}
+		target, err := strconv.ParseUint(strings.TrimPrefix(core, "0x"), 16, 64)
+		if err != nil {
+			continue
+		}
+		var rel string
+		if target >= instrPC {
+			rel = fmt.Sprintf("pc+0x%x", target-instrPC)
+		} else {
+			rel = fmt.Sprintf("pc-0x%x", instrPC-target)
+		}
+		if trailingComma {
+			rel += ","
+		}
+		instrFields[i] = rel
+	}
 }

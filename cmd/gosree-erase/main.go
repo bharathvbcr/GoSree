@@ -376,11 +376,18 @@ func (o *options) emit(name string, src, out []byte) error {
 		}
 		return nil
 	case o.outPath != "":
-		return os.WriteFile(o.outPath, out, 0o644)
+		if fi, err := os.Stat(o.outPath); err == nil && !fi.IsDir() && !fi.Mode().IsRegular() {
+			return os.WriteFile(o.outPath, out, 0o644)
+		}
+		return writeAtomic(o.outPath, out, 0o644)
 	}
 	_, err := o.stdout.Write(out)
 	return err
 }
+
+// maxStdinBytes bounds the bytes read from standard input in processStream.
+// It is a var so tests can lower it.
+var maxStdinBytes int64 = 64 << 20
 
 // processStream erases standard input. A panic while erasing becomes an error (exit 1), as it does
 // for a file: left alone it would unwind past run and exit 2, the status for invalid flags.
@@ -390,9 +397,12 @@ func (o *options) processStream() (err error) {
 			err = fmt.Errorf("internal error while erasing standard input (nothing was written): %v", p)
 		}
 	}()
-	src, err := io.ReadAll(o.stdin)
+	src, err := io.ReadAll(io.LimitReader(o.stdin, maxStdinBytes+1))
 	if err != nil {
 		return fmt.Errorf("reading input: %w", err)
+	}
+	if int64(len(src)) > maxStdinBytes {
+		return fmt.Errorf("reading input: standard input exceeds %d-byte limit", maxStdinBytes)
 	}
 	out, err := o.erase(src)
 	if err != nil {

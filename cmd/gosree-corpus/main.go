@@ -238,6 +238,36 @@ func analyze(pkgs []*packages.Package) []*checker.Action {
 	return graph.Roots
 }
 
+// writeAtomic replaces path with data through a temporary file in the same directory so an
+// interrupted write cannot leave a truncated report.
+func writeAtomic(path string, data []byte, mode os.FileMode) (err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".gosree-corpus-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+	if _, err = tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Chmod(mode.Perm()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
 func writeJSON(dir, name string, v any) string {
 	data, err := json.Marshal(v, jsontext.WithIndent("  "), json.Deterministic(true))
 	if err != nil {
@@ -252,7 +282,7 @@ func writeJSON(dir, name string, v any) string {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+	if err := writeAtomic(path, append(data, '\n'), 0o644); err != nil {
 		log.Fatal(err)
 	}
 	return path
