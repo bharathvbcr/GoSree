@@ -71,6 +71,32 @@ jobs:
           [[ "$pinned" =~ ^[0-9a-f]{12}$ ]] || { echo "gusset pin $version is not a pseudo-version"; exit 1; }
           test "$pinned" = "$checkout"
 
+      - name: Verify build docs match cgo linker path
+        shell: bash
+        run: |
+          set -euo pipefail
+          ldflags_line="$(grep -E '^#cgo[[:space:]].*LDFLAGS:.*-L' internal/gusseterr/engine_unix.go | head -n 1)"
+          raw_dir="$(printf '%s\n' "$ldflags_line" | sed -n 's/.*-L\([^[:space:]]*\).*/\1/p')"
+          expected_dir="$(printf '%s\n' "$raw_dir" | sed -E 's|^\$\{SRCDIR\}/||; s|^(\.\./)+||; s|/$||')"
+          if [[ -z "$expected_dir" ]]; then
+            echo "failed to extract -L directory from internal/gusseterr/engine_unix.go" >&2
+            exit 1
+          fi
+          echo "active cgo -L directory: $expected_dir"
+          status=0
+          while IFS= read -r file; do
+            while IFS= read -r match; do
+              lineno="${match%%:*}"
+              token="${match#*:}"
+              cited="$(printf '%s\n' "$token" | sed -E 's|^.*-L[[:space:]]*||; s|^\$\{SRCDIR\}/||; s|^(\.\.\./)+||; s|^(\.\./)+||; s|^\./||; s|[./]+$||')"
+              if [[ "$cited" != "$expected_dir" ]]; then
+                echo "doc drift: $file:$lineno cites -L path '$cited' (expected '$expected_dir' from internal/gusseterr/engine_unix.go)" >&2
+                status=1
+              fi
+            done < <(grep -noE '(^|[[:space:]`("'\''])-L[[:space:]]*[^[:space:]`)"'\'',;:]*/[^[:space:]`)"'\'',;:]+' "$file" || true)
+          done < <(printf '%s\n' README.md rust/gusset-engine/Cargo.toml; find docs -type f -name '*.md' | sort)
+          exit "$status"
+
       - name: Rust solver format, clippy, test, and release archive
         shell: bash
         run: |
@@ -78,9 +104,8 @@ jobs:
           cargo fmt --manifest-path rust/Cargo.toml --all -- --check
           cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
           cargo test --manifest-path rust/Cargo.toml --locked --workspace
-          cargo build --manifest-path rust/Cargo.toml --locked --release
+          bash scripts/build-gusset.sh
           test -f rust/target/release/libgusset.a
-          bash scripts/stage-gusset.sh
           test -f rust/target/gusset/libgusset.a
 
       - name: Go vet and full test suite

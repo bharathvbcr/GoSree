@@ -1380,9 +1380,61 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	bareHexPCRe     = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
+
+func isPCRelativeBranchOrCall(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "BL" || mnemonic == "B" ||
+		mnemonic == "CBZ" || mnemonic == "CBNZ" || mnemonic == "TBZ" || mnemonic == "TBNZ" {
+		return true
+	}
+	if strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "LOOP") {
+		return true
+	}
+	switch mnemonic {
+	case "BEQ", "BNE", "BCS", "BHS", "BCC", "BLO", "BMI", "BPL",
+		"BVS", "BVC", "BHI", "BLS", "BGE", "BLT", "BGT", "BLE",
+		"B.EQ", "B.NE", "B.CS", "B.HS", "B.CC", "B.LO", "B.MI", "B.PL",
+		"B.VS", "B.VC", "B.HI", "B.LS", "B.GE", "B.LT", "B.GT", "B.LE":
+		return true
+	}
+	return false
+}
+
+func normalizePCRelativeTargets(ops []string, instrPC uint64) []string {
+	if len(ops) < 2 || !isPCRelativeBranchOrCall(ops[0]) {
+		return ops
+	}
+	out := make([]string, len(ops))
+	copy(out, ops)
+	for i := 1; i < len(out); i++ {
+		if strings.HasPrefix(out[i], "[") {
+			break
+		}
+		tok := strings.TrimSuffix(out[i], ",")
+		if !bareHexPCRe.MatchString(tok) {
+			continue
+		}
+		targetPC, err := strconv.ParseUint(strings.TrimPrefix(tok, "0x"), 16, 64)
+		if err != nil {
+			continue
+		}
+		delta := int64(targetPC) - int64(instrPC)
+		var repl string
+		if delta >= 0 {
+			repl = fmt.Sprintf("PC+0x%x", delta)
+		} else {
+			repl = fmt.Sprintf("PC-0x%x", -delta)
+		}
+		if strings.HasSuffix(out[i], ",") {
+			repl += ","
+		}
+		out[i] = repl
+	}
+	return out
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1429,7 +1481,11 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		ops := fields[3:]
+		if instrPC, parseErr := strconv.ParseUint(strings.TrimPrefix(fields[1], "0x"), 16, 64); parseErr == nil {
+			ops = normalizePCRelativeTargets(ops, instrPC)
+		}
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(ops, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
