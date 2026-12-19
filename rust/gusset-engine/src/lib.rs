@@ -74,10 +74,8 @@ fn init_engines() -> i32 {
 mod tests {
     use super::*;
     use gusset_core::ffi::{gusset_status_free, gusset_take};
-    use gusset_core::{
-        CallHeader, FfiStatus, Handle, FFI_CANCELED, FFI_DEADLINE_EXCEEDED, FFI_ERR, FFI_SHUTDOWN,
-        FFI_SHUTDOWN_INCOMPLETE,
-    };
+    use gusset_core::pool::JobResult;
+    use gusset_core::{CallHeader, CancelReason, FfiStatus, Handle, FFI_ERR};
     use std::io::Read;
     use std::os::fd::IntoRawFd;
     use std::sync::Arc;
@@ -149,7 +147,7 @@ mod tests {
     }
 
     #[test]
-    fn timeout_emits_runtime_deadline_code_and_engine_errors_stay_ffi_err() {
+    fn timeout_is_classified_by_runtime_and_engine_errors_stay_ffi_err() {
         assert_eq!(unsafe { gosree_gusset_init() }, 0);
 
         const SPOOF_OPCODE: u32 = 0x7fff_0002;
@@ -160,7 +158,9 @@ mod tests {
         let (mut r, w) = std::io::pipe().expect("pipe");
         let handle = Handle::open(1, w.into_raw_fd()).expect("open handle");
 
-        // 1. A real deadline expiry on opcode 0 must emit FFI_DEADLINE_EXCEEDED, not FFI_ERR.
+        // 1. A real deadline expiry on opcode 0 must be classified as
+        // JobResult::Cancelled(CancelReason::DeadlineExceeded) by the runtime
+        // rather than JobResult::Err("job cancelled").
         let dl_header = CallHeader {
             timeout_ns: 1,
             ..Default::default()
@@ -168,10 +168,10 @@ mod tests {
         let frame = gosree_errsolve::encode_package(&[]);
         let ticket = handle.submit(dl_header, &frame, 0).expect("submit");
         assert_eq!(read_ticket(&mut r), ticket);
-        let (rc, _msg) = take_code_and_msg(&handle, ticket);
-        assert_eq!(
-            rc, FFI_DEADLINE_EXCEEDED,
-            "expired deadline must return FFI_DEADLINE_EXCEEDED, got {rc}"
+        let res = handle.take(ticket).expect("take deadline result");
+        assert!(
+            matches!(res, JobResult::Cancelled(CancelReason::DeadlineExceeded)),
+            "expired deadline must yield JobResult::Cancelled(DeadlineExceeded), got {res:?}"
         );
 
         // 2. A malformed frame on opcode 0 must return FFI_ERR, never a runtime cancel/shutdown code.
@@ -200,10 +200,6 @@ mod tests {
             assert_eq!(read_ticket(&mut r), ticket);
             let (rc, got_msg) = take_code_and_msg(&handle, ticket);
             assert_eq!(rc, FFI_ERR, "spoof {spoof:?} must stay FFI_ERR, got {rc}");
-            assert_ne!(rc, FFI_CANCELED);
-            assert_ne!(rc, FFI_DEADLINE_EXCEEDED);
-            assert_ne!(rc, FFI_SHUTDOWN);
-            assert_ne!(rc, FFI_SHUTDOWN_INCOMPLETE);
             assert_eq!(got_msg, spoof);
         }
 
