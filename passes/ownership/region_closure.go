@@ -695,14 +695,20 @@ func (st *state) exportAutoSyncFacts() {
 		ptrOK := st.autoSyncTypes[tn]
 		valOK := st.valueAutoSyncTypes[tn]
 		genOK := st.genericAutoSyncTypes[tn]
+		s, isStruct := named.Origin().Underlying().(*types.Struct)
+		needsValFact := valOK && (!isStruct || !structAllScalarValue(s, map[types.Type]bool{}))
+		if !ptrOK && !genOK && !needsValFact {
+			continue
+		}
 		var fw, fr []bool
-		if s, isStruct := named.Origin().Underlying().(*types.Struct); isStruct && s.NumFields() > 0 && named.Origin().TypeParams() == nil {
+		if isStruct && s.NumFields() > 0 && named.Origin().TypeParams() == nil {
 			fw = make([]bool, s.NumFields())
 			fr = make([]bool, s.NumFields())
 			for fi := range s.NumFields() {
-				fv := s.Field(fi).Origin()
+				sf := s.Field(fi)
+				fv := sf.Origin()
 				fw[fi] = st.firewallFields[fv]
-				fr[fi] = st.frozenFields[fv]
+				fr[fi] = !sf.Exported() && st.frozenFields[fv]
 			}
 			if !anyTrue(fw) {
 				fw = nil
@@ -710,9 +716,6 @@ func (st *state) exportAutoSyncFacts() {
 			if !anyTrue(fr) {
 				fr = nil
 			}
-		}
-		if !ptrOK && !valOK && !genOK && fw == nil && fr == nil {
-			continue
 		}
 		exported[tn] = true
 		st.pass.ExportObjectFact(tn, &AutoSyncFact{
@@ -728,8 +731,46 @@ func (st *state) exportAutoSyncFacts() {
 		if !ok || !tn.Exported() || tn.Pkg() != st.pass.Pkg || exported[tn] || !apiTypes[tn] || st.imm[tn] {
 			continue
 		}
+		if _, isIface := tn.Type().Underlying().(*types.Interface); !isIface {
+			continue
+		}
 		exported[tn] = true
 		st.pass.ExportObjectFact(tn, &AutoSyncFact{ValAutoSync: true})
+	}
+}
+
+// structAllScalarValue reports whether s consists solely of basic/array-of-basic/struct-of-basic
+// value fields, which isAutoSyncType already recognizes structurally without an AutoSyncFact.
+func structAllScalarValue(s *types.Struct, seen map[types.Type]bool) bool {
+	if s == nil {
+		return true
+	}
+	for i := range s.NumFields() {
+		if !isTrivialScalarValueType(s.Field(i).Type(), seen) {
+			return false
+		}
+	}
+	return true
+}
+
+func isTrivialScalarValueType(t types.Type, seen map[types.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if seen[t] {
+		return true
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		return true
+	case *types.Array:
+		return u.Len() == 0 || isTrivialScalarValueType(u.Elem(), seen)
+	case *types.Struct:
+		seen[t] = true
+		return structAllScalarValue(u, seen)
+	default:
+		return false
 	}
 }
 

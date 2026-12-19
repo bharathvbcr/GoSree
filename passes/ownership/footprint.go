@@ -2049,7 +2049,16 @@ func (st *state) refineMove(g *graph, t transfer, joins map[ssa.Instruction]bool
 		// by the same goroutine.
 		if goIns, isGo := call.(*ssa.Go); isGo {
 			for i, a := range goIns.Call.Args {
-				if i >= len(fn.Params) || !bind(inner, fn.Params[i], a) {
+				if i >= len(fn.Params) {
+					return moveVerdict{}
+				}
+				// An unused parameter in a goroutine literal (`go func(arg *T) { ... }(p)`)
+				// stands in for an opaque consumer in move-semantics contracts; keep the move
+				// check conservative on it.
+				if g.val(a) != nil && !g.isAutoSyncCapture(t.instr, a) && !hasNonDebugReferrer(fn.Params[i]) {
+					return moveVerdict{}
+				}
+				if !bind(inner, fn.Params[i], a) {
 					return moveVerdict{}
 				}
 			}
@@ -2062,9 +2071,10 @@ func (st *state) refineMove(g *graph, t transfer, joins map[ssa.Instruction]bool
 		if len(fn.Blocks) == 0 || fn.Pkg != g.fn.Pkg || fn.Synthetic != "" || argIdx >= len(fn.Params) {
 			return moveVerdict{}
 		}
-		// An empty/unused parameter in a named goroutine sink (`func sink(p *T) {}`) stands in for an
-		// opaque consumer in move-semantics contracts; keep the move check conservative on it.
-		if fn.Parent() == nil && !hasNonDebugReferrer(fn.Params[argIdx]) {
+		// An empty/unused parameter in a goroutine sink (`func sink(p *T) {}` or
+		// `go func(arg *T) { ... }(p)`) stands in for an opaque consumer in move-semantics
+		// contracts; keep the move check conservative on it.
+		if !hasNonDebugReferrer(fn.Params[argIdx]) {
 			return moveVerdict{}
 		}
 		inner := &fpFrame{fn: fn, parent: parent, call: call, site: t.instr}

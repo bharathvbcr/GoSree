@@ -70,7 +70,7 @@ func Size(s []int) int { return len(s) } // want Size:"ownership summary"
 func Forward(s *Store) { inner.Set(&s.data) } // want Forward:"ownership summary"
 
 // Counter's map is guarded: SAFE009 checks its accesses here, so Hit is not a writer of c.
-type Counter struct {
+type Counter struct { // want Counter:"autosync"
 	mu   sync.Mutex
 	hits map[string]int //gosree:guarded_by mu
 }
