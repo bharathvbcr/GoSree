@@ -262,6 +262,10 @@ type syncObj struct {
 // syncObject returns o's operations when o is a channel or WaitGroup the parent creates and every
 // use of it is one the join rule understands; otherwise nil.
 func syncObject(parent *ssa.Function, o ssa.Value) *syncObj {
+	return syncObjectWithSpawn(parent, o, nil)
+}
+
+func syncObjectWithSpawn(parent *ssa.Function, o ssa.Value, extraSpawn ssa.Instruction) *syncObj {
 	so := &syncObj{releases: map[*ssa.Function][]ssa.Instruction{}, closures: map[*ssa.Function]*ssa.MakeClosure{}}
 	ok := false
 	switch o := o.(type) {
@@ -280,7 +284,7 @@ func syncObject(parent *ssa.Function, o ssa.Value) *syncObj {
 	if !ok {
 		return nil
 	}
-	if !so.isChan && !so.waitGroupOK() {
+	if !so.isChan && !so.waitGroupOKWithSpawn(extraSpawn) {
 		return nil
 	}
 	return so
@@ -462,6 +466,10 @@ func (so *syncObj) call(fn *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommo
 // through it; every Add is in the parent, adds a positive constant, runs at most once and before
 // any of those goroutines starts; and the Adds sum to the number of those goroutines.
 func (so *syncObj) waitGroupOK() bool {
+	return so.waitGroupOKWithSpawn(nil)
+}
+
+func (so *syncObj) waitGroupOKWithSpawn(extraSpawn ssa.Instruction) bool {
 	var starts []ssa.Instruction
 	for cf, rels := range so.releases {
 		mc := so.closures[cf]
@@ -469,6 +477,16 @@ func (so *syncObj) waitGroupOK() bool {
 			return false
 		}
 		start := soleSpawn(mc, true)
+		if start == nil && extraSpawn != nil && !reachableAfter(extraSpawn)(extraSpawn) {
+			if callIns, ok := extraSpawn.(*ssa.Call); ok {
+				for i, a := range callIns.Common().Args {
+					if a == mc && soleUseAtCall(mc, callIns, i) {
+						start = extraSpawn
+						break
+					}
+				}
+			}
+		}
 		if start == nil {
 			return false
 		}

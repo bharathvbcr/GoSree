@@ -1429,8 +1429,67 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		instrTokens := fields[3:]
+		if instrPC, err := strconv.ParseUint(strings.TrimPrefix(fields[1], "0x"), 16, 64); err == nil {
+			instrTokens = normalizePCRelativeTargets(instrPC, instrTokens)
+		}
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(instrTokens, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+// normalizePCRelativeTargets rewrites absolute archive/section hex target
+// addresses on PC-relative branch, jump, and call instructions (as printed by
+// `go tool objdump` on `.a` archives in Go 1.27+) into exact PC-relative
+// displacements (`pc+0x...` / `pc-0x...`). This preserves instruction-level
+// and jump-distance equivalence while remaining invariant to symbol layout
+// shifts between the original (cap-importing) and erased archives.
+func normalizePCRelativeTargets(instrPC uint64, tokens []string) []string {
+	if len(tokens) < 2 || !isPCRelBranchOrCall(tokens[0]) {
+		return tokens
+	}
+	var out []string
+	for i := 1; i < len(tokens); i++ {
+		tok := tokens[i]
+		if strings.HasPrefix(tok, "[") {
+			break
+		}
+		trimmed := strings.TrimSuffix(tok, ",")
+		if !strings.HasPrefix(trimmed, "0x") || len(trimmed) <= 2 {
+			continue
+		}
+		targetPC, err := strconv.ParseUint(trimmed[2:], 16, 64)
+		if err != nil {
+			continue
+		}
+		if out == nil {
+			out = append([]string(nil), tokens...)
+		}
+		suffix := tok[len(trimmed):]
+		if targetPC >= instrPC {
+			out[i] = fmt.Sprintf("pc+0x%x%s", targetPC-instrPC, suffix)
+		} else {
+			out[i] = fmt.Sprintf("pc-0x%x%s", instrPC-targetPC, suffix)
+		}
+	}
+	if out == nil {
+		return tokens
+	}
+	return out
+}
+
+func isPCRelBranchOrCall(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "BL" || mnemonic == "B" || strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "LOOP") {
+		return true
+	}
+	if strings.HasPrefix(mnemonic, "B.") || strings.HasPrefix(mnemonic, "CBZ") || strings.HasPrefix(mnemonic, "CBNZ") ||
+		strings.HasPrefix(mnemonic, "TBZ") || strings.HasPrefix(mnemonic, "TBNZ") {
+		return true
+	}
+	switch mnemonic {
+	case "BEQ", "BNE", "BLT", "BLE", "BGT", "BGE", "BLO", "BLS", "BHI", "BHS", "BCS", "BCC", "BMI", "BPL", "BVS", "BVC":
+		return true
+	}
+	return false
 }

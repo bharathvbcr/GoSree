@@ -99,13 +99,21 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 	}
 	// A variable published by a closure that captured it (t.held): whether it was the closure's
 	// to publish is said in the closure, where the publish is, and not a second time here.
+	var clearedCalls map[ssa.Instruction]*specResult
 	if !borrowEscaped && !isForwardedCallback && !t.held && len(foreign) > 0 {
-		e := st.earliest(foreign)
-		why := "it may alias " + e.desc + st.at(e.pos)
-		if e.desc == what {
-			why = "the caller still holds it (mark the parameter //gosree:iso to take ownership)"
+		var cleared bool
+		cleared, clearedCalls = st.specializeClearsNotOwned(g, t, reg, foreign)
+		if !cleared {
+			e := st.earliest(foreign)
+			why := "it may alias " + e.desc + st.at(e.pos)
+			if e.desc == what {
+				why = "the caller still holds it (mark the parameter //gosree:iso to take ownership)"
+			}
+			st.report(t.pos, NotOwned, fmt.Sprintf("%s is %s but is not owned here: %s", what, t.what, why))
 		}
-		st.report(t.pos, NotOwned, fmt.Sprintf("%s is %s but is not owned here: %s", what, t.what, why))
+	}
+	if len(clearedCalls) > 0 {
+		escape = filterClearedEscapes(g, escape, clearedCalls)
 	}
 	if !borrowEscaped && len(escape) > 0 {
 		e := st.earliest(escape)
@@ -135,13 +143,35 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		}
 	}
 	joins := st.joins(g, t)
+	var specJoinsChecked bool
+	var mergedJoins map[ssa.Instruction]bool
 	for _, w := range vals {
 		if t.freezesToImm && st.directInitOnlyGlobal(w) {
 			continue
 		}
-		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, reachMask)
+		activeJoins := joins
+		if mergedJoins != nil {
+			activeJoins = mergedJoins
+		}
+		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, activeJoins, reachMask)
 		if !ok {
 			continue
+		}
+		if u.synced && !specJoinsChecked {
+			specJoinsChecked = true
+			if sj := st.specializedJoins(g, t); len(sj) > 0 {
+				mergedJoins = make(map[ssa.Instruction]bool, len(joins)+len(sj))
+				for k, v := range joins {
+					mergedJoins[k] = v
+				}
+				for k, v := range sj {
+					mergedJoins[k] = v
+				}
+				u, ok = useAfterForGraph(g, t.instr, t.caseBlock, w, mergedJoins, reachMask)
+				if !ok {
+					continue
+				}
+			}
 		}
 		cat := UseAfter
 		note := ""

@@ -186,6 +186,14 @@ type state struct {
 	// enclosing function is walked once, not once per identifier.
 	litBindings map[ast.Node]map[*types.Var][]*ast.FuncLit
 	litBorrows  map[litKey][]capturedBorrow
+
+	// Demand-driven k-CFA specialization caches (specialize.go): keyed by (callee, k-call-string,
+	// argument-state-key), strictly capped at maxSpecContextsPerCallee (8) per callee.
+	specCache    map[specKey]*specResult
+	specCounts   map[*ssa.Function]int
+	specActive   map[*ssa.Function]bool
+	specWrappers map[wrapperKey]wrapperInfo
+	specJoins    map[ssa.Instruction]map[ssa.Instruction]bool
 }
 
 // graphOf returns fn's alias graph. Call it only after computeSummaries: graphs built during the
