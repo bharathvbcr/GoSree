@@ -349,10 +349,7 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 	var resolve func(v ssa.Value)
 	var resolveMap func(m ssa.Value)
 	resolveMap = func(m ssa.Value) {
-		if m == nil || len(seen) >= rootWalkBudget {
-			return
-		}
-		if seen[m] {
+		if m == nil || seen[m] {
 			return
 		}
 		seen[m] = true
@@ -367,7 +364,8 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 			}
 		case *ssa.UnOp:
 			if mv.Op == token.MUL {
-				if alloc, ok := mv.X.(*ssa.Alloc); ok && alloc.Referrers() != nil {
+				if alloc, ok := mv.X.(*ssa.Alloc); ok && !seen[alloc] && alloc.Referrers() != nil {
+					seen[alloc] = true
 					for _, ref := range *alloc.Referrers() {
 						switch r := ref.(type) {
 						case *ssa.Store:
@@ -393,7 +391,7 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 		}
 	}
 	resolve = func(v ssa.Value) {
-		if v == nil || seen[v] || len(seen) >= rootWalkBudget {
+		if v == nil || seen[v] {
 			return
 		}
 		seen[v] = true
