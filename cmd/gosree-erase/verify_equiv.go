@@ -1396,12 +1396,16 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 	}
 	funcs := make(map[string][]string)
 	var curFn string
+	var funcBase uint64
+	var hasFuncBase bool
 	for _, raw := range strings.Split(string(out), "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
 		}
 		if m := anyTextHeaderRe.FindStringSubmatch(line); m != nil {
+			funcBase = 0
+			hasFuncBase = false
 			fullSym := m[1]
 			if forbidCapSymbols && (strings.HasPrefix(fullSym, capPath+".") || (forbidGosreeRoot && strings.HasPrefix(fullSym, rootPath+"/"))) {
 				return nil, fmt.Errorf("erased archive retained forbidden gosree symbol %s", fullSym)
@@ -1425,12 +1429,48 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
 			continue
 		}
+		if !hasFuncBase {
+			if base, err := strconv.ParseUint(fields[1][2:], 16, 64); err == nil {
+				funcBase = base
+				hasFuncBase = true
+			}
+		}
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		instFields := normalizeFuncRelativePCs(fields[3:], funcBase)
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(instFields, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+// normalizeFuncRelativePCs rebases bare hex PC targets (such as branch and
+// call targets printed by Go 1.27+ `go tool objdump` using archive-wide file
+// offsets) relative to the enclosing function's base address. Immediate
+// constants (`$0x...`), memory displacements (`0x...(SP)`), and relocations
+// are left untouched.
+func normalizeFuncRelativePCs(fields []string, funcBase uint64) []string {
+	if funcBase == 0 || len(fields) <= 1 {
+		return fields
+	}
+	out := make([]string, len(fields))
+	out[0] = fields[0]
+	for i := 1; i < len(fields); i++ {
+		tok := fields[i]
+		if strings.HasPrefix(tok, "0x") {
+			suffix := ""
+			hexPart := tok[2:]
+			if strings.HasSuffix(hexPart, ",") {
+				hexPart = hexPart[:len(hexPart)-1]
+				suffix = ","
+			}
+			if addr, err := strconv.ParseUint(hexPart, 16, 64); err == nil && addr >= funcBase {
+				tok = fmt.Sprintf("0x%x%s", addr-funcBase, suffix)
+			}
+		}
+		out[i] = tok
+	}
+	return out
 }

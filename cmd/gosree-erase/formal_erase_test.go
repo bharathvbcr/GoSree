@@ -459,3 +459,51 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizeFuncRelativePCs(t *testing.T) {
+	cases := []struct {
+		name     string
+		fields   []string
+		funcBase uint64
+		want     string
+	}{
+		{
+			name:     "branch target rebased relative to funcBase",
+			fields:   []string{"JBE", "0x3c9d"},
+			funcBase: 0x3c40,
+			want:     "JBE 0x5d",
+		},
+		{
+			name:     "call target with relocation rebased without touching relocation",
+			fields:   []string{"CALL", "0x3c59", "[1:5]R_CALL:runtime.convT64<1>"},
+			funcBase: 0x3c40,
+			want:     "CALL 0x19 [1:5]R_CALL:runtime.convT64<1>",
+		},
+		{
+			name:     "immediate and memory displacement untouched",
+			fields:   []string{"MOVL", "$0x3c9d,", "0x3c9d(SP)"},
+			funcBase: 0x3c40,
+			want:     "MOVL $0x3c9d, 0x3c9d(SP)",
+		},
+		{
+			name:     "zero funcBase is no-op",
+			fields:   []string{"JBE", "0x5d"},
+			funcBase: 0,
+			want:     "JBE 0x5d",
+		},
+		{
+			name:     "trailing comma preserved",
+			fields:   []string{"CBZ", "R0,", "0x1fa0a,"},
+			funcBase: 0x1f845,
+			want:     "CBZ R0, 0x1c5,",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := strings.Join(normalizeFuncRelativePCs(tc.fields, tc.funcBase), " ")
+			if got != tc.want {
+				t.Fatalf("normalizeFuncRelativePCs(%v, 0x%x) = %q, want %q", tc.fields, tc.funcBase, got, tc.want)
+			}
+		})
+	}
+}
