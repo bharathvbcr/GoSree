@@ -13,6 +13,7 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/ssawalk"
 )
 
 // StorageViolation is the diagnostic code for second-class borrow storage violations.
@@ -506,14 +507,13 @@ func (sc *storageChecker) findBorrowInExpr(
 		}
 		return foundFld
 	case *ast.CompositeLit:
+		litType := sc.pass.TypesInfo.TypeOf(e)
 		for _, elt := range e.Elts {
 			valExpr := elt
 			fldName := ""
 			if kve, ok := elt.(*ast.KeyValueExpr); ok {
 				valExpr = kve.Value
-				if fldId, ok := unparen(kve.Key).(*ast.Ident); ok {
-					fldName = fldId.Name
-				}
+				fldName, _ = sc.resolveStructLitKey(litType, kve.Key)
 			}
 			if f := sc.findBorrowInExpr(valExpr, isBorrowVar, structVarHoldsBorrow); f != "" {
 				if fldName != "" {
@@ -527,6 +527,74 @@ func (sc *storageChecker) findBorrowInExpr(
 		}
 	}
 	return ""
+}
+
+// resolveStructLitKey resolves a struct composite-literal key (direct field,
+// promoted field, or selector key) to its field name and type.
+func (sc *storageChecker) resolveStructLitKey(structType types.Type, key ast.Expr) (string, types.Type) {
+	k := unparen(key)
+	switch x := k.(type) {
+	case *ast.Ident:
+		if v, ok := sc.pass.TypesInfo.Uses[x].(*types.Var); ok && v.IsField() {
+			return v.Name(), v.Type()
+		}
+		if structType != nil {
+			if obj, _, _ := types.LookupFieldOrMethod(structType, true, sc.pass.Pkg, x.Name); obj != nil {
+				if v, ok := obj.(*types.Var); ok {
+					return v.Name(), v.Type()
+				}
+			}
+		}
+		return x.Name, nil
+	case *ast.SelectorExpr:
+		if v, ok := sc.pass.TypesInfo.Uses[x.Sel].(*types.Var); ok && v.IsField() {
+			return v.Name(), v.Type()
+		}
+		if sel := sc.pass.TypesInfo.Selections[x]; sel != nil {
+			if v, ok := sel.Obj().(*types.Var); ok {
+				return v.Name(), v.Type()
+			}
+		}
+		if structType != nil {
+			if name, ft := sc.lookupSelectorField(structType, x); ft != nil {
+				return name, ft
+			}
+		}
+		return x.Sel.Name, nil
+	}
+	return "", nil
+}
+
+func (sc *storageChecker) lookupSelectorField(structType types.Type, sel *ast.SelectorExpr) (string, types.Type) {
+	var parts []string
+	curExpr := ast.Expr(sel)
+	for {
+		switch e := unparen(curExpr).(type) {
+		case *ast.SelectorExpr:
+			parts = append(parts, e.Sel.Name)
+			curExpr = e.X
+		case *ast.Ident:
+			parts = append(parts, e.Name)
+			curExpr = nil
+		default:
+			return "", nil
+		}
+		if curExpr == nil {
+			break
+		}
+	}
+	curType := structType
+	var lastName string
+	for i := len(parts) - 1; i >= 0; i-- {
+		obj, _, _ := types.LookupFieldOrMethod(curType, true, sc.pass.Pkg, parts[i])
+		v, ok := obj.(*types.Var)
+		if !ok {
+			return "", nil
+		}
+		lastName = v.Name()
+		curType = v.Type()
+	}
+	return lastName, curType
 }
 
 // resolveInstructionPos returns a valid token.Pos for an SSA instruction,
@@ -1011,14 +1079,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 							var fieldType types.Type
 							if kve, ok := elt.(*ast.KeyValueExpr); ok {
 								valExpr = kve.Value
-								if id, ok := unparen(kve.Key).(*ast.Ident); ok {
-									for fi := 0; fi < st.NumFields(); fi++ {
-										if st.Field(fi).Name() == id.Name {
-											fieldType = st.Field(fi).Type()
-											break
-										}
-									}
-								}
+								_, fieldType = sc.resolveStructLitKey(t, kve.Key)
 							} else {
 								if i < st.NumFields() {
 									fieldType = st.Field(i).Type()
@@ -1544,14 +1605,6 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				}
 			}
 
-		case *ssa.ChangeType:
-			if isBorrowVal[ins.X] {
-				isBorrowVal[ins] = true
-			}
-			if fld, ok := structHoldsBorrow[ins.X]; ok {
-				structHoldsBorrow[ins] = fld
-			}
-
 		case *ssa.MakeClosure:
 			for _, b := range ins.Bindings {
 				if ptr, ok := b.Type().Underlying().(*types.Pointer); ok && !canHoldBorrow(ptr.Elem()) {
@@ -1575,14 +1628,6 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				}
 			}
 
-		case *ssa.Convert:
-			if isBorrowVal[ins.X] {
-				isBorrowVal[ins] = true
-			}
-			if fld, ok := structHoldsBorrow[ins.X]; ok {
-				structHoldsBorrow[ins] = fld
-			}
-
 		case *ssa.TypeAssert:
 			if isBorrowVal[ins.X] {
 				isBorrowVal[ins] = true
@@ -1594,6 +1639,18 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			if fld, ok := derivedHolderField(structHoldsBorrow, ins.X); ok {
 				isBorrowVal[ins] = true
 				structHoldsBorrow[ins] = fld
+			}
+
+		default:
+			if val, ok := ins.(ssa.Value); ok {
+				if src, ok := ssawalk.ConversionOperand(val); ok {
+					if isBorrowVal[src] {
+						isBorrowVal[val] = true
+					}
+					if fld, ok := structHoldsBorrow[src]; ok {
+						structHoldsBorrow[val] = fld
+					}
+				}
 			}
 
 		case *ssa.MakeInterface:
@@ -1844,35 +1901,14 @@ func isDerivedFrom(v, root ssa.Value) bool {
 		return true
 	}
 	for range 16 {
-		switch x := v.(type) {
-		case *ssa.UnOp:
-			if x.Op == token.MUL {
-				if !canHoldBorrow(x.Type()) {
-					return false
-				}
-				v = x.X
-			} else {
+		if x, ok := v.(*ssa.UnOp); ok {
+			if x.Op != token.MUL || !canHoldBorrow(x.Type()) {
 				return false
 			}
-		case *ssa.FieldAddr:
 			v = x.X
-		case *ssa.Field:
-			v = x.X
-		case *ssa.IndexAddr:
-			v = x.X
-		case *ssa.Index:
-			v = x.X
-		case *ssa.Slice:
-			v = x.X
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.Convert:
-			v = x.X
-		case *ssa.MakeInterface:
-			v = x.X
-		case *ssa.TypeAssert:
-			v = x.X
-		default:
+		} else if next, ok := ssawalk.Step(v, ssawalk.AllProjections|ssawalk.Interfaces); ok {
+			v = next
+		} else {
 			return v == root
 		}
 		if v == root {
@@ -1892,31 +1928,14 @@ func forEachInstr(fn *ssa.Function, f func(ssa.Instruction)) {
 
 func globalRoot(v ssa.Value) (*ssa.Global, bool) {
 	for range 64 {
-		switch x := v.(type) {
-		case *ssa.Global:
-			return x, true
-		case *ssa.FieldAddr:
-			v = x.X
-		case *ssa.IndexAddr:
-			v = x.X
-		case *ssa.Field:
-			v = x.X
-		case *ssa.Index:
-			v = x.X
-		case *ssa.Slice:
-			v = x.X
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.Convert:
-			v = x.X
-		case *ssa.UnOp:
-			if x.Op != token.MUL {
-				return nil, false
-			}
-			v = x.X
-		default:
+		if g, ok := v.(*ssa.Global); ok {
+			return g, true
+		}
+		next, ok := ssawalk.Step(v, ssawalk.AllProjections|ssawalk.Deref)
+		if !ok {
 			return nil, false
 		}
+		v = next
 	}
 	return nil, false
 }

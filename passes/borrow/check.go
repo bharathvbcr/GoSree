@@ -12,6 +12,7 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/ssawalk"
 )
 
 // Diagnostic Categories for Borrow Checking
@@ -110,16 +111,6 @@ func (g *graph) instr(ins ssa.Instruction) {
 		for _, e := range ins.Edges {
 			g.join(ins, e)
 		}
-	case *ssa.FieldAddr:
-		g.join(ins, ins.X)
-	case *ssa.IndexAddr:
-		g.join(ins, ins.X)
-	case *ssa.Slice:
-		g.join(ins, ins.X)
-	case *ssa.ChangeType:
-		g.join(ins, ins.X)
-	case *ssa.Convert:
-		g.join(ins, ins.X)
 	case *ssa.UnOp:
 		if ins.Op == token.MUL {
 			if xn := g.val(ins.X); xn != nil {
@@ -131,6 +122,12 @@ func (g *graph) instr(ins ssa.Instruction) {
 		an := g.val(ins.Addr)
 		if an != nil && vn != nil {
 			g.union(g.pointee(an), vn)
+		}
+	default:
+		if val, ok := ins.(ssa.Value); ok {
+			if src, ok := ssawalk.Step(val, ssawalk.AddrChain); ok {
+				g.join(val, src)
+			}
 		}
 	}
 }
@@ -1942,16 +1939,6 @@ func baseAllocSeen(v ssa.Value, seen map[ssa.Value]bool) *ssa.Alloc {
 				}
 			}
 			return fallback
-		case *ssa.FieldAddr:
-			v = u.X
-		case *ssa.IndexAddr:
-			v = u.X
-		case *ssa.Slice:
-			v = u.X
-		case *ssa.ChangeType:
-			v = u.X
-		case *ssa.Convert:
-			v = u.X
 		case *ssa.MakeInterface:
 			v = u.X
 		case *ssa.Call:
@@ -2001,7 +1988,11 @@ func baseAllocSeen(v ssa.Value, seen map[ssa.Value]bool) *ssa.Alloc {
 				return nil
 			}
 		default:
-			return nil
+			next, ok := ssawalk.Step(v, ssawalk.AddrChain)
+			if !ok {
+				return nil
+			}
+			v = next
 		}
 	}
 	return nil
@@ -2053,23 +2044,11 @@ func calleeReturnedParamIndex(callee *ssa.Function) int {
 						return i
 					}
 				}
-				switch x := cur.(type) {
-				case *ssa.FieldAddr:
-					cur = x.X
-				case *ssa.IndexAddr:
-					cur = x.X
-				case *ssa.Slice:
-					cur = x.X
-				case *ssa.ChangeType:
-					cur = x.X
-				case *ssa.Convert:
-					cur = x.X
-				default:
-					cur = nil
-				}
-				if cur == nil {
+				next, ok := ssawalk.Step(cur, ssawalk.AddrChain)
+				if !ok {
 					break
 				}
+				cur = next
 			}
 		}
 	}
@@ -2092,19 +2071,11 @@ func calleeMutatesParam(callee *ssa.Function, paramIdx int) bool {
 				if cur == p {
 					return true
 				}
-				switch x := cur.(type) {
-				case *ssa.FieldAddr:
-					cur = x.X
-				case *ssa.IndexAddr:
-					cur = x.X
-				case *ssa.ChangeType:
-					cur = x.X
-				default:
-					cur = nil
-				}
-				if cur == nil {
+				next, ok := ssawalk.Step(cur, ssawalk.AddrChain)
+				if !ok {
 					break
 				}
+				cur = next
 			}
 		}
 	}
