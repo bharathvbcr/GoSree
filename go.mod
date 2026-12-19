@@ -3,7 +3,7 @@ module github.com/bharathvbcr/gosree
 go 1.27
 
 require (
-	github.com/bharathvbcr/gusset v0.0.4-0.20261110083725-0ab48cae95fe
+	github.com/bharathvbcr/gusset v0.0.4-0.20261218204423-cc32fcd20405
 	golang.org/x/tools v0.52.0
 )
 
