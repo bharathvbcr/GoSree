@@ -239,6 +239,28 @@ func analyze(t *testing.T, roots []string) []*fixture {
 		fx := readMarkers(t, p)
 		byPath[p.PkgPath] = fx
 		out = append(out, fx)
+		for _, name := range p.IgnoredFiles {
+			if !strings.HasSuffix(name, ".go") {
+				continue
+			}
+			efindings, err := unsafeban.ScanExcludedFile(name)
+			if err != nil {
+				continue
+			}
+			for _, ef := range efindings {
+				code := "?"
+				if m := codeRE.FindStringSubmatch(ef.Message); m != nil {
+					code = m[1]
+				}
+				fx.findings = append(fx.findings, finding{
+					lineKey:  lineKey{ef.Filename, ef.Line},
+					col:      ef.Column,
+					code:     code,
+					analyzer: unsafeban.Analyzer.Name,
+					message:  ef.Message,
+				})
+			}
+		}
 	}
 	for _, act := range graph.Roots {
 		fx := byPath[act.Package.PkgPath]

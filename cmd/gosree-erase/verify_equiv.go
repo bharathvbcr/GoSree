@@ -1382,7 +1382,36 @@ func compareArchiveTextEquivalence(
 var (
 	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	bareHexAddrRe   = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
+
+func isBranchOrCallMnemonic(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "JMP" || mnemonic == "B" || mnemonic == "BL" ||
+		mnemonic == "CBZ" || mnemonic == "CBNZ" || mnemonic == "TBZ" || mnemonic == "TBNZ" {
+		return true
+	}
+	return strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "B.")
+}
+
+func normalizeObjdumpInst(fields []string) string {
+	instFields := append([]string(nil), fields[3:]...)
+	mnemonic := instFields[0]
+	if isBranchOrCallMnemonic(mnemonic) {
+		if instrAddr, err := strconv.ParseUint(fields[1], 0, 64); err == nil {
+			for i := 1; i < len(instFields); i++ {
+				if strings.HasPrefix(instFields[i], "[") {
+					break
+				}
+				if bareHexAddrRe.MatchString(instFields[i]) {
+					if targetAddr, err := strconv.ParseUint(instFields[i], 0, 64); err == nil {
+						instFields[i] = fmt.Sprintf("pc%+d", int64(targetAddr)-int64(instrAddr))
+					}
+				}
+			}
+		}
+	}
+	return stmpCounterRe.ReplaceAllString(strings.Join(instFields, " "), "..stmp")
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1429,7 +1458,7 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		normalized := normalizeObjdumpInst(fields)
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil

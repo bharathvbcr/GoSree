@@ -459,3 +459,27 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizeObjdumpInstPCRelative(t *testing.T) {
+	origJBE := normalizeObjdumpInst(strings.Fields("main.go:90 0x3c44 7657 JBE 0x3c9d"))
+	erasedJBE := normalizeObjdumpInst(strings.Fields("main.go:90 0x2f79 7657 JBE 0x2fd2"))
+	if origJBE != "JBE pc+89" || origJBE != erasedJBE {
+		t.Fatalf("shifted JBE did not normalize identically: orig=%q erased=%q", origJBE, erasedJBE)
+	}
+
+	diffTargetJBE := normalizeObjdumpInst(strings.Fields("main.go:90 0x2f79 765b JBE 0x2fd6"))
+	if diffTargetJBE == origJBE {
+		t.Fatalf("different relative branch target must not match: %q", diffTargetJBE)
+	}
+
+	origCall := normalizeObjdumpInst(strings.Fields("main.go:92 0x3c92 e800000000 CALL 0x3c97 [1:5]R_CALL:fmt.Fprintf"))
+	erasedCall := normalizeObjdumpInst(strings.Fields("main.go:92 0x2fc7 e800000000 CALL 0x2fcc [1:5]R_CALL:fmt.Fprintf"))
+	if origCall != "CALL pc+5 [1:5]R_CALL:fmt.Fprintf" || origCall != erasedCall {
+		t.Fatalf("shifted CALL did not normalize identically: orig=%q erased=%q", origCall, erasedCall)
+	}
+
+	movImm := normalizeObjdumpInst(strings.Fields("main.go:91 0x3c50 b810000000 MOVL $0x10, AX"))
+	if movImm != "MOVL $0x10, AX" {
+		t.Fatalf("non-branch immediate must remain unchanged, got %q", movImm)
+	}
+}

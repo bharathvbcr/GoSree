@@ -404,3 +404,68 @@ func main() {
 		t.Errorf("gate breached: object file %s was created despite SAFE001 violation with symlink stdlib evasion!", outObj)
 	}
 }
+
+// TestGateHaltOnExcludedBuildTagFiles verifies that gosree-gate halts compilation with exit
+// status 3 before object emission when sibling build-excluded files in the package directory
+// contain unannotated SAFE001 violations (via both gosree binary and in-process fallback).
+func TestGateHaltOnExcludedBuildTagFiles(t *testing.T) {
+	compileTool := getGoCompileTool(t)
+	tmpDir := t.TempDir()
+
+	files := map[string]string{
+		"go.mod": "module example.com/gateexcluded\n\ngo 1.24\n",
+		"visible.go": `package main
+
+func main() {}
+`,
+		"hidden_ignore.go": `//go:build ignore
+
+package main
+
+import "unsafe"
+
+func badIgnore(p *int) *float64 { return (*float64)(unsafe.Pointer(p)) }
+`,
+		"hidden_windows.go": `package main
+
+import "unsafe"
+
+func badWindows(p *int) *float64 { return (*float64)(unsafe.Pointer(p)) }
+`,
+		"hidden_tag.go": `//go:build gosree_off
+
+package main
+
+import "unsafe"
+
+func badTag(p *int) *float64 { return (*float64)(unsafe.Pointer(p)) }
+`,
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(tmpDir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	visibleFile := filepath.Join(tmpDir, "visible.go")
+	outObj := filepath.Join(tmpDir, "_pkg_.a")
+
+	_, stderr, code := runGate(t, nil, tmpDir, compileTool, "-p", "main", "-complete", "-pack", "-o", outObj, visibleFile)
+	if code != 3 {
+		t.Fatalf("expected exit code 3 on excluded build-tag violations, got %d\nstderr: %s", code, stderr)
+	}
+	for _, want := range []string{"hidden_ignore.go", "hidden_windows.go", "hidden_tag.go", "SAFE001"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("expected %q in stderr, got:\n%s", want, stderr)
+		}
+	}
+	if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+		t.Errorf("expected object file %s to NOT be created when excluded files fail SAFE001", outObj)
+	}
+
+	// Also verify in-process fallback (runInProcessAnalysis) catches excluded sibling files.
+	if err := runInProcessAnalysis([]string{visibleFile}); err == nil {
+		t.Errorf("expected runInProcessAnalysis to fail on excluded sibling files with SAFE001 violations")
+	}
+}
+

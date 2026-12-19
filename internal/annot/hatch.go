@@ -121,3 +121,38 @@ func docOf(n ast.Node) *ast.CommentGroup {
 	}
 	return nil
 }
+
+// UnsafeMatcherFromAST parses //gosree:unsafe <reason> directives in a single parsed AST
+// (without requiring type information) and returns a predicate reporting whether a token.Pos
+// lies inside any valid //gosree:unsafe scope.
+func UnsafeMatcherFromAST(fset *token.FileSet, file *ast.File) func(token.Pos) bool {
+	if fset == nil || file == nil {
+		return func(token.Pos) bool { return false }
+	}
+	var hatches []*hatch
+	starts, ends, _ := lineStarts(fset, file)
+	for _, cg := range file.Comments {
+		for _, c := range cg.List {
+			_, verb, args, ok := parseDirective(c.Text)
+			if !ok || verb != "unsafe" || args == "" || !visibleReason(args) {
+				continue
+			}
+			target, inline := attach(fset, cg, c, starts, ends)
+			if target == nil {
+				continue
+			}
+			if h, ok := newHatch(fset, target, cg, c, inline); ok {
+				hatches = append(hatches, h)
+			}
+		}
+	}
+	return func(pos token.Pos) bool {
+		for _, h := range hatches {
+			if h.covers(pos) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
