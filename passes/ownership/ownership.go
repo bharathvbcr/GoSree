@@ -79,7 +79,7 @@ var Analyzer = &analysis.Analyzer{
 	Doc:       "check moves of memory between goroutines, package-variable mutation, //gosree:imm types, handler writes, and borrow escapes (SAFE002-SAFE006, SAFE008, SAFE009, CAP003)",
 	Run:       run,
 	Requires:  []*analysis.Analyzer{annot.Analyzer, buildssa.Analyzer},
-	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact)},
+	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(AutoSyncFact)},
 	// Stats is returned so harnesses can count escape hatches without parsing output.
 	ResultType: reflect.TypeFor[*Stats](),
 }
@@ -109,10 +109,12 @@ type Stats struct {
 	// counts toward the hatch ratio or the override budget.
 	Guarded int `json:"guarded_directives"`
 	Holds   int `json:"holds_directives"`
-	// Imm counts the //gosree:imm types of the package that satisfy the imm rules, and Iso the parameters
-	// named by //gosree:iso. Both are checked claims too.
-	Imm int `json:"imm_types"`
-	Iso int `json:"iso_params"`
+	// Imm counts the //gosree:imm types of the package that satisfy the imm rules, AutoSync the
+	// //gosree:autosync types that pass verification, and Iso the parameters named by //gosree:iso.
+	// All are checked claims too.
+	Imm      int `json:"imm_types"`
+	AutoSync int `json:"autosync_types"`
+	Iso      int `json:"iso_params"`
 }
 
 // observeRelease, when set (by tests only), receives the metrics of each package's release
@@ -128,12 +130,13 @@ type releaseMetrics struct {
 }
 
 type state struct {
-	pass *analysis.Pass
-	ix   *annot.Index
-	ssa  *buildssa.SSA
-	cls  *kinds.Classifier
-	imm  map[*types.TypeName]bool
-	sums map[*ssa.Function]*summary
+	pass     *analysis.Pass
+	ix       *annot.Index
+	ssa      *buildssa.SSA
+	cls      *kinds.Classifier
+	imm      map[*types.TypeName]bool
+	autoSync map[*types.TypeName]bool
+	sums     map[*ssa.Function]*summary
 	// sumFor is the function whose summary is being worked out, and sumReaders the functions
 	// that read each summary while theirs was (summaryRead). A summary that changes sends its
 	// readers round again (computeSummaries).
@@ -237,6 +240,15 @@ func run(pass *analysis.Pass) (any, error) {
 	st.cls = st.newClassifier()
 
 	fns := sourceFuncs(st.ssa)
+	st.validateAutoSync(fns)
+	if len(st.autoSync) > 0 {
+		for _, ok := range st.autoSync {
+			if ok {
+				st.stats.AutoSync++
+			}
+		}
+		st.cls = st.newClassifier()
+	}
 	st.localGuards = st.guardedCells(fns)
 	st.contracts = st.buildContractIndex(fns)
 	st.computeSummaries(fns)
@@ -258,13 +270,35 @@ func run(pass *analysis.Pass) (any, error) {
 }
 
 func (st *state) newClassifier() *kinds.Classifier {
-	return kinds.NewClassifier(func(tn *types.TypeName) bool {
-		if tn.Pkg() == st.pass.Pkg {
-			return st.imm[tn]
-		}
-		var f ImmFact
-		return st.pass.ImportObjectFact(tn, &f) && f.Imm
-	})
+	return kinds.NewClassifierWithAutoSync(
+		func(tn *types.TypeName) bool {
+			if tn.Pkg() == st.pass.Pkg {
+				return st.imm[tn]
+			}
+			var f ImmFact
+			return st.pass.ImportObjectFact(tn, &f) && f.Imm
+		},
+		func(tn *types.TypeName) bool {
+			if tn.Pkg() == st.pass.Pkg {
+				return st.autoSync[tn]
+			}
+			var f AutoSyncFact
+			return st.pass.ImportObjectFact(tn, &f) && f.AutoSync
+		},
+	)
+}
+
+func (st *state) isAutoSyncNamed(t types.Type) bool {
+	n, ok := types.Unalias(t).(*types.Named)
+	if !ok {
+		return false
+	}
+	tn := n.Origin().Obj()
+	if tn.Pkg() == st.pass.Pkg {
+		return st.autoSync[tn]
+	}
+	var f AutoSyncFact
+	return st.pass.ImportObjectFact(tn, &f) && f.AutoSync
 }
 
 func sourceFuncs(ssaRes *buildssa.SSA) []*ssa.Function {
@@ -358,6 +392,11 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 	for tn, ok := range st.imm {
 		if ok && tn.Exported() {
 			st.pass.ExportObjectFact(tn, &ImmFact{Imm: true})
+		}
+	}
+	for tn, ok := range st.autoSync {
+		if ok && tn.Exported() {
+			st.pass.ExportObjectFact(tn, &AutoSyncFact{AutoSync: true})
 		}
 	}
 }

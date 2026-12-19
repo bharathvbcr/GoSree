@@ -166,6 +166,29 @@ func applyHolds(pass *analysis.Pass, ix *Index, target ast.Node, args string, ma
 	ix.Holds[fn] = append(ix.Holds[fn], mu)
 }
 
+// applyAutoSync records `//gosree:autosync` on a type declaration. The ownership pass verifies
+// field-projected lock discipline and interior non-escape for each candidate type.
+func applyAutoSync(pass *analysis.Pass, ix *Index, target ast.Node, args string, malformed func(string, ...any)) {
+	ts := typeSpec(target)
+	if ts == nil {
+		malformed("//gosree:autosync must be in a type declaration's doc comment")
+		return
+	}
+	if args != "" {
+		malformed("//gosree:autosync takes no arguments")
+		return
+	}
+	tn, ok := pass.TypesInfo.Defs[ts.Name].(*types.TypeName)
+	if !ok {
+		return
+	}
+	if _, dup := ix.AutoSyncTypes[tn]; dup {
+		malformed("//gosree:autosync repeats the autosync already on %s", tn.Name())
+		return
+	}
+	ix.AutoSyncTypes[tn] = ts.Pos()
+}
+
 func isIdent(s string) bool { return s != "" && token.IsIdentifier(s) }
 
 // declaredNames returns the names a variable declaration introduces: a var spec, or a := statement.
@@ -253,6 +276,11 @@ func isSyncMutex(t types.Type) bool {
 		return false
 	}
 	return n.Obj().Name() == "Mutex" || n.Obj().Name() == "RWMutex"
+}
+
+// IsSyncMutex reports whether t is sync.Mutex or sync.RWMutex held by value.
+func IsSyncMutex(t types.Type) bool {
+	return isSyncMutex(t)
 }
 
 // IsRWMutex reports whether mu is a sync.RWMutex, whose RLock allows reads.

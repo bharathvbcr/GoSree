@@ -76,12 +76,20 @@ func init() {
 type Classifier struct {
 	// IsImm reports whether a named type is a verified //gosree:imm type.
 	IsImm func(*types.TypeName) bool
-	memo  map[types.Type]bool
+	// IsAutoSync reports whether a named type is a verified //gosree:autosync type.
+	IsAutoSync func(*types.TypeName) bool
+	memo       map[types.Type]bool
 }
 
 // NewClassifier returns a Classifier that consults isImm for //gosree:imm types.
 func NewClassifier(isImm func(*types.TypeName) bool) *Classifier {
 	return &Classifier{IsImm: isImm, memo: map[types.Type]bool{}}
+}
+
+// NewClassifierWithAutoSync returns a Classifier that consults isImm for //gosree:imm types
+// and isAutoSync for verified //gosree:autosync types.
+func NewClassifierWithAutoSync(isImm, isAutoSync func(*types.TypeName) bool) *Classifier {
+	return &Classifier{IsImm: isImm, IsAutoSync: isAutoSync, memo: map[types.Type]bool{}}
 }
 
 // QualifiedName returns "pkgpath.Name" for a named type, or "" for other types.
@@ -129,7 +137,7 @@ func (c *Classifier) shareable(t types.Type) bool {
 		if pointerOverride[QualifiedName(elem)] {
 			return true
 		}
-		return c.imm(elem)
+		return c.imm(elem) || c.autoSync(elem)
 	case *types.Chan:
 		return true
 	case *types.Struct:
@@ -157,4 +165,9 @@ func (c *Classifier) shareable(t types.Type) bool {
 func (c *Classifier) imm(t types.Type) bool {
 	n, ok := types.Unalias(t).(*types.Named)
 	return ok && c.IsImm != nil && c.IsImm(n.Origin().Obj())
+}
+
+func (c *Classifier) autoSync(t types.Type) bool {
+	n, ok := types.Unalias(t).(*types.Named)
+	return ok && c.IsAutoSync != nil && c.IsAutoSync(n.Origin().Obj())
 }

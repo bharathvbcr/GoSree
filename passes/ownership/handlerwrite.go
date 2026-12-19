@@ -136,13 +136,14 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				return
 			}
 			if w, ok := writeOf(ins); ok {
-				if _, guarded := st.slotOf(w.addr); guarded {
-					return // SAFE009 checks guarded memory at every access
+				if _, guarded := st.slotOf(w.addr); guarded || st.isAutoSyncAccess(w.addr) {
+					return // SAFE009 checks guarded and autosync memory at every access
 				}
 				if root, ok := walk.root(w.addr, r); ok && once(at(ins)) {
+					hint := st.autoSyncHint(root.Type())
 					st.report(at(ins), HandlerWrite, fmt.Sprintf(
-						"%s is written here by a handler registered with %s%s, which shares it with every concurrent request",
-						r[root], sp.via, st.at(regPos)))
+						"%s is written here by a handler registered with %s%s, which shares it with every concurrent request%s",
+						r[root], sp.via, st.at(regPos), hint))
 				}
 				return
 			}
@@ -161,13 +162,14 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 			}
 			if cc.IsInvoke() {
 				for _, v := range append([]ssa.Value{cc.Value}, cc.Args...) {
-					if _, guarded := st.slotOf(v); guarded {
+					if _, guarded := st.slotOf(v); guarded || st.isAutoSyncAccess(v) {
 						continue
 					}
 					if root, ok := walk.root(v, r); ok && !st.cls.Shareable(v.Type()) && once(at(ins)) {
+						hint := st.autoSyncHint(root.Type())
 						st.report(at(ins), HandlerWrite, fmt.Sprintf(
-							"%s is passed to interface method %s, which may write it, by a handler registered with %s%s, which shares it with every concurrent request",
-							r[root], cc.Method.Name(), sp.via, st.at(regPos)))
+							"%s is passed to interface method %s, which may write it, by a handler registered with %s%s, which shares it with every concurrent request%s",
+							r[root], cc.Method.Name(), sp.via, st.at(regPos), hint))
 						return
 					}
 				}
@@ -202,13 +204,14 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 			if len(rest) > 0 {
 				handed := append(append([]ssa.Value(nil), cc.Args...), rest...)
 				for _, v := range handed {
-					if _, guarded := st.slotOf(v); guarded {
+					if _, guarded := st.slotOf(v); guarded || st.isAutoSyncAccess(v) {
 						continue
 					}
 					if root, ok := walk.root(v, r); ok && !st.cls.Shareable(v.Type()) && once(at(ins)) {
+						hint := st.autoSyncHint(root.Type())
 						st.report(at(ins), HandlerWrite, fmt.Sprintf(
-							"%s is passed to a dynamic function call, which may write it, by a handler registered with %s%s, which shares it with every concurrent request",
-							r[root], sp.via, st.at(regPos)))
+							"%s is passed to a dynamic function call, which may write it, by a handler registered with %s%s, which shares it with every concurrent request%s",
+							r[root], sp.via, st.at(regPos), hint))
 						return
 					}
 				}
@@ -295,12 +298,13 @@ func (st *state) checkCalleeWrites(pos token.Pos, cc *ssa.CallCommon, callee *ss
 	sum := st.summary(callee)
 	for i, a := range cc.Args {
 		root, ok := walk.root(a, r)
-		if !ok || !sum.writes(i) || st.cls.Shareable(a.Type()) || !once(pos) {
+		if !ok || !sum.writes(i) || st.cls.Shareable(a.Type()) || st.isAutoSyncAccess(a) || !once(pos) {
 			continue
 		}
+		hint := st.autoSyncHint(root.Type())
 		st.report(pos, HandlerWrite, fmt.Sprintf(
-			"%s is passed to %s, which may write it%s, by a handler registered with %s%s, which shares it with every concurrent request",
-			r[root], calleeName(callee), sum.unavailable(), sp.via, st.at(regPos)))
+			"%s is passed to %s, which may write it%s, by a handler registered with %s%s, which shares it with every concurrent request%s",
+			r[root], calleeName(callee), sum.unavailable(), sp.via, st.at(regPos), hint))
 		return
 	}
 }

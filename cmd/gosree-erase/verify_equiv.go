@@ -1384,6 +1384,39 @@ var (
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
 )
 
+func isPCRelTargetMnemonic(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "JMP" || mnemonic == "B" || mnemonic == "BL" ||
+		mnemonic == "CBZ" || mnemonic == "CBNZ" || mnemonic == "TBZ" || mnemonic == "TBNZ" {
+		return true
+	}
+	return strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "B.") || strings.HasPrefix(mnemonic, "LOOP")
+}
+
+func normalizePCRelTargets(fields []string, instPC uint64) {
+	if len(fields) < 5 || !isPCRelTargetMnemonic(fields[3]) {
+		return
+	}
+	for i := 4; i < len(fields); i++ {
+		tok := fields[i]
+		if strings.HasPrefix(tok, "[") {
+			break // relocation metadata starts here
+		}
+		trimmed := strings.TrimSuffix(tok, ",")
+		if !strings.HasPrefix(trimmed, "0x") {
+			continue
+		}
+		target, err := strconv.ParseUint(trimmed[2:], 16, 64)
+		if err != nil {
+			continue
+		}
+		rel := fmt.Sprintf("PC%+d", int64(target)-int64(instPC))
+		if strings.HasSuffix(tok, ",") {
+			rel += ","
+		}
+		fields[i] = rel
+	}
+}
+
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
 	cmd.Env = append(os.Environ(), "GOWORK=off")
@@ -1428,6 +1461,9 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
+		}
+		if instPC, err := strconv.ParseUint(fields[1][2:], 16, 64); err == nil {
+			normalizePCRelTargets(fields, instPC)
 		}
 		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
