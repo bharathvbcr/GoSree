@@ -805,7 +805,11 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 					switch e.kind {
 					case evWrite:
 					case evTransfer:
-						hasTransfer = true
+						if e.byContract != 0 {
+							hasDisqualifier = true
+						} else {
+							hasTransfer = true
+						}
 					case evForeign:
 						if e.param != i {
 							hasDisqualifier = true

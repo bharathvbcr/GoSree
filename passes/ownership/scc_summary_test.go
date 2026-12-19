@@ -10,6 +10,7 @@ import (
 	"go/types"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -405,13 +406,23 @@ func TestSummaryScalingLinearPerSCC(t *testing.T) {
 		return time.Since(start)
 	}
 
+	medianTime := func(n int) time.Duration {
+		const samples = 5
+		durs := make([]time.Duration, samples)
+		for i := range samples {
+			durs[i] = buildAndTime(n)
+		}
+		slices.Sort(durs)
+		return durs[samples/2]
+	}
+
 	// Warm up
 	_ = buildAndTime(50)
-	t1 := buildAndTime(150)
-	t2 := buildAndTime(600)
+	t1 := medianTime(150)
+	t2 := medianTime(600)
 	ratio := float64(t2) / float64(max(t1, time.Microsecond))
 	exp := math.Log(ratio) / math.Log(4.0)
-	t.Logf("computeSummaries scaling: N=150 took %v, N=600 took %v (4x ratio=%.2f, exp=%.2f)", t1, t2, ratio, exp)
+	t.Logf("computeSummaries scaling: N=150 median=%v, N=600 median=%v (4x ratio=%.2f, exp=%.2f)", t1, t2, ratio, exp)
 	// Allow slight scheduling jitter in CI while catching any O(N^2) blowup (exp ~ 2.0).
 	if exp > 1.5 {
 		t.Fatalf("computeSummaries scaling exponent %.2f exceeds linear bound (t1=%v, t2=%v)", exp, t1, t2)

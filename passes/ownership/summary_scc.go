@@ -1008,6 +1008,20 @@ func computeInferredIsoEligible(fns []*ssa.Function, inPkg map[*ssa.Function]boo
 		}
 		for _, b := range fn.Blocks {
 			for _, ins := range b.Instrs {
+				if mi, ok := ins.(*ssa.MakeInterface); ok && fn.Prog != nil {
+					ms := fn.Prog.MethodSets.MethodSet(mi.X.Type())
+					for k := range ms.Len() {
+						if mv := fn.Prog.MethodValue(ms.At(k)); mv != nil {
+							if m := methodBehind(mv); m != nil {
+								mv = m
+							}
+							if o := mv.Origin(); o != nil {
+								mv = o
+							}
+							disqualified[mv] = true
+						}
+					}
+				}
 				if ci, ok := ins.(ssa.CallInstruction); ok && !ci.Common().IsInvoke() {
 					if target := ci.Common().StaticCallee(); target != nil {
 						if o := target.Origin(); o != nil {
