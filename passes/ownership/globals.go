@@ -32,7 +32,14 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 			if w, ok := writeOf(ins); ok {
 				addr := w.addr
 				g, ok := st.globalRoot(addr)
-				if !ok || g.Pkg != st.ssa.Pkg {
+				if !ok {
+					return
+				}
+				if g.Pkg != st.ssa.Pkg {
+					if st.isFrozenGlobal(g) && !w.grows {
+						st.report(posOf(ins, ins), GlobalUse, fmt.Sprintf(
+							"write to //gosree:frozen package variable %s.%s", g.Pkg.Pkg.Name(), g.Name()))
+					}
 					return
 				}
 				mutated[g] = true
@@ -425,6 +432,62 @@ func (st *state) isInitOnlyImmutableGlobal(g *ssa.Global) bool {
 	}
 	// Asked last: it is the one question here that costs.
 	return !st.globalEscapes(g)
+}
+
+// validateFrozenGlobals checks package variables annotated //gosree:frozen. A package variable
+// qualifies only when collectGlobalMutations found no writes outside package initialisation and
+// no mutable escape. Violations are reported as SAFE006 and the variable is not marked frozen.
+func (st *state) validateFrozenGlobals() {
+	if len(st.ix.FrozenVars) == 0 || st.ssa == nil || st.ssa.Pkg == nil {
+		return
+	}
+	var globals []*ssa.Global
+	for _, mem := range st.ssa.Pkg.Members {
+		g, ok := mem.(*ssa.Global)
+		if !ok {
+			continue
+		}
+		v, ok := g.Object().(*types.Var)
+		if !ok || !st.ix.IsFrozenVar(v) {
+			continue
+		}
+		globals = append(globals, g)
+	}
+	if len(globals) == 0 {
+		return
+	}
+	sort.Slice(globals, func(i, j int) bool { return st.comparePos(globals[i].Pos(), globals[j].Pos()) < 0 })
+	if st.frozenGlobals == nil {
+		st.frozenGlobals = map[*ssa.Global]bool{}
+	}
+	for _, g := range globals {
+		if len(st.globalWrites[g]) > 0 {
+			// checkGlobals reports SAFE006 with all write positions.
+			continue
+		}
+		if st.mutatedGlobals[g] || st.globalEscapes(g) {
+			st.report(g.Pos(), GlobalUse, fmt.Sprintf(
+				"//gosree:frozen package variable %s escapes mutably and cannot be frozen", g.Name()))
+			continue
+		}
+		st.frozenGlobals[g] = true
+	}
+}
+
+// isFrozenGlobal reports whether g is a verified //gosree:frozen package variable (in this package
+// or imported via FrozenFact from another package).
+func (st *state) isFrozenGlobal(g *ssa.Global) bool {
+	if g == nil {
+		return false
+	}
+	if st.ssa != nil && g.Pkg == st.ssa.Pkg {
+		return st.frozenGlobals[g]
+	}
+	if obj, ok := g.Object().(*types.Var); ok && obj != nil {
+		var f FrozenFact
+		return st.pass.ImportObjectFact(obj.Origin(), &f) && f.Frozen
+	}
+	return false
 }
 
 // directInitOnlyGlobal reports whether v is a direct read/projection of an init-only immutable

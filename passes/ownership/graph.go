@@ -183,6 +183,10 @@ func (g *graph) val(v ssa.Value) *node {
 	switch v := v.(type) {
 	case *ssa.Const, *ssa.Function, *ssa.Builtin:
 	case *ssa.Global:
+		if g.st.isFrozenGlobal(v) {
+			g.nodes[v] = nil
+			return nil
+		}
 		n = g.newNode()
 		d := "package variable " + v.Name()
 		n.events = append(n.events,
@@ -190,6 +194,14 @@ func (g *graph) val(v ssa.Value) *node {
 			event{kind: evEscape, pos: v.Pos(), desc: "stored in " + d, param: -1, free: -1, global: v})
 	case *ssa.Alloc:
 		if !g.st.cls.Shareable(v.Type()) {
+			n = g.newNode()
+		}
+	case *ssa.Call:
+		if !g.st.isFrozenCallResult(v) && !g.st.cls.Shareable(v.Type()) {
+			n = g.newNode()
+		}
+	case *ssa.Extract:
+		if !g.st.isFrozenExtractResult(v) && !g.st.cls.Shareable(v.Type()) {
 			n = g.newNode()
 		}
 	case *ssa.MakeInterface:

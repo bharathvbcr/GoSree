@@ -55,6 +55,9 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 	if n == nil {
 		return
 	}
+	if st.isFrozenLocalTransfer(g, t, n) {
+		return
+	}
 	reg := g.region(n)
 	reachMask := reachableBlocksForTransfer(t)
 	after := reachableAfterTransferWithMask(g, t, reachMask)
