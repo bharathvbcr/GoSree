@@ -109,6 +109,14 @@ jobs:
           test -f rust/target/release/libgusset.a
           test -f rust/target/gusset/libgusset.a
 
+      - name: Doc drift check
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          go test ./tests/stress -short -count=1 -run '^TestDocDrift$' -v
+
       - name: Go vet and full test suite
         shell: bash
         env:
