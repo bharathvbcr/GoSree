@@ -404,3 +404,78 @@ func main() {
 		t.Errorf("gate breached: object file %s was created despite SAFE001 violation with symlink stdlib evasion!", outObj)
 	}
 }
+
+// TestGateStaleHatchHalt verifies that gosree-gate halts compilation and emits SAFE007
+// for stale hatches both when delegating to GOSREE_BIN and when running in-process.
+func TestGateStaleHatchHalt(t *testing.T) {
+	compileTool := getGoCompileTool(t)
+	gateBin, gosreeBin := getGateAndGosreeBins(t)
+
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module example.com/gatestale\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	staleFile := filepath.Join(tmpDir, "stale.go")
+	staleCode := `package gatestale
+
+func Stale() int {
+	//gosree:unsafe nothing here needs it
+	return 42
+}
+`
+	if err := os.WriteFile(staleFile, []byte(staleCode), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Subprocess mode via GOSREE_BIN.
+	outObj1 := filepath.Join(tmpDir, "_pkg1_.a")
+	_, stderr1, code1 := runGate(t, nil, tmpDir, compileTool, "-o", outObj1, "-p", "gatestale", staleFile)
+	if code1 != 3 {
+		t.Fatalf("subprocess mode: expected exit code 3, got %d\nstderr: %s", code1, stderr1)
+	}
+	if !strings.Contains(stderr1, "SAFE007") {
+		t.Errorf("subprocess mode: expected SAFE007 on stderr, got:\n%s", stderr1)
+	}
+	if _, err := os.Stat(outObj1); !os.IsNotExist(err) {
+		t.Errorf("subprocess mode: object file %s was created despite SAFE007!", outObj1)
+	}
+
+	// 2. In-process fallback mode (move gate binary into an isolated dir without gosree next to it,
+	//    and clear GOSREE_BIN and PATH's gosree lookup).
+	isoDir := t.TempDir()
+	isoGate := filepath.Join(isoDir, "gosree-gate")
+	gateBytes, err := os.ReadFile(gateBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(isoGate, gateBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = gosreeBin
+
+	outObj2 := filepath.Join(tmpDir, "_pkg2_.a")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, isoGate, compileTool, "-o", outObj2, "-p", "gatestale", staleFile)
+	cmd.Dir = tmpDir
+	var env []string
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(e, "GOSREE_BIN=") {
+			env = append(env, e)
+		}
+	}
+	cmd.Env = env
+	var stderr2 bytes.Buffer
+	cmd.Stderr = &stderr2
+	err = cmd.Run()
+	ee, ok := err.(*exec.ExitError)
+	if !ok || ee.ExitCode() != 3 {
+		t.Fatalf("in-process mode: expected exit code 3, got err=%v\nstderr: %s", err, stderr2.String())
+	}
+	if !strings.Contains(stderr2.String(), "SAFE007") {
+		t.Errorf("in-process mode: expected SAFE007 on stderr, got:\n%s", stderr2.String())
+	}
+	if _, err := os.Stat(outObj2); !os.IsNotExist(err) {
+		t.Errorf("in-process mode: object file %s was created despite SAFE007!", outObj2)
+	}
+}

@@ -26,19 +26,18 @@ func (st *state) checkTransfers(g *graph) {
 	}
 	for _, t := range g.transfers {
 		st.stats.Transfers++
-		// A //gosree:unsafe on the transfer covers everything the transfer causes, including uses
-		// after it that lie outside the scope.
-		muted := st.ix.Suppressed(t.pos)
+		// A //gosree:unsafe on the transfer covers findings of matching rules that the transfer
+		// causes, including uses after it that lie outside the scope. reportRelated checks
+		// st.ix.Mute(st.transferAt, cat) for each finding.
 		before, raised := st.mutedFindings, st.findings
-		st.muted, st.transferAt = muted, t.pos
+		st.muted, st.transferAt = true, t.pos
 		st.checkTransfer(g, t)
 		st.muted, st.transferAt = false, token.NoPos
 		if st.findings > raised {
 			st.stats.FlaggedTransfers++
 		}
-		if muted && st.mutedFindings > before {
+		if st.mutedFindings > before {
 			st.stats.SuppressedTransfers++
-			st.ix.Mute(t.pos)
 		}
 	}
 }

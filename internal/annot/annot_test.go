@@ -1,6 +1,8 @@
 package annot_test
 
 import (
+	"go/ast"
+	"go/token"
 	"os"
 	"testing"
 
@@ -129,7 +131,7 @@ func TestHatchSpans(t *testing.T) {
 					off++
 				}
 				pos := tf.Pos(off)
-				if got := ix.Suppressed(pos); got != want {
+				if got := ix.Suppressed(pos, "SAFE001"); got != want {
 					t.Errorf("%s: Suppressed = %v, want %v", pass.Fset.Position(pos), got, want)
 				}
 				checked++
@@ -165,4 +167,53 @@ func TestBorrowDirectives(t *testing.T) {
 	if got := ix.UnsafeScopes(); got != 1 {
 		t.Errorf("UnsafeScopes: got %d, want 1", got)
 	}
+}
+
+func TestRuleScopedHatches(t *testing.T) {
+	results := analysistest.Run(t, analysistest.TestData(), annot.Analyzer, "scoped")
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
+	}
+	pass := results[0].Pass
+	ix := results[0].Result.(*annot.Index)
+	// single(1) + multi(1) + legacyParenReason(1) + nonOverlapping(2) + overlapping(1) + overlappingWildcard(1) = 7
+	// All malformed hatches must have zero effect on Index.
+	if got := ix.UnsafeScopes(); got != 7 {
+		t.Errorf("UnsafeScopes: got %d, want 7", got)
+	}
+	// Verify rule matching and suffixed category normalization on the statement in single(), multi(),
+	// legacyParenReason(), and nonOverlapping().
+	stmtPos := map[string]int{}
+	for _, f := range pass.Files {
+		for _, decl := range f.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Body == nil || len(fd.Body.List) == 0 {
+				continue
+			}
+			stmtPos[fd.Name.Name] = int(fd.Body.List[0].Pos())
+		}
+	}
+	check := func(fn, rule string, want bool) {
+		t.Helper()
+		pos := token.Pos(stmtPos[fn])
+		if got := ix.Suppressed(pos, rule); got != want {
+			t.Errorf("%s: Suppressed(%s) = %v, want %v", fn, rule, got, want)
+		}
+	}
+	check("single", "SAFE001", true)
+	check("single", "SAFE003", false)
+	check("single", "BORROW002", false)
+
+	check("multi", "SAFE001", true)
+	check("multi", "SAFE003", true)
+	check("multi", "SAFE003-forkjoin", true)
+	check("multi", "SAFE002-incomplete", false)
+
+	check("legacyParenReason", "SAFE001", true)
+	check("legacyParenReason", "BORROW002", true)
+
+	check("nonOverlapping", "SAFE001", true)
+	check("nonOverlapping", "SAFE003", true)
+	check("nonOverlapping", "SAFE003-forkjoin", true)
+	check("nonOverlapping", "BORROW002", false)
 }

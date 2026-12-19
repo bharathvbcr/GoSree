@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-var testAnalyzers = []string{"safeannot", "safeunsafe", "safeownership", "borrow", "safeerr"}
+var testAnalyzers = []string{"safeannot", "safeunsafe", "safeownership", "borrow", "safeerr", "safestale"}
 
 func TestParseCommandLine(t *testing.T) {
 	for _, c := range []struct {
@@ -25,7 +25,7 @@ func TestParseCommandLine(t *testing.T) {
 		{name: "tests off", args: []string{"-test=false", "./..."}, want: []string{"-test=false", "./..."}, warnWith: []string{"-test=false"}},
 		{name: "one pass off", args: []string{"-safeunsafe=false", "./..."}, want: []string{"-safeunsafe=false", "./..."}, warnWith: []string{"-safeunsafe (SAFE001"}},
 		{name: "one pass named", args: []string{"-borrow", "./..."}, want: []string{"-borrow", "./..."}, warnWith: []string{"-safeannot"}},
-		{name: "pass on", args: []string{"-borrow=true", "-safeannot=true", "-safeunsafe=true", "-safeownership=true", "-safeerr=true", "./..."}, want: []string{"-borrow=true", "-safeannot=true", "-safeunsafe=true", "-safeownership=true", "-safeerr=true", "./..."}},
+		{name: "pass on", args: []string{"-borrow=true", "-safeannot=true", "-safeunsafe=true", "-safeownership=true", "-safeerr=true", "-safestale=true", "./..."}, want: []string{"-borrow=true", "-safeannot=true", "-safeunsafe=true", "-safeownership=true", "-safeerr=true", "-safestale=true", "./..."}},
 		{name: "fix off", args: []string{"-fix=false", "./..."}, want: []string{"-fix=false", "./..."}},
 		{name: "flags after the pattern are packages", args: []string{"./...", "-fix"}, want: []string{"./...", "-fix"}},
 		{name: "version", args: []string{"-V=full"}, want: []string{"-V=full"}},

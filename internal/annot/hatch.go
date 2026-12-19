@@ -3,7 +3,24 @@ package annot
 import (
 	"go/ast"
 	"go/token"
+	"strings"
 )
+
+// knownRules is the set of diagnostic rule codes accepted in //gosree:unsafe(RULE,...).
+var knownRules = map[string]bool{
+	"SAFE001": true, "SAFE002": true, "SAFE003": true,
+	"SAFE004": true, "SAFE005": true, "SAFE006": true,
+	"SAFE007": true, "SAFE008": true, "SAFE009": true,
+	"BORROW001": true, "BORROW002": true, "BORROW003": true, "BORROW004": true,
+	"CAP003": true,
+	"ERR001": true, "ERR002": true, "ERR003": true, "ERR004": true, "ERR005": true,
+}
+
+// normalizeRule strips any "-suffix" from a diagnostic category (e.g. "SAFE003-forkjoin" -> "SAFE003").
+func normalizeRule(rule string) string {
+	base, _, _ := strings.Cut(rule, "-")
+	return base
+}
 
 // A hatch is one //gosree:unsafe scope. It covers the positions in [start, end) that are in none of
 // its holes. Which code that is follows one rule a reader can apply by eye:
@@ -12,18 +29,24 @@ import (
 // doc comment, it covers that whole statement or declaration (doc comment included); written on the
 // same line as code, it covers that line's statement except the bodies of blocks in it that span
 // several lines.
+//
+// When rules is non-empty, the hatch only suppresses the listed base rule codes; when rules is empty,
+// it is a transitional wildcard suppressing all rules.
 type hatch struct {
 	start, end token.Pos
 	// holes are disjoint and in source order.
 	holes []span
 	// at and atEnd delimit the directive comment, where a stale hatch is reported.
 	at, atEnd token.Pos
+	// rules lists the scoped rule codes in declaration order; empty means wildcard (all rules).
+	rules   []string
+	ruleSet map[string]bool
 }
 
 // Hatch is a //gosree:unsafe directive: Pos and End delimit its comment.
 type Hatch struct{ Pos, End token.Pos }
 
-func (h *hatch) covers(pos token.Pos) bool {
+func (h *hatch) coversPos(pos token.Pos) bool {
 	if pos < h.start || pos >= h.end {
 		return false
 	}
@@ -35,7 +58,31 @@ func (h *hatch) covers(pos token.Pos) bool {
 	return true
 }
 
+func (h *hatch) covers(pos token.Pos, rule string) bool {
+	if !h.coversPos(pos) {
+		return false
+	}
+	if len(h.ruleSet) == 0 {
+		return true
+	}
+	return h.ruleSet[normalizeRule(rule)]
+}
+
 func (h *hatch) size() token.Pos { return h.end - h.start }
+
+// overlaps reports whether h and o suppress at least one rule in common.
+// A wildcard hatch overlaps with every hatch.
+func (h *hatch) overlaps(o *hatch) bool {
+	if len(h.ruleSet) == 0 || len(o.ruleSet) == 0 {
+		return true
+	}
+	for _, r := range h.rules {
+		if o.ruleSet[r] {
+			return true
+		}
+	}
+	return false
+}
 
 // sameScope reports whether h and o cover exactly the same code.
 func (h *hatch) sameScope(o *hatch) bool {

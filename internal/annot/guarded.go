@@ -23,6 +23,7 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 	}
 	muName := parts[0]
 	var filter map[string]bool
+	var filterOrder []string
 	if len(parts) > 1 {
 		filter = make(map[string]bool, len(parts)-1)
 		for _, p := range parts[1:] {
@@ -30,7 +31,10 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 				malformed("//gosree:guarded_by needs one mutex name")
 				return
 			}
-			filter[p] = true
+			if !filter[p] {
+				filter[p] = true
+				filterOrder = append(filterOrder, p)
+			}
 		}
 	}
 	var guarded []*types.Var
@@ -42,16 +46,28 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 			malformed("//gosree:guarded_by must be on a struct field or a package variable")
 			return
 		}
+		if len(t.Names) == 0 {
+			malformed("//gosree:guarded_by cannot guard an embedded field")
+			return
+		}
+		matched := make(map[string]bool, len(t.Names))
 		for _, id := range t.Names {
 			if filter != nil && !filter[id.Name] {
 				continue
 			}
+			matched[id.Name] = true
 			if v, ok := pass.TypesInfo.Defs[id].(*types.Var); ok {
 				guarded = append(guarded, v)
 			}
 		}
+		for _, name := range filterOrder {
+			if !matched[name] {
+				malformed("//gosree:guarded_by names %q, which is not declared on this field", name)
+				return
+			}
+		}
 		if len(guarded) == 0 {
-			malformed("//gosree:guarded_by cannot guard an embedded field")
+			malformed("//gosree:guarded_by guards no declared field")
 			return
 		}
 		mu = structField(pass, st, muName)
@@ -65,21 +81,33 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 			malformed("//gosree:guarded_by must be on a struct field or a variable declaration")
 			return
 		}
+		matched := make(map[string]bool, len(names))
 		for _, id := range names {
 			if filter != nil && !filter[id.Name] {
 				continue
 			}
+			if id.Name == "_" {
+				continue
+			}
 			v, ok := pass.TypesInfo.Defs[id].(*types.Var)
 			if !ok {
-				if _, blank := pass.TypesInfo.Defs[id]; !blank && id.Name != "_" {
+				if _, blank := pass.TypesInfo.Defs[id]; !blank {
 					malformed("//gosree:guarded_by on a := that redeclares %s; declare guarded variables on their own line", id.Name)
 					return
 				}
 				continue
 			}
+			matched[id.Name] = true
 			guarded = append(guarded, v)
 		}
+		for _, name := range filterOrder {
+			if !matched[name] {
+				malformed("//gosree:guarded_by names %q, which is not declared on this statement", name)
+				return
+			}
+		}
 		if len(guarded) == 0 {
+			malformed("//gosree:guarded_by guards no declared variable")
 			return
 		}
 		if scope := guarded[0].Parent(); scope == pass.Pkg.Scope() {
