@@ -599,9 +599,9 @@ func (st *state) borrowFromValSeen(v ssa.Value, seen map[ssa.Value]bool) (*types
 			return nil, "", ""
 		case *ssa.Call:
 			if callee := x.Call.StaticCallee(); callee != nil {
-				if isCapBorrowHelper(callee) && len(x.Call.Args) > 0 {
+				if bk, ok := capBorrowHelperKind(callee); ok && len(x.Call.Args) > 0 {
 					kStr := `\rob`
-					if strings.Contains(callee.Name(), "Mut") || strings.Contains(callee.Name(), "Mub") {
+					if bk == annot.BorrowMut {
 						kStr = `\mub`
 					}
 					if alloc, ok := x.Call.Args[0].(*ssa.Alloc); ok {

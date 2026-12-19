@@ -1380,8 +1380,9 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)(?:\s|$)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	hexTargetRe     = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
@@ -1396,6 +1397,8 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 	}
 	funcs := make(map[string][]string)
 	var curFn string
+	var curBase uint64
+	var hasBase bool
 	for _, raw := range strings.Split(string(out), "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
@@ -1408,9 +1411,11 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 			}
 			if !strings.HasPrefix(fullSym, symPrefix) {
 				curFn = ""
+				hasBase = false
 				continue
 			}
 			curFn = strings.TrimPrefix(fullSym, symPrefix)
+			hasBase = false
 			if _, exists := funcs[curFn]; !exists {
 				funcs[curFn] = nil
 			}
@@ -1425,11 +1430,41 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
 			continue
 		}
+		if !hasBase {
+			if addr, err := strconv.ParseUint(fields[1], 0, 64); err == nil {
+				curBase = addr
+				hasBase = true
+			}
+		}
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		instrFields := fields[3:]
+		if hasBase && curBase != 0 && len(instrFields) >= 2 {
+			// Go 1.27+ objdump prints archive-relative addresses rather than
+			// zero-based function offsets. Normalize bare hex target operands
+			// (e.g. JBE 0x75da, CALL 0x75e4 [1:5]R_CALL:...) back to
+			// function-relative offsets so identical functions placed at
+			// different offsets in orig vs erased archives compare equal.
+			for i := 1; i < len(instrFields); i++ {
+				tok := instrFields[i]
+				if strings.HasPrefix(tok, "[") {
+					break
+				}
+				trimmed := strings.TrimSuffix(tok, ",")
+				if hexTargetRe.MatchString(trimmed) {
+					if target, err := strconv.ParseUint(trimmed, 0, 64); err == nil && target >= curBase {
+						rel := fmt.Sprintf("0x%x", target-curBase)
+						if strings.HasSuffix(tok, ",") {
+							rel += ","
+						}
+						instrFields[i] = rel
+					}
+				}
+			}
+		}
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(instrFields, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
