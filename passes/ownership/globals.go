@@ -11,19 +11,179 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
+// globalOrigin identifies the package variable (or imported getter returning one) that a value
+// traces back to.
+type globalOrigin struct {
+	global *ssa.Global
+	callee *types.Func
+}
+
+type foreignGlobalWrite struct {
+	pos    token.Pos
+	global *ssa.Global
+	callee *types.Func
+}
+
+func (fw foreignGlobalWrite) label() string {
+	if fw.global != nil {
+		if fw.global.Pkg != nil && fw.global.Pkg.Pkg != nil {
+			return fw.global.Pkg.Pkg.Name() + "." + fw.global.Name()
+		}
+		return fw.global.Name()
+	}
+	if fw.callee != nil {
+		return fw.callee.FullName()
+	}
+	return ""
+}
+
+func (st *state) foreignGlobalFact(g *ssa.Global) GlobalVarFact {
+	if g == nil || g.Pkg == st.ssa.Pkg {
+		return GlobalVarFact{}
+	}
+	gv, ok := g.Object().(*types.Var)
+	if !ok {
+		return GlobalVarFact{}
+	}
+	var f GlobalVarFact
+	st.pass.ImportObjectFact(gv, &f)
+	return f
+}
+
+func (st *state) pkgLeaksMutableGlobals(pkg *types.Package) bool {
+	if pkg == nil || pkg == st.pass.Pkg {
+		return false
+	}
+	var f GlobalPkgFact
+	return st.pass.ImportPackageFact(pkg, &f) && f.LeaksMutableGlobals
+}
+
+func (st *state) hasForeignGuardedGlobal(fns []*ssa.Function) bool {
+	var opBuf [8]*ssa.Value
+	for _, fn := range fns {
+		for _, b := range fn.Blocks {
+			for _, ins := range b.Instrs {
+				for _, op := range ins.Operands(opBuf[:0]) {
+					if op == nil {
+						continue
+					}
+					if g, ok := (*op).(*ssa.Global); ok && g.Pkg != st.ssa.Pkg {
+						if st.foreignGlobalFact(g).Guarded {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// globalResultsOf computes per-result global-origin flags for an exported function so importers can
+// detect writes through returned package variables.
+func (st *state) globalResultsOf(fn *ssa.Function) []bool {
+	if len(fn.Blocks) == 0 || fn.Signature == nil || fn.Signature.Results() == nil {
+		return nil
+	}
+	// Package reflect constructs reflect.Value with internal read-only sentinels (zeroVal)
+	// rather than returning mutable package state.
+	if st.pass.Pkg != nil && st.pass.Pkg.Path() == "reflect" {
+		return nil
+	}
+	nRes := fn.Signature.Results().Len()
+	if nRes == 0 {
+		return nil
+	}
+	var out []bool
+	any := false
+	for _, b := range fn.Blocks {
+		ret, ok := b.Instrs[len(b.Instrs)-1].(*ssa.Return)
+		if !ok {
+			continue
+		}
+		for k, r := range ret.Results {
+			if k >= nRes || r == nil || st.cls.Shareable(r.Type()) {
+				continue
+			}
+			if _, guarded := st.slotOf(r); guarded {
+				continue
+			}
+			w := globalWalk{st: st, seen: map[ssa.Value]bool{}}
+			orig, ok := w.root(r)
+			if !ok {
+				continue
+			}
+			if orig.global != nil {
+				if st.cls.Shareable(orig.global.Type()) {
+					continue
+				}
+				if orig.global.Pkg == st.ssa.Pkg {
+					if st.ix.Suppressed(orig.global.Pos()) {
+						continue
+					}
+					if gv, ok := orig.global.Object().(*types.Var); ok && (st.ix.Guarded[gv] != nil || st.ix.Suppressed(gv.Pos())) {
+						continue
+					}
+				} else {
+					vf := st.foreignGlobalFact(orig.global)
+					if vf.Guarded || vf.Unsafe {
+						continue
+					}
+				}
+			}
+			if out == nil {
+				out = make([]bool, nRes)
+			}
+			out[k] = true
+			any = true
+		}
+	}
+	if !any {
+		return nil
+	}
+	return out
+}
+
 // checkGlobals reports SAFE006 at the declaration of every package variable of this package that is
-// written outside initialisation and is not //gosree:guarded_by. A package variable is accessed in
-// place by whatever goroutine touches it, so a write after initialisation is shared mutable state
-// whatever its type; sync and atomic types are written through method calls, which are not writes
-// here. The writes are attached as related positions, so a reader (or the race-corpus scorer) can
-// see which code makes the variable mutable. A //gosree:unsafe on the declaration accepts it.
+// written outside initialisation and is not //gosree:guarded_by, and at the write site for writes
+// to foreign package variables or values returned by imported getters. A package variable is
+// accessed in place by whatever goroutine touches it, so a write after initialisation is shared
+// mutable state whatever its type; sync and atomic types are written through method calls, which
+// are not writes here. The writes are attached as related positions, so a reader (or the
+// race-corpus scorer) can see which code makes the variable mutable. A //gosree:unsafe on the
+// declaration accepts it.
 //
 // Initialisation is init, package variable initialisers, and init-only helpers: functions every
 // caller of which is initialisation and whose value is never taken.
 func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 	initOnly := st.initFuncs(fns)
 	writes := map[*ssa.Global][]token.Pos{}
+	var foreignWrites []foreignGlobalWrite
 	mutated := map[*ssa.Global]bool{}
+	recordWrite := func(orig globalOrigin, addr ssa.Value, pos token.Pos) {
+		if orig.global != nil && orig.global.Pkg == st.ssa.Pkg {
+			mutated[orig.global] = true
+			if _, guarded := st.slotOf(addr); guarded {
+				return // SAFE009 checks guarded variables and fields at every access
+			}
+			writes[orig.global] = append(writes[orig.global], pos)
+			return
+		}
+		if _, guarded := st.slotOf(addr); guarded {
+			return // SAFE009 checks guarded variables and fields at every access
+		}
+		if orig.global != nil {
+			vf := st.foreignGlobalFact(orig.global)
+			if vf.Guarded || vf.Unsafe {
+				return
+			}
+			foreignWrites = append(foreignWrites, foreignGlobalWrite{pos: pos, global: orig.global})
+			return
+		}
+		if orig.callee != nil {
+			foreignWrites = append(foreignWrites, foreignGlobalWrite{pos: pos, callee: orig.callee})
+		}
+	}
 	for _, fn := range fns {
 		if initOnly[fn] {
 			continue
@@ -31,18 +191,11 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		forEachInstr(fn, func(ins ssa.Instruction) {
 			if w, ok := writeOf(ins); ok {
 				addr := w.addr
-				g, ok := st.globalRoot(addr)
-				if !ok || g.Pkg != st.ssa.Pkg {
+				orig, ok := st.globalRootOrigin(addr)
+				if !ok {
 					return
 				}
-				mutated[g] = true
-				if w.grows {
-					return // append changes a package variable only through the store of its result
-				}
-				if _, guarded := st.slotOf(addr); guarded {
-					return // SAFE009 checks guarded variables and fields at every access
-				}
-				writes[g] = append(writes[g], posOf(ins, ins))
+				recordWrite(orig, addr, posOf(ins, ins))
 				return
 			}
 			c, ok := ins.(ssa.CallInstruction)
@@ -55,9 +208,8 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 			}
 			if cc.IsInvoke() {
 				for _, v := range append([]ssa.Value{cc.Value}, cc.Args...) {
-					if g, ok := st.globalMutArg(v); ok {
-						mutated[g] = true
-						writes[g] = append(writes[g], posOf(ins, ins))
+					if orig, ok := st.globalMutArgOrigin(v); ok {
+						recordWrite(orig, v, posOf(ins, ins))
 					}
 				}
 				return
@@ -72,9 +224,8 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 					if all && !slices.ContainsFunc(targets, func(t calledFunc) bool { return st.summary(t.fn).writes(i) }) {
 						continue
 					}
-					if g, ok := st.globalMutArg(v); ok {
-						mutated[g] = true
-						writes[g] = append(writes[g], posOf(ins, ins))
+					if orig, ok := st.globalMutArgOrigin(v); ok {
+						recordWrite(orig, v, posOf(ins, ins))
 					}
 				}
 				return
@@ -90,9 +241,8 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 				if !sum.writes(i) {
 					continue
 				}
-				if g, ok := st.globalMutArg(a); ok {
-					mutated[g] = true
-					writes[g] = append(writes[g], posOf(ins, ins))
+				if orig, ok := st.globalMutArgOrigin(a); ok {
+					recordWrite(orig, a, posOf(ins, ins))
 				}
 			}
 		})
@@ -101,7 +251,28 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 	// state escapes across an exported boundary (returned from an exported function/method,
 	// stored into an exported package variable or exported function parameter, or sent on a
 	// channel) can be mutated concurrently by external callers and is not init-only immutable.
+	leaksMutable := false
 	if st.ssa.Pkg != nil && (st.ssa.Pkg.Pkg == nil || st.ssa.Pkg.Pkg.Name() != "main") {
+		markEscape := func(orig globalOrigin, exportedBoundary bool) {
+			if orig.global != nil && orig.global.Pkg == st.ssa.Pkg {
+				mutated[orig.global] = true
+				if exportedBoundary {
+					leaksMutable = true
+				}
+			}
+		}
+		for _, mem := range st.ssa.Pkg.Members {
+			g, ok := mem.(*ssa.Global)
+			if !ok || !token.IsExported(g.Name()) || st.cls.Shareable(g.Type()) {
+				continue
+			}
+			gv, ok := g.Object().(*types.Var)
+			if !ok || st.ix.Guarded[gv] != nil || st.ix.Suppressed(g.Pos()) || st.ix.Suppressed(gv.Pos()) {
+				continue
+			}
+			leaksMutable = true
+			break
+		}
 		scanFns := fns
 		if pkgInit := st.ssa.Pkg.Func("init"); pkgInit != nil {
 			scanFns = append(append([]*ssa.Function(nil), fns...), pkgInit)
@@ -115,44 +286,52 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 						return
 					}
 					for _, r := range x.Results {
-						if g, ok := st.globalMutArg(r); ok {
-							mutated[g] = true
+						if orig, ok := st.globalMutArgOrigin(r); ok {
+							markEscape(orig, true)
 						}
 					}
 				case *ssa.Store:
-					g, ok := st.globalMutArg(x.Val)
+					orig, ok := st.globalMutArgOrigin(x.Val)
 					if !ok {
 						return
 					}
 					if dstG, ok := st.globalRoot(x.Addr); ok && dstG.Pkg == st.ssa.Pkg && token.IsExported(dstG.Name()) {
-						mutated[g] = true
+						markEscape(orig, true)
 						return
 					}
 					if exportedFn && rootsAtParam(x.Addr, fn) {
-						mutated[g] = true
+						markEscape(orig, true)
 					}
 				case *ssa.MapUpdate:
-					g, ok := st.globalMutArg(x.Value)
+					orig, ok := st.globalMutArgOrigin(x.Value)
 					if !ok {
 						return
 					}
 					if dstG, ok := st.globalRoot(x.Map); ok && dstG.Pkg == st.ssa.Pkg && token.IsExported(dstG.Name()) {
-						mutated[g] = true
+						markEscape(orig, true)
 						return
 					}
 					if exportedFn && rootsAtParam(x.Map, fn) {
-						mutated[g] = true
+						markEscape(orig, true)
 					}
 				case *ssa.Send:
-					if g, ok := st.globalMutArg(x.X); ok {
-						mutated[g] = true
+					if orig, ok := st.globalMutArgOrigin(x.X); ok {
+						exportedChan := exportedFn
+						if !exportedChan {
+							if dstG, ok := st.globalRoot(x.Chan); ok && dstG.Pkg == st.ssa.Pkg && token.IsExported(dstG.Name()) {
+								exportedChan = true
+							}
+						}
+						markEscape(orig, exportedChan)
 					}
 				}
 			})
 		}
 	}
 	st.globalWrites = writes
+	st.foreignGlobalWrites = foreignWrites
 	st.mutatedGlobals = mutated
+	st.leaksMutableGlobals = leaksMutable
 	st.globalFns = fns
 }
 
@@ -406,6 +585,42 @@ func (st *state) checkGlobals() {
 			"package variable %s is written outside init%s; guard it with //gosree:guarded_by or write it only during initialisation",
 			g.Name(), st.at(ws[0])), related)
 	}
+	fws := append([]foreignGlobalWrite(nil), st.foreignGlobalWrites...)
+	sort.Slice(fws, func(i, j int) bool {
+		if c := st.comparePos(fws[i].pos, fws[j].pos); c != 0 {
+			return c < 0
+		}
+		return fws[i].label() < fws[j].label()
+	})
+	type foreignLineKey struct {
+		file  string
+		line  int
+		label string
+	}
+	seenForeign := map[foreignLineKey]bool{}
+	for _, fw := range fws {
+		if fw.pos.IsValid() {
+			p := st.pass.Fset.Position(fw.pos)
+			k := foreignLineKey{file: p.Filename, line: p.Line, label: fw.label()}
+			if seenForeign[k] {
+				continue
+			}
+			seenForeign[k] = true
+		}
+		if fw.global != nil {
+			st.report(fw.pos, GlobalUse, fmt.Sprintf(
+				"package variable %s is written outside init; guard it with //gosree:guarded_by or write it only during initialisation",
+				fw.label()))
+		} else if fw.callee != nil {
+			name := fw.callee.Name()
+			if fw.callee.Pkg() != nil {
+				name = fw.callee.Pkg().Name() + "." + name
+			}
+			st.report(fw.pos, GlobalUse, fmt.Sprintf(
+				"package variable returned by %s is written outside init; guard it with //gosree:guarded_by or write it only during initialisation",
+				name))
+		}
+	}
 }
 
 // isInitOnlyImmutableGlobal reports whether g is a package variable of this package proven to be
@@ -582,31 +797,67 @@ func forEachInstr(fn *ssa.Function, f func(ssa.Instruction)) {
 	}
 }
 
-func (st *state) globalMutArg(v ssa.Value) (*ssa.Global, bool) {
+func (st *state) globalMutArgOrigin(v ssa.Value) (globalOrigin, bool) {
 	if v == nil || st.cls.Shareable(v.Type()) {
-		return nil, false
+		return globalOrigin{}, false
 	}
 	if u := unwrapPublishedArg(v); u != nil && st.cls.Shareable(u.Type()) {
-		return nil, false
+		return globalOrigin{}, false
 	}
 	if _, guarded := st.slotOf(v); guarded {
-		return nil, false
+		return globalOrigin{}, false
 	}
-	g, ok := st.globalRoot(v)
-	if !ok || g.Pkg != st.ssa.Pkg || st.cls.Shareable(g.Type()) {
-		return nil, false
+	orig, ok := st.globalRootOrigin(v)
+	if !ok {
+		return globalOrigin{}, false
 	}
-	return g, true
+	if orig.global != nil {
+		if st.cls.Shareable(orig.global.Type()) {
+			return globalOrigin{}, false
+		}
+		if orig.global.Pkg != st.ssa.Pkg {
+			if isConcurrentSafeStdlibGlobal(orig.global) {
+				return globalOrigin{}, false
+			}
+			vf := st.foreignGlobalFact(orig.global)
+			if vf.Guarded || vf.Unsafe {
+				return globalOrigin{}, false
+			}
+		}
+	}
+	return orig, true
 }
 
-// globalRoot follows field, index, slice, phi, local cell store, and getter call steps back to a
-// package variable. The walk goes into the functions it meets calls to, so it has a budget
-// (globalWalkBudget values). A walk that spends it has not shown that v is no package variable, and
-// is reported (GlobalCut) where v is computed: with the budget of 64 values this had, it stopped
-// thousands of times on one service and each time read as "not a package variable".
+func isConcurrentSafeStdlibGlobal(g *ssa.Global) bool {
+	if g == nil || g.Pkg == nil || g.Pkg.Pkg == nil {
+		return false
+	}
+	switch g.Pkg.Pkg.Path() {
+	case "os":
+		return g.Name() == "Stdin" || g.Name() == "Stdout" || g.Name() == "Stderr"
+	case "io":
+		return g.Name() == "Discard"
+	}
+	return false
+}
+
 func (st *state) globalRoot(v ssa.Value) (*ssa.Global, bool) {
-	w := globalWalk{seen: map[ssa.Value]bool{}}
-	g, ok := w.root(v)
+	orig, ok := st.globalRootOrigin(v)
+	if !ok || orig.global == nil {
+		return nil, false
+	}
+	return orig.global, true
+}
+
+// globalRootOrigin follows field, index, slice, lookup, extract, phi, local cell store, and getter
+// call steps back to a package variable or an imported getter that returns one. The walk goes into
+// the functions it meets calls to, so it has a budget (globalWalkBudget values). A walk that spends
+// it has not shown that v is no package variable, and is reported (GlobalCut) where v is computed:
+// with the budget of 64 values this had, it stopped thousands of times on one service and each time
+// read as "not a package variable".
+func (st *state) globalRootOrigin(v ssa.Value) (globalOrigin, bool) {
+	w := globalWalk{st: st, seen: map[ssa.Value]bool{}}
+	orig, ok := w.root(v)
 	if !ok && w.cut {
 		pos := v.Pos()
 		if ins, isIns := v.(ssa.Instruction); isIns {
@@ -616,7 +867,7 @@ func (st *state) globalRoot(v ssa.Value) (*ssa.Global, bool) {
 			"whether the value used here comes from a package variable could not be followed to the end (more than %d values lead to it), so writes and hand-overs of a package variable through it are not checked",
 			globalWalkBudget))
 	}
-	return g, ok
+	return orig, ok
 }
 
 // globalWalkBudget is the number of values one walk back to a package variable may visit. It is a
@@ -626,24 +877,25 @@ var globalWalkBudget = 4096
 // globalWalk is one walk back to a package variable: the values visited, and whether the walk ran
 // out of budget before it was done.
 type globalWalk struct {
+	st   *state
 	seen map[ssa.Value]bool
 	cut  bool
 }
 
-func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
+func (w *globalWalk) root(v ssa.Value) (globalOrigin, bool) {
 	seen := w.seen
 	for {
 		if v == nil || seen[v] {
-			return nil, false
+			return globalOrigin{}, false
 		}
 		if len(seen) >= globalWalkBudget {
 			w.cut = true
-			return nil, false
+			return globalOrigin{}, false
 		}
 		seen[v] = true
 		switch x := v.(type) {
 		case *ssa.Global:
-			return x, true
+			return globalOrigin{global: x}, true
 		case *ssa.FieldAddr:
 			v = x.X
 		case *ssa.IndexAddr:
@@ -654,6 +906,28 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 			v = x.X
 		case *ssa.Slice:
 			v = x.X
+		case *ssa.Lookup:
+			if _, isMap := x.X.Type().Underlying().(*types.Map); !isMap {
+				return globalOrigin{}, false
+			}
+			v = x.X
+		case *ssa.Extract:
+			switch tup := x.Tuple.(type) {
+			case *ssa.Call:
+				return w.callResult(tup, x.Index)
+			case *ssa.Lookup:
+				if x.Index != 0 {
+					return globalOrigin{}, false
+				}
+				v = tup
+			case *ssa.TypeAssert:
+				if x.Index != 0 {
+					return globalOrigin{}, false
+				}
+				v = tup
+			default:
+				return globalOrigin{}, false
+			}
 		case *ssa.ChangeType:
 			v = x.X
 		case *ssa.Convert:
@@ -666,14 +940,14 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 			v = x.X
 		case *ssa.Phi:
 			for _, e := range x.Edges {
-				if g, ok := w.root(e); ok {
-					return g, true
+				if orig, ok := w.root(e); ok {
+					return orig, true
 				}
 			}
-			return nil, false
+			return globalOrigin{}, false
 		case *ssa.UnOp:
 			if x.Op != token.MUL {
-				return nil, false
+				return globalOrigin{}, false
 			}
 			var alloc *ssa.Alloc
 			if a, ok := x.X.(*ssa.Alloc); ok {
@@ -684,15 +958,15 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 			if alloc != nil && alloc.Referrers() != nil {
 				for _, ref := range *alloc.Referrers() {
 					if st, ok := ref.(*ssa.Store); ok && st.Addr == alloc {
-						if g, ok := w.root(st.Val); ok {
-							return g, true
+						if orig, ok := w.root(st.Val); ok {
+							return orig, true
 						}
 					}
 					if fa, ok := ref.(*ssa.FieldAddr); ok && fa.Referrers() != nil {
 						for _, r2 := range *fa.Referrers() {
 							if st, ok := r2.(*ssa.Store); ok && st.Addr == fa {
-								if g, ok := w.root(st.Val); ok {
-									return g, true
+								if orig, ok := w.root(st.Val); ok {
+									return orig, true
 								}
 							}
 						}
@@ -700,8 +974,8 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 					if ia, ok := ref.(*ssa.IndexAddr); ok && ia.Referrers() != nil {
 						for _, r2 := range *ia.Referrers() {
 							if st, ok := r2.(*ssa.Store); ok && st.Addr == ia {
-								if g, ok := w.root(st.Val); ok {
-									return g, true
+								if orig, ok := w.root(st.Val); ok {
+									return orig, true
 								}
 							}
 						}
@@ -710,29 +984,62 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 			}
 			v = x.X
 		case *ssa.Call:
-			callee := x.Call.StaticCallee()
-			if callee == nil || len(callee.Blocks) == 0 {
-				return nil, false
+			return w.callResult(x, 0)
+		default:
+			return globalOrigin{}, false
+		}
+	}
+}
+
+func (w *globalWalk) callResult(x *ssa.Call, resIdx int) (globalOrigin, bool) {
+	callee := x.Call.StaticCallee()
+	if callee == nil || resIdx < 0 {
+		return globalOrigin{}, false
+	}
+	if callee.Pkg != nil && callee.Pkg.Pkg != nil && callee.Pkg.Pkg.Path() == "testing" && callee.Name() == "MainStart" {
+		return globalOrigin{}, false
+	}
+	if len(callee.Blocks) == 0 {
+		if w.st == nil {
+			return globalOrigin{}, false
+		}
+		obj, ok := callee.Object().(*types.Func)
+		if !ok {
+			return globalOrigin{}, false
+		}
+		obj = obj.Origin()
+		var f FuncFact
+		if !w.st.pass.ImportObjectFact(obj, &f) {
+			return globalOrigin{}, false
+		}
+		if resIdx < len(f.GlobalResult) && f.GlobalResult[resIdx] {
+			return globalOrigin{callee: obj}, true
+		}
+		np := len(x.Call.Args)
+		for _, l := range f.Links {
+			if l.B == np+resIdx && l.A >= 0 && l.A < np {
+				if orig, ok := w.root(x.Call.Args[l.A]); ok {
+					return orig, true
+				}
 			}
-			for _, b := range callee.Blocks {
-				for _, ins := range b.Instrs {
-					if ret, ok := ins.(*ssa.Return); ok && len(ret.Results) == 1 {
-						if g, ok := w.root(ret.Results[0]); ok {
-							return g, true
-						}
-						if pi := paramRootIndex(ret.Results[0], callee); pi >= 0 && pi < len(x.Call.Args) {
-							if g, ok := w.root(x.Call.Args[pi]); ok {
-								return g, true
-							}
-						}
+		}
+		return globalOrigin{}, false
+	}
+	for _, b := range callee.Blocks {
+		for _, ins := range b.Instrs {
+			if ret, ok := ins.(*ssa.Return); ok && resIdx < len(ret.Results) {
+				if orig, ok := w.root(ret.Results[resIdx]); ok {
+					return orig, true
+				}
+				if pi := paramRootIndex(ret.Results[resIdx], callee); pi >= 0 && pi < len(x.Call.Args) {
+					if orig, ok := w.root(x.Call.Args[pi]); ok {
+						return orig, true
 					}
 				}
 			}
-			return nil, false
-		default:
-			return nil, false
 		}
 	}
+	return globalOrigin{}, false
 }
 
 // paramRootIndex is the index of the parameter of callee that v is, or is memory reached from, or

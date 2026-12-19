@@ -33,6 +33,8 @@ type FuncFact struct {
 	// Writes[i]: the function may write memory reachable from argument i (through its pointers, map
 	// or slice), itself or through functions it calls.
 	Writes []bool
+	// GlobalResult[k]: result k may alias a package variable (or memory reachable from one).
+	GlobalResult []bool
 	// Links are the parameters and results whose memory the function joins, as root.Add(child) or
 	// root.First() do (see Link).
 	Links []Link
@@ -100,6 +102,7 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	buf = appendBoolBits(buf, f.Spawns)
 	buf = appendBoolBits(buf, f.FreshResult)
 	buf = appendBoolBits(buf, f.Writes)
+	buf = appendBoolBits(buf, f.GlobalResult)
 	buf = binary.AppendUvarint(buf, uint64(len(f.Links)))
 	for _, l := range f.Links {
 		buf = binary.AppendVarint(buf, int64(l.A))
@@ -141,6 +144,9 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		return err
 	}
 	if f.Writes, rest, err = readBoolBits(rest); err != nil {
+		return err
+	}
+	if f.GlobalResult, rest, err = readBoolBits(rest); err != nil {
 		return err
 	}
 	// Every link takes at least four bytes and every acquire four, so a count larger than the
@@ -223,6 +229,80 @@ func (f *ImmFact) GobDecode(data []byte) error {
 		return errors.New("invalid ImmFact payload")
 	}
 	f.Imm = data[0] != 0
+	return nil
+}
+
+// GlobalVarFact records annotation metadata for an exported package variable so importing packages
+// honour //gosree:guarded_by and //gosree:unsafe across package boundaries.
+type GlobalVarFact struct {
+	Guarded   bool
+	Unsafe    bool
+	GuardName string
+}
+
+// AFact marks GlobalVarFact as an analysis fact.
+func (*GlobalVarFact) AFact() {}
+
+func (f *GlobalVarFact) String() string { return "global var" }
+
+func (f *GlobalVarFact) GobEncode() ([]byte, error) {
+	var flags byte
+	if f.Guarded {
+		flags |= 1 << 0
+	}
+	if f.Unsafe {
+		flags |= 1 << 1
+	}
+	buf := make([]byte, 0, 2+len(f.GuardName))
+	buf = append(buf, flags)
+	buf = binary.AppendUvarint(buf, uint64(len(f.GuardName)))
+	buf = append(buf, f.GuardName...)
+	return buf, nil
+}
+
+func (f *GlobalVarFact) GobDecode(data []byte) error {
+	if len(data) < 2 {
+		return errors.New("empty GlobalVarFact payload")
+	}
+	flags := data[0]
+	f.Guarded = (flags & (1 << 0)) != 0
+	f.Unsafe = (flags & (1 << 1)) != 0
+	rest := data[1:]
+	n, r := binary.Uvarint(rest)
+	if r <= 0 || n > 1<<20 || n > uint64(len(rest)-r) {
+		return errors.New("corrupt GlobalVarFact guard name length")
+	}
+	rest = rest[r:]
+	if len(rest) != int(n) {
+		return errors.New("trailing bytes in GlobalVarFact payload")
+	}
+	f.GuardName = string(rest[:n])
+	return nil
+}
+
+// GlobalPkgFact records whether a non-main package leaks mutable package variables across its
+// exported surface.
+type GlobalPkgFact struct {
+	LeaksMutableGlobals bool
+}
+
+// AFact marks GlobalPkgFact as an analysis fact.
+func (*GlobalPkgFact) AFact() {}
+
+func (f *GlobalPkgFact) String() string { return "global pkg" }
+
+func (f *GlobalPkgFact) GobEncode() ([]byte, error) {
+	if f.LeaksMutableGlobals {
+		return []byte{1}, nil
+	}
+	return []byte{0}, nil
+}
+
+func (f *GlobalPkgFact) GobDecode(data []byte) error {
+	if len(data) != 1 {
+		return errors.New("invalid GlobalPkgFact payload")
+	}
+	f.LeaksMutableGlobals = data[0] != 0
 	return nil
 }
 

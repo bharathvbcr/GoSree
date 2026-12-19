@@ -1429,8 +1429,50 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
+		instPC, err := strconv.ParseUint(strings.TrimPrefix(fields[1], "0x"), 16, 64)
+		if err == nil {
+			normalizeControlFlowTargetPC(fields[3:], instPC)
+		}
 		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func isControlFlowMnemonic(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "B" || mnemonic == "BL" ||
+		mnemonic == "CBZ" || mnemonic == "CBNZ" ||
+		mnemonic == "TBZ" || mnemonic == "TBNZ" {
+		return true
+	}
+	return strings.HasPrefix(mnemonic, "J") ||
+		strings.HasPrefix(mnemonic, "LOOP") ||
+		strings.HasPrefix(mnemonic, "B.")
+}
+
+// normalizeControlFlowTargetPC converts absolute archive PC operands on branch
+// and call instructions into PC-relative displacements (pc+0x... / pc-0x...).
+// Go 1.27's `go tool objdump` prints archive-offset PCs for `.a` files, which
+// shift when erased packages drop `cap` symbols even though the compiled
+// instructions and relative branch displacements are identical.
+func normalizeControlFlowTargetPC(instFields []string, instPC uint64) {
+	if len(instFields) < 2 || !isControlFlowMnemonic(instFields[0]) {
+		return
+	}
+	for i := 1; i < len(instFields); i++ {
+		tok := instFields[i]
+		if !strings.HasPrefix(tok, "0x") {
+			continue
+		}
+		targetPC, err := strconv.ParseUint(tok[2:], 16, 64)
+		if err != nil {
+			continue
+		}
+		delta := int64(targetPC) - int64(instPC)
+		if delta >= 0 {
+			instFields[i] = fmt.Sprintf("pc+0x%x", uint64(delta))
+		} else {
+			instFields[i] = fmt.Sprintf("pc-0x%x", uint64(-delta))
+		}
+	}
 }
