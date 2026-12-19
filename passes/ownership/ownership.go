@@ -161,10 +161,9 @@ type state struct {
 	reports    map[reportKey]bool
 	// suppressed holds the findings muted by //gosree:unsafe, so each counts once in Stats.
 	suppressed map[reportKey]bool
-	// muted is set while checking a transfer that lies in a //gosree:unsafe scope: every finding it
-	// produces is muted, wherever it is. mutedFindings counts findings muted that way.
-	muted         bool
-	mutedFindings int
+	// transferMuted is set while checking a transfer when a finding at the transfer's own position
+	// was muted, solely to update Stats.SuppressedTransfers.
+	transferMuted bool
 	// findings counts every finding the pass produced, muted or not, before de-duplication; a
 	// transfer whose check raised it is flagged.
 	findings int
@@ -486,11 +485,10 @@ func (st *state) reportRelated(pos token.Pos, cat, msg string, related []analysi
 	if st.transferAt.IsValid() && pos != st.transferAt && related == nil {
 		related = []analysis.RelatedInformation{{Pos: st.transferAt, Message: TransferRelated}}
 	}
-	// A finding muted by the transfer's scope is recorded against that scope (checkTransfers);
-	// otherwise the scope around the finding's own position mutes it.
-	if st.muted || st.ix.Mute(pos) {
-		if st.muted {
-			st.mutedFindings++
+	// Only a hatch covering the finding's own position with a matching rule mutes it.
+	if st.ix.Mute(pos, cat) {
+		if st.transferAt.IsValid() && pos == st.transferAt {
+			st.transferMuted = true
 		}
 		sk := reportKey{pos, cat, ""}
 		if !located {

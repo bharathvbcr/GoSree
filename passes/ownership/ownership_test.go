@@ -75,17 +75,16 @@ func TestSuppression(t *testing.T) {
 		// Every transfer with a finding, muted or not: all but cleanTransfer. useSite's only
 		// finding is muted at the use, so it is flagged but not a suppressed transfer.
 		FlaggedTransfers: 7,
-		// suppressedHandler, suppressedGo, suppressedSend and the first transfer of otherTransfer.
-		// cleanTransfer is in a scope but had nothing to suppress; writeLineHatch's directive is on
-		// a write, not on the transfer.
-		SuppressedTransfers: 4,
-		// suppressedHandler: SAFE008; writeLineHatch: SAFE008 for a; suppressedGo: SAFE002 +
-		// SAFE003; suppressedSend: deferred SAFE003 + SAFE003; otherTransfer: SAFE002; useSite:
-		// SAFE003.
-		Suppressed: 8,
+		// suppressedGo and the first transfer of otherTransfer had a finding at the transfer site muted.
+		// cleanTransfer is in a scope but had nothing to suppress; writeLineHatch's and suppressedHandler's
+		// findings are at write positions, not at the transfer position.
+		SuppressedTransfers: 2,
+		// suppressedHandler: SAFE008; writeLineHatch: SAFE008 for a; suppressedGo: SAFE002;
+		// suppressedSend: deferred SAFE003 + SAFE003; otherTransfer: SAFE002; useSite: SAFE003.
+		Suppressed: 7,
 		// Which scopes muted nothing is the stale analyzer's result (internal/annot/stale), not a Stats
 		// field: it is only known after every pass that mutes has run.
-		UnsafeScope: 8,
+		UnsafeScope: 9,
 	}
 	if got != want {
 		t.Errorf("Stats = %+v, want %+v", got, want)
@@ -112,11 +111,11 @@ func TestTransferRelated(t *testing.T) {
 		line := fset.Position(d.Pos).Line
 		switch d.Category {
 		case ownership.UseAfter:
-			// q.ID = 2 at line 52 follows go use(q) at line 51.
-			if line == 52 {
+			// q.ID = 2 at line 53 follows go use(q) at line 52.
+			if line == 53 {
 				checked++
-				if len(rel) != 1 || rel[0] != 51 {
-					t.Errorf("SAFE003 at line 52 points at transfer lines %v, want [51]", rel)
+				if len(rel) != 1 || rel[0] != 52 {
+					t.Errorf("SAFE003 at line 53 points at transfer lines %v, want [52]", rel)
 				}
 			}
 		default:

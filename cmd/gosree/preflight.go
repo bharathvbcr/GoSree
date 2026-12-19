@@ -224,6 +224,7 @@ var covers = map[string]string{
 	"safeownership": "the ownership and sharing rules SAFE002 to SAFE009 and CAP003",
 	"borrow":        "the borrow rules",
 	"safeerr":       "the error-discipline rules ERR001 to ERR005",
+	"safestale":     "stale escape hatches, SAFE007",
 }
 
 // usage formats a refusal.

@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/annot/stale"
 	"github.com/bharathvbcr/gosree/internal/pipeline"
 	"github.com/bharathvbcr/gosree/passes/borrow"
 	"github.com/bharathvbcr/gosree/passes/errcheck"
@@ -33,6 +34,7 @@ func TestAnalyzersOrderAndIsolation(t *testing.T) {
 		ownership.Analyzer.Name,
 		borrow.Analyzer.Name,
 		errcheck.Analyzer.Name,
+		stale.Analyzer.Name,
 	}
 	got := pipeline.Analyzers()
 	if len(got) != len(want) {
