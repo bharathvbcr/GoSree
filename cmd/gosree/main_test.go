@@ -61,6 +61,7 @@ func TestGosreeFlags(t *testing.T) {
 		"safeannot":     false,
 		"safeerr":       false,
 		"safeownership": false,
+		"safestale":     false,
 		"safeunsafe":    false,
 	}
 	for _, f := range flags {
@@ -82,7 +83,7 @@ func TestGosreeHelp(t *testing.T) {
 	out, _ := cmd.CombinedOutput()
 	helpStr := string(out)
 
-	analyzers := []string{"borrow", "safeannot", "safeerr", "safeownership", "safeunsafe"}
+	analyzers := []string{"borrow", "safeannot", "safeerr", "safeownership", "safestale", "safeunsafe"}
 	for _, a := range analyzers {
 		if !strings.Contains(helpStr, "-"+a) {
 			t.Errorf("help output missing flag -%s", a)
@@ -385,5 +386,61 @@ func TestInVariant(t *testing.T) {
 		if n > 1 {
 			t.Errorf("duplicate finding emitted %d times in -json output: %s", n, k)
 		}
+	}
+}
+
+// TestGosreeStaleHatch verifies that cmd/gosree reports SAFE007 on unused bare hatches,
+// reports SAFE007 for unused rules inside rule-scoped hatches, and isolates SAFE001 from SAFE003.
+func TestGosreeStaleHatch(t *testing.T) {
+	bin := getGosreeBin(t)
+	modDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/stalecli\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := `package stalecli
+
+import "unsafe"
+
+type Job struct{ ID int }
+
+func bareStale() int {
+	//gosree:unsafe nothing here needs it
+	return 1
+}
+
+func partialStale(p *int) uintptr {
+	//gosree:unsafe(SAFE001,SAFE003) only SAFE001 fires
+	return uintptr(unsafe.Pointer(p))
+}
+
+func isolated(ch chan *Job) uintptr {
+	j := &Job{}
+	ch <- j
+	return uintptr(unsafe.Pointer(&j.ID)) //gosree:unsafe(SAFE001) cast reviewed
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "stale.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(bin, "./...")
+	cmd.Dir = modDir
+	out, err := cmd.CombinedOutput()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != 3 {
+		t.Fatalf("expected exit status 3, got err=%v\noutput:\n%s", err, string(out))
+	}
+	outStr := string(out)
+	if !strings.Contains(outStr, "SAFE007: stale escape hatch: this //gosree:unsafe mutes no finding") {
+		t.Errorf("expected bare stale hatch SAFE007 diagnostic, got:\n%s", outStr)
+	}
+	if !strings.Contains(outStr, "SAFE007: stale escape hatch: rule SAFE003 in //gosree:unsafe(SAFE001,SAFE003)") {
+		t.Errorf("expected partial stale rule SAFE007 diagnostic, got:\n%s", outStr)
+	}
+	if !strings.Contains(outStr, "SAFE003:") {
+		t.Errorf("expected isolated SAFE003 diagnostic despite //gosree:unsafe(SAFE001), got:\n%s", outStr)
+	}
+	if strings.Contains(outStr, "SAFE001:") {
+		t.Errorf("expected SAFE001 to be muted by //gosree:unsafe(SAFE001), got:\n%s", outStr)
 	}
 }

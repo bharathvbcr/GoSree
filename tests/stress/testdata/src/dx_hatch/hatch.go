@@ -47,7 +47,7 @@ func funcLevel(p *int) uintptr {
 // A hatch written on the same line as code now covers that line's statement only, not the bodies of
 // blocks that continue past the line: here the condition, not the body.
 func ifLine(p *int) uintptr {
-	if p != nil { //gosree:unsafe p is checked non-nil before the cast
+	if p != nil { //gosree:unsafe p is checked non-nil before the cast // HIT(SAFE007)
 		j := &Job{}
 		go func() { j.ID = 2 }()
 		j.ID = 1                     // HIT(SAFE003) no longer muted by the hatch trailing the if line three lines up
@@ -118,9 +118,9 @@ func invisibleReason(p *int) uintptr {
 }
 
 // 9. A hatch that mutes nothing. DIRECTIVES.md: "it is flagged as stale". It is reported by the
-// safestale analyzer, which cmd/gosree does not register, so `gosree ./...` never prints it.
+// safestale analyzer, which cmd/gosree now registers.
 func stale() int {
-	//gosree:unsafe nothing here needs it // MISS(SAFE007): stale hatch, never reported to a gosree user
+	//gosree:unsafe nothing here needs it // HIT(SAFE007)
 	return 1
 }
 
@@ -131,3 +131,35 @@ func stale() int {
 //go:linkname nanotime runtime.nanotime // the declaration's hatch covers its doc comment
 //gosree:unsafe reviewed: monotonic clock read for tracing
 func nanotime() int64
+
+// 11. Rule-scoped hatches isolate SAFE001 from SAFE003 on the same statement.
+func sameLineScoped(ch chan *Job) uintptr {
+	j := &Job{}
+	ch <- j
+	return uintptr(u.Pointer(&j.ID)) //gosree:unsafe(SAFE001) pointer cast reviewed // HIT(SAFE003)
+}
+
+// 12. Rule-scoped hatch on the first borrow site isolates SAFE001 from BORROW002.
+func borrowScoped() uintptr {
+	x, y := 1, 2
+	b1, raw := &x /*gosree:mut*/, uintptr(u.Pointer(&y)) //gosree:unsafe(SAFE001) raw is only logged
+	b2 := &x                                            /*gosree:mut*/ // HIT(BORROW002)
+	*b1 = 2
+	*b2 = 3
+	return raw
+}
+
+// 13. A rule-scoped hatch listing an unused rule reports SAFE007 via safestale.
+func partialStaleScoped(p *int) uintptr {
+	//gosree:unsafe(SAFE001,SAFE003) only SAFE001 fires here // HIT(SAFE007)
+	return uintptr(u.Pointer(p))
+}
+
+// 14. Multiple non-overlapping rule-scoped hatches on the same statement both apply.
+func sameLineMultiScoped(ch chan *Job) uintptr {
+	j := &Job{}
+	ch <- j
+	//gosree:unsafe(SAFE001) pointer cast reviewed
+	//gosree:unsafe(SAFE003) receiver only reads ID
+	return uintptr(u.Pointer(&j.ID))
+}

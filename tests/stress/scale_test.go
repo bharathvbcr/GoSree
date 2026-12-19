@@ -31,7 +31,6 @@ import (
 	"golang.org/x/tools/go/packages"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
-	"github.com/bharathvbcr/gosree/internal/annot/stale"
 	"github.com/bharathvbcr/gosree/passes/ownership"
 )
 
@@ -874,7 +873,7 @@ func TestScaleUnsafeStaleBorrow(t *testing.T) {
 	for run := range 10 {
 		// Each run loads fresh packages: Mute records into the annot.Index of one analysis.
 		pkgs := scaleLoad(t, scaleModule(t, scaleOne(scaleStaleBody)))
-		r := scaleAnalyze(t, append(cliAnalyzers(), stale.Analyzer), pkgs, nil)
+		r := scaleAnalyze(t, cliAnalyzers(), pkgs, nil)
 		if len(r.errors) > 0 {
 			t.Fatalf("analyzer failed:\n%s", strings.Join(r.errors, "\n"))
 		}

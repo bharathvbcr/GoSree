@@ -30,6 +30,7 @@ import (
 	"golang.org/x/tools/go/analysis/multichecker"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/annot/stale"
 	"github.com/bharathvbcr/gosree/passes/borrow"
 	"github.com/bharathvbcr/gosree/passes/errcheck"
 	"github.com/bharathvbcr/gosree/passes/ownership"
@@ -39,7 +40,7 @@ import (
 // childEnv marks the process that runs the driver for a -json parent.
 const childEnv = "GOSREE_JSON_CHILD"
 
-var analyzers = []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, borrow.Analyzer, errcheck.Analyzer}
+var analyzers = []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, borrow.Analyzer, errcheck.Analyzer, stale.Analyzer}
 
 func main() {
 	if os.Getenv(childEnv) == "" {

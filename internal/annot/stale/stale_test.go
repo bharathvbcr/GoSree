@@ -74,7 +74,7 @@ func TestStale(t *testing.T) {
 	if len(results) != 1 {
 		t.Fatalf("got %d results, want 1", len(results))
 	}
-	if got := len(results[0].Result.([]annot.Hatch)); got != 1 {
-		t.Errorf("stale hatches: got %d, want 1 (plain)", got)
+	if got := len(results[0].Result.([]annot.Hatch)); got != 3 {
+		t.Errorf("stale hatches: got %d, want 3 (plain, scopedPartial, scopedUnused)", got)
 	}
 }

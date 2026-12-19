@@ -405,10 +405,11 @@ func (st *state) reportRelated(pos token.Pos, cat, msg string, related []analysi
 	if st.transferAt.IsValid() && pos != st.transferAt && related == nil {
 		related = []analysis.RelatedInformation{{Pos: st.transferAt, Message: TransferRelated}}
 	}
-	// A finding muted by the transfer's scope is recorded against that scope (checkTransfers);
+	// A finding muted by the transfer's scope is recorded against that scope;
 	// otherwise the scope around the finding's own position mutes it.
-	if st.muted || st.ix.Mute(pos) {
-		if st.muted {
+	byTransfer := st.muted && st.transferAt.IsValid() && st.ix.Mute(st.transferAt, cat)
+	if byTransfer || st.ix.Mute(pos, cat) {
+		if byTransfer {
 			st.mutedFindings++
 		}
 		sk := reportKey{pos, cat, ""}

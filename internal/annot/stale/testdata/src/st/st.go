@@ -47,3 +47,28 @@ func plain() int {
 //go:linkname nanotime runtime.nanotime
 //gosree:unsafe reviewed: monotonic clock read
 func nanotime() int64
+
+// Rule-scoped hatch where all listed rules mute findings: not stale.
+func scopedUsed(p *int) uintptr {
+	//gosree:unsafe(SAFE001) pointer cast reviewed
+	return uintptr(unsafe.Pointer(p))
+}
+
+// Rule-scoped hatch where only one of two listed rules fires: stale for the unused rule.
+func scopedPartial(p *int) uintptr {
+	//gosree:unsafe(SAFE001,SAFE003) only SAFE001 fires // want `SAFE007: stale escape hatch: rule SAFE003`
+	return uintptr(unsafe.Pointer(p))
+}
+
+// Rule-scoped hatch where no rule fires: stale.
+func scopedUnused() int {
+	//gosree:unsafe(SAFE001) nothing here needs it // want `SAFE007: stale escape hatch`
+	return 1
+}
+
+// Rule-scoped hatch where both listed rules fire: not stale.
+func scopedBothUsed(ch chan *Job) uintptr {
+	j := &Job{}
+	ch <- j
+	return uintptr(unsafe.Pointer(&j.ID)) //gosree:unsafe(SAFE001,SAFE003) both reviewed
+}

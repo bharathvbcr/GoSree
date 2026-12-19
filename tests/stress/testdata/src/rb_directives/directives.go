@@ -3,7 +3,7 @@
 // It does not: every placement below is either applied, reported as SAFE007, or ignored.
 package rb_directives
 
-//gosree:unsafe on an import declaration
+//gosree:unsafe on an import declaration // HIT(SAFE007)
 import (
 	//gosree:iso x // HIT(SAFE007)
 	"sync"
@@ -18,7 +18,7 @@ type (
 	B struct{ b *int }
 )
 
-//gosree:unsafe const block
+//gosree:unsafe const block // HIT(SAFE007)
 const (
 	//gosree:mut // HIT(SAFE007)
 	C1 = iota
@@ -66,24 +66,24 @@ func emptyVerb() {}
 //gosree:unsafe // HIT(SAFE007)
 func emptyReason() {}
 
-/*gosree:unsafe block form */
+/*gosree:unsafe block form */ // HIT(SAFE007)
 func blockForm() {}
 
 /*gosree:mut*/   // HIT(SAFE007)
 func blockMut() {}
 
-//gosree:unsafe trailing // with a comment
+//gosree:unsafe trailing // with a comment // HIT(SAFE007)
 func trailing() {}
 
-//gosree:unsafe	tab separated reason // a tab separates verb and reason as a space does
+//gosree:unsafe	tab separated reason // a tab separates verb and reason as a space does // HIT(SAFE007)
 func tabbed() {}
 
 func statements(ch chan *int) (r int) {
-	//gosree:unsafe label
+	//gosree:unsafe label // HIT(SAFE007)
 L:
-	for i := 0; i < 2; i++ { //gosree:unsafe same-line for
+	for i := 0; i < 2; i++ { //gosree:unsafe same-line for // HIT(SAFE007)
 		switch i { //gosree:rob // HIT(SAFE007)
-		//gosree:unsafe case clause
+		//gosree:unsafe case clause // HIT(SAFE007)
 		case 0:
 			//gosree:mut // HIT(SAFE007)
 			continue L
@@ -105,13 +105,13 @@ L:
 	_, _ = p, q
 	//gosree:mut
 	var _ = &x
-	//gosree:unsafe defer
+	//gosree:unsafe defer // HIT(SAFE007)
 	defer func() { r++ }()
-	//gosree:unsafe go
+	//gosree:unsafe go // HIT(SAFE007)
 	go func() {}()
-	//gosree:unsafe select
+	//gosree:unsafe select // HIT(SAFE007)
 	select {
-	//gosree:unsafe comm clause
+	//gosree:unsafe comm clause // HIT(SAFE007)
 	default:
 	}
 	s := []int{
@@ -126,7 +126,7 @@ L:
 	{
 		//gosree:unsafe empty block follows // HIT(SAFE007)
 	}
-	//gosree:unsafe return
+	//gosree:unsafe return // HIT(SAFE007)
 	return r
 	//gosree:unsafe after return, nothing follows in this block // HIT(SAFE007)
 }
@@ -170,7 +170,7 @@ func generic[T any]() {
 func (r *S) recv() { r.f1 = 1 }
 
 func init() {
-	//gosree:unsafe in init
+	//gosree:unsafe in init // HIT(SAFE007)
 	counter = 1
 }
 

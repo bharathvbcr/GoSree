@@ -1429,8 +1429,71 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		insFields := normalizeBranchTargets(fields[1], fields[3:])
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(insFields, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func isPCRelBranchOrCall(mnemonic string) bool {
+	switch mnemonic {
+	case "CALL", "JMP", "LOOP", "LOOPE", "LOOPNE",
+		"B", "BL", "BEQ", "BNE", "BCS", "BHS", "BCC", "BLO",
+		"BMI", "BPL", "BVS", "BVC", "BHI", "BLS", "BGE", "BLT",
+		"BGT", "BLE", "BAL", "BNV", "CBZ", "CBNZ", "TBZ", "TBNZ":
+		return true
+	}
+	if len(mnemonic) >= 2 && mnemonic[0] == 'J' {
+		return true
+	}
+	return strings.HasPrefix(mnemonic, "B.")
+}
+
+// normalizeBranchTargets converts absolute archive PC targets in PC-relative
+// branch and call instructions (as emitted by Go 1.27+ `go tool objdump`) into
+// PC-relative displacements (pc+0x... / pc-0x...) so equivalent functions placed
+// at different archive offsets compare equal while preserving branch target
+// fidelity.
+func normalizeBranchTargets(pcStr string, insFields []string) []string {
+	if len(insFields) < 2 || !isPCRelBranchOrCall(insFields[0]) {
+		return insFields
+	}
+	pc, err := strconv.ParseUint(strings.TrimPrefix(pcStr, "0x"), 16, 64)
+	if err != nil {
+		return insFields
+	}
+	var out []string
+	for i := 1; i < len(insFields); i++ {
+		tok := insFields[i]
+		if strings.HasPrefix(tok, "[") {
+			break
+		}
+		trimmed := strings.TrimSuffix(tok, ",")
+		if !strings.HasPrefix(trimmed, "0x") {
+			continue
+		}
+		target, err := strconv.ParseUint(strings.TrimPrefix(trimmed, "0x"), 16, 64)
+		if err != nil {
+			continue
+		}
+		delta := int64(target) - int64(pc)
+		var repl string
+		if delta >= 0 {
+			repl = fmt.Sprintf("pc+0x%x", delta)
+		} else {
+			repl = fmt.Sprintf("pc-0x%x", -delta)
+		}
+		if strings.HasSuffix(tok, ",") {
+			repl += ","
+		}
+		if out == nil {
+			out = append([]string(nil), insFields...)
+		}
+		out[i] = repl
+	}
+	if out == nil {
+		return insFields
+	}
+	return out
 }
