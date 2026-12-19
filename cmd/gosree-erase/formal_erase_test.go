@@ -459,3 +459,38 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizeObjdumpInstructionPCRelativeTargets(t *testing.T) {
+	// Identical forward branch at different archive offsets must normalize identically.
+	orig := normalizeObjdumpInstruction(strings.Fields("main.go:42 0x75c5 0f8615000000 JBE 0x75da"))
+	erased := normalizeObjdumpInstruction(strings.Fields("main.go:42 0x4ba1 0f8615000000 JBE 0x4bb6"))
+	if orig != "JBE PC+0x15" || orig != erased {
+		t.Fatalf("forward branch mismatch: orig=%q erased=%q", orig, erased)
+	}
+
+	// Backward branch must preserve signed displacement.
+	backOrig := normalizeObjdumpInstruction(strings.Fields("main.go:50 0x1fd0e 0f8422ffffff JE 0x1fc36"))
+	backErased := normalizeObjdumpInstruction(strings.Fields("main.go:50 0x20d0e 0f8422ffffff JE 0x20c36"))
+	if backOrig != "JE PC-0xd8" || backOrig != backErased {
+		t.Fatalf("backward branch mismatch: orig=%q erased=%q", backOrig, backErased)
+	}
+
+	// Different branch target displacement must NOT match (preserves drift detection).
+	drifted := normalizeObjdumpInstruction(strings.Fields("main.go:42 0x4ba1 0f8619000000 JBE 0x4bba"))
+	if drifted == orig {
+		t.Fatalf("drifted branch target unexpectedly matched: %q", drifted)
+	}
+
+	// CALL with relocation suffix preserves relocation while normalizing PC-relative target.
+	callOrig := normalizeObjdumpInstruction(strings.Fields("main.go:42 0x75df e800000000 CALL 0x75e4 [1:5]R_CALL:runtime.morestack_noctxt"))
+	callErased := normalizeObjdumpInstruction(strings.Fields("main.go:42 0x4bbb e800000000 CALL 0x4bc0 [1:5]R_CALL:runtime.morestack_noctxt"))
+	if callOrig != "CALL PC+0x5 [1:5]R_CALL:runtime.morestack_noctxt" || callOrig != callErased {
+		t.Fatalf("CALL normalization mismatch: orig=%q erased=%q", callOrig, callErased)
+	}
+
+	// Non-branch immediates and memory offsets must remain untouched.
+	mov := normalizeObjdumpInstruction(strings.Fields("main.go:42 0x75c0 4883ec10 SUBQ $0x10, SP"))
+	if mov != "SUBQ $0x10, SP" {
+		t.Fatalf("non-branch instruction altered: %q", mov)
+	}
+}

@@ -1382,7 +1382,51 @@ func compareArchiveTextEquivalence(
 var (
 	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	bareHexAddrRe   = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
+
+func isPCRelativeBranchOrCall(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "JMP" || mnemonic == "B" || mnemonic == "BL" {
+		return true
+	}
+	if strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "LOOP") {
+		return true
+	}
+	if strings.HasPrefix(mnemonic, "B.") {
+		return true
+	}
+	switch mnemonic {
+	case "BEQ", "BNE", "BLT", "BLE", "BGT", "BGE", "BLO", "BLS", "BHI", "BHS",
+		"BCS", "BCC", "BMI", "BPL", "BVS", "BVC", "CBZ", "CBNZ", "TBZ", "TBNZ":
+		return true
+	}
+	return false
+}
+
+func formatPCRelativeOffset(target, pc uint64) string {
+	if target >= pc {
+		return fmt.Sprintf("PC+0x%x", target-pc)
+	}
+	return fmt.Sprintf("PC-0x%x", pc-target)
+}
+
+func normalizeObjdumpInstruction(fields []string) string {
+	instFields := make([]string, len(fields)-3)
+	copy(instFields, fields[3:])
+	mnemonic := instFields[0]
+	if isPCRelativeBranchOrCall(mnemonic) {
+		if pc, err := strconv.ParseUint(strings.TrimPrefix(fields[1], "0x"), 16, 64); err == nil {
+			for i := 1; i < len(instFields); i++ {
+				if bareHexAddrRe.MatchString(instFields[i]) {
+					if target, err := strconv.ParseUint(instFields[i][2:], 16, 64); err == nil {
+						instFields[i] = formatPCRelativeOffset(target, pc)
+					}
+				}
+			}
+		}
+	}
+	return stmpCounterRe.ReplaceAllString(strings.Join(instFields, " "), "..stmp")
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1429,7 +1473,7 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		normalized := normalizeObjdumpInstruction(fields)
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
