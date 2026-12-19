@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/annot"
 )
 
 // The alias analysis is per-function Steensgaard unification: every pointer-bearing SSA value has a
@@ -195,7 +197,13 @@ func (g *graph) val(v ssa.Value) *node {
 	case *ssa.MakeInterface:
 		// An interface value is tracked when the value boxed in it is, whatever the interface: a
 		// pointer boxed as an error is still that pointer, though error itself counts as shareable.
-		if !g.st.cls.Shareable(v.Type()) || !g.st.cls.Shareable(v.X.Type()) {
+		if !g.st.cls.Shareable(v.Type()) || !g.st.cls.Shareable(v.X.Type()) || g.val(v.X) != nil {
+			n = g.newNode()
+		}
+	case *ssa.ChangeType:
+		// A type conversion preserves the underlying value: a closure or pointer converted to a
+		// shareable override type (such as context.CancelFunc) stays tracked when its source is.
+		if !g.st.cls.Shareable(v.Type()) || g.val(v.X) != nil {
 			n = g.newNode()
 		}
 	default:
@@ -1783,58 +1791,41 @@ func (g *graph) buildRev() {
 }
 
 func isCapPkgPath(path string) bool {
-	return path == "github.com/bharathvbcr/gosree/cap" || strings.HasSuffix(path, "/cap") || path == "cap"
+	return annot.IsCapPkgPath(path)
 }
 
 func isCapMove(fn *ssa.Function) bool {
 	if fn == nil {
 		return false
 	}
-	if obj := fn.Object(); obj != nil && obj.Pkg() != nil {
-		if isCapPkgPath(obj.Pkg().Path()) || obj.Pkg().Name() == "cap" {
-			if obj.Name() == "Move" {
-				return true
-			}
+	if obj := fn.Object(); obj != nil {
+		return annot.IsCapMoveName(obj.Pkg(), obj.Name())
+	}
+	if orig := fn.Origin(); orig != nil {
+		if obj := orig.Object(); obj != nil {
+			return annot.IsCapMoveName(obj.Pkg(), obj.Name())
 		}
 	}
-	if fn.Pkg != nil && fn.Pkg.Pkg != nil {
-		p := fn.Pkg.Pkg.Path()
-		if isCapPkgPath(p) || fn.Pkg.Pkg.Name() == "cap" {
-			name := fn.Name()
-			if name == "Move" || strings.HasPrefix(name, "Move[") {
-				return true
-			}
-		}
+	if fn.Pkg != nil {
+		return annot.IsCapMoveName(fn.Pkg.Pkg, fn.Name())
 	}
-	s := fn.String()
-	return strings.Contains(s, "/cap.Move") || strings.HasPrefix(s, "cap.Move")
+	return false
 }
 
 func isCapBorrowHelper(fn *ssa.Function) bool {
 	if fn == nil {
 		return false
 	}
-	if obj := fn.Object(); obj != nil && obj.Pkg() != nil {
-		if isCapPkgPath(obj.Pkg().Path()) || obj.Pkg().Name() == "cap" {
-			name := obj.Name()
-			if name == "BorrowMut" || name == "BorrowMub" || name == "Borrow" || name == "BorrowRef" || name == "BorrowRob" {
-				return true
-			}
+	if obj := fn.Object(); obj != nil {
+		return annot.IsCapBorrowHelperName(obj.Pkg(), obj.Name())
+	}
+	if orig := fn.Origin(); orig != nil {
+		if obj := orig.Object(); obj != nil {
+			return annot.IsCapBorrowHelperName(obj.Pkg(), obj.Name())
 		}
 	}
-	if fn.Pkg != nil && fn.Pkg.Pkg != nil {
-		p := fn.Pkg.Pkg.Path()
-		if isCapPkgPath(p) || fn.Pkg.Pkg.Name() == "cap" {
-			name := fn.Name()
-			if name == "BorrowMut" || strings.HasPrefix(name, "BorrowMut[") ||
-				name == "BorrowMub" || strings.HasPrefix(name, "BorrowMub[") ||
-				name == "Borrow" || strings.HasPrefix(name, "Borrow[") ||
-				name == "BorrowRef" || strings.HasPrefix(name, "BorrowRef[") ||
-				name == "BorrowRob" || strings.HasPrefix(name, "BorrowRob[") {
-				return true
-			}
-		}
+	if fn.Pkg != nil {
+		return annot.IsCapBorrowHelperName(fn.Pkg.Pkg, fn.Name())
 	}
-	s := fn.String()
-	return strings.Contains(s, "/cap.Borrow") || strings.HasPrefix(s, "cap.Borrow")
+	return false
 }

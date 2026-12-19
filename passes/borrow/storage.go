@@ -228,39 +228,8 @@ func commentGroupHasBorrow(cg *ast.CommentGroup) (string, bool) {
 	return "", false
 }
 
-func isBorrowTypeExpr(expr ast.Expr) bool {
-	if expr == nil {
-		return false
-	}
-	switch e := expr.(type) {
-	case *ast.IndexExpr: // cap.Mut[T] or Mut[T]
-		return isBorrowTypeName(e.X)
-	case *ast.IndexListExpr:
-		return isBorrowTypeName(e.X)
-	case *ast.SelectorExpr:
-		return isBorrowIdent(e.Sel.Name)
-	case *ast.Ident:
-		return isBorrowIdent(e.Name)
-	}
-	return false
-}
-
-func isBorrowTypeName(expr ast.Expr) bool {
-	switch e := expr.(type) {
-	case *ast.Ident:
-		return isBorrowIdent(e.Name)
-	case *ast.SelectorExpr:
-		return isBorrowIdent(e.Sel.Name)
-	}
-	return false
-}
-
-func isBorrowIdent(name string) bool {
-	switch name {
-	case "Mut", "Mub", "Ref", "Rob":
-		return true
-	}
-	return false
+func isBorrowTypeExpr(info *types.Info, expr ast.Expr) bool {
+	return annot.IsBorrowTypeExpr(info, expr)
 }
 
 func (sc *storageChecker) checkStructDeclarations() {
@@ -282,7 +251,7 @@ func (sc *storageChecker) checkStructDeclarations() {
 				for _, f := range st.Fields.List {
 					_, hasDocBorrow := commentGroupHasBorrow(f.Doc)
 					_, hasLineBorrow := commentGroupHasBorrow(f.Comment)
-					isMarker := isBorrowTypeExpr(f.Type)
+					isMarker := isBorrowTypeExpr(sc.pass.TypesInfo, f.Type)
 
 					if hasDocBorrow || hasLineBorrow || isMarker {
 						for _, id := range f.Names {
@@ -316,7 +285,7 @@ func (sc *storageChecker) checkGlobalDeclarations() {
 				}
 				_, hasDocBorrow := commentGroupHasBorrow(vs.Doc)
 				_, hasLineBorrow := commentGroupHasBorrow(vs.Comment)
-				isMarker := isBorrowTypeExpr(vs.Type)
+				isMarker := isBorrowTypeExpr(sc.pass.TypesInfo, vs.Type)
 
 				if hasDocBorrow || hasLineBorrow || gdHasBorrow || isMarker {
 					for _, id := range vs.Names {
@@ -1430,24 +1399,19 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				pos = resolveInstructionPos(ins, fn)
 			}
 			if callee := ins.Common().StaticCallee(); callee != nil {
-				cName := callee.Name()
-				if idx := strings.IndexByte(cName, '['); idx >= 0 {
-					cName = cName[:idx]
+				var pkg *types.Package
+				var name string
+				if obj := callee.Object(); obj != nil {
+					pkg, name = obj.Pkg(), obj.Name()
+				} else if orig := callee.Origin(); orig != nil && orig.Object() != nil {
+					pkg, name = orig.Object().Pkg(), orig.Object().Name()
+				} else if callee.Pkg != nil {
+					pkg, name = callee.Pkg.Pkg, callee.Name()
 				}
-				switch cName {
-				case "BorrowMut", "BorrowMub", "Borrow", "BorrowRef", "BorrowRob":
-					var pkg *types.Package
-					if callee.Pkg != nil {
-						pkg = callee.Pkg.Pkg
-					} else if callee.Object() != nil {
-						pkg = callee.Object().Pkg()
-					}
-					if (pkg != nil && (pkg.Name() == "cap" || strings.HasSuffix(pkg.Path(), "/cap"))) ||
-						strings.Contains(callee.String(), "/cap.Borrow") || strings.HasPrefix(callee.String(), "cap.Borrow") {
-						isBorrowVal[ins] = true
-						for _, arg := range ins.Common().Args {
-							isBorrowVal[arg] = true
-						}
+				if annot.IsCapBorrowHelperName(pkg, name) {
+					isBorrowVal[ins] = true
+					for _, arg := range ins.Common().Args {
+						isBorrowVal[arg] = true
 					}
 				}
 			}

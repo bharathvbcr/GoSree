@@ -5,7 +5,6 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
-	"strings"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/buildssa"
@@ -2029,15 +2028,14 @@ func calleeReturnedParamIndex(callee *ssa.Function) int {
 		return -1
 	}
 	var pkg *types.Package
-	if callee.Pkg != nil {
-		pkg = callee.Pkg.Pkg
-	} else if callee.Object() != nil {
+	if callee.Object() != nil {
 		pkg = callee.Object().Pkg()
+	} else if orig := callee.Origin(); orig != nil && orig.Object() != nil {
+		pkg = orig.Object().Pkg()
+	} else if callee.Pkg != nil {
+		pkg = callee.Pkg.Pkg
 	}
-	if pkg != nil && (pkg.Name() == "cap" || strings.HasSuffix(pkg.Path(), "/cap")) {
-		return -1
-	}
-	if strings.Contains(callee.String(), "/cap.Borrow") || strings.HasPrefix(callee.String(), "cap.Borrow") {
+	if annot.IsCapPkg(pkg) {
 		return -1
 	}
 	for _, b := range callee.Blocks {

@@ -474,7 +474,7 @@ func finalCells(st *state, fn *ssa.Function) map[ssa.Value]bool {
 				}
 			}
 		}
-		if cellGroupIsFinal(comp, inComp) {
+		if cellGroupIsFinal(st, comp, inComp) {
 			for _, v := range comp {
 				out[v] = true
 			}
@@ -483,7 +483,48 @@ func finalCells(st *state, fn *ssa.Function) map[ssa.Value]bool {
 	return out
 }
 
-func cellGroupIsFinal(comp []ssa.Value, inComp map[ssa.Value]bool) bool {
+func storesTrackedValue(st *state, v ssa.Value, seen map[ssa.Value]bool) bool {
+	if v == nil || seen[v] {
+		return false
+	}
+	seen[v] = true
+	switch v := v.(type) {
+	case *ssa.Const, *ssa.Function, *ssa.Builtin:
+		return false
+	case *ssa.MakeInterface:
+		return !st.cls.Shareable(v.X.Type()) || storesTrackedValue(st, v.X, seen)
+	case *ssa.ChangeType:
+		switch v.X.(type) {
+		case *ssa.Const, *ssa.Function, *ssa.Builtin:
+			return false
+		}
+		return !st.cls.Shareable(v.X.Type()) || storesTrackedValue(st, v.X, seen)
+	case *ssa.ChangeInterface:
+		return storesTrackedValue(st, v.X, seen)
+	case *ssa.Phi:
+		for _, e := range v.Edges {
+			if storesTrackedValue(st, e, seen) {
+				return true
+			}
+		}
+		return false
+	case *ssa.UnOp:
+		if v.Op == token.MUL {
+			if alloc, ok := v.X.(*ssa.Alloc); ok && alloc.Referrers() != nil {
+				for _, r := range *alloc.Referrers() {
+					if s, ok := r.(*ssa.Store); ok && s.Addr == alloc && storesTrackedValue(st, s.Val, seen) {
+						return true
+					}
+				}
+			}
+		}
+		return !st.cls.Shareable(v.Type())
+	default:
+		return !st.cls.Shareable(v.Type())
+	}
+}
+
+func cellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bool) bool {
 	var captures []*ssa.MakeClosure
 	var stores []*ssa.Store
 	for _, v := range comp {
@@ -502,6 +543,9 @@ func cellGroupIsFinal(comp []ssa.Value, inComp map[ssa.Value]bool) bool {
 				}
 			case *ssa.Store:
 				if r.Addr != v {
+					return false
+				}
+				if storesTrackedValue(st, r.Val, map[ssa.Value]bool{}) {
 					return false
 				}
 				stores = append(stores, r)

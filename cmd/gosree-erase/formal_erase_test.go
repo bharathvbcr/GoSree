@@ -459,3 +459,43 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizeObjdumpInstructionRebasesPCRelativeTargets(t *testing.T) {
+	// Same forward branch at two different archive offsets must normalize identically.
+	origJbe := normalizeObjdumpInstruction(0x75c0, true, []string{"JBE", "0x75da"})
+	erasedJbe := normalizeObjdumpInstruction(0x4b9c, true, []string{"JBE", "0x4bb6"})
+	if origJbe != "JBE pc+0x1a" || origJbe != erasedJbe {
+		t.Fatalf("expected identical rebased JBE: orig=%q erased=%q", origJbe, erasedJbe)
+	}
+
+	// Same backward branch at two different archive offsets must normalize identically.
+	origJe := normalizeObjdumpInstruction(0x1fd0e, true, []string{"JE", "0x1fc36"})
+	erasedJe := normalizeObjdumpInstruction(0x1010e, true, []string{"JE", "0x10036"})
+	if origJe != "JE pc-0xd8" || origJe != erasedJe {
+		t.Fatalf("expected identical rebased JE: orig=%q erased=%q", origJe, erasedJe)
+	}
+
+	// CALL with relocation suffix must rebase target while preserving relocation metadata.
+	origCall := normalizeObjdumpInstruction(0x75df, true, []string{"CALL", "0x75e4", "[1:5]R_CALL:runtime.morestack_noctxt"})
+	erasedCall := normalizeObjdumpInstruction(0x4bbb, true, []string{"CALL", "0x4bc0", "[1:5]R_CALL:runtime.morestack_noctxt"})
+	if origCall != "CALL pc+0x5 [1:5]R_CALL:runtime.morestack_noctxt" || origCall != erasedCall {
+		t.Fatalf("expected identical rebased CALL: orig=%q erased=%q", origCall, erasedCall)
+	}
+
+	// Genuine relative target drift must still differ.
+	driftedJbe := normalizeObjdumpInstruction(0x4b9c, true, []string{"JBE", "0x4bbc"})
+	if driftedJbe == origJbe {
+		t.Fatalf("expected drifted branch target to differ from %q, got %q", origJbe, driftedJbe)
+	}
+
+	// Non-branch immediates and memory displacements must not be rewritten.
+	mov := normalizeObjdumpInstruction(0x75c0, true, []string{"MOVL", "$0x10,", "AX"})
+	if mov != "MOVL $0x10, AX" {
+		t.Fatalf("unexpected rewrite of MOVL: %q", mov)
+	}
+	cmp := normalizeObjdumpInstruction(0x75c0, true, []string{"CMPQ", "SP,", "0x10(R14)"})
+	if cmp != "CMPQ SP, 0x10(R14)" {
+		t.Fatalf("unexpected rewrite of CMPQ: %q", cmp)
+	}
+}
+

@@ -1429,8 +1429,57 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		pc, pcErr := strconv.ParseUint(strings.TrimPrefix(fields[1], "0x"), 16, 64)
+		normalized := normalizeObjdumpInstruction(pc, pcErr == nil, fields[3:])
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func isPCRelativeBranchOrCall(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "JMP" || mnemonic == "B" || mnemonic == "BL" ||
+		mnemonic == "CBZ" || mnemonic == "CBNZ" || mnemonic == "TBZ" || mnemonic == "TBNZ" {
+		return true
+	}
+	if len(mnemonic) >= 2 && mnemonic[0] == 'J' {
+		return true
+	}
+	if len(mnemonic) >= 2 && mnemonic[0] == 'B' && (mnemonic[1] == '.' || (len(mnemonic) == 3 && mnemonic != "BIC" && mnemonic != "BFI" && mnemonic != "BFM" && mnemonic != "BFX")) {
+		return true
+	}
+	return false
+}
+
+func parseBareHexAddr(tok string) (uint64, bool) {
+	if !strings.HasPrefix(tok, "0x") || len(tok) <= 2 {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(tok[2:], 16, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func normalizeObjdumpInstruction(pc uint64, hasPC bool, instFields []string) string {
+	if len(instFields) == 0 {
+		return ""
+	}
+	out := make([]string, len(instFields))
+	copy(out, instFields)
+	if hasPC && isPCRelativeBranchOrCall(out[0]) {
+		for i := 1; i < len(out); i++ {
+			if strings.HasPrefix(out[i], "[") {
+				break
+			}
+			if target, ok := parseBareHexAddr(out[i]); ok {
+				if target >= pc {
+					out[i] = fmt.Sprintf("pc+0x%x", target-pc)
+				} else {
+					out[i] = fmt.Sprintf("pc-0x%x", pc-target)
+				}
+			}
+		}
+	}
+	return stmpCounterRe.ReplaceAllString(strings.Join(out, " "), "..stmp")
 }
