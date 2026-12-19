@@ -459,3 +459,57 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizeBranchTargetPC(t *testing.T) {
+	cases := []struct {
+		name string
+		pc   string
+		in   []string
+		want string
+	}{
+		{
+			name: "forward_jbe",
+			pc:   "0x2d44",
+			in:   []string{"JBE", "0x2d6b"},
+			want: "JBE PC+0x27",
+		},
+		{
+			name: "backward_jmp",
+			pc:   "0x2d6b",
+			in:   []string{"JMP", "0x2d44"},
+			want: "JMP PC-0x27",
+		},
+		{
+			name: "call_with_relocation",
+			pc:   "0x2d70",
+			in:   []string{"CALL", "0x2d75", "[1:5]R_CALL:runtime.morestack_noctxt"},
+			want: "CALL PC+0x5 [1:5]R_CALL:runtime.morestack_noctxt",
+		},
+		{
+			name: "symbolic_jmp_untouched",
+			pc:   "0x2d75",
+			in:   []string{"JMP", "main.ShadowedLocalCap(SB)"},
+			want: "JMP main.ShadowedLocalCap(SB)",
+		},
+		{
+			name: "non_branch_immediate_untouched",
+			pc:   "0x2d50",
+			in:   []string{"MOVL", "$0x10,", "AX"},
+			want: "MOVL $0x10, AX",
+		},
+		{
+			name: "non_branch_mem_offset_untouched",
+			pc:   "0x2d40",
+			in:   []string{"CMPQ", "SP,", "0x10(R14)"},
+			want: "CMPQ SP, 0x10(R14)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := strings.Join(normalizeBranchTargetPC(tc.pc, tc.in), " ")
+			if got != tc.want {
+				t.Fatalf("normalizeBranchTargetPC(%q, %v) = %q, want %q", tc.pc, tc.in, got, tc.want)
+			}
+		})
+	}
+}
