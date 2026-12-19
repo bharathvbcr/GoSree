@@ -1774,9 +1774,11 @@ func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip in
 		}
 		return g.val(v)
 	}
-	// derefRead walks depth loads forward from c.
+	// derefRead walks depth loads forward from c. Summary links are field-insensitive, so each
+	// dereferenced container collapses its fields to match any field the callee may have accessed.
 	derefRead := func(c *node, depth int) *node {
 		for i := 0; c != nil && i < depth; i++ {
+			g.addFieldCollapse(c)
 			next := g.newNode()
 			g.addLoad(c, next)
 			c = next
@@ -1787,6 +1789,7 @@ func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip in
 	// intermediate object nodes so multi-depth links propagate through fresh allocations.
 	derefAlias := func(c *node, depth int) *node {
 		for i := 0; c != nil && i < depth; i++ {
+			g.addFieldCollapse(c)
 			next := g.newNode()
 			if i+1 < depth {
 				mid := g.newObj(false)
@@ -1904,9 +1907,16 @@ func (g *graph) builtin(ins ssa.Instruction, b *ssa.Builtin, args []ssa.Value, r
 		if len(args) == 2 && !g.st.cls.Shareable(elemType(args[0].Type())) {
 			dn, sn := g.val(args[0]), g.val(args[1])
 			if dn != nil && sn != nil {
-				tmp := g.newNode()
-				g.addLoad(sn, tmp)
-				g.addStore(dn, tmp)
+				et := elemType(args[0].Type())
+				srcElem := g.newNode()
+				g.addFieldVal(sn, fieldElem, srcElem, et)
+				dstElem := g.newNode()
+				g.addFieldAddr(dn, fieldElem, dstElem)
+				if isAggregateType(et) {
+					g.addStructStore(dstElem, srcElem, et)
+				} else {
+					g.addStore(dstElem, srcElem)
+				}
 			}
 		}
 	case "recover":

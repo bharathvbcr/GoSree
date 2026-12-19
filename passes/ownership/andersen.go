@@ -311,9 +311,10 @@ type solverConstraints struct {
 	copyEdges    []sparseBitset
 	loadEdges    map[uint32][]uint32
 	storeEdges   map[uint32][]uint32
-	fieldEdges    map[uint32][]fieldEdge
-	structCopies  map[uint32][]structCopyEdge
-	collapseNodes map[uint32]bool
+	fieldEdges      map[uint32][]fieldEdge
+	structCopies    map[uint32][]structCopyEdge
+	structStoreSrcs map[uint32][]structCopyEdge
+	collapseNodes   map[uint32]bool
 	rawEvents     map[uint32][]event
 	derefEvents   map[uint32][]event
 	hasEdges      bool
@@ -571,6 +572,10 @@ func (g *graph) addStructStore(ptr, src *node, typ types.Type) {
 		cs.structCopies = map[uint32][]structCopyEdge{}
 	}
 	cs.structCopies[ptr.id] = append(cs.structCopies[ptr.id], structCopyEdge{other: src.id, typ: typ, isStore: true})
+	if cs.structStoreSrcs == nil {
+		cs.structStoreSrcs = map[uint32][]structCopyEdge{}
+	}
+	cs.structStoreSrcs[src.id] = append(cs.structStoreSrcs[src.id], structCopyEdge{other: ptr.id, typ: typ, isStore: true})
 	cs.hasEdges = true
 }
 
@@ -743,7 +748,7 @@ func (g *graph) solve() {
 		if (int(id) < len(cs.copyEdges) && !cs.copyEdges[id].isEmpty()) ||
 			len(cs.fieldEdges[id]) > 0 || len(cs.loadEdges[id]) > 0 ||
 			len(cs.storeEdges[id]) > 0 || len(cs.structCopies[id]) > 0 ||
-			cs.collapseNodes[id] {
+			len(cs.structStoreSrcs[id]) > 0 || cs.collapseNodes[id] {
 			enqueue(n)
 		}
 	}
@@ -785,21 +790,31 @@ func (g *graph) solve() {
 			continue
 		}
 
-		// 0. Collapse fields on locations punned via unsafe.Pointer.
+		// 0. Collapse fields on locations punned via unsafe.Pointer or linked via field-insensitive summaries.
 		if cs.collapseNodes[uid] {
 			delta.forEach(func(oid uint32) {
-				o := g.allNodes[oid].find()
-				if !o.fieldCollapsed {
-					o.fieldCollapsed = true
-					for i := range o.fields {
-						f := o.fields[i].node.find()
-						if f != o {
-							if cs.addCopyEdge(o.id, f.id) && f.pts.unionWith(&o.pts) {
+				root := g.allNodes[oid].find()
+				if root.fieldCollapsed {
+					return
+				}
+				root.fieldCollapsed = true
+				stack := []*node{root}
+				for len(stack) > 0 {
+					cur := stack[len(stack)-1]
+					stack = stack[:len(stack)-1]
+					for i := range cur.fields {
+						f := cur.fields[i].node.find()
+						if f != root {
+							if cs.addCopyEdge(root.id, f.id) && f.pts.unionWith(&root.pts) {
 								enqueue(f)
 							}
-							if cs.addCopyEdge(f.id, o.id) && o.pts.unionWith(&f.pts) {
-								enqueue(o)
+							if cs.addCopyEdge(f.id, root.id) && root.pts.unionWith(&f.pts) {
+								enqueue(root)
 							}
+						}
+						if !f.fieldCollapsed {
+							f.fieldCollapsed = true
+							stack = append(stack, f)
 						}
 					}
 				}
@@ -882,6 +897,32 @@ func (g *graph) solve() {
 						})
 					})
 				}
+			}
+		}
+		if sss := cs.structStoreSrcs[uid]; len(sss) > 0 {
+			if seenStructCopy == nil {
+				seenStructCopy = map[pairKey]bool{}
+			}
+			for i := 0; i < len(sss); i++ {
+				sc := sss[i]
+				ptr := g.allNodes[sc.other].find()
+				delta.forEach(func(sid uint32) {
+					if len(g.allNodes) > maxAndersenNodes {
+						return
+					}
+					s := g.allNodes[sid].find()
+					ptr.pts.forEach(func(oid uint32) {
+						if len(g.allNodes) > maxAndersenNodes {
+							return
+						}
+						o := g.allNodes[oid].find()
+						pk := pairKey{s.id, o.id}
+						if !seenStructCopy[pk] {
+							seenStructCopy[pk] = true
+							g.copyAggregateFields(s, o, sc.typ, 0, enqueue)
+						}
+					})
+				})
 			}
 		}
 
@@ -1099,6 +1140,7 @@ func (g *graph) collapseSCC(scc []uint32) *node {
 		rep.size += other.size
 		rep.isObj = rep.isObj || other.isObj
 		rep.prepopulated = rep.prepopulated || other.prepopulated
+		rep.fieldCollapsed = rep.fieldCollapsed || other.fieldCollapsed
 		rep.pts.unionWith(&other.pts)
 		rep.events = append(rep.events, other.events...)
 		other.events = nil
@@ -1123,6 +1165,14 @@ func (g *graph) collapseSCC(scc []uint32) *node {
 		if osc := cs.structCopies[other.id]; len(osc) > 0 {
 			cs.structCopies[rep.id] = append(cs.structCopies[rep.id], osc...)
 			delete(cs.structCopies, other.id)
+		}
+		if oss := cs.structStoreSrcs[other.id]; len(oss) > 0 {
+			cs.structStoreSrcs[rep.id] = append(cs.structStoreSrcs[rep.id], oss...)
+			delete(cs.structStoreSrcs, other.id)
+		}
+		if cs.collapseNodes[other.id] {
+			cs.collapseNodes[rep.id] = true
+			delete(cs.collapseNodes, other.id)
 		}
 		if ore := cs.rawEvents[other.id]; len(ore) > 0 {
 			cs.rawEvents[rep.id] = append(cs.rawEvents[rep.id], ore...)

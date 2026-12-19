@@ -31,15 +31,13 @@ func addThenMove(ch chan *Tree) {
 	ch <- root
 }
 
-// A child reached through first is owned when the root is; moving the child moves its own memory
-// while leaving disjoint sibling fields of root (like root.val) usable.
+// A child reached through first is owned when the root is, and moving it moves the root's memory.
 func firstThenMove(ch chan *Tree) {
 	root := &Tree{}
 	root.add(&Tree{})
 	first := root.first()
 	ch <- first
-	_ = root.val
-	_ = first.val // want `SAFE003: the result of first is used after it was sent on a channel`
+	_ = root.val // want `SAFE003: composite literal is used after it was sent on a channel`
 }
 
 // Joining a fresh value to a parameter's memory makes it the caller's memory too.
