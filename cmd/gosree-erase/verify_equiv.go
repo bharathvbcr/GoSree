@@ -1429,8 +1429,63 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		instrTokens := fields[3:]
+		if instrPC, err := strconv.ParseUint(strings.TrimPrefix(fields[1], "0x"), 16, 64); err == nil {
+			instrTokens = normalizePCRelativeTargets(instrPC, instrTokens)
+		}
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(instrTokens, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+// normalizePCRelativeTargets rewrites bare hex target addresses on branch/call
+// instructions to signed PC-relative displacements (pc+0x.../pc-0x...). Go 1.27's
+// `go tool objdump` on package archives reports object-file offsets as PCs, so
+// removing the cap import shifts every function's base offset by a constant even
+// when the generated machine instructions and branch displacements are identical.
+func normalizePCRelativeTargets(instrPC uint64, tokens []string) []string {
+	if len(tokens) < 2 || !isBranchOrCallMnemonic(tokens[0]) {
+		return tokens
+	}
+	var out []string
+	for i := 1; i < len(tokens); i++ {
+		tok := tokens[i]
+		if !strings.HasPrefix(tok, "0x") {
+			continue
+		}
+		target, err := strconv.ParseUint(tok[2:], 16, 64)
+		if err != nil {
+			continue
+		}
+		if out == nil {
+			out = append([]string(nil), tokens...)
+		}
+		delta := int64(target) - int64(instrPC)
+		if delta >= 0 {
+			out[i] = fmt.Sprintf("pc+0x%x", uint64(delta))
+		} else {
+			out[i] = fmt.Sprintf("pc-0x%x", uint64(-delta))
+		}
+	}
+	if out == nil {
+		return tokens
+	}
+	return out
+}
+
+func isBranchOrCallMnemonic(mnemonic string) bool {
+	if mnemonic == "CALL" || strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "LOOP") {
+		return true
+	}
+	if mnemonic == "B" || mnemonic == "BL" || strings.HasPrefix(mnemonic, "B.") {
+		return true
+	}
+	switch mnemonic {
+	case "BEQ", "BNE", "BCS", "BHS", "BCC", "BLO", "BMI", "BPL",
+		"BVS", "BVC", "BHI", "BLS", "BGE", "BLT", "BGT", "BLE", "BAL", "BNV",
+		"CBZ", "CBNZ", "TBZ", "TBNZ":
+		return true
+	}
+	return false
 }
