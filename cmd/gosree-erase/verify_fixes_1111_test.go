@@ -230,3 +230,44 @@ func TestVerifyDirectoriesCancelled(t *testing.T) {
 		t.Errorf("pre-cancelled: err %v, %d calls", err, calls)
 	}
 }
+
+func TestNormalizeBranchTargetsAndTextHeaderRe(t *testing.T) {
+	// Generic and pointer-receiver TEXT headers must match full symbol names.
+	headers := []struct {
+		line string
+		want string
+	}{
+		{"TEXT main.ShadowedLocalCap(SB) /tmp/main.go", "main.ShadowedLocalCap"},
+		{"TEXT example.com/p.(*T).Method(SB) /tmp/p.go", "example.com/p.(*T).Method"},
+		{"TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go", "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap"},
+	}
+	for _, tc := range headers {
+		m := anyTextHeaderRe.FindStringSubmatch(tc.line)
+		if m == nil || m[1] != tc.want {
+			t.Fatalf("anyTextHeaderRe(%q) = %v, want %q", tc.line, m, tc.want)
+		}
+	}
+
+	// Shifted archive base addresses normalize to identical function-relative targets.
+	origJBE := strings.Join(normalizeBranchTargets([]string{"JBE", "0x75da"}, 0x75d0), " ")
+	erasedJBE := strings.Join(normalizeBranchTargets([]string{"JBE", "0x4bb6"}, 0x4bac), " ")
+	if origJBE != "JBE func+0xa" || origJBE != erasedJBE {
+		t.Fatalf("branch normalization mismatch: orig=%q erased=%q", origJBE, erasedJBE)
+	}
+
+	// Real branch-target drift must still produce distinct normalized targets.
+	driftedJBE := strings.Join(normalizeBranchTargets([]string{"JBE", "0x4bb8"}, 0x4bac), " ")
+	if driftedJBE == origJBE {
+		t.Fatalf("drifted branch target must not match: %q", driftedJBE)
+	}
+
+	// Relocations and non-branch immediates must be preserved untouched.
+	callNorm := strings.Join(normalizeBranchTargets([]string{"CALL", "0x75e4", "[1:5]R_CALL:runtime.morestack_noctxt"}, 0x75d0), " ")
+	if callNorm != "CALL func+0x14 [1:5]R_CALL:runtime.morestack_noctxt" {
+		t.Fatalf("call normalization = %q", callNorm)
+	}
+	movNorm := strings.Join(normalizeBranchTargets([]string{"MOVQ", "$0x75da,", "AX"}, 0x75d0), " ")
+	if movNorm != "MOVQ $0x75da, AX" {
+		t.Fatalf("non-branch instruction must not be rewritten: %q", movNorm)
+	}
+}
