@@ -138,7 +138,7 @@ func runParallel(b *testing.B) {
 	n := 0
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			n++ // MISS(SAFE008): b.RunParallel runs body on GOMAXPROCS goroutines at once. Witness sp_w_runparallel
+			n++ // HIT(SAFE008): b.RunParallel runs body on GOMAXPROCS goroutines at once. Witness sp_w_runparallel
 		}
 	})
 }
