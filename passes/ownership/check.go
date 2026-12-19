@@ -45,7 +45,7 @@ func (st *state) checkTransfers(g *graph) {
 
 func (st *state) checkTransfer(g *graph, t transfer) {
 	borrowEscaped := st.checkBorrowEscape(g, t)
-	if sp, ok := spawnOf(t.instr); ok && sp.repeated && t.v == sp.fn && !borrowEscaped {
+	if sp, ok := st.spawnOf(t.instr); ok && sp.repeated && t.v == sp.fn && !borrowEscaped {
 		st.checkHandlerWrites(sp, t.pos)
 	}
 	if borrowEscaped && t.what != "captured by a goroutine" {
@@ -73,6 +73,12 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 				// it was handed over, unless the call can run again: the value may then be what
 				// an earlier round handed back.
 				if e.instr != nil && e.instr == t.instr && !after(e.instr) {
+					continue
+				}
+				// A callback parameter that this function spawns on another goroutine is checked
+				// at every caller (via FuncFact.Spawns / SpawnEffects), not reported as unowned
+				// inside the wrapper itself.
+				if e.param >= 0 && g.fn != nil && st.summary(g.fn).spawns(e.param) {
 					continue
 				}
 				foreign = append(foreign, e)
@@ -322,7 +328,7 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 	}
 
 	// 2. Goroutine closure capture (go statement or spawner callback)
-	if sp, ok := spawnOf(t.instr); ok {
+	if sp, ok := st.spawnOf(t.instr); ok {
 		if t.what == "captured by a goroutine" || t.what == "started as a goroutine" || sp.via != "" {
 			borrows := st.identifyCapturedBorrowsSpawn(g, sp)
 			if len(borrows) > 0 {
@@ -961,7 +967,7 @@ func (st *state) findBorrowsInLitInSyntax(fl *ast.FuncLit, outerSyntax ast.Node,
 }
 
 func (st *state) identifyCapturedBorrows(g *graph, goIns *ssa.Go) []capturedBorrow {
-	sp, ok := spawnOf(goIns)
+	sp, ok := st.spawnOf(goIns)
 	if !ok {
 		return nil
 	}

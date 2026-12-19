@@ -38,6 +38,20 @@ type FuncFact struct {
 	Links []Link
 	// Acquires are the parameter mutexes the function returns holding (lockset.go).
 	Acquires []acquire
+	// InferredIso[i]: parameter i is an unannotated parameter inferred to take exclusive ownership
+	// because it only flows into exclusive sinks and every caller checks ownership.
+	InferredIso []bool
+	// FreshProv[k]: per-result freshness provenance (FreshAlloc, FreshParamAlias, FreshGlobalAlias,
+	// FreshUnknown) distinguishing newly allocated returns from parameter/global aliases.
+	FreshProv []FreshProvenance
+	// CapEdges are directional capability edges between parameter field paths, receiver fields,
+	// and return values (capped at maxCapFieldDepth and maxCapEdgesPerFunc).
+	CapEdges []CapEdge
+	// SpawnEffects describe polymorphic callback spawn effects (e.g. SafeGoWG, goFunc,
+	// WatchFileForUpdates) including callback index, repetition flag, and paired sync/wait info.
+	SpawnEffects []SpawnEffect
+	// WaitEffects describe unconditional wait operations on a parameter or receiver field.
+	WaitEffects []WaitEffect
 	// Unknown: gosree could not analyse the function (it has no body, or depends on one that could
 	// not be), so Leaks and Writes are all set by assumption, not because it was seen to do either.
 	Unknown bool
@@ -93,6 +107,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if f.Unknown {
 		flags |= 1 << 1
 	}
+	if f.hasExtV2() {
+		flags |= flagExtV2
+	}
 	buf := make([]byte, 0, 16+len(f.Links)*8+len(f.Acquires)*12)
 	buf = append(buf, flags)
 	buf = appendBoolBits(buf, f.Leaks)
@@ -114,6 +131,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = binary.AppendUvarint(buf, uint64(len(a.Steps)))
 		buf = append(buf, a.Steps...)
 		buf = append(buf, byte(a.Mode))
+	}
+	if f.hasExtV2() {
+		buf = appendExtV2(buf, f)
 	}
 	return buf, nil
 }
@@ -200,6 +220,17 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.Acquires = nil
 	}
+	if (flags & flagExtV2) != 0 {
+		if err := decodeExtV2(f, rest); err != nil {
+			return err
+		}
+	} else {
+		f.InferredIso = nil
+		f.FreshProv = nil
+		f.CapEdges = nil
+		f.SpawnEffects = nil
+		f.WaitEffects = nil
+	}
 	return nil
 }
 
@@ -233,6 +264,7 @@ type summary struct {
 	// has it: no other function has a contract worked out from its body.
 	leakBesides []bool
 	isoParam    []bool
+	inferredIso []bool
 	spawnParam  []bool
 	leakFree    []bool
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
@@ -241,9 +273,16 @@ type summary struct {
 	writeFree   []bool
 	fresh       bool
 	freshResult []bool
+	freshProv   []FreshProvenance
 	// links are the parameters and results the function joins (FuncFact.Links).
-	links    []Link
-	acquires []acquire
+	links        []Link
+	capEdges     []CapEdge
+	spawnEffects []SpawnEffect
+	waitEffects  []WaitEffect
+	acquires     []acquire
+	// evaluated tracks whether summarise has run at least once on this function (for monotone
+	// first-evaluation initialization of inferredIso and waitEffects).
+	evaluated bool
 	// pessimistic marks a summary for a function gosree could not analyse.
 	pessimistic bool
 }
@@ -265,7 +304,26 @@ func (s *summary) leaksBesidesContract(i int) bool {
 
 func (s *summary) isIso(i int) bool { return i < len(s.isoParam) && s.isoParam[i] }
 
+func (s *summary) isInferredIso(i int) bool {
+	return !s.pessimistic && i < len(s.inferredIso) && s.inferredIso[i]
+}
+
+func (s *summary) isOwnedParam(i int) bool { return s.isIso(i) || s.isInferredIso(i) }
+
 func (s *summary) spawns(i int) bool { return i < len(s.spawnParam) && s.spawnParam[i] }
+
+func (s *summary) resultFreshProv(k int) FreshProvenance {
+	if s.pessimistic {
+		return FreshProvenance{Kind: FreshUnknown, ParamIdx: -1}
+	}
+	if k >= 0 && k < len(s.freshProv) {
+		return s.freshProv[k]
+	}
+	if s.isFreshResult(k) {
+		return FreshProvenance{Kind: FreshAlloc, ParamIdx: -1}
+	}
+	return FreshProvenance{Kind: FreshUnknown, ParamIdx: -1}
+}
 
 func (s *summary) freeLeaks(j int) bool {
 	if s.pessimistic || j >= len(s.leakFree) {
@@ -316,12 +374,15 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		nRes = fn.Signature.Results().Len()
 	}
 	fr := make([]bool, nRes)
+	fp := make([]FreshProvenance, nRes)
 	for k := range fr {
 		fr[k] = true
+		fp[k] = FreshProvenance{Kind: FreshAlloc, ParamIdx: -1}
 	}
 	s := &summary{
-		leakParam: make([]bool, len(fn.Params)),
-		isoParam:  make([]bool, len(fn.Params)),
+		leakParam:   make([]bool, len(fn.Params)),
+		isoParam:    make([]bool, len(fn.Params)),
+		inferredIso: make([]bool, len(fn.Params)),
 
 		leakBesides: make([]bool, len(fn.Params)),
 		spawnParam:  make([]bool, len(fn.Params)),
@@ -331,6 +392,7 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		writeFree:   make([]bool, len(fn.FreeVars)),
 		fresh:       true,
 		freshResult: fr,
+		freshProv:   fp,
 	}
 	for i, p := range fn.Params {
 		s.isoParam[i] = st.isIsoParam(p)
@@ -411,14 +473,19 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		return pessimistic
 	}
 	s := &summary{
-		leakParam:   f.Leaks,
-		isoParam:    f.Iso,
-		spawnParam:  f.Spawns,
-		writeParam:  f.Writes,
-		fresh:       f.Fresh,
-		freshResult: f.FreshResult,
-		links:       f.Links,
-		acquires:    f.Acquires,
+		leakParam:    f.Leaks,
+		isoParam:     f.Iso,
+		inferredIso:  f.InferredIso,
+		spawnParam:   f.Spawns,
+		writeParam:   f.Writes,
+		fresh:        f.Fresh,
+		freshResult:  f.FreshResult,
+		freshProv:    f.FreshProv,
+		links:        f.Links,
+		capEdges:     f.CapEdges,
+		spawnEffects: f.SpawnEffects,
+		waitEffects:  f.WaitEffects,
+		acquires:     f.Acquires,
 	}
 	if c, ok := capContracts[obj.FullName()]; ok && c.freshResult {
 		s.fresh = true
@@ -457,6 +524,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		leakParam:   make([]bool, n),
 		leakBesides: make([]bool, n),
 		isoParam:    make([]bool, n),
+		inferredIso: make([]bool, n),
 		spawnParam:  make([]bool, n),
 		writeParam:  make([]bool, n),
 		leakFree:    make([]bool, len(w.FreeVars)),
@@ -468,9 +536,29 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		s.leakParam[i] = ms.leaks(i + shift)
 		s.leakBesides[i] = ms.leaksBesidesContract(i + shift)
 		s.isoParam[i] = ms.isIso(i + shift)
+		s.inferredIso[i] = ms.isInferredIso(i + shift)
 		s.spawnParam[i] = ms.spawns(i + shift)
 		s.writeParam[i] = ms.writes(i + shift)
 	}
+	for _, se := range ms.spawnEffects {
+		cb := se.CallbackParam - shift
+		if cb < 0 || cb >= n {
+			continue
+		}
+		nse := SpawnEffect{
+			CallbackParam: cb,
+			Repeated:      se.Repeated,
+			Handler:       se.Handler,
+			SyncParam:     -1,
+		}
+		if se.SyncParam >= shift && (se.SyncParam != 0 || (shift == 0 && len(method.Params) > 0 && n > 0 && types.Identical(w.Params[0].Type(), method.Params[0].Type()))) {
+			nse.SyncParam = se.SyncParam - shift
+			nse.SyncFieldPath = se.SyncFieldPath
+			nse.WaitMethod = se.WaitMethod
+		}
+		s.spawnEffects = append(s.spawnEffects, nse)
+	}
+	s.spawnEffects = mergeSpawnEffects(nil, s.spawnEffects)
 	keepReceiver := func() {
 		switch {
 		case shift == 1 && len(s.leakFree) > 0:
@@ -526,7 +614,15 @@ func (st *state) summaryRead(fn *ssa.Function) *summary {
 			readers = map[*ssa.Function]bool{}
 			st.sumReaders[fn] = readers
 		}
-		readers[st.sumFor] = true
+		if !readers[st.sumFor] {
+			readers[st.sumFor] = true
+			if idx, ok := st.fnIdx[st.sumFor]; ok {
+				if st.sumReaderIdx == nil {
+					st.sumReaderIdx = map[*ssa.Function][]int{}
+				}
+				st.sumReaderIdx[fn] = append(st.sumReaderIdx[fn], idx)
+			}
+		}
 	}
 	return s
 }
@@ -688,6 +784,60 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 		}
 	}
 	s.links = mergeLinks(nil, links)
+
+	// Infer implicit ownership transfer for unannotated non-receiver parameters of eligible
+	// unexported helpers that only flow into exclusive sinks (evTransfer) with no escape,
+	// return, other foreign alias, or link.
+	if st.inferredIsoEligible[fn] {
+		hasRecv := fn.Signature != nil && fn.Signature.Recv() != nil
+		for i, p := range fn.Params {
+			if (hasRecv && i == 0) || s.isoParam[i] || s.spawnParam[i] {
+				continue
+			}
+			n := g.val(p)
+			if n == nil {
+				continue
+			}
+			hasTransfer := false
+			hasDisqualifier := false
+			for c := range g.region(n) {
+				for _, e := range c.events {
+					switch e.kind {
+					case evWrite:
+					case evTransfer:
+						if e.byContract != 0 {
+							hasDisqualifier = true
+						} else {
+							hasTransfer = true
+						}
+					case evForeign:
+						if e.param != i {
+							hasDisqualifier = true
+						}
+					default:
+						hasDisqualifier = true
+					}
+				}
+			}
+			if !hasTransfer || hasDisqualifier {
+				continue
+			}
+			linked := false
+			for _, l := range s.links {
+				if l.A == i || l.B == i {
+					linked = true
+					break
+				}
+			}
+			if !linked {
+				s.inferredIso[i] = true
+			}
+		}
+	}
+
+	extractCapEdgesAndFreshProv(fn, g, s, st)
+	extractSpawnAndWaitEffects(fn, g, s, st)
+	s.evaluated = true
 	return s
 }
 
@@ -753,11 +903,16 @@ func fwdHas(g *graph, n *node, bad func(event) bool) bool {
 }
 
 func sameSummary(a, b *summary) bool {
-	return a.fresh == b.fresh && slices.Equal(a.freshResult, b.freshResult) &&
-		slices.Equal(a.leakParam, b.leakParam) && slices.Equal(a.spawnParam, b.spawnParam) &&
+	return a.pessimistic == b.pessimistic &&
+		a.fresh == b.fresh && slices.Equal(a.freshResult, b.freshResult) &&
+		slices.Equal(a.freshProv, b.freshProv) &&
+		slices.Equal(a.leakParam, b.leakParam) && slices.Equal(a.inferredIso, b.inferredIso) &&
+		slices.Equal(a.spawnParam, b.spawnParam) &&
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
-		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) && slices.Equal(a.links, b.links)
+		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) &&
+		slices.Equal(a.links, b.links) && slices.Equal(a.capEdges, b.capEdges) &&
+		slices.Equal(a.spawnEffects, b.spawnEffects) && slices.Equal(a.waitEffects, b.waitEffects)
 }
 
 // orInto returns next with every flag prev set also set.
@@ -779,28 +934,36 @@ func andInto(prev, next []bool) []bool {
 	return out
 }
 
-// computeSummaries iterates to the greatest fixpoint: every function starts optimistic and only
-// ever becomes more pessimistic, so the loop terminates. Functions are evaluated in bottom-up
-// post-order and re-queued when a summary changes: along intra-package caller edges, and to every
-// function that read the summary while its own was worked out (summaryRead).
+// computeSummaries partitions the intra-package call graph into Tarjan SCCs, processes each SCC in
+// bottom-up topological order (callees before callers), and runs a monotone local fixpoint within
+// cyclic SCCs. Indirect cross-SCC readers recorded by summaryRead are re-queued using deterministic
+// indexed reader lists (sumReaderIdx) instead of scanning all package functions.
 func (st *state) computeSummaries(fns []*ssa.Function) {
+	st.computingSummaries = true
+	defer func() { st.computingSummaries = false }()
+
 	inPkg := make(map[*ssa.Function]bool, len(fns))
-	for _, fn := range fns {
+	st.fnIdx = make(map[*ssa.Function]int, len(fns))
+	for i, fn := range fns {
 		inPkg[fn] = true
+		st.fnIdx[fn] = i
 		if len(fn.Blocks) == 0 {
 			st.sums[fn] = pessimistic
 		} else {
 			st.sums[fn] = optimistic(fn, st)
 		}
 	}
+	st.inferredIsoEligible = computeInferredIsoEligible(fns, inPkg)
+
 	callees := make(map[*ssa.Function][]*ssa.Function, len(fns))
 	callers := make(map[*ssa.Function][]*ssa.Function, len(fns))
+	selfLoop := make(map[*ssa.Function]bool, len(fns))
 	var opBuf [8]*ssa.Value
 	for _, fn := range fns {
 		if len(fn.Blocks) == 0 {
 			continue
 		}
-		seen := map[*ssa.Function]bool{fn: true}
+		seen := map[*ssa.Function]bool{}
 		for _, b := range fn.Blocks {
 			for _, ins := range b.Instrs {
 				for _, op := range ins.Operands(opBuf[:0]) {
@@ -820,7 +983,14 @@ func (st *state) computeSummaries(fns []*ssa.Function) {
 					if target != nil && target.Origin() != nil {
 						target = target.Origin()
 					}
-					if target != nil && inPkg[target] && !seen[target] {
+					if target == nil || !inPkg[target] {
+						continue
+					}
+					if target == fn {
+						selfLoop[fn] = true
+						continue
+					}
+					if !seen[target] {
 						seen[target] = true
 						callees[fn] = append(callees[fn], target)
 						callers[target] = append(callers[target], fn)
@@ -830,60 +1000,136 @@ func (st *state) computeSummaries(fns []*ssa.Function) {
 		}
 	}
 
-	order := make([]*ssa.Function, 0, len(fns))
-	visited := make(map[*ssa.Function]bool, len(fns))
-	var postOrder func(fn *ssa.Function)
-	postOrder = func(fn *ssa.Function) {
-		if visited[fn] {
-			return
+	sccs := tarjanSCCs(fns, callees, st.fnIdx)
+	evaluatedSCC := make(map[*ssa.Function]bool, len(fns))
+	var crossRequeue []*ssa.Function
+	inCross := make(map[*ssa.Function]bool)
+
+	enqueueCross := func(fn *ssa.Function) {
+		if !inCross[fn] && evaluatedSCC[fn] && len(fn.Blocks) > 0 {
+			inCross[fn] = true
+			crossRequeue = append(crossRequeue, fn)
 		}
-		visited[fn] = true
-		for _, callee := range callees[fn] {
-			postOrder(callee)
-		}
-		if len(fn.Blocks) > 0 {
-			order = append(order, fn)
-		}
-	}
-	for _, fn := range fns {
-		postOrder(fn)
 	}
 
-	inQueue := make(map[*ssa.Function]bool, len(order))
-	queue := make([]*ssa.Function, len(order))
-	copy(queue, order)
-	for _, fn := range queue {
-		inQueue[fn] = true
-	}
-	for len(queue) > 0 {
-		fn := queue[0]
-		queue = queue[1:]
-		delete(inQueue, fn)
+	evalOne := func(fn *ssa.Function) bool {
 		st.sumFor = fn
 		next := summarise(fn, st.buildGraph(fn), st)
 		st.sumFor = nil
-		if !sameSummary(st.sums[fn], next) {
-			merged := mergePessimistic(st.sums[fn], next)
-			if !sameSummary(st.sums[fn], merged) {
-				st.sums[fn] = merged
-				again := func(reader *ssa.Function) {
-					if !inQueue[reader] && len(reader.Blocks) > 0 {
-						inQueue[reader] = true
-						queue = append(queue, reader)
-					}
+		prev := st.sums[fn]
+		if !prev.evaluated {
+			st.sums[fn] = next
+			return !sameSummary(prev, next)
+		}
+		if sameSummary(prev, next) {
+			return false
+		}
+		merged := mergePessimistic(prev, next)
+		changed := !sameSummary(prev, merged)
+		st.sums[fn] = merged
+		return changed
+	}
+
+	notifyCrossReaders := func(fn *ssa.Function, inSCC map[*ssa.Function]bool) {
+		for _, caller := range callers[fn] {
+			if !inSCC[caller] {
+				enqueueCross(caller)
+			}
+		}
+		if ridxs := st.sumReaderIdx[fn]; len(ridxs) > 0 {
+			slices.Sort(ridxs)
+			for _, idx := range ridxs {
+				reader := fns[idx]
+				if !inSCC[reader] {
+					enqueueCross(reader)
 				}
+			}
+		}
+	}
+
+	for _, scc := range sccs {
+		if len(scc) == 1 && !selfLoop[scc[0]] {
+			fn := scc[0]
+			if len(fn.Blocks) > 0 {
+				changed := evalOne(fn)
+				evaluatedSCC[fn] = true
+				if changed {
+					notifyCrossReaders(fn, nil)
+				}
+			}
+			continue
+		}
+
+		// Cyclic SCC: run a bounded local monotone fixpoint restricted to SCC members.
+		inSCC := make(map[*ssa.Function]bool, len(scc))
+		queue := make([]*ssa.Function, 0, len(scc))
+		inQueue := make(map[*ssa.Function]bool, len(scc))
+		for _, fn := range scc {
+			if len(fn.Blocks) == 0 {
+				continue
+			}
+			inSCC[fn] = true
+			queue = append(queue, fn)
+			inQueue[fn] = true
+		}
+		rounds := 0
+		maxSteps := maxSCCRounds * max(len(queue), 1)
+		for len(queue) > 0 && rounds < maxSteps {
+			rounds++
+			fn := queue[0]
+			queue = queue[1:]
+			delete(inQueue, fn)
+			changed := evalOne(fn)
+			if changed {
 				for _, caller := range callers[fn] {
-					again(caller)
-				}
-				// In the order they come in fns: the order of a map differs from run to run, and
-				// so would the order the summaries are worked out in.
-				for _, reader := range fns {
-					if st.sumReaders[fn][reader] {
-						again(reader)
+					if inSCC[caller] && !inQueue[caller] {
+						inQueue[caller] = true
+						queue = append(queue, caller)
 					}
 				}
-			} else {
-				st.sums[fn] = merged
+				if ridxs := st.sumReaderIdx[fn]; len(ridxs) > 0 {
+					slices.Sort(ridxs)
+					for _, idx := range ridxs {
+						reader := fns[idx]
+						if inSCC[reader] && !inQueue[reader] {
+							inQueue[reader] = true
+							queue = append(queue, reader)
+						}
+					}
+				}
+			}
+		}
+		// Safety widening if a pathological cyclic SCC did not converge within maxSCCRounds.
+		if len(queue) > 0 {
+			for _, fn := range scc {
+				if len(fn.Blocks) > 0 {
+					st.sums[fn] = pessimistic
+				}
+			}
+		}
+		for _, fn := range scc {
+			if len(fn.Blocks) > 0 {
+				evaluatedSCC[fn] = true
+				notifyCrossReaders(fn, inSCC)
+			}
+		}
+	}
+
+	// Drain any indirect cross-SCC readers (e.g. calls through package-level function variables)
+	// in deterministic order using indexed reader lists (never scanning fns).
+	for len(crossRequeue) > 0 {
+		fn := crossRequeue[0]
+		crossRequeue = crossRequeue[1:]
+		delete(inCross, fn)
+		if evalOne(fn) {
+			for _, caller := range callers[fn] {
+				enqueueCross(caller)
+			}
+			if ridxs := st.sumReaderIdx[fn]; len(ridxs) > 0 {
+				slices.Sort(ridxs)
+				for _, idx := range ridxs {
+					enqueueCross(fns[idx])
+				}
 			}
 		}
 	}
@@ -895,14 +1141,20 @@ func mergePessimistic(prev, next *summary) *summary {
 		return pessimistic
 	}
 	out := *next
+	out.evaluated = true
 	out.fresh = prev.fresh && next.fresh
 	out.freshResult = andInto(prev.freshResult, next.freshResult)
+	out.freshProv = mergeFreshProv(prev.freshProv, next.freshProv)
 	out.leakParam = orInto(prev.leakParam, next.leakParam)
+	out.inferredIso = andInto(prev.inferredIso, next.inferredIso)
 	out.leakBesides = orInto(prev.leakBesides, next.leakBesides)
 	out.spawnParam = orInto(prev.spawnParam, next.spawnParam)
 	out.leakFree = orInto(prev.leakFree, next.leakFree)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)
 	out.links = mergeLinks(prev.links, next.links)
+	out.capEdges = mergeCapEdges(prev.capEdges, next.capEdges)
+	out.spawnEffects = mergeSpawnEffects(prev.spawnEffects, next.spawnEffects)
+	out.waitEffects = intersectWaitEffects(prev.waitEffects, next.waitEffects)
 	return &out
 }

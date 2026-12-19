@@ -134,11 +134,15 @@ type state struct {
 	cls  *kinds.Classifier
 	imm  map[*types.TypeName]bool
 	sums map[*ssa.Function]*summary
-	// sumFor is the function whose summary is being worked out, and sumReaders the functions
-	// that read each summary while theirs was (summaryRead). A summary that changes sends its
-	// readers round again (computeSummaries).
-	sumFor     *ssa.Function
-	sumReaders map[*ssa.Function]map[*ssa.Function]bool
+	// sumFor is the function whose summary is being worked out, and sumReaders/sumReaderIdx record
+	// the functions that read each summary while theirs was (summaryRead). sumReaderIdx holds
+	// deterministic indices into fns so computeSummaries never scans all of fns on update.
+	sumFor              *ssa.Function
+	sumReaders          map[*ssa.Function]map[*ssa.Function]bool
+	sumReaderIdx        map[*ssa.Function][]int
+	fnIdx               map[*ssa.Function]int
+	inferredIsoEligible map[*ssa.Function]bool
+	computingSummaries  bool
 	stats      *Stats
 	reports    map[reportKey]bool
 	// suppressed holds the findings muted by //gosree:unsafe, so each counts once in Stats.
@@ -212,7 +216,9 @@ func run(pass *analysis.Pass) (any, error) {
 		ssa:  pass.ResultOf[buildssa.Analyzer].(*buildssa.SSA),
 		sums: map[*ssa.Function]*summary{},
 
-		sumReaders: map[*ssa.Function]map[*ssa.Function]bool{},
+		sumReaders:   map[*ssa.Function]map[*ssa.Function]bool{},
+		sumReaderIdx: map[*ssa.Function][]int{},
+		fnIdx:        map[*ssa.Function]int{},
 		stats:      &Stats{},
 		reports:    map[reportKey]bool{},
 
@@ -344,11 +350,16 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			}
 		} else {
 			f.Leaks = append([]bool(nil), s.leakParam...)
+			f.InferredIso = append([]bool(nil), s.inferredIso...)
 			f.Spawns = append([]bool(nil), s.spawnParam...)
 			f.Writes = append([]bool(nil), s.writeParam...)
 			f.Links = append([]Link(nil), s.links...)
 			f.Fresh = s.fresh
 			f.FreshResult = append([]bool(nil), s.freshResult...)
+			f.FreshProv = append([]FreshProvenance(nil), s.freshProv...)
+			f.CapEdges = append([]CapEdge(nil), s.capEdges...)
+			f.SpawnEffects = append([]SpawnEffect(nil), s.spawnEffects...)
+			f.WaitEffects = append([]WaitEffect(nil), s.waitEffects...)
 			if acq != nil {
 				f.Acquires = append([]acquire(nil), acq[fn]...)
 			}

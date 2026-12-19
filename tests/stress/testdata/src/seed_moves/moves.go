@@ -173,11 +173,11 @@ func chanOfChan(outer chan chan *Job) {
 	j.ID = 1 // HIT(SAFE003)
 }
 
-// 20. generic send helper.
-func send[T any](ch chan T, v T) { ch <- v } // HIT(SAFE002)
+// 20. generic send helper (InferredIso catches use-after-move at the caller).
+func send[T any](ch chan T, v T) { ch <- v }
 
 func genericSend(ch chan *Job) {
 	j := &Job{}
 	send(ch, j)
-	j.ID = 1
+	j.ID = 1 // HIT(SAFE003)
 }
