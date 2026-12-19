@@ -230,3 +230,43 @@ func TestVerifyDirectoriesCancelled(t *testing.T) {
 		t.Errorf("pre-cancelled: err %v, %d calls", err, calls)
 	}
 }
+
+func TestNormalizeObjdumpInstAndTextHeaders(t *testing.T) {
+	// Identical forward/backward branches and relocated calls at shifted archive
+	// offsets must normalize identically, while genuine target drift must differ.
+	origFwd := normalizeObjdumpInst("0x3c40", []string{"JBE", "0x3c9d"})
+	erasedFwd := normalizeObjdumpInst("0x2f75", []string{"JBE", "0x2fd2"})
+	if origFwd != "JBE PC+0x5d" || origFwd != erasedFwd {
+		t.Fatalf("forward branch normalization mismatch: orig=%q erased=%q", origFwd, erasedFwd)
+	}
+	if drifted := normalizeObjdumpInst("0x2f75", []string{"JBE", "0x2fd4"}); drifted == origFwd {
+		t.Fatalf("expected different branch target to stay distinct, both=%q", drifted)
+	}
+
+	origBack := normalizeObjdumpInst("0x3ca0", []string{"JMP", "0x3c8c"})
+	erasedBack := normalizeObjdumpInst("0x2fd5", []string{"JMP", "0x2fc1"})
+	if origBack != "JMP PC-0x14" || origBack != erasedBack {
+		t.Fatalf("backward branch normalization mismatch: orig=%q erased=%q", origBack, erasedBack)
+	}
+
+	origCall := normalizeObjdumpInst("0x3c54", []string{"CALL", "0x3c59", "[1:5]R_CALL:runtime.convT64<1>"})
+	erasedCall := normalizeObjdumpInst("0x2f89", []string{"CALL", "0x2f8e", "[1:5]R_CALL:runtime.convT64<1>"})
+	if origCall != "CALL PC+0x5 [1:5]R_CALL:runtime.convT64<1>" || origCall != erasedCall {
+		t.Fatalf("relocated call normalization mismatch: orig=%q erased=%q", origCall, erasedCall)
+	}
+
+	// Non-branch instructions and symbolic jump targets stay untouched.
+	if got := normalizeObjdumpInst("0x3c50", []string{"MOVL", "$0x10,", "AX"}); got != "MOVL $0x10, AX" {
+		t.Fatalf("non-branch instruction altered: %q", got)
+	}
+	if got := normalizeObjdumpInst("0x3ca7", []string{"JMP", "main.main(SB)"}); got != "JMP main.main(SB)" {
+		t.Fatalf("symbolic JMP altered: %q", got)
+	}
+
+	// Generic and pointer-receiver TEXT headers containing '(' or spaces must match.
+	header := "TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go"
+	m := anyTextHeaderRe.FindStringSubmatch(header)
+	if m == nil || m[1] != "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap" {
+		t.Fatalf("anyTextHeaderRe failed on generic pointer-receiver header: %v", m)
+	}
+}
