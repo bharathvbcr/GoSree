@@ -242,3 +242,49 @@ func grandchildPlain() {
 	wg.Wait()
 	j.ID = 1 // HIT(SAFE003)
 }
+
+// Regression C1: loop-spawned goroutine with per-iteration alias to a shared element (&items[0])
+// races across iterations.
+func loopPerIterAliasSliceElem() {
+	items := make([]Job, 4)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		it := &items[0] // HIT(SAFE003)
+		wg.Go(func() {
+			it.ID = i
+		})
+	}
+	wg.Wait()
+}
+
+// Regression C1: loop-spawned goroutine with per-iteration alias to a shared struct pointer.
+func loopPerIterAliasStruct() {
+	j := &Job{}
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		k := j // HIT(SAFE003)
+		wg.Go(func() {
+			k.ID = i
+		})
+	}
+	wg.Wait()
+}
+
+// Regression C2: channel hand-off to a concurrent writer goroutine before join must not be
+// treated as read-only in the parent (Mode J).
+func modeJChannelHandoffBeforeJoin() {
+	j := &Job{ID: 1}
+	ch := make(chan *Job, 1)
+	go func() {
+		p := <-ch
+		p.ID = 2
+	}()
+	done := make(chan struct{})
+	go func() {
+		_ = j.ID
+		close(done)
+	}()
+	ch <- j // HIT(SAFE003)
+	<-done
+}
+

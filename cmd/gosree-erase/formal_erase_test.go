@@ -459,3 +459,64 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizePCRelativeBranchTargets(t *testing.T) {
+	cases := []struct {
+		name string
+		pc   uint64
+		in   string
+		want string
+	}{
+		{
+			name: "forward branch",
+			pc:   0x2d44,
+			in:   "JBE 0x2d6b",
+			want: "JBE pc+0x27",
+		},
+		{
+			name: "forward branch shifted base",
+			pc:   0x207d,
+			in:   "JBE 0x20a4",
+			want: "JBE pc+0x27",
+		},
+		{
+			name: "backward loop branch",
+			pc:   0x2d80,
+			in:   "JMP 0x2d60",
+			want: "JMP pc-0x20",
+		},
+		{
+			name: "call with relocation",
+			pc:   0x2d70,
+			in:   "CALL 0x2d75 [1:5]R_CALL:runtime.morestack_noctxt",
+			want: "CALL pc+0x5 [1:5]R_CALL:runtime.morestack_noctxt",
+		},
+		{
+			name: "arm64 cbz target",
+			pc:   0x1040,
+			in:   "CBZ R0, 0x1054",
+			want: "CBZ R0, pc+0x14",
+		},
+		{
+			name: "non-branch instruction untouched",
+			pc:   0x2d50,
+			in:   "MOVL $0x10, AX",
+			want: "MOVL $0x10, AX",
+		},
+		{
+			name: "indirect call untouched",
+			pc:   0x2d60,
+			in:   "CALL CX [0:0]R_CALLIND",
+			want: "CALL CX [0:0]R_CALLIND",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := strings.Join(normalizePCRelativeBranchTargets(tc.pc, strings.Fields(tc.in)), " ")
+			if got != tc.want {
+				t.Fatalf("normalizePCRelativeBranchTargets(0x%x, %q) = %q, want %q", tc.pc, tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
