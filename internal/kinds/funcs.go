@@ -255,14 +255,9 @@ var funcOverrides = []FuncOverride{
 		Why:    "allocates a new string copy of the current token without mutating or retaining Scanner",
 		Tier:   TierStdlib,
 	},
-	{
-		Name:   "(*bufio.Scanner).Bytes",
-		Leaks:  []bool{false},
-		Writes: []bool{false},
-		Fresh:  false,
-		Why:    "returned slice aliases Scanner's internal buffer; does not mutate or leak Scanner",
-		Tier:   TierStdlib,
-	},
+	// (*bufio.Scanner).Bytes is intentionally omitted: it returns a slice aliasing
+	// Scanner's internal buffer and relies on GoSree's inferred FuncFact to preserve
+	// the receiver-to-result Link.
 	{
 		Name:   "(*bufio.Scanner).Err",
 		Leaks:  []bool{false},
@@ -273,28 +268,15 @@ var funcOverrides = []FuncOverride{
 	},
 
 	// --- bytes ---
-	{
-		Name:   "bytes.NewBuffer",
-		Leaks:  []bool{true},
-		Writes: []bool{false},
-		Fresh:  false,
-		Why:    "wraps buf directly so the returned Buffer aliases buf",
-		Tier:   TierStdlib,
-	},
+	// bytes.NewBuffer and bytes.NewReader are intentionally omitted: they wrap the
+	// caller's slice and rely on GoSree's inferred FuncFact (Fresh + Links) so moving
+	// the returned Buffer/Reader also moves the underlying slice.
 	{
 		Name:   "bytes.NewBufferString",
 		Leaks:  []bool{false},
 		Writes: []bool{false},
 		Fresh:  true,
 		Why:    "copies string s into a freshly allocated *bytes.Buffer",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "bytes.NewReader",
-		Leaks:  []bool{true},
-		Writes: []bool{false},
-		Fresh:  false,
-		Why:    "wraps b directly so the returned Reader aliases b",
 		Tier:   TierStdlib,
 	},
 	{
@@ -433,14 +415,9 @@ var funcOverrides = []FuncOverride{
 		Why:    "reads one byte from Buffer without retaining Buffer",
 		Tier:   TierStdlib,
 	},
-	{
-		Name:   "(*bytes.Buffer).Bytes",
-		Leaks:  []bool{false},
-		Writes: []bool{false},
-		Fresh:  false,
-		Why:    "returned slice aliases Buffer's internal backing array",
-		Tier:   TierStdlib,
-	},
+	// (*bytes.Buffer).Bytes is intentionally omitted: it returns a slice aliasing
+	// Buffer's internal backing array and relies on GoSree's inferred FuncFact to
+	// preserve the receiver-to-result Link.
 	{
 		Name:   "(*bytes.Buffer).String",
 		Leaks:  []bool{false},
@@ -695,102 +672,11 @@ var funcOverrides = []FuncOverride{
 	},
 
 	// --- fmt ---
-	{
-		Name:   "fmt.Sprintf",
-		Leaks:  []bool{false, false},
-		Writes: []bool{false, false},
-		Fresh:  true,
-		Why:    "formats arguments into a fresh string without retaining arguments",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "fmt.Sprint",
-		Leaks:  []bool{false},
-		Writes: []bool{false},
-		Fresh:  true,
-		Why:    "formats arguments into a fresh string without retaining arguments",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "fmt.Sprintln",
-		Leaks:  []bool{false},
-		Writes: []bool{false},
-		Fresh:  true,
-		Why:    "formats arguments into a fresh string without retaining arguments",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "fmt.Errorf",
-		Leaks:  []bool{false, true},
-		Writes: []bool{false, false},
-		Fresh:  true,
-		Why:    "may wrap %w error arguments in the returned error value",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "fmt.Fprintf",
-		Leaks:  []bool{false, false, false},
-		Writes: []bool{true, false, false},
-		Fresh:  true,
-		Why:    "formats arguments into w without retaining w or arguments",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "fmt.Fprint",
-		Leaks:  []bool{false, false},
-		Writes: []bool{true, false},
-		Fresh:  true,
-		Why:    "formats arguments into w without retaining w or arguments",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "fmt.Fprintln",
-		Leaks:  []bool{false, false},
-		Writes: []bool{true, false},
-		Fresh:  true,
-		Why:    "formats arguments into w without retaining w or arguments",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "fmt.Printf",
-		Leaks:  []bool{false, false},
-		Writes: []bool{false, false},
-		Fresh:  true,
-		Why:    "formats arguments to stdout without retaining arguments",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "fmt.Print",
-		Leaks:  []bool{false},
-		Writes: []bool{false},
-		Fresh:  true,
-		Why:    "formats arguments to stdout without retaining arguments",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "fmt.Println",
-		Leaks:  []bool{false},
-		Writes: []bool{false},
-		Fresh:  true,
-		Why:    "formats arguments to stdout without retaining arguments",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "fmt.Appendf",
-		Leaks:  []bool{false, false, false},
-		Writes: []bool{true, false, false},
-		Fresh:  false,
-		Why:    "appends formatted bytes to b without retaining arguments; returned slice may alias b",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "fmt.Append",
-		Leaks:  []bool{false, false},
-		Writes: []bool{true, false},
-		Fresh:  false,
-		Why:    "appends formatted bytes to b without retaining arguments; returned slice may alias b",
-		Tier:   TierStdlib,
-	},
+	// fmt printing/formatting functions (Sprintf, Sprint, Sprintln, Errorf, Fprintf,
+	// Fprint, Fprintln, Printf, Print, Println, Appendf, Append) are intentionally
+	// omitted: they can invoke String(), Error(), Format(), GoString(), or Write()
+	// on arbitrary operands/writers, and GoSree's type-aware formatsOnly check in
+	// passes/ownership/globals.go relies on their escape events.
 
 	// --- io ---
 	{
@@ -891,148 +777,17 @@ var funcOverrides = []FuncOverride{
 	},
 
 	// --- log/slog ---
-	{
-		Name:   "log/slog.Default",
-		Leaks:  []bool{},
-		Writes: []bool{},
-		Fresh:  true,
-		Why:    "returns the global *slog.Logger, which is documented safe for concurrent use",
-		Tier:   TierStdlib,
-	},
+	// slog logging functions (Info, Debug, Warn, Error, *Context, and (*Logger) methods)
+	// are intentionally omitted: they pass ...any operands to arbitrary slog.Handler
+	// implementations and may invoke LogValuer.LogValue / fmt.Stringer. slog.Default
+	// returns a shared global logger, and slog.Any / slog.Group create links to their
+	// arguments. Only pure scalar/string Attr constructors and Logger builders are listed.
 	{
 		Name:   "log/slog.New",
 		Leaks:  []bool{true},
 		Writes: []bool{false},
 		Fresh:  true,
 		Why:    "allocates a fresh *slog.Logger retaining h",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "log/slog.Info",
-		Leaks:  []bool{false, false},
-		Writes: []bool{false, false},
-		Fresh:  false,
-		Why:    "logs to the concurrent-safe default logger without retaining or mutating arguments",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "log/slog.Debug",
-		Leaks:  []bool{false, false},
-		Writes: []bool{false, false},
-		Fresh:  false,
-		Why:    "logs to the concurrent-safe default logger without retaining or mutating arguments",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "log/slog.Warn",
-		Leaks:  []bool{false, false},
-		Writes: []bool{false, false},
-		Fresh:  false,
-		Why:    "logs to the concurrent-safe default logger without retaining or mutating arguments",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "log/slog.Error",
-		Leaks:  []bool{false, false},
-		Writes: []bool{false, false},
-		Fresh:  false,
-		Why:    "logs to the concurrent-safe default logger without retaining or mutating arguments",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "log/slog.InfoContext",
-		Leaks:  []bool{false, false, false},
-		Writes: []bool{false, false, false},
-		Fresh:  false,
-		Why:    "logs to the concurrent-safe default logger without retaining or mutating arguments",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "log/slog.DebugContext",
-		Leaks:  []bool{false, false, false},
-		Writes: []bool{false, false, false},
-		Fresh:  false,
-		Why:    "logs to the concurrent-safe default logger without retaining or mutating arguments",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "log/slog.WarnContext",
-		Leaks:  []bool{false, false, false},
-		Writes: []bool{false, false, false},
-		Fresh:  false,
-		Why:    "logs to the concurrent-safe default logger without retaining or mutating arguments",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "log/slog.ErrorContext",
-		Leaks:  []bool{false, false, false},
-		Writes: []bool{false, false, false},
-		Fresh:  false,
-		Why:    "logs to the concurrent-safe default logger without retaining or mutating arguments",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "(*log/slog.Logger).Info",
-		Leaks:  []bool{false, false, false},
-		Writes: []bool{false, false, false},
-		Fresh:  false,
-		Why:    "*slog.Logger is documented safe for concurrent use; emits record without retaining or mutating args",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "(*log/slog.Logger).Debug",
-		Leaks:  []bool{false, false, false},
-		Writes: []bool{false, false, false},
-		Fresh:  false,
-		Why:    "*slog.Logger is documented safe for concurrent use; emits record without retaining or mutating args",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "(*log/slog.Logger).Warn",
-		Leaks:  []bool{false, false, false},
-		Writes: []bool{false, false, false},
-		Fresh:  false,
-		Why:    "*slog.Logger is documented safe for concurrent use; emits record without retaining or mutating args",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "(*log/slog.Logger).Error",
-		Leaks:  []bool{false, false, false},
-		Writes: []bool{false, false, false},
-		Fresh:  false,
-		Why:    "*slog.Logger is documented safe for concurrent use; emits record without retaining or mutating args",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "(*log/slog.Logger).InfoContext",
-		Leaks:  []bool{false, false, false, false},
-		Writes: []bool{false, false, false, false},
-		Fresh:  false,
-		Why:    "*slog.Logger is documented safe for concurrent use; emits record without retaining or mutating args",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "(*log/slog.Logger).DebugContext",
-		Leaks:  []bool{false, false, false, false},
-		Writes: []bool{false, false, false, false},
-		Fresh:  false,
-		Why:    "*slog.Logger is documented safe for concurrent use; emits record without retaining or mutating args",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "(*log/slog.Logger).WarnContext",
-		Leaks:  []bool{false, false, false, false},
-		Writes: []bool{false, false, false, false},
-		Fresh:  false,
-		Why:    "*slog.Logger is documented safe for concurrent use; emits record without retaining or mutating args",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "(*log/slog.Logger).ErrorContext",
-		Leaks:  []bool{false, false, false, false},
-		Writes: []bool{false, false, false, false},
-		Fresh:  false,
-		Why:    "*slog.Logger is documented safe for concurrent use; emits record without retaining or mutating args",
 		Tier:   TierStdlib,
 	},
 	{
@@ -1121,22 +876,6 @@ var funcOverrides = []FuncOverride{
 		Writes: []bool{false, false},
 		Fresh:  true,
 		Why:    "constructs a value-typed Attr from immutable time.Time",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "log/slog.Any",
-		Leaks:  []bool{false, true},
-		Writes: []bool{false, false},
-		Fresh:  false,
-		Why:    "stores value inside the returned Attr without mutating it",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "log/slog.Group",
-		Leaks:  []bool{false, true},
-		Writes: []bool{false, false},
-		Fresh:  false,
-		Why:    "stores group args inside the returned Attr without mutating them",
 		Tier:   TierStdlib,
 	},
 

@@ -3,10 +3,9 @@ package caller
 import (
 	"bufio"
 	"bytes"
-	"fmt"
-	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"ifaceeffect/contract"
@@ -56,13 +55,12 @@ func unannotatedRemainsPessimistic(l contract.OpaqueLogger) {
 }
 
 // curatedStdlibSummaries verifies curated stdlib registry entries work without false positives.
-func curatedStdlibSummaries(ln net.Listener, logger *slog.Logger) {
-	e := &contract.Entry{Msg: "ok"}
-	_ = fmt.Sprintf("%v", e)
-	logger.Info("processing", "msg", e.Msg)
-	go func() {
-		_ = e.Msg
-	}()
+func curatedStdlibSummaries(ln net.Listener, raw []byte) {
+	trimmed := strings.TrimSpace("  ok  ")
+	cloned := bytes.Clone(raw)
+	go func(s string, b []byte) {
+		_ = len(s) + len(b)
+	}(trimmed, cloned)
 
 	conn, err := ln.Accept()
 	if err == nil {

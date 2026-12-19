@@ -115,9 +115,9 @@ func sendClone(ch chan<- []byte, b []byte) {
 	ch <- append([]byte(nil), b...) // FP(SAFE002): the bytes are copied into a new array; nothing aliases b
 }
 
-// the library clone has the same summary: its result is linked to its argument.
+// bytes.Clone returns a fresh copy of the slice, so sending it does not alias b.
 func sendBytesClone(ch chan<- []byte, b []byte) {
-	ch <- bytes.Clone(b) // FP(SAFE002): bytes.Clone returns a new array
+	ch <- bytes.Clone(b)
 }
 
 func sendSlicesClone(ch chan<- []int, b []int) {
