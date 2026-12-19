@@ -7,9 +7,11 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
+	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
@@ -412,21 +414,30 @@ type guardState struct {
 	visiting map[*ssa.Function]bool
 }
 
-// checkGuarded runs SAFE009 over the package's functions.
+// checkGuarded runs SAFE009 over the package's functions, enforcing both //gosree:guarded_by
+// annotations and unified atomic/mutex synchronization discipline.
 func (st *state) checkGuarded(fns []*ssa.Function) {
-	if len(st.ix.Guarded) == 0 && len(st.ix.Holds) == 0 {
+	hasGuarded := len(st.ix.Guarded) > 0 || len(st.ix.Holds) > 0
+	hasAtomics := st.hasAtomicWrites(fns)
+	if !hasGuarded && !hasAtomics {
 		return
 	}
 	gs := st.ensureGuardSummaries(fns)
-	for _, fn := range fns {
-		if len(fn.Blocks) > 0 {
-			st.locksOf(gs, fn)
+	if hasGuarded {
+		for _, fn := range fns {
+			if len(fn.Blocks) > 0 {
+				st.locksOf(gs, fn)
+			}
+		}
+		guardedPlainWritten := st.collectGuardedPlainWrites(gs, fns)
+		for _, fn := range fns {
+			if len(fn.Blocks) > 0 {
+				st.checkGuardedFunc(gs, fn, guardedPlainWritten)
+			}
 		}
 	}
-	for _, fn := range fns {
-		if len(fn.Blocks) > 0 {
-			st.checkGuardedFunc(gs, fn)
-		}
+	if hasAtomics {
+		st.checkSyncModes(gs, fns)
 	}
 }
 
@@ -1603,7 +1614,7 @@ func argValues(v ssa.Value) []ssa.Value {
 }
 
 // checkGuardedFunc reports the SAFE009 findings of fn, one per line and guarded variable.
-func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
+func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function, guardedPlainWritten map[*types.Var]bool) {
 	before := st.locksOf(gs, fn)
 	type key struct {
 		line int
@@ -1698,6 +1709,19 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 		if u, ok := ins.(*ssa.UnOp); ok && u.Op == token.MUL {
 			if s, ok := st.slotOf(u.X); ok && !st.guardExempt(gs, fn, ins, s) && !held(ins, s, lockRead) {
 				note(ins, s, false)
+			}
+		}
+		if ci, ok := ins.(ssa.CallInstruction); ok {
+			cc := ci.Common()
+			for _, a := range st.atomicWriteCallArgs(fn, cc) {
+				if s, ok := st.slotOf(a); ok && !st.guardExempt(gs, fn, ins, s) && !held(ins, s, lockWrite) {
+					note(ins, s, true)
+				}
+			}
+			for _, a := range st.atomicReadCallArgs(cc) {
+				if s, ok := st.slotOf(a); ok && guardedPlainWritten[s.v] && !st.guardExempt(gs, fn, ins, s) && !held(ins, s, lockRead) {
+					note(ins, s, false)
+				}
 			}
 		}
 		// //gosree:holds helpers need their mutex held at the call.
@@ -1911,7 +1935,14 @@ func (st *state) checkLeaves(ins ssa.Instruction) {
 			return
 		}
 		sum := st.summary(callee)
+		isAtomicCallee := false
+		if obj, ok := callee.Object().(*types.Func); ok && obj.Origin().Pkg() != nil && obj.Origin().Pkg().Path() == atomicPkg {
+			isAtomicCallee = true
+		}
 		for i, a := range x.Call.Args {
+			if isAtomicCallee && i == 0 {
+				continue
+			}
 			if sum.leaks(i) {
 				leaves(a, "passed to "+calleeName(callee)+", which may retain it")
 			}
@@ -1954,4 +1985,498 @@ func funcName(fn *ssa.Function) string {
 		return obj.FullName()
 	}
 	return ""
+}
+
+// hasAtomicWrites reports whether any function in fns performs an atomic write (directly via
+// sync/atomic or through a callee whose summary records atomicWrites).
+func (st *state) hasAtomicWrites(fns []*ssa.Function) bool {
+	found := false
+	for _, fn := range fns {
+		forEachInstr(fn, func(ins ssa.Instruction) {
+			if found {
+				return
+			}
+			ci, ok := ins.(ssa.CallInstruction)
+			if !ok {
+				return
+			}
+			if len(st.atomicWriteCallArgs(fn, ci.Common())) > 0 {
+				found = true
+			}
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+// atomicWriteCallArgs returns the arguments of cc that receive an atomic write according to callee
+// summaries.
+func (st *state) atomicWriteCallArgs(fn *ssa.Function, cc *ssa.CallCommon) []ssa.Value {
+	if cc.IsInvoke() {
+		return nil
+	}
+	if _, isBuiltin := cc.Value.(*ssa.Builtin); isBuiltin {
+		return nil
+	}
+	if callee := cc.StaticCallee(); callee != nil {
+		sum := st.summary(callee)
+		var out []ssa.Value
+		for i, a := range cc.Args {
+			if sum.atomicWrites(i) {
+				out = append(out, a)
+			}
+		}
+		return out
+	}
+	targets, all := st.calledFunctions(fn, cc.Value)
+	if !all || len(targets) == 0 {
+		return nil
+	}
+	var out []ssa.Value
+	for i, a := range cc.Args {
+		if slices.ContainsFunc(targets, func(t calledFunc) bool { return st.summary(t.fn).atomicWrites(i) }) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// atomicReadCallArgs returns the target address argument of a direct sync/atomic Load* call.
+func (st *state) atomicReadCallArgs(cc *ssa.CallCommon) []ssa.Value {
+	if cc.IsInvoke() || len(cc.Args) == 0 {
+		return nil
+	}
+	callee := cc.StaticCallee()
+	if callee == nil {
+		return nil
+	}
+	obj, ok := callee.Object().(*types.Func)
+	if !ok {
+		return nil
+	}
+	if isAtomicReadFunc(obj.Origin()) {
+		return []ssa.Value{cc.Args[0]}
+	}
+	return nil
+}
+
+// collectGuardedPlainWrites returns the set of //gosree:guarded_by variables that receive at least
+// one non-exempt plain write. When a guarded variable has only atomic writes (no plain writes),
+// lock-free atomic.Load* readers are allowed without holding its mutex.
+func (st *state) collectGuardedPlainWrites(gs *guardState, fns []*ssa.Function) map[*types.Var]bool {
+	out := map[*types.Var]bool{}
+	for _, fn := range fns {
+		if len(fn.Blocks) == 0 {
+			continue
+		}
+		before := st.locksOf(gs, fn)
+		forEachInstr(fn, func(ins ssa.Instruction) {
+			if _, ok := before[ins]; !ok {
+				return
+			}
+			if w, ok := writeOf(ins); ok {
+				if s, ok := st.slotOf(w.addr); ok && !st.guardExempt(gs, fn, ins, s) {
+					out[s.v] = true
+				}
+			}
+		})
+	}
+	return out
+}
+
+type syncAccessKind uint8
+
+const (
+	syncPlainRead syncAccessKind = 1 + iota
+	syncPlainWrite
+	syncAtomicWrite
+)
+
+type syncLoc struct {
+	field *types.Var
+	alloc *ssa.Alloc
+}
+
+func (l syncLoc) name() string {
+	if l.field != nil {
+		return "field " + l.field.Name()
+	}
+	if l.alloc != nil && l.alloc.Comment != "" {
+		return "variable " + l.alloc.Comment
+	}
+	return "variable"
+}
+
+type syncLockKey struct {
+	global    *ssa.Global
+	localRoot *ssa.Alloc
+	relSteps  string
+}
+
+type syncAccess struct {
+	kind  syncAccessKind
+	pos   token.Pos
+	locks map[syncLockKey]lockMode
+}
+
+// localCellOrigins maps every local Alloc and closure FreeVar capturing it back to the defining
+// *ssa.Alloc so accesses across closures unify on the same location.
+func localCellOrigins(fns []*ssa.Function) map[ssa.Value]*ssa.Alloc {
+	out := map[ssa.Value]*ssa.Alloc{}
+	for _, fn := range fns {
+		forEachInstr(fn, func(ins ssa.Instruction) {
+			if a, ok := ins.(*ssa.Alloc); ok {
+				out[a] = a
+			}
+		})
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, fn := range fns {
+			forEachInstr(fn, func(ins ssa.Instruction) {
+				mc, ok := ins.(*ssa.MakeClosure)
+				if !ok {
+					return
+				}
+				child, ok := mc.Fn.(*ssa.Function)
+				if !ok {
+					return
+				}
+				for j, b := range mc.Bindings {
+					if j >= len(child.FreeVars) {
+						break
+					}
+					if orig := out[b]; orig != nil && out[child.FreeVars[j]] != orig {
+						out[child.FreeVars[j]] = orig
+						changed = true
+					}
+				}
+			})
+		}
+	}
+	return out
+}
+
+// syncLocOf resolves an accessed address to an unannotated struct field or local cell, along with
+// the base object (for struct fields) so held mutexes on the same object can be matched.
+func (st *state) syncLocOf(v ssa.Value, cells map[ssa.Value]*ssa.Alloc) (loc syncLoc, base ssa.Value, ok bool) {
+	if v == nil || st.cls.Shareable(v.Type()) {
+		return syncLoc{}, nil, false
+	}
+	if _, guarded := st.slotOf(v); guarded {
+		return syncLoc{}, nil, false
+	}
+	cur := v
+	for cur != nil {
+		switch x := cur.(type) {
+		case *ssa.FieldAddr:
+			if bp, hasPath := pathOf(x.X); hasPath {
+				if _, isGlobal := bp.root.(*ssa.Global); isGlobal {
+					return syncLoc{}, nil, false
+				}
+			}
+			if s, isStruct := derefStruct(x.X.Type()); isStruct && x.Field >= 0 && x.Field < s.NumFields() {
+				return syncLoc{field: s.Field(x.Field).Origin()}, x.X, true
+			}
+			return syncLoc{}, nil, false
+		case *ssa.Alloc, *ssa.FreeVar:
+			if orig := cells[x]; orig != nil {
+				return syncLoc{alloc: orig}, nil, true
+			}
+			return syncLoc{}, nil, false
+		case *ssa.ChangeType:
+			cur = x.X
+		case *ssa.Convert:
+			cur = x.X
+		default:
+			return syncLoc{}, nil, false
+		}
+	}
+	return syncLoc{}, nil, false
+}
+
+// unannotatedExempt reports whether an access to an unannotated location runs before the object or
+// local can be shared with another goroutine (composite literal or unescaped local allocation).
+func (st *state) unannotatedExempt(fn *ssa.Function, ins ssa.Instruction, loc syncLoc, base ssa.Value) bool {
+	if loc.alloc != nil {
+		return loc.alloc.Parent() == fn && !sharedBefore(loc.alloc, ins)
+	}
+	if base == nil {
+		return false
+	}
+	bp, ok := pathOf(base)
+	if !ok {
+		return false
+	}
+	root, ok := bp.root.(*ssa.Alloc)
+	if !ok || root.Parent() != fn {
+		return false
+	}
+	if root.Comment == "complit" {
+		pos := ins.Pos()
+		if store, ok := ins.(*ssa.Store); ok && !pos.IsValid() {
+			pos = store.Addr.Pos()
+		}
+		if pos.IsValid() && st.inComplit(root, pos) {
+			return true
+		}
+	}
+	g := st.graphOf(fn)
+	n := g.val(root)
+	if n == nil {
+		return false
+	}
+	cur := n
+	for i := 0; i < len(bp.steps); i++ {
+		if bp.steps[i] != '*' {
+			continue
+		}
+		if cur.pointee == nil {
+			return false
+		}
+		cur = cur.pointee.find()
+		for _, e := range cur.events {
+			if e.kind == evForeign {
+				return false
+			}
+		}
+	}
+	for c := range g.region(cur) {
+		for _, e := range c.events {
+			switch e.kind {
+			case evEscape, evTransfer, evReturn:
+				if e.instr == nil || e.instr == ins || reachableAfter(e.instr)(ins) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func heldSyncLocks(held lockset, base ssa.Value, cells map[ssa.Value]*ssa.Alloc) map[syncLockKey]lockMode {
+	if len(held) == 0 {
+		return nil
+	}
+	var bp guardPath
+	hasBase := false
+	if base != nil {
+		bp, hasBase = pathOf(base)
+	}
+	out := make(map[syncLockKey]lockMode, len(held))
+	for k, m := range held {
+		if g, ok := k.root.(*ssa.Global); ok && k.steps == "" {
+			key := syncLockKey{global: g}
+			if m > out[key] {
+				out[key] = m
+			}
+		}
+		if orig := cells[k.root]; orig != nil && k.steps == "" {
+			key := syncLockKey{localRoot: orig}
+			if m > out[key] {
+				out[key] = m
+			}
+		}
+		if hasBase && k.root == bp.root && hasStepPrefix(k.steps, bp.steps) {
+			key := syncLockKey{relSteps: k.steps[len(bp.steps):]}
+			if m > out[key] {
+				out[key] = m
+			}
+		}
+	}
+	return out
+}
+
+// checkSyncModes enforces unified atomic/mutex synchronization on unannotated struct fields and
+// captured locals: any location with an atomic write outside initialization must not coexist with
+// plain reads or plain writes unless all writes and plain accesses share a common held mutex.
+func (st *state) checkSyncModes(gs *guardState, fns []*ssa.Function) {
+	cells := localCellOrigins(fns)
+	accesses := map[syncLoc][]syncAccess{}
+	hasAtomic := map[syncLoc]bool{}
+
+	// Pass 1: discover unannotated locations that receive at least one non-exempt atomic write.
+	// This avoids running lockset analysis, graph region walks, and AST composite-literal checks
+	// on unrelated plain reads/writes across large packages (e.g. net/http, runtime).
+	for _, fn := range fns {
+		if len(fn.Blocks) == 0 || gs.initOnly[fn] {
+			continue
+		}
+		var before map[ssa.Instruction]lockset
+		forEachInstr(fn, func(ins ssa.Instruction) {
+			ci, ok := ins.(ssa.CallInstruction)
+			if !ok {
+				return
+			}
+			args := st.atomicWriteCallArgs(fn, ci.Common())
+			if len(args) == 0 {
+				return
+			}
+			for _, a := range args {
+				loc, base, ok := st.syncLocOf(a, cells)
+				if !ok {
+					continue
+				}
+				if before == nil {
+					before = st.locksOf(gs, fn)
+				}
+				if _, reachable := before[ins]; !reachable {
+					continue
+				}
+				if st.unannotatedExempt(fn, ins, loc, base) {
+					continue
+				}
+				accesses[loc] = append(accesses[loc], syncAccess{
+					kind:  syncAtomicWrite,
+					pos:   posOf(ins, ins),
+					locks: heldSyncLocks(before[ins], base, cells),
+				})
+				hasAtomic[loc] = true
+			}
+		})
+	}
+	if len(hasAtomic) == 0 {
+		return
+	}
+
+	// Pass 2: collect plain reads and plain writes only for locations in hasAtomic.
+	for _, fn := range fns {
+		if len(fn.Blocks) == 0 || gs.initOnly[fn] {
+			continue
+		}
+		var before map[ssa.Instruction]lockset
+		recordPlain := func(ins ssa.Instruction, addr ssa.Value, kind syncAccessKind) {
+			loc, base, ok := st.syncLocOf(addr, cells)
+			if !ok || !hasAtomic[loc] {
+				return
+			}
+			if before == nil {
+				before = st.locksOf(gs, fn)
+			}
+			if _, reachable := before[ins]; !reachable {
+				return
+			}
+			if st.unannotatedExempt(fn, ins, loc, base) {
+				return
+			}
+			accesses[loc] = append(accesses[loc], syncAccess{
+				kind:  kind,
+				pos:   posOf(ins, ins),
+				locks: heldSyncLocks(before[ins], base, cells),
+			})
+		}
+		forEachInstr(fn, func(ins ssa.Instruction) {
+			if w, ok := writeOf(ins); ok {
+				recordPlain(ins, w.addr, syncPlainWrite)
+				return
+			}
+			if u, ok := ins.(*ssa.UnOp); ok && u.Op == token.MUL {
+				recordPlain(ins, u.X, syncPlainRead)
+			}
+		})
+	}
+	locs := make([]syncLoc, 0, len(hasAtomic))
+	for loc := range hasAtomic {
+		locs = append(locs, loc)
+	}
+	locPos := func(l syncLoc) token.Pos {
+		if l.field != nil {
+			return l.field.Pos()
+		}
+		if l.alloc != nil {
+			return l.alloc.Pos()
+		}
+		return token.NoPos
+	}
+	sort.Slice(locs, func(i, j int) bool {
+		if c := st.comparePos(locPos(locs[i]), locPos(locs[j])); c != 0 {
+			return c < 0
+		}
+		return locs[i].name() < locs[j].name()
+	})
+	type syncReportKey struct {
+		file string
+		line int
+		loc  syncLoc
+	}
+	reported := map[syncReportKey]bool{}
+	for _, loc := range locs {
+		accs := accesses[loc]
+		var commonWriteLocks map[syncLockKey]bool
+		var atomicWritePositions []token.Pos
+		for _, a := range accs {
+			if a.kind == syncAtomicWrite {
+				atomicWritePositions = append(atomicWritePositions, a.pos)
+			}
+			if a.kind != syncAtomicWrite && a.kind != syncPlainWrite {
+				continue
+			}
+			if commonWriteLocks == nil {
+				commonWriteLocks = map[syncLockKey]bool{}
+				for lk, m := range a.locks {
+					if m >= lockWrite {
+						commonWriteLocks[lk] = true
+					}
+				}
+			} else {
+				for lk := range commonWriteLocks {
+					if a.locks[lk] < lockWrite {
+						delete(commonWriteLocks, lk)
+					}
+				}
+			}
+		}
+		sort.Slice(atomicWritePositions, func(i, j int) bool {
+			return st.comparePos(atomicWritePositions[i], atomicWritePositions[j]) < 0
+		})
+		related := make([]analysis.RelatedInformation, 0, len(atomicWritePositions))
+		for _, wp := range atomicWritePositions {
+			related = append(related, analysis.RelatedInformation{Pos: wp, Message: "written atomically here"})
+		}
+		var plainAccs []syncAccess
+		for _, a := range accs {
+			if a.kind == syncPlainRead || a.kind == syncPlainWrite {
+				plainAccs = append(plainAccs, a)
+			}
+		}
+		sort.Slice(plainAccs, func(i, j int) bool {
+			return st.comparePos(plainAccs[i].pos, plainAccs[j].pos) < 0
+		})
+		for _, a := range plainAccs {
+			need := lockRead
+			if a.kind == syncPlainWrite {
+				need = lockWrite
+			}
+			protected := false
+			for lk := range commonWriteLocks {
+				if a.locks[lk] >= need {
+					protected = true
+					break
+				}
+			}
+			if protected {
+				continue
+			}
+			p := st.pass.Fset.Position(a.pos)
+			if st.handlerMixedLines[handlerLine{p.Filename, p.Line}] {
+				continue
+			}
+			rk := syncReportKey{p.Filename, p.Line, loc}
+			if reported[rk] {
+				continue
+			}
+			reported[rk] = true
+			if a.kind == syncPlainWrite {
+				st.reportRelated(a.pos, GuardViolation, fmt.Sprintf(
+					"%s is written plainly here while also written atomically%s; use sync/atomic for all accesses or guard all accesses with the same mutex",
+					loc.name(), st.at(atomicWritePositions[0])), related)
+			} else {
+				st.reportRelated(a.pos, GuardViolation, fmt.Sprintf(
+					"%s is read plainly here while written atomically%s; use sync/atomic for all accesses or guard all writes and plain reads with the same mutex",
+					loc.name(), st.at(atomicWritePositions[0])), related)
+			}
+		}
+	}
 }

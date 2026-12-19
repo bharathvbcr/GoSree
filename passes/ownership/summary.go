@@ -33,6 +33,9 @@ type FuncFact struct {
 	// Writes[i]: the function may write memory reachable from argument i (through its pointers, map
 	// or slice), itself or through functions it calls.
 	Writes []bool
+	// AtomicWrites[i]: the function may atomically write memory reachable from argument i
+	// (through sync/atomic calls), itself or through functions it calls.
+	AtomicWrites []bool
 	// Links are the parameters and results whose memory the function joins, as root.Add(child) or
 	// root.First() do (see Link).
 	Links []Link
@@ -115,6 +118,7 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = append(buf, a.Steps...)
 		buf = append(buf, byte(a.Mode))
 	}
+	buf = appendBoolBits(buf, f.AtomicWrites)
 	return buf, nil
 }
 
@@ -200,6 +204,13 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.Acquires = nil
 	}
+	if len(rest) > 0 {
+		if f.AtomicWrites, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+	} else {
+		f.AtomicWrites = nil
+	}
 	return nil
 }
 
@@ -237,8 +248,12 @@ type summary struct {
 	leakFree    []bool
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
-	writeParam  []bool
-	writeFree   []bool
+	writeParam []bool
+	writeFree  []bool
+	// atomicWriteParam[i] / atomicWriteFree[j]: the function may atomically write memory reachable
+	// from parameter i or free variable j (via sync/atomic), itself or through callees.
+	atomicWriteParam []bool
+	atomicWriteFree  []bool
 	fresh       bool
 	freshResult []bool
 	// links are the parameters and results the function joins (FuncFact.Links).
@@ -289,6 +304,22 @@ func (s *summary) writesFree(j int) bool {
 	return s.writeFree[j]
 }
 
+// atomicWrites reports whether calling the function may atomically write memory reachable from
+// argument i. Pessimistic summaries answer false because writes(i) is already true for them.
+func (s *summary) atomicWrites(i int) bool {
+	if s.pessimistic || i >= len(s.atomicWriteParam) {
+		return false
+	}
+	return s.atomicWriteParam[i]
+}
+
+func (s *summary) atomicWritesFree(j int) bool {
+	if s.pessimistic || j >= len(s.atomicWriteFree) {
+		return false
+	}
+	return s.atomicWriteFree[j]
+}
+
 func (s *summary) isFreshResult(k int) bool {
 	if s.pessimistic {
 		return false
@@ -327,9 +358,11 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		spawnParam:  make([]bool, len(fn.Params)),
 		leakFree:    make([]bool, len(fn.FreeVars)),
 
-		writeParam:  make([]bool, len(fn.Params)),
-		writeFree:   make([]bool, len(fn.FreeVars)),
-		fresh:       true,
+		writeParam:       make([]bool, len(fn.Params)),
+		writeFree:        make([]bool, len(fn.FreeVars)),
+		atomicWriteParam: make([]bool, len(fn.Params)),
+		atomicWriteFree:  make([]bool, len(fn.FreeVars)),
+		fresh:            true,
 		freshResult: fr,
 	}
 	for i, p := range fn.Params {
@@ -375,7 +408,23 @@ func (st *state) summary(fn *ssa.Function) *summary {
 			for j := range freeLeaks {
 				freeLeaks[j] = true
 			}
-			return &summary{leakParam: leaks, writeParam: make([]bool, nParams), leakFree: freeLeaks, writeFree: make([]bool, nFree)}
+			atomicWrites := make([]bool, nParams)
+			freeAtomicWrites := make([]bool, nFree)
+			if isAtomicWriteFunc(origObj) {
+				if isBoundMethodWrapper(fn) && nFree > 0 {
+					freeAtomicWrites[0] = true
+				} else if !isBoundMethodWrapper(fn) && nParams > 0 {
+					atomicWrites[0] = true
+				}
+			}
+			return &summary{
+				leakParam:        leaks,
+				writeParam:       make([]bool, nParams),
+				atomicWriteParam: atomicWrites,
+				leakFree:         freeLeaks,
+				writeFree:        make([]bool, nFree),
+				atomicWriteFree:  freeAtomicWrites,
+			}
 		}
 	}
 	if m := methodBehind(fn); m != nil {
@@ -406,19 +455,20 @@ func (st *state) summary(fn *ssa.Function) *summary {
 			return &summary{leakParam: leaks, writeParam: writes, fresh: true}
 		}
 		if obj.Pkg().Path() == atomicPkg {
-			return atomicSummary(kinds.Params(obj))
+			return atomicSummary(obj, kinds.Params(obj))
 		}
 		return pessimistic
 	}
 	s := &summary{
-		leakParam:   f.Leaks,
-		isoParam:    f.Iso,
-		spawnParam:  f.Spawns,
-		writeParam:  f.Writes,
-		fresh:       f.Fresh,
-		freshResult: f.FreshResult,
-		links:       f.Links,
-		acquires:    f.Acquires,
+		leakParam:        f.Leaks,
+		isoParam:         f.Iso,
+		spawnParam:       f.Spawns,
+		writeParam:       f.Writes,
+		atomicWriteParam: f.AtomicWrites,
+		fresh:            f.Fresh,
+		freshResult:      f.FreshResult,
+		links:            f.Links,
+		acquires:         f.Acquires,
 	}
 	if c, ok := capContracts[obj.FullName()]; ok && c.freshResult {
 		s.fresh = true
@@ -430,6 +480,12 @@ func (st *state) summary(fn *ssa.Function) *summary {
 	}
 	if obj.Pkg().Path() == atomicPkg {
 		s.writeParam = make([]bool, len(f.Writes))
+		aw := make([]bool, len(f.Writes))
+		copy(aw, f.AtomicWrites)
+		if len(aw) > 0 && isAtomicWriteFunc(obj) {
+			aw[0] = true
+		}
+		s.atomicWriteParam = aw
 	}
 	return s
 }
@@ -454,15 +510,17 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 	}
 	n := len(w.Params)
 	s := &summary{
-		leakParam:   make([]bool, n),
-		leakBesides: make([]bool, n),
-		isoParam:    make([]bool, n),
-		spawnParam:  make([]bool, n),
-		writeParam:  make([]bool, n),
-		leakFree:    make([]bool, len(w.FreeVars)),
-		writeFree:   make([]bool, len(w.FreeVars)),
-		fresh:       ms.fresh,
-		freshResult: slices.Clone(ms.freshResult),
+		leakParam:        make([]bool, n),
+		leakBesides:      make([]bool, n),
+		isoParam:         make([]bool, n),
+		spawnParam:       make([]bool, n),
+		writeParam:       make([]bool, n),
+		atomicWriteParam: make([]bool, n),
+		leakFree:         make([]bool, len(w.FreeVars)),
+		writeFree:        make([]bool, len(w.FreeVars)),
+		atomicWriteFree:  make([]bool, len(w.FreeVars)),
+		fresh:            ms.fresh,
+		freshResult:      slices.Clone(ms.freshResult),
 	}
 	for i := range n {
 		s.leakParam[i] = ms.leaks(i + shift)
@@ -470,6 +528,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		s.isoParam[i] = ms.isIso(i + shift)
 		s.spawnParam[i] = ms.spawns(i + shift)
 		s.writeParam[i] = ms.writes(i + shift)
+		s.atomicWriteParam[i] = ms.atomicWrites(i + shift)
 	}
 	keepReceiver := func() {
 		switch {
@@ -484,6 +543,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		// called; a captured variable has no such fact, so it is retained.
 		s.leakFree[0] = ms.leaks(0) || ms.isIso(0) || ms.spawns(0)
 		s.writeFree[0] = ms.writes(0)
+		s.atomicWriteFree[0] = ms.atomicWrites(0)
 	}
 	sameReceiver := shift == 0 && n > 0 && len(method.Params) > 0 && types.Identical(w.Params[0].Type(), method.Params[0].Type())
 	var links []Link
@@ -531,17 +591,41 @@ func (st *state) summaryRead(fn *ssa.Function) *summary {
 	return s
 }
 
+// isAtomicReadFunc reports whether obj is a read-only sync/atomic function or method (Load*).
+func isAtomicReadFunc(obj *types.Func) bool {
+	if obj == nil || obj.Pkg() == nil || obj.Pkg().Path() != atomicPkg {
+		return false
+	}
+	return strings.HasPrefix(obj.Name(), "Load")
+}
+
+// isAtomicWriteFunc reports whether obj is a mutating sync/atomic function or method (Add*, Store*,
+// Swap*, CompareAndSwap*, And*, Or*, or any non-Load operation).
+func isAtomicWriteFunc(obj *types.Func) bool {
+	if obj == nil || obj.Pkg() == nil || obj.Pkg().Path() != atomicPkg {
+		return false
+	}
+	return !isAtomicReadFunc(obj)
+}
+
 // atomicSummary is the summary of a sync/atomic function with n parameters and no summary (a
-// function without a Go body has none; see tables.go): it may keep
-// what it is given and its result is not fresh, as for any function gosree cannot see, but it writes
-// nothing a race check counts. A sync/atomic function with a summary keeps it, with its writes
-// cleared.
-func atomicSummary(n int) *summary {
+// function without a Go body has none; see tables.go): it may keep what it is given and its result
+// is not fresh, as for any function gosree cannot see, and it records its atomic write on parameter
+// 0 in atomicWriteParam rather than writeParam so callers distinguish atomic writes from plain ones.
+func atomicSummary(obj *types.Func, n int) *summary {
 	leaks := make([]bool, n)
 	for i := range leaks {
 		leaks[i] = true
 	}
-	return &summary{leakParam: leaks, writeParam: make([]bool, n)}
+	atomicWrites := make([]bool, n)
+	if n > 0 && isAtomicWriteFunc(obj) {
+		atomicWrites[0] = true
+	}
+	return &summary{
+		leakParam:        leaks,
+		writeParam:       make([]bool, n),
+		atomicWriteParam: atomicWrites,
+	}
 }
 
 func (st *state) isIsoParam(p *ssa.Parameter) bool {
@@ -585,11 +669,12 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 		return ok
 	}
 	isWrite := func(e event) bool { return e.kind == evWrite }
+	isAtomicWrite := func(e event) bool { return e.kind == evAtomicWrite }
 	for i, p := range fn.Params {
 		if n := g.val(p); n != nil {
 			leak := func(e event) bool {
 				switch {
-				case e.kind == evWrite:
+				case e.kind == evWrite || e.kind == evAtomicWrite:
 					return false
 				case e.kind == evForeign && e.param >= 0:
 					return !linkTo(i, n, e.param)
@@ -635,6 +720,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 				return true
 			})
 			s.writeParam[i] = fwdHas(g, n, isWrite)
+			s.atomicWriteParam[i] = fwdHas(g, n, isAtomicWrite)
 			if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
 				s.spawnParam[i] = regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
 			}
@@ -644,7 +730,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 		if n := g.val(fv); n != nil {
 			s.leakFree[j] = regionHas(g, n, func(e event) bool {
 				switch e.kind {
-				case evWrite:
+				case evWrite, evAtomicWrite:
 					return false
 				case evForeign:
 					return e.free != j
@@ -652,6 +738,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 				return true
 			})
 			s.writeFree[j] = fwdHas(g, n, isWrite)
+			s.atomicWriteFree[j] = fwdHas(g, n, isAtomicWrite)
 		}
 	}
 	for _, b := range fn.Blocks {
@@ -673,7 +760,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			}
 			if regionScan(g, n, func(e event) bool {
 				switch {
-				case e.kind == evReturn || e.kind == evWrite:
+				case e.kind == evReturn || e.kind == evWrite || e.kind == evAtomicWrite:
 					return false
 				case e.kind == evForeign && e.param >= 0:
 					return !linkTo(np+k, n, e.param)
@@ -757,7 +844,9 @@ func sameSummary(a, b *summary) bool {
 		slices.Equal(a.leakParam, b.leakParam) && slices.Equal(a.spawnParam, b.spawnParam) &&
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
-		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) && slices.Equal(a.links, b.links)
+		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) &&
+		slices.Equal(a.atomicWriteParam, b.atomicWriteParam) && slices.Equal(a.atomicWriteFree, b.atomicWriteFree) &&
+		slices.Equal(a.links, b.links)
 }
 
 // orInto returns next with every flag prev set also set.
@@ -903,6 +992,8 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.leakFree = orInto(prev.leakFree, next.leakFree)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)
+	out.atomicWriteParam = orInto(prev.atomicWriteParam, next.atomicWriteParam)
+	out.atomicWriteFree = orInto(prev.atomicWriteFree, next.atomicWriteFree)
 	out.links = mergeLinks(prev.links, next.links)
 	return &out
 }

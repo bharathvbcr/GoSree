@@ -34,14 +34,17 @@ type capContract struct {
 	freezesToImm bool
 	// displayName is the human-readable function/method name in diagnostics.
 	displayName string
+	// atomicWriteArgs lists SSA argument indices (receiver is 0) that receive an atomic write.
+	atomicWriteArgs []int
 }
 
 var capContracts = map[string]capContract{
 	"(*sync/atomic.Pointer[T]).Store": {
-		publishArgs:  []int{1},
-		what:         "published via (*sync/atomic.Pointer).Store",
-		freezesToImm: true,
-		displayName:  "(*sync/atomic.Pointer).Store",
+		publishArgs:     []int{1},
+		what:            "published via (*sync/atomic.Pointer).Store",
+		freezesToImm:    true,
+		displayName:     "(*sync/atomic.Pointer).Store",
+		atomicWriteArgs: []int{0},
 	},
 	"(*sync/atomic.Pointer[T]).Swap": {
 		publishArgs:        []int{1},
@@ -49,22 +52,25 @@ var capContracts = map[string]capContract{
 		sharedReadOnlyLoad: true,
 		freezesToImm:       true,
 		displayName:        "(*sync/atomic.Pointer).Swap",
+		atomicWriteArgs:    []int{0},
 	},
 	"(*sync/atomic.Pointer[T]).CompareAndSwap": {
-		publishArgs:  []int{2},
-		what:         "published via (*sync/atomic.Pointer).CompareAndSwap",
-		freezesToImm: true,
-		displayName:  "(*sync/atomic.Pointer).CompareAndSwap",
+		publishArgs:     []int{2},
+		what:            "published via (*sync/atomic.Pointer).CompareAndSwap",
+		freezesToImm:    true,
+		displayName:     "(*sync/atomic.Pointer).CompareAndSwap",
+		atomicWriteArgs: []int{0},
 	},
 	"(*sync/atomic.Pointer[T]).Load": {
 		sharedReadOnlyLoad: true,
 		displayName:        "(*sync/atomic.Pointer).Load",
 	},
 	"(*sync/atomic.Value).Store": {
-		publishArgs:  []int{1},
-		what:         "published via (*sync/atomic.Value).Store",
-		freezesToImm: true,
-		displayName:  "(*sync/atomic.Value).Store",
+		publishArgs:     []int{1},
+		what:            "published via (*sync/atomic.Value).Store",
+		freezesToImm:    true,
+		displayName:     "(*sync/atomic.Value).Store",
+		atomicWriteArgs: []int{0},
 	},
 	"(*sync/atomic.Value).Swap": {
 		publishArgs:        []int{1},
@@ -72,12 +78,14 @@ var capContracts = map[string]capContract{
 		sharedReadOnlyLoad: true,
 		freezesToImm:       true,
 		displayName:        "(*sync/atomic.Value).Swap",
+		atomicWriteArgs:    []int{0},
 	},
 	"(*sync/atomic.Value).CompareAndSwap": {
-		publishArgs:  []int{2},
-		what:         "published via (*sync/atomic.Value).CompareAndSwap",
-		freezesToImm: true,
-		displayName:  "(*sync/atomic.Value).CompareAndSwap",
+		publishArgs:     []int{2},
+		what:            "published via (*sync/atomic.Value).CompareAndSwap",
+		freezesToImm:    true,
+		displayName:     "(*sync/atomic.Value).CompareAndSwap",
+		atomicWriteArgs: []int{0},
 	},
 	"(*sync/atomic.Value).Load": {
 		sharedReadOnlyLoad: true,
@@ -299,16 +307,25 @@ func canonicalBodyFn(fn *ssa.Function) *ssa.Function {
 }
 
 func shiftContractPublishArgs(c capContract, shift int) capContract {
-	if shift == 0 || len(c.publishArgs) == 0 {
+	if shift == 0 {
 		return c
 	}
-	shifted := make([]int, 0, len(c.publishArgs))
-	for _, idx := range c.publishArgs {
-		if idx >= shift {
+	if len(c.publishArgs) > 0 {
+		shifted := make([]int, 0, len(c.publishArgs))
+		for _, idx := range c.publishArgs {
+			if idx >= shift {
+				shifted = append(shifted, idx-shift)
+			}
+		}
+		c.publishArgs = shifted
+	}
+	if len(c.atomicWriteArgs) > 0 {
+		shifted := make([]int, 0, len(c.atomicWriteArgs))
+		for _, idx := range c.atomicWriteArgs {
 			shifted = append(shifted, idx-shift)
 		}
+		c.atomicWriteArgs = shifted
 	}
-	c.publishArgs = shifted
 	return c
 }
 
@@ -375,8 +392,10 @@ type resolvedCallContract struct {
 	publishArgs        []pubArgSpec
 	freshResult        bool
 	sharedReadOnlyLoad bool
-	suppressWrite      bool
-	displayName        string
+	// atomicWriteArgs lists argument indices (or -1 for an interface/bound receiver) that receive
+	// an atomic write when every candidate belongs to sync/atomic.
+	atomicWriteArgs []int
+	displayName     string
 	// escapeArgs are the arguments some callee may let escape by something its publish does not
 	// account for: a callable or receiver it hands the argument to that has no publishing answer
 	// at this call, or something else its body does with it. It is a fact about any one callee,
@@ -385,7 +404,8 @@ type resolvedCallContract struct {
 	escapeArgs []int
 }
 
-func (rc resolvedCallContract) alsoEscapes(i int) bool { return slices.Contains(rc.escapeArgs, i) }
+func (rc resolvedCallContract) alsoEscapes(i int) bool      { return slices.Contains(rc.escapeArgs, i) }
+func (rc resolvedCallContract) isAtomicWriteArg(i int) bool { return slices.Contains(rc.atomicWriteArgs, i) }
 
 type indexedCallSite struct {
 	caller *ssa.Function
@@ -1462,6 +1482,7 @@ type candOutcome struct {
 	freshResult        bool
 	sharedReadOnlyLoad bool
 	isAtomic           bool
+	atomicWriteArgs    []int
 	displayName        string
 	matched            bool
 }
@@ -1476,6 +1497,7 @@ func mergeCandidateOutcomes(cands []candOutcome, incomplete bool) (resolvedCallC
 	sharedLoad := false
 	var displayName string
 	var escapes []int
+	var atomicWrites []int
 
 	type pubAcc struct {
 		what         string
@@ -1498,6 +1520,11 @@ func mergeCandidateOutcomes(cands []candOutcome, incomplete bool) (resolvedCallC
 		}
 		if !c.isAtomic {
 			allAtomic = false
+		}
+		for _, idx := range c.atomicWriteArgs {
+			if !slices.Contains(atomicWrites, idx) {
+				atomicWrites = append(atomicWrites, idx)
+			}
 		}
 		if c.sharedReadOnlyLoad {
 			sharedLoad = true
@@ -1532,11 +1559,16 @@ func mergeCandidateOutcomes(cands []candOutcome, incomplete bool) (resolvedCallC
 			freezesToImm: acc.freezesToImm && !incomplete,
 		})
 	}
+	if !allAtomic {
+		atomicWrites = nil
+	} else {
+		sort.Ints(atomicWrites)
+	}
 	return resolvedCallContract{
 		publishArgs:        specs,
 		freshResult:        allFresh,
 		sharedReadOnlyLoad: sharedLoad,
-		suppressWrite:      allAtomic,
+		atomicWriteArgs:    atomicWrites,
 		displayName:        displayName,
 		escapeArgs:         escapes,
 	}, true
@@ -1556,6 +1588,7 @@ func outcomeFromCapContract(c capContract, pkgPath string) candOutcome {
 		freshResult:        c.freshResult,
 		sharedReadOnlyLoad: c.sharedReadOnlyLoad,
 		isAtomic:           pkgPath == atomicPkg,
+		atomicWriteArgs:    slices.Clone(c.atomicWriteArgs),
 		displayName:        c.displayName,
 		matched:            true,
 	}
@@ -1625,7 +1658,8 @@ func (st *question) evalInterfaceMethodContract(caller *ssa.Function, recvVal ss
 		publishArgs:        rc.publishArgs,
 		freshResult:        rc.freshResult,
 		sharedReadOnlyLoad: rc.sharedReadOnlyLoad,
-		isAtomic:           rc.suppressWrite,
+		isAtomic:           len(rc.atomicWriteArgs) > 0,
+		atomicWriteArgs:    rc.atomicWriteArgs,
 		displayName:        rc.displayName,
 		matched:            true,
 	}, true

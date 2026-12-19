@@ -3,6 +3,7 @@ package ownership
 import (
 	"fmt"
 	"go/token"
+	"go/types"
 	"slices"
 	"strings"
 
@@ -68,6 +69,30 @@ func (fr frame) into(callee *ssa.Function, ins ssa.Instruction, last token.Pos) 
 	return frame{fn: callee, site: fr.at(ins, last)}
 }
 
+type handlerLine struct {
+	file string
+	line int
+}
+
+func handlerFieldVar(v ssa.Value) *types.Var {
+	for v != nil {
+		switch x := v.(type) {
+		case *ssa.FieldAddr:
+			if s, ok := derefStruct(x.X.Type()); ok && x.Field >= 0 && x.Field < s.NumFields() {
+				return s.Field(x.Field).Origin()
+			}
+			return nil
+		case *ssa.ChangeType:
+			v = x.X
+		case *ssa.Convert:
+			v = x.X
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
 // checkHandlerWrites reports SAFE008 for the handler registered at sp.
 func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 	walk := newRootWalk(st.summary)
@@ -100,18 +125,36 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 		}
 	}
 	// One finding per source line: `t = append(t, x)` is an append into t and a store back to it.
-	type line struct {
-		file string
-		line int
-	}
-	reported := map[line]bool{}
+	reported := map[handlerLine]bool{}
 	once := func(pos token.Pos) bool {
 		p := st.pass.Fset.Position(pos)
-		if reported[line{p.Filename, p.Line}] {
+		if reported[handlerLine{p.Filename, p.Line}] {
 			return false
 		}
-		reported[line{p.Filename, p.Line}] = true
+		reported[handlerLine{p.Filename, p.Line}] = true
 		return true
+	}
+	// Track atomic writes and plain reads on shared handler memory so pure-atomic writes stay
+	// exempt from SAFE008 while mixed atomic-and-plain accesses on the same shared state are flagged.
+	atomicFields := map[*types.Var]token.Pos{}
+	atomicRoots := map[ssa.Value]token.Pos{}
+	type handlerRead struct {
+		pos   token.Pos
+		root  ssa.Value
+		field *types.Var
+		desc  string
+	}
+	var plainReads []handlerRead
+	recordAtomic := func(v ssa.Value, root ssa.Value, pos token.Pos) {
+		if f := handlerFieldVar(v); f != nil {
+			if !atomicFields[f].IsValid() {
+				atomicFields[f] = pos
+			}
+			return
+		}
+		if !atomicRoots[root].IsValid() {
+			atomicRoots[root] = pos
+		}
 	}
 	steps := 0
 	for ; len(queue) > 0 && steps < handlerStepLimit; steps++ {
@@ -143,6 +186,24 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 					st.report(at(ins), HandlerWrite, fmt.Sprintf(
 						"%s is written here by a handler registered with %s%s, which shares it with every concurrent request",
 						r[root], sp.via, st.at(regPos)))
+				}
+				return
+			}
+			if u, ok := ins.(*ssa.UnOp); ok && u.Op == token.MUL {
+				if _, guarded := st.slotOf(u.X); !guarded && !st.cls.Shareable(u.X.Type()) {
+					if root, ok := walk.root(u.X, r); ok {
+						f := handlerFieldVar(u.X)
+						// Record plain reads of struct fields or direct scalar shared roots (not
+						// pointer loads that merely dereference a captured struct pointer).
+						if f != nil || u.X == root {
+							plainReads = append(plainReads, handlerRead{
+								pos:   at(ins),
+								root:  root,
+								field: f,
+								desc:  r[root],
+							})
+						}
+					}
 				}
 				return
 			}
@@ -233,6 +294,18 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				callee := t.fn
 				if len(callee.Blocks) == 0 || !st.followable(callee) {
 					st.checkCalleeWrites(at(ins), cc, callee, r, walk, sp, regPos, once)
+					sum := st.summary(callee)
+					for i, a := range cc.Args {
+						if !sum.atomicWrites(i) || st.cls.Shareable(a.Type()) {
+							continue
+						}
+						if _, guarded := st.slotOf(a); guarded {
+							continue
+						}
+						if root, ok := walk.root(a, r); ok {
+							recordAtomic(a, root, at(ins))
+						}
+					}
 					continue
 				}
 				for i, a := range cc.Args {
@@ -253,6 +326,27 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				}
 			}
 		})
+	}
+	if len(atomicFields) > 0 || len(atomicRoots) > 0 {
+		for _, rd := range plainReads {
+			var awPos token.Pos
+			if rd.field != nil {
+				awPos = atomicFields[rd.field]
+			} else {
+				awPos = atomicRoots[rd.root]
+			}
+			if !awPos.IsValid() || !once(rd.pos) {
+				continue
+			}
+			p := st.pass.Fset.Position(rd.pos)
+			if st.handlerMixedLines == nil {
+				st.handlerMixedLines = map[handlerLine]bool{}
+			}
+			st.handlerMixedLines[handlerLine{p.Filename, p.Line}] = true
+			st.report(rd.pos, HandlerWrite, fmt.Sprintf(
+				"%s is read plainly here while written atomically%s by a handler registered with %s%s, which shares it with every concurrent request",
+				rd.desc, st.at(awPos), sp.via, st.at(regPos)))
+		}
 	}
 	if len(queue) > 0 {
 		st.report(regPos, HandlerWriteCut, fmt.Sprintf(
