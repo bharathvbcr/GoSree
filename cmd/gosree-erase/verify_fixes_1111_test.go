@@ -26,6 +26,39 @@ func TestGoLanguageVersion(t *testing.T) {
 	}
 }
 
+func TestNormalizePCRelativeTargets(t *testing.T) {
+	orig := strings.Join(normalizePCRelativeTargets(0x3c44, []string{"JBE", "0x3c9d"}), " ")
+	erased := strings.Join(normalizePCRelativeTargets(0x2f79, []string{"JBE", "0x2fd2"}), " ")
+	if orig != "JBE pc+0x59" || orig != erased {
+		t.Fatalf("shifted forward branch mismatch: orig=%q erased=%q", orig, erased)
+	}
+
+	back := strings.Join(normalizePCRelativeTargets(0x3c40, []string{"JMP", "0x3c10"}), " ")
+	if back != "JMP pc-0x30" {
+		t.Fatalf("backward branch = %q, want %q", back, "JMP pc-0x30")
+	}
+
+	call := strings.Join(normalizePCRelativeTargets(0x3c54, []string{"CALL", "0x3c59", "[1:5]R_CALL:fmt.Fprintf"}), " ")
+	if call != "CALL pc+0x5 [1:5]R_CALL:fmt.Fprintf" {
+		t.Fatalf("call = %q, want %q", call, "CALL pc+0x5 [1:5]R_CALL:fmt.Fprintf")
+	}
+
+	arm := strings.Join(normalizePCRelativeTargets(0x1040, []string{"CBZ", "R0,", "0x1064"}), " ")
+	if arm != "CBZ R0, pc+0x24" {
+		t.Fatalf("arm64 branch = %q, want %q", arm, "CBZ R0, pc+0x24")
+	}
+
+	drifted := strings.Join(normalizePCRelativeTargets(0x3c44, []string{"JBE", "0x3c9f"}), " ")
+	if drifted == orig {
+		t.Fatalf("different branch displacement must not normalize identically: %q", drifted)
+	}
+
+	nonBranch := strings.Join(normalizePCRelativeTargets(0x3c44, []string{"MOVL", "$0x10,", "AX"}), " ")
+	if nonBranch != "MOVL $0x10, AX" {
+		t.Fatalf("non-branch immediate altered: %q", nonBranch)
+	}
+}
+
 // TestVerifyUsesToolchainLanguage: the probe modules used to pin `go 1.24`, so a package that uses
 // newer syntax failed verification with "requires go1.26 or later" although it builds.
 func TestVerifyUsesToolchainLanguage(t *testing.T) {
