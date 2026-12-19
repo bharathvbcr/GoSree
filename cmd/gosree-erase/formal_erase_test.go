@@ -459,3 +459,34 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizeTargetPCsAndTextHeader(t *testing.T) {
+	// Branch and call instructions rebase archive-global PCs relative to basePC.
+	got := strings.Join(normalizeTargetPCs([]string{"JBE", "0x3c9d"}, 0x3c40), " ")
+	if got != "JBE 0x5d" {
+		t.Fatalf("normalizeTargetPCs(JBE) = %q, want %q", got, "JBE 0x5d")
+	}
+	got = strings.Join(normalizeTargetPCs([]string{"CALL", "0x3c59", "[1:5]R_CALL:runtime.convT64<1>"}, 0x3c40), " ")
+	if got != "CALL 0x19 [1:5]R_CALL:runtime.convT64<1>" {
+		t.Fatalf("normalizeTargetPCs(CALL) = %q, want %q", got, "CALL 0x19 [1:5]R_CALL:runtime.convT64<1>")
+	}
+	// Non-branch/call instructions must keep immediates and memory offsets untouched.
+	got = strings.Join(normalizeTargetPCs([]string{"MOVL", "$0x3c59,", "AX"}, 0x3c40), " ")
+	if got != "MOVL $0x3c59, AX" {
+		t.Fatalf("normalizeTargetPCs(MOVL) = %q, want %q", got, "MOVL $0x3c59, AX")
+	}
+	// TEXT headers with pointer receivers and generic struct shapes must match cleanly.
+	for _, tc := range []struct {
+		line string
+		want string
+	}{
+		{"TEXT main.main(SB) /tmp/main.go", "main.main"},
+		{"TEXT example.com/equivprobe.(*Item).Inc(SB) /tmp/sample.go", "example.com/equivprobe.(*Item).Inc"},
+		{"TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go", "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap"},
+	} {
+		m := anyTextHeaderRe.FindStringSubmatch(tc.line)
+		if m == nil || m[1] != tc.want {
+			t.Fatalf("anyTextHeaderRe(%q) = %v, want %q", tc.line, m, tc.want)
+		}
+	}
+}
