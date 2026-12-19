@@ -187,11 +187,9 @@ func buildFreeOrigins(fns []*ssa.Function) map[*ssa.FreeVar]ssa.Value {
 // resolveAtomicLoc maps an SSA address value to its canonical atomicLoc key, if it names a
 // package variable, struct field, or local cell (including captured FreeVars).
 func resolveAtomicLoc(v ssa.Value, freeOrigins map[*ssa.FreeVar]ssa.Value) (atomicLoc, bool) {
-	const maxSteps = 32
-	for range maxSteps {
-		if v == nil {
-			return atomicLoc{}, false
-		}
+	var seen map[ssa.Value]bool
+	for v != nil {
+		var next ssa.Value
 		switch x := v.(type) {
 		case *ssa.Global:
 			return atomicLoc{kind: locGlobal, global: x}, true
@@ -204,27 +202,36 @@ func resolveAtomicLoc(v ssa.Value, freeOrigins map[*ssa.FreeVar]ssa.Value) (atom
 		case *ssa.Alloc:
 			return atomicLoc{kind: locLocal, local: x}, true
 		case *ssa.FreeVar:
-			next, ok := freeOrigins[x]
-			if !ok || next == v {
+			var ok bool
+			next, ok = freeOrigins[x]
+			if !ok {
 				return atomicLoc{}, false
 			}
-			v = next
 		case *ssa.ChangeType:
-			v = x.X
+			next = x.X
 		case *ssa.Convert:
-			v = x.X
+			next = x.X
 		case *ssa.UnOp:
 			if x.Op != token.MUL {
 				return atomicLoc{}, false
 			}
-			if sv := uncapturedSingleStore(x); sv != nil {
-				v = sv
-				continue
+			next = uncapturedSingleStore(x)
+			if next == nil {
+				return atomicLoc{}, false
 			}
-			return atomicLoc{}, false
 		default:
 			return atomicLoc{}, false
 		}
+		if next == v {
+			return atomicLoc{}, false
+		}
+		if seen == nil {
+			seen = map[ssa.Value]bool{v: true}
+		} else if seen[next] {
+			return atomicLoc{}, false
+		}
+		seen[next] = true
+		v = next
 	}
 	return atomicLoc{}, false
 }
