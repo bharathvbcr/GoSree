@@ -82,8 +82,10 @@ type Index struct {
 	// this analyzer shares the Index and may run concurrently, so mu guards it.
 	mu   sync.Mutex
 	used map[int]bool
-	// IsoVars holds the parameters named by //gosree:iso.
+	// IsoVars holds the parameters and variables marked as isolated (//gosree:iso or cap.Iso[T]).
 	IsoVars map[*types.Var]bool
+	// ImmVars holds the parameters and variables marked with cap.Imm[T].
+	ImmVars map[*types.Var]bool
 	// ImmTypes holds the types annotated //gosree:imm. They are candidates: the ownership pass decides
 	// whether each one actually satisfies the imm rules.
 	ImmTypes map[*types.TypeName]token.Pos
@@ -119,9 +121,14 @@ func (ix *Index) IsRob(v *types.Var) bool {
 	return v != nil && ix.RobVars != nil && (ix.RobVars[v] || ix.RobVars[v.Origin()])
 }
 
-// IsIso reports whether v is marked as an isolated (owned) parameter.
+// IsIso reports whether v is marked as an isolated (owned) parameter or variable.
 func (ix *Index) IsIso(v *types.Var) bool {
 	return v != nil && ix.IsoVars != nil && (ix.IsoVars[v] || ix.IsoVars[v.Origin()])
+}
+
+// IsImmVar reports whether v is marked with cap.Imm[T].
+func (ix *Index) IsImmVar(v *types.Var) bool {
+	return v != nil && ix.ImmVars != nil && (ix.ImmVars[v] || ix.ImmVars[v.Origin()])
 }
 
 // BorrowAt returns the BorrowKind at pos, or BorrowNone if none.
@@ -209,6 +216,7 @@ var Analyzer = &analysis.Analyzer{
 func run(pass *analysis.Pass) (any, error) {
 	ix := &Index{
 		IsoVars:  map[*types.Var]bool{},
+		ImmVars:  map[*types.Var]bool{},
 		ImmTypes: map[*types.TypeName]token.Pos{},
 		Guarded:  map[*types.Var]*types.Var{},
 		Holds:    map[*types.Func][]*types.Var{},
@@ -683,58 +691,161 @@ func unparen(e ast.Expr) ast.Expr {
 	}
 }
 
-func isCapPkg(pkg *types.Package) bool {
-	if pkg == nil {
-		return false
-	}
-	path := pkg.Path()
-	return path == "github.com/bharathvbcr/gosree/cap" ||
-		strings.HasSuffix(path, "/cap") ||
-		pkg.Name() == "cap"
+// CapPkgPath is the canonical import path of GoSree's capability marker package.
+const CapPkgPath = "github.com/bharathvbcr/gosree/cap"
+
+// IsCapPkgPath reports whether path is the canonical GoSree cap package path.
+func IsCapPkgPath(path string) bool {
+	return path == CapPkgPath
 }
 
-func capSymbol(pass *analysis.Pass, expr ast.Expr) string {
-	if expr == nil {
+// IsCapPkg reports whether pkg is the canonical GoSree cap package.
+func IsCapPkg(pkg *types.Package) bool {
+	return pkg != nil && IsCapPkgPath(pkg.Path())
+}
+
+// IsCapMoveName reports whether (pkg, name) refers to github.com/bharathvbcr/gosree/cap.Move
+// (including instantiated generic SSA names such as "Move[*T]").
+func IsCapMoveName(pkg *types.Package, name string) bool {
+	if !IsCapPkg(pkg) {
+		return false
+	}
+	return name == "Move" || strings.HasPrefix(name, "Move[")
+}
+
+// IsCapBorrowHelperName reports whether (pkg, name) refers to one of the borrow helper functions
+// in github.com/bharathvbcr/gosree/cap (including instantiated generic SSA names).
+func IsCapBorrowHelperName(pkg *types.Package, name string) bool {
+	if !IsCapPkg(pkg) {
+		return false
+	}
+	if idx := strings.IndexByte(name, '['); idx >= 0 {
+		name = name[:idx]
+	}
+	switch name {
+	case "BorrowMut", "BorrowMub", "Borrow", "BorrowRef", "BorrowRob":
+		return true
+	}
+	return false
+}
+
+// CapTypeSymbol walks any types.Alias chain on t and returns the canonical marker type name
+// ("Mut", "Mub", "Ref", "Rob", "Iso", "Imm") if any alias in the chain belongs to
+// github.com/bharathvbcr/gosree/cap.
+func CapTypeSymbol(t types.Type) string {
+	for t != nil {
+		a, ok := t.(*types.Alias)
+		if !ok {
+			return ""
+		}
+		if obj := a.Origin().Obj(); obj != nil && IsCapPkg(obj.Pkg()) {
+			switch obj.Name() {
+			case "Mut", "Mub", "Ref", "Rob", "Iso", "Imm":
+				return obj.Name()
+			}
+		}
+		if obj := a.Obj(); obj != nil && IsCapPkg(obj.Pkg()) {
+			switch obj.Name() {
+			case "Mut", "Mub", "Ref", "Rob", "Iso", "Imm":
+				return obj.Name()
+			}
+		}
+		t = a.Rhs()
+	}
+	return ""
+}
+
+func capObjSymbol(obj types.Object) string {
+	if obj == nil {
+		return ""
+	}
+	if IsCapPkg(obj.Pkg()) {
+		switch obj.Name() {
+		case "Mut", "Mub", "Ref", "Rob", "Iso", "Imm",
+			"BorrowMut", "BorrowMub", "Borrow", "BorrowRef", "BorrowRob", "Move":
+			return obj.Name()
+		}
+		return ""
+	}
+	if tn, ok := obj.(*types.TypeName); ok && tn.IsAlias() {
+		return CapTypeSymbol(tn.Type())
+	}
+	return ""
+}
+
+// CapSymbol returns the canonical symbol name from github.com/bharathvbcr/gosree/cap
+// referenced by expr according to info, or "" if expr does not resolve to the canonical cap package.
+// For type expressions, it follows types.Alias chains so user aliases of cap.* markers resolve
+// to the underlying cap marker name.
+func CapSymbol(info *types.Info, expr ast.Expr) string {
+	if info == nil || expr == nil {
 		return ""
 	}
 	expr = unparen(expr)
-	switch e := expr.(type) {
-	case *ast.IndexExpr:
-		return capSymbol(pass, e.X)
-	case *ast.IndexListExpr:
-		return capSymbol(pass, e.X)
-	case *ast.Ident:
-		if pass != nil && pass.TypesInfo != nil {
-			if obj, ok := pass.TypesInfo.Uses[e]; ok && obj != nil && isCapPkg(obj.Pkg()) {
-				return obj.Name()
-			}
-			if obj, ok := pass.TypesInfo.Defs[e]; ok && obj != nil && isCapPkg(obj.Pkg()) {
-				return obj.Name()
-			}
-		}
-		switch e.Name {
-		case "Mut", "Mub", "Ref", "Rob", "Iso", "Imm",
-			"BorrowMut", "BorrowMub", "Borrow", "BorrowRef", "BorrowRob", "Move":
-			return e.Name
-		}
-	case *ast.SelectorExpr:
-		if pass != nil && pass.TypesInfo != nil {
-			if obj, ok := pass.TypesInfo.Uses[e.Sel]; ok && obj != nil && isCapPkg(obj.Pkg()) {
-				return obj.Name()
-			}
-			if xId, ok := unparen(e.X).(*ast.Ident); ok {
-				if obj, ok := pass.TypesInfo.Uses[xId]; ok && obj != nil {
-					if pkgName, ok := obj.(*types.PkgName); ok && isCapPkg(pkgName.Imported()) {
-						return e.Sel.Name
-					}
-				}
-			}
-		}
-		if xId, ok := unparen(e.X).(*ast.Ident); ok && (xId.Name == "cap" || strings.HasSuffix(xId.Name, "cap")) {
-			return e.Sel.Name
+	if tv, ok := info.Types[expr]; ok && tv.IsType() && tv.Type != nil {
+		if sym := CapTypeSymbol(tv.Type); sym != "" {
+			return sym
 		}
 	}
+	switch e := expr.(type) {
+	case *ast.IndexExpr:
+		return CapSymbol(info, e.X)
+	case *ast.IndexListExpr:
+		return CapSymbol(info, e.X)
+	case *ast.Ident:
+		return capObjSymbol(info.ObjectOf(e))
+	case *ast.SelectorExpr:
+		return capObjSymbol(info.ObjectOf(e.Sel))
+	}
 	return ""
+}
+
+// IsBorrowTypeExpr reports whether expr is a type expression resolving to a second-class borrow
+// marker (Mut, Mub, Ref, Rob) from github.com/bharathvbcr/gosree/cap, including through type aliases.
+func IsBorrowTypeExpr(info *types.Info, expr ast.Expr) bool {
+	switch CapSymbol(info, expr) {
+	case "Mut", "Mub", "Ref", "Rob":
+		return true
+	}
+	return false
+}
+
+func borrowKindForCapCall(info *types.Info, expr ast.Expr) BorrowKind {
+	call, ok := unparen(expr).(*ast.CallExpr)
+	if !ok {
+		return BorrowNone
+	}
+	switch CapSymbol(info, call.Fun) {
+	case "BorrowMut", "BorrowMub", "Mut", "Mub":
+		return BorrowMut
+	case "Borrow", "BorrowRef", "BorrowRob", "Ref", "Rob":
+		return BorrowRob
+	}
+	return BorrowNone
+}
+
+func recordCapVar(ix *Index, sym string, v *types.Var, idPos token.Pos) {
+	if v == nil {
+		return
+	}
+	switch sym {
+	case "Mut", "Mub":
+		ix.MubVars[v] = true
+		ix.Borrows[v.Pos()] = BorrowMut
+		if idPos.IsValid() {
+			ix.Borrows[idPos] = BorrowMut
+		}
+	case "Ref", "Rob":
+		ix.RobVars[v] = true
+		ix.Borrows[v.Pos()] = BorrowRob
+		if idPos.IsValid() {
+			ix.Borrows[idPos] = BorrowRob
+		}
+	case "Iso":
+		ix.IsoVars[v] = true
+	case "Imm":
+		ix.ImmVars[v] = true
+	}
 }
 
 func scanParamFieldLists(pass *analysis.Pass, ix *Index, lists []*ast.FieldList) {
@@ -743,30 +854,55 @@ func scanParamFieldLists(pass *analysis.Pass, ix *Index, lists []*ast.FieldList)
 			continue
 		}
 		for _, f := range fl.List {
-			sym := capSymbol(pass, f.Type)
-			switch sym {
-			case "Mut", "Mub":
-				for _, id := range f.Names {
-					if v, ok := pass.TypesInfo.Defs[id].(*types.Var); ok && v != nil {
-						ix.MubVars[v] = true
-						ix.Borrows[v.Pos()] = BorrowMut
-						ix.Borrows[id.Pos()] = BorrowMut
-					}
+			sym := CapSymbol(pass.TypesInfo, f.Type)
+			if sym == "" {
+				continue
+			}
+			for _, id := range f.Names {
+				if v, ok := pass.TypesInfo.Defs[id].(*types.Var); ok && v != nil {
+					recordCapVar(ix, sym, v, id.Pos())
 				}
-			case "Ref", "Rob":
+			}
+		}
+	}
+}
+
+func scanInterfaceMethods(pass *analysis.Pass, ix *Index, iface *ast.InterfaceType) {
+	if iface == nil || iface.Methods == nil {
+		return
+	}
+	for _, m := range iface.Methods.List {
+		ft, ok := m.Type.(*ast.FuncType)
+		if !ok || ft.Params == nil {
+			continue
+		}
+		var sig *types.Signature
+		if len(m.Names) > 0 {
+			if fn, ok := pass.TypesInfo.Defs[m.Names[0]].(*types.Func); ok && fn != nil {
+				sig, _ = fn.Type().(*types.Signature)
+			}
+		}
+		paramIdx := 0
+		for _, f := range ft.Params.List {
+			sym := CapSymbol(pass.TypesInfo, f.Type)
+			if len(f.Names) > 0 {
 				for _, id := range f.Names {
-					if v, ok := pass.TypesInfo.Defs[id].(*types.Var); ok && v != nil {
-						ix.RobVars[v] = true
-						ix.Borrows[v.Pos()] = BorrowRob
-						ix.Borrows[id.Pos()] = BorrowRob
+					if sym != "" {
+						var v *types.Var
+						if tv, ok := pass.TypesInfo.Defs[id].(*types.Var); ok && tv != nil {
+							v = tv
+						} else if sig != nil && sig.Params() != nil && paramIdx < sig.Params().Len() {
+							v = sig.Params().At(paramIdx)
+						}
+						recordCapVar(ix, sym, v, id.Pos())
 					}
+					paramIdx++
 				}
-			case "Iso":
-				for _, id := range f.Names {
-					if v, ok := pass.TypesInfo.Defs[id].(*types.Var); ok && v != nil {
-						ix.IsoVars[v] = true
-					}
+			} else {
+				if sym != "" && sig != nil && sig.Params() != nil && paramIdx < sig.Params().Len() {
+					recordCapVar(ix, sym, sig.Params().At(paramIdx), f.Type.Pos())
 				}
+				paramIdx++
 			}
 		}
 	}
@@ -781,28 +917,21 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 			if node.Type != nil {
 				scanParamFieldLists(pass, ix, []*ast.FieldList{node.Type.Params})
 			}
+		case *ast.InterfaceType:
+			scanInterfaceMethods(pass, ix, node)
 
 		case *ast.CallExpr:
-			sym := capSymbol(pass, node.Fun)
-			switch sym {
-			case "BorrowMut", "BorrowMub":
-				ix.Borrows[node.Pos()] = BorrowMut
-			case "Borrow", "BorrowRef", "BorrowRob":
-				ix.Borrows[node.Pos()] = BorrowRob
+			if kind := borrowKindForCapCall(pass.TypesInfo, node); kind != BorrowNone {
+				ix.Borrows[node.Pos()] = kind
 			}
 
 		case *ast.AssignStmt:
 			for i, rhs := range node.Rhs {
 				rhsExpr := unparen(rhs)
-				var kind BorrowKind = BorrowNone
+				kind := borrowKindForCapCall(pass.TypesInfo, rhsExpr)
+				var callSym string
 				if call, ok := rhsExpr.(*ast.CallExpr); ok {
-					sym := capSymbol(pass, call.Fun)
-					switch sym {
-					case "BorrowMut", "BorrowMub":
-						kind = BorrowMut
-					case "Borrow", "BorrowRef", "BorrowRob":
-						kind = BorrowRob
-					}
+					callSym = CapSymbol(pass.TypesInfo, call.Fun)
 				}
 				if kind != BorrowNone {
 					ix.Borrows[rhsExpr.Pos()] = kind
@@ -827,6 +956,16 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 							}
 						}
 					}
+				} else if (callSym == "Imm" || callSym == "Iso") && i < len(node.Lhs) {
+					if id, ok := unparen(node.Lhs[i]).(*ast.Ident); ok {
+						var v *types.Var
+						if tv, ok := pass.TypesInfo.Defs[id].(*types.Var); ok {
+							v = tv
+						} else if tv, ok := pass.TypesInfo.Uses[id].(*types.Var); ok {
+							v = tv
+						}
+						recordCapVar(ix, callSym, v, token.NoPos)
+					}
 				}
 			}
 
@@ -838,17 +977,17 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 						continue
 					}
 					if vs.Type != nil {
-						sym := capSymbol(pass, vs.Type)
+						sym := CapSymbol(pass.TypesInfo, vs.Type)
 						var kind BorrowKind = BorrowNone
 						switch sym {
 						case "Mut", "Mub":
 							kind = BorrowMut
 						case "Ref", "Rob":
 							kind = BorrowRob
-						case "Iso":
+						case "Iso", "Imm":
 							for _, id := range vs.Names {
 								if v, ok := pass.TypesInfo.Defs[id].(*types.Var); ok && v != nil {
-									ix.IsoVars[v] = true
+									recordCapVar(ix, sym, v, token.NoPos)
 								}
 							}
 						}
@@ -870,15 +1009,10 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 					}
 					for i, val := range vs.Values {
 						valExpr := unparen(val)
-						var kind BorrowKind = BorrowNone
+						kind := borrowKindForCapCall(pass.TypesInfo, valExpr)
+						var callSym string
 						if call, ok := valExpr.(*ast.CallExpr); ok {
-							sym := capSymbol(pass, call.Fun)
-							switch sym {
-							case "BorrowMut", "BorrowMub":
-								kind = BorrowMut
-							case "Borrow", "BorrowRef", "BorrowRob":
-								kind = BorrowRob
-							}
+							callSym = CapSymbol(pass.TypesInfo, call.Fun)
 						}
 						if kind != BorrowNone {
 							ix.Borrows[valExpr.Pos()] = kind
@@ -896,6 +1030,10 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 									ix.Borrows[v.Pos()] = kind
 								}
 							}
+						} else if (callSym == "Imm" || callSym == "Iso") && i < len(vs.Names) {
+							if v, ok := pass.TypesInfo.Defs[vs.Names[i]].(*types.Var); ok && v != nil {
+								recordCapVar(ix, callSym, v, token.NoPos)
+							}
 						}
 					}
 				}
@@ -905,8 +1043,8 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 					if !ok {
 						continue
 					}
-					if ts.Type != nil {
-						sym := capSymbol(pass, ts.Type)
+					if ts.Type != nil && !ts.Assign.IsValid() {
+						sym := CapSymbol(pass.TypesInfo, ts.Type)
 						if sym == "Imm" {
 							if tn, ok := pass.TypesInfo.Defs[ts.Name].(*types.TypeName); ok && tn != nil {
 								ix.ImmTypes[tn] = ts.Pos()
