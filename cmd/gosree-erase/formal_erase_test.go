@@ -459,3 +459,89 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestObjdumpHeaderAndBranchNormalization(t *testing.T) {
+	headerCases := []struct {
+		line string
+		want string
+	}{
+		{
+			line: "TEXT main.Erase(SB) /app/GoSree/cmd/gosree-erase/erase.go",
+			want: "main.Erase",
+		},
+		{
+			line: "TEXT example.com/equivprobe.(*T).Method(SB) /tmp/p.go",
+			want: "example.com/equivprobe.(*T).Method",
+		},
+		{
+			line: "TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go",
+			want: "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap",
+		},
+		{
+			line: "TEXT main.ShadowedLocalCap.func1(SB)",
+			want: "main.ShadowedLocalCap.func1",
+		},
+	}
+	for _, tc := range headerCases {
+		m := anyTextHeaderRe.FindStringSubmatch(tc.line)
+		if m == nil {
+			t.Fatalf("anyTextHeaderRe failed to match %q", tc.line)
+		}
+		if m[1] != tc.want {
+			t.Fatalf("anyTextHeaderRe(%q) = %q, want %q", tc.line, m[1], tc.want)
+		}
+	}
+
+	instCases := []struct {
+		addr   uint64
+		fields []string
+		want   string
+	}{
+		{
+			addr:   0x75b4,
+			fields: []string{"JBE", "0x75da"},
+			want:   "JBE pc+0x26",
+		},
+		{
+			addr:   0x4b90,
+			fields: []string{"JBE", "0x4bb6"},
+			want:   "JBE pc+0x26",
+		},
+		{
+			addr:   0x75d0,
+			fields: []string{"JMP", "0x75b0"},
+			want:   "JMP pc-0x20",
+		},
+		{
+			addr:   0x75df,
+			fields: []string{"CALL", "0x75e4", "[1:5]R_CALL:runtime.morestack_noctxt"},
+			want:   "CALL pc+0x5 [1:5]R_CALL:runtime.morestack_noctxt",
+		},
+		{
+			addr:   0x1000,
+			fields: []string{"CBZ", "R0,", "0x1018"},
+			want:   "CBZ R0, pc+0x18",
+		},
+		{
+			addr:   0x75e9,
+			fields: []string{"JMP", "main.ShadowedLocalCap(SB)"},
+			want:   "JMP main.ShadowedLocalCap(SB)",
+		},
+		{
+			addr:   0x75c0,
+			fields: []string{"MOVL", "$0x10,", "AX"},
+			want:   "MOVL $0x10, AX",
+		},
+		{
+			addr:   0x75c5,
+			fields: []string{"MOVQ", "0x38(SP),", "AX"},
+			want:   "MOVQ 0x38(SP), AX",
+		},
+	}
+	for _, tc := range instCases {
+		got := normalizeObjdumpInstruction(tc.addr, tc.fields)
+		if got != tc.want {
+			t.Fatalf("normalizeObjdumpInstruction(0x%x, %v) = %q, want %q", tc.addr, tc.fields, got, tc.want)
+		}
+	}
+}
