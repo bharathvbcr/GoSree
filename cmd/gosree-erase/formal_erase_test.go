@@ -459,3 +459,57 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizePCTargets(t *testing.T) {
+	cases := []struct {
+		name string
+		pc   uint64
+		in   []string
+		want string
+	}{
+		{
+			name: "x86_forward_branch",
+			pc:   0x3c3f,
+			in:   []string{"JBE", "0x3c9d"},
+			want: "JBE pc+0x5e",
+		},
+		{
+			name: "x86_shifted_forward_branch_matches",
+			pc:   0x2f74,
+			in:   []string{"JBE", "0x2fd2"},
+			want: "JBE pc+0x5e",
+		},
+		{
+			name: "x86_backward_branch",
+			pc:   0x3c9d,
+			in:   []string{"JMP", "0x3c3f"},
+			want: "JMP pc-0x5e",
+		},
+		{
+			name: "x86_call_with_relocation",
+			pc:   0x3c54,
+			in:   []string{"CALL", "0x3c59", "[1:5]R_CALL:runtime.convT64<1>"},
+			want: "CALL pc+0x5 [1:5]R_CALL:runtime.convT64<1>",
+		},
+		{
+			name: "arm64_cbz",
+			pc:   0x1000,
+			in:   []string{"CBZ", "R0,", "0x1024"},
+			want: "CBZ R0, pc+0x24",
+		},
+		{
+			name: "non_branch_immediate_and_mem_untouched",
+			pc:   0x3c40,
+			in:   []string{"MOVL", "$0x10,", "0x38(SP)"},
+			want: "MOVL $0x10, 0x38(SP)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := strings.Join(normalizePCTargets(tc.pc, tc.in), " ")
+			if got != tc.want {
+				t.Fatalf("normalizePCTargets(0x%x, %v) = %q, want %q", tc.pc, tc.in, got, tc.want)
+			}
+		})
+	}
+}
