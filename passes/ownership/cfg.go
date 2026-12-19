@@ -253,6 +253,12 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 				killed = true
 				break
 			}
+			if joins[ins] {
+				if _, isIf := ins.(*ssa.If); !isIf {
+					killed = true
+					break
+				}
+			}
 			if _, isPhi := ins.(*ssa.Phi); !isPhi {
 				if _, dbg := ins.(*ssa.DebugRef); !dbg && usesValue(ins, w) {
 					u := use{at: ins, pos: posOfWithGraph(g, ins, s), synced: synced}
@@ -262,12 +268,6 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 					if found == nil {
 						found = &u
 					}
-					killed = true
-					break
-				}
-			}
-			if joins[ins] {
-				if _, isIf := ins.(*ssa.If); !isIf {
 					killed = true
 					break
 				}

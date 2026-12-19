@@ -33,6 +33,20 @@ import (
 // joins returns the parent instructions that end the moves made at t, or nil when t is not a spawn
 // site or the goroutine cannot hand anything back.
 func (st *state) joins(g *graph, t transfer) map[ssa.Instruction]bool {
+	if c, ok := t.instr.(*ssa.Call); ok && isExecCmdStart(c) && len(c.Call.Args) > 0 {
+		if j, ok := st.joinCache[t.instr]; ok {
+			return j
+		}
+		var out map[ssa.Instruction]bool
+		for _, w := range waitCalls(g.fn, c.Call.Args[0], "(*os/exec.Cmd).Wait") {
+			if out == nil {
+				out = map[ssa.Instruction]bool{}
+			}
+			out[w] = true
+		}
+		st.joinCache[t.instr] = out
+		return out
+	}
 	sp, ok := spawnOf(t.instr)
 	if !ok {
 		return nil
@@ -115,9 +129,18 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 		out[ins] = true
 	}
 	if recv := sp.receiver(); recv != nil {
-		// Every access of F happens before F returns, so no release check is needed.
-		for _, w := range waitCalls(g.fn, recv, sp.wait) {
-			join(w)
+		if sp.via == "(*sync.WaitGroup).Go" {
+			// Validate counter balance and absence of stray Done/Add(-1)/escapes on the WaitGroup.
+			if so := syncObject(g.fn, recv); so != nil {
+				for _, w := range so.acquires {
+					join(w)
+				}
+			}
+		} else {
+			// Every access of F happens before F returns, so no release check is needed.
+			for _, w := range waitCalls(g.fn, recv, sp.wait) {
+				join(w)
+			}
 		}
 	}
 	if soleSpawn(mc, true) == nil {
@@ -296,11 +319,11 @@ func isChanCell(t types.Type) bool {
 }
 
 func isWaitGroupPtr(t types.Type) bool {
-	p, ok := t.(*types.Pointer)
+	p, ok := types.Unalias(t).(*types.Pointer)
 	if !ok {
 		return false
 	}
-	n, ok := p.Elem().(*types.Named)
+	n, ok := types.Unalias(p.Elem()).(*types.Named)
 	if !ok {
 		return false
 	}
@@ -449,9 +472,11 @@ func (so *syncObj) call(fn *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommo
 		if inParent && !deferred {
 			so.acquires = append(so.acquires, ins)
 		}
+	case "(*sync.WaitGroup).Go":
+		if !inParent || deferred {
+			return false
+		}
 	default:
-		// Includes (*sync.WaitGroup).Go: a WaitGroup that also starts callbacks is not a captured
-		// sync object here. Those callbacks join through their own Wait rule (computeJoins).
 		return false
 	}
 	return true

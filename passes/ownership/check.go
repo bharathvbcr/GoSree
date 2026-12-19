@@ -41,6 +41,17 @@ func (st *state) checkTransfers(g *graph) {
 			st.ix.Mute(t.pos)
 		}
 	}
+	for _, sp := range g.fieldSpawns {
+		pos := sp.ins.Pos()
+		muted := st.ix.Suppressed(pos)
+		before := st.mutedFindings
+		st.muted, st.transferAt = muted, pos
+		st.checkHandlerWrites(sp, pos)
+		st.muted, st.transferAt = false, token.NoPos
+		if muted && st.mutedFindings > before {
+			st.ix.Mute(pos)
+		}
+	}
 }
 
 func (st *state) checkTransfer(g *graph, t transfer) {
@@ -151,6 +162,16 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		}
 		st.report(u.pos, cat, fmt.Sprintf("%s is used after it was %s%s%s",
 			describe(w), t.what, st.at(t.pos), note))
+	}
+	if callIns, ok := t.instr.(*ssa.Call); ok {
+		if sp, ok := spawnOf(callIns); ok && sp.via == "time.AfterFunc" && t.v == sp.fn {
+			for _, rc := range timerResetCalls(callIns) {
+				if after(rc) {
+					st.report(rc.Pos(), UseAfter, fmt.Sprintf("%s is restarted by (*time.Timer).Reset after it was %s%s",
+						describe(t.v), t.what, st.at(t.pos)))
+				}
+			}
+		}
 	}
 	st.checkDeferredUse(g, t, reg, after)
 }

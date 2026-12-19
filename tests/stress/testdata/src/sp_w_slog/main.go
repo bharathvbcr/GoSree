@@ -18,7 +18,7 @@ type countHandler struct {
 }
 
 func (h *countHandler) Handle(ctx context.Context, r slog.Record) error {
-	h.n++ // MISS(SAFE008): Handle runs on both logging goroutines at once
+	h.n++ // HIT(SAFE008): Handle runs on both logging goroutines at once
 	return h.Handler.Handle(ctx, r)
 }
 

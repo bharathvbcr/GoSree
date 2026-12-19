@@ -1380,7 +1380,7 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)(?:\s|$)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
 )
 
@@ -1396,12 +1396,16 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 	}
 	funcs := make(map[string][]string)
 	var curFn string
+	var funcBase uint64
+	var haveFuncBase bool
 	for _, raw := range strings.Split(string(out), "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
 		}
 		if m := anyTextHeaderRe.FindStringSubmatch(line); m != nil {
+			funcBase = 0
+			haveFuncBase = false
 			fullSym := m[1]
 			if forbidCapSymbols && (strings.HasPrefix(fullSym, capPath+".") || (forbidGosreeRoot && strings.HasPrefix(fullSym, rootPath+"/"))) {
 				return nil, fmt.Errorf("erased archive retained forbidden gosree symbol %s", fullSym)
@@ -1425,11 +1429,32 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
 			continue
 		}
+		if !haveFuncBase {
+			if pc, parseErr := strconv.ParseUint(fields[1][2:], 16, 64); parseErr == nil {
+				funcBase = pc
+				haveFuncBase = true
+			}
+		}
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		// Go 1.27 objdump prints archive-relative addresses for each function
+		// rather than starting every function at 0x0. Rebase bare hex PC targets
+		// (branch/call destinations) relative to the function's start address so
+		// identical machine code compares equal regardless of archive layout.
+		instrFields := fields[3:]
+		if haveFuncBase && funcBase > 0 {
+			for i := 1; i < len(instrFields); i++ {
+				tok := instrFields[i]
+				if strings.HasPrefix(tok, "0x") {
+					if addr, parseErr := strconv.ParseUint(tok[2:], 16, 64); parseErr == nil && addr >= funcBase {
+						instrFields[i] = fmt.Sprintf("0x%x", addr-funcBase)
+					}
+				}
+			}
+		}
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(instrFields, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil

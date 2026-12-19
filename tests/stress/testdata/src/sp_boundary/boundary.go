@@ -44,7 +44,7 @@ func addCleanup() {
 	j := &Job{}
 	k := new(int)
 	runtime.AddCleanup(k, func(int) { j.ID = 2 }, 0)
-	j.ID = 1 // MISS(SAFE003): runtime.AddCleanup runs the cleanup on the cleanup goroutine (runtime/mcleanup.go); not in the spawner table. Witness sp_w_cleanup
+	j.ID = 1 // HIT(SAFE003): runtime.AddCleanup runs the cleanup on the cleanup goroutine (runtime/mcleanup.go). Witness sp_w_cleanup
 }
 
 // time.NewTimer + a goroutine that waits on C: an ordinary go statement, so it is caught.
@@ -93,7 +93,7 @@ func iterPull() {
 // http.Server.ConnState is called on the connection's goroutine, for every connection, concurrently.
 func connState() *http.Server {
 	n := 0
-	srv := &http.Server{ConnState: func(_ net.Conn, _ http.ConnState) { n++ }} // MISS(SAFE008): ConnState is called on every connection goroutine (net/http/server.go conn.setState), so n++ races with itself
+	srv := &http.Server{ConnState: func(_ net.Conn, _ http.ConnState) { n++ }} // HIT(SAFE008): ConnState is called on every connection goroutine (net/http/server.go conn.setState), so n++ races with itself
 	n = 5
 	return srv
 }
@@ -101,7 +101,7 @@ func connState() *http.Server {
 // httptrace hooks run on the transport's goroutines (GotConn may run on a dial goroutine).
 func traceHooks(ctx context.Context) context.Context {
 	n := 0
-	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { n++ }} // MISS(SAFE008): hooks "may be called concurrently from different goroutines" (net/http/httptrace/trace.go); a trace shared by concurrent requests races on n
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { n++ }} // HIT(SAFE008): hooks "may be called concurrently from different goroutines" (net/http/httptrace/trace.go); a trace shared by concurrent requests races on n
 	n = 2
 	return httptrace.WithClientTrace(ctx, trace)
 }
@@ -109,7 +109,7 @@ func traceHooks(ctx context.Context) context.Context {
 // sync.Pool.New is called by Get on whichever goroutine finds the pool empty.
 func poolNew() *sync.Pool {
 	n := 0
-	p := &sync.Pool{New: func() any { n++; return new(int) }} // MISS(SAFE008): Pool.New runs on every goroutine whose Get finds the pool empty, so n++ races with itself. Witness sp_w_poolnew
+	p := &sync.Pool{New: func() any { n++; return new(int) }} // HIT(SAFE008): Pool.New runs on every goroutine whose Get finds the pool empty, so n++ races with itself. Witness sp_w_poolnew
 	n = 5
 	return p
 }
@@ -117,8 +117,8 @@ func poolNew() *sync.Pool {
 // expvar.Func is called on the HTTP handler's goroutine for every /debug/vars request.
 func expvarFunc() {
 	n := 0
-	expvar.Publish("sp_boundary_n", expvar.Func(func() any { n++; return n }))
-	n = 5 // MISS(SAFE003): Publish makes the Func reachable from the /debug/vars handler goroutines at once
+	expvar.Publish("sp_boundary_n", expvar.Func(func() any { n++; return n })) // HIT(SAFE008): expvar.Func runs concurrently on /debug/vars requests
+	n = 5 // HIT(SAFE003): Publish makes the Func reachable from the /debug/vars handler goroutines at once
 }
 
 // testing: subtests that call t.Parallel run at the same time as each other (testing.go: Run
@@ -138,7 +138,7 @@ func runParallel(b *testing.B) {
 	n := 0
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			n++ // MISS(SAFE008): b.RunParallel runs body on GOMAXPROCS goroutines at once. Witness sp_w_runparallel
+			n++ // HIT(SAFE008): b.RunParallel runs body on GOMAXPROCS goroutines at once. Witness sp_w_runparallel
 		}
 	})
 }
@@ -150,7 +150,7 @@ type countHandler struct {
 }
 
 func (h *countHandler) Handle(ctx context.Context, r slog.Record) error {
-	h.n++ // MISS(SAFE008): slog.Logger calls Handler.Handle from every goroutine that logs; the receiver field is written without a lock
+	h.n++ // HIT(SAFE008): slog.Logger calls Handler.Handle from every goroutine that logs; the receiver field is written without a lock
 	return h.Handler.Handle(ctx, r)
 }
 
@@ -167,7 +167,7 @@ func execStdout() error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	buf.WriteString("x") // MISS(SAFE003): Start handed buf to a copying goroutine that writes it until Wait
+	buf.WriteString("x") // HIT(SAFE003): Start handed buf to a copying goroutine that writes it until Wait
 	return cmd.Wait()
 }
 
