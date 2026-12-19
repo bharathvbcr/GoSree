@@ -1449,7 +1449,7 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe   = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe   = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)(?:\s|$)`)
 	stmpCounterRe     = regexp.MustCompile(`\.\.stmp_\d+`)
 	relocTokenStartRe = regexp.MustCompile(`\[-?\d+:-?\d+\]`)
 )

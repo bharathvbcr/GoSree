@@ -562,4 +562,3 @@ func TestFormalEraseObjdumpOpcodeAndRelocations(t *testing.T) {
 		t.Fatal("expected parseObjdumpOutput to reject forbidden cap symbol")
 	}
 }
-
