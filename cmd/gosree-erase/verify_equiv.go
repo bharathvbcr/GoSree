@@ -1220,6 +1220,72 @@ func isPureSyntheticWrapperClosure(ops []string) bool {
 	return true
 }
 
+type disasmInsn struct {
+	opcode   string
+	relocs   string
+	mnemonic string
+	asm      string
+}
+
+func (d disasmInsn) key() string {
+	if d.relocs == "" {
+		return d.opcode
+	}
+	return d.opcode + " " + d.relocs
+}
+
+func insnKeys(insns []disasmInsn) []string {
+	keys := make([]string, len(insns))
+	for i, insn := range insns {
+		keys[i] = insn.key()
+	}
+	return keys
+}
+
+func extractTextMnemonics(parsed map[string][]disasmInsn) map[string][]string {
+	out := make(map[string][]string, len(parsed))
+	for fnName, insns := range parsed {
+		if len(insns) == 0 {
+			out[fnName] = nil
+			continue
+		}
+		asms := make([]string, len(insns))
+		for i, insn := range insns {
+			asms[i] = insn.asm
+		}
+		out[fnName] = asms
+	}
+	return out
+}
+
+func formatDisasmEntries(insns []disasmInsn, keys []string) []string {
+	out := make([]string, len(insns))
+	for i, insn := range insns {
+		out[i] = fmt.Sprintf("%s [%s]", keys[i], insn.mnemonic)
+	}
+	return out
+}
+
+func formatInstructionMismatch(fnName string, origInsns, erasedInsns []disasmInsn, origKeys, erasedKeys []string) error {
+	diffIdx := -1
+	for i := 0; i < len(origKeys) && i < len(erasedKeys); i++ {
+		if origKeys[i] != erasedKeys[i] {
+			diffIdx = i
+			break
+		}
+	}
+	var detail string
+	switch {
+	case diffIdx >= 0:
+		detail = fmt.Sprintf("first diff at insn %d:\n  orig:   %s (%s)\n  erased: %s (%s)",
+			diffIdx, origKeys[diffIdx], origInsns[diffIdx].asm, erasedKeys[diffIdx], erasedInsns[diffIdx].asm)
+	case len(origKeys) != len(erasedKeys):
+		detail = fmt.Sprintf("instruction count differs: orig=%d vs erased=%d", len(origKeys), len(erasedKeys))
+	}
+	return fmt.Errorf("compiled .text instruction mismatch in %s: %s\norig:   %v\nerased: %v",
+		fnName, detail, formatDisasmEntries(origInsns, origKeys), formatDisasmEntries(erasedInsns, erasedKeys))
+}
+
 func compareArchiveTextEquivalence(
 	ctx context.Context,
 	origMeta, erasedMeta builtPackageArchive,
@@ -1240,6 +1306,9 @@ func compareArchiveTextEquivalence(
 		return nil, nil, fmt.Errorf("disassembly extracted 0 %s* functions from %s (expected >= %d)",
 			origMeta.symbolPrefix(), origMeta.archivePath, concreteFuncs)
 	}
+
+	origMnemonics := extractTextMnemonics(origText)
+	erasedMnemonics := extractTextMnemonics(erasedText)
 
 	type closureSym struct {
 		name string
@@ -1271,20 +1340,19 @@ func compareArchiveTextEquivalence(
 
 	symPrefix := origMeta.symbolPrefix()
 	for _, fnName := range origTop {
-		origOps := origText[fnName]
-		erasedOps, ok := erasedText[fnName]
+		origInsns := origText[fnName]
+		erasedInsns, ok := erasedText[fnName]
 		if !ok {
 			return nil, nil, fmt.Errorf("compiled function %s missing from erased archive", fnName)
 		}
 		budget := synthBudgets[canonicalScopeKey(fnName)]
-		cmpOrig, cmpErased := origOps, erasedOps
+		cmpOrig, cmpErased := insnKeys(origInsns), insnKeys(erasedInsns)
 		if budget > 0 {
-			cmpOrig = normalizeClosureRefs(origOps, symPrefix, fnName)
-			cmpErased = normalizeClosureRefs(erasedOps, symPrefix, fnName)
+			cmpOrig = normalizeClosureRefs(cmpOrig, symPrefix, fnName)
+			cmpErased = normalizeClosureRefs(cmpErased, symPrefix, fnName)
 		}
 		if strings.Join(cmpOrig, "\n") != strings.Join(cmpErased, "\n") {
-			return nil, nil, fmt.Errorf("compiled .text instruction mismatch in %s:\norig:   %v\nerased: %v",
-				fnName, origOps, erasedOps)
+			return nil, nil, formatInstructionMismatch(fnName, origInsns, erasedInsns, cmpOrig, cmpErased)
 		}
 	}
 
@@ -1328,11 +1396,12 @@ func compareArchiveTextEquivalence(
 				if ocs[i].name != ecs[i].name {
 					return nil, nil, fmt.Errorf("closure symbol mismatch in %s: orig=%s vs erased=%s", base, ocs[i].name, ecs[i].name)
 				}
-				origOps := origText[ocs[i].name]
-				erasedOps := erasedText[ecs[i].name]
-				if strings.Join(origOps, "\n") != strings.Join(erasedOps, "\n") {
-					return nil, nil, fmt.Errorf("compiled .text instruction mismatch in %s:\norig:   %v\nerased: %v",
-						ocs[i].name, origOps, erasedOps)
+				origInsns := origText[ocs[i].name]
+				erasedInsns := erasedText[ecs[i].name]
+				origKeys := insnKeys(origInsns)
+				erasedKeys := insnKeys(erasedInsns)
+				if strings.Join(origKeys, "\n") != strings.Join(erasedKeys, "\n") {
+					return nil, nil, formatInstructionMismatch(ocs[i].name, origInsns, erasedInsns, origKeys, erasedKeys)
 				}
 			}
 			continue
@@ -1349,10 +1418,10 @@ func compareArchiveTextEquivalence(
 		matchedErased := make([]bool, len(ecs))
 		ej := 0
 		for _, oc := range ocs {
-			origNorm := strings.Join(normalizeClosureRefs(origText[oc.name], symPrefix, base), "\n")
+			origNorm := strings.Join(normalizeClosureRefs(insnKeys(origText[oc.name]), symPrefix, base), "\n")
 			found := false
 			for ej < len(ecs) {
-				erasedNorm := strings.Join(normalizeClosureRefs(erasedText[ecs[ej].name], symPrefix, base), "\n")
+				erasedNorm := strings.Join(normalizeClosureRefs(insnKeys(erasedText[ecs[ej].name]), symPrefix, base), "\n")
 				if origNorm == erasedNorm {
 					matchedErased[ej] = true
 					ej++
@@ -1369,73 +1438,23 @@ func compareArchiveTextEquivalence(
 			if matchedErased[idx] {
 				continue
 			}
-			if !isPureSyntheticWrapperClosure(erasedText[ec.name]) {
+			if !isPureSyntheticWrapperClosure(erasedMnemonics[ec.name]) {
 				return nil, nil, fmt.Errorf("unmatched erased closure %s contains non-trivial CALL instructions: %v",
-					ec.name, erasedText[ec.name])
+					ec.name, erasedMnemonics[ec.name])
 			}
 		}
 	}
 
-	return origText, erasedText, nil
+	return origMnemonics, erasedMnemonics, nil
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
-	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
-	bareHexAddrRe   = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
+	anyTextHeaderRe   = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)(?:\s|$)`)
+	stmpCounterRe     = regexp.MustCompile(`\.\.stmp_\d+`)
+	relocTokenStartRe = regexp.MustCompile(`\[-?\d+:-?\d+\]`)
 )
 
-// isPCRelBranchOrCall reports whether mnemonic is an x86-64 or arm64 branch or
-// call instruction whose bare 0xADDR operand is an archive-offset target printed
-// by `go tool objdump`.
-func isPCRelBranchOrCall(mnemonic string) bool {
-	if mnemonic == "CALL" || mnemonic == "JMP" || mnemonic == "B" || mnemonic == "BL" ||
-		mnemonic == "CBZ" || mnemonic == "CBNZ" || mnemonic == "TBZ" || mnemonic == "TBNZ" {
-		return true
-	}
-	// x86-64 conditional jumps (JE, JNE, JBE, JA, JG, JL, JS, JNS, JP, JNP, JC, JNC, etc.)
-	if len(mnemonic) >= 2 && mnemonic[0] == 'J' {
-		return true
-	}
-	// arm64 conditional branches (B.EQ, B.NE, B.LT, etc.)
-	if strings.HasPrefix(mnemonic, "B.") {
-		return true
-	}
-	return false
-}
-
-// normalizePCRelTargets rewrites bare archive-offset hex targets on branch/call
-// instructions to exact PC-relative displacements (pc+0x... / pc-0x...) so that
-// identical compiled machine code at different archive offsets compares equal
-// while any change in branch target or instruction length is still detected.
-func normalizePCRelTargets(instAddr uint64, fields []string) {
-	if len(fields) < 2 || !isPCRelBranchOrCall(fields[0]) {
-		return
-	}
-	for i := 1; i < len(fields); i++ {
-		tok := fields[i]
-		if strings.HasPrefix(tok, "[") {
-			break
-		}
-		trimmed := strings.TrimSuffix(tok, ",")
-		if !bareHexAddrRe.MatchString(trimmed) {
-			continue
-		}
-		target, err := strconv.ParseUint(trimmed, 0, 64)
-		if err != nil {
-			continue
-		}
-		suffix := tok[len(trimmed):]
-		delta := int64(target) - int64(instAddr)
-		if delta >= 0 {
-			fields[i] = fmt.Sprintf("pc+0x%x%s", delta, suffix)
-		} else {
-			fields[i] = fmt.Sprintf("pc-0x%x%s", -delta, suffix)
-		}
-	}
-}
-
-func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
+func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]disasmInsn, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	out, err := cmd.CombinedOutput()
@@ -1445,9 +1464,13 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		}
 		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
-	funcs := make(map[string][]string)
+	return parseObjdumpOutput(string(out), symPrefix, forbidCapSymbols, forbidGosreeRoot)
+}
+
+func parseObjdumpOutput(out, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]disasmInsn, error) {
+	funcs := make(map[string][]disasmInsn)
 	var curFn string
-	for _, raw := range strings.Split(string(out), "\n") {
+	for _, raw := range strings.Split(out, "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
@@ -1470,22 +1493,70 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if curFn == "" {
 			continue
 		}
-		// Objdump instruction lines have whitespace-separated fields:
-		//   file:line   0xaddr   hexopcode   MNEMONIC operands... [relocations...]
-		fields := strings.Fields(line)
-		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
+		insn, ok := parseObjdumpInsnLine(raw)
+		if !ok {
 			continue
 		}
-		mnemonic := fields[3]
-		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
-			continue
-		}
-		opFields := fields[3:]
-		if instAddr, err := strconv.ParseUint(fields[1], 0, 64); err == nil {
-			normalizePCRelTargets(instAddr, opFields)
-		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(opFields, " "), "..stmp")
-		funcs[curFn] = append(funcs[curFn], normalized)
+		funcs[curFn] = append(funcs[curFn], insn)
 	}
 	return funcs, nil
+}
+
+func parseObjdumpInsnLine(raw string) (disasmInsn, bool) {
+	var opcode, mnemonic, asmText, relocRaw string
+
+	// `go tool objdump` separates columns with tabs:
+	//   file:line \t 0xaddr \t hexopcode \t MNEMONIC operands... [\t relocations...]
+	if strings.Contains(raw, "\t") {
+		parts := strings.Split(raw, "\t")
+		cols := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if t := strings.TrimSpace(p); t != "" {
+				cols = append(cols, t)
+			}
+		}
+		if len(cols) < 4 || !strings.HasPrefix(cols[1], "0x") {
+			return disasmInsn{}, false
+		}
+		opcode = strings.Join(strings.Fields(cols[2]), " ")
+		asmFields := strings.Fields(cols[3])
+		if len(asmFields) == 0 {
+			return disasmInsn{}, false
+		}
+		mnemonic = asmFields[0]
+		asmText = strings.Join(asmFields, " ")
+		if len(cols) > 4 {
+			relocRaw = strings.TrimSpace(strings.Join(cols[4:], " "))
+		}
+	} else {
+		fields := strings.Fields(raw)
+		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
+			return disasmInsn{}, false
+		}
+		opcode = fields[2]
+		mnemonic = fields[3]
+		rest := strings.Join(fields[3:], " ")
+		if loc := relocTokenStartRe.FindStringIndex(rest); loc != nil {
+			asmText = strings.TrimSpace(rest[:loc[0]])
+			relocRaw = strings.TrimSpace(rest[loc[0]:])
+		} else {
+			asmText = rest
+		}
+	}
+
+	if opcode == "" || mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
+		return disasmInsn{}, false
+	}
+
+	relocs := stmpCounterRe.ReplaceAllString(relocRaw, "..stmp")
+	asm := stmpCounterRe.ReplaceAllString(asmText, "..stmp")
+	if relocs != "" {
+		asm = asm + " " + relocs
+	}
+	return disasmInsn{
+		opcode:   opcode,
+		relocs:   relocs,
+		mnemonic: mnemonic,
+		asm:      asm,
+	}, true
 }
