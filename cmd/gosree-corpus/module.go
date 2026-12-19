@@ -235,6 +235,7 @@ func (ps *PackageStats) add(s ownership.Stats) {
 	t.Guarded += s.Guarded
 	t.Holds += s.Holds
 	t.Imm += s.Imm
+	t.AutoSync += s.AutoSync
 	t.Iso += s.Iso
 }
 
@@ -247,7 +248,7 @@ func checkApplied(rows []annotation, t PackageStats, tests bool) error {
 		rows = slices.DeleteFunc(slices.Clone(rows), func(a annotation) bool { return strings.HasSuffix(a.file, "_test.go") })
 	}
 	want := directiveCounts(rows)
-	got := map[string]int{"unsafe": t.UnsafeScope, "guarded_by": t.Guarded, "holds": t.Holds, "iso": t.Iso, "imm": t.Imm}
+	got := map[string]int{"unsafe": t.UnsafeScope, "guarded_by": t.Guarded, "holds": t.Holds, "iso": t.Iso, "imm": t.Imm, "autosync": t.AutoSync}
 	var bad []string
 	for verb := range want {
 		if _, ok := got[verb]; !ok {
