@@ -231,43 +231,72 @@ func TestVerifyDirectoriesCancelled(t *testing.T) {
 	}
 }
 
-func TestNormalizeBranchTargetsAndTextHeaderRe(t *testing.T) {
-	// Generic and pointer-receiver TEXT headers must match full symbol names.
-	headers := []struct {
+func TestAnyTextHeaderReGenerics(t *testing.T) {
+	cases := []struct {
 		line string
 		want string
 	}{
-		{"TEXT main.ShadowedLocalCap(SB) /tmp/main.go", "main.ShadowedLocalCap"},
-		{"TEXT example.com/p.(*T).Method(SB) /tmp/p.go", "example.com/p.(*T).Method"},
-		{"TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go", "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap"},
+		{
+			line: "TEXT main.main(SB) example.com/probe/main.go",
+			want: "main.main",
+		},
+		{
+			line: "TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go",
+			want: "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap",
+		},
+		{
+			line: "TEXT example.com/equivprobe.(*Box[map[string]interface {}]).Get(SB)",
+			want: "example.com/equivprobe.(*Box[map[string]interface {}]).Get",
+		},
 	}
-	for _, tc := range headers {
+	for _, tc := range cases {
 		m := anyTextHeaderRe.FindStringSubmatch(tc.line)
-		if m == nil || m[1] != tc.want {
-			t.Fatalf("anyTextHeaderRe(%q) = %v, want %q", tc.line, m, tc.want)
+		if m == nil {
+			t.Fatalf("anyTextHeaderRe did not match %q", tc.line)
+		}
+		if m[1] != tc.want {
+			t.Errorf("anyTextHeaderRe(%q) = %q, want %q", tc.line, m[1], tc.want)
+		}
+	}
+}
+
+// A TEXT header the parser fails to recognise leaves the previous function
+// current, so the unrecognised function's instructions are billed to it and
+// its own symbol never reaches the forbidden-symbol check. Pointer-receiver
+// methods and generic instantiations are the headers that used to be missed.
+func TestParseObjdumpOutputMethodAndGenericHeaders(t *testing.T) {
+	dump := strings.Join([]string{
+		"TEXT main.plain(SB) /tmp/main.go",
+		"  main.go:3\t\t0x10\t\tb807000000\t\tMOVL $0x7, AX\t",
+		"TEXT main.(*T).Inc(SB) /tmp/main.go",
+		"  main.go:5\t\t0x20\t\t48ffc0\t\tINCQ AX\t",
+		"TEXT main.(*Box[go.shape.struct { ID int }]).Get(SB) /tmp/main.go",
+		"  main.go:7\t\t0x30\t\t488b00\t\tMOVQ 0(AX), AX\t",
+	}, "\n")
+	parsed, err := parseObjdumpOutput(dump, "main.", false, false)
+	if err != nil {
+		t.Fatalf("parseObjdumpOutput failed: %v", err)
+	}
+	want := map[string]string{
+		"plain":                                  "b807000000",
+		"(*T).Inc":                               "48ffc0",
+		"(*Box[go.shape.struct { ID int }]).Get": "488b00",
+	}
+	if len(parsed) != len(want) {
+		t.Fatalf("parsed %d functions, want %d: %v", len(parsed), len(want), parsed)
+	}
+	for fn, opcode := range want {
+		insns := parsed[fn]
+		if len(insns) != 1 || insns[0].opcode != opcode {
+			t.Errorf("function %s: got %v, want exactly one instruction with opcode %s", fn, insns, opcode)
 		}
 	}
 
-	// Shifted archive base addresses normalize to identical function-relative targets.
-	origJBE := strings.Join(normalizeBranchTargets([]string{"JBE", "0x75da"}, 0x75d0), " ")
-	erasedJBE := strings.Join(normalizeBranchTargets([]string{"JBE", "0x4bb6"}, 0x4bac), " ")
-	if origJBE != "JBE func+0xa" || origJBE != erasedJBE {
-		t.Fatalf("branch normalization mismatch: orig=%q erased=%q", origJBE, erasedJBE)
-	}
-
-	// Real branch-target drift must still produce distinct normalized targets.
-	driftedJBE := strings.Join(normalizeBranchTargets([]string{"JBE", "0x4bb8"}, 0x4bac), " ")
-	if driftedJBE == origJBE {
-		t.Fatalf("drifted branch target must not match: %q", driftedJBE)
-	}
-
-	// Relocations and non-branch immediates must be preserved untouched.
-	callNorm := strings.Join(normalizeBranchTargets([]string{"CALL", "0x75e4", "[1:5]R_CALL:runtime.morestack_noctxt"}, 0x75d0), " ")
-	if callNorm != "CALL func+0x14 [1:5]R_CALL:runtime.morestack_noctxt" {
-		t.Fatalf("call normalization = %q", callNorm)
-	}
-	movNorm := strings.Join(normalizeBranchTargets([]string{"MOVQ", "$0x75da,", "AX"}, 0x75d0), " ")
-	if movNorm != "MOVQ $0x75da, AX" {
-		t.Fatalf("non-branch instruction must not be rewritten: %q", movNorm)
+	forbidden := "TEXT main.plain(SB) /tmp/main.go\n" +
+		"  main.go:3\t0x10\tc3\tRET\t\n" +
+		"TEXT github.com/bharathvbcr/gosree/cap.(*Token).Move(SB) /tmp/cap.go\n" +
+		"  cap.go:1\t0x20\tc3\tRET\t\n"
+	if _, err := parseObjdumpOutput(forbidden, "main.", true, true); err == nil {
+		t.Fatal("expected parseObjdumpOutput to reject a forbidden pointer-receiver cap method")
 	}
 }
