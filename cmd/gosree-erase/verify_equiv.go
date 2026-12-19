@@ -1429,8 +1429,49 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		instFields := fields[3:]
+		if instPC, err := strconv.ParseUint(fields[1][2:], 16, 64); err == nil {
+			normalizeBranchTargetPC(instPC, instFields)
+		}
+		normalized := stmpCounterRe.ReplaceAllString(strings.Join(instFields, " "), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+func isBranchOrCallMnemonic(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "B" || mnemonic == "BL" ||
+		strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "LOOP") ||
+		strings.HasPrefix(mnemonic, "B.") {
+		return true
+	}
+	switch mnemonic {
+	case "BEQ", "BNE", "BGE", "BLT", "BGT", "BLE",
+		"BHI", "BLS", "BHS", "BLO", "BMI", "BPL", "BVS", "BVC",
+		"CBZ", "CBNZ", "TBZ", "TBNZ":
+		return true
+	}
+	return false
+}
+
+// normalizeBranchTargetPC rewrites bare hex branch/call target addresses emitted
+// by `go tool objdump` into PC-relative displacements (e.g. "pc+6"). Go 1.27+
+// objdump prints archive-relative offsets rather than 0-based function offsets,
+// so removing an unused import shifts every function's base address in the .a
+// archive while leaving all PC-relative branch/call displacements identical.
+func normalizeBranchTargetPC(instPC uint64, instFields []string) {
+	if len(instFields) < 2 || !isBranchOrCallMnemonic(instFields[0]) {
+		return
+	}
+	for i := 1; i < len(instFields); i++ {
+		tok := instFields[i]
+		if !strings.HasPrefix(tok, "0x") {
+			continue
+		}
+		targetPC, err := strconv.ParseUint(tok[2:], 16, 64)
+		if err != nil {
+			continue
+		}
+		instFields[i] = fmt.Sprintf("pc%+d", int64(targetPC)-int64(instPC))
+	}
 }
