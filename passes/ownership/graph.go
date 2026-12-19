@@ -101,6 +101,9 @@ type graph struct {
 	// cutCalls are the calls whose callees could not all be found while they pass an argument one
 	// of them could publish (applyCallContract). checkTransfers reports them (TransferCut).
 	cutCalls []ssa.Instruction
+	// fieldSpawns are struct-field stores that register concurrent callbacks/handlers (e.g.
+	// http.Server.Handler, http.Server.ConnState, sync.Pool.New, httptrace.ClientTrace hooks).
+	fieldSpawns []spawnSite
 }
 
 func (st *state) buildGraph(fn *ssa.Function) *graph {
@@ -368,6 +371,9 @@ func (g *graph) instr(ins ssa.Instruction) {
 			}
 		}
 	case *ssa.Store:
+		if sp, ok := fieldSpawnOf(ins); ok {
+			g.fieldSpawns = append(g.fieldSpawns, sp)
+		}
 		vn := g.val(ins.Val)
 		if vn == nil {
 			return
@@ -1328,6 +1334,13 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		spawned = sp.arg
 		g.transfer(ins, sp.fn, sp.what(sp.fn))
 		g.writtenCaptures(ins, sp.fn, "captured by a callback started by "+sp.via+", which may write it")
+	} else if callIns, ok := ins.(*ssa.Call); ok && isExecCmdStart(callIns) && len(cc.Args) > 0 {
+		if writers := execCmdWriters(cc.Args[0]); len(writers) > 0 {
+			spawned = 0
+			for _, w := range writers {
+				g.transfer(ins, w.val, "assigned to "+w.field+" of os/exec.Cmd started by (*os/exec.Cmd).Start")
+			}
+		}
 	}
 	published, rc, hasContract := g.applyCallContract(ins, cc)
 	sum := g.st.summary(fn)

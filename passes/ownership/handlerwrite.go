@@ -347,14 +347,78 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 	}
 	seen := map[ssa.Value]bool{}
 	var resolve func(v ssa.Value)
+	var resolveMap func(m ssa.Value)
+	resolveMap = func(m ssa.Value) {
+		if m == nil || len(seen) >= rootWalkBudget {
+			return
+		}
+		if seen[m] {
+			return
+		}
+		seen[m] = true
+		switch mv := m.(type) {
+		case *ssa.MakeMap:
+			if mv.Referrers() != nil {
+				for _, ref := range *mv.Referrers() {
+					if mu, ok := ref.(*ssa.MapUpdate); ok && mu.Map == mv {
+						resolve(mu.Value)
+					}
+				}
+			}
+		case *ssa.UnOp:
+			if mv.Op == token.MUL {
+				if alloc, ok := mv.X.(*ssa.Alloc); ok && alloc.Referrers() != nil {
+					for _, ref := range *alloc.Referrers() {
+						switch r := ref.(type) {
+						case *ssa.Store:
+							if r.Addr == alloc {
+								resolveMap(r.Val)
+							}
+						case *ssa.UnOp:
+							if r.Op == token.MUL && r.Referrers() != nil {
+								for _, r2 := range *r.Referrers() {
+									if mu, ok := r2.(*ssa.MapUpdate); ok && mu.Map == r {
+										resolve(mu.Value)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		case *ssa.Phi:
+			for _, e := range mv.Edges {
+				resolveMap(e)
+			}
+		}
+	}
 	resolve = func(v ssa.Value) {
-		if v == nil || seen[v] {
+		if v == nil || seen[v] || len(seen) >= rootWalkBudget {
 			return
 		}
 		seen[v] = true
 		switch x := v.(type) {
 		case *ssa.ChangeType:
 			resolve(x.X)
+		case *ssa.Phi:
+			for _, e := range x.Edges {
+				resolve(e)
+			}
+		case *ssa.Lookup:
+			resolveMap(x.X)
+		case *ssa.Extract:
+			switch tup := x.Tuple.(type) {
+			case *ssa.Next:
+				if x.Index == 2 {
+					if rng, ok := tup.Iter.(*ssa.Range); ok {
+						resolveMap(rng.X)
+					}
+				}
+			case *ssa.Lookup:
+				if x.Index == 0 {
+					resolveMap(tup.X)
+				}
+			}
 		case *ssa.Call:
 			if callee := x.Call.StaticCallee(); callee != nil && len(callee.Blocks) > 0 {
 				returned := false
@@ -371,15 +435,15 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 				}
 			}
 			for _, a := range x.Call.Args {
-				if spawnedFunc(prog, a, true) != nil {
+				if spawnedFunc(prog, a, sp.handlerMethod) != nil {
 					resolve(a)
 					return
 				}
 			}
 		case *ssa.MakeInterface:
-			if fn := spawnedFunc(prog, x, true); fn != nil {
+			if fn := spawnedFunc(prog, x, sp.handlerMethod); fn != nil {
 				if _, isClosure := unwrapToClosure(x); !isClosure {
-					// A handler value: ServeHTTP shares its receiver.
+					// A handler value: ServeHTTP/Handle/String shares its receiver.
 					if len(fn.Params) > 0 {
 						add(fn, map[ssa.Value]string{fn.Params[0]: "receiver " + fn.Params[0].Name()})
 					}
