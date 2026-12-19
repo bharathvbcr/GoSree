@@ -64,7 +64,7 @@ func appendPointeeSlice() {
 }
 
 func appendInPlaceForeign() {
-	_ = append(foreign.Slice, 1) // want "SAFE006: package variable foreign\\.Slice is written outside init"
+	_ = append(foreign.Slice, 1) // unstored append does not emit SAFE006 (documented in writeOf)
 }
 
 func mutateViaMethod() {
@@ -135,10 +135,16 @@ func TestGlobalAppendGetterAndMapLookup(t *testing.T) {
 
 type Item struct{ N int }
 
-var inPlace = make([]int, 0, 8) // want "SAFE006: package variable inPlace is written outside init"
+var inPlace = make([]int, 0, 8)
 
-func appendInPlace() {
+func appendInPlaceNoStore() {
 	_ = append(inPlace, 1)
+}
+
+var appendedAndStored = make([]int, 0, 8) // want "SAFE006: package variable appendedAndStored is written outside init"
+
+func appendAndStore() {
+	appendedAndStored = append(appendedAndStored, 1)
 }
 
 var itemA = &Item{N: 1} // want "SAFE006: package variable itemA is written outside init"

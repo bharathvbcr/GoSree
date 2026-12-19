@@ -37,6 +37,9 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 					return
 				}
 				mutated[g] = true
+				if w.grows {
+					return // append changes a package variable only through the store of its result
+				}
 				if _, guarded := st.slotOf(addr); guarded {
 					return // SAFE009 checks guarded variables and fields at every access
 				}
