@@ -137,7 +137,9 @@ A sixth analyzer, `safestale` ([`internal/annot/stale`](internal/annot/stale/sta
 The error-discipline pass (`safeerr`) solves its dataflow lattice in a Rust engine linked in-process through [Gusset](https://github.com/bharathvbcr/gusset). With cgo on a unix target, build and stage the Rust archive first:
 
 ```bash
-# Prerequisites: a Rust toolchain, and the gusset checkout as a sibling directory (../gusset)
+# Prerequisites: a Rust toolchain, an objcopy tool (llvm-objcopy, rust-objcopy via
+# `rustup component add llvm-tools`, or GNU objcopy on Linux; or set OBJCOPY), and
+# the gusset checkout as a sibling directory (../gusset)
 bash scripts/build-gusset.sh           # builds rust/target/release/libgusset.a and stages rust/target/gusset/libgusset.a (gitignored)
 go build -o build/gosree ./cmd/gosree
 ```
