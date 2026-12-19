@@ -1,0 +1,29 @@
+[advisories]
+version = 2
+# Schema v2 has no "warn" level for unmaintained crates. "all" makes any
+# unmaintained crate in the graph an error, transitive ones included.
+unmaintained = "all"
+# Deny yanked crates so a locked version pulled for a defect fails CI.
+yanked = "deny"
+
+[licenses]
+# Schema v2 denies unlicensed crates by default.
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-DFS-2016",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace crates (publish = false) depend on local path crates without a version.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

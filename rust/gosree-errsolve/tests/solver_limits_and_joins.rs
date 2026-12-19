@@ -1,6 +1,8 @@
 //! Solver budgets, fail-closed caps, phi-joined tuple identity, loop-phi re-queueing, and
 //! decoder robustness against arbitrary frames.
 
+#![allow(clippy::disallowed_methods)]
+
 use gosree_errsolve::*;
 
 fn ret(site_id: u32, ret_slot: u32) -> Terminator {

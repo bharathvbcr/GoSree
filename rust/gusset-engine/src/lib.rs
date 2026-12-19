@@ -56,6 +56,7 @@ pub unsafe extern "C" fn gosree_gusset_init() -> i32 {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 
