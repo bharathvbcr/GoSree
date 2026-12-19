@@ -423,12 +423,12 @@ func (st *state) checkGuarded(fns []*ssa.Function) {
 		return
 	}
 	gs := st.ensureGuardSummaries(fns)
-	for _, fn := range fns {
-		if len(fn.Blocks) > 0 {
-			st.locksOf(gs, fn)
-		}
-	}
 	if hasGuarded {
+		for _, fn := range fns {
+			if len(fn.Blocks) > 0 {
+				st.locksOf(gs, fn)
+			}
+		}
 		guardedPlainWritten := st.collectGuardedPlainWrites(gs, fns)
 		for _, fn := range fns {
 			if len(fn.Blocks) > 0 {
@@ -2296,47 +2296,86 @@ func (st *state) checkSyncModes(gs *guardState, fns []*ssa.Function) {
 	cells := localCellOrigins(fns)
 	accesses := map[syncLoc][]syncAccess{}
 	hasAtomic := map[syncLoc]bool{}
-	record := func(fn *ssa.Function, ins ssa.Instruction, before map[ssa.Instruction]lockset, addr ssa.Value, kind syncAccessKind) {
-		loc, base, ok := st.syncLocOf(addr, cells)
-		if !ok || st.unannotatedExempt(fn, ins, loc, base) {
-			return
-		}
-		accesses[loc] = append(accesses[loc], syncAccess{
-			kind:  kind,
-			pos:   posOf(ins, ins),
-			locks: heldSyncLocks(before[ins], base, cells),
-		})
-		if kind == syncAtomicWrite {
-			hasAtomic[loc] = true
-		}
-	}
+
+	// Pass 1: discover unannotated locations that receive at least one non-exempt atomic write.
+	// This avoids running lockset analysis, graph region walks, and AST composite-literal checks
+	// on unrelated plain reads/writes across large packages (e.g. net/http, runtime).
 	for _, fn := range fns {
 		if len(fn.Blocks) == 0 || gs.initOnly[fn] {
 			continue
 		}
-		before := st.locksOf(gs, fn)
+		var before map[ssa.Instruction]lockset
 		forEachInstr(fn, func(ins ssa.Instruction) {
-			if _, ok := before[ins]; !ok {
+			ci, ok := ins.(ssa.CallInstruction)
+			if !ok {
 				return
 			}
-			if w, ok := writeOf(ins); ok {
-				record(fn, ins, before, w.addr, syncPlainWrite)
+			args := st.atomicWriteCallArgs(fn, ci.Common())
+			if len(args) == 0 {
 				return
 			}
-			if u, ok := ins.(*ssa.UnOp); ok && u.Op == token.MUL {
-				record(fn, ins, before, u.X, syncPlainRead)
-				return
-			}
-			if ci, ok := ins.(ssa.CallInstruction); ok {
-				cc := ci.Common()
-				for _, a := range st.atomicWriteCallArgs(fn, cc) {
-					record(fn, ins, before, a, syncAtomicWrite)
+			for _, a := range args {
+				loc, base, ok := st.syncLocOf(a, cells)
+				if !ok {
+					continue
 				}
+				if before == nil {
+					before = st.locksOf(gs, fn)
+				}
+				if _, reachable := before[ins]; !reachable {
+					continue
+				}
+				if st.unannotatedExempt(fn, ins, loc, base) {
+					continue
+				}
+				accesses[loc] = append(accesses[loc], syncAccess{
+					kind:  syncAtomicWrite,
+					pos:   posOf(ins, ins),
+					locks: heldSyncLocks(before[ins], base, cells),
+				})
+				hasAtomic[loc] = true
 			}
 		})
 	}
 	if len(hasAtomic) == 0 {
 		return
+	}
+
+	// Pass 2: collect plain reads and plain writes only for locations in hasAtomic.
+	for _, fn := range fns {
+		if len(fn.Blocks) == 0 || gs.initOnly[fn] {
+			continue
+		}
+		var before map[ssa.Instruction]lockset
+		recordPlain := func(ins ssa.Instruction, addr ssa.Value, kind syncAccessKind) {
+			loc, base, ok := st.syncLocOf(addr, cells)
+			if !ok || !hasAtomic[loc] {
+				return
+			}
+			if before == nil {
+				before = st.locksOf(gs, fn)
+			}
+			if _, reachable := before[ins]; !reachable {
+				return
+			}
+			if st.unannotatedExempt(fn, ins, loc, base) {
+				return
+			}
+			accesses[loc] = append(accesses[loc], syncAccess{
+				kind:  kind,
+				pos:   posOf(ins, ins),
+				locks: heldSyncLocks(before[ins], base, cells),
+			})
+		}
+		forEachInstr(fn, func(ins ssa.Instruction) {
+			if w, ok := writeOf(ins); ok {
+				recordPlain(ins, w.addr, syncPlainWrite)
+				return
+			}
+			if u, ok := ins.(*ssa.UnOp); ok && u.Op == token.MUL {
+				recordPlain(ins, u.X, syncPlainRead)
+			}
+		})
 	}
 	locs := make([]syncLoc, 0, len(hasAtomic))
 	for loc := range hasAtomic {
