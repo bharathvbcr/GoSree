@@ -16,7 +16,7 @@
 //
 //	go run ./cmd/gosree-corpus -module ~/src/service [-tests] [packages]
 //
-// A reference service is measured on an archived commit instead, optionally with a table of //safe
+// A reference service is measured on an archived commit instead, optionally with a table of //gosree:
 // directives added to the archived copy, and -list writes every finding for diffing runs:
 //
 //	go run ./cmd/gosree-corpus -git ~/src/repo -rev <sha> -subdir backend/svc \
