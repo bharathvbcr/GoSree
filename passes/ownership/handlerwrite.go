@@ -76,7 +76,13 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 	// per value scanned a function with a hundred shared parameters a hundred times.
 	var queue []frame
 	queued := map[frame]bool{}
-	for _, h := range handlerRoots(st.ssa.Pkg.Prog, sp) {
+	bodies, cut := handlerRoots(st.ssa.Pkg.Prog, sp)
+	if cut {
+		st.report(regPos, HandlerWriteCut, fmt.Sprintf(
+			"the handler registered with %s could not be resolved to the end (more than %d values lead to it), so a write by it to memory shared with every concurrent request may be unreported",
+			sp.via, rootWalkBudget))
+	}
+	for _, h := range bodies {
 		if start := (frame{fn: h.fn}); len(h.roots) > 0 {
 			shared[start] = h.roots
 			queue = append(queue, start)
@@ -326,14 +332,14 @@ type handlerBody struct {
 }
 
 // handlerRoots returns the functions a repeated spawner or struct-field sink may run, each with
-// its shared roots. Handlers that do not resolve to a function body of this program give nothing.
-// A factory is followed through every one of its returns, so an early `return nil` guard does not
-// hide the handler it builds further down; a result that is not a function (nil, an error) adds
-// nothing. Container-backed handlers (map iterations/lookups, slice literals, local cells, phis)
-// are resolved within rootWalkBudget.
-func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
+// its shared roots, and whether the walk hit rootWalkBudget before finishing. Handlers that do not
+// resolve to a function body of this program give nothing. A factory is followed through every one
+// of its returns, so an early `return nil` guard does not hide the handler it builds further down;
+// a result that is not a function (nil, an error) adds nothing. Container-backed handlers (map
+// iterations/lookups, slice literals, local cells, phis) are resolved within rootWalkBudget.
+func handlerRoots(prog *ssa.Program, sp spawnSite) ([]handlerBody, bool) {
 	if !sp.repeated {
-		return nil
+		return nil, false
 	}
 	ifaceMethod := sp.ifaceMethod
 	var out []handlerBody
@@ -351,6 +357,7 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 		out = append(out, handlerBody{fn, roots})
 	}
 	seen := map[ssa.Value]bool{}
+	cut := false
 	var resolve func(v ssa.Value)
 	resolveMapValues := func(m ssa.Value) {
 		if m == nil || m.Referrers() == nil {
@@ -386,7 +393,11 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 		}
 	}
 	resolve = func(v ssa.Value) {
-		if v == nil || seen[v] || len(seen) >= rootWalkBudget {
+		if v == nil || seen[v] {
+			return
+		}
+		if len(seen) >= rootWalkBudget {
+			cut = true
 			return
 		}
 		seen[v] = true
@@ -484,7 +495,7 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 		}
 	}
 	resolve(sp.fn)
-	return out
+	return out, cut
 }
 
 // unwrapToClosure reports whether a boxed handler is a converted function value (http.HandlerFunc).

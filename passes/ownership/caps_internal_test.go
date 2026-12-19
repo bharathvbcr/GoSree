@@ -214,3 +214,49 @@ func TestSharedLoadPosLastResort(t *testing.T) {
 		t.Errorf("an instruction with a position: got %s, located=%v, report=%v; want its own position", fset.Position(pos), located, report)
 	}
 }
+
+// TestHandlerRootsBudgetIsReported: when resolving a registered handler reaches rootWalkBudget,
+// handlerRoots reports cut=true so checkHandlerWrites emits HandlerWriteCut rather than passing
+// the handler as clean.
+func TestHandlerRootsBudgetIsReported(t *testing.T) {
+	fset := token.NewFileSet()
+	src := `package p
+
+func f3() func() {
+	x := 0
+	return func() { x++ }
+}
+func f2() func() { return f3() }
+func f1() func() { return f2() }
+func reg() func() { return f1() }
+`
+	file, err := parser.ParseFile(fset, "p.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, _, err := ssautil.BuildPackage(&types.Config{Importer: importer.Default()}, fset, types.NewPackage("p", "p"), []*ast.File{file}, ssa.BuilderMode(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var callVal ssa.Value
+	for _, b := range pkg.Func("reg").Blocks {
+		for _, ins := range b.Instrs {
+			if c, ok := ins.(*ssa.Call); ok {
+				callVal = c
+			}
+		}
+	}
+	if callVal == nil {
+		t.Fatal("reg does not call f1")
+	}
+	sp := spawnSite{fn: callVal, repeated: true, via: "test"}
+	bodies, cut := handlerRoots(pkg.Prog, sp)
+	if cut || len(bodies) != 1 {
+		t.Fatalf("with default rootWalkBudget: got %d bodies, cut=%v; want 1, false", len(bodies), cut)
+	}
+	lower(t, &rootWalkBudget, 2)
+	_, cut = handlerRoots(pkg.Prog, sp)
+	if !cut {
+		t.Fatal("with rootWalkBudget=2: handlerRoots returned cut=false; want cut=true")
+	}
+}
