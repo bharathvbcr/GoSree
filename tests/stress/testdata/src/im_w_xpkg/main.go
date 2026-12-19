@@ -23,7 +23,7 @@ func main() {
 		_ = s
 	}()
 	for i := 0; i < 1000; i++ {
-		sub.Limit = i // MISS(SAFE006): a package variable written outside init and unguarded, from an importing package
+		sub.Limit = i // HIT(SAFE006)
 	}
 	wg.Wait()
 }

@@ -111,8 +111,8 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 		case v == mu:
 			malformed("//gosree:guarded_by: %s cannot guard itself", v.Name())
 			return
-		case v.Exported() && (v.IsField() || v.Parent() == pass.Pkg.Scope()):
-			malformed("//gosree:guarded_by on exported %s: accesses are checked in this package only, so guard an unexported field or variable", v.Name())
+		case v.Exported() && v.IsField():
+			malformed("//gosree:guarded_by on exported %s: accesses are checked in this package only, so guard an unexported field", v.Name())
 			return
 		case ix.Guarded[v] != nil:
 			malformed("//gosree:guarded_by on %s repeats an earlier guard (by %s): one guard per variable", v.Name(), ix.Guarded[v].Name())

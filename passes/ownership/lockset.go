@@ -197,9 +197,17 @@ func stableLoad(load *ssa.UnOp) bool {
 type slot struct {
 	v      *types.Var
 	mu     *types.Var
+	muName string
 	muPath guardPath
 	known  bool
 	base   guardPath // the guarded object's path; root only for package variables
+}
+
+func (s slot) guardName() string {
+	if s.mu != nil {
+		return s.mu.Name()
+	}
+	return s.muName
 }
 
 func (s slot) name() string {
@@ -233,13 +241,30 @@ func (st *state) guardedAt(v ssa.Value) (slot, bool) {
 		if !ok {
 			return slot{}, false
 		}
-		mu := st.ix.Guarded[gv]
-		if mu == nil {
+		if x.Pkg == st.ssa.Pkg {
+			mu := st.ix.Guarded[gv]
+			if mu == nil {
+				return slot{}, false
+			}
+			out := slot{v: gv, mu: mu, base: guardPath{root: x}}
+			if mg, ok := st.ssa.Pkg.Members[mu.Name()].(*ssa.Global); ok {
+				out.muPath, out.known = guardPath{root: mg}, true
+			}
+			return out, true
+		}
+		vf := st.foreignGlobalFact(x)
+		if !vf.Guarded {
 			return slot{}, false
 		}
-		out := slot{v: gv, mu: mu, base: guardPath{root: x}}
-		if mg, ok := st.ssa.Pkg.Members[mu.Name()].(*ssa.Global); ok {
-			out.muPath, out.known = guardPath{root: mg}, true
+		var mu *types.Var
+		if vf.GuardName != "" && gv.Pkg() != nil && gv.Pkg().Scope() != nil {
+			mu, _ = gv.Pkg().Scope().Lookup(vf.GuardName).(*types.Var)
+		}
+		out := slot{v: gv, mu: mu, muName: vf.GuardName, base: guardPath{root: x}}
+		if vf.GuardName != "" && x.Pkg != nil {
+			if mg, ok := x.Pkg.Members[vf.GuardName].(*ssa.Global); ok {
+				out.muPath, out.known = guardPath{root: mg}, true
+			}
 		}
 		return out, true
 	case *ssa.Alloc, *ssa.FreeVar:
@@ -414,7 +439,7 @@ type guardState struct {
 
 // checkGuarded runs SAFE009 over the package's functions.
 func (st *state) checkGuarded(fns []*ssa.Function) {
-	if len(st.ix.Guarded) == 0 && len(st.ix.Holds) == 0 {
+	if len(st.ix.Guarded) == 0 && len(st.ix.Holds) == 0 && !st.hasForeignGuardedGlobal(fns) {
 		return
 	}
 	gs := st.ensureGuardSummaries(fns)
@@ -1773,7 +1798,7 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 		}
 		st.report(f.pos, GuardViolation, fmt.Sprintf(
 			"%s is guarded by %s but is %s here without holding it (lock %s, or mark %s //gosree:holds %s)",
-			f.s.name(), f.s.mu.Name(), verb, f.s.mu.Name(), where, f.s.mu.Name()))
+			f.s.name(), f.s.guardName(), verb, f.s.guardName(), where, f.s.guardName()))
 	}
 }
 
@@ -1868,7 +1893,7 @@ func (st *state) checkLeaves(ins ssa.Instruction) {
 		}
 		st.report(posOf(ins, ins), GuardViolation, fmt.Sprintf(
 			"%s is guarded by %s, but a value read from it leaves its lock here: %s",
-			s.name(), s.mu.Name(), how))
+			s.name(), s.guardName(), how))
 	}
 	switch x := ins.(type) {
 	case *ssa.Return:
