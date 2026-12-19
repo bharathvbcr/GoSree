@@ -148,30 +148,9 @@ var funcOverrides = []FuncOverride{
 		Why:    "returns an immutable string without retaining Reader",
 		Tier:   TierStdlib,
 	},
-	{
-		Name:   "(*bufio.Reader).ReadSlice",
-		Leaks:  []bool{false, false},
-		Writes: []bool{true, false},
-		Fresh:  false,
-		Why:    "returned slice aliases the Reader's internal buffer; Reader itself is not leaked",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "(*bufio.Reader).ReadLine",
-		Leaks:  []bool{false},
-		Writes: []bool{true},
-		Fresh:  false,
-		Why:    "returned slice aliases the Reader's internal buffer; Reader itself is not leaked",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "(*bufio.Reader).Peek",
-		Leaks:  []bool{false, false},
-		Writes: []bool{true, false},
-		Fresh:  false,
-		Why:    "returned slice aliases the Reader's internal buffer; Reader itself is not leaked",
-		Tier:   TierStdlib,
-	},
+	// (*bufio.Reader).ReadSlice, ReadLine, and Peek are intentionally omitted: they return slices
+	// aliasing the Reader's internal buffer (which fill() also hands to the underlying io.Reader),
+	// so GoSree's inferred FuncFact with receiver-to-result Links is more accurate than a FuncOverride.
 	{
 		Name:   "(*bufio.Reader).Discard",
 		Leaks:  []bool{false, false},
