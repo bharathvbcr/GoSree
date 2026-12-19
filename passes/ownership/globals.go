@@ -6,6 +6,7 @@ import (
 	"go/types"
 	"slices"
 	"sort"
+	"strings"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
@@ -32,13 +33,10 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 			if w, ok := writeOf(ins); ok {
 				addr := w.addr
 				g, ok := st.globalRoot(addr)
-				if !ok || g.Pkg != st.ssa.Pkg {
+				if !ok {
 					return
 				}
 				mutated[g] = true
-				if w.grows {
-					return // append changes a package variable only through the store of its result
-				}
 				if _, guarded := st.slotOf(addr); guarded {
 					return // SAFE009 checks guarded variables and fields at every access
 				}
@@ -393,19 +391,71 @@ func (st *state) checkGlobals() {
 	for g := range writes {
 		globals = append(globals, g)
 	}
+	globalPkgPath := func(g *ssa.Global) string {
+		if g.Pkg != nil && g.Pkg.Pkg != nil {
+			return g.Pkg.Pkg.Path()
+		}
+		return ""
+	}
 	// Source order, not the order of token.Pos (comparePos): the message names the first write.
-	sort.Slice(globals, func(i, j int) bool { return st.comparePos(globals[i].Pos(), globals[j].Pos()) < 0 })
+	sort.Slice(globals, func(i, j int) bool {
+		if c := st.comparePos(globals[i].Pos(), globals[j].Pos()); c != 0 {
+			return c < 0
+		}
+		if p := strings.Compare(globalPkgPath(globals[i]), globalPkgPath(globals[j])); p != 0 {
+			return p < 0
+		}
+		return globals[i].Name() < globals[j].Name()
+	})
 	for _, g := range globals {
 		ws := writes[g]
 		sort.Slice(ws, func(i, j int) bool { return st.comparePos(ws[i], ws[j]) < 0 })
-		related := make([]analysis.RelatedInformation, 0, len(ws))
-		for _, w := range ws {
-			related = append(related, analysis.RelatedInformation{Pos: w, Message: "written here"})
+		if g.Pkg == st.ssa.Pkg {
+			related := make([]analysis.RelatedInformation, 0, len(ws))
+			for _, w := range ws {
+				related = append(related, analysis.RelatedInformation{Pos: w, Message: "written here"})
+			}
+			st.reportRelated(g.Pos(), GlobalUse, fmt.Sprintf(
+				"package variable %s is written outside init%s; guard it with //gosree:guarded_by or write it only during initialisation",
+				g.Name(), st.at(ws[0])), related)
+			continue
 		}
-		st.reportRelated(g.Pos(), GlobalUse, fmt.Sprintf(
-			"package variable %s is written outside init%s; guard it with //gosree:guarded_by or write it only during initialisation",
-			g.Name(), st.at(ws[0])), related)
+		name := g.Name()
+		if g.Pkg != nil && g.Pkg.Pkg != nil && g.Pkg.Pkg.Name() != "" {
+			name = g.Pkg.Pkg.Name() + "." + name
+		}
+		type lineKey struct {
+			file string
+			line int
+		}
+		seenLine := map[lineKey]bool{}
+		for _, w := range ws {
+			if !st.posInPassFiles(w) {
+				continue
+			}
+			p := st.pass.Fset.PositionFor(w, false)
+			lk := lineKey{file: p.Filename, line: p.Line}
+			if seenLine[lk] {
+				continue
+			}
+			seenLine[lk] = true
+			st.report(w, GlobalUse, fmt.Sprintf(
+				"package variable %s is written outside init; guard it with //gosree:guarded_by or write it only during initialisation",
+				name))
+		}
 	}
+}
+
+func (st *state) posInPassFiles(pos token.Pos) bool {
+	if !pos.IsValid() {
+		return false
+	}
+	for _, f := range st.pass.Files {
+		if pos >= f.FileStart && pos <= f.FileEnd {
+			return true
+		}
+	}
+	return false
 }
 
 // isInitOnlyImmutableGlobal reports whether g is a package variable of this package proven to be
@@ -593,10 +643,29 @@ func (st *state) globalMutArg(v ssa.Value) (*ssa.Global, bool) {
 		return nil, false
 	}
 	g, ok := st.globalRoot(v)
-	if !ok || g.Pkg != st.ssa.Pkg || st.cls.Shareable(g.Type()) {
+	if !ok || st.cls.Shareable(g.Type()) || concurrencySafeStdGlobal(g) {
 		return nil, false
 	}
 	return g, true
+}
+
+// concurrencySafeStdGlobal reports whether g is a standard-library package variable whose value
+// (an OS standard stream or io.Discard) is safe to pass to writers/readers concurrently. Direct
+// reassignment of the variable itself (e.g. os.Stdout = ...) is still caught via writeOf.
+func concurrencySafeStdGlobal(g *ssa.Global) bool {
+	if g == nil || g.Pkg == nil || g.Pkg.Pkg == nil {
+		return false
+	}
+	switch g.Pkg.Pkg.Path() {
+	case "os":
+		switch g.Name() {
+		case "Stdin", "Stdout", "Stderr":
+			return true
+		}
+	case "io":
+		return g.Name() == "Discard"
+	}
+	return false
 }
 
 // globalRoot follows field, index, slice, phi, local cell store, and getter call steps back to a
@@ -652,6 +721,25 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 			v = x.X
 		case *ssa.Index:
 			v = x.X
+		case *ssa.Lookup:
+			v = x.X
+		case *ssa.Extract:
+			switch t := x.Tuple.(type) {
+			case *ssa.Call:
+				return w.callResult(t, x.Index)
+			case *ssa.Lookup:
+				if x.Index != 0 {
+					return nil, false
+				}
+				v = t.X
+			case *ssa.TypeAssert:
+				if x.Index != 0 {
+					return nil, false
+				}
+				v = t.X
+			default:
+				return nil, false
+			}
 		case *ssa.Slice:
 			v = x.X
 		case *ssa.ChangeType:
@@ -710,29 +798,38 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 			}
 			v = x.X
 		case *ssa.Call:
-			callee := x.Call.StaticCallee()
-			if callee == nil || len(callee.Blocks) == 0 {
+			if x.Call.Signature().Results().Len() != 1 {
 				return nil, false
 			}
-			for _, b := range callee.Blocks {
-				for _, ins := range b.Instrs {
-					if ret, ok := ins.(*ssa.Return); ok && len(ret.Results) == 1 {
-						if g, ok := w.root(ret.Results[0]); ok {
-							return g, true
-						}
-						if pi := paramRootIndex(ret.Results[0], callee); pi >= 0 && pi < len(x.Call.Args) {
-							if g, ok := w.root(x.Call.Args[pi]); ok {
-								return g, true
-							}
-						}
-					}
-				}
-			}
-			return nil, false
+			return w.callResult(x, 0)
 		default:
 			return nil, false
 		}
 	}
+}
+
+func (w *globalWalk) callResult(call *ssa.Call, idx int) (*ssa.Global, bool) {
+	callee := call.Call.StaticCallee()
+	if callee == nil || len(callee.Blocks) == 0 {
+		return nil, false
+	}
+	for _, b := range callee.Blocks {
+		for _, ins := range b.Instrs {
+			ret, ok := ins.(*ssa.Return)
+			if !ok || idx < 0 || idx >= len(ret.Results) {
+				continue
+			}
+			if g, ok := w.root(ret.Results[idx]); ok {
+				return g, true
+			}
+			if pi := paramRootIndex(ret.Results[idx], callee); pi >= 0 && pi < len(call.Call.Args) {
+				if g, ok := w.root(call.Call.Args[pi]); ok {
+					return g, true
+				}
+			}
+		}
+	}
+	return nil, false
 }
 
 // paramRootIndex is the index of the parameter of callee that v is, or is memory reached from, or
@@ -750,11 +847,43 @@ func paramRootIndex(v ssa.Value, callee *ssa.Function) int {
 			v = x.X
 		case *ssa.IndexAddr:
 			v = x.X
+		case *ssa.Field:
+			v = x.X
+		case *ssa.Index:
+			v = x.X
+		case *ssa.Lookup:
+			v = x.X
+		case *ssa.Extract:
+			switch t := x.Tuple.(type) {
+			case *ssa.Lookup:
+				if x.Index != 0 {
+					return -1
+				}
+				v = t.X
+			case *ssa.TypeAssert:
+				if x.Index != 0 {
+					return -1
+				}
+				v = t.X
+			default:
+				return -1
+			}
 		case *ssa.Slice:
 			v = x.X
 		case *ssa.ChangeType:
 			v = x.X
 		case *ssa.Convert:
+			v = x.X
+		case *ssa.MakeInterface:
+			v = x.X
+		case *ssa.ChangeInterface:
+			v = x.X
+		case *ssa.TypeAssert:
+			v = x.X
+		case *ssa.UnOp:
+			if x.Op != token.MUL {
+				return -1
+			}
 			v = x.X
 		default:
 			return -1
