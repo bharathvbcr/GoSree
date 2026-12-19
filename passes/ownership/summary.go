@@ -30,6 +30,9 @@ type FuncFact struct {
 	// FreshResult[k]: result k is a fresh allocation that nothing else references, or memory of the
 	// arguments it is linked to (Links).
 	FreshResult []bool
+	// FrozenResult[k]: result k is a deeply frozen val graph that cannot be mutated by callers
+	// or by this package, preserving val capability across package boundaries.
+	FrozenResult []bool
 	// Writes[i]: the function may write memory reachable from argument i (through its pointers, map
 	// or slice), itself or through functions it calls.
 	Writes []bool
@@ -99,6 +102,7 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	buf = appendBoolBits(buf, f.Iso)
 	buf = appendBoolBits(buf, f.Spawns)
 	buf = appendBoolBits(buf, f.FreshResult)
+	buf = appendBoolBits(buf, f.FrozenResult)
 	buf = appendBoolBits(buf, f.Writes)
 	buf = binary.AppendUvarint(buf, uint64(len(f.Links)))
 	for _, l := range f.Links {
@@ -138,6 +142,9 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		return err
 	}
 	if f.FreshResult, rest, err = readBoolBits(rest); err != nil {
+		return err
+	}
+	if f.FrozenResult, rest, err = readBoolBits(rest); err != nil {
 		return err
 	}
 	if f.Writes, rest, err = readBoolBits(rest); err != nil {
@@ -226,6 +233,30 @@ func (f *ImmFact) GobDecode(data []byte) error {
 	return nil
 }
 
+// FreezeFact marks an exported type or package-level object proven deeply frozen (val) across
+// package boundaries.
+type FreezeFact struct{ Frozen bool }
+
+// AFact marks FreezeFact as an analysis fact.
+func (*FreezeFact) AFact() {}
+
+func (f *FreezeFact) String() string { return "frozen val" }
+
+func (f *FreezeFact) GobEncode() ([]byte, error) {
+	if f.Frozen {
+		return []byte{1}, nil
+	}
+	return []byte{0}, nil
+}
+
+func (f *FreezeFact) GobDecode(data []byte) error {
+	if len(data) != 1 {
+		return errors.New("invalid FreezeFact payload")
+	}
+	f.Frozen = data[0] != 0
+	return nil
+}
+
 type summary struct {
 	leakParam []bool
 	// leakBesides[i]: the function does something with argument i that leaks it and that its
@@ -239,8 +270,9 @@ type summary struct {
 	// variable j.
 	writeParam  []bool
 	writeFree   []bool
-	fresh       bool
-	freshResult []bool
+	fresh        bool
+	freshResult  []bool
+	frozenResult []bool
 	// links are the parameters and results the function joins (FuncFact.Links).
 	links    []Link
 	acquires []acquire
@@ -297,6 +329,13 @@ func (s *summary) isFreshResult(k int) bool {
 		return s.freshResult[k]
 	}
 	return s.fresh
+}
+
+func (s *summary) isFrozenResult(k int) bool {
+	if s.pessimistic {
+		return false
+	}
+	return k >= 0 && k < len(s.frozenResult) && s.frozenResult[k]
 }
 
 // unavailable is the note diagnostics add when a callee's behaviour is assumed rather than known, so
@@ -411,14 +450,15 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		return pessimistic
 	}
 	s := &summary{
-		leakParam:   f.Leaks,
-		isoParam:    f.Iso,
-		spawnParam:  f.Spawns,
-		writeParam:  f.Writes,
-		fresh:       f.Fresh,
-		freshResult: f.FreshResult,
-		links:       f.Links,
-		acquires:    f.Acquires,
+		leakParam:    f.Leaks,
+		isoParam:     f.Iso,
+		spawnParam:   f.Spawns,
+		writeParam:   f.Writes,
+		fresh:        f.Fresh,
+		freshResult:  f.FreshResult,
+		frozenResult: f.FrozenResult,
+		links:        f.Links,
+		acquires:     f.Acquires,
 	}
 	if c, ok := capContracts[obj.FullName()]; ok && c.freshResult {
 		s.fresh = true
@@ -461,8 +501,9 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		writeParam:  make([]bool, n),
 		leakFree:    make([]bool, len(w.FreeVars)),
 		writeFree:   make([]bool, len(w.FreeVars)),
-		fresh:       ms.fresh,
-		freshResult: slices.Clone(ms.freshResult),
+		fresh:        ms.fresh,
+		freshResult:  slices.Clone(ms.freshResult),
+		frozenResult: slices.Clone(ms.frozenResult),
 	}
 	for i := range n {
 		s.leakParam[i] = ms.leaks(i + shift)
@@ -754,6 +795,7 @@ func fwdHas(g *graph, n *node, bad func(event) bool) bool {
 
 func sameSummary(a, b *summary) bool {
 	return a.fresh == b.fresh && slices.Equal(a.freshResult, b.freshResult) &&
+		slices.Equal(a.frozenResult, b.frozenResult) &&
 		slices.Equal(a.leakParam, b.leakParam) && slices.Equal(a.spawnParam, b.spawnParam) &&
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
@@ -897,6 +939,7 @@ func mergePessimistic(prev, next *summary) *summary {
 	out := *next
 	out.fresh = prev.fresh && next.fresh
 	out.freshResult = andInto(prev.freshResult, next.freshResult)
+	out.frozenResult = andInto(prev.frozenResult, next.frozenResult)
 	out.leakParam = orInto(prev.leakParam, next.leakParam)
 	out.leakBesides = orInto(prev.leakBesides, next.leakBesides)
 	out.spawnParam = orInto(prev.spawnParam, next.spawnParam)

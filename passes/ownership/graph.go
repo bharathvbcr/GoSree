@@ -42,6 +42,7 @@ type event struct {
 	param  int         // index of the parameter (or -1); the parameter's own foreign event is not a leak of itself
 	free   int         // index of the free variable (or -1)
 	global *ssa.Global // set when the event originates from a package variable
+	frozen bool        // set when the event originates from a proven frozen val result
 	// byContract is 1 + the index of the parameter whose contract at a call of this function
 	// accounts for this event, or 0. Two kinds of event are accounted for: a publish of the
 	// parameter that the index records for the function (directPublish, or a callForwards rule
@@ -1403,11 +1404,15 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		if cc.Signature().Results().Len() > 1 && result.Referrers() != nil {
 			for _, r := range *result.Referrers() {
 				if ext, ok := r.(*ssa.Extract); ok && ext.Tuple == result && !sum.isFreshResult(ext.Index) && !(ext.Index == 0 && hasContract && rc.freshResult) {
-					g.add(g.val(ext), ev(evForeign, ins, "result of "+name+" (not known to return a fresh value)"+note))
+					e := ev(evForeign, ins, "result of "+name+" (not known to return a fresh value)"+note)
+					e.frozen = sum.isFrozenResult(ext.Index)
+					g.add(g.val(ext), e)
 				}
 			}
 		} else if !sum.fresh && (!hasContract || !rc.freshResult) {
-			g.add(g.val(result), ev(evForeign, ins, "result of "+name+" (not known to return a fresh value)"+note))
+			e := ev(evForeign, ins, "result of "+name+" (not known to return a fresh value)"+note)
+			e.frozen = sum.isFrozenResult(0)
+			g.add(g.val(result), e)
 		}
 	}
 }

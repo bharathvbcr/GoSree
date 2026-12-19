@@ -141,7 +141,7 @@ func CacheScenario() (string, bool) {
 func Attack1DoubleMove() {
 	j := &Job{ID: 1}
 	go func() {
-		_ = j.ID
+		j.Result = j.ID
 	}()
 	go func() { // want `SAFE003: .* is used after it was captured by a goroutine`
 		_ = j.ID

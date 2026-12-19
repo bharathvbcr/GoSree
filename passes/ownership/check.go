@@ -24,14 +24,14 @@ func (st *state) checkTransfers(g *graph) {
 			"what this call may run could not be followed to the end (%s), so whether something not reached publishes or keeps an argument passed here is not known",
 			originCutNote()))
 	}
-	for _, t := range g.transfers {
+	for i, t := range g.transfers {
 		st.stats.Transfers++
 		// A //gosree:unsafe on the transfer covers everything the transfer causes, including uses
 		// after it that lie outside the scope.
 		muted := st.ix.Suppressed(t.pos)
 		before, raised := st.mutedFindings, st.findings
 		st.muted, st.transferAt = muted, t.pos
-		st.checkTransfer(g, t)
+		st.checkTransfer(g, t, i)
 		st.muted, st.transferAt = false, token.NoPos
 		if st.findings > raised {
 			st.stats.FlaggedTransfers++
@@ -43,12 +43,15 @@ func (st *state) checkTransfers(g *graph) {
 	}
 }
 
-func (st *state) checkTransfer(g *graph, t transfer) {
+func (st *state) checkTransfer(g *graph, t transfer, tIdx int) {
 	borrowEscaped := st.checkBorrowEscape(g, t)
 	if sp, ok := spawnOf(t.instr); ok && sp.repeated && t.v == sp.fn && !borrowEscaped {
 		st.checkHandlerWrites(sp, t.pos)
 	}
 	if borrowEscaped && t.what != "captured by a goroutine" {
+		return
+	}
+	if !borrowEscaped && st.isFrozenTransfer(g, t, tIdx) {
 		return
 	}
 	n := g.val(t.v)

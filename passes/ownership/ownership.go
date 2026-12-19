@@ -79,7 +79,7 @@ var Analyzer = &analysis.Analyzer{
 	Doc:       "check moves of memory between goroutines, package-variable mutation, //gosree:imm types, handler writes, and borrow escapes (SAFE002-SAFE006, SAFE008, SAFE009, CAP003)",
 	Run:       run,
 	Requires:  []*analysis.Analyzer{annot.Analyzer, buildssa.Analyzer},
-	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact)},
+	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(FreezeFact)},
 	// Stats is returned so harnesses can count escape hatches without parsing output.
 	ResultType: reflect.TypeFor[*Stats](),
 }
@@ -186,6 +186,8 @@ type state struct {
 	// enclosing function is walked once, not once per identifier.
 	litBindings map[ast.Node]map[*types.Var][]*ast.FuncLit
 	litBorrows  map[litKey][]capturedBorrow
+	// freezeCache caches the O(V + E) construction-phase freeze analysis per function.
+	freezeCache map[*ssa.Function]*freezeInfo
 }
 
 // graphOf returns fn's alias graph. Call it only after computeSummaries: graphs built during the
@@ -240,8 +242,9 @@ func run(pass *analysis.Pass) (any, error) {
 	st.localGuards = st.guardedCells(fns)
 	st.contracts = st.buildContractIndex(fns)
 	st.computeSummaries(fns)
-	st.exportFacts(fns)
 	st.collectGlobalMutations(fns)
+	st.computeFrozenResults(fns)
+	st.exportFacts(fns)
 
 	for _, fn := range fns {
 		if len(fn.Blocks) == 0 {
@@ -258,13 +261,21 @@ func run(pass *analysis.Pass) (any, error) {
 }
 
 func (st *state) newClassifier() *kinds.Classifier {
-	return kinds.NewClassifier(func(tn *types.TypeName) bool {
+	cls := kinds.NewClassifier(func(tn *types.TypeName) bool {
 		if tn.Pkg() == st.pass.Pkg {
 			return st.imm[tn]
 		}
 		var f ImmFact
 		return st.pass.ImportObjectFact(tn, &f) && f.Imm
 	})
+	cls.IsFrozen = func(tn *types.TypeName) bool {
+		if tn.Pkg() == st.pass.Pkg {
+			return false
+		}
+		var ff FreezeFact
+		return st.pass.ImportObjectFact(tn, &ff) && ff.Frozen
+	}
+	return cls
 }
 
 func sourceFuncs(ssaRes *buildssa.SSA) []*ssa.Function {
@@ -349,6 +360,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.Links = append([]Link(nil), s.links...)
 			f.Fresh = s.fresh
 			f.FreshResult = append([]bool(nil), s.freshResult...)
+			f.FrozenResult = append([]bool(nil), s.frozenResult...)
 			if acq != nil {
 				f.Acquires = append([]acquire(nil), acq[fn]...)
 			}

@@ -142,6 +142,7 @@ func pointee(t types.Type) types.Type {
 // taking the address of an imm variable (which would let it be reassigned under a sharer), and for
 // mutable borrows targeting fields of immutable types.
 func (st *state) checkImmStores(fn *ssa.Function) {
+	derivedSeen := map[immDerivedKey]bool{}
 	forEachInstr(fn, func(ins ssa.Instruction) {
 		switch ins := ins.(type) {
 		case *ssa.Store:
@@ -149,7 +150,7 @@ func (st *state) checkImmStores(fn *ssa.Function) {
 		case *ssa.Alloc:
 			st.checkImmAddr(ins)
 		case *ssa.FieldAddr:
-			st.checkImmFieldCall(ins)
+			st.checkImmFieldCall(ins, derivedSeen)
 		default:
 			if w, ok := writeOf(ins); ok {
 				st.checkImmWrite(ins, w.addr)
@@ -157,6 +158,11 @@ func (st *state) checkImmStores(fn *ssa.Function) {
 		}
 	})
 	st.checkImmBorrows(fn)
+}
+
+type immDerivedKey struct {
+	val     ssa.Value
+	immType types.Type
 }
 
 // immInValueType returns the first imm type a value of type t holds by value (t itself, an array
@@ -481,7 +487,7 @@ func (st *state) traceImmAddr(v ssa.Value, seen map[ssa.Value]bool) (types.Type,
 	return immType, x, firstPos
 }
 
-func (st *state) checkImmFieldCall(fa *ssa.FieldAddr) {
+func (st *state) checkImmFieldCall(fa *ssa.FieldAddr, seen map[immDerivedKey]bool) {
 	if _, guarded := st.guardedAt(fa); guarded {
 		return
 	}
@@ -495,15 +501,19 @@ func (st *state) checkImmFieldCall(fa *ssa.FieldAddr) {
 	if a, ok := fa.X.(*ssa.Alloc); ok && a.Comment == "complit" && st.inComplit(a, fa.Pos()) {
 		return
 	}
-	st.checkImmDerivedCalls(fa, immType, fa, map[ssa.Value]bool{})
+	st.checkImmDerivedCalls(fa, immType, fa, seen)
 }
 
-func (st *state) checkImmDerivedCalls(fa *ssa.FieldAddr, immType types.Type, val ssa.Value, seen map[ssa.Value]bool) {
-	// The walk follows the uses of val forward inside one function and visits each value once.
-	if val == nil || seen[val] || val.Referrers() == nil {
+func (st *state) checkImmDerivedCalls(fa *ssa.FieldAddr, immType types.Type, val ssa.Value, seen map[immDerivedKey]bool) {
+	// The walk follows the uses of val forward inside one function and visits each (val, immType) once.
+	if val == nil || val.Referrers() == nil {
 		return
 	}
-	seen[val] = true
+	key := immDerivedKey{val: val, immType: immType}
+	if seen[key] {
+		return
+	}
+	seen[key] = true
 	for _, ref := range *val.Referrers() {
 		switch r := ref.(type) {
 		case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Slice, *ssa.ChangeType, *ssa.Convert, *ssa.MakeInterface, *ssa.ChangeInterface, *ssa.Phi, *ssa.UnOp:

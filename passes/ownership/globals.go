@@ -115,6 +115,9 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 						return
 					}
 					for _, r := range x.Results {
+						if r != nil && st.isExternallyImmutableType(r.Type(), map[types.Type]bool{}) {
+							continue
+						}
 						if g, ok := st.globalMutArg(r); ok {
 							mutated[g] = true
 						}
@@ -199,6 +202,9 @@ func (st *state) findEscapedGlobals() map[*ssa.Global]bool {
 					// An event tied to a variable is the variable's own seed (it is "stored in"
 					// itself), not something done with its memory.
 					if e.global == nil && (e.kind == evEscape || e.kind == evReturn) && !g.formatsOnly(e, region) {
+						if e.kind == evReturn && st.returnEventExternallyImmutable(e) {
+							continue
+						}
 						escaped[glob] = true
 						break scan
 					}
