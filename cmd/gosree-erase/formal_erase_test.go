@@ -459,3 +459,40 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizePCRelTargetAndTextHeader(t *testing.T) {
+	headers := []struct {
+		line string
+		want string
+	}{
+		{"TEXT example.com/t.LoadSlot(SB) example.com/t/t.go", "example.com/t.LoadSlot"},
+		{"TEXT example.com/t.(*T).Method(SB) example.com/t/t.go", "example.com/t.(*T).Method"},
+		{"TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) sync/atomic/type.go", "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap"},
+	}
+	for _, tc := range headers {
+		m := anyTextHeaderRe.FindStringSubmatch(tc.line)
+		if m == nil || m[1] != tc.want {
+			t.Errorf("anyTextHeaderRe(%q) = %v, want %q", tc.line, m, tc.want)
+		}
+	}
+
+	instrs := []struct {
+		in   string
+		want string
+	}{
+		{"t.go:6 0x7625 761e JBE 0x7645", "JBE PC+0x20"},
+		{"t.go:6 0x764a e800000000 CALL 0x764f [1:5]R_CALL:runtime.morestack_noctxt", "CALL PC+0x5 [1:5]R_CALL:runtime.morestack_noctxt"},
+		{"t.go:8 0x7650 ebef JMP 0x7641", "JMP PC-0xf"},
+		{"t.go:8 0x7650 e800000000 CALL 0x0 [0:4]R_CALLARM64:foo", "CALL 0x0 [0:4]R_CALLARM64:foo"},
+		{"t.go:8 0x7650 b810000000 MOVL $0x10, AX", "MOVL $0x10, AX"},
+	}
+	for _, tc := range instrs {
+		fields := strings.Fields(tc.in)
+		normalizePCRelTarget(fields)
+		got := strings.Join(fields[3:], " ")
+		if got != tc.want {
+			t.Errorf("normalizePCRelTarget(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+

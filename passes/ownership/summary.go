@@ -33,6 +33,8 @@ type FuncFact struct {
 	// Writes[i]: the function may write memory reachable from argument i (through its pointers, map
 	// or slice), itself or through functions it calls.
 	Writes []bool
+	// Crosses[i]: parameter i (of any type) reaches a goroutine boundary (evTransfer) in the callee.
+	Crosses []bool
 	// Links are the parameters and results whose memory the function joins, as root.Add(child) or
 	// root.First() do (see Link).
 	Links []Link
@@ -100,6 +102,7 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	buf = appendBoolBits(buf, f.Spawns)
 	buf = appendBoolBits(buf, f.FreshResult)
 	buf = appendBoolBits(buf, f.Writes)
+	buf = appendBoolBits(buf, f.Crosses)
 	buf = binary.AppendUvarint(buf, uint64(len(f.Links)))
 	for _, l := range f.Links {
 		buf = binary.AppendVarint(buf, int64(l.A))
@@ -141,6 +144,9 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		return err
 	}
 	if f.Writes, rest, err = readBoolBits(rest); err != nil {
+		return err
+	}
+	if f.Crosses, rest, err = readBoolBits(rest); err != nil {
 		return err
 	}
 	// Every link takes at least four bytes and every acquire four, so a count larger than the
@@ -226,15 +232,174 @@ func (f *ImmFact) GobDecode(data []byte) error {
 	return nil
 }
 
+// InterfaceMethodFact summarizes ownership and lock contracts on one interface method.
+// Parameter indices are 0-based (excluding the receiver).
+type InterfaceMethodFact struct {
+	Name   string
+	Iso    []bool
+	Spawns []bool
+	Holds  []string
+}
+
+// InterfaceFact summarizes ownership and lock contracts on a named interface's methods,
+// from explicit //gosree:iso and //gosree:holds directives on the interface and from
+// concrete implementations in the interface's package.
+type InterfaceFact struct {
+	Methods []InterfaceMethodFact
+}
+
+// AFact marks InterfaceFact as an analysis fact.
+func (*InterfaceFact) AFact() {}
+
+func (f *InterfaceFact) String() string { return "interface contract" }
+
+func appendStringBytes(buf []byte, s string) []byte {
+	buf = binary.AppendUvarint(buf, uint64(len(s)))
+	return append(buf, s...)
+}
+
+func readStringBytes(data []byte) (string, []byte, error) {
+	n, r := binary.Uvarint(data)
+	if r <= 0 || n > 1<<20 || n > uint64(len(data)-r) {
+		return "", nil, errors.New("corrupt string length")
+	}
+	data = data[r:]
+	return string(data[:n]), data[n:], nil
+}
+
+func (f *InterfaceFact) GobEncode() ([]byte, error) {
+	buf := make([]byte, 0, 32)
+	buf = binary.AppendUvarint(buf, uint64(len(f.Methods)))
+	for _, m := range f.Methods {
+		buf = appendStringBytes(buf, m.Name)
+		buf = appendBoolBits(buf, m.Iso)
+		buf = appendBoolBits(buf, m.Spawns)
+		buf = binary.AppendUvarint(buf, uint64(len(m.Holds)))
+		for _, h := range m.Holds {
+			buf = appendStringBytes(buf, h)
+		}
+	}
+	return buf, nil
+}
+
+func (f *InterfaceFact) GobDecode(data []byte) error {
+	nMethods, r := binary.Uvarint(data)
+	if r <= 0 || nMethods > 1<<20 || nMethods > uint64(len(data)-r)/4 {
+		return errors.New("corrupt InterfaceFact methods length")
+	}
+	rest := data[r:]
+	if nMethods == 0 {
+		f.Methods = nil
+		return nil
+	}
+	f.Methods = make([]InterfaceMethodFact, int(nMethods))
+	var err error
+	for i := range f.Methods {
+		var m InterfaceMethodFact
+		if m.Name, rest, err = readStringBytes(rest); err != nil {
+			return err
+		}
+		if m.Iso, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if m.Spawns, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		nHolds, nr := binary.Uvarint(rest)
+		if nr <= 0 || nHolds > 1<<20 || nHolds > uint64(len(rest)-nr) {
+			return errors.New("corrupt InterfaceFact holds length")
+		}
+		rest = rest[nr:]
+		if nHolds > 0 {
+			m.Holds = make([]string, int(nHolds))
+			for j := range m.Holds {
+				if m.Holds[j], rest, err = readStringBytes(rest); err != nil {
+					return err
+				}
+			}
+		}
+		f.Methods[i] = m
+	}
+	return nil
+}
+
+// GlobalFact summarizes an init-only package-level function variable whose address is not
+// taken and which has no post-init writes in its declaring package.
+type GlobalFact struct {
+	InitOnly     bool
+	Summary      FuncFact
+	SpawnerNames []string
+}
+
+// AFact marks GlobalFact as an analysis fact.
+func (*GlobalFact) AFact() {}
+
+func (f *GlobalFact) String() string { return "init-only global func" }
+
+func (f *GlobalFact) GobEncode() ([]byte, error) {
+	sumBytes, err := f.Summary.GobEncode()
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 0, 16+len(sumBytes))
+	if f.InitOnly {
+		buf = append(buf, 1)
+	} else {
+		buf = append(buf, 0)
+	}
+	buf = binary.AppendUvarint(buf, uint64(len(sumBytes)))
+	buf = append(buf, sumBytes...)
+	buf = binary.AppendUvarint(buf, uint64(len(f.SpawnerNames)))
+	for _, s := range f.SpawnerNames {
+		buf = appendStringBytes(buf, s)
+	}
+	return buf, nil
+}
+
+func (f *GlobalFact) GobDecode(data []byte) error {
+	if len(data) < 1 {
+		return errors.New("empty GlobalFact payload")
+	}
+	f.InitOnly = data[0] != 0
+	rest := data[1:]
+	sLen, r := binary.Uvarint(rest)
+	if r <= 0 || sLen > 1<<20 || sLen > uint64(len(rest)-r) {
+		return errors.New("corrupt GlobalFact summary length")
+	}
+	rest = rest[r:]
+	if err := f.Summary.GobDecode(rest[:sLen]); err != nil {
+		return err
+	}
+	rest = rest[sLen:]
+	nSp, r := binary.Uvarint(rest)
+	if r <= 0 || nSp > 1<<20 || nSp > uint64(len(rest)-r) {
+		return errors.New("corrupt GlobalFact spawner length")
+	}
+	rest = rest[r:]
+	if nSp > 0 {
+		f.SpawnerNames = make([]string, int(nSp))
+		var err error
+		for i := range f.SpawnerNames {
+			if f.SpawnerNames[i], rest, err = readStringBytes(rest); err != nil {
+				return err
+			}
+		}
+	} else {
+		f.SpawnerNames = nil
+	}
+	return nil
+}
+
 type summary struct {
 	leakParam []bool
 	// leakBesides[i]: the function does something with argument i that leaks it and that its
 	// contract at a call does not account for (event.byContract). Only a function of this package
 	// has it: no other function has a contract worked out from its body.
 	leakBesides []bool
-	isoParam    []bool
-	spawnParam  []bool
-	leakFree    []bool
+	isoParam     []bool
+	spawnParam   []bool
+	crossesParam []bool
+	leakFree     []bool
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
 	writeParam  []bool
@@ -266,6 +431,8 @@ func (s *summary) leaksBesidesContract(i int) bool {
 func (s *summary) isIso(i int) bool { return i < len(s.isoParam) && s.isoParam[i] }
 
 func (s *summary) spawns(i int) bool { return i < len(s.spawnParam) && s.spawnParam[i] }
+
+func (s *summary) crosses(i int) bool { return i < len(s.crossesParam) && s.crossesParam[i] }
 
 func (s *summary) freeLeaks(j int) bool {
 	if s.pessimistic || j >= len(s.leakFree) {
@@ -323,9 +490,10 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		leakParam: make([]bool, len(fn.Params)),
 		isoParam:  make([]bool, len(fn.Params)),
 
-		leakBesides: make([]bool, len(fn.Params)),
-		spawnParam:  make([]bool, len(fn.Params)),
-		leakFree:    make([]bool, len(fn.FreeVars)),
+		leakBesides:  make([]bool, len(fn.Params)),
+		spawnParam:   make([]bool, len(fn.Params)),
+		crossesParam: make([]bool, len(fn.Params)),
+		leakFree:     make([]bool, len(fn.FreeVars)),
 
 		writeParam:  make([]bool, len(fn.Params)),
 		writeFree:   make([]bool, len(fn.FreeVars)),
@@ -411,14 +579,15 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		return pessimistic
 	}
 	s := &summary{
-		leakParam:   f.Leaks,
-		isoParam:    f.Iso,
-		spawnParam:  f.Spawns,
-		writeParam:  f.Writes,
-		fresh:       f.Fresh,
-		freshResult: f.FreshResult,
-		links:       f.Links,
-		acquires:    f.Acquires,
+		leakParam:    f.Leaks,
+		isoParam:     f.Iso,
+		spawnParam:   f.Spawns,
+		crossesParam: f.Crosses,
+		writeParam:   f.Writes,
+		fresh:        f.Fresh,
+		freshResult:  f.FreshResult,
+		links:        f.Links,
+		acquires:     f.Acquires,
 	}
 	if c, ok := capContracts[obj.FullName()]; ok && c.freshResult {
 		s.fresh = true
@@ -454,21 +623,23 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 	}
 	n := len(w.Params)
 	s := &summary{
-		leakParam:   make([]bool, n),
-		leakBesides: make([]bool, n),
-		isoParam:    make([]bool, n),
-		spawnParam:  make([]bool, n),
-		writeParam:  make([]bool, n),
-		leakFree:    make([]bool, len(w.FreeVars)),
-		writeFree:   make([]bool, len(w.FreeVars)),
-		fresh:       ms.fresh,
-		freshResult: slices.Clone(ms.freshResult),
+		leakParam:    make([]bool, n),
+		leakBesides:  make([]bool, n),
+		isoParam:     make([]bool, n),
+		spawnParam:   make([]bool, n),
+		crossesParam: make([]bool, n),
+		writeParam:   make([]bool, n),
+		leakFree:     make([]bool, len(w.FreeVars)),
+		writeFree:    make([]bool, len(w.FreeVars)),
+		fresh:        ms.fresh,
+		freshResult:  slices.Clone(ms.freshResult),
 	}
 	for i := range n {
 		s.leakParam[i] = ms.leaks(i + shift)
 		s.leakBesides[i] = ms.leaksBesidesContract(i + shift)
 		s.isoParam[i] = ms.isIso(i + shift)
 		s.spawnParam[i] = ms.spawns(i + shift)
+		s.crossesParam[i] = ms.crosses(i + shift)
 		s.writeParam[i] = ms.writes(i + shift)
 	}
 	keepReceiver := func() {
@@ -635,8 +806,10 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 				return true
 			})
 			s.writeParam[i] = fwdHas(g, n, isWrite)
+			hasTransfer := regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
+			s.crossesParam[i] = hasTransfer
 			if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
-				s.spawnParam[i] = regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
+				s.spawnParam[i] = hasTransfer
 			}
 		}
 	}
@@ -755,6 +928,7 @@ func fwdHas(g *graph, n *node, bad func(event) bool) bool {
 func sameSummary(a, b *summary) bool {
 	return a.fresh == b.fresh && slices.Equal(a.freshResult, b.freshResult) &&
 		slices.Equal(a.leakParam, b.leakParam) && slices.Equal(a.spawnParam, b.spawnParam) &&
+		slices.Equal(a.crossesParam, b.crossesParam) &&
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
 		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) && slices.Equal(a.links, b.links)
@@ -900,6 +1074,7 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.leakParam = orInto(prev.leakParam, next.leakParam)
 	out.leakBesides = orInto(prev.leakBesides, next.leakBesides)
 	out.spawnParam = orInto(prev.spawnParam, next.spawnParam)
+	out.crossesParam = orInto(prev.crossesParam, next.crossesParam)
 	out.leakFree = orInto(prev.leakFree, next.leakFree)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)
