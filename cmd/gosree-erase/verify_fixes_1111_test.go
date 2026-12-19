@@ -230,3 +230,65 @@ func TestVerifyDirectoriesCancelled(t *testing.T) {
 		t.Errorf("pre-cancelled: err %v, %d calls", err, calls)
 	}
 }
+
+func TestNormalizePCRelTarget(t *testing.T) {
+	cases := []struct {
+		name    string
+		pcField string
+		ops     []string
+		want    string
+	}{
+		{
+			name:    "forward branch rebased to PC-relative",
+			pcField: "0x75b2",
+			ops:     []string{"JBE", "0x75da"},
+			want:    "JBE PC+0x28",
+		},
+		{
+			name:    "same forward branch at shifted archive offset matches",
+			pcField: "0x4b8e",
+			ops:     []string{"JBE", "0x4bb6"},
+			want:    "JBE PC+0x28",
+		},
+		{
+			name:    "backward jump rebased to negative PC offset",
+			pcField: "0x4bb6",
+			ops:     []string{"JMP", "0x4b90"},
+			want:    "JMP PC-0x26",
+		},
+		{
+			name:    "relocated call keeps relocation symbol",
+			pcField: "0x75df",
+			ops:     []string{"CALL", "0x75e4", "[1:5]R_CALL:runtime.morestack_noctxt"},
+			want:    "CALL PC+0x5 [1:5]R_CALL:runtime.morestack_noctxt",
+		},
+		{
+			name:    "indirect call untouched",
+			pcField: "0x75c0",
+			ops:     []string{"CALL", "CX", "[0:0]R_CALLIND"},
+			want:    "CALL CX [0:0]R_CALLIND",
+		},
+		{
+			name:    "symbolic jump untouched",
+			pcField: "0x75e8",
+			ops:     []string{"JMP", "main.ShadowedLocalCap(SB)"},
+			want:    "JMP main.ShadowedLocalCap(SB)",
+		},
+		{
+			name:    "non-branch instruction untouched",
+			pcField: "0x75a0",
+			ops:     []string{"CMPQ", "SP,", "0x10(R14)"},
+			want:    "CMPQ SP, 0x10(R14)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotOps := append([]string(nil), tc.ops...)
+			normalizePCRelTarget(tc.pcField, gotOps)
+			if got := strings.Join(gotOps, " "); got != tc.want {
+				t.Fatalf("normalizePCRelTarget(%q, %v) = %q, want %q", tc.pcField, tc.ops, got, tc.want)
+			}
+		})
+	}
+}
