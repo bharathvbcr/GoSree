@@ -87,12 +87,17 @@ func ratio(a, b int) float64 {
 
 // resolveArchiveDir resolves rev in repo to a verified commit SHA and derives the extraction
 // directory beneath out solely from the cleaned subdir basename and the first 12 hex digits of sha.
+// archiveDir refuses a subdir whose basename is empty, "." or ".." and any result that is not a
+// direct child of out, before anything on disk is removed or created.
 func resolveArchiveDir(out, repo, rev, subdir string) (sha, dir string, err error) {
 	sha, err = resolveCommit(repo, rev)
 	if err != nil {
 		return "", "", err
 	}
-	dir = filepath.Join(out, filepath.Base(filepath.Clean(subdir))+"@"+sha[:12])
+	dir, err = archiveDir(out, subdir, sha)
+	if err != nil {
+		return "", "", err
+	}
 	return sha, dir, nil
 }
 
