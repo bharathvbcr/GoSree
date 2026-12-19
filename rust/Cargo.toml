@@ -5,5 +5,8 @@ resolver = "2"
 [profile.dev]
 panic = "unwind"
 
+# Default LTO stays off (no lto = "fat" / codegen-units = 1): 10-round
+# interleaved benchmarks show fat LTO adds 54.9%-138.1% clean build time with
+# zero FFI runtime gain above the IQR noise floor. See docs/benchmarks/README.md.
 [profile.release]
 panic = "unwind"

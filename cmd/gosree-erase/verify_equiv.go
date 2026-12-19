@@ -1380,9 +1380,61 @@ func compareArchiveTextEquivalence(
 }
 
 var (
-	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+([^\s(]+)\(SB\)`)
+	anyTextHeaderRe = regexp.MustCompile(`^TEXT\s+(.+?)\(SB\)(?:\s|$)`)
 	stmpCounterRe   = regexp.MustCompile(`\.\.stmp_\d+`)
+	hexAddrTokenRe  = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
 )
+
+// isPCRelTargetMnemonic reports whether mnemonic is a branch or call instruction
+// whose bare 0x<hex> operand in `go tool objdump` is a PC-relative target
+// address (which Go 1.27+ prints using the function's non-zero archive offset).
+func isPCRelTargetMnemonic(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "JMP" || mnemonic == "B" || mnemonic == "BL" {
+		return true
+	}
+	if strings.HasPrefix(mnemonic, "J") || strings.HasPrefix(mnemonic, "LOOP") {
+		return true
+	}
+	switch mnemonic {
+	case "BEQ", "BNE", "BCS", "BHS", "BCC", "BLO", "BMI", "BPL",
+		"BVS", "BVC", "BHI", "BLS", "BGE", "BLT", "BGT", "BLE",
+		"CBZ", "CBNZ", "TBZ", "TBNZ":
+		return true
+	}
+	return false
+}
+
+// normalizeObjdumpInstruction canonicalizes compiler-local temporary names and
+// rebases PC-relative branch/call targets from archive-absolute addresses to
+// signed PC-relative displacements (pc+0x... / pc-0x...), preserving exact
+// branch target verification across Go toolchains where objdump prints non-zero
+// archive offsets (e.g. Go 1.27+).
+func normalizeObjdumpInstruction(pc uint64, instFields []string) string {
+	if len(instFields) > 1 && isPCRelTargetMnemonic(instFields[0]) {
+		rebased := make([]string, len(instFields))
+		copy(rebased, instFields)
+		for i := 1; i < len(rebased); i++ {
+			tok := rebased[i]
+			// Stop before relocation annotations like [1:5]R_CALL:...
+			if strings.HasPrefix(tok, "[") {
+				break
+			}
+			trimmed := strings.TrimSuffix(tok, ",")
+			if hexAddrTokenRe.MatchString(trimmed) {
+				if target, err := strconv.ParseUint(strings.TrimPrefix(trimmed, "0x"), 16, 64); err == nil {
+					delta := int64(target) - int64(pc)
+					suffix := ""
+					if strings.HasSuffix(tok, ",") {
+						suffix = ","
+					}
+					rebased[i] = fmt.Sprintf("pc%+#x%s", delta, suffix)
+				}
+			}
+		}
+		instFields = rebased
+	}
+	return stmpCounterRe.ReplaceAllString(strings.Join(instFields, " "), "..stmp")
+}
 
 func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "objdump", archivePath)
@@ -1425,11 +1477,15 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
 			continue
 		}
+		pc, err := strconv.ParseUint(strings.TrimPrefix(fields[1], "0x"), 16, 64)
+		if err != nil {
+			continue
+		}
 		mnemonic := fields[3]
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		normalized := normalizeObjdumpInstruction(pc, fields[3:])
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil

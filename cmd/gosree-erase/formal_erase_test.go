@@ -459,3 +459,44 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizeObjdumpInstructionAndTextHeader(t *testing.T) {
+	// Identical PC-relative branch/call instructions at different archive offsets
+	// (as printed by Go 1.27+ `go tool objdump`) must normalize identically.
+	origJBE := normalizeObjdumpInstruction(0x75a0, []string{"JBE", "0x75da"})
+	erasedJBE := normalizeObjdumpInstruction(0x4b7c, []string{"JBE", "0x4bb6"})
+	if origJBE != "JBE pc+0x3a" || origJBE != erasedJBE {
+		t.Fatalf("forward branch normalization mismatch: orig=%q erased=%q", origJBE, erasedJBE)
+	}
+
+	// Backward branch displacement must preserve signed offset.
+	backJE := normalizeObjdumpInstruction(0x1f95a, []string{"JE", "0x1f882"})
+	if backJE != "JE pc-0xd8" {
+		t.Fatalf("backward branch = %q, want %q", backJE, "JE pc-0xd8")
+	}
+
+	// Relocated CALL preserves relocation annotation and rebases target.
+	callInst := normalizeObjdumpInstruction(0x3c54, []string{"CALL", "0x3c59", "[1:5]R_CALL:runtime.convT64<1>"})
+	if callInst != "CALL pc+0x5 [1:5]R_CALL:runtime.convT64<1>" {
+		t.Fatalf("call normalization = %q", callInst)
+	}
+
+	// Different relative branch target must NOT collide.
+	driftedJBE := normalizeObjdumpInstruction(0x4b7c, []string{"JBE", "0x4bba"})
+	if driftedJBE == origJBE {
+		t.Fatalf("drifted branch target unexpectedly matched: %q", driftedJBE)
+	}
+
+	// Immediate operands on non-branch instructions must remain untouched.
+	movInst := normalizeObjdumpInstruction(0x3c50, []string{"MOVL", "$0x10,", "AX"})
+	if movInst != "MOVL $0x10, AX" {
+		t.Fatalf("non-branch immediate altered: %q", movInst)
+	}
+
+	// Generic method TEXT headers containing spaces must match anyTextHeaderRe.
+	hdr := "TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go"
+	m := anyTextHeaderRe.FindStringSubmatch(hdr)
+	if m == nil || m[1] != "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap" {
+		t.Fatalf("anyTextHeaderRe failed on generic symbol header: %v", m)
+	}
+}
