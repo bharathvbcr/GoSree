@@ -459,3 +459,41 @@ func UseA(v int) int {
 		t.Fatalf("gosree-erase -verify dirA dirB exited %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestNormalizeObjdumpInstruction(t *testing.T) {
+	// Forward branch shifted by archive base address must normalize identically.
+	origBranch := normalizeObjdumpInstruction("0x3c44", []string{"JBE", "0x3c9d"})
+	erasedBranch := normalizeObjdumpInstruction("0x2f79", []string{"JBE", "0x2fd2"})
+	if origBranch != "JBE pc+0x59" || origBranch != erasedBranch {
+		t.Fatalf("forward branch mismatch: orig=%q erased=%q", origBranch, erasedBranch)
+	}
+
+	// Backward branch must preserve signed negative offset.
+	backBranch := normalizeObjdumpInstruction("0x1050", []string{"JMP", "0x1040"})
+	if backBranch != "JMP pc-0x10" {
+		t.Fatalf("backward branch = %q, want %q", backBranch, "JMP pc-0x10")
+	}
+
+	// Different branch displacement must NOT normalize to the same string.
+	shiftedTarget := normalizeObjdumpInstruction("0x2f79", []string{"JBE", "0x2fd4"})
+	if shiftedTarget == origBranch {
+		t.Fatalf("different branch target falsely matched: %q", shiftedTarget)
+	}
+
+	// Relocated CALL must normalize PC-relative target while keeping relocation verbatim.
+	origCall := normalizeObjdumpInstruction("0x3c54", []string{"CALL", "0x3c59", "[1:5]R_CALL:runtime.convT64<1>"})
+	erasedCall := normalizeObjdumpInstruction("0x2f89", []string{"CALL", "0x2f8e", "[1:5]R_CALL:runtime.convT64<1>"})
+	if origCall != "CALL pc+0x5 [1:5]R_CALL:runtime.convT64<1>" || origCall != erasedCall {
+		t.Fatalf("relocated call mismatch: orig=%q erased=%q", origCall, erasedCall)
+	}
+
+	// Non-branch instructions and indirect/symbolic targets must remain untouched.
+	nonBranch := normalizeObjdumpInstruction("0x3c50", []string{"MOVL", "$0x10,", "AX"})
+	if nonBranch != "MOVL $0x10, AX" {
+		t.Fatalf("non-branch altered: %q", nonBranch)
+	}
+	symJmp := normalizeObjdumpInstruction("0x3ca7", []string{"JMP", "main.main(SB)"})
+	if symJmp != "JMP main.main(SB)" {
+		t.Fatalf("symbolic jump altered: %q", symJmp)
+	}
+}

@@ -1429,8 +1429,55 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		if mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
 			continue
 		}
-		normalized := stmpCounterRe.ReplaceAllString(strings.Join(fields[3:], " "), "..stmp")
+		normalized := stmpCounterRe.ReplaceAllString(normalizeObjdumpInstruction(fields[1], fields[3:]), "..stmp")
 		funcs[curFn] = append(funcs[curFn], normalized)
 	}
 	return funcs, nil
+}
+
+// normalizeObjdumpInstruction converts absolute hex target addresses emitted by
+// `go tool objdump` for PC-relative branches and calls (e.g. `JBE 0x3c9d` or
+// `CALL 0x3c59 [1:5]R_CALL:foo`) into PC-relative offsets (`pc+0x...`/`pc-0x...`)
+// relative to the instruction address so archive-wide symbol layout shifts do
+// not cause false mismatches while preserving exact branch displacements.
+func normalizeObjdumpInstruction(addrToken string, instrFields []string) string {
+	if len(instrFields) < 2 || !isPCRelBranchOrCall(instrFields[0]) {
+		return strings.Join(instrFields, " ")
+	}
+	instrAddr, err := strconv.ParseUint(addrToken, 0, 64)
+	if err != nil {
+		return strings.Join(instrFields, " ")
+	}
+	out := make([]string, len(instrFields))
+	out[0] = instrFields[0]
+	inReloc := false
+	for i := 1; i < len(instrFields); i++ {
+		tok := instrFields[i]
+		if strings.HasPrefix(tok, "[") {
+			inReloc = true
+		}
+		if !inReloc && strings.HasPrefix(tok, "0x") {
+			if targetAddr, perr := strconv.ParseUint(tok, 0, 64); perr == nil {
+				delta := int64(targetAddr) - int64(instrAddr)
+				if delta >= 0 {
+					tok = fmt.Sprintf("pc+0x%x", delta)
+				} else {
+					tok = fmt.Sprintf("pc-0x%x", -delta)
+				}
+			}
+		}
+		out[i] = tok
+	}
+	return strings.Join(out, " ")
+}
+
+func isPCRelBranchOrCall(mnemonic string) bool {
+	if mnemonic == "CALL" || mnemonic == "B" || mnemonic == "BL" {
+		return true
+	}
+	return strings.HasPrefix(mnemonic, "J") ||
+		strings.HasPrefix(mnemonic, "B.") ||
+		strings.HasPrefix(mnemonic, "LOOP") ||
+		mnemonic == "CBZ" || mnemonic == "CBNZ" ||
+		mnemonic == "TBZ" || mnemonic == "TBNZ"
 }
