@@ -2,7 +2,6 @@ package ownership
 
 import (
 	"fmt"
-	"go/ast"
 	"go/token"
 	"go/types"
 	"maps"
@@ -1135,7 +1134,7 @@ func (g *graph) closureUsedOnlyAtCallSites(mc *ssa.MakeClosure, v ssa.Value) boo
 			if sp, ok := spawnOf(r); ok && sp.fn == v {
 				continue
 			}
-			if !g.isIsoArg(cc, v) {
+			if !g.isIsoArg(cc, v) && !g.isSyncCallArg(r, cc, v) {
 				return false
 			}
 		case *ssa.DebugRef:
@@ -1144,6 +1143,102 @@ func (g *graph) closureUsedOnlyAtCallSites(mc *ssa.MakeClosure, v ssa.Value) boo
 		}
 	}
 	return true
+}
+
+// isSyncCallArg reports whether every argument position where v is passed to ins is a SyncCall
+// parameter of the callee (static or all known dynamic targets).
+func (g *graph) isSyncCallArg(ins ssa.Instruction, cc *ssa.CallCommon, v ssa.Value) bool {
+	if cc.IsInvoke() || cc.Value == v {
+		return false
+	}
+	if _, isSpawn := spawnOf(ins); isSpawn {
+		return false
+	}
+	found := false
+	for _, a := range cc.Args {
+		if a == v {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	if fn := cc.StaticCallee(); fn != nil {
+		sum := g.st.summary(fn)
+		for i, a := range cc.Args {
+			if a == v && !sum.syncCalls(i) {
+				return false
+			}
+		}
+		return true
+	}
+	targets, all := g.st.calledFunctions(g.fn, cc.Value)
+	if !all || len(targets) == 0 {
+		return false
+	}
+	for _, t := range targets {
+		sum := g.st.summary(t.fn)
+		for i, a := range cc.Args {
+			if a == v && !sum.syncCalls(i) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func unwrapClosureArg(v ssa.Value) *ssa.MakeClosure {
+	for {
+		switch x := v.(type) {
+		case *ssa.MakeClosure:
+			return x
+		case *ssa.ChangeType:
+			v = x.X
+		default:
+			return nil
+		}
+	}
+}
+
+// applySyncClosure applies a closure's own freeLeaks, writesFree, and (for non-deferred calls)
+// freePublish contracts at the synchronous call site ins where it is passed to a SyncCall
+// parameter, instead of charging evEscape at MakeClosure or pessimistic dynamic-call writes.
+func (g *graph) applySyncClosure(ins ssa.Instruction, mc *ssa.MakeClosure) {
+	fn, _ := mc.Fn.(*ssa.Function)
+	var sum *summary
+	if fn != nil {
+		if !strings.HasPrefix(fn.Synthetic, "bound method wrapper") || methodBehind(fn) != nil {
+			sum = g.st.summary(fn)
+		}
+	}
+	if sum == nil {
+		sum = pessimistic
+	}
+	var publishes []pubArgSpec
+	if fn != nil && g.st.contracts != nil {
+		publishes = g.st.contracts.freePublish[canonicalBodyFn(fn)]
+	}
+	_, deferred := ins.(*ssa.Defer)
+	for j, b := range mc.Bindings {
+		published := false
+		for _, spec := range publishes {
+			if spec.argIdx == j && !deferred {
+				g.transferHeld(ins, b, spec.what, spec.freezesToImm)
+				published = true
+			}
+		}
+		if sum.freeLeaks(j) && !published {
+			e := ev(evEscape, ins, "captured by a closure that may retain or share it")
+			if slices.ContainsFunc(publishes, func(s pubArgSpec) bool { return s.argIdx == j }) {
+				e.byContract = g.publishedHeld(b)
+			}
+			g.add(g.val(b), e)
+		}
+		if sum.writesFree(j) {
+			g.written(ins, b, "captured by a closure that may write it")
+		}
+	}
 }
 
 // isIsoArg reports whether v is passed to a //gosree:iso parameter of the static callee, which owns it.
@@ -1272,19 +1367,6 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 	}
 	fn := cc.StaticCallee()
 	if fn == nil {
-		if mc := rangeOverFuncClosure(g.fn, ins, cc); mc != nil {
-			yieldSum := g.st.summary(mc.Fn.(*ssa.Function))
-			for j, b := range mc.Bindings {
-				if yieldSum.freeLeaks(j) {
-					g.add(g.val(b), ev(evEscape, ins, "captured by a range-over-func loop body that may retain or share it"))
-				}
-				if yieldSum.writesFree(j) {
-					g.written(ins, b, "captured by a range-over-func loop body that may write it")
-				}
-			}
-			g.written(ins, cc.Value, "called dynamically; its captures may be written")
-			return
-		}
 		published, rc, hasContract := g.applyCallContract(ins, cc)
 		if targets, all := g.st.calledFunctions(g.fn, cc.Value); all {
 			g.callOfKnown(ins, cc, result, targets, published, rc, hasContract)
@@ -1338,6 +1420,12 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		an := g.val(a)
 		if an == nil || i == spawned {
 			continue
+		}
+		if sum.syncCalls(i) {
+			if mc := unwrapClosureArg(a); mc != nil {
+				g.applySyncClosure(ins, mc)
+				continue
+			}
 		}
 		switch {
 		case published[i]:
@@ -1494,6 +1582,12 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 		if an == nil {
 			continue
 		}
+		if !slices.ContainsFunc(sums, func(s *summary) bool { return !s.syncCalls(i) }) {
+			if mc := unwrapClosureArg(a); mc != nil {
+				g.applySyncClosure(ins, mc)
+				continue
+			}
+		}
 		if published[i] {
 			// The contract stands for the publish; what else a callee does with it is an escape.
 			if rc.alsoEscapes(i) {
@@ -1552,51 +1646,6 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 	} else if !fresh(0) && (!hasContract || !rc.freshResult) {
 		g.add(g.val(result), ev(evForeign, ins, "result of a dynamic function call"))
 	}
-}
-
-func rangeOverFuncClosure(parent *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommon) *ssa.MakeClosure {
-	if len(cc.Args) != 1 {
-		return nil
-	}
-	mc, ok := cc.Args[0].(*ssa.MakeClosure)
-	if !ok {
-		return nil
-	}
-	yieldFn, ok := mc.Fn.(*ssa.Function)
-	if !ok || yieldFn == nil || yieldFn.Signature == nil {
-		return nil
-	}
-	if yieldFn.Signature.Results().Len() != 1 || yieldFn.Signature.Results().At(0).Type().Underlying() != types.Typ[types.Bool] {
-		return nil
-	}
-	if yieldFn.Signature.Params().Len() > 2 {
-		return nil
-	}
-	if yieldFn.Synthetic == "range-over-func" || strings.Contains(yieldFn.Name(), "$range") {
-		return mc
-	}
-	if _, isRange := yieldFn.Syntax().(*ast.RangeStmt); isRange {
-		return mc
-	}
-	if parent != nil && parent.Syntax() != nil {
-		found := false
-		ast.Inspect(parent.Syntax(), func(n ast.Node) bool {
-			if found || n == nil {
-				return false
-			}
-			if rng, ok := n.(*ast.RangeStmt); ok {
-				if ins.Pos() >= rng.Pos() && ins.Pos() <= rng.End() {
-					found = true
-					return false
-				}
-			}
-			return true
-		})
-		if found {
-			return mc
-		}
-	}
-	return nil
 }
 
 func extractOfResult(result ssa.Value, idx int) ssa.Value {

@@ -59,8 +59,8 @@ func startLoop() { go loop() }
 
 func loop() { fromInitHelperGoroutine++ }
 
-// FP probe: sync.Once-guarded lazy initialisation is the idiomatic race-free pattern.
-var onceCfg map[string]int // FP(SAFE006): only written inside once.Do, which happens-before every return of Do
+// Control: sync.Once-guarded lazy initialisation is the idiomatic race-free pattern.
+var onceCfg map[string]int
 
 var once sync.Once
 
