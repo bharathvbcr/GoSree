@@ -308,18 +308,18 @@ type structCopyEdge struct {
 // solverConstraints holds ephemeral per-node Andersen constraints during buildGraph+solve.
 // Dropped as soon as solve() finishes so cached *graph instances stay small in memory.
 type solverConstraints struct {
-	copyEdges    []sparseBitset
-	loadEdges    map[uint32][]uint32
-	storeEdges   map[uint32][]uint32
+	copyEdges       []sparseBitset
+	loadEdges       map[uint32][]uint32
+	storeEdges      map[uint32][]uint32
 	fieldEdges      map[uint32][]fieldEdge
 	structCopies    map[uint32][]structCopyEdge
 	structStoreSrcs map[uint32][]structCopyEdge
 	collapseNodes   map[uint32]bool
-	rawEvents     map[uint32][]event
-	derefEvents   map[uint32][]event
-	hasEdges      bool
-	hasCopy       bool
-	copyDirty     bool
+	rawEvents       map[uint32][]event
+	derefEvents     map[uint32][]event
+	hasEdges        bool
+	hasCopy         bool
+	copyDirty       bool
 }
 
 func (g *graph) ensureSolver() *solverConstraints {
@@ -1270,7 +1270,11 @@ func (g *graph) fallbackToSteensgaard() {
 			u.deref = nil
 		}
 		u.pts.forEach(func(oid uint32) {
-			g.unionSteensgaard(rep, g.allNodes[oid])
+			if u.isObj {
+				g.unionSteensgaard(g.steensgaardPointee(rep), g.allNodes[oid])
+			} else {
+				g.unionSteensgaard(rep, g.allNodes[oid])
+			}
 		})
 		u.pts = sparseBitset{}
 	}
@@ -1281,9 +1285,17 @@ func (g *graph) fallbackToSteensgaard() {
 		if cs.copyEdges[uid].isEmpty() {
 			continue
 		}
-		rep := g.allNodes[uid].find()
+		u := g.allNodes[uid]
 		cs.copyEdges[uid].forEach(func(vid uint32) {
-			g.unionSteensgaard(rep, g.allNodes[vid])
+			v := g.allNodes[vid]
+			lhs := u.find()
+			rhs := v.find()
+			if u.isObj && !v.isObj {
+				lhs = g.steensgaardPointee(lhs)
+			} else if !u.isObj && v.isObj {
+				rhs = g.steensgaardPointee(rhs)
+			}
+			g.unionSteensgaard(lhs, rhs)
 		})
 	}
 	for uid, fes := range cs.fieldEdges {
@@ -1334,7 +1346,7 @@ func (g *graph) propagateEvents() {
 		rep := g.allNodes[uid].find()
 		var direct, transitive []event
 		for _, e := range evs {
-			if e.kind == evWrite {
+			if e.kind == evWrite || e.kind == evRead || e.kind == evReflectStruct || e.kind == evRelease {
 				direct = append(direct, e)
 			} else {
 				transitive = append(transitive, e)
