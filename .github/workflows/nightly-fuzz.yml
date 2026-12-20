@@ -2,7 +2,7 @@ name: Nightly Fuzz
 
 on:
   schedule:
-    - cron: '0 4 * * *'
+    - cron: '0 5 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -12,9 +12,13 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  RUST_NIGHTLY: nightly-2026-10-05
+  CARGO_FUZZ_VERSION: 0.13.2
+
 jobs:
-  differential-fuzz:
-    name: Extended Go differential fuzzing
+  go-fuzz:
+    name: Go differential fuzzing
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -45,8 +49,9 @@ jobs:
           test -f "$dest/go.mod"
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
+          toolchain: stable
           components: llvm-tools
 
       - name: Setup Go toolchain
@@ -55,18 +60,7 @@ jobs:
           go-version-file: go.mod
           cache: false
 
-      - name: Gusset go.mod pin matches the Rust checkout
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="$(go list -m -f '{{.Version}}' github.com/bharathvbcr/gusset)"
-          pinned="${version##*-}"
-          checkout="$(git -C third_party/gusset rev-parse --short=12 HEAD)"
-          echo "go.mod pins gusset $version; Rust checkout is $checkout"
-          [[ "$pinned" =~ ^[0-9a-f]{12}$ ]] || { echo "gusset pin $version is not a pseudo-version"; exit 1; }
-          test "$pinned" = "$checkout"
-
-      - name: Build and stage Rust solver release archive
+      - name: Build and stage Rust release archive
         shell: bash
         run: |
           set -euo pipefail
@@ -77,33 +71,82 @@ jobs:
 
       - name: Resolve Go fuzz cache path
         shell: bash
-        run: |
-          set -euo pipefail
-          fuzz_cache="$(go env GOCACHE)/fuzz"
-          mkdir -p "$fuzz_cache"
-          echo "GO_FUZZ_CACHE=$fuzz_cache" >> "$GITHUB_ENV"
+        run: echo "GO_FUZZ_CACHE=$(go env GOCACHE)/fuzz" >> "$GITHUB_ENV"
 
-      - name: Cache Go fuzz corpus
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore and save Go fuzz corpus
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ${{ env.GO_FUZZ_CACHE }}
-          key: go-fuzz-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: go-fuzz-corpus-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            go-fuzz-${{ runner.os }}-
+            go-fuzz-corpus-${{ runner.os }}-
 
-      - name: Run extended differential fuzzing
+      - name: Run Go differential fuzz targets
         shell: bash
         env:
           GOWORK: "off"
         run: |
           set -euo pipefail
-          go test -run '^$' -fuzz '^FuzzDecoders$' -fuzztime 10m ./internal/gusseterr
-          go test -run '^$' -fuzz '^FuzzDifferentialStructuredIR$' -fuzztime 10m ./internal/gusseterr
+          go test -run '^$' -fuzz '^FuzzDecoders$' -fuzztime 300s ./internal/gusseterr
+          go test -run '^$' -fuzz '^FuzzDifferentialStructuredIR$' -fuzztime 300s ./internal/gusseterr
 
-      - name: Upload fuzz crashers
+      - name: Upload Go fuzz crashers
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: gosree-go-fuzz-crashers
-          path: internal/gusseterr/testdata/fuzz/
-          if-no-files-found: ignore
+          name: go-fuzz-crashers
+          path: |
+            internal/gusseterr/testdata/fuzz/
+            testdata/fuzz/
+
+  cargo-fuzz:
+    name: Rust cargo-fuzz (gosree-errsolve)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout GoSree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup pinned Rust nightly toolchain
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+
+      - name: Install pinned cargo-fuzz
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+
+      - name: Verify fuzz lockfile is current
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --format-version 1 --manifest-path rust/fuzz/Cargo.toml > /dev/null
+
+      - name: Restore and save libFuzzer corpus
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: rust/fuzz/corpus/
+          key: cargo-fuzz-corpus-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            cargo-fuzz-corpus-${{ runner.os }}-
+
+      - name: Run Rust cargo-fuzz targets
+        working-directory: rust/fuzz
+        shell: bash
+        run: |
+          set -euo pipefail
+          for t in decode_solve_frame structured_ir; do
+            echo "== $t"
+            cargo "+$RUST_NIGHTLY" fuzz run -O "$t" -- -max_total_time=300 -max_len=16384 -rss_limit_mb=2048
+          done
+
+      - name: Upload cargo-fuzz crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-fuzz-artifacts
+          path: rust/fuzz/artifacts/

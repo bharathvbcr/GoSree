@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"go/build"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -191,8 +192,8 @@ func TestWitnesses(t *testing.T) {
 	for _, w := range witnesses {
 		root := filepath.Base(filepath.Dir(w.file))
 		t.Run(root+"/"+filepath.Base(w.file), func(t *testing.T) {
-			if w.kind == "race" && os.Getenv("CGO_ENABLED") == "0" {
-				t.Skip("go run -race requires cgo (CGO_ENABLED=0)")
+			if w.kind == "race" && !build.Default.CgoEnabled {
+				t.Skip("go run -race requires cgo (CGO_ENABLED=1)")
 			}
 			t.Parallel()
 			convicted, out, err := runWitness(path, src, root, w.kind)
@@ -277,7 +278,7 @@ func main() {
 	write("broken", "package main\n\nfunc main() { undefined() }\n")
 	srcDir := filepath.Join(root, "src")
 	for _, kind := range []string{"race", "panic"} {
-		if kind == "race" && os.Getenv("CGO_ENABLED") == "0" {
+		if kind == "race" && !build.Default.CgoEnabled {
 			continue
 		}
 		convicted, out, err := runWitness(root, srcDir, "clean", kind)
