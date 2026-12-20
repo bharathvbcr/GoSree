@@ -339,7 +339,7 @@ func scaleShapes() []scaleShape {
 		{name: "N //gosree:unsafe scopes each muting a finding", sizes: []int{100, 200, 400}, maxRatio: 10, gen: func(n int) map[string]string {
 			var b strings.Builder
 			for i := range n {
-				fmt.Fprintf(&b, "func F%d(ch chan *Job) {\n\tj := &Job{}\n\tch <- j\n\t//gosree:unsafe scale test\n\tj.ID = 1\n}\n\n", i)
+				fmt.Fprintf(&b, "func F%d(ch chan *Job) {\n\tj := &Job{}\n\tch <- j\n\t//gosree:unsafe(SAFE003) scale test\n\tj.ID = 1\n}\n\n", i)
 			}
 			return scaleOne(b.String())
 		}},
@@ -833,14 +833,14 @@ func TestScaleDeterminismProcesses(t *testing.T) {
 // (borrow, ownership, errcheck), and unmuted twins of the borrow and errcheck shapes.
 const scaleStaleBody = `func Dangling() *int {
 	x := 1
-	//gosree:unsafe hides a BORROW004
+	//gosree:unsafe(BORROW004) hides a BORROW004
 	return &x
 }
 
 func Moved(ch chan *Job) {
 	j := &Job{}
 	ch <- j
-	//gosree:unsafe hides a SAFE003
+	//gosree:unsafe(SAFE003) hides a SAFE003
 	j.ID = 1
 }
 
@@ -852,7 +852,7 @@ func Dangling2() *int {
 func fail() error { return nil }
 
 func Dropped() {
-	//gosree:unsafe hides an ERR001
+	//gosree:unsafe(ERR001) hides an ERR001
 	fail()
 }
 

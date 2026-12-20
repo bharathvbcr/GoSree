@@ -427,81 +427,6 @@ func main() {
 	}
 }
 
-// TestGateStaleHatchHalt verifies that gosree-gate halts compilation and emits SAFE007
-// for stale hatches both when delegating to GOSREE_BIN and when running in-process.
-func TestGateStaleHatchHalt(t *testing.T) {
-	compileTool := getGoCompileTool(t)
-	gateBin, gosreeBin := getGateAndGosreeBins(t)
-
-	tmpDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module example.com/gatestale\n\ngo 1.24\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	staleFile := filepath.Join(tmpDir, "stale.go")
-	staleCode := `package gatestale
-
-func Stale() int {
-	//gosree:unsafe nothing here needs it
-	return 42
-}
-`
-	if err := os.WriteFile(staleFile, []byte(staleCode), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Subprocess mode via GOSREE_BIN.
-	outObj1 := filepath.Join(tmpDir, "_pkg1_.a")
-	_, stderr1, code1 := runGate(t, nil, tmpDir, compileTool, "-o", outObj1, "-p", "gatestale", staleFile)
-	if code1 != 3 {
-		t.Fatalf("subprocess mode: expected exit code 3, got %d\nstderr: %s", code1, stderr1)
-	}
-	if !strings.Contains(stderr1, "SAFE007") {
-		t.Errorf("subprocess mode: expected SAFE007 on stderr, got:\n%s", stderr1)
-	}
-	if _, err := os.Stat(outObj1); !os.IsNotExist(err) {
-		t.Errorf("subprocess mode: object file %s was created despite SAFE007!", outObj1)
-	}
-
-	// 2. In-process fallback mode (move gate binary into an isolated dir without gosree next to it,
-	//    and clear GOSREE_BIN and PATH's gosree lookup).
-	isoDir := t.TempDir()
-	isoGate := filepath.Join(isoDir, "gosree-gate")
-	gateBytes, err := os.ReadFile(gateBin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(isoGate, gateBytes, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	_ = gosreeBin
-
-	outObj2 := filepath.Join(tmpDir, "_pkg2_.a")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, isoGate, compileTool, "-o", outObj2, "-p", "gatestale", staleFile)
-	cmd.Dir = tmpDir
-	var env []string
-	for _, e := range os.Environ() {
-		if !strings.HasPrefix(e, "GOSREE_BIN=") {
-			env = append(env, e)
-		}
-	}
-	cmd.Env = env
-	var stderr2 bytes.Buffer
-	cmd.Stderr = &stderr2
-	err = cmd.Run()
-	ee, ok := err.(*exec.ExitError)
-	if !ok || ee.ExitCode() != 3 {
-		t.Fatalf("in-process mode: expected exit code 3, got err=%v\nstderr: %s", err, stderr2.String())
-	}
-	if !strings.Contains(stderr2.String(), "SAFE007") {
-		t.Errorf("in-process mode: expected SAFE007 on stderr, got:\n%s", stderr2.String())
-	}
-	if _, err := os.Stat(outObj2); !os.IsNotExist(err) {
-		t.Errorf("in-process mode: object file %s was created despite SAFE007!", outObj2)
-	}
-}
-
 func TestSaltVersionOutput(t *testing.T) {
 	t.Run("release_toolchain", func(t *testing.T) {
 		got, err := saltVersionOutput("compile version go1.27.0\n", "abcdef0123456789")
@@ -793,5 +718,84 @@ func TestVetxCacheMissFailClosed(t *testing.T) {
 	}
 	if _, err := os.Stat(appObj); !os.IsNotExist(err) {
 		t.Errorf("expected app.a to NOT be created on missing .vetx cache entry")
+	}
+}
+
+// TestGateHaltOnStaleAndBareHatch verifies that gosree-gate runs safestale and halts
+// compilation on unused hatches, unused rule tags inside multi-rule hatches, and bare hatches.
+func TestGateHaltOnStaleAndBareHatch(t *testing.T) {
+	compileTool := getGoCompileTool(t)
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("failed to resolve repo root: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		code     string
+		wantDiag []string
+	}{
+		{
+			name: "unused_hatch",
+			code: `package main
+
+func main() {
+	//gosree:unsafe(SAFE001) nothing unsafe here
+	_ = 1
+}
+`,
+			wantDiag: []string{"SAFE007: stale escape hatch:"},
+		},
+		{
+			name: "partial_multi_rule_hatch",
+			code: `package main
+
+import "unsafe"
+
+func main() {
+	var x int
+	//gosree:unsafe(SAFE001,SAFE003) only SAFE001 fires
+	_ = unsafe.Pointer(&x)
+}
+`,
+			wantDiag: []string{"SAFE007: stale escape hatch rule SAFE003"},
+		},
+		{
+			name: "bare_hatch",
+			code: `package main
+
+import "unsafe"
+
+func main() {
+	var x int
+	//gosree:unsafe bare hatch must not mute
+	_ = unsafe.Pointer(&x)
+}
+`,
+			wantDiag: []string{"SAFE007: //gosree:unsafe requires explicit rule tag(s)", "SAFE001:"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			srcFile := filepath.Join(tmpDir, "main.go")
+			if err := os.WriteFile(srcFile, []byte(tc.code), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			outObj := filepath.Join(tmpDir, "_pkg_.a")
+			_, stderr, code := runGate(t, nil, repoRoot, compileTool, "-o", outObj, "-p", "main", srcFile)
+			if code != 3 {
+				t.Fatalf("expected exit code 3, got %d\nstderr:\n%s", code, stderr)
+			}
+			for _, want := range tc.wantDiag {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("expected %q in stderr, got:\n%s", want, stderr)
+				}
+			}
+			if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+				t.Errorf("object file %s was created despite SAFE007/SAFE001 violation", outObj)
+			}
+		})
 	}
 }

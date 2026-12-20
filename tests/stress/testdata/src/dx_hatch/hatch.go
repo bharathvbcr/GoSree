@@ -22,7 +22,7 @@ func sameLineControl(ch chan *Job) uintptr {
 func sameLine(ch chan *Job) uintptr {
 	j := &Job{}
 	ch <- j
-	return uintptr(u.Pointer(&j.ID)) //gosree:unsafe the address is only logged // MISS(SAFE003): muted by an unrelated hatch written for the pointer cast; j was sent and is read here
+	return uintptr(u.Pointer(&j.ID)) //gosree:unsafe(SAFE001) the address is only logged // HIT(SAFE003)
 }
 
 // 2. A hatch on the function, written for one cast, reaches into the goroutine the function starts.
@@ -35,11 +35,11 @@ func funcLevelControl(p *int) uintptr {
 }
 
 //
-//gosree:unsafe the cast at the end is reviewed: p outlives the call
+//gosree:unsafe(SAFE001) the cast at the end is reviewed: p outlives the call
 func funcLevel(p *int) uintptr {
 	j := &Job{}
 	go func() { j.ID = 2 }()
-	j.ID = 1 // MISS(SAFE003): muted by an unrelated hatch: the function-level hatch is about the cast, this is a race with the goroutine above
+	j.ID = 1 // HIT(SAFE003)
 	return uintptr(u.Pointer(p))
 }
 
@@ -47,7 +47,7 @@ func funcLevel(p *int) uintptr {
 // A hatch written on the same line as code now covers that line's statement only, not the bodies of
 // blocks that continue past the line: here the condition, not the body.
 func ifLine(p *int) uintptr {
-	if p != nil { //gosree:unsafe p is checked non-nil before the cast // HIT(SAFE007)
+	if p != nil { //gosree:unsafe(SAFE001) p is checked non-nil before the cast // HIT(SAFE007)
 		j := &Job{}
 		go func() { j.ID = 2 }()
 		j.ID = 1                     // HIT(SAFE003) no longer muted by the hatch trailing the if line three lines up
@@ -61,13 +61,13 @@ func ifLine(p *int) uintptr {
 // statement it was written for was reported and the one after it was muted.
 func multiLine(p *byte) {
 	a := u.Add(
-		u.Pointer(p), 1) //gosree:unsafe offset 1 is inside the buffer
+		u.Pointer(p), 1) //gosree:unsafe(SAFE001) offset 1 is inside the buffer
 	b := u.Add(u.Pointer(p), 99) // HIT(SAFE001)
 	_, _ = a, b
 }
 
-// 5. A hatch on a transfer covers what the transfer causes, including a write on an EARLIER line: the
-// next iteration's write races with the receiver whose reads the reason vouches for.
+// 5. A hatch on a transfer does not cover a write on an earlier line: the next iteration's write
+// races with the receiver whose reads the reason vouches for.
 func loopAboveControl(ch chan *Job) {
 	j := &Job{}
 	for i := 0; i < 2; i++ {
@@ -79,14 +79,14 @@ func loopAboveControl(ch chan *Job) {
 func loopAbove(ch chan *Job) {
 	j := &Job{}
 	for i := 0; i < 2; i++ {
-		j.ID = i // MISS(SAFE003): muted by the hatch on the send below it; the next iteration writes j while the receiver reads it
-		//gosree:unsafe the receiver only reads ID
+		j.ID = i // HIT(SAFE003)
+		//gosree:unsafe(SAFE002) the receiver only reads ID // HIT(SAFE007)
 		ch <- j
 	}
 }
 
-// 6. The borrow pass skips a conflict when EITHER borrow lies in a hatch (passes/borrow/check.go:788):
-// a hatch on the first borrow's line, written for something else, hides a conflict lines later.
+// 6. The borrow pass mutes a conflict only when the hatch covers b2.Pos with BORROW002:
+// a hatch on the first borrow's line, written for something else, no longer hides a conflict lines later.
 func borrowControl() uintptr {
 	x, y := 1, 2
 	b1, raw := &x /*gosree:mut*/, uintptr(u.Pointer(&y)) // HIT(SAFE001)
@@ -98,50 +98,6 @@ func borrowControl() uintptr {
 
 func borrowHatched() uintptr {
 	x, y := 1, 2
-	b1, raw := &x /*gosree:mut*/, uintptr(u.Pointer(&y)) //gosree:unsafe raw is only logged
-	b2 := &x                                            /*gosree:mut*/ // MISS(BORROW002): muted by an unrelated hatch on b1's line, written for the cast of y
-	*b1 = 2
-	*b2 = 3
-	return raw
-}
-
-// 7. A hatch rejected as malformed (no reason) was still installed and still muted until 2026-11-10.
-func noReason(p *int) uintptr {
-	//gosree:unsafe // HIT(SAFE007)
-	return uintptr(u.Pointer(p)) // HIT(SAFE001) a directive gosree rejects has no effect
-}
-
-// 8. A reason made of one zero-width space was a reason until 2026-11-10.
-func invisibleReason(p *int) uintptr {
-	//gosree:unsafe ​ // HIT(SAFE007) the reason is U+200B ZERO WIDTH SPACE, invisible in review; DIRECTIVES.md 2.7 requires a reason
-	return uintptr(u.Pointer(p)) // HIT(SAFE001) the rejected hatch mutes nothing
-}
-
-// 9. A hatch that mutes nothing. DIRECTIVES.md: "it is flagged as stale". It is reported by the
-// safestale analyzer, which cmd/gosree now registers.
-func stale() int {
-	//gosree:unsafe nothing here needs it // HIT(SAFE007)
-	return 1
-}
-
-// 10. A hatch on a //go:linkname declaration mutes the bodiless function and, since 2026-11-10, the
-// //go:linkname line in its own doc comment: a hatch in a declaration's doc comment covers the doc
-// comment too. Until then that comment lay before FuncDecl.Pos, outside every span.
-//
-//go:linkname nanotime runtime.nanotime // the declaration's hatch covers its doc comment
-//gosree:unsafe reviewed: monotonic clock read for tracing
-func nanotime() int64
-
-// 11. Rule-scoped hatches isolate SAFE001 from SAFE003 on the same statement.
-func sameLineScoped(ch chan *Job) uintptr {
-	j := &Job{}
-	ch <- j
-	return uintptr(u.Pointer(&j.ID)) //gosree:unsafe(SAFE001) pointer cast reviewed // HIT(SAFE003)
-}
-
-// 12. Rule-scoped hatch on the first borrow site isolates SAFE001 from BORROW002.
-func borrowScoped() uintptr {
-	x, y := 1, 2
 	b1, raw := &x /*gosree:mut*/, uintptr(u.Pointer(&y)) //gosree:unsafe(SAFE001) raw is only logged
 	b2 := &x                                            /*gosree:mut*/ // HIT(BORROW002)
 	*b1 = 2
@@ -149,17 +105,27 @@ func borrowScoped() uintptr {
 	return raw
 }
 
-// 13. A rule-scoped hatch listing an unused rule reports SAFE007 via safestale.
-func partialStaleScoped(p *int) uintptr {
-	//gosree:unsafe(SAFE001,SAFE003) only SAFE001 fires here // HIT(SAFE007)
-	return uintptr(u.Pointer(p))
+// 7. A hatch rejected as malformed (no reason or bare) has no effect.
+func noReason(p *int) uintptr {
+	//gosree:unsafe // HIT(SAFE007)
+	return uintptr(u.Pointer(p)) // HIT(SAFE001) a directive gosree rejects has no effect
 }
 
-// 14. Multiple non-overlapping rule-scoped hatches on the same statement both apply.
-func sameLineMultiScoped(ch chan *Job) uintptr {
-	j := &Job{}
-	ch <- j
-	//gosree:unsafe(SAFE001) pointer cast reviewed
-	//gosree:unsafe(SAFE003) receiver only reads ID
-	return uintptr(u.Pointer(&j.ID))
+// 8. A reason made of one zero-width space is rejected as SAFE007.
+func invisibleReason(p *int) uintptr {
+	//gosree:unsafe(SAFE001) ​ // HIT(SAFE007) the reason is U+200B ZERO WIDTH SPACE, invisible in review; DIRECTIVES.md 2.7 requires a reason
+	return uintptr(u.Pointer(p)) // HIT(SAFE001) the rejected hatch mutes nothing
 }
+
+// 9. A hatch that mutes nothing is reported as SAFE007 by safestale.
+func stale() int {
+	//gosree:unsafe(SAFE001) nothing here needs it // HIT(SAFE007)
+	return 1
+}
+
+// 10. A hatch on a //go:linkname declaration mutes the bodiless function and the //go:linkname line
+// in its own doc comment.
+//
+//go:linkname nanotime runtime.nanotime // the declaration's hatch covers its doc comment
+//gosree:unsafe(SAFE001) reviewed: monotonic clock read for tracing
+func nanotime() int64

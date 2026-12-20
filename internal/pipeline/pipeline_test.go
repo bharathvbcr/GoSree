@@ -9,6 +9,7 @@ import (
 	"github.com/bharathvbcr/gosree/passes/borrow"
 	"github.com/bharathvbcr/gosree/passes/errcheck"
 	"github.com/bharathvbcr/gosree/passes/ownership"
+	"github.com/bharathvbcr/gosree/passes/syncproto"
 	"github.com/bharathvbcr/gosree/passes/unsafeban"
 )
 
@@ -34,6 +35,7 @@ func TestAnalyzersOrderAndIsolation(t *testing.T) {
 		ownership.Analyzer.Name,
 		borrow.Analyzer.Name,
 		errcheck.Analyzer.Name,
+		syncproto.Analyzer.Name,
 		stale.Analyzer.Name,
 	}
 	got := pipeline.Analyzers()
