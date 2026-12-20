@@ -13,6 +13,7 @@ import (
 
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/spawners"
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
@@ -418,7 +419,7 @@ func (g *graph) released(ins ssa.Instruction, v ssa.Value, desc string) {
 // writtenCaptures records a write through every value closure v captured: a function value whose
 // body runs where gosree cannot see it may write all of them.
 func (g *graph) writtenCaptures(ins ssa.Instruction, v ssa.Value, desc string) {
-	if mc, ok := v.(*ssa.MakeClosure); ok {
+	if mc, ok := spawners.UnwrapBoxed(v).(*ssa.MakeClosure); ok {
 		for _, b := range mc.Bindings {
 			g.written(ins, b, desc)
 		}
@@ -1281,7 +1282,7 @@ func (g *graph) closureUsedOnlyAtCallSites(mc *ssa.MakeClosure, v ssa.Value) boo
 			if cc.Value == v && v == mc {
 				continue
 			}
-			if sp, ok := g.st.spawnOf(g.fn, r); ok && sp.fn == v {
+			if sp, ok := g.st.spawnOf(g.fn, r); ok && sp.isCallbackValue(v) {
 				continue
 			}
 			if !g.isIsoArg(cc, v) {
@@ -1444,7 +1445,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		// Check spawners table hits on resolved concrete receivers (e.g. (*sync.WaitGroup).Go).
 		spawned := map[int]spawnerHit{}
 		for _, h := range spHits {
-			idx := h.sp.arg - 1
+			idx := h.sp.CallbackArg - 1
 			if idx >= 0 && idx < len(cc.Args) {
 				if _, exists := spawned[idx]; !exists {
 					spawned[idx] = h
@@ -1468,8 +1469,8 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		for i, a := range cc.Args {
 			if h, isSp := spawned[i]; isSp {
 				sp := h.sp
-				sp.arg = i
-				site := spawnSite{ins: ins, fn: a, arg: i, via: h.name, spawner: sp}
+				sp.CallbackArg = i
+				site := spawnSite{ins: ins, fn: a, rawFn: a, arg: i, via: h.name, Spec: sp}
 				g.transfer(ins, a, site.what(a))
 				g.writtenCaptures(ins, a, "captured by a callback started by "+h.name+", which may write it")
 				continue
@@ -1600,16 +1601,21 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		}
 		return
 	}
-	// A callback the callee runs on another goroutine moves there, like a go statement's function.
-	// Its argument is then a transfer and not also an escape into the callee.
-	spawned := -1
+	// A callback (and any payload arguments) the callee runs on another goroutine moves there, like
+	// a go statement's function and arguments. Those arguments are transfers and not also escapes
+	// into the callee.
+	var skipSpawned func(int) bool
 	if sp, ok := spawnOf(ins); ok && sp.via != "" {
-		spawned = sp.arg
-		g.transfer(ins, sp.fn, sp.what(sp.fn))
+		skipSpawned = sp.isSpawnedArg
+		g.transferWithOp(ins, sp.fn, token.NoPos, sp.arg, sp.what(sp.fn))
 		g.writtenCaptures(ins, sp.fn, "captured by a callback started by "+sp.via+", which may write it")
+		for i, a := range sp.args {
+			g.transferWithOp(ins, a, token.NoPos, sp.argIndices[i], sp.whatArg())
+			g.written(ins, a, "passed to a goroutine started by "+sp.via+", which may write it")
+		}
 	} else if callIns, ok := ins.(*ssa.Call); ok && isExecCmdStart(callIns) && len(cc.Args) > 0 {
 		if writers := execCmdWriters(cc.Args[0]); len(writers) > 0 {
-			spawned = 0
+			skipSpawned = func(idx int) bool { return idx == 0 }
 			for _, w := range writers {
 				g.transfer(ins, w.val, "assigned to "+w.field+" of os/exec.Cmd started by (*os/exec.Cmd).Start")
 			}
@@ -1625,13 +1631,13 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 	if sum.releasesGlobal {
 		g.releasesGlobal = true
 	}
-	g.link(cc, sum, result, spawned, published, rc)
+	g.link(cc, sum, result, skipSpawned, published, rc)
 	for i, a := range cc.Args {
-		if i != spawned && sum.releases(i) {
+		if (skipSpawned == nil || !skipSpawned(i)) && sum.releases(i) {
 			g.released(ins, a, "passed to "+name+", which may unlock it")
 		}
 		an := g.val(a)
-		if an == nil || i == spawned {
+		if an == nil || (skipSpawned != nil && skipSpawned(i)) {
 			continue
 		}
 		switch {
@@ -1783,11 +1789,11 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 		if sums[k].releasesGlobal {
 			g.releasesGlobal = true
 		}
-		g.link(cc, sums[k], result, -1, published, rc)
+		g.link(cc, sums[k], result, nil, published, rc)
 		if obj, ok := t.fn.Object().(*types.Func); ok {
-			if sp, name, ok := spawnerForObj(obj); ok && sp.arg < len(cc.Args) {
-				if _, exists := spawned[sp.arg]; !exists {
-					spawned[sp.arg] = spawnerHit{sp: sp, name: name}
+			if name, sp, ok := spawners.LookupFunc(obj); ok && sp.CallbackArg < len(cc.Args) {
+				if _, exists := spawned[sp.CallbackArg]; !exists {
+					spawned[sp.CallbackArg] = spawnerHit{sp: sp, name: name}
 				}
 			}
 		}
@@ -1816,7 +1822,7 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 			continue
 		}
 		if h, isSp := spawned[i]; isSp {
-			site := spawnSite{ins: ins, fn: a, arg: i, via: h.name, spawner: h.sp}
+			site := spawnSite{ins: ins, fn: a, rawFn: a, arg: i, via: h.name, Spec: h.sp}
 			g.transfer(ins, a, site.what(a))
 			g.writtenCaptures(ins, a, "captured by a callback started by "+h.name+", which may write it")
 			continue
@@ -2026,12 +2032,12 @@ func extractOfResult(result ssa.Value, idx int) ssa.Value {
 // where the callee's own graph joined them. A callback the callee runs on another goroutine (argument
 // skip) is a transfer, not memory joined to the others: a spawner that keeps its callback (a ServeMux
 // storing a handler) owns that link.
-func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip int, published map[int]bool, rc resolvedCallContract) {
+func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip func(int) bool, published map[int]bool, rc resolvedCallContract) {
 	n := len(cc.Args) + cc.Signature().Results().Len()
 	at := func(pos, depth int) *node {
 		var v ssa.Value
 		switch {
-		case pos == skip || pos >= n || (pos < len(cc.Args) && (sum.spawns(pos) || (published[pos] && !rc.alsoEscapes(pos)))):
+		case (skip != nil && skip(pos)) || pos >= n || (pos < len(cc.Args) && (sum.spawns(pos) || (published[pos] && !rc.alsoEscapes(pos)))):
 			return nil
 		case pos < len(cc.Args):
 			v = cc.Args[pos]
@@ -2245,7 +2251,7 @@ func capBorrowHelperKind(fn *ssa.Function) (annot.BorrowKind, bool) {
 }
 
 type spawnerHit struct {
-	sp   spawner
+	sp   spawners.Spec
 	name string
 }
 
@@ -2283,7 +2289,7 @@ func (st *state) interfaceCallTargets(fn *ssa.Function, cc *ssa.CallCommon) (tar
 			continue
 		}
 		origObj := mObj.Origin()
-		if sp, name, ok := spawnerForObj(origObj); ok {
+		if name, sp, ok := spawners.LookupFunc(origObj); ok {
 			if !slices.ContainsFunc(spHits, func(h spawnerHit) bool { return h.name == name }) {
 				spHits = append(spHits, spawnerHit{sp: sp, name: name})
 			}
@@ -2417,8 +2423,8 @@ func (st *state) interfaceMethodMayTransfer(recvType types.Type, methodName stri
 			return true
 		}
 	}
-	for full := range spawners {
-		if strings.HasSuffix(full, "."+methodName) {
+	for _, e := range spawners.Entries() {
+		if strings.HasSuffix(e.Name, "."+methodName) {
 			return true
 		}
 	}
@@ -2507,20 +2513,20 @@ func (g *graph) callOfGlobalFact(ins ssa.Instruction, cc *ssa.CallCommon, result
 	}
 	spawned := map[int]spawnerHit{}
 	for _, spName := range gf.SpawnerNames {
-		if sp, ok := spawners[spName]; ok && sp.arg < len(cc.Args) {
-			if _, exists := spawned[sp.arg]; !exists {
-				spawned[sp.arg] = spawnerHit{sp: sp, name: spName}
+		if sp, ok := spawners.Lookup(spName); ok && sp.CallbackArg < len(cc.Args) {
+			if _, exists := spawned[sp.CallbackArg]; !exists {
+				spawned[sp.CallbackArg] = spawnerHit{sp: sp, name: spName}
 			}
 		}
 	}
-	g.link(cc, sum, result, -1, nil, resolvedCallContract{})
+	g.link(cc, sum, result, nil, nil, resolvedCallContract{})
 	for i, a := range cc.Args {
 		an := g.val(a)
 		if an == nil {
 			continue
 		}
 		if h, isSp := spawned[i]; isSp {
-			site := spawnSite{ins: ins, fn: a, arg: i, via: h.name, spawner: h.sp}
+			site := spawnSite{ins: ins, fn: a, rawFn: a, arg: i, via: h.name, Spec: h.sp}
 			g.transfer(ins, a, site.what(a))
 			g.writtenCaptures(ins, a, "captured by a callback started by "+h.name+", which may write it")
 			continue

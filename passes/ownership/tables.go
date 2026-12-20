@@ -6,6 +6,7 @@ import (
 	"sort"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/spawners"
 )
 
 // The call tables name functions of other packages by types.Func.FullName: spawners (spawn.go), the
@@ -18,10 +19,10 @@ import (
 // callTableNames returns every FullName the spawner and lock tables refer to, sorted.
 func callTableNames() []string {
 	var out []string
-	for name, sp := range spawners {
-		out = append(out, name)
-		if sp.wait != "" {
-			out = append(out, sp.wait)
+	for _, e := range spawners.Entries() {
+		out = append(out, e.Name)
+		if e.Spec.Wait != "" {
+			out = append(out, e.Spec.Wait)
 		}
 	}
 	for name := range lockOps {
@@ -61,5 +62,5 @@ const overrideBudget = 100
 // lockOps are not counted: they define what SAFE009 understands as locking, rather than vouch
 // that a callee is safe.
 func assumptions() int {
-	return len(kinds.Overrides()) + len(kinds.FuncOverrides()) + len(spawners) + len(kinds.SyncIterators())
+	return len(kinds.Overrides()) + len(kinds.FuncOverrides()) + spawners.Count() + len(kinds.SyncIterators())
 }

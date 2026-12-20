@@ -36,6 +36,7 @@ import (
 
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/spawners"
 )
 
 // Rule categories.
@@ -535,8 +536,8 @@ func (st *state) buildLocalInterfaceContracts() {
 					continue
 				}
 				origObj := mObj.Origin()
-				if sp, _, ok := spawnerForObj(origObj); ok {
-					if idx := sp.arg - 1; idx >= 0 && idx < nParams {
+				if _, sp, ok := spawners.LookupFunc(origObj); ok {
+					if idx := sp.CallbackArg - 1; idx >= 0 && idx < nParams {
 						spawns[idx] = true
 					}
 				}
@@ -670,7 +671,7 @@ func (st *state) exportGlobalFacts() {
 		}
 		for _, fn := range targets {
 			if obj, ok := fn.Object().(*types.Func); ok {
-				if _, fullName, isSp := spawnerForObj(obj); isSp && !slices.Contains(gf.SpawnerNames, fullName) {
+				if fullName, _, isSp := spawners.LookupFunc(obj); isSp && !slices.Contains(gf.SpawnerNames, fullName) {
 					gf.SpawnerNames = append(gf.SpawnerNames, fullName)
 				}
 			}
