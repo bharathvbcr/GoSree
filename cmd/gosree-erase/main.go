@@ -11,6 +11,7 @@
 //	-o string write result to named file (single input only)
 //	-l        list files whose formatting differs from gosree-erase
 //	-d        display diffs instead of rewriting files
+//	-verify   verify exported API type equivalence and compiled .text instruction equivalence without executing target code
 //
 // A path is a Go file, a directory (walked recursively), or dir/... (the same
 // walk). A walk skips hidden directories, vendor, testdata and symbolic links
@@ -785,8 +786,6 @@ func stripDirectives(src []byte) []byte {
 	}
 	return append(res, src[at:]...)
 }
-
-func printUnifiedDiff(orig, newStr string) { writeUnifiedDiff(os.Stdout, orig, newStr) }
 
 func writeUnifiedDiff(w io.Writer, orig, newStr string) {
 	origLines := strings.Split(orig, "\n")
