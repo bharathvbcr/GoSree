@@ -60,7 +60,7 @@ package example
 import "unsafe"
 
 func Cast(p *int) *float64 {
-    // SAFE001: unsafe.Pointer bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>
+    // SAFE001: unsafe.Pointer bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>
     return (*float64)(unsafe.Pointer(p))
 }
 ```
@@ -867,7 +867,7 @@ func WriteReport(path string, body []byte) (err error) {
 
 ## Suppressing ERR findings
 
-`safeerr` honors the same escape hatch as every other pass: a `//gosree:unsafe <reason>` covering the finding's position mutes it (`passes/errcheck/errcheck.go`, `ix.Suppressed` then `ix.Mute`), counted in `Summary.FindingsMuted`. Findings are deduplicated per line, rule and sub-kind. Fixture: `suppressedUnsafe` in `passes/errcheck/testdata/src/errbasic/basic.go`.
+`safeerr` honors the same escape hatch as every other pass: a `//gosree:unsafe(ERR00n) <reason>` naming the finding's rule and covering its position mutes it (`passes/errcheck/errcheck.go`, `ix.Suppressed` then `ix.Mute`), counted in `Summary.FindingsMuted`. Findings are deduplicated per line, rule and sub-kind. Fixture: `suppressedUnsafe` in `passes/errcheck/testdata/src/errbasic/basic.go`.
 
 ---
 

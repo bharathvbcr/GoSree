@@ -26,7 +26,9 @@ import (
 // call returns is followed back to the call's arguments: through the callee's returns where its body
 // is here, through the links of its summary where it is not (rootWalk). It stops at spawn
 // sites (the transfer rules own a goroutine the handler starts). It runs inside the registration's
-// transfer check, so a //gosree:unsafe on the registration mutes every write it finds.
+// transfer check, and each finding points back at the registration. A //gosree:unsafe(SAFE008)
+// mutes a finding only when it covers the position the finding is reported at (#109), so a hatch on
+// the registration mutes what is reported inside that statement and nothing reported elsewhere.
 
 // The check is bounded in two places, and says so when it reaches either bound: a handler it could
 // not check to the end is reported (HandlerWriteCut), never passed as clean. They are variables so a

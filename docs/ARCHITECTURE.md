@@ -152,7 +152,7 @@ The directive engine extracts safety claims, capabilities, and suppression scope
   - Deep immutability on a type: `//gosree:imm`
   - Concurrency locks: `//gosree:guarded_by <mu>` on a field, package variable or local, and `//gosree:holds <mu>` on a function
   - Local borrow bindings on an assignment: `//gosree:mut`, `//gosree:rob`, or inline `/*gosree:mut*/`, `/*gosree:rob*/`
-  - Scoped suppressions: `//gosree:unsafe <reason>`
+  - Scoped suppressions: `//gosree:unsafe(RULE[,RULE]) <reason>`, local to their own position; a bare `//gosree:unsafe` is `SAFE007` and mutes nothing
 - **Output Data Structure:** Produces an [`*annot.Index`](../internal/annot/annot.go) exported as the `analysis.Pass` result. It holds the `//gosree:unsafe` scopes (with a record of which ones muted a finding), `IsoVars`, `ImmTypes`, `Guarded`, `Holds`, `MubVars`, `RobVars` and `Borrows`.
 
 ### 3.2 Second-Class Borrow Checker ([`passes/borrow`](../passes/borrow/borrow.go))

@@ -83,7 +83,7 @@ Every feature is listed with the milestone it belongs to and the command that ch
 | 4 | `//gosree:rob` / `//gosree:ref` Param Directive | Marks parameter as second-class read-only borrow (`&T` / `\rob`) | M1 | `go test ./internal/annot ./passes/borrow` |
 | 5 | `//gosree:mut` Local Binding Directive | Marks local pointer binding as active second-class mutable borrow | M1 | `go test ./passes/borrow` |
 | 6 | `//gosree:rob` Local Binding Directive | Marks local pointer binding as active second-class read-only borrow | M1 | `go test ./passes/borrow` |
-| 7 | `//gosree:unsafe <reason>` Escape Hatch | Suppresses diagnostics for attached declaration or statement; a missing reason is `SAFE007` | M1 | `go test ./internal/annot ./passes/ownership` |
+| 7 | `//gosree:unsafe(RULE) <reason>` Escape Hatch | Suppresses the named rules' diagnostics for attached declaration or statement; a missing rule list or reason is `SAFE007` | M1 | `go test ./internal/annot ./passes/ownership` |
 | 8 | Near-Miss Directive Reporting | A comment that reads as a directive but is not one (`// gosree:iso p`, `//Gosree:holds mu`) is reported as `SAFE007` instead of silently doing nothing | M1 | `go test ./internal/annot` |
 | 9 | Generic Marker Type `cap.Mut[T]` / `Mub[T]` | Type expression representing `&mut T` / `\mub` | M3 | `go test ./cap` |
 | 10 | Generic Marker Type `cap.Ref[T]` / `Rob[T]` | Type expression representing `&T` / `\rob` | M3 | `go test ./cap` |

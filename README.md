@@ -42,7 +42,7 @@ The code stays plain, idiomatic Go: annotations are comments (`//gosree:`) or ze
 | **Read-Only Borrow (`\rob`)** | `//gosree:rob p` · `//gosree:ref p` · `//gosree:rob` on a local binding | `cap.Ref[T]` / `cap.Rob[T]` | Stack-confined shared read-only borrow (`&T`); multiple readers allowed, no concurrent `\mub`, no heap/goroutine escape | `BORROW001`–`004`, `CAP003` |
 | **Guarded Memory** | `//gosree:guarded_by mu [x, y]` | — | Unexported struct field, package global, or local variable accessed only while mutex `mu` is held (`RLock` for reads, `Lock` for writes) | `SAFE009`; `SAFE007` for a malformed declaration |
 | **Lock Precondition** | `//gosree:holds mu` | — | Function or method requires caller to hold `mu` on every incoming CFG path and must not unlock it | `SAFE007` (unlocks `mu`), `SAFE009` (called without `mu`) |
-| **Escape Hatch** | `//gosree:unsafe <reason>` | — | Audited, reason-mandatory suppression for a declaration, transfer, or statement; counted in the module hatch ratio | `SAFE007` (missing reason), `ownership.Stats` |
+| **Escape Hatch** | `//gosree:unsafe(RULE[,RULE]) <reason>` | — | Audited, reason-mandatory suppression of the named rules for a declaration, transfer, or statement; mutes only findings at its own position; counted in the module hatch ratio | `SAFE007` (missing rule list, unknown rule or missing reason), `ownership.Stats` |
 
 Those are all the verbs: `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut`, `ref`. The block form `/*gosree:mut*/` reads the same way. A comment that looks like a directive but is not one (`// gosree:iso p`, `//Gosree:holds mu`) is reported as `SAFE007` so it cannot silently do nothing; a comment with any other prefix is plain prose.
 
@@ -378,7 +378,7 @@ func update(p *int) { *p++ }
 //gosree:rob p          // on a func: parameter p is a read-only second-class borrow (&T)
 func read(p *int) int { return *p }
 
-//gosree:unsafe <reason> // exempts the next statement, or the whole function from its doc comment
+//gosree:unsafe(SAFE003) <reason> // mutes the named rules in the next statement, or the whole function from its doc comment
 
 type Server struct {
 	mu   sync.Mutex
