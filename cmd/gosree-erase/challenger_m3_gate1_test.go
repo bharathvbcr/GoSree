@@ -499,7 +499,7 @@ func TestChallenger_DirectoryRecursionRobustness(t *testing.T) {
 	}
 }
 
-// TestChallenger_DiffStressPerformance benchmarks printUnifiedDiff on a large file.
+// TestChallenger_DiffStressPerformance benchmarks writeUnifiedDiff on a large file.
 func TestChallenger_DiffStressPerformance(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping stress test in short mode")
@@ -512,7 +512,7 @@ func TestChallenger_DiffStressPerformance(t *testing.T) {
 	b1.WriteString("//gosree:iso x\n")
 	b2.WriteString("\n")
 
-	t.Logf("Running printUnifiedDiff on 6000-line diff...")
+	t.Logf("Running writeUnifiedDiff on 6000-line diff...")
 	// Measure memory and time
-	printUnifiedDiff(b1.String(), b2.String())
+	writeUnifiedDiff(os.Stdout, b1.String(), b2.String())
 }

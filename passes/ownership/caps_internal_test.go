@@ -65,7 +65,7 @@ func register(mux *http.ServeMux) {
 
 func hatched(mux *http.ServeMux) {
 	h := &handler{}
-	//gosree:unsafe the handlers of this mux run one at a time
+	//gosree:unsafe(SAFE008) the handlers of this mux run one at a time
 	mux.HandleFunc("/h", func(http.ResponseWriter, *http.Request) { h.seen++; h.f1() })
 }
 `)

@@ -1,9 +1,12 @@
 package ownership
 
 import (
+	"go/token"
 	"go/types"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/kinds"
 )
 
 // A spawn site is where a function value starts running on another goroutine: a go statement, or a
@@ -29,8 +32,9 @@ type spawner struct {
 	// repeated: the callback may run many times, concurrently with itself (an HTTP handler). It
 	// never owns what it captured and never hands anything back.
 	repeated bool
-	// handler: the argument is an http.Handler value rather than a function.
-	handler bool
+	// handlerMethod: when non-empty, the argument is a handler interface value (e.g. http.Handler,
+	// slog.Handler, expvar.Var) whose named method runs on other goroutines.
+	handlerMethod string
 	// wait is the receiver method that returns only after every callback started on the same
 	// receiver has returned, or "".
 	wait string
@@ -43,13 +47,30 @@ type spawner struct {
 var spawners = map[string]spawner{
 	"time.AfterFunc":                            {arg: 1},
 	"context.AfterFunc":                         {arg: 1},
+	"runtime.AddCleanup":                        {arg: 1},
 	"(*sync.WaitGroup).Go":                      {arg: 1, wait: "(*sync.WaitGroup).Wait"},
 	"(*golang.org/x/sync/errgroup.Group).Go":    {arg: 1, wait: "(*golang.org/x/sync/errgroup.Group).Wait"},
 	"(*golang.org/x/sync/errgroup.Group).TryGo": {arg: 1, wait: "(*golang.org/x/sync/errgroup.Group).Wait"},
+	"(*testing.B).RunParallel":                  {arg: 1, repeated: true},
 	"net/http.HandleFunc":                       {arg: 1, repeated: true},
 	"(*net/http.ServeMux).HandleFunc":           {arg: 2, repeated: true},
-	"net/http.Handle":                           {arg: 1, repeated: true, handler: true},
-	"(*net/http.ServeMux).Handle":               {arg: 2, repeated: true, handler: true},
+	"net/http.Handle":                           {arg: 1, repeated: true, handlerMethod: "ServeHTTP"},
+	"(*net/http.ServeMux).Handle":               {arg: 2, repeated: true, handlerMethod: "ServeHTTP"},
+	"expvar.Publish":                            {arg: 1, repeated: true, handlerMethod: "String"},
+	"log/slog.New":                              {arg: 0, repeated: true, handlerMethod: "Handle"},
+}
+
+// spawnerForObj returns the spawners table entry for obj, if any.
+func spawnerForObj(obj *types.Func) (spawner, string, bool) {
+	if obj == nil {
+		return spawner{}, "", false
+	}
+	name := obj.Origin().FullName()
+	sp, ok := spawners[name]
+	if !ok {
+		return spawner{}, "", false
+	}
+	return sp, name, true
 }
 
 // spawnOf returns the spawn site ins is, if any.
@@ -66,18 +87,395 @@ func spawnOf(ins ssa.Instruction) (spawnSite, bool) {
 		if callee == nil {
 			return spawnSite{}, false
 		}
+		if orig := callee.Origin(); orig != nil {
+			callee = orig
+		}
 		obj, ok := callee.Object().(*types.Func)
 		if !ok {
 			return spawnSite{}, false
 		}
-		name := obj.FullName()
-		sp, ok := spawners[name]
+		sp, name, ok := spawnerForObj(obj)
 		if !ok || sp.arg >= len(cc.Args) {
 			return spawnSite{}, false
+		}
+		if name == "time.AfterFunc" && timerCanRestart(ins) {
+			sp.repeated = true
 		}
 		return spawnSite{ins: ins, fn: cc.Args[sp.arg], arg: sp.arg, via: name, spawner: sp}, true
 	}
 	return spawnSite{}, false
+}
+
+// spawnOf returns the spawn site ins is in fn, including interface invokes and dynamic function
+// variables whose concrete targets resolve to an entry in spawners.
+func (st *state) spawnOf(fn *ssa.Function, ins ssa.Instruction) (spawnSite, bool) {
+	if sp, ok := spawnOf(ins); ok {
+		return sp, true
+	}
+	callIns, ok := ins.(*ssa.Call)
+	if !ok || st == nil || fn == nil {
+		return spawnSite{}, false
+	}
+	cc := callIns.Common()
+	if cc.IsInvoke() {
+		_, spHits, _, _ := st.interfaceCallTargets(fn, cc)
+		if len(spHits) > 0 {
+			h := spHits[0]
+			argIdx := h.sp.arg - 1
+			if argIdx >= 0 && argIdx < len(cc.Args) {
+				sp := h.sp
+				sp.arg = argIdx
+				return spawnSite{ins: callIns, fn: cc.Args[argIdx], arg: argIdx, via: h.name, spawner: sp}, true
+			}
+		}
+		return spawnSite{}, false
+	}
+	if cc.StaticCallee() == nil {
+		if targets, all := st.calledFunctions(fn, cc.Value); all {
+			for _, t := range targets {
+				if obj, ok := t.fn.Object().(*types.Func); ok {
+					if sp, name, ok := spawnerForObj(obj); ok && sp.arg < len(cc.Args) {
+						return spawnSite{ins: callIns, fn: cc.Args[sp.arg], arg: sp.arg, via: name, spawner: sp}, true
+					}
+				}
+			}
+		}
+		if gf, _ := st.globalFuncFact(cc.Value); gf != nil {
+			for _, name := range gf.SpawnerNames {
+				if sp, ok := spawners[name]; ok && sp.arg < len(cc.Args) {
+					return spawnSite{ins: callIns, fn: cc.Args[sp.arg], arg: sp.arg, via: name, spawner: sp}, true
+				}
+			}
+		}
+	}
+	return spawnSite{}, false
+}
+
+// timerCanRestart reports whether the *time.Timer returned by a time.AfterFunc call may receive
+// (*time.Timer).Reset or escape to another function where Reset could be called.
+func timerCanRestart(call *ssa.Call) bool {
+	seen := map[ssa.Value]bool{}
+	var walkVal func(v ssa.Value) bool
+	var walkCell func(cell ssa.Value) bool
+
+	walkCell = func(cell ssa.Value) bool {
+		if seen[cell] {
+			return false
+		}
+		seen[cell] = true
+		if cell.Referrers() == nil {
+			return true
+		}
+		for _, r := range *cell.Referrers() {
+			switch r := r.(type) {
+			case *ssa.DebugRef:
+			case *ssa.Store:
+				if r.Addr != cell {
+					return true
+				}
+			case *ssa.UnOp:
+				if r.Op != token.MUL {
+					return true
+				}
+				if walkVal(r) {
+					return true
+				}
+			case *ssa.MakeClosure:
+				cf, ok := r.Fn.(*ssa.Function)
+				if !ok {
+					return true
+				}
+				for j, b := range r.Bindings {
+					if b == cell && j < len(cf.FreeVars) {
+						if walkCell(cf.FreeVars[j]) {
+							return true
+						}
+					}
+				}
+			default:
+				return true
+			}
+		}
+		return false
+	}
+
+	walkVal = func(v ssa.Value) bool {
+		if seen[v] {
+			return false
+		}
+		seen[v] = true
+		if v.Referrers() == nil {
+			return true
+		}
+		for _, r := range *v.Referrers() {
+			switch r := r.(type) {
+			case *ssa.DebugRef, *ssa.BinOp:
+			case *ssa.Phi:
+				if walkVal(r) {
+					return true
+				}
+			case *ssa.Store:
+				if r.Val != v {
+					return true
+				}
+				alloc, ok := r.Addr.(*ssa.Alloc)
+				if !ok {
+					return true
+				}
+				if walkCell(alloc) {
+					return true
+				}
+			case *ssa.MakeClosure:
+				cf, ok := r.Fn.(*ssa.Function)
+				if !ok {
+					return true
+				}
+				for j, b := range r.Bindings {
+					if b == v && j < len(cf.FreeVars) {
+						if walkVal(cf.FreeVars[j]) {
+							return true
+						}
+					}
+				}
+			case ssa.CallInstruction:
+				cc := r.Common()
+				if cc.IsInvoke() || len(cc.Args) != 1 || cc.Args[0] != v {
+					return true
+				}
+				callee := cc.StaticCallee()
+				if callee == nil {
+					return true
+				}
+				obj, ok := callee.Object().(*types.Func)
+				if !ok || obj.FullName() != "(*time.Timer).Stop" {
+					return true
+				}
+			default:
+				return true
+			}
+		}
+		return false
+	}
+
+	return walkVal(call)
+}
+
+// timerResetCalls returns the (*time.Timer).Reset calls in call.Parent() invoked on the timer
+// returned by call.
+func timerResetCalls(call *ssa.Call) []*ssa.Call {
+	fn := call.Parent()
+	seen := map[ssa.Value]bool{}
+	var resets []*ssa.Call
+	var walkVal func(v ssa.Value)
+	walkCell := func(cell ssa.Value) {
+		if seen[cell] || cell.Referrers() == nil {
+			return
+		}
+		seen[cell] = true
+		for _, r := range *cell.Referrers() {
+			if u, ok := r.(*ssa.UnOp); ok && u.Op == token.MUL {
+				walkVal(u)
+			}
+		}
+	}
+
+	walkVal = func(v ssa.Value) {
+		if seen[v] || v.Referrers() == nil {
+			return
+		}
+		seen[v] = true
+		for _, r := range *v.Referrers() {
+			switch r := r.(type) {
+			case *ssa.Phi:
+				walkVal(r)
+			case *ssa.Store:
+				if r.Val == v {
+					if alloc, ok := r.Addr.(*ssa.Alloc); ok {
+						walkCell(alloc)
+					}
+				}
+			case *ssa.Call:
+				cc := r.Common()
+				if r.Parent() == fn && !cc.IsInvoke() && len(cc.Args) >= 1 && cc.Args[0] == v {
+					if callee := cc.StaticCallee(); callee != nil {
+						if obj, ok := callee.Object().(*types.Func); ok && obj.FullName() == "(*time.Timer).Reset" {
+							resets = append(resets, r)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	walkVal(call)
+	return resets
+}
+
+// fieldSpawnOf recognizes struct-field stores that register concurrent callbacks or handlers:
+// http.Server.Handler, http.Server.ConnState, sync.Pool.New, and httptrace.ClientTrace hooks.
+func fieldSpawnOf(ins ssa.Instruction) (spawnSite, bool) {
+	st, ok := ins.(*ssa.Store)
+	if !ok {
+		return spawnSite{}, false
+	}
+	if c, isConst := st.Val.(*ssa.Const); isConst && c.IsNil() {
+		return spawnSite{}, false
+	}
+	fa, ok := st.Addr.(*ssa.FieldAddr)
+	if !ok {
+		return spawnSite{}, false
+	}
+	ptr, ok := fa.X.Type().Underlying().(*types.Pointer)
+	if !ok {
+		return spawnSite{}, false
+	}
+	elem := ptr.Elem()
+	qname := kinds.QualifiedName(elem)
+	if qname == "" {
+		return spawnSite{}, false
+	}
+	stType, ok := elem.Underlying().(*types.Struct)
+	if !ok || fa.Field < 0 || fa.Field >= stType.NumFields() {
+		return spawnSite{}, false
+	}
+	field := stType.Field(fa.Field)
+	fname := field.Name()
+	switch qname {
+	case "net/http.Server":
+		switch fname {
+		case "Handler":
+			return spawnSite{
+				ins:     st,
+				fn:      st.Val,
+				arg:     -1,
+				via:     "net/http.Server.Handler",
+				spawner: spawner{repeated: true, handlerMethod: "ServeHTTP"},
+			}, true
+		case "ConnState":
+			return spawnSite{
+				ins:     st,
+				fn:      st.Val,
+				arg:     -1,
+				via:     "net/http.Server.ConnState",
+				spawner: spawner{repeated: true},
+			}, true
+		}
+	case "sync.Pool":
+		if fname == "New" {
+			return spawnSite{
+				ins:     st,
+				fn:      st.Val,
+				arg:     -1,
+				via:     "sync.Pool.New",
+				spawner: spawner{repeated: true},
+			}, true
+		}
+	case "net/http/httptrace.ClientTrace":
+		if _, isSig := field.Type().Underlying().(*types.Signature); isSig {
+			return spawnSite{
+				ins:     st,
+				fn:      st.Val,
+				arg:     -1,
+				via:     "net/http/httptrace.ClientTrace." + fname,
+				spawner: spawner{repeated: true},
+			}, true
+		}
+	}
+	return spawnSite{}, false
+}
+
+// isExecCmdStart reports whether c is a static call to (*os/exec.Cmd).Start.
+func isExecCmdStart(c *ssa.Call) bool {
+	if c == nil || c.Call.IsInvoke() {
+		return false
+	}
+	callee := c.Call.StaticCallee()
+	if callee == nil {
+		return false
+	}
+	obj, ok := callee.Object().(*types.Func)
+	return ok && obj.FullName() == "(*os/exec.Cmd).Start"
+}
+
+type execWriter struct {
+	field string
+	val   ssa.Value
+}
+
+// execCmdWriters returns non-*os.File writers stored into the Stdout or Stderr fields of cmd.
+func execCmdWriters(cmd ssa.Value) []execWriter {
+	var out []execWriter
+	seen := map[ssa.Value]bool{}
+	var walk func(v ssa.Value)
+	walk = func(v ssa.Value) {
+		if v == nil || seen[v] {
+			return
+		}
+		seen[v] = true
+		if u, ok := v.(*ssa.UnOp); ok && u.Op == token.MUL {
+			if alloc, ok := u.X.(*ssa.Alloc); ok && alloc.Referrers() != nil {
+				for _, r := range *alloc.Referrers() {
+					if st, ok := r.(*ssa.Store); ok && st.Addr == alloc {
+						walk(st.Val)
+					}
+					if ld, ok := r.(*ssa.UnOp); ok && ld.Op == token.MUL {
+						walk(ld)
+					}
+				}
+			}
+		}
+		if v.Referrers() == nil {
+			return
+		}
+		for _, r := range *v.Referrers() {
+			fa, ok := r.(*ssa.FieldAddr)
+			if !ok || fa.X != v {
+				continue
+			}
+			ptr, ok := fa.X.Type().Underlying().(*types.Pointer)
+			if !ok {
+				continue
+			}
+			stType, ok := ptr.Elem().Underlying().(*types.Struct)
+			if !ok || fa.Field < 0 || fa.Field >= stType.NumFields() {
+				continue
+			}
+			fname := stType.Field(fa.Field).Name()
+			if fname != "Stdout" && fname != "Stderr" {
+				continue
+			}
+			if fa.Referrers() == nil {
+				continue
+			}
+			for _, fr := range *fa.Referrers() {
+				st, ok := fr.(*ssa.Store)
+				if !ok || st.Addr != fa {
+					continue
+				}
+				if c, isConst := st.Val.(*ssa.Const); isConst && c.IsNil() {
+					continue
+				}
+				val := st.Val
+				if mi, ok := val.(*ssa.MakeInterface); ok {
+					val = mi.X
+				}
+				if isOSFilePtr(val.Type()) {
+					continue
+				}
+				out = append(out, execWriter{field: fname, val: val})
+			}
+		}
+	}
+	walk(cmd)
+	return out
+}
+
+func isOSFilePtr(t types.Type) bool {
+	p, ok := types.Unalias(t).(*types.Pointer)
+	if !ok {
+		return false
+	}
+	return kinds.QualifiedName(p.Elem()) == "os.File"
 }
 
 // receiver returns the value a method spawner was called on.
@@ -94,7 +492,7 @@ func (sp spawnSite) what(v ssa.Value) string {
 	switch {
 	case sp.via == "":
 		return "" // go statements keep their own wording (graph.goStmt)
-	case sp.handler:
+	case sp.handlerMethod != "":
 		return "registered as a handler with " + sp.via
 	case sp.repeated && closure:
 		return "captured by a handler registered with " + sp.via
@@ -151,8 +549,8 @@ func usedAsArg(ins ssa.Instruction, v ssa.Value, skip int) bool {
 }
 
 // spawnedFunc returns the function a spawned value runs: the closure or function started, or a
-// handler value's ServeHTTP method.
-func spawnedFunc(prog *ssa.Program, v ssa.Value, handler bool) *ssa.Function {
+// handler value's named method (e.g. ServeHTTP, Handle, String).
+func spawnedFunc(prog *ssa.Program, v ssa.Value, handlerMethod string) *ssa.Function {
 	// Every turn moves to the operand of a conversion or a boxing, which is defined before it, so the
 	// loop ends without a count.
 	for {
@@ -160,15 +558,16 @@ func spawnedFunc(prog *ssa.Program, v ssa.Value, handler bool) *ssa.Function {
 		case *ssa.ChangeType:
 			v = x.X
 		case *ssa.MakeInterface:
-			if !handler {
+			if handlerMethod == "" {
 				return nil
 			}
-			// http.HandlerFunc(f) boxes a converted function; any other handler runs its ServeHTTP.
+			// http.HandlerFunc(f) or expvar.Func(f) boxes a converted function; any other handler
+			// runs its named interface method.
 			if _, isFunc := x.X.Type().Underlying().(*types.Signature); isFunc {
 				v = x.X
 				continue
 			}
-			return serveHTTP(prog, x.X.Type())
+			return methodOf(prog, x.X.Type(), handlerMethod)
 		case *ssa.MakeClosure:
 			return x.Fn.(*ssa.Function)
 		case *ssa.Function:
@@ -179,8 +578,8 @@ func spawnedFunc(prog *ssa.Program, v ssa.Value, handler bool) *ssa.Function {
 	}
 }
 
-func serveHTTP(prog *ssa.Program, t types.Type) *ssa.Function {
-	sel := prog.MethodSets.MethodSet(t).Lookup(nil, "ServeHTTP")
+func methodOf(prog *ssa.Program, t types.Type, name string) *ssa.Function {
+	sel := prog.MethodSets.MethodSet(t).Lookup(nil, name)
 	if sel == nil {
 		return nil
 	}

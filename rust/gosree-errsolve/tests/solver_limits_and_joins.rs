@@ -33,12 +33,18 @@ fn rules(res: &PackageResult) -> Vec<(u32, u8)> {
 #[test]
 fn decoder_rejects_function_over_the_state_cell_budget() {
     // 4,096 slots x 2,049 blocks = 8,392,704 cells > 8,388,608 (each factor is under its own limit).
-    let n_blocks = 2_049;
+    // Under Miri, use 262,144 slots x 33 blocks = 8,650,752 > 8,388,608 (and 32 blocks = 8,388,608)
+    // to exercise the exact same budget boundary with far fewer block allocations.
+    let (n_slots, n_blocks_over, n_blocks_ok) = if cfg!(miri) {
+        (MAX_SLOTS, 33usize, 32usize)
+    } else {
+        (4_096usize, 2_049usize, 2_048usize)
+    };
     let f = FuncIR {
         flags: 0,
-        slot_flags: vec![0; 4_096],
+        slot_flags: vec![0; n_slots],
         tuples: vec![],
-        blocks: (0..n_blocks)
+        blocks: (0..n_blocks_over)
             .map(|_| block(vec![], Terminator::Stop))
             .collect(),
     };
@@ -52,12 +58,12 @@ fn decoder_rejects_function_over_the_state_cell_budget() {
         Err(SolveError::LimitExceeded("state cells (blocks x slots)"))
     );
 
-    // Exactly on the budget is accepted: 4,096 x 2,048 = 2^23.
+    // Exactly on the budget is accepted: 2^23 cells.
     let ok = FuncIR {
         flags: 0,
-        slot_flags: vec![0; 4_096],
+        slot_flags: vec![0; n_slots],
         tuples: vec![],
-        blocks: (0..2_048)
+        blocks: (0..n_blocks_ok)
             .map(|_| block(vec![], Terminator::Stop))
             .collect(),
     };
@@ -162,7 +168,12 @@ fn public_entry_converges_on_chains_up_to_max_funcs() {
     // Callers before callees, and the same chain closed into one cycle (one changing sweep per
     // function). The cap is derived from the function count, so valid chains and cycles of any
     // length up to MAX_FUNCS converge.
-    for n in [4_097, MAX_FUNCS] {
+    let sizes: &[usize] = if cfg!(miri) {
+        &[8, 16]
+    } else {
+        &[4_097, MAX_FUNCS]
+    };
+    for &n in sizes {
         let funcs = call_cycle(n);
         let res = solve_package(&funcs, &mut || true)
             .unwrap_or_else(|e| panic!("cycle converges: {e:?}"));
@@ -356,8 +367,9 @@ fn decoder_never_panics_on_arbitrary_frames() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     // Pure noise, noise behind a valid magic, and mutations of a valid frame.
     let seed_frame = encode_package(&[two_branch_tuple(true), two_branch_tuple(false)]);
+    let iters = if cfg!(miri) { 200usize } else { 20_000 };
     let mut accepted = 0usize;
-    for i in 0..20_000 {
+    for i in 0..iters {
         let frame: Vec<u8> = match i % 3 {
             0 => (0..(rng.next() % 200) as usize)
                 .map(|_| rng.next() as u8)
@@ -381,7 +393,7 @@ fn decoder_never_panics_on_arbitrary_frames() {
             accepted += 1;
         }
     }
-    assert!(accepted < 20_000);
+    assert!(accepted < iters);
 }
 
 /// A package of `n` functions in two call chains laid out in a scattered index order
@@ -466,7 +478,7 @@ fn scattered_two_chain_package(n: usize) -> (Vec<FuncIR>, Vec<bool>) {
 /// now the frame decodes and every summary and finding is the exact expected one.
 #[test]
 fn package_over_the_old_function_limit_solves_with_cross_function_errors() {
-    let n = 20_480;
+    let n = if cfg!(miri) { 16 } else { 20_480 };
     let (funcs, in_a) = scattered_two_chain_package(n);
     let frame = encode_package(&funcs);
     let resp = solve_frame(&frame, || true)
@@ -504,6 +516,20 @@ fn function_count_limit_is_exact() {
         tuples: vec![],
         blocks: vec![],
     };
+    if cfg!(miri) {
+        let at = vec![leaf; 64];
+        assert_eq!(
+            decode_package(&encode_package(&at)).map(|f| f.len()),
+            Ok(64)
+        );
+        let mut over_hdr = REQ_MAGIC.to_vec();
+        over_hdr.extend_from_slice(&(MAX_FUNCS as u32 + 1).to_le_bytes());
+        assert_eq!(
+            decode_package(&over_hdr).err(),
+            Some(SolveError::LimitExceeded("num_funcs"))
+        );
+        return;
+    }
     let at = vec![leaf.clone(); MAX_FUNCS];
     assert_eq!(
         decode_package(&encode_package(&at)).map(|f| f.len()),

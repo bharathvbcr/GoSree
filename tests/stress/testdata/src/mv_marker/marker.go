@@ -70,8 +70,7 @@ func methodMarkerValue(p Pool) {
 	j.ID = 1 // HIT(SAFE003)
 }
 
-// a local alias of the marker type is not recognised (annot.capSymbol matches the cap package or
-// the bare names, not an alias declared elsewhere), so the parameter is a plain foreign parameter.
+// a local alias of the marker type is recognised through go/types *types.Alias chain resolution.
 type Owned[T any] = cap.Iso[T]
 
-func takeAliased(j Owned[Job]) { go func() { j.ID++ }() } // FP(SAFE002): j is declared cap.Iso through the alias Owned; the same signature spelled cap.Iso[Job] is accepted (Pool.Put)
+func takeAliased(j Owned[Job]) { go func() { j.ID++ }() }
