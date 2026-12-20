@@ -10,7 +10,7 @@ func (i *inner) SetPort(p int) { i.Port = p }
 // other packages can name and write Config.Port through the promotion.
 //
 //gosree:imm
-type Config struct { // MISS(SAFE005): Port is promoted from the unexported embedded inner, so other packages and encoding/json can write it; immShapeProblem checks only direct fields for Exported() (witness: im_w_unmarshal)
+type Config struct { // HIT(SAFE005): Port is promoted from the unexported embedded inner, so other packages and encoding/json can write it (witness: im_w_unmarshal)
 	inner
 }
 

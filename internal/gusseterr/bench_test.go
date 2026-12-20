@@ -44,12 +44,19 @@ func BenchmarkSolvePackageAB(b *testing.B) {
 		nFuncs int
 		blocks int
 	}{
-		{"TinyPkg_1Func", 1, 12},
+		// Inline frames (<= maxInlineFrame = 4096 B -> Gusset h.Call):
+		{"TinyPkg_1Func", 1, 4},       // 271 B
+		{"SmallPkg_5Funcs", 5, 8},     // 2,045 B (~2.0 KB)
+		{"InlinePkg_12Funcs", 12, 10}, // 3,701 B (~3.7 KB)
+		// Small-package crossover cases (#45):
 		{"SmallPkg_4Funcs", 4, 12},
 		{"SmallPkg_8Funcs", 8, 12},
 		{"SmallPkg_10Funcs", 10, 12},
-		{"MediumPkg_50Funcs", 50, 16},
-		{"LargePkg_200Funcs", 200, 20},
+		// Buffer frames (> maxInlineFrame = 4096 B -> Gusset h.CallBuffer):
+		{"Crossover8K_18Funcs", 18, 12},  // 8,460 B (~8.5 KB)
+		{"Crossover16K_28Funcs", 28, 16}, // 16,207 B (~16.2 KB)
+		{"MediumPkg_50Funcs", 50, 16},    // 28,904 B (~28.9 KB)
+		{"LargePkg_200Funcs", 200, 20},   // 132,063 B (~132 KB)
 	}
 
 	for _, tc := range cases {
