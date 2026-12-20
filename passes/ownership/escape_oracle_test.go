@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/types"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -202,10 +203,34 @@ func canonical(pos string) string {
 	if !ok {
 		return pos
 	}
+	// cmd/go may print a path relative to the current directory (base.ShortPath); make it absolute
+	// first so it can equal packages.Load's absolute position.
+	if a, err := filepath.Abs(file); err == nil {
+		file = a
+	}
 	if r, err := filepath.EvalSymlinks(file); err == nil {
 		file = r
 	}
 	return file + ":" + rest
+}
+
+// TestCanonicalResolvesRelativePaths: cmd/go rewrites compiler output paths relative to the current
+// directory when that is shorter (base.ShortPath), which happens when GOROOT sits near the checkout
+// (a self-hosted runner's tool cache inside its work directory). packages.Load positions are absolute,
+// so canonical must make both forms equal or the oracle compares nothing.
+func TestCanonicalResolvesRelativePaths(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f.go"), []byte("package f\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	abs := canonical(filepath.Join(dir, "f.go") + ":3:4")
+	if rel := canonical("f.go:3:4"); rel != abs {
+		t.Fatalf("canonical(relative) = %q, canonical(absolute) = %q; want equal", rel, abs)
+	}
+	if rel := canonical("./f.go:3:4"); rel != abs {
+		t.Fatalf("canonical(./relative) = %q, canonical(absolute) = %q; want equal", rel, abs)
+	}
 }
 
 // TestEscapeOracleNoFreshOrWritesOracle is the differential test of gosree's std summaries against

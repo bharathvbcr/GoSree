@@ -154,6 +154,9 @@ mod tests {
     }
 
     #[test]
+    // gusset's Handle::open sizes the completion pipe with fcntl(F_GETPIPE_SZ) on Linux
+    // (pool/sys.rs), which Miri does not emulate. `cargo test` still runs it.
+    #[cfg_attr(miri, ignore)]
     fn timeout_is_classified_by_runtime_and_engine_errors_stay_ffi_err() {
         // SAFETY: `gosree_gusset_init` takes no pointers and is idempotent (`OnceLock`).
         assert_eq!(unsafe { gosree_gusset_init() }, 0);
