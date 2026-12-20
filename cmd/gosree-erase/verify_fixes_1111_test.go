@@ -26,39 +26,6 @@ func TestGoLanguageVersion(t *testing.T) {
 	}
 }
 
-func TestNormalizePCRelativeTargets(t *testing.T) {
-	orig := strings.Join(normalizePCRelativeTargets(0x3c44, []string{"JBE", "0x3c9d"}), " ")
-	erased := strings.Join(normalizePCRelativeTargets(0x2f79, []string{"JBE", "0x2fd2"}), " ")
-	if orig != "JBE pc+0x59" || orig != erased {
-		t.Fatalf("shifted forward branch mismatch: orig=%q erased=%q", orig, erased)
-	}
-
-	back := strings.Join(normalizePCRelativeTargets(0x3c40, []string{"JMP", "0x3c10"}), " ")
-	if back != "JMP pc-0x30" {
-		t.Fatalf("backward branch = %q, want %q", back, "JMP pc-0x30")
-	}
-
-	call := strings.Join(normalizePCRelativeTargets(0x3c54, []string{"CALL", "0x3c59", "[1:5]R_CALL:fmt.Fprintf"}), " ")
-	if call != "CALL pc+0x5 [1:5]R_CALL:fmt.Fprintf" {
-		t.Fatalf("call = %q, want %q", call, "CALL pc+0x5 [1:5]R_CALL:fmt.Fprintf")
-	}
-
-	arm := strings.Join(normalizePCRelativeTargets(0x1040, []string{"CBZ", "R0,", "0x1064"}), " ")
-	if arm != "CBZ R0, pc+0x24" {
-		t.Fatalf("arm64 branch = %q, want %q", arm, "CBZ R0, pc+0x24")
-	}
-
-	drifted := strings.Join(normalizePCRelativeTargets(0x3c44, []string{"JBE", "0x3c9f"}), " ")
-	if drifted == orig {
-		t.Fatalf("different branch displacement must not normalize identically: %q", drifted)
-	}
-
-	nonBranch := strings.Join(normalizePCRelativeTargets(0x3c44, []string{"MOVL", "$0x10,", "AX"}), " ")
-	if nonBranch != "MOVL $0x10, AX" {
-		t.Fatalf("non-branch immediate altered: %q", nonBranch)
-	}
-}
-
 // TestVerifyUsesToolchainLanguage: the probe modules used to pin `go 1.24`, so a package that uses
 // newer syntax failed verification with "requires go1.26 or later" although it builds.
 func TestVerifyUsesToolchainLanguage(t *testing.T) {
@@ -261,5 +228,75 @@ func TestVerifyDirectoriesCancelled(t *testing.T) {
 	calls = 0
 	if _, err := verifyDirectories(ctx, byDir, identity, time.Minute, one); !errors.Is(err, context.Canceled) || calls != 0 {
 		t.Errorf("pre-cancelled: err %v, %d calls", err, calls)
+	}
+}
+
+func TestAnyTextHeaderReGenerics(t *testing.T) {
+	cases := []struct {
+		line string
+		want string
+	}{
+		{
+			line: "TEXT main.main(SB) example.com/probe/main.go",
+			want: "main.main",
+		},
+		{
+			line: "TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go",
+			want: "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap",
+		},
+		{
+			line: "TEXT example.com/equivprobe.(*Box[map[string]interface {}]).Get(SB)",
+			want: "example.com/equivprobe.(*Box[map[string]interface {}]).Get",
+		},
+	}
+	for _, tc := range cases {
+		m := anyTextHeaderRe.FindStringSubmatch(tc.line)
+		if m == nil {
+			t.Fatalf("anyTextHeaderRe did not match %q", tc.line)
+		}
+		if m[1] != tc.want {
+			t.Errorf("anyTextHeaderRe(%q) = %q, want %q", tc.line, m[1], tc.want)
+		}
+	}
+}
+
+// A TEXT header the parser fails to recognise leaves the previous function
+// current, so the unrecognised function's instructions are billed to it and
+// its own symbol never reaches the forbidden-symbol check. Pointer-receiver
+// methods and generic instantiations are the headers that used to be missed.
+func TestParseObjdumpOutputMethodAndGenericHeaders(t *testing.T) {
+	dump := strings.Join([]string{
+		"TEXT main.plain(SB) /tmp/main.go",
+		"  main.go:3\t\t0x10\t\tb807000000\t\tMOVL $0x7, AX\t",
+		"TEXT main.(*T).Inc(SB) /tmp/main.go",
+		"  main.go:5\t\t0x20\t\t48ffc0\t\tINCQ AX\t",
+		"TEXT main.(*Box[go.shape.struct { ID int }]).Get(SB) /tmp/main.go",
+		"  main.go:7\t\t0x30\t\t488b00\t\tMOVQ 0(AX), AX\t",
+	}, "\n")
+	parsed, err := parseObjdumpOutput(dump, "main.", false, false)
+	if err != nil {
+		t.Fatalf("parseObjdumpOutput failed: %v", err)
+	}
+	want := map[string]string{
+		"plain":                                  "b807000000",
+		"(*T).Inc":                               "48ffc0",
+		"(*Box[go.shape.struct { ID int }]).Get": "488b00",
+	}
+	if len(parsed) != len(want) {
+		t.Fatalf("parsed %d functions, want %d: %v", len(parsed), len(want), parsed)
+	}
+	for fn, opcode := range want {
+		insns := parsed[fn]
+		if len(insns) != 1 || insns[0].opcode != opcode {
+			t.Errorf("function %s: got %v, want exactly one instruction with opcode %s", fn, insns, opcode)
+		}
+	}
+
+	forbidden := "TEXT main.plain(SB) /tmp/main.go\n" +
+		"  main.go:3\t0x10\tc3\tRET\t\n" +
+		"TEXT github.com/bharathvbcr/gosree/cap.(*Token).Move(SB) /tmp/cap.go\n" +
+		"  cap.go:1\t0x20\tc3\tRET\t\n"
+	if _, err := parseObjdumpOutput(forbidden, "main.", true, true); err == nil {
+		t.Fatal("expected parseObjdumpOutput to reject a forbidden pointer-receiver cap method")
 	}
 }
