@@ -28,6 +28,6 @@ func control(p *int) uintptr {
 func late() int {
 	x := 1
 //line lineremap.go:99
-	//gosree:unsafe returning a local by value is fine
+	//gosree:unsafe(SAFE001) returning a local by value is fine // HIT(SAFE007)
 	return x
 }

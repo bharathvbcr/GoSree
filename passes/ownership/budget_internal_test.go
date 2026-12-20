@@ -78,7 +78,7 @@ func clean(ch chan *box, cond []bool) {
 
 func hatched(ch chan *box, cond []bool) {
 	j := &box{}
-	//gosree:unsafe intentional hatch on budgeted transfer
+	//gosree:unsafe(SAFE003) intentional hatch on budgeted transfer
 	ch <- j
 	x := 0
 	if cond[0] {
@@ -174,7 +174,7 @@ func TestRegionNodeBudgetCutsSoundly(t *testing.T) {
 		for i := 1; i <= 6; i++ {
 			fmt.Fprintf(&b, "\ta%d := &node{next: a%d}\n", i, i-1)
 		}
-		b.WriteString("\t//gosree:unsafe intentional hatch on large region\n\tch <- a6\n}\n")
+		b.WriteString("\t//gosree:unsafe(SAFE002) intentional hatch on large region\n\tch <- a6\n}\n")
 		return b.String()
 	}
 
