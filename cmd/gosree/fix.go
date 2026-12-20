@@ -12,6 +12,7 @@ import (
 
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/annot/stale"
+	"github.com/bharathvbcr/gosree/internal/pipeline"
 )
 
 type fileEdit struct {
@@ -34,46 +35,57 @@ func runFix(args []string) int {
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
-		return exitUsage
+		return pipeline.ExitUsage
 	}
 	if !*pruneStale {
 		fmt.Fprintln(os.Stderr, "gosree fix: --prune-stale is required")
 		fs.Usage()
-		return exitUsage
+		return pipeline.ExitUsage
 	}
 	patterns := fs.Args()
 	if len(patterns) == 0 {
 		fmt.Fprintln(os.Stderr, "gosree fix: no package arguments provided")
 		fs.Usage()
-		return exitUsage
+		return pipeline.ExitUsage
 	}
 	var buildFlags []string
 	if v := strings.TrimSpace(*tags); v != "" {
-		if strings.ContainsAny(v, " \t") {
-			fmt.Fprintln(os.Stderr, "gosree fix: -tags takes a comma-separated list; a space-separated list is not supported")
-			return exitUsage
+		parsedTags, err := parseTags(v)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gosree fix: %v\n", err)
+			return pipeline.ExitUsage
 		}
-		buildFlags = append(buildFlags, "-tags="+v)
+		if len(parsedTags) > 0 {
+			buildFlags = append(buildFlags, "-tags="+strings.Join(parsedTags, ","))
+		}
 	}
 
 	cfg := &packages.Config{
-		Mode:       packages.LoadAllSyntax,
+		Mode: packages.NeedName |
+			packages.NeedFiles |
+			packages.NeedCompiledGoFiles |
+			packages.NeedImports |
+			packages.NeedDeps |
+			packages.NeedTypes |
+			packages.NeedSyntax |
+			packages.NeedTypesInfo |
+			packages.NeedTypesSizes,
 		Tests:      *tests,
 		BuildFlags: buildFlags,
 	}
 	pkgs, err := packages.Load(cfg, patterns...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gosree fix: failed to load packages: %v\n", err)
-		return exitFailed
+		return pipeline.ExitFailed
 	}
 	if packages.PrintErrors(pkgs) > 0 {
-		return exitFailed
+		return pipeline.ExitFailed
 	}
 
 	graph, err := checker.Analyze(analyzers, pkgs, nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gosree fix: analysis failed: %v\n", err)
-		return exitFailed
+		return pipeline.ExitFailed
 	}
 
 	editsByFile := map[string][]fileEdit{}
@@ -81,7 +93,7 @@ func runFix(args []string) int {
 	for _, act := range graph.Roots {
 		if act.Err != nil {
 			fmt.Fprintf(os.Stderr, "gosree fix: %s error: %v\n", act.Analyzer.Name, act.Err)
-			return exitFailed
+			return pipeline.ExitFailed
 		}
 		if act.Analyzer != stale.Analyzer {
 			continue
@@ -143,12 +155,12 @@ func runFix(args []string) int {
 		fi, err := os.Stat(name)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "gosree fix: cannot stat %s: %v\n", name, err)
-			return exitFailed
+			return pipeline.ExitFailed
 		}
 		orig, err := os.ReadFile(name)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "gosree fix: cannot read %s: %v\n", name, err)
-			return exitFailed
+			return pipeline.ExitFailed
 		}
 		buf := slices.Clone(orig)
 		prevStart := len(buf)
@@ -169,12 +181,12 @@ func runFix(args []string) int {
 		if applied > 0 && string(buf) != string(orig) {
 			if err := os.WriteFile(name, buf, fi.Mode().Perm()); err != nil {
 				fmt.Fprintf(os.Stderr, "gosree fix: cannot write %s: %v\n", name, err)
-				return exitFailed
+				return pipeline.ExitFailed
 			}
 			totalEdits += applied
 			modifiedFiles++
 		}
 	}
 	fmt.Fprintf(os.Stderr, "gosree fix: pruned %d stale directive edit(s) across %d file(s)\n", totalEdits, modifiedFiles)
-	return exitClean
+	return pipeline.ExitClean
 }
