@@ -43,7 +43,7 @@ var (
 	bufferMem sync.RWMutex
 )
 
-var initEngine = func() int {
+var cGosreeGussetInit = func() int {
 	return int(C.gosree_gusset_init())
 }
 
@@ -52,14 +52,14 @@ func classifyInitResult(rc int) error {
 	case rc == 0:
 		return nil
 	case rc < 0:
-		return fmt.Errorf("gusseterr: Rust engine initialization panicked (rc=%d)", rc)
+		return fmt.Errorf("gusseterr: engine initialization panicked (code %d)", rc)
 	default:
 		return fmt.Errorf("gusseterr: %d engine opcodes failed to register", rc)
 	}
 }
 
 func register() error {
-	return classifyInitResult(initEngine())
+	return classifyInitResult(cGosreeGussetInit())
 }
 
 // NativeActive reports whether the in-process Rust Gusset engine is linked.
@@ -261,14 +261,19 @@ func SelfTest(ctx context.Context) error {
 	return Check(ctx)
 }
 
+var drainGussetLogs = gusset.DrainLogs
+
 // DrainLogs drains Gusset's internal Rust log ring into w.
 func DrainLogs(w io.Writer) (int, error) {
 	buf := make([]byte, 64<<10)
 	total := 0
 	for {
-		n := gusset.DrainLogs(buf)
-		if n == 0 {
+		n := drainGussetLogs(buf)
+		if n <= 0 {
 			return total, nil
+		}
+		if n > len(buf) {
+			n = len(buf)
 		}
 		wrote, err := w.Write(buf[:n])
 		total += wrote

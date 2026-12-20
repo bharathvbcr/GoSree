@@ -8,15 +8,15 @@ import (
 )
 
 func TestRegisterClassifiesInitPanicDistinctFromOpcodeFailure(t *testing.T) {
-	orig := initEngine
-	t.Cleanup(func() { initEngine = orig })
+	orig := cGosreeGussetInit
+	t.Cleanup(func() { cGosreeGussetInit = orig })
 
-	initEngine = func() int { return 0 }
+	cGosreeGussetInit = func() int { return 0 }
 	if err := register(); err != nil {
 		t.Fatalf("register() with rc=0 returned unexpected error: %v", err)
 	}
 
-	initEngine = func() int { return -1 }
+	cGosreeGussetInit = func() int { return -1 }
 	panicErr := register()
 	if panicErr == nil {
 		t.Fatal("register() with rc=-1 returned nil, want initialization panic error")
@@ -28,7 +28,7 @@ func TestRegisterClassifiesInitPanicDistinctFromOpcodeFailure(t *testing.T) {
 		t.Fatalf("register() with rc=-1 misreported panic as opcode count: %q", panicErr.Error())
 	}
 
-	initEngine = func() int { return 2 }
+	cGosreeGussetInit = func() int { return 2 }
 	opcodeErr := register()
 	if opcodeErr == nil {
 		t.Fatal("register() with rc=2 returned nil, want failed opcode count error")
