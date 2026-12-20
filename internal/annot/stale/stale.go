@@ -14,6 +14,7 @@ import (
 	"github.com/bharathvbcr/gosree/passes/borrow"
 	"github.com/bharathvbcr/gosree/passes/errcheck"
 	"github.com/bharathvbcr/gosree/passes/ownership"
+	"github.com/bharathvbcr/gosree/passes/syncproto"
 	"github.com/bharathvbcr/gosree/passes/unsafeban"
 )
 
@@ -23,7 +24,7 @@ import (
 var Analyzer = &analysis.Analyzer{
 	Name:     "safestale",
 	Doc:      "report //gosree:unsafe escape hatches that mute no finding of any rule (" + annot.CategoryMalformed + ")",
-	Requires: []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, borrow.Analyzer, errcheck.Analyzer},
+	Requires: []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, borrow.Analyzer, errcheck.Analyzer, syncproto.Analyzer},
 	Run: func(pass *analysis.Pass) (any, error) {
 		ix := pass.ResultOf[annot.Analyzer].(*annot.Index)
 		ix.ReportStale(pass)

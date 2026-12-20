@@ -15,8 +15,8 @@ import (
 type fieldList struct {
 	fl   *ast.FieldList
 	role string // "receiver", "type parameter", "parameter" or "result"
-	// fn is the *ast.FuncDecl or *ast.FuncLit the list belongs to, or nil for an interface method or a
-	// function type, whose parameters no body uses.
+	// fn is the *ast.FuncDecl or *ast.FuncLit the list belongs to, the *ast.Field for an interface
+	// method, or nil for a standalone function type, whose parameters no body uses.
 	fn ast.Node
 }
 
@@ -47,6 +47,15 @@ func fieldListsOf(file *ast.File, dirs []*ast.Comment) map[*ast.Comment]*fieldLi
 		case *ast.FuncLit:
 			owned[n.Type] = n
 			addType(n.Type, n)
+		case *ast.InterfaceType:
+			if n.Methods != nil {
+				for _, m := range n.Methods.List {
+					if ft, ok := m.Type.(*ast.FuncType); ok && len(m.Names) == 1 {
+						owned[ft] = m
+						addType(ft, m)
+					}
+				}
+			}
 		case *ast.FuncType:
 			if _, ok := owned[n]; !ok {
 				addType(n, nil)
@@ -80,6 +89,7 @@ func (a *applier) applyInField(c *ast.Comment, lead, verb, args string, l *field
 		a.unknown(lead, verb)
 		return
 	}
+	ifaceField, isIfaceMethod := l.fn.(*ast.Field)
 	switch {
 	case l.role == "result":
 		a.malformed("%s%s on a result: only parameters and receivers can be %s", lead, verb, capNoun(verb))
@@ -90,6 +100,9 @@ func (a *applier) applyInField(c *ast.Comment, lead, verb, args string, l *field
 	case l.fn == nil:
 		a.malformed("%s%s on a parameter of an interface method or function type, which has no body to check; annotate the function that implements it", lead, verb)
 		return
+	case isIfaceMethod && verb != "iso":
+		a.malformed("%s%s on a parameter of an interface method or function type, which has no body to check; annotate the function that implements it", lead, verb)
+		return
 	}
 	f, why := a.fieldBefore(c, l.fl)
 	if f == nil {
@@ -97,6 +110,12 @@ func (a *applier) applyInField(c *ast.Comment, lead, verb, args string, l *field
 		return
 	}
 	if len(f.Names) == 0 {
+		if isIfaceMethod && args == "" {
+			if v := a.unnamedIfaceParamVar(ifaceField, l.fl, f); v != nil {
+				a.applyParamCaps(lead, verb, []*types.Var{v})
+				return
+			}
+		}
 		a.malformed("%s%s on an unnamed %s, which no code can use; name it", lead, verb, l.role)
 		return
 	}
@@ -127,6 +146,35 @@ func (a *applier) applyInField(c *ast.Comment, lead, verb, args string, l *field
 		vars = append(vars, v)
 	}
 	a.applyParamCaps(lead, verb, vars)
+}
+
+func (a *applier) unnamedIfaceParamVar(ifaceField *ast.Field, fl *ast.FieldList, target *ast.Field) *types.Var {
+	if ifaceField == nil || len(ifaceField.Names) != 1 {
+		return nil
+	}
+	fn, ok := a.pass.TypesInfo.Defs[ifaceField.Names[0]].(*types.Func)
+	if !ok || fn == nil {
+		return nil
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Params() == nil {
+		return nil
+	}
+	idx := 0
+	for _, f := range fl.List {
+		if f == target {
+			if idx < sig.Params().Len() {
+				return sig.Params().At(idx)
+			}
+			return nil
+		}
+		if len(f.Names) == 0 {
+			idx++
+		} else {
+			idx += len(f.Names)
+		}
+	}
+	return nil
 }
 
 // fieldBefore returns the field whose type c directly follows, or nil and where c is instead. A

@@ -88,13 +88,16 @@ func nearMissLine(line string) (string, bool) {
 	verb, d := closestVerb(word)
 	if gap {
 		r, _ := utf8.DecodeRuneInString(s[n:])
-		if d != 0 || (n < len(s) && !unicode.IsSpace(r)) {
+		if d != 0 || (n < len(s) && !unicode.IsSpace(r) && !(verb == "unsafe" && r == '(')) {
 			return "", false
 		}
 	} else if d > fuzz(verb) {
 		return "", false
 	}
 	if rest != "" {
+		if verb == "unsafe" && strings.HasPrefix(rest, "(") {
+			return lead + verb + rest, true
+		}
 		return lead + verb + " " + rest, true
 	}
 	return lead + verb, true

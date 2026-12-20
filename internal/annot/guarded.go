@@ -23,6 +23,7 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 	}
 	muName := parts[0]
 	var filter map[string]bool
+	var filterOrder []string
 	if len(parts) > 1 {
 		filter = make(map[string]bool, len(parts)-1)
 		for _, p := range parts[1:] {
@@ -30,7 +31,10 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 				malformed("//gosree:guarded_by needs one mutex name")
 				return
 			}
-			filter[p] = true
+			if !filter[p] {
+				filter[p] = true
+				filterOrder = append(filterOrder, p)
+			}
 		}
 	}
 	var guarded []*types.Var
@@ -42,6 +46,20 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 			malformed("//gosree:guarded_by must be on a struct field or a package variable")
 			return
 		}
+		if len(t.Names) == 0 {
+			malformed("//gosree:guarded_by cannot guard an embedded field")
+			return
+		}
+		declared := make(map[string]bool, len(t.Names))
+		for _, id := range t.Names {
+			declared[id.Name] = true
+		}
+		for _, name := range filterOrder {
+			if !declared[name] {
+				malformed("//gosree:guarded_by names %q, which is not a field declared on this line", name)
+				return
+			}
+		}
 		for _, id := range t.Names {
 			if filter != nil && !filter[id.Name] {
 				continue
@@ -51,7 +69,7 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 			}
 		}
 		if len(guarded) == 0 {
-			malformed("//gosree:guarded_by cannot guard an embedded field")
+			malformed("//gosree:guarded_by matches no declared field")
 			return
 		}
 		mu = structField(pass, st, muName)
@@ -65,13 +83,26 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 			malformed("//gosree:guarded_by must be on a struct field or a variable declaration")
 			return
 		}
+		declared := make(map[string]bool, len(names))
+		for _, id := range names {
+			declared[id.Name] = true
+		}
+		for _, name := range filterOrder {
+			if !declared[name] {
+				malformed("//gosree:guarded_by names %q, which is not a variable declared on this line", name)
+				return
+			}
+		}
 		for _, id := range names {
 			if filter != nil && !filter[id.Name] {
 				continue
 			}
+			if id.Name == "_" {
+				continue
+			}
 			v, ok := pass.TypesInfo.Defs[id].(*types.Var)
 			if !ok {
-				if _, blank := pass.TypesInfo.Defs[id]; !blank && id.Name != "_" {
+				if _, blank := pass.TypesInfo.Defs[id]; !blank {
 					malformed("//gosree:guarded_by on a := that redeclares %s; declare guarded variables on their own line", id.Name)
 					return
 				}
@@ -80,6 +111,7 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 			guarded = append(guarded, v)
 		}
 		if len(guarded) == 0 {
+			malformed("//gosree:guarded_by matches no declared variable")
 			return
 		}
 		if scope := guarded[0].Parent(); scope == pass.Pkg.Scope() {
@@ -130,9 +162,37 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 	}
 }
 
-// applyHolds records `//gosree:holds mu` on a function: mu resolves to a field of the receiver's struct
-// first, then to a package variable. The ownership pass checks that every call site holds it.
-func applyHolds(pass *analysis.Pass, ix *Index, target ast.Node, args string, malformed func(string, ...any)) {
+// applyHolds records `//gosree:holds mu` on a function or interface method: for a function, mu
+// resolves to a field of the receiver's struct first, then to a package variable. For an interface
+// method, mu is recorded as a required mutex name (validated if it names a package variable). The
+// ownership pass checks that every call site holds it.
+func applyHolds(pass *analysis.Pass, ix *Index, target ast.Node, args string, ifaceOf map[*ast.Field]*ast.InterfaceType, malformed func(string, ...any)) {
+	if f, ok := target.(*ast.Field); ok && ifaceOf[f] != nil {
+		if _, isFunc := f.Type.(*ast.FuncType); isFunc && len(f.Names) == 1 {
+			if !isIdent(args) {
+				malformed("//gosree:holds needs one mutex name")
+				return
+			}
+			fn, ok := pass.TypesInfo.Defs[f.Names[0]].(*types.Func)
+			if !ok {
+				return
+			}
+			if v, ok := pass.Pkg.Scope().Lookup(args).(*types.Var); ok {
+				if why := notValueMutex(v.Type()); why != "" {
+					malformed("//gosree:holds names %s, which %s", args, why)
+					return
+				}
+			}
+			for _, held := range ix.IfaceHolds[fn] {
+				if held == args {
+					malformed("//gosree:holds %s repeats an earlier //gosree:holds on %s", args, fn.Name())
+					return
+				}
+			}
+			ix.IfaceHolds[fn] = append(ix.IfaceHolds[fn], args)
+			return
+		}
+	}
 	fd, ok := target.(*ast.FuncDecl)
 	if !ok {
 		malformed("//gosree:holds must be in a function's doc comment")
