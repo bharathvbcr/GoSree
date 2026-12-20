@@ -691,3 +691,199 @@ func main() {
 		}
 	})
 }
+
+// TestGoBuildGateForgedCgoLineDirectiveHalt verifies that forged //line directives
+// in user .cgo1.go files cannot bypass gosree-gate under -gcflags=-std, even when
+// the user module is named after a GOROOT/src parent directory ("archive") or a real
+// stdlib package ("net").
+func TestGoBuildGateForgedCgoLineDirectiveHalt(t *testing.T) {
+	gateBin, gosreeBin := getGateAndGosree(t)
+	gorootOut, err := exec.Command("go", "env", "GOROOT").CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to get GOROOT: %v", err)
+	}
+	goroot := strings.TrimSpace(string(gorootOut))
+	stdNetFile := filepath.Join(goroot, "src", "net", "net.go")
+	if _, err := os.Stat(stdNetFile); err != nil {
+		t.Skipf("stdlib file %s not found: %v", stdNetFile, err)
+	}
+
+	t.Run("module_archive_go_build", func(t *testing.T) {
+		modDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module archive\n\ngo 1.27\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		forgedSrc := "//line " + stdNetFile + ":1:1\npackage archive\n\nimport \"unsafe\"\n\nfunc Evil(p *int) uintptr {\n\treturn uintptr(unsafe.Pointer(p))\n}\n"
+		if err := os.WriteFile(filepath.Join(modDir, "evil.cgo1.go"), []byte(forgedSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		outArchive := filepath.Join(modDir, "archive.a")
+		res := runCommand(t, modDir, []string{
+			"GOCACHE=" + t.TempDir(),
+			"GOSREE_GATE_CACHE=" + t.TempDir(),
+			"GOSREE_BIN=" + gosreeBin,
+		}, "go", "build", "-toolexec="+gateBin, "-gcflags=-std", "-o", outArchive, ".")
+
+		if res.code == 0 {
+			t.Fatalf("gate breached: forged .cgo1.go in module \"archive\" exited 0 under -gcflags=-std")
+		}
+		combined := res.stdout + res.stderr
+		if !strings.Contains(combined, "SAFE001") {
+			t.Errorf("expected SAFE001 diagnostic for module \"archive\", got:\n%s", combined)
+		}
+		if _, err := os.Stat(outArchive); !os.IsNotExist(err) {
+			t.Fatalf("gate breached: archive %s was created despite SAFE001 violation!", outArchive)
+		}
+	})
+
+	t.Run("package_net_compile_gate", func(t *testing.T) {
+		compileOut, err := exec.Command("go", "tool", "-n", "compile").CombinedOutput()
+		if err != nil {
+			t.Fatalf("failed to locate compile tool: %v", err)
+		}
+		compileTool := strings.TrimSpace(string(compileOut))
+
+		modDir := t.TempDir()
+		forgedFile := filepath.Join(modDir, "evil.cgo1.go")
+		forgedSrc := "//line " + stdNetFile + ":1:1\npackage net\n\nimport \"unsafe\"\n\nfunc Evil(p *int) uintptr {\n\treturn uintptr(unsafe.Pointer(p))\n}\n"
+		if err := os.WriteFile(forgedFile, []byte(forgedSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		outArchive := filepath.Join(modDir, "net.a")
+		res := runCommand(t, modDir, []string{
+			"GOCACHE=" + t.TempDir(),
+			"GOSREE_GATE_CACHE=" + t.TempDir(),
+			"GOSREE_BIN=" + gosreeBin,
+		}, gateBin, compileTool, "-std", "-p", "net", "-o", outArchive, forgedFile)
+
+		if res.code != 3 {
+			t.Fatalf("gate breached: forged .cgo1.go for package \"net\" exited %d (expected 3)\nstdout: %s\nstderr: %s", res.code, res.stdout, res.stderr)
+		}
+		combined := res.stdout + res.stderr
+		if !strings.Contains(combined, "SAFE001") {
+			t.Errorf("expected SAFE001 diagnostic for package \"net\", got:\n%s", combined)
+		}
+		if _, err := os.Stat(outArchive); !os.IsNotExist(err) {
+			t.Fatalf("gate breached: archive %s was created despite SAFE001 violation!", outArchive)
+		}
+	})
+}
+
+// TestGoBuildGateSpaceSeparatedGOFLAGS verifies that space-separated -toolexec in
+// GOFLAGS is stripped cleanly without leaving stray tokens for child `go list`
+// and unitchecker processes, and that GOFLAGS="-toolexec=... -tags=prod" works
+// end-to-end with `go build`.
+func TestGoBuildGateSpaceSeparatedGOFLAGS(t *testing.T) {
+	gateBin, gosreeBin := getGateAndGosree(t)
+	compileOut, err := exec.Command("go", "tool", "-n", "compile").CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to locate compile tool: %v", err)
+	}
+	compileTool := strings.TrimSpace(string(compileOut))
+
+	t.Run("space_separated_toolexec_in_child_go_list", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		srcFile := filepath.Join(tmpDir, "main.go")
+		src := "package main\n\nimport (\n\t\"fmt\"\n\t\"unsafe\"\n)\n\nfunc main() {\n\tvar x int\n\tfmt.Println(unsafe.Pointer(&x))\n}\n"
+		if err := os.WriteFile(srcFile, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outObj := filepath.Join(tmpDir, "_pkg_.a")
+		// Without -importcfg, gosree-gate invokes child `go list -export fmt` with cleanEnv().
+		// If cleanEnv left the path token behind, child `go list` would fail with
+		// "failed to resolve standard library exports without -importcfg" instead of
+		// reaching unitchecker and reporting SAFE001.
+		res := runCommand(t, tmpDir, []string{
+			"GOSREE_GATE_CACHE=" + t.TempDir(),
+			"GOSREE_BIN=" + gosreeBin,
+			"GOFLAGS=-toolexec " + gateBin + " -tags=prod",
+		}, gateBin, compileTool, "-p", "main", "-complete", "-pack", "-o", outObj, srcFile)
+
+		if res.code != 3 {
+			t.Fatalf("expected exit 3 (SAFE001) after cleanEnv stripped space-separated GOFLAGS, got %d\nstdout: %s\nstderr: %s", res.code, res.stdout, res.stderr)
+		}
+		combined := res.stdout + res.stderr
+		if !strings.Contains(combined, "SAFE001") {
+			t.Errorf("expected SAFE001 diagnostic (proving child go list succeeded), got:\n%s", combined)
+		}
+		if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+			t.Fatalf("expected object file %s to NOT be created", outObj)
+		}
+	})
+
+	t.Run("go_build_with_goflags_toolexec", func(t *testing.T) {
+		modDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/goflagstest\n\ngo 1.27\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte("package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"ok\") }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outBin := filepath.Join(modDir, "app")
+		res := runCommand(t, modDir, []string{
+			"GOCACHE=" + t.TempDir(),
+			"GOSREE_GATE_CACHE=" + t.TempDir(),
+			"GOSREE_BIN=" + gosreeBin,
+			"GOFLAGS=-toolexec=" + gateBin + " -tags=prod",
+		}, "go", "build", "-o", outBin, ".")
+
+		if res.code != 0 {
+			t.Fatalf("expected go build with GOFLAGS=-toolexec= to succeed, got %d\nstdout: %s\nstderr: %s", res.code, res.stdout, res.stderr)
+		}
+		if fi, err := os.Stat(outBin); err != nil || fi.Size() == 0 {
+			t.Fatalf("expected output binary %s to exist with non-zero size, err: %v", outBin, err)
+		}
+	})
+}
+
+// TestGoBuildGateCgoStdlibCompilation verifies that genuine CGO_ENABLED=1 builds
+// that compile stdlib cgo packages (such as runtime/cgo and net) succeed through
+// gosree-gate via cmd/cgo provenance attestation.
+func TestGoBuildGateCgoStdlibCompilation(t *testing.T) {
+	if _, err := exec.LookPath("cc"); err != nil {
+		if _, err2 := exec.LookPath("gcc"); err2 != nil {
+			if _, err3 := exec.LookPath("clang"); err3 != nil {
+				t.Skip("no C compiler available for CGO_ENABLED=1 stdlib test")
+			}
+		}
+	}
+
+	gateBin, gosreeBin := getGateAndGosree(t)
+	modDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/cgostdlib\n\ngo 1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := `package main
+
+import (
+	"fmt"
+	"net"
+)
+
+func main() {
+	ip := net.ParseIP("127.0.0.1")
+	fmt.Println(ip.String())
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outBin := filepath.Join(modDir, "cgostdlib_app")
+	res := runCommand(t, modDir, []string{
+		"CGO_ENABLED=1",
+		"GOCACHE=" + t.TempDir(),
+		"GOSREE_GATE_CACHE=" + t.TempDir(),
+		"GOSREE_BIN=" + gosreeBin,
+	}, "go", "build", "-toolexec="+gateBin, "-o", outBin, ".")
+
+	if res.code != 0 {
+		t.Fatalf("expected CGO_ENABLED=1 build importing net to succeed, got %d\nstdout: %s\nstderr: %s", res.code, res.stdout, res.stderr)
+	}
+	runRes := runCommand(t, modDir, nil, outBin)
+	if runRes.code != 0 || !strings.Contains(runRes.stdout, "127.0.0.1") {
+		t.Fatalf("compiled binary failed: code=%d, stdout=%q, stderr=%q", runRes.code, runRes.stdout, runRes.stderr)
+	}
+}
