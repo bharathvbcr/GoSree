@@ -1,3 +1,5 @@
+//go:build unix && cgo
+
 package gusseterr_test
 
 import (
