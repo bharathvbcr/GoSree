@@ -28,6 +28,6 @@ func main() {
 	var s Sink = worker{wg: &wg}
 	j := &Job{}
 	s.Take(j)
-	j.ID = 1 // MISS(SAFE003): j moved into Take's iso parameter, whose goroutine writes it
+	j.ID = 1 // HIT(SAFE003): j moved into Take's iso parameter, whose goroutine writes it
 	wg.Wait()
 }
