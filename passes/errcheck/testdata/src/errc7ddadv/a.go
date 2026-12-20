@@ -706,7 +706,7 @@ func c14DeferTwice(w io.WriteCloser) {
 func b01BoundWrite(w io.WriteCloser) {
 	wr := w.Write
 	_, _ = wr(nil)
-	w.Close() // MISS (pre-existing): a bound method value is not a write of w
+	w.Close() // want "ERR005"
 }
 
 func b01BoundClose(w io.WriteCloser) {

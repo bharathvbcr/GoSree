@@ -35,6 +35,8 @@ var funcOverrides = []FuncOverride{
 		"returns the data it read in a slice it allocates; the reader is read, so it is written"},
 	{"encoding/json.Marshal", []bool{true}, []bool{true}, true,
 		"returns a copy of its encoder's buffer; the value may run MarshalJSON, so it stays leaked and written"},
+	{"os/exec.Command", []bool{false, false}, []bool{false, false}, true,
+		"allocates and returns a fresh *exec.Cmd; its arguments are strings"},
 }
 
 // FuncOverrides returns the function override table, sorted by name.

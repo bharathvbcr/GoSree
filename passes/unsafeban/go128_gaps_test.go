@@ -29,15 +29,15 @@ var myVar int
 //cgo:func fooLib myFunc // want "SAFE001"
 func myFunc() {}
 
-//gosree:unsafe intentional cgo dynload for testing
+//gosree:unsafe(SAFE001) intentional cgo dynload for testing
 //cgo:dynload libbar.so
 var barLib any
 
-//gosree:unsafe intentional cgo var for testing
+//gosree:unsafe(SAFE001) intentional cgo var for testing
 //cgo:var barLib barVar
 var barVar int
 
-//gosree:unsafe intentional cgo func for testing
+//gosree:unsafe(SAFE001) intentional cgo func for testing
 //cgo:func barLib barFunc
 func barFunc() {}
 `,
@@ -103,7 +103,7 @@ func allowedHandle(h cgo.Handle) {
 	_ = h
 }
 
-//gosree:unsafe vetted dynamic library binding
+//gosree:unsafe(SAFE001) vetted dynamic library binding
 func mutedOpenAndLibrary() *cgo.Library {
 	lib, _ := cgo.Open("libfoo.so")
 	return lib

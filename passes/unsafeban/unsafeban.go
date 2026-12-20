@@ -40,7 +40,7 @@ var cgoMembers = map[string]bool{
 func run(pass *analysis.Pass) (any, error) {
 	ix := pass.ResultOf[annot.Analyzer].(*annot.Index)
 	report := func(n ast.Node, msg string) {
-		if ix.Mute(n.Pos()) {
+		if ix.Mute(n.Pos(), Category) {
 			return
 		}
 		pass.Report(analysis.Diagnostic{Pos: n.Pos(), End: n.End(), Category: Category, Message: Category + ": " + msg})
@@ -48,7 +48,7 @@ func run(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		for _, imp := range file.Imports {
 			if path, err := strconv.Unquote(imp.Path.Value); err == nil && path == "C" {
-				report(imp, `cgo (import "C") bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>`)
+				report(imp, `cgo (import "C") bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>`)
 			}
 		}
 		for _, cg := range file.Comments {
@@ -58,11 +58,11 @@ func run(pass *analysis.Pass) (any, error) {
 				} else if strings.HasPrefix(c.Text, "//go:noescape") {
 					report(c, "//go:noescape disables escape analysis and bypasses Go's memory safety")
 				} else if strings.HasPrefix(c.Text, "//cgo:dynload") {
-					report(c, "//cgo:dynload dynamically loads native C libraries and bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>")
+					report(c, "//cgo:dynload dynamically loads native C libraries and bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 				} else if strings.HasPrefix(c.Text, "//cgo:var") {
-					report(c, "//cgo:var binds native C variables and bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>")
+					report(c, "//cgo:var binds native C variables and bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 				} else if strings.HasPrefix(c.Text, "//cgo:func") {
-					report(c, "//cgo:func binds native C functions and bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>")
+					report(c, "//cgo:func binds native C functions and bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 				}
 			}
 		}
@@ -93,9 +93,9 @@ func run(pass *analysis.Pass) (any, error) {
 				// Matching the identifier, not a selector, also catches a dot import of unsafe or reflect,
 				// as well as cross-package aliases/wrappers exposing unsafe.Pointer without importing "unsafe".
 				if obj, ok := pass.TypesInfo.Uses[n]; ok && obj.Pkg() != nil && obj.Pkg().Path() == "unsafe" && unsafeMembers[obj.Name()] {
-					report(n, "unsafe."+obj.Name()+" bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>")
+					report(n, "unsafe."+obj.Name()+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 				} else if ok && obj.Pkg() != nil && obj.Pkg().Path() == "runtime/cgo" && cgoMembers[obj.Name()] {
-					report(n, "runtime/cgo."+obj.Name()+" bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>")
+					report(n, "runtime/cgo."+obj.Name()+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 				} else if msg := unsafeExposure(pass, pass.TypesInfo.Uses[n]); msg != "" {
 					report(n, msg)
 				} else if !handledIdent[n] {
@@ -185,16 +185,16 @@ func unsafeExposure(pass *analysis.Pass, obj types.Object) string {
 	switch x := obj.(type) {
 	case *types.TypeName:
 		if isDirectUnsafePointer(x.Type()) {
-			return x.Pkg().Name() + "." + x.Name() + " exposes unsafe.Pointer and bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>"
+			return x.Pkg().Name() + "." + x.Name() + " exposes unsafe.Pointer and bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>"
 		}
 	case *types.Func:
 		sig := x.Signature()
 		if tupleHasDirectUnsafePointer(sig.Params()) || tupleHasDirectUnsafePointer(sig.Results()) {
-			return x.Pkg().Name() + "." + x.Name() + " passes or returns unsafe.Pointer and bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>"
+			return x.Pkg().Name() + "." + x.Name() + " passes or returns unsafe.Pointer and bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>"
 		}
 	case *types.Var:
 		if isDirectUnsafePointer(x.Type()) {
-			return x.Pkg().Name() + "." + x.Name() + " exposes unsafe.Pointer and bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>"
+			return x.Pkg().Name() + "." + x.Name() + " exposes unsafe.Pointer and bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>"
 		}
 	}
 	return ""
