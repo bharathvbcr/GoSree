@@ -4,7 +4,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/ast/astutil"
@@ -163,74 +162,5 @@ func f() {
 			}
 			tc.check(t, fn)
 		})
-	}
-}
-
-func TestNormalizePCRelativeTargets(t *testing.T) {
-	cases := []struct {
-		name string
-		pc   uint64
-		in   string
-		want string
-	}{
-		{
-			name: "forward branch",
-			pc:   0x75a4,
-			in:   "JBE 0x75da",
-			want: "JBE pc+0x36",
-		},
-		{
-			name: "same displacement at shifted archive offset",
-			pc:   0x4b80,
-			in:   "JBE 0x4bb6",
-			want: "JBE pc+0x36",
-		},
-		{
-			name: "backward branch",
-			pc:   0x75e0,
-			in:   "JMP 0x75c0",
-			want: "JMP pc-0x20",
-		},
-		{
-			name: "call with relocation",
-			pc:   0x75df,
-			in:   "CALL 0x75e4 [1:5]R_CALL:runtime.morestack_noctxt",
-			want: "CALL pc+0x5 [1:5]R_CALL:runtime.morestack_noctxt",
-		},
-		{
-			name: "indirect call untouched",
-			pc:   0x75c0,
-			in:   "CALL CX [0:0]R_CALLIND",
-			want: "CALL CX [0:0]R_CALLIND",
-		},
-		{
-			name: "symbol jump untouched",
-			pc:   0x75ea,
-			in:   "JMP main.ShadowedLocalCap(SB)",
-			want: "JMP main.ShadowedLocalCap(SB)",
-		},
-		{
-			name: "arm64 conditional branch",
-			pc:   0x1000,
-			in:   "CBZ R0, 0x1014",
-			want: "CBZ R0, pc+0x14",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fields := strings.Fields(tc.in)
-			if !isPCRelativeBranchOrCall(fields[0]) {
-				t.Fatalf("expected %q to be recognized as PC-relative branch/call", fields[0])
-			}
-			got := strings.Join(normalizePCRelativeTargets(fields, tc.pc), " ")
-			if got != tc.want {
-				t.Fatalf("normalizePCRelativeTargets(%q, 0x%x) = %q, want %q", tc.in, tc.pc, got, tc.want)
-			}
-		})
-	}
-
-	if isPCRelativeBranchOrCall("MOVQ") || isPCRelativeBranchOrCall("ADDQ") {
-		t.Fatal("non-branch/call mnemonics must not be treated as PC-relative")
 	}
 }

@@ -5,6 +5,8 @@ import (
 	"go/types"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // Guarded local variables. A local annotated //gosree:guarded_by lives in a cell: an Alloc in the
@@ -52,7 +54,7 @@ func (st *state) guardedCells(fns []*ssa.Function) map[ssa.Value]localGuard {
 		return true
 	}
 	for _, fn := range fns {
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			// A source variable's Alloc carries its declaration position and name.
 			if a, ok := ins.(*ssa.Alloc); ok {
 				if v := byPos[a.Pos()]; v != nil && a.Comment == v.Name() {
@@ -68,7 +70,7 @@ func (st *state) guardedCells(fns []*ssa.Function) map[ssa.Value]localGuard {
 	for changed := true; changed; {
 		changed = false
 		for _, fn := range fns {
-			forEachInstr(fn, func(ins ssa.Instruction) {
+			ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 				mc, ok := ins.(*ssa.MakeClosure)
 				if !ok {
 					return

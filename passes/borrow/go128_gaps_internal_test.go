@@ -6,6 +6,7 @@ import (
 	"go/types"
 	"testing"
 
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
 )
@@ -82,10 +83,10 @@ func TestIsDerivedFromAndGlobalRootSSAEdges(t *testing.T) {
 	if !isDerivedFrom(mc, g) {
 		t.Fatal("expected isDerivedFrom(*ssa.MultiConvert, root) to be true")
 	}
-	if got, ok := globalRoot(s2a); !ok || got != g {
-		t.Fatalf("globalRoot(*ssa.SliceToArrayPointer): got (%v, %v), want (%v, true)", got, ok, g)
+	if got, ok, _ := ssautil.GlobalRoot(s2a, 0); !ok || got != g {
+		t.Fatalf("ssautil.GlobalRoot(*ssa.SliceToArrayPointer): got (%v, %v), want (%v, true)", got, ok, g)
 	}
-	if got, ok := globalRoot(mc); !ok || got != g {
-		t.Fatalf("globalRoot(*ssa.MultiConvert): got (%v, %v), want (%v, true)", got, ok, g)
+	if got, ok, _ := ssautil.GlobalRoot(mc, 0); !ok || got != g {
+		t.Fatalf("ssautil.GlobalRoot(*ssa.MultiConvert): got (%v, %v), want (%v, true)", got, ok, g)
 	}
 }

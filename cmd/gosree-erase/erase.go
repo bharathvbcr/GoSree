@@ -275,21 +275,11 @@ func (e *eraser) visit(c *astutil.Cursor) {
 		c.Replace(e.guardHeader(repl))
 
 	case *ast.ExprStmt:
-		e.eraseStatement(c, n.Pos(), unparen(n.X))
+		e.eraseStatement(c, n.Pos(), ast.Unparen(n.X))
 	case *ast.DeferStmt:
 		e.eraseStatement(c, n.Pos(), n.Call)
 	case *ast.GoStmt:
 		e.eraseStatement(c, n.Pos(), n.Call)
-	}
-}
-
-func unparen(x ast.Expr) ast.Expr {
-	for {
-		p, ok := x.(*ast.ParenExpr)
-		if !ok {
-			return x
-		}
-		x = p.X
 	}
 }
 
@@ -388,7 +378,7 @@ func (e *eraser) replacement(h helper, sensitive bool) (ast.Expr, error) {
 		if len(h.targs) == 0 {
 			return h.arg, nil
 		}
-		if u, ok := unparen(h.arg).(*ast.UnaryExpr); ok && u.Op == token.AND {
+		if u, ok := ast.Unparen(h.arg).(*ast.UnaryExpr); ok && u.Op == token.AND {
 			return h.arg, nil // &x has exactly the type *typeof(x), which the call requires to be *T
 		}
 		return conversion(&ast.StarExpr{X: h.targs[0]}, h.arg), nil

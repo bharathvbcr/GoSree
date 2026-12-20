@@ -2,6 +2,7 @@ package gates_test
 
 import (
 	"encoding/json"
+	"go/build"
 	"io"
 	"os"
 	"os/exec"
@@ -489,6 +490,9 @@ func Exploit() {
 
 	// Attack: -gcflags="-std" mixed-file symlink evasion attempt for executable binary (SAFE003)
 	t.Run("evasion_gcflags_std_symlink_race_witness_binary_halt", func(t *testing.T) {
+		if !build.Default.CgoEnabled {
+			t.Skip("go build -race requires cgo (CGO_ENABLED=1)")
+		}
 		gorootOut, err := exec.Command("go", "env", "GOROOT").CombinedOutput()
 		if err != nil {
 			t.Fatalf("failed to get GOROOT: %v", err)
