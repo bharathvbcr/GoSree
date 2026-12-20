@@ -12,6 +12,7 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // The alias analysis is per-function Steensgaard unification: every pointer-bearing SSA value has a
@@ -100,6 +101,10 @@ type graph struct {
 	idx        map[ssa.Instruction]int
 	regions    map[*node]map[*node]bool
 	regionVals map[*node][]ssa.Value
+	classVals  map[*node][]ssa.Value
+	reach      *cfgReach
+	regStack   []*node
+	astIdx     *funcASTIndex
 	// cutCalls are the calls whose callees could not all be found while they pass an argument one
 	// of them could publish (applyCallContract). checkTransfers reports them (TransferCut).
 	cutCalls []ssa.Instruction
@@ -146,13 +151,43 @@ func (st *state) buildGraph(fn *ssa.Function) *graph {
 	return g
 }
 
+func (g *graph) ensureReach() *cfgReach {
+	if g == nil || g.fn == nil {
+		return nil
+	}
+	if g.reach == nil {
+		g.reach = buildCFGReach(g.fn)
+	}
+	return g.reach
+}
+
+func (g *graph) ensureClassVals() map[*node][]ssa.Value {
+	if g.classVals != nil {
+		return g.classVals
+	}
+	cv := make(map[*node][]ssa.Value, len(g.nodes)/2+1)
+	for v, n := range g.nodes {
+		if n == nil {
+			continue
+		}
+		switch v.(type) {
+		case *ssa.Global, *ssa.Const, *ssa.Function:
+			continue
+		}
+		r := n.find()
+		cv[r] = append(cv[r], v)
+	}
+	g.classVals = cv
+	return cv
+}
+
 func (g *graph) idxOf(ins ssa.Instruction) int {
 	if g != nil {
 		if i, ok := g.idx[ins]; ok {
 			return i
 		}
 	}
-	return indexIn(ins)
+	return ssautil.IndexIn(ins)
 }
 
 func (g *graph) dominates(a, b ssa.Instruction) bool {
@@ -939,7 +974,7 @@ func cellOfFreeVar(fv *ssa.FreeVar) *ssa.Alloc {
 		}
 		idx := slices.Index(fn.FreeVars, fv)
 		var bound ssa.Value
-		forEachInstr(fn.Parent(), func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn.Parent(), func(ins ssa.Instruction) {
 			if mc, ok := ins.(*ssa.MakeClosure); ok && mc.Fn == ssa.Value(fn) && idx >= 0 && idx < len(mc.Bindings) {
 				bound = mc.Bindings[idx]
 			}
@@ -1847,17 +1882,44 @@ func calleeName(fn *ssa.Function) string {
 // joins a stored pointer with the cell it is stored into, region would count a struct or variadic
 // slice holding a pointer to p as part of p, and writing that container is not writing p.
 func (g *graph) pointsTo(n *node) []*node {
-	var out []*node
-	seen := map[*node]bool{}
-	for c := n.find(); c != nil && !seen[c]; {
-		seen[c] = true
-		out = append(out, c)
+	return g.appendPointsTo(nil, n)
+}
+
+func (g *graph) appendPointsTo(dst []*node, n *node) []*node {
+	start := len(dst)
+	var seen map[*node]bool
+	for c := n.find(); c != nil; {
+		if seen != nil {
+			if seen[c] {
+				break
+			}
+			seen[c] = true
+		} else {
+			dup := false
+			for i := start; i < len(dst); i++ {
+				if dst[i] == c {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				break
+			}
+			if len(dst)-start >= 8 {
+				seen = make(map[*node]bool, 16)
+				for i := start; i < len(dst); i++ {
+					seen[dst[i]] = true
+				}
+				seen[c] = true
+			}
+		}
+		dst = append(dst, c)
 		if c.pointee == nil {
 			break
 		}
 		c = c.pointee.find()
 	}
-	return out
+	return dst
 }
 
 // region returns every class reachable from n through pointees, plus every class that can reach one
@@ -1871,7 +1933,7 @@ func (g *graph) region(n *node) map[*node]bool {
 	}
 	g.buildRev()
 	out := map[*node]bool{}
-	stack := g.pointsTo(n)
+	stack := g.appendPointsTo(g.regStack[:0], n)
 	for len(stack) > 0 {
 		c := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -1881,6 +1943,7 @@ func (g *graph) region(n *node) map[*node]bool {
 		out[c] = true
 		stack = append(stack, g.rev[c]...)
 	}
+	g.regStack = stack[:0]
 	if g.regions != nil {
 		g.regions[n] = out
 	}
@@ -2033,7 +2096,7 @@ func (st *state) checkInterfaceConformance(fn *ssa.Function) {
 	if st == nil || st.pass == nil || st.ssa == nil || st.ssa.Pkg == nil || st.ssa.Pkg.Prog == nil {
 		return
 	}
-	forEachInstr(fn, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		mi, ok := ins.(*ssa.MakeInterface)
 		if !ok || mi.X == nil {
 			return

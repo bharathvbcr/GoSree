@@ -13,6 +13,7 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // SAFE009: memory annotated //gosree:guarded_by is read or written only while its mutex is held, a
@@ -436,7 +437,7 @@ func (st *state) hasInterfaceHoldsInvoke(fns []*ssa.Function) bool {
 		if found {
 			return true
 		}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			if found {
 				return
 			}
@@ -459,7 +460,7 @@ func (st *state) hasLockOps(fns []*ssa.Function) bool {
 	}
 	found := false
 	for _, fn := range fns {
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			if found {
 				return
 			}
@@ -656,7 +657,7 @@ func (st *state) releaseSummaries(fns []*ssa.Function) map[*ssa.Function][]relea
 			continue // a //gosree:holds function must not release (SAFE007 checks it)
 		}
 		callerSeen := map[*ssa.Function]bool{}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			c, ok := ins.(ssa.CallInstruction)
 			if !ok {
 				return
@@ -991,7 +992,7 @@ func (st *state) acquireSummaries(gs *guardState, fns []*ssa.Function) map[*ssa.
 			directSeed[fn] = true
 		}
 		callerSeen := map[*ssa.Function]bool{}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			c, ok := ins.(ssa.CallInstruction)
 			if !ok {
 				return
@@ -1086,14 +1087,14 @@ func (st *state) acquiresOf(gs *guardState, fn *ssa.Function) []acquire {
 	entry := st.holdsEntry(fn)
 	before := st.flow(gs, fn, entry.clone())
 	var defers []*ssa.Defer
-	forEachInstr(fn, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		if d, ok := ins.(*ssa.Defer); ok {
 			defers = append(defers, d)
 		}
 	})
 	var held lockset
 	returns := 0
-	forEachInstr(fn, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		ret, ok := ins.(*ssa.Return)
 		if !ok {
 			return
@@ -1547,7 +1548,7 @@ func rootHere(here *ssa.Function, p guardPath, entered map[*ssa.Function][]*ssa.
 		j := slices.Index(from.FreeVars, root)
 		made := false
 		if parent := from.Parent(); parent != nil && j >= 0 {
-			forEachInstr(parent, func(ins ssa.Instruction) {
+			ssautil.ForEachInstr(parent, func(ins ssa.Instruction) {
 				if mc, ok := ins.(*ssa.MakeClosure); ok && mc.Fn == ssa.Value(from) && j < len(mc.Bindings) {
 					made = true
 					bring(mc.Bindings[j], p.steps)
@@ -1658,7 +1659,7 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 		return before[ins][s.muPath] >= need
 	}
 	holdsOwn := st.holdsPaths(fn, firstParam(fn))
-	forEachInstr(fn, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		if _, ok := before[ins]; !ok {
 			return // unreachable
 		}
