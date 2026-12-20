@@ -245,6 +245,7 @@ var anyTargetCallers = map[string]struct {
 	"hasLockOps":                   {1, "decides only whether the package takes any lock that could be credited; what a function not in sight takes is never credited"},
 	"releaseSummaries":             {1, "a summary holds the releases in sight: a release by any function the call may run is one. What else the call may run is, in a summary, as a call nothing is known about"},
 	"acquireSummaries":             {1, "decides only whether the function is worth evaluating; the evaluation goes through callStep, which reads whether the list is all"},
+	"concurrentGlobals":            {1, "the closures a value started or called from concurrent code may be are followed into what they read; a function not in sight is not, a tracked gap (TestHookReachedThroughAnUnresolvedValueIsAKnownMiss). Counting every package variable as concurrent instead flags hooks that are only called synchronously (TestHookCalledOnlySynchronouslyBesideAnUnresolvedCallIsClean)"},
 	"checkGuardedFunc":             {1, "reports a //gosree:holds helper for an unlock by any function in sight; one that is not in sight cannot be shown to unlock"},
 }
 

@@ -474,20 +474,34 @@ func (st *state) checkInitClosures(fns []*ssa.Function) {
 		if !ok || g.Pkg != st.ssa.Pkg {
 			return
 		}
-		if cands := closureCandidates(val); len(cands) > 0 {
-			for _, mc := range cands {
-				if len(mc.Bindings) > 0 {
-					stores = append(stores, initClosureStore{ins: ins, g: g, val: mc})
+		addValue := func(v ssa.Value) {
+			if _, isSig := v.Type().Underlying().(*types.Signature); isSig {
+				if _, isFn := v.(*ssa.Function); !isFn {
+					if _, isConst := v.(*ssa.Const); !isConst {
+						stores = append(stores, initClosureStore{ins: ins, g: g, val: v})
+					}
 				}
 			}
+		}
+		targets, rest := callTargets(val)
+		inSight := false
+		for _, t := range targets {
+			if t.mc == nil {
+				continue
+			}
+			inSight = true
+			if len(t.mc.Bindings) > 0 {
+				stores = append(stores, initClosureStore{ins: ins, g: g, val: t.mc})
+			}
+		}
+		if !inSight {
+			addValue(val)
 			return
 		}
-		if _, isSig := val.Type().Underlying().(*types.Signature); isSig {
-			if _, isFn := val.(*ssa.Function); !isFn {
-				if _, isConst := val.(*ssa.Const); !isConst {
-					stores = append(stores, initClosureStore{ins: ins, g: g, val: val})
-				}
-			}
+		// What else the stored value may be is checked as a value, as one with no closure in
+		// sight is.
+		for _, r := range rest {
+			addValue(r)
 		}
 	}
 	for _, fn := range initFns {
