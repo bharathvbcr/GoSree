@@ -115,6 +115,10 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if hasV2 {
 		flags |= 1 << 3
 	}
+	hasGlobalResult := len(f.GlobalResult) > 0
+	if hasGlobalResult {
+		flags |= 1 << 4
+	}
 	buf := make([]byte, 0, 20+len(f.Links)*8+len(f.Acquires)*12)
 	buf = append(buf, flags)
 	buf = appendBoolBits(buf, f.Leaks)
@@ -122,7 +126,6 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	buf = appendBoolBits(buf, f.Spawns)
 	buf = appendBoolBits(buf, f.FreshResult)
 	buf = appendBoolBits(buf, f.Writes)
-	buf = appendBoolBits(buf, f.GlobalResult)
 	buf = binary.AppendUvarint(buf, uint64(len(f.Links)))
 	for _, l := range f.Links {
 		buf = binary.AppendVarint(buf, int64(l.A))
@@ -144,6 +147,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = appendBoolBits(buf, f.Releases)
 		buf = appendBoolBits(buf, f.Crosses)
 	}
+	if hasGlobalResult {
+		buf = appendBoolBits(buf, f.GlobalResult)
+	}
 	return buf, nil
 }
 
@@ -157,6 +163,7 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	f.Unknown = (flags & (1 << 1)) != 0
 	f.ReleasesGlobal = (flags & (1 << 2)) != 0
 	hasV2 := (flags & (1 << 3)) != 0
+	hasGlobalResult := (flags & (1 << 4)) != 0
 	rest := data[1:]
 	var err error
 	if f.Leaks, rest, err = readBoolBits(rest); err != nil {
@@ -172,9 +179,6 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		return err
 	}
 	if f.Writes, rest, err = readBoolBits(rest); err != nil {
-		return err
-	}
-	if f.GlobalResult, rest, err = readBoolBits(rest); err != nil {
 		return err
 	}
 	// Every link takes at least four bytes and every acquire four, so a count larger than the
@@ -252,6 +256,13 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		f.ReflectsStruct = nil
 		f.Releases = nil
 		f.Crosses = nil
+	}
+	if hasGlobalResult {
+		if f.GlobalResult, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+	} else {
+		f.GlobalResult = nil
 	}
 	return nil
 }
