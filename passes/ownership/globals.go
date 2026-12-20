@@ -656,7 +656,7 @@ func (st *state) onceInitOwners(fns []*ssa.Function, initOnly map[*ssa.Function]
 	onceCandidate := map[*ssa.Function]*ssa.Global{}
 	var opBuf [8]*ssa.Value
 	for _, fn := range scanFns {
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			var static *ssa.Function
 			var onceArgFn *ssa.Function
 			switch c := ins.(type) {
