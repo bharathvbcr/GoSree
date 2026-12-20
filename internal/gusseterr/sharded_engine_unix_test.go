@@ -120,7 +120,7 @@ func TestPerShardPanicRetirementAndRecovery(t *testing.T) {
 	opensBefore := Opens()
 
 	// Record handles of all other shards before poisoning shard 0.
-	otherHandles := make([]*gusset.Handle, len(shards))
+	otherHandles := make([]*managedHandle, len(shards))
 	for i := 1; i < len(shards); i++ {
 		otherHandles[i] = shards[i].handle.Load()
 		if otherHandles[i] == nil {

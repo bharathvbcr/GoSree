@@ -30,15 +30,54 @@ const (
 	maxShards                  = 16
 )
 
-// handleShard owns one Gusset handle and its per-shard buffer-lifetime lock.
-// Padding isolates adjacent shards onto separate CPU cache lines so concurrent
-// readers on different shards do not contend on a shared lock cache line.
-type handleShard struct {
-	mu        sync.Mutex
-	handle    atomic.Pointer[gusset.Handle]
-	poolSize  int
+type engineBuffer interface {
+	Bytes() []byte
+	Free() error
+}
+
+type engineHandle interface {
+	Call(ctx context.Context, payload []byte) ([]byte, error)
+	NewBuffer(size int) (engineBuffer, error)
+	CallBuffer(ctx context.Context, in engineBuffer) (engineBuffer, error)
+	Close() error
+}
+
+type gussetHandleAdapter struct {
+	*gusset.Handle
+}
+
+func (a gussetHandleAdapter) NewBuffer(size int) (engineBuffer, error) {
+	b, err := a.Handle.NewBuffer(size)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func (a gussetHandleAdapter) CallBuffer(ctx context.Context, in engineBuffer) (engineBuffer, error) {
+	b, err := a.Handle.CallBuffer(ctx, in.(*gusset.Buffer))
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+type managedHandle struct {
+	engineHandle
+	// bufferMem orders reads/writes of Rust-owned Buffer slices against Handle.Close.
 	bufferMem sync.RWMutex
-	_         [64]byte
+	// Padding isolates per-handle locks onto separate CPU cache lines across shards.
+	_ [64]byte
+}
+
+// handleShard owns one Gusset handle slot. Padding isolates adjacent shards
+// onto separate CPU cache lines so concurrent readers on different shards do
+// not false-share the atomic handle pointer or mutex.
+type handleShard struct {
+	mu       sync.Mutex
+	handle   atomic.Pointer[managedHandle]
+	poolSize int
+	_        [64]byte
 }
 
 var (
@@ -51,11 +90,30 @@ var (
 	closed      atomic.Bool
 	opens       atomic.Int64
 	crossings   atomic.Int64
+
+	openHandle     = defaultOpenHandle
+	shutdownGusset = gusset.Shutdown
 )
 
+var cGosreeGussetInit = func() int {
+	return int(C.gosree_gusset_init())
+}
+
+func defaultOpenHandle(poolSize int) (engineHandle, error) {
+	h, err := gusset.Open(gusset.WithPoolSize(poolSize))
+	if err != nil {
+		return nil, err
+	}
+	return gussetHandleAdapter{h}, nil
+}
+
 func register() error {
-	if n := C.gosree_gusset_init(); n != 0 {
-		return fmt.Errorf("gusseterr: %d engine opcodes failed to register", int(n))
+	n := cGosreeGussetInit()
+	if n < 0 {
+		return fmt.Errorf("gusseterr: engine initialization panicked (code %d)", n)
+	}
+	if n != 0 {
+		return fmt.Errorf("gusseterr: %d engine opcodes failed to register", n)
 	}
 	return nil
 }
@@ -103,13 +161,14 @@ func ensureShards() ([]handleShard, error) {
 			ps++
 		}
 		shards[i].poolSize = ps
-		h, err := gusset.Open(gusset.WithPoolSize(ps))
+		raw, err := openHandle(ps)
 		if err != nil {
 			for j := range i {
 				_ = shards[j].close()
 			}
 			return nil, err
 		}
+		h := &managedHandle{engineHandle: raw}
 		opens.Add(1)
 		shards[i].handle.Store(h)
 	}
@@ -117,7 +176,7 @@ func ensureShards() ([]handleShard, error) {
 	return shards, nil
 }
 
-func (s *handleShard) getHandle() (*gusset.Handle, error) {
+func (s *handleShard) getHandle() (*managedHandle, error) {
 	if h := s.handle.Load(); h != nil {
 		return h, nil
 	}
@@ -129,16 +188,17 @@ func (s *handleShard) getHandle() (*gusset.Handle, error) {
 	if h := s.handle.Load(); h != nil {
 		return h, nil
 	}
-	h, err := gusset.Open(gusset.WithPoolSize(s.poolSize))
+	raw, err := openHandle(s.poolSize)
 	if err != nil {
 		return nil, err
 	}
+	h := &managedHandle{engineHandle: raw}
 	opens.Add(1)
 	s.handle.Store(h)
 	return h, nil
 }
 
-func pickShard() (*handleShard, *gusset.Handle, error) {
+func pickShard() (*handleShard, *managedHandle, error) {
 	shards, err := ensureShards()
 	if err != nil {
 		return nil, nil, err
@@ -152,15 +212,15 @@ func pickShard() (*handleShard, *gusset.Handle, error) {
 	return s, h, nil
 }
 
-func (s *handleShard) retire(h *gusset.Handle) {
+func (s *handleShard) retire(h *managedHandle) {
 	if s.handle.CompareAndSwap(h, nil) {
-		go func() { _ = s.closeHandle(h) }()
+		go func() { _ = closeHandle(h) }()
 	}
 }
 
-func (s *handleShard) closeHandle(h *gusset.Handle) error {
-	s.bufferMem.Lock()
-	defer s.bufferMem.Unlock()
+func closeHandle(h *managedHandle) error {
+	h.bufferMem.Lock()
+	defer h.bufferMem.Unlock()
 	return h.Close()
 }
 
@@ -171,20 +231,20 @@ func (s *handleShard) close() error {
 	if h == nil {
 		return nil
 	}
-	return s.closeHandle(h)
+	return closeHandle(h)
 }
 
 func poisoned(err error) bool {
 	return errors.Is(err, gusset.ErrPanic) || errors.Is(err, gusset.ErrPoisoned)
 }
 
-func (s *handleShard) withBuffer(b *gusset.Buffer, fn func([]byte) bool) bool {
-	s.bufferMem.RLock()
-	defer s.bufferMem.RUnlock()
+func withBuffer(h *managedHandle, b engineBuffer, fn func([]byte) bool) bool {
+	h.bufferMem.RLock()
+	defer h.bufferMem.RUnlock()
 	return fn(b.Bytes())
 }
 
-func roundTrip(ctx context.Context, s *handleShard, h *gusset.Handle, frame []byte) ([]byte, error) {
+func roundTrip(ctx context.Context, h *managedHandle, frame []byte) ([]byte, error) {
 	if len(frame) <= maxInlineFrame {
 		return h.Call(ctx, frame)
 	}
@@ -193,7 +253,7 @@ func roundTrip(ctx context.Context, s *handleShard, h *gusset.Handle, frame []by
 		return nil, err
 	}
 	defer in.Free()
-	if !s.withBuffer(in, func(dst []byte) bool {
+	if !withBuffer(h, in, func(dst []byte) bool {
 		if len(dst) != len(frame) {
 			return false
 		}
@@ -208,7 +268,7 @@ func roundTrip(ctx context.Context, s *handleShard, h *gusset.Handle, frame []by
 	}
 	defer out.Free()
 	var result []byte
-	if !s.withBuffer(out, func(src []byte) bool {
+	if !withBuffer(h, out, func(src []byte) bool {
 		if src == nil {
 			return false
 		}
@@ -220,7 +280,7 @@ func roundTrip(ctx context.Context, s *handleShard, h *gusset.Handle, frame []by
 	return result, nil
 }
 
-func roundTripPackage(ctx context.Context, s *handleShard, h *gusset.Handle, funcs []FuncIR, size int) (PackageResult, error) {
+func roundTripPackage(ctx context.Context, h *managedHandle, funcs []FuncIR, size int) (PackageResult, error) {
 	in, err := h.NewBuffer(size)
 	if err != nil {
 		return PackageResult{}, err
@@ -228,7 +288,7 @@ func roundTripPackage(ctx context.Context, s *handleShard, h *gusset.Handle, fun
 	defer in.Free()
 
 	var encErr error
-	if !s.withBuffer(in, func(dst []byte) bool {
+	if !withBuffer(h, in, func(dst []byte) bool {
 		if len(dst) != size {
 			return false
 		}
@@ -253,7 +313,7 @@ func roundTripPackage(ctx context.Context, s *handleShard, h *gusset.Handle, fun
 
 	var res PackageResult
 	var decErr error
-	if !s.withBuffer(out, func(src []byte) bool {
+	if !withBuffer(h, out, func(src []byte) bool {
 		if src == nil {
 			return false
 		}
@@ -280,7 +340,7 @@ func SolveFrame(ctx context.Context, frame []byte) ([]byte, error) {
 			return nil, err
 		}
 		crossings.Add(1)
-		out, err := roundTrip(sctx, s, h, frame)
+		out, err := roundTrip(sctx, h, frame)
 		if err == nil {
 			return out, nil
 		}
@@ -333,7 +393,7 @@ func Solve(ctx context.Context, funcs []FuncIR) (PackageResult, error) {
 			return PackageResult{}, err
 		}
 		crossings.Add(1)
-		res, err := roundTripPackage(sctx, s, h, funcs, size)
+		res, err := roundTripPackage(sctx, h, funcs, size)
 		if err == nil {
 			return res, nil
 		}
@@ -411,14 +471,19 @@ func SelfTest(ctx context.Context) error {
 	return Check(ctx)
 }
 
+var drainGussetLogs = gusset.DrainLogs
+
 // DrainLogs drains Gusset's internal Rust log ring into w.
 func DrainLogs(w io.Writer) (int, error) {
 	buf := make([]byte, 64<<10)
 	total := 0
 	for {
-		n := gusset.DrainLogs(buf)
-		if n == 0 {
+		n := drainGussetLogs(buf)
+		if n <= 0 {
 			return total, nil
+		}
+		if n > len(buf) {
+			n = len(buf)
 		}
 		wrote, err := w.Write(buf[:n])
 		total += wrote
@@ -457,9 +522,7 @@ func Shutdown(drain time.Duration) error {
 	engineMu.Lock()
 	closed.Store(true)
 	engineMu.Unlock()
-	if err := gusset.Shutdown(drain); err != nil {
-		shardTable.Store(nil)
-		return err
-	}
-	return Close()
+	shutdownErr := shutdownGusset(drain)
+	closeErr := Close()
+	return errors.Join(shutdownErr, closeErr)
 }
