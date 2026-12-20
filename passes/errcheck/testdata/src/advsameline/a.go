@@ -46,7 +46,7 @@ func chainDefer(w io.WriteCloser) {
 
 func closureClose(w io.WriteCloser) {
 	_, _ = w.Write(nil)
-	defer func() { w.Close() }()
+	defer func() { w.Close() }() // want "ERR005"
 }
 
 func blankedPair() {

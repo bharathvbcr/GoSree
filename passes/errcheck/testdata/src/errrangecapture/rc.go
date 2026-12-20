@@ -32,7 +32,7 @@ func writtenInBody(w io.WriteCloser) {
 // resolved at the enclosing function's exits, add the want here.
 func writtenAfterLoop(w io.WriteCloser) {
 	for range seq(2) {
-		defer w.Close()
+		defer w.Close() // want "ERR005"
 	}
 	_, _ = w.Write(nil)
 }
