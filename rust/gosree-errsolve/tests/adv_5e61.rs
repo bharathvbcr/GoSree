@@ -15,11 +15,13 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         LIVE.fetch_add(l.size(), Ordering::Relaxed);
         TOTAL.fetch_add(l.size(), Ordering::Relaxed);
-        System.alloc(l)
+        // SAFETY: `l` satisfies the `GlobalAlloc::alloc` precondition forwarded from our caller.
+        unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         LIVE.fetch_sub(l.size(), Ordering::Relaxed);
-        System.dealloc(p, l)
+        // SAFETY: `p` and `l` satisfy the `GlobalAlloc::dealloc` preconditions forwarded from our caller.
+        unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         if new >= l.size() {
@@ -28,7 +30,8 @@ unsafe impl GlobalAlloc for Counting {
         } else {
             LIVE.fetch_sub(l.size() - new, Ordering::Relaxed);
         }
-        System.realloc(p, l, new)
+        // SAFETY: `p`, `l`, and `new` satisfy the `GlobalAlloc::realloc` preconditions forwarded from our caller.
+        unsafe { System.realloc(p, l, new) }
     }
 }
 
