@@ -92,7 +92,7 @@ func hideInAny(ok bool) any {
 
 func interprocAnyLaunder(ok bool) error {
 	a := hideInAny(ok)
-	err, _ := a.(error) // MISS(ERR004): hideInAny erases *MyErr to `any` across a function boundary before `.(error)`
+	err, _ := a.(error) // HIT(ERR004): interprocedural any-boxed concrete error summary propagates *MyErr nilness
 	return err
 }
 

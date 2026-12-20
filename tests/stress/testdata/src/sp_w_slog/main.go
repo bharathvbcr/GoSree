@@ -18,8 +18,8 @@ type countHandler struct {
 }
 
 func (h *countHandler) Handle(ctx context.Context, r slog.Record) error {
-	h.n++ // MISS(SAFE008): Handle runs on both logging goroutines at once
-	return h.Handler.Handle(ctx, r)
+	h.n++ // HIT(SAFE008): Handle runs on both logging goroutines at once
+	return h.Handler.Handle(ctx, r) // FP(SAFE008): the inner handler is a *slog.TextHandler, safe for concurrent use by slog's contract; with no slog.Handler override the interface call is assumed to write its receiver
 }
 
 func main() {

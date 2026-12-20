@@ -385,3 +385,19 @@ func TestPhase1WorkUnitCountsStateCells(t *testing.T) {
 		}
 	}
 }
+
+// TestDecodeResultRejectsNegativeAndOverLimitFuncCounts ensures high-bit uint32 function counts
+// (which sign-extend to negative int values on 32-bit targets) and counts over MaxFuncs are
+// rejected before allocating the summary slice.
+func TestDecodeResultRejectsNegativeAndOverLimitFuncCounts(t *testing.T) {
+	for _, nFuncs := range []uint32{0xffff_ffff, 0x8000_0000, MaxFuncs + 1} {
+		frame := make([]byte, 0, 12)
+		frame = append(frame, respMagic[:]...)
+		frame = binary.LittleEndian.AppendUint32(frame, nFuncs)
+		frame = binary.LittleEndian.AppendUint32(frame, 0)
+		_, err := DecodeResult(frame)
+		if err == nil || !strings.Contains(err.Error(), "invalid GSR1 func summary section") {
+			t.Fatalf("DecodeResult(nFuncs=0x%x): err = %v, want invalid GSR1 func summary section", nFuncs, err)
+		}
+	}
+}
