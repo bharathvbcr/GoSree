@@ -159,3 +159,98 @@ jobs:
                         if !(allowedAx.contains ax) then
                           throwError s!"TCB declaration {cname} depends on non-standard axiom {ax}"
           EOF
+
+  verify-musl:
+    name: Alpine musl (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+    steps:
+      - name: Checkout GoSree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned Gusset sibling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: 0ab48cae95fe126b94cc02189b88f47f36da19f1
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Install Alpine build tools and pinned Rust toolchain
+        run: |
+          set -eu
+          apk add --no-cache bash build-base musl-dev binutils git
+          apk info -v | sort
+          RUSTUP_VERSION=1.29.2
+          RUSTUP_INIT_SHA256_X86_64_MUSL=2ba97d668c06dc4b1884f2a3fa6f4cf14b9bd0c1db379af7e4f87a705ff19edd
+          RUSTUP_INIT_SHA256_AARCH64_MUSL=7fdbb23acf6495efee2e371580c52b365917551b4835090a225c44ac30915235
+          case "$(uname -m)" in
+            x86_64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            aarch64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/aarch64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_AARCH64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            *)
+              echo "::error::unsupported musl architecture: $(uname -m)"
+              exit 1
+              ;;
+          esac
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Link Gusset where rust/gusset-engine resolves ../../../gusset
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/third_party/gusset"
+          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
+          test -f "$src/go.mod"
+          test -f "$src/crates/gusset/Cargo.toml"
+          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+            ln -s "$src" "$dest"
+          fi
+          test -f "$dest/go.mod"
+
+      # The Go half of gusset comes from the go.mod pin and the Rust half from the
+      # sibling checkout above; they must be the same commit. This parses a
+      # pseudo-version (v0.0.0-<date>-<12-hex>) and must change if a tag is pinned.
+      - name: Gusset go.mod pin matches the Rust checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(go list -m -f '{{.Version}}' github.com/bharathvbcr/gusset)"
+          pinned="${version##*-}"
+          checkout="$(git -C third_party/gusset rev-parse --short=12 HEAD)"
+          echo "go.mod pins gusset $version; Rust checkout is $checkout"
+          [[ "$pinned" =~ ^[0-9a-f]{12}$ ]] || { echo "gusset pin $version is not a pseudo-version"; exit 1; }
+          test "$pinned" = "$checkout"
+
+      - name: Rust solver test, release archive, and staging
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path rust/Cargo.toml --locked --workspace
+          cargo build --manifest-path rust/Cargo.toml --locked --release
+          test -f rust/target/release/libgusset.a
+          bash scripts/stage-gusset.sh
+          test -f rust/target/gusset/libgusset.a
+
+      - name: Go vet and full test suite
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -timeout 30m -count=1 ./...
