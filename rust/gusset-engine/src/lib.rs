@@ -6,6 +6,14 @@
 //! the intentional panic self-test opcode (`OPCODE_SELF_TEST_PANIC`) so Go can
 //! prove the `catch_unwind` panic firewall against this archive.
 
+// Gusset R2: Enforce panic = "unwind" at compile time inside the umbrella crate.
+// Cargo omits profile-level panic overrides (e.g. CARGO_PROFILE_RELEASE_PANIC=abort)
+// from CARGO_CFG_PANIC in build.rs, and GoSree may pin an older Gusset commit.
+#[cfg(not(panic = "unwind"))]
+compile_error!(
+    "gosree-gusset-engine requires panic = 'unwind'; building without stack unwinding disables the Gusset panic firewall (R2)."
+);
+
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::OnceLock;
 
@@ -54,24 +62,28 @@ pub unsafe extern "C" fn gosree_gusset_init() -> i32 {
     run_init_guarded(|| {
         #[cfg(test)]
         fault::trip();
-        *INIT_STATUS.get_or_init(|| {
-            set_engine_handler(
-                |ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
-                    ctx.check()
-                        .map_err(|reason| format!("cancelled: {reason:?}"))?;
-                    gosree_errsolve::solve_frame(input, || ctx.check().is_ok())
-                        .map_err(|err| err.wire_message())
-                },
-            );
+        init_engines()
+    })
+}
 
-            let results = [register_engine(
-                OPCODE_SELF_TEST_PANIC,
-                |_: &JobContext, _: &[u8]| -> Result<Vec<u8>, String> {
-                    panic!("gosree gusset self-test panic");
-                },
-            )];
-            results.iter().filter(|r| r.is_err()).count() as i32
-        })
+fn init_engines() -> i32 {
+    *INIT_STATUS.get_or_init(|| {
+        set_engine_handler(
+            |ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
+                ctx.check()
+                    .map_err(|reason| format!("cancelled: {reason:?}"))?;
+                gosree_errsolve::solve_frame(input, || ctx.check().is_ok())
+                    .map_err(|err| err.wire_message())
+            },
+        );
+
+        let results = [register_engine(
+            OPCODE_SELF_TEST_PANIC,
+            |_: &JobContext, _: &[u8]| -> Result<Vec<u8>, String> {
+                panic!("gosree gusset self-test panic");
+            },
+        )];
+        results.iter().filter(|r| r.is_err()).count() as i32
     })
 }
 
@@ -127,7 +139,10 @@ mod tests {
 
     #[test]
     fn init_is_idempotent_and_succeeds() {
+        // SAFETY: `gosree_gusset_init` takes no pointers and initializes process-global
+        // handlers via `OnceLock`, so calling it directly in a unit test is sound.
         let rc1 = unsafe { gosree_gusset_init() };
+        // SAFETY: `gosree_gusset_init` is idempotent and returns the cached `OnceLock` status.
         let rc2 = unsafe { gosree_gusset_init() };
         assert_eq!(rc1, 0);
         assert_eq!(rc2, 0);
@@ -136,6 +151,7 @@ mod tests {
     #[test]
     fn init_catches_panic_and_returns_minus_one() {
         fault::arm(fault::Kind::Message);
+        // SAFETY: `gosree_gusset_init` takes no pointers and guards unwinding via `catch_unwind`.
         let rc = unsafe { gosree_gusset_init() };
         assert_eq!(rc, -1);
     }
@@ -143,8 +159,27 @@ mod tests {
     #[test]
     fn init_catches_panicking_destructor_payload_and_returns_minus_one() {
         fault::arm(fault::Kind::PanickingDrop);
+        // SAFETY: `gosree_gusset_init` takes no pointers and disposes panicking payloads safely.
         let rc = unsafe { gosree_gusset_init() };
         assert_eq!(rc, -1);
+    }
+
+    #[test]
+    #[should_panic(expected = "attempt to add with overflow")]
+    fn integer_overflow_panics_in_release_profile() {
+        let max = std::hint::black_box(u64::MAX);
+        let one = std::hint::black_box(1u64);
+        let _ = std::hint::black_box(max + one);
+    }
+
+    #[test]
+    fn run_init_guarded_returns_minus_one_on_panic() {
+        assert_eq!(run_init_guarded(|| 0), 0);
+        assert_eq!(run_init_guarded(|| 2), 2);
+        assert_eq!(
+            run_init_guarded(|| -> i32 { panic!("simulated gosree_gusset_init panic") }),
+            -1
+        );
     }
 
     #[test]

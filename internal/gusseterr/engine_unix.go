@@ -43,6 +43,10 @@ var (
 	bufferMem sync.RWMutex
 )
 
+var cGosreeGussetInit = func() int {
+	return int(C.gosree_gusset_init())
+}
+
 func registerError(rc int) error {
 	switch {
 	case rc == 0:
@@ -57,7 +61,7 @@ func registerError(rc int) error {
 }
 
 func register() error {
-	return registerError(int(C.gosree_gusset_init()))
+	return registerError(cGosreeGussetInit())
 }
 
 // NativeActive reports whether the in-process Rust Gusset engine is linked.
@@ -259,14 +263,19 @@ func SelfTest(ctx context.Context) error {
 	return Check(ctx)
 }
 
+var drainGussetLogs = gusset.DrainLogs
+
 // DrainLogs drains Gusset's internal Rust log ring into w.
 func DrainLogs(w io.Writer) (int, error) {
 	buf := make([]byte, 64<<10)
 	total := 0
 	for {
-		n := gusset.DrainLogs(buf)
-		if n == 0 {
+		n := drainGussetLogs(buf)
+		if n <= 0 {
 			return total, nil
+		}
+		if n > len(buf) {
+			n = len(buf)
 		}
 		wrote, err := w.Write(buf[:n])
 		total += wrote
