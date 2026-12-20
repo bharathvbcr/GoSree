@@ -59,11 +59,14 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 	if len(frame) > MaxFrameBytes {
 		return nil, limitErr("frame_bytes")
 	}
-	if len(frame) < 8 {
+	if len(frame) < 4 {
 		return nil, errors.New("truncated GSE2 frame")
 	}
 	if !bytes.Equal(frame[:4], reqMagic[:]) {
 		return nil, errors.New("invalid GSE2 frame magic")
+	}
+	if len(frame) < 8 {
+		return nil, errors.New("truncated GSE2 frame")
 	}
 	pos := 4
 	readU8 := func() (uint8, error) {
@@ -471,7 +474,7 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 						return nil, err
 					}
 					if tid >= numTuples {
-						return nil, fmt.Errorf("tuple index %d out of bounds", tid)
+						return nil, fmt.Errorf("tuple index %d out of bounds (len %d)", tid, numTuples)
 					}
 					es, err := readU32()
 					if err != nil {

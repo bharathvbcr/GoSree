@@ -6,6 +6,14 @@
 //! the intentional panic self-test opcode (`OPCODE_SELF_TEST_PANIC`) so Go can
 //! prove the `catch_unwind` panic firewall against this archive.
 
+// Gusset R2: Enforce panic = "unwind" at compile time inside the umbrella crate.
+// Cargo omits profile-level panic overrides (e.g. CARGO_PROFILE_RELEASE_PANIC=abort)
+// from CARGO_CFG_PANIC in build.rs, and GoSree may pin an older Gusset commit.
+#[cfg(not(panic = "unwind"))]
+compile_error!(
+    "gosree-gusset-engine requires panic = 'unwind'; building without stack unwinding disables the Gusset panic firewall (R2)."
+);
+
 use std::sync::OnceLock;
 
 use gusset_core::{register_engine, set_engine_handler, Counting, JobContext};
@@ -26,8 +34,8 @@ static INIT_STATUS: OnceLock<i32> = OnceLock::new();
 /// (opcode 0) and registers `OPCODE_SELF_TEST_PANIC`.
 ///
 /// Idempotent: safe if invoked more than once in the same process.
-/// Returns `0` when all opcodes registered cleanly, or the count of failed
-/// registrations otherwise.
+/// Returns `0` when all opcodes registered cleanly, the positive count of
+/// failed registrations otherwise, or `-1` if initialization panicked.
 ///
 /// # Safety
 ///
@@ -35,6 +43,14 @@ static INIT_STATUS: OnceLock<i32> = OnceLock::new();
 /// `gusset.Open` submission.
 #[no_mangle]
 pub unsafe extern "C" fn gosree_gusset_init() -> i32 {
+    catch_init_panic(init_engines)
+}
+
+fn catch_init_panic<F: FnOnce() -> i32>(f: F) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(-1)
+}
+
+fn init_engines() -> i32 {
     *INIT_STATUS.get_or_init(|| {
         set_engine_handler(
             |ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
@@ -61,10 +77,31 @@ mod tests {
 
     #[test]
     fn init_is_idempotent_and_succeeds() {
+        // SAFETY: `gosree_gusset_init` takes no pointers and initializes process-global
+        // handlers via `OnceLock`, so calling it directly in a unit test is sound.
         let rc1 = unsafe { gosree_gusset_init() };
+        // SAFETY: `gosree_gusset_init` is idempotent and returns the cached `OnceLock` status.
         let rc2 = unsafe { gosree_gusset_init() };
         assert_eq!(rc1, 0);
         assert_eq!(rc2, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "attempt to add with overflow")]
+    fn integer_overflow_panics_in_release_profile() {
+        let max = std::hint::black_box(u64::MAX);
+        let one = std::hint::black_box(1u64);
+        let _ = std::hint::black_box(max + one);
+    }
+
+    #[test]
+    fn catch_init_panic_returns_minus_one_on_panic() {
+        assert_eq!(catch_init_panic(|| 0), 0);
+        assert_eq!(catch_init_panic(|| 2), 2);
+        assert_eq!(
+            catch_init_panic(|| -> i32 { panic!("simulated gosree_gusset_init panic") }),
+            -1
+        );
     }
 
     #[test]

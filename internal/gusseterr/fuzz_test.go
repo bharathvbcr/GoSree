@@ -4,15 +4,51 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"math/rand/v2"
 	"testing"
 
 	"github.com/bharathvbcr/gosree/internal/gusseterr"
 )
 
+var errSentinels = []struct {
+	name string
+	err  error
+}{
+	{"ErrWorkBudgetExceeded", gusseterr.ErrWorkBudgetExceeded},
+	{"ErrDecodedBytesExceeded", gusseterr.ErrDecodedBytesExceeded},
+	{"ErrCallgraphBudgetExceeded", gusseterr.ErrCallgraphBudgetExceeded},
+	{"ErrIterationBudgetExceeded", gusseterr.ErrIterationBudgetExceeded},
+	{"ErrResponseTooLarge", gusseterr.ErrResponseTooLarge},
+	{"ErrLimitExceeded", gusseterr.ErrLimitExceeded},
+}
+
+func assertErrorParity(t *testing.T, label string, gotErr, oracleErr error) {
+	t.Helper()
+	if (gotErr == nil) != (oracleErr == nil) {
+		t.Fatalf("%s: engines disagree on validity: engine err = %v, oracle err = %v", label, gotErr, oracleErr)
+	}
+	if gotErr == nil {
+		return
+	}
+	for _, s := range errSentinels {
+		gotIs := errors.Is(gotErr, s.err)
+		oracleIs := errors.Is(oracleErr, s.err)
+		if gotIs != oracleIs {
+			t.Fatalf("%s: sentinel %s parity mismatch (engine=%v, oracle=%v): engine err = %v, oracle err = %v",
+				label, s.name, gotIs, oracleIs, gotErr, oracleErr)
+		}
+	}
+	if gotErr.Error() != oracleErr.Error() {
+		t.Fatalf("%s: engines disagree on error text: engine=%q, oracle=%q", label, gotErr.Error(), oracleErr.Error())
+	}
+}
+
 // FuzzDecoders feeds arbitrary bytes to every decoder and engine. The property is that nothing
-// panics or aborts: an invalid frame is an error, and when both engines accept a frame they
-// return identical bytes. A Rust panic would retire the shared handle, which Opens() shows.
+// panics or aborts: an invalid frame is an error matching identical sentinels across engines,
+// and when both engines accept a frame they return identical bytes. A Rust panic would retire
+// the shared handle, which Opens() shows.
 func FuzzDecoders(f *testing.F) {
 	ctx := context.Background()
 	f.Add([]byte(nil))
@@ -37,6 +73,8 @@ func FuzzDecoders(f *testing.F) {
 		twoBranchTuplePackage(true),
 		buildRandomPackage(rand.New(rand.NewPCG(1, 2)), 4, 6),
 		buildRandomPackage(rand.New(rand.NewPCG(3, 4)), 8, 10),
+		// >4096 bytes to exercise the Gusset CallBuffer zero-copy path.
+		buildRandomPackage(rand.New(rand.NewPCG(5, 6)), 40, 14),
 	} {
 		req, err := gusseterr.EncodePackage(pkg)
 		if err != nil {
@@ -64,13 +102,356 @@ func FuzzDecoders(f *testing.F) {
 		if gusseterr.Opens() != opens {
 			t.Fatalf("shared handle was retired (engine panic?) on frame %x", data)
 		}
-		if (err == nil) != (oracleErr == nil) {
-			t.Fatalf("engines disagree on validity of %x: engine err = %v, oracle err = %v", data, err, oracleErr)
-		}
+		assertErrorParity(t, fmt.Sprintf("frame %x", data), err, oracleErr)
 		if err == nil && !bytes.Equal(got, want) {
 			t.Fatalf("engines disagree on %x", data)
 		}
 	})
+}
+
+type irReader struct {
+	data []byte
+	pos  int
+}
+
+func (r *irReader) u8() uint8 {
+	if r.pos >= len(r.data) {
+		return 0
+	}
+	b := r.data[r.pos]
+	r.pos++
+	return b
+}
+
+func (r *irReader) u32() uint32 {
+	return uint32(r.u8()) | uint32(r.u8())<<8 | uint32(r.u8())<<16 | uint32(r.u8())<<24
+}
+
+func (r *irReader) intN(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	return int(r.u8()) % n
+}
+
+// buildStructuredPackageFromBytes deterministically turns arbitrary fuzzer bytes into a
+// well-formed []gusseterr.FuncIR exercising structured CFGs, SSA phis, call-graph SCCs,
+// all 11 OpIR kinds, and both <=4096-byte inline and >4096-byte CallBuffer frames.
+func buildStructuredPackageFromBytes(data []byte) []gusseterr.FuncIR {
+	r := &irReader{data: data}
+	header := r.u8()
+	// High bit selects a large package shape (>= 28 functions, >= 10 blocks) so the encoded
+	// GSE1 frame crosses the 4096-byte maxInlineFrame threshold into h.CallBuffer.
+	largeMode := header&0x80 != 0
+	nFuncs := 1 + int(header&0x3f)
+	if largeMode && nFuncs < 32 {
+		nFuncs = 32 + (nFuncs % 24)
+	}
+	sccMode := r.u8() % 4 // 0: mixed, 1: ring SCC, 2: pairwise SCCs, 3: self+chain SCCs
+
+	funcs := make([]gusseterr.FuncIR, nFuncs)
+	for fi := range nFuncs {
+		flags := r.u8() & (gusseterr.FuncReturnsError | gusseterr.FuncReturnsConcreteErrPtr | gusseterr.FuncExternalMayNil)
+		nSlots := 2 + r.intN(10)
+		if largeMode && nSlots < 6 {
+			nSlots = 6 + (nSlots % 6)
+		}
+		slotFlags := make([]uint8, nSlots)
+		for s := range nSlots {
+			slotFlags[s] = r.u8() & (gusseterr.SlotIsError | gusseterr.SlotInitMayNilParam | gusseterr.SlotInitWritable)
+		}
+
+		nTuples := 1 + r.intN(4)
+		tuples := make([]gusseterr.TupleMeta, nTuples)
+		for ti := range nTuples {
+			tf := r.u8() & (gusseterr.TupleErrBlanked | gusseterr.TupleIORead)
+			es := uint32(r.intN(nSlots))
+			if tf&gusseterr.TupleErrBlanked != 0 {
+				es = gusseterr.NoneU32
+			}
+			tuples[ti] = gusseterr.TupleMeta{
+				ErrSlot:    es,
+				CallSiteID: uint32(1000*(fi+1) + ti),
+				Flags:      tf,
+			}
+		}
+
+		nb := 1 + r.intN(12)
+		if largeMode && nb < 10 {
+			nb = 10 + (nb % 6)
+		}
+		// Allow occasional bodyless external functions in non-large mode.
+		if !largeMode && r.u8()%11 == 0 {
+			nb = 0
+		}
+
+		blocks := make([]gusseterr.BlockIR, nb)
+		siteSeq := uint32(10_000 * (fi + 1))
+
+		for bi := range nb {
+			var phis []gusseterr.PhiIR
+			if bi > 0 {
+				nPhis := r.intN(3)
+				for range nPhis {
+					arity := 1 + r.intN(3)
+					incoming := make([]gusseterr.PhiEdge, arity)
+					for k := range arity {
+						var pred uint32
+						if k == 0 {
+							pred = uint32(r.intN(bi))
+						} else {
+							pred = uint32(r.intN(nb))
+						}
+						incoming[k] = gusseterr.PhiEdge{
+							PredBB:  pred,
+							SrcSlot: uint32(r.intN(nSlots)),
+						}
+					}
+					phis = append(phis, gusseterr.PhiIR{
+						DstSlot:  uint32(r.intN(nSlots)),
+						Incoming: incoming,
+					})
+				}
+			}
+
+			nOps := 1 + r.intN(7)
+			if largeMode && nOps < 4 {
+				nOps = 4 + (nOps % 4)
+			}
+			ops := make([]gusseterr.OpIR, 0, nOps)
+			for oi := range nOps {
+				siteSeq++
+				sA := uint32(r.intN(nSlots))
+				sB := uint32(r.intN(nSlots))
+				kind := uint8(1 + r.intN(11))
+				// Inject structured SCC call edges on the first op of block 0 when requested.
+				if bi == 0 && oi == 0 && sccMode != 0 {
+					kind = gusseterr.OpCallConcretePtr
+				}
+				switch kind {
+				case gusseterr.OpUnhandledErr:
+					ops = append(ops, gusseterr.OpIR{Kind: gusseterr.OpUnhandledErr, SiteID: siteSeq})
+				case gusseterr.OpBindTuple:
+					tid := uint32(r.intN(nTuples))
+					nComp := 1 + r.intN(3)
+					comps := make([]uint32, nComp)
+					for ci := range nComp {
+						comps[ci] = uint32(r.intN(nSlots))
+					}
+					ops = append(ops, gusseterr.OpIR{
+						Kind:       gusseterr.OpBindTuple,
+						SiteID:     siteSeq,
+						TupleID:    tid,
+						SlotA:      tuples[tid].ErrSlot,
+						Companions: comps,
+					})
+				case gusseterr.OpBindErr:
+					ops = append(ops, gusseterr.OpIR{Kind: gusseterr.OpBindErr, SiteID: siteSeq, SlotA: sA})
+				case gusseterr.OpAssignSlot:
+					src := sB
+					if r.u8()%4 == 0 {
+						src = gusseterr.NoneU32
+					}
+					ops = append(ops, gusseterr.OpIR{
+						Kind:         gusseterr.OpAssignSlot,
+						SiteID:       siteSeq,
+						SlotA:        sA,
+						SlotB:        src,
+						NilHint:      r.u8() % 4,
+						WritableHint: r.u8() & 1,
+					})
+				case gusseterr.OpCallConcretePtr:
+					var callee uint32
+					switch sccMode {
+					case 1: // Ring SCC: fi -> (fi+1)%nFuncs
+						callee = uint32((fi + 1) % nFuncs)
+					case 2: // Pairwise 2-cycles
+						callee = uint32((fi ^ 1) % nFuncs)
+					case 3: // Self-loops and forward/backward chains
+						if oi%2 == 0 {
+							callee = uint32(fi)
+						} else {
+							callee = uint32((fi + nFuncs - 1) % nFuncs)
+						}
+					default:
+						callee = uint32(r.intN(nFuncs))
+					}
+					ops = append(ops, gusseterr.OpIR{
+						Kind:   gusseterr.OpCallConcretePtr,
+						SiteID: siteSeq,
+						SlotA:  sA,
+						SlotB:  callee,
+					})
+				case gusseterr.OpObserveErr:
+					ops = append(ops, gusseterr.OpIR{Kind: gusseterr.OpObserveErr, SiteID: siteSeq, SlotA: sA})
+				case gusseterr.OpUseCompanion:
+					ops = append(ops, gusseterr.OpIR{Kind: gusseterr.OpUseCompanion, SiteID: siteSeq, SlotA: sA})
+				case gusseterr.OpShadowErr:
+					ops = append(ops, gusseterr.OpIR{Kind: gusseterr.OpShadowErr, SiteID: siteSeq, SlotA: sA, SlotB: sB})
+				case gusseterr.OpBoxConcreteErr:
+					ops = append(ops, gusseterr.OpIR{Kind: gusseterr.OpBoxConcreteErr, SiteID: siteSeq, SlotA: sA})
+				case gusseterr.OpMarkWritable:
+					ops = append(ops, gusseterr.OpIR{
+						Kind:   gusseterr.OpMarkWritable,
+						SiteID: siteSeq,
+						SlotA:  sA,
+						PathID: gusseterr.NoneU32,
+					})
+				case gusseterr.OpUnhandledClose:
+					ops = append(ops, gusseterr.OpIR{
+						Kind:              gusseterr.OpUnhandledClose,
+						SiteID:            siteSeq,
+						SlotA:             sA,
+						IsDefer:           r.u8()&1 != 0,
+						PathID:            gusseterr.NoneU32,
+						DeferScopeFuncIdx: gusseterr.NoneU32,
+						DeferScopeSlot:    gusseterr.NoneU32,
+					})
+				}
+			}
+
+			siteSeq++
+			var term gusseterr.Terminator
+			switch r.u8() % 4 {
+			case 0:
+				term = gusseterr.Terminator{
+					Kind:   gusseterr.TermJump,
+					Target: uint32(r.intN(nb)),
+				}
+			case 1:
+				condKind := r.u8() % 4
+				condSlot := uint32(r.intN(nSlots))
+				if condKind == gusseterr.CondOpaque {
+					condSlot = gusseterr.NoneU32
+				}
+				term = gusseterr.Terminator{
+					Kind:     gusseterr.TermCond,
+					Target:   uint32(r.intN(nb)),
+					FalseBB:  uint32(r.intN(nb)),
+					CondKind: condKind,
+					CondSlot: condSlot,
+				}
+			case 2:
+				retSlot := uint32(r.intN(nSlots))
+				if r.u8()%3 == 0 {
+					retSlot = gusseterr.NoneU32
+				}
+				term = gusseterr.Terminator{
+					Kind:     gusseterr.TermReturn,
+					SiteID:   siteSeq,
+					RetSlot:  retSlot,
+					RetFlags: r.u8() & (gusseterr.RetLiteralNilErr | gusseterr.RetConcreteLiteralNil),
+				}
+			default:
+				term = gusseterr.Terminator{Kind: gusseterr.TermStop}
+			}
+
+			blocks[bi] = gusseterr.BlockIR{
+				Phis: phis,
+				Ops:  ops,
+				Term: term,
+			}
+		}
+
+		funcs[fi] = gusseterr.FuncIR{
+			Flags:     flags,
+			SlotFlags: slotFlags,
+			Tuples:    tuples,
+			Blocks:    blocks,
+		}
+	}
+	return funcs
+}
+
+// FuzzDifferentialStructuredIR builds structured multi-function CFG/SSA/SCC packages from fuzzer
+// bytes—including >4096-byte frames that exercise Gusset's CallBuffer path—and verifies exact
+// differential parity (response bytes and error sentinels) between the Rust engine and the
+// pure-Go reference oracle.
+func FuzzDifferentialStructuredIR(f *testing.F) {
+	ctx := context.Background()
+	f.Add([]byte(nil))
+	f.Add([]byte{0x01, 0x00, 0x03, 0x04, 0x02, 0x05, 0x01, 0x02})
+	f.Add([]byte{0x04, 0x01, 0x07, 0x03, 0x05, 0x02, 0x06, 0x04, 0x08, 0x09, 0x0a, 0x0b})
+	f.Add([]byte{0x08, 0x02, 0x05, 0x06, 0x01, 0x04, 0x07, 0x03, 0x09, 0x02, 0x0b, 0x01})
+	f.Add([]byte{0x0c, 0x03, 0x03, 0x07, 0x04, 0x05, 0x08, 0x06, 0x02, 0x09, 0x0a, 0x04})
+	// Large-mode seeds (high bit set) that encode to >4096 bytes, exercising CallBuffer.
+	largeSeedA := make([]byte, 128)
+	largeSeedA[0] = 0x80 | 40
+	largeSeedA[1] = 1 // ring SCC
+	for i := 2; i < len(largeSeedA); i++ {
+		largeSeedA[i] = byte(i*37 + 11)
+	}
+	f.Add(largeSeedA)
+
+	largeSeedB := make([]byte, 128)
+	largeSeedB[0] = 0x80 | 48
+	largeSeedB[1] = 2 // pairwise SCCs
+	for i := 2; i < len(largeSeedB); i++ {
+		largeSeedB[i] = byte(i*53 + 7)
+	}
+	f.Add(largeSeedB)
+
+	if err := gusseterr.Check(ctx); err != nil {
+		f.Fatal(err)
+	}
+	opens := gusseterr.Opens()
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		pkg := buildStructuredPackageFromBytes(data)
+		req, encErr := gusseterr.EncodePackage(pkg)
+		if encErr != nil {
+			t.Fatalf("structured IR builder produced unencodable package: %v", encErr)
+		}
+		want, oracleErr := gusseterr.SolveFrameOracle(ctx, req)
+		got, err := gusseterr.SolveFrame(ctx, req)
+		if gusseterr.Opens() != opens {
+			t.Fatalf("shared handle was retired (engine panic?) on structured frame (%d bytes)", len(req))
+		}
+		assertErrorParity(t, fmt.Sprintf("structured frame (%d bytes)", len(req)), err, oracleErr)
+		if err == nil {
+			if !bytes.Equal(got, want) {
+				gotRes, _ := gusseterr.DecodeResult(got)
+				wantRes, _ := gusseterr.DecodeResult(want)
+				t.Fatalf("structured differential mismatch (frame=%d bytes):\nRust Gusset: %+v\nGo Oracle:   %+v",
+					len(req), gotRes, wantRes)
+			}
+			if _, decErr := gusseterr.DecodeResult(got); decErr != nil {
+				t.Fatalf("DecodeResult failed on valid structured response (%d bytes): %v", len(got), decErr)
+			}
+		}
+	})
+}
+
+func TestStructuredIRBuilderCoversCallBufferAndParity(t *testing.T) {
+	ctx := context.Background()
+	if err := gusseterr.Check(ctx); err != nil {
+		t.Fatal(err)
+	}
+	opens := gusseterr.Opens()
+
+	seed := make([]byte, 128)
+	seed[0] = 0x80 | 40
+	seed[1] = 1
+	for i := 2; i < len(seed); i++ {
+		seed[i] = byte(i*37 + 11)
+	}
+	pkg := buildStructuredPackageFromBytes(seed)
+	req, err := gusseterr.EncodePackage(pkg)
+	if err != nil {
+		t.Fatalf("EncodePackage: %v", err)
+	}
+	if len(req) <= 4096 {
+		t.Fatalf("expected large structured seed to exceed 4096-byte CallBuffer threshold, got %d bytes", len(req))
+	}
+	want, oracleErr := gusseterr.SolveFrameOracle(ctx, req)
+	got, err := gusseterr.SolveFrame(ctx, req)
+	if gusseterr.Opens() != opens {
+		t.Fatal("shared handle was retired on structured CallBuffer frame")
+	}
+	assertErrorParity(t, "structured CallBuffer seed", err, oracleErr)
+	if err == nil && !bytes.Equal(got, want) {
+		t.Fatalf("engines disagree on structured CallBuffer seed (%d bytes)", len(req))
+	}
 }
 
 // TestDecodersRejectRandomFramesWithoutPanicking is the bounded, always-on form of the fuzz
@@ -110,9 +491,7 @@ func TestDecodersRejectRandomFramesWithoutPanicking(t *testing.T) {
 		_, _ = gusseterr.DecodeResult(frame)
 		want, oErr := gusseterr.SolveFrameOracle(ctx, frame)
 		got, err := gusseterr.SolveFrame(ctx, frame)
-		if (err == nil) != (oErr == nil) {
-			t.Fatalf("frame %d (%x): engine err = %v, oracle err = %v", i, frame, err, oErr)
-		}
+		assertErrorParity(t, fmt.Sprintf("frame %d (%x)", i, frame), err, oErr)
 		if err == nil {
 			accepted++
 			if !bytes.Equal(got, want) {
@@ -162,6 +541,7 @@ func TestHostileClaimFramesAgreeAcrossEngines(t *testing.T) {
 		if oErr == nil || err == nil {
 			t.Fatalf("%s: engine err = %v, oracle err = %v, want both to refuse", name, err, oErr)
 		}
+		assertErrorParity(t, name, err, oErr)
 		if gusseterr.Opens() != opens {
 			t.Fatalf("%s: shared handle was retired", name)
 		}
