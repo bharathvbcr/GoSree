@@ -431,6 +431,12 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 				killed = true
 				break
 			}
+			if joins[ins] {
+				if _, isIf := ins.(*ssa.If); !isIf {
+					killed = true
+					break
+				}
+			}
 			if _, isPhi := ins.(*ssa.Phi); !isPhi {
 				if _, dbg := ins.(*ssa.DebugRef); !dbg && usesValueWithBuf(ins, w, sc.opBuf) {
 					if skipUse != nil && skipUse(ins, w) {
@@ -443,12 +449,6 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 					if found == nil {
 						found = &u
 					}
-					killed = true
-					break
-				}
-			}
-			if joins[ins] {
-				if _, isIf := ins.(*ssa.If); !isIf {
 					killed = true
 					break
 				}
@@ -575,16 +575,9 @@ func reachableWithoutKill(start, target, kill ssa.Instruction) bool {
 	return false
 }
 
-// finalCellCandidateType reports whether a heap cell holding elem is eligible for finalCells:
-// Shareable types, captureless function values (*types.Signature), or structs / pointers to structs
-// whose parent and closure uses can be verified read-only or field-disjoint.
-func finalCellCandidateType(st *state, elem types.Type) bool {
-	if st.cls.Shareable(elem) {
-		return true
-	}
+// isStructOrStructPtr reports whether elem is a struct or pointer to a struct.
+func isStructOrStructPtr(elem types.Type) bool {
 	switch u := elem.Underlying().(type) {
-	case *types.Signature:
-		return true
 	case *types.Struct:
 		return true
 	case *types.Pointer:
@@ -595,9 +588,12 @@ func finalCellCandidateType(st *state, elem types.Type) bool {
 }
 
 // finalCells returns the captured variable cells (heap Allocs, and Phis selecting exclusively
-// among such heap Allocs, such as Go 1.22+ 3-clause per-iteration loop cells) that are never
-// written on the same cell instance after a closure captures them, or whose post-capture accesses
-// are provably read-only / field-disjoint.
+// among such heap Allocs, such as Go 1.22+ 3-clause per-iteration loop cells) that hold a
+// proven-shareable value (either statically shareable by type or populated exclusively by
+// proven-shareable values such as stdlib context/net.Listen constructor results or //gosree:imm
+// concrete implementations), a captureless function value, or a struct/pointer-to-struct whose
+// post-capture accesses are provably read-only or field-disjoint, and are never written on the
+// same cell instance after a closure captures them.
 func finalCells(st *state, fn *ssa.Function) map[ssa.Value]bool {
 	out := map[ssa.Value]bool{}
 	cand := map[ssa.Value]bool{}
@@ -609,11 +605,11 @@ func finalCells(st *state, fn *ssa.Function) map[ssa.Value]bool {
 				if !x.Heap {
 					continue
 				}
-				if ptr, ok := x.Type().Underlying().(*types.Pointer); ok && finalCellCandidateType(st, ptr.Elem()) {
+				if _, ok := x.Type().Underlying().(*types.Pointer); ok {
 					cand[x] = true
 				}
 			case *ssa.Phi:
-				if ptr, ok := x.Type().Underlying().(*types.Pointer); ok && len(x.Edges) > 0 && finalCellCandidateType(st, ptr.Elem()) {
+				if _, ok := x.Type().Underlying().(*types.Pointer); ok && len(x.Edges) > 0 {
 					cand[x] = true
 					phis = append(phis, x)
 				}
@@ -701,20 +697,17 @@ func cellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bool) bo
 	if !ok {
 		return false
 	}
+	if simpleCellGroupIsFinal(st, comp, inComp) {
+		return true
+	}
 	elem := ptr.Elem()
 	if _, isSig := elem.Underlying().(*types.Signature); isSig {
 		return signatureCellGroupIsFinal(comp, inComp)
 	}
-	if st.cls.Shareable(elem) {
-		if simpleCellGroupIsFinal(comp, inComp) {
-			return true
-		}
-		if _, isStruct := elem.Underlying().(*types.Struct); isStruct {
-			return structCellGroupIsFinal(st, comp, inComp)
-		}
-		return false
+	if isStructOrStructPtr(elem) {
+		return structCellGroupIsFinal(st, comp, inComp)
 	}
-	return structCellGroupIsFinal(st, comp, inComp)
+	return false
 }
 
 func signatureCellGroupIsFinal(comp []ssa.Value, inComp map[ssa.Value]bool) bool {
@@ -759,10 +752,14 @@ func signatureCellGroupIsFinal(comp []ssa.Value, inComp map[ssa.Value]bool) bool
 	return storesNotReachableAfterCaptures(captures, stores)
 }
 
-func simpleCellGroupIsFinal(comp []ssa.Value, inComp map[ssa.Value]bool) bool {
+func simpleCellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bool) bool {
 	var captures []*ssa.MakeClosure
 	var stores []*ssa.Store
+	allTypeShareable := true
 	for _, v := range comp {
+		if ptr, ok := v.Type().Underlying().(*types.Pointer); !ok || !st.cls.Shareable(ptr.Elem()) {
+			allTypeShareable = false
+		}
 		refs := v.Referrers()
 		if refs == nil {
 			return false
@@ -798,6 +795,26 @@ func simpleCellGroupIsFinal(comp []ssa.Value, inComp map[ssa.Value]bool) bool {
 	}
 	if len(captures) == 0 {
 		return false
+	}
+	if !allTypeShareable {
+		for _, s := range stores {
+			if isProvenShareable(st, s.Val) {
+				continue
+			}
+			// A non-shareable store (such as a parameter copied into its heap cell at entry)
+			// does not taint the cell if a proven-shareable store overwrites the same cell on
+			// every path to every capture.
+			overwritten := true
+			for _, mc := range captures {
+				if storeReachesCapture(st, s, mc, inComp) {
+					overwritten = false
+					break
+				}
+			}
+			if !overwritten {
+				return false
+			}
+		}
 	}
 	return storesNotReachableAfterCaptures(captures, stores)
 }
@@ -956,6 +973,68 @@ func structCellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bo
 		}
 	}
 	return true
+}
+
+// storeReachesCapture reports whether there is a CFG path from store s to capture mc that does not
+// overwrite the cell with a proven-shareable store (or re-allocate the cell).
+func storeReachesCapture(st *state, s *ssa.Store, mc *ssa.MakeClosure, inComp map[ssa.Value]bool) bool {
+	sb := s.Block()
+	if sb == nil || sb.Parent() == nil {
+		return true
+	}
+	alloc, _ := s.Addr.(*ssa.Alloc)
+	startIdx := ssautil.IndexIn(s)
+	if startIdx < 0 {
+		return true
+	}
+	for i := startIdx + 1; i < len(sb.Instrs); i++ {
+		ins := sb.Instrs[i]
+		if ins == ssa.Instruction(mc) {
+			return true
+		}
+		if alloc != nil && ins == ssa.Instruction(alloc) {
+			return false
+		}
+		if st2, ok := ins.(*ssa.Store); ok && inComp[st2.Addr] && isProvenShareable(st, st2.Val) {
+			return false
+		}
+	}
+	visited := make([]bool, len(sb.Parent().Blocks))
+	stack := make([]*ssa.BasicBlock, 0, len(sb.Succs))
+	for _, succ := range sb.Succs {
+		if succ.Index >= 0 && succ.Index < len(visited) && !visited[succ.Index] {
+			visited[succ.Index] = true
+			stack = append(stack, succ)
+		}
+	}
+	for len(stack) > 0 {
+		b := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		killed := false
+		for _, ins := range b.Instrs {
+			if ins == ssa.Instruction(mc) {
+				return true
+			}
+			if alloc != nil && ins == ssa.Instruction(alloc) {
+				killed = true
+				break
+			}
+			if st2, ok := ins.(*ssa.Store); ok && inComp[st2.Addr] && isProvenShareable(st, st2.Val) {
+				killed = true
+				break
+			}
+		}
+		if killed {
+			continue
+		}
+		for _, succ := range b.Succs {
+			if succ.Index >= 0 && succ.Index < len(visited) && !visited[succ.Index] {
+				visited[succ.Index] = true
+				stack = append(stack, succ)
+			}
+		}
+	}
+	return false
 }
 
 func freeVarWritten(fv *ssa.FreeVar) bool {

@@ -27,7 +27,7 @@ func TestClosureProjShareableFields(t *testing.T) {
 	runClosureProjSnippet(t, `package p
 
 import (
-	"net"
+	"log"
 	"sync"
 	"time"
 )
@@ -58,20 +58,20 @@ func (m *manager) start() {
 }
 
 type server struct {
-	listener    net.Listener
-	tlsListener net.Listener
-	name        string
+	logger    *log.Logger
+	errLogger *log.Logger
+	name      string
 }
 
 func (s *server) start() {
 	go func() {
-		if s.listener != nil {
-			_, _ = s.listener.Accept()
+		if s.logger != nil {
+			s.logger.Println("started")
 		}
 	}()
 	go func() {
-		if s.tlsListener != nil {
-			_, _ = s.tlsListener.Accept()
+		if s.errLogger != nil {
+			s.errLogger.Println("ready")
 		}
 	}()
 	_ = s.name

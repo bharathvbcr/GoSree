@@ -10,7 +10,7 @@ import "sync"
 func main() {
 	n := 0
 	p := &sync.Pool{New: func() any {
-		n++ // MISS(SAFE008): New runs concurrently on both goroutines below
+		n++ // HIT(SAFE008): New runs concurrently on both goroutines below
 		return new(int)
 	}}
 	var wg sync.WaitGroup
