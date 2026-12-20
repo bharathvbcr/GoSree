@@ -83,6 +83,15 @@ jobs:
           bash scripts/stage-gusset.sh
           test -f rust/target/gusset/libgusset.a
 
+      - name: Rust solver Kani bounded model checking
+        working-directory: rust/gosree-errsolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install --locked kani-verifier --version 0.67.0
+          cargo kani setup
+          cargo kani --tests --output-format terse
+
       - name: Go vet and full test suite
         shell: bash
         env:
@@ -114,16 +123,18 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           echo "/tmp/lean4checker/.lake/build/bin" >> "$GITHUB_PATH"
 
-      - name: Verify FeatherweightGoSree.lean under Lean 4 kernel and lean4checker --fresh
+      - name: Verify FeatherweightGoSree and ErrSolveSoundness under Lean 4 kernel and lean4checker --fresh
         working-directory: specs
         shell: bash
         run: |
           set -euo pipefail
           lake build -- -DwarningAsError=true
           lake env lean4checker --fresh FeatherweightGoSree
+          lake env lean4checker --fresh ErrSolveSoundness
           lake env lean --stdin <<'EOF'
           import Lean
           import FeatherweightGoSree
+          import ErrSolveSoundness
           open Lean Elab Command in
           #eval show CommandElabM Unit from do
             let env ← getEnv
