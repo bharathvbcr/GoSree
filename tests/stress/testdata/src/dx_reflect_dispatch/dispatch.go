@@ -14,7 +14,7 @@ func rawSyscalls(trap, a1, a2, a3, a4, a5, a6 uintptr) {
 	_, _, _ = syscall.RawSyscall6(trap, a1, a2, a3, a4, a5, a6) // HIT(SAFE001): raw syscall6 bypasses memory safety
 }
 
-//gosree:unsafe justified low-level syscall control
+//gosree:unsafe(SAFE001) justified low-level syscall control
 func rawSyscallHatched(trap, a1, a2, a3 uintptr) {
 	_, _, _ = syscall.Syscall(trap, a1, a2, a3)
 }

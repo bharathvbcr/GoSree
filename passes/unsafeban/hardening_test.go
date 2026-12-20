@@ -26,13 +26,13 @@ func funcVal() {
 	_ = fn
 }
 
-//gosree:unsafe justified low-level syscall wrapper
+//gosree:unsafe(SAFE001) justified low-level syscall wrapper
 func hatched(trap, a1, a2, a3 uintptr) {
 	_, _, _ = syscall.Syscall(trap, a1, a2, a3)
 }
 
 func stmtHatched(trap, a1, a2, a3 uintptr) {
-	//gosree:unsafe statement-level syscall opt-out
+	//gosree:unsafe(SAFE001) statement-level syscall opt-out
 	_, _, _ = syscall.Syscall(trap, a1, a2, a3)
 	_, _, _ = syscall.RawSyscall(trap, a1, a2, a3) // want "SAFE001: syscall.RawSyscall invokes a raw system call"
 }
