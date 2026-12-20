@@ -134,13 +134,14 @@ func TestMoveRebindAndInlineSend(ch chan *Node) int { // want TestMoveRebindAndI
 // ============================================================================
 
 // 13 (Item 12): Trailing directive on closing line of a multi-line statement attaches to that statement
+// and does not propagate to a use-after-move on the next line.
 func TestTrailingUnsafeOnMultilineGo() { // want TestTrailingUnsafeOnMultilineGo:"ownership summary"
 	x := 0
 	_ = x
 	go func() {
 		x = 1
-	}() //gosree:unsafe intentional suppression on closing line of multiline go
-	x = 2
+	}() //gosree:unsafe(SAFE003) intentional suppression on closing line of multiline go
+	x = 2 // want `SAFE003: variable x is used after it was captured by a goroutine`
 
 	y := 0
 	_ = y
