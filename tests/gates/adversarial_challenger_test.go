@@ -509,9 +509,6 @@ func Exploit() {
 		}
 
 		// Copy concurrency race witness main.go
-		if os.Getenv("CGO_ENABLED") == "0" {
-			t.Skip("go build -race requires cgo (CGO_ENABLED=0)")
-		}
 		mainSrcPath := filepath.Join(repoRoot, "tests", "stress", "testdata", "src", "sp_w_error", "main.go")
 		mainSrc, err := os.ReadFile(mainSrcPath)
 		if err != nil {
