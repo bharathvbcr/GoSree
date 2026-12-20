@@ -45,7 +45,7 @@ func viaCancelFunc() {
 	n := 0
 	f := context.CancelFunc(func() { n++ })
 	go run(f)
-	n = 5 // HIT(SAFE003): any func() converted to context.CancelFunc still tracks its captured mutable state. Witness sp_w_cancelfunc
+	n = 5 // HIT(SAFE003): any func() converted to context.CancelFunc is now tracked; witness sp_w_cancelfunc
 }
 
 func run(f context.CancelFunc) { f() }
@@ -79,8 +79,8 @@ type jobCtx struct {
 func viaCustomContext(ctx context.Context) {
 	j := &Job{}
 	var c context.Context = jobCtx{Context: ctx, j: j}
-	go func() { c.(jobCtx).j.ID = 2 }()
-	j.ID = 1 // HIT(SAFE003): a user type implementing context.Context with a mutable field is tracked across boxing into a local cell
+	go func() { c.(jobCtx).j.ID = 2 }() // HIT(SAFE002): jobCtx embeds unverified context.Context parameter ctx
+	j.ID = 1 // HIT(SAFE003): a user type implementing context.Context with a mutable field is tracked when boxed
 }
 
 // net.Listener is an override; any type with Accept/Close/Addr is "documented safe".
@@ -97,7 +97,7 @@ func viaListener() {
 	fl := &fakeListener{m: map[string]int{}}
 	var l net.Listener = fl
 	go func() { _, _ = l.Accept() }()
-	fl.n = 5 // HIT(SAFE003): any type with Accept/Close/Addr boxed as net.Listener is tracked across boxing into a local cell; Accept writes fl.n on the other goroutine
+	fl.n = 5 // HIT(SAFE003): user net.Listener implementation is tracked when boxed; Accept writes fl.n on the other goroutine
 }
 
 // sync.Pool and sync.Map are pointer overrides: what they hold is shared, but storing into them is

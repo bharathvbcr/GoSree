@@ -77,9 +77,9 @@ type jobCtx struct {
 	j *Job
 }
 
-func customContextLocalCell(ctx context.Context) {
+func customContextLocalCell() {
 	j := &Job{}
-	var c context.Context = jobCtx{Context: ctx, j: j}
+	var c context.Context = jobCtx{Context: context.Background(), j: j}
 	go func() { c.(jobCtx).j.ID = 2 }()
 	j.ID = 1 // want "SAFE003:"
 }
@@ -101,8 +101,8 @@ func customListenerLocalCell() {
 // 6. Idiomatic stdlib context.Context, context.CancelFunc, net.Listener, and non-capturing funcs stay clean.
 func noop() {}
 
-func idiomaticStdlib(parent context.Context, ln net.Listener) {
-	ctx, cancel := context.WithCancel(parent)
+func idiomaticStdlib() {
+	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		_ = ctx.Err()
 		cancel()
@@ -110,6 +110,10 @@ func idiomaticStdlib(parent context.Context, ln net.Listener) {
 	_ = ctx.Err()
 	cancel()
 
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return
+	}
 	go func() { _, _ = ln.Accept() }()
 	_ = ln.Addr()
 

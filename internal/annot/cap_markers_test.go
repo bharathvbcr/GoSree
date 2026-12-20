@@ -10,7 +10,7 @@ import (
 	"github.com/bharathvbcr/gosree/internal/annot"
 )
 
-const canonicalCapSrc = `package cap
+const strictCanonicalCapSrc = `package cap
 
 type Mut[T any] = *T
 type Ref[T any] = *T
@@ -27,7 +27,7 @@ func BorrowMub[T any](x *T) Mub[T] { return x }
 func BorrowRob[T any](x *T) Rob[T] { return x }
 `
 
-const decoyCapSrc = `package cap
+const strictDecoyCapSrc = `package cap
 
 type Mut[T any] = *T
 type Ref[T any] = *T
@@ -41,8 +41,8 @@ func Borrow[T any](x *T) Ref[T]    { return x }
 
 func TestCapMarkerStrictResolution(t *testing.T) {
 	files := map[string]string{
-		"github.com/bharathvbcr/gosree/cap/cap.go": canonicalCapSrc,
-		"example.com/fake/cap/cap.go":              decoyCapSrc,
+		"github.com/bharathvbcr/gosree/cap/cap.go": strictCanonicalCapSrc,
+		"example.com/fake/cap/cap.go":              strictDecoyCapSrc,
 		"p/p.go": `package p
 
 import (

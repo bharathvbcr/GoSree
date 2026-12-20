@@ -9,6 +9,157 @@ import (
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
+// cfgReach stores precomputed per-block CFG reachability bitsets for one function.
+// Row i (rows[i*words : (i+1)*words]) has bit j set iff block j is reachable from block i
+// along one or more CFG edges (i.e. starting from block i's successors).
+type cfgReach struct {
+	nBlocks int
+	words   int
+	rows    []uint64
+}
+
+func buildCFGReach(fn *ssa.Function) *cfgReach {
+	if fn == nil || len(fn.Blocks) == 0 {
+		return nil
+	}
+	n := len(fn.Blocks)
+	words := (n + 63) / 64
+	rows := make([]uint64, n*words)
+
+	// Compute post-order (reverse of reverse post-order) covering all blocks, including any
+	// unreachable or recover blocks.
+	postOrder := make([]*ssa.BasicBlock, 0, n)
+	visited := make([]bool, n)
+	type frame struct {
+		b    *ssa.BasicBlock
+		next int
+	}
+	stack := make([]frame, 0, min(n, 64))
+	visit := func(root *ssa.BasicBlock) {
+		if root == nil || root.Index < 0 || root.Index >= n || visited[root.Index] {
+			return
+		}
+		visited[root.Index] = true
+		stack = append(stack, frame{b: root, next: 0})
+		for len(stack) > 0 {
+			top := &stack[len(stack)-1]
+			if top.next < len(top.b.Succs) {
+				succ := top.b.Succs[top.next]
+				top.next++
+				if succ != nil && succ.Index >= 0 && succ.Index < n && !visited[succ.Index] {
+					visited[succ.Index] = true
+					stack = append(stack, frame{b: succ, next: 0})
+				}
+				continue
+			}
+			postOrder = append(postOrder, top.b)
+			stack = stack[:len(stack)-1]
+		}
+	}
+	visit(fn.Blocks[0])
+	for _, b := range fn.Blocks {
+		visit(b)
+	}
+
+	// Backward fixpoint in post-order: converges in 1 pass on DAGs and in at most
+	// (loop nesting depth + 1) passes on cyclic CFGs.
+	for changed := true; changed; {
+		changed = false
+		for _, b := range postOrder {
+			bi := b.Index
+			if bi < 0 || bi >= n || len(b.Succs) == 0 {
+				continue
+			}
+			bOff := bi * words
+			for _, succ := range b.Succs {
+				if succ == nil || succ.Index < 0 || succ.Index >= n {
+					continue
+				}
+				si := succ.Index
+				wIdx := bOff + si/64
+				bit := uint64(1) << uint(si%64)
+				if rows[wIdx]&bit == 0 {
+					rows[wIdx] |= bit
+					changed = true
+				}
+				sOff := si * words
+				for w := range words {
+					old := rows[bOff+w]
+					nw := old | rows[sOff+w]
+					if nw != old {
+						rows[bOff+w] = nw
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	return &cfgReach{nBlocks: n, words: words, rows: rows}
+}
+
+func (r *cfgReach) reaches(from, to *ssa.BasicBlock) bool {
+	if r == nil || from == nil || to == nil {
+		return false
+	}
+	fi, ti := from.Index, to.Index
+	if fi < 0 || fi >= r.nBlocks || ti < 0 || ti >= r.nBlocks {
+		return false
+	}
+	return (r.rows[fi*r.words+ti/64] & (uint64(1) << uint(ti%64))) != 0
+}
+
+// transferReach answers O(1) reachability queries after a transfer using precomputed CFG bitsets.
+type transferReach struct {
+	cfg       *cfgReach
+	start     *ssa.BasicBlock
+	caseBlock *ssa.BasicBlock
+	sIdx      int
+	g         *graph
+}
+
+func reachForTransfer(g *graph, t transfer) transferReach {
+	if t.caseBlock != nil {
+		var cfg *cfgReach
+		if g != nil && g.fn == t.caseBlock.Parent() {
+			cfg = g.ensureReach()
+		} else {
+			cfg = buildCFGReach(t.caseBlock.Parent())
+		}
+		return transferReach{cfg: cfg, caseBlock: t.caseBlock, g: g}
+	}
+	start := t.instr.Block()
+	var cfg *cfgReach
+	if g != nil && g.fn == start.Parent() {
+		cfg = g.ensureReach()
+	} else {
+		cfg = buildCFGReach(start.Parent())
+	}
+	return transferReach{cfg: cfg, start: start, sIdx: g.idxOf(t.instr), g: g}
+}
+
+func (tr transferReach) blockReachable(b *ssa.BasicBlock) bool {
+	if b == nil {
+		return false
+	}
+	if tr.caseBlock != nil {
+		return b == tr.caseBlock || tr.cfg.reaches(tr.caseBlock, b)
+	}
+	return tr.cfg.reaches(tr.start, b)
+}
+
+func (tr transferReach) after(target ssa.Instruction) bool {
+	if target == nil {
+		return false
+	}
+	if tr.caseBlock != nil {
+		return tr.blockReachable(target.Block())
+	}
+	if tr.blockReachable(target.Block()) {
+		return true
+	}
+	return target.Block() == tr.start && tr.g.idxOf(target) > tr.sIdx
+}
+
 func reachableBlockMask(fn *ssa.Function, roots []*ssa.BasicBlock) []bool {
 	if fn == nil {
 		return nil
@@ -53,38 +204,18 @@ func reachableAfter(s ssa.Instruction) func(ssa.Instruction) bool {
 	}
 }
 
-func reachableBlocksForTransfer(t transfer) []bool {
-	if t.caseBlock != nil {
-		return reachableBlockMask(t.caseBlock.Parent(), []*ssa.BasicBlock{t.caseBlock})
-	}
-	start := t.instr.Block()
-	return reachableBlockMask(start.Parent(), start.Succs)
-}
-
-func reachableAfterTransferWithMask(g *graph, t transfer, seen []bool) func(ssa.Instruction) bool {
-	if t.caseBlock != nil {
-		return func(target ssa.Instruction) bool {
-			return blockInMask(seen, target.Block())
-		}
-	}
-	start := t.instr.Block()
-	sIdx := g.idxOf(t.instr)
-	return func(target ssa.Instruction) bool {
-		if blockInMask(seen, target.Block()) {
-			return true
-		}
-		return target.Block() == start && g.idxOf(target) > sIdx
-	}
-}
-
-func usesValue(ins ssa.Instruction, w ssa.Value) bool {
-	var buf [8]*ssa.Value
+func usesValueWithBuf(ins ssa.Instruction, w ssa.Value, buf []*ssa.Value) bool {
 	for _, op := range ins.Operands(buf[:0]) {
 		if op != nil && *op == w {
 			return true
 		}
 	}
 	return false
+}
+
+func usesValue(ins ssa.Instruction, w ssa.Value) bool {
+	var buf [8]*ssa.Value
+	return usesValueWithBuf(ins, w, buf[:0])
 }
 
 // syncNames are calls after which another goroutine's earlier writes are visible.
@@ -118,15 +249,94 @@ type use struct {
 	synced bool
 }
 
+type useAfterItem struct {
+	b      *ssa.BasicBlock
+	from   int
+	synced bool
+}
+
+// useAfterScratch is a reusable generation-stamped worklist (modeled on cmd/compile's walkgen)
+// that eliminates per-walk visited-slice and BFS-queue allocations in useAfterForGraph.
+type useAfterScratch struct {
+	gen   [][2]uint32
+	cur   uint32
+	queue []useAfterItem
+	opBuf []*ssa.Value
+}
+
+func (sc *useAfterScratch) reset(nBlocks int) {
+	if len(sc.gen) < nBlocks {
+		sc.gen = make([][2]uint32, nBlocks)
+		sc.cur = 0
+	}
+	sc.cur++
+	if sc.cur == 0 {
+		clear(sc.gen)
+		sc.cur = 1
+	}
+	sc.queue = sc.queue[:0]
+	if sc.opBuf == nil {
+		sc.opBuf = make([]*ssa.Value, 0, 16)
+	}
+}
+
+func (sc *useAfterScratch) markVisited(b *ssa.BasicBlock, synced bool, fallback *map[*ssa.BasicBlock]uint8) bool {
+	slot := 0
+	if synced {
+		slot = 1
+	}
+	if b.Index >= 0 && b.Index < len(sc.gen) {
+		if sc.gen[b.Index][slot] == sc.cur {
+			return false
+		}
+		sc.gen[b.Index][slot] = sc.cur
+		return true
+	}
+	bit := uint8(1)
+	if synced {
+		bit = 2
+	}
+	if *fallback == nil {
+		*fallback = map[*ssa.BasicBlock]uint8{}
+	}
+	if (*fallback)[b]&bit != 0 {
+		return false
+	}
+	(*fallback)[b] |= bit
+	return true
+}
+
 // useAfter finds a use of w that can execute after s without w being redefined first. It prefers a
 // path with no synchronisation (channel receive, select, WaitGroup.Wait, Lock) between s and the use;
 // if every such use is preceded by synchronisation, the returned use has synced set. A join (see
 // forkjoin.go) hands the moved memory back, so paths stop there like at a redefinition.
 func useAfter(s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins map[ssa.Instruction]bool) (use, bool) {
-	return useAfterForGraph(nil, s, cb, w, joins, nil)
+	return useAfterForGraph(nil, s, cb, w, joins, nil, nil)
 }
 
-func hasReachableReferrer(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, reachMask []bool) bool {
+// tier1MayHaveUseAfter is the fast location-insensitive Tier 1 filter for checkUseAfter.
+// It uses SSA dominance, w.Referrers(), and precomputed CFG reachability bitsets to rule out
+// values that cannot possibly have a post-transfer use (including phi-node incoming edges).
+// It is strictly conservative: returning false guarantees no post-transfer use exists; returning
+// true delegates to Tier 2 (useAfterForGraph) for exact location-sensitive verification.
+func tier1MayHaveUseAfter(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, reach transferReach) bool {
+	def, _ := w.(ssa.Instruction)
+	fn := s.Parent()
+	startBlock := s.Block()
+	if cb != nil {
+		startBlock = cb
+	}
+	// By SSA dominance, every use of an instruction w is dominated by def; if def has not yet
+	// executed on all paths reaching the search start, any forward path to a use must hit def first.
+	if def != nil && def.Block() != nil && fn != nil && startBlock != fn.Recover {
+		if cb != nil {
+			if def.Block() == cb || !def.Block().Dominates(cb) {
+				return false
+			}
+		} else if def != s && !g.dominates(def, s) {
+			return false
+		}
+	}
 	refs := w.Referrers()
 	if refs == nil {
 		return true
@@ -135,7 +345,7 @@ func hasReachableReferrer(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 		return false
 	}
 	sBlock := s.Block()
-	sIdx := g.idxOf(s)
+	sIdx := reach.sIdx
 	for _, ref := range *refs {
 		if _, dbg := ref.(*ssa.DebugRef); dbg {
 			continue
@@ -148,10 +358,10 @@ func hasReachableReferrer(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 				}
 				pred := preds[pi]
 				if cb != nil {
-					if blockInMask(reachMask, pred) {
+					if reach.blockReachable(pred) {
 						return true
 					}
-				} else if pred == sBlock || blockInMask(reachMask, pred) {
+				} else if pred == sBlock || reach.blockReachable(pred) {
 					return true
 				}
 			}
@@ -159,81 +369,60 @@ func hasReachableReferrer(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 		}
 		rb := ref.Block()
 		if cb != nil {
-			if blockInMask(reachMask, rb) {
+			if reach.blockReachable(rb) {
 				return true
 			}
-		} else if blockInMask(reachMask, rb) || (rb == sBlock && g.idxOf(ref) > sIdx) {
+		} else if reach.blockReachable(rb) || (rb == sBlock && g.idxOf(ref) > sIdx) {
 			return true
 		}
 	}
 	return false
 }
 
-func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins map[ssa.Instruction]bool, reachMask []bool) (use, bool) {
+func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins map[ssa.Instruction]bool, reach *transferReach, sc *useAfterScratch) (use, bool) {
 	def, _ := w.(ssa.Instruction)
 	fn := s.Parent()
 	startBlock := s.Block()
 	if cb != nil {
 		startBlock = cb
 	}
-	// By SSA dominance, every use of an instruction w is dominated by def; if def has not yet
-	// executed on all paths reaching the search start, any forward path to a use must hit def first.
-	if def != nil && def.Block() != nil && fn != nil && startBlock != fn.Recover {
-		if cb != nil {
-			if def.Block() == cb || !def.Block().Dominates(cb) {
-				return use{}, false
-			}
-		} else if def != s && !g.dominates(def, s) {
+	if reach != nil {
+		if !tier1MayHaveUseAfter(g, s, cb, w, *reach) {
 			return use{}, false
 		}
+	} else {
+		// By SSA dominance, every use of an instruction w is dominated by def; if def has not yet
+		// executed on all paths reaching the search start, any forward path to a use must hit def first.
+		if def != nil && def.Block() != nil && fn != nil && startBlock != fn.Recover {
+			if cb != nil {
+				if def.Block() == cb || !def.Block().Dominates(cb) {
+					return use{}, false
+				}
+			} else if def != s && !g.dominates(def, s) {
+				return use{}, false
+			}
+		}
 	}
-	if reachMask != nil && !hasReachableReferrer(g, s, cb, w, reachMask) {
-		return use{}, false
+
+	if sc == nil {
+		sc = &useAfterScratch{}
 	}
+	nBlocks := 0
+	if fn != nil {
+		nBlocks = len(fn.Blocks)
+	}
+	sc.reset(nBlocks)
 
 	var found *use
-	var visited []uint8
 	var visitedFallback map[*ssa.BasicBlock]uint8
-	if fn != nil {
-		visited = make([]uint8, len(fn.Blocks))
-	}
-	markVisited := func(b *ssa.BasicBlock, synced bool) bool {
-		bit := uint8(1)
-		if synced {
-			bit = 2
-		}
-		if b.Index >= 0 && b.Index < len(visited) {
-			if visited[b.Index]&bit != 0 {
-				return false
-			}
-			visited[b.Index] |= bit
-			return true
-		}
-		if visitedFallback == nil {
-			visitedFallback = map[*ssa.BasicBlock]uint8{}
-		}
-		if visitedFallback[b]&bit != 0 {
-			return false
-		}
-		visitedFallback[b] |= bit
-		return true
-	}
 
-	type item struct {
-		b      *ssa.BasicBlock
-		from   int
-		synced bool
-	}
-	var qBuf [16]item
-	queue := qBuf[:0]
 	if cb != nil {
-		queue = append(queue, item{cb, 0, false})
+		sc.queue = append(sc.queue, useAfterItem{cb, 0, false})
 	} else {
-		queue = append(queue, item{s.Block(), g.idxOf(s) + 1, false})
+		sc.queue = append(sc.queue, useAfterItem{s.Block(), g.idxOf(s) + 1, false})
 	}
-	for len(queue) > 0 {
-		it := queue[0]
-		queue = queue[1:]
+	for head := 0; head < len(sc.queue); head++ {
+		it := sc.queue[head]
 		synced := it.synced
 		killed := false
 		for i := it.from; i < len(it.b.Instrs); i++ {
@@ -242,8 +431,14 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 				killed = true
 				break
 			}
+			if joins[ins] {
+				if _, isIf := ins.(*ssa.If); !isIf {
+					killed = true
+					break
+				}
+			}
 			if _, isPhi := ins.(*ssa.Phi); !isPhi {
-				if _, dbg := ins.(*ssa.DebugRef); !dbg && usesValue(ins, w) {
+				if _, dbg := ins.(*ssa.DebugRef); !dbg && usesValueWithBuf(ins, w, sc.opBuf) {
 					u := use{at: ins, pos: posOfWithGraph(g, ins, s), synced: synced}
 					if !synced {
 						return u, true
@@ -251,12 +446,6 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 					if found == nil {
 						found = &u
 					}
-					killed = true
-					break
-				}
-			}
-			if joins[ins] {
-				if _, isIf := ins.(*ssa.If); !isIf {
 					killed = true
 					break
 				}
@@ -296,8 +485,8 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 					}
 				}
 			}
-			if markVisited(succ, synced) {
-				queue = append(queue, item{succ, 0, synced})
+			if sc.markVisited(succ, synced, &visitedFallback) {
+				sc.queue = append(sc.queue, useAfterItem{succ, 0, synced})
 			}
 		}
 	}
@@ -385,7 +574,10 @@ func reachableWithoutKill(start, target, kill ssa.Instruction) bool {
 
 // finalCells returns the captured variable cells (heap Allocs, and Phis selecting exclusively
 // among such heap Allocs, such as Go 1.22+ 3-clause per-iteration loop cells) that hold a
-// shareable value and are never written on the same cell instance after a closure captures them.
+// proven-shareable value (either statically shareable by type or populated exclusively by
+// proven-shareable values such as stdlib context/net.Listen constructor results or //gosree:imm
+// concrete implementations) and are never written on the same cell instance after a closure
+// captures them.
 func finalCells(st *state, fn *ssa.Function) map[ssa.Value]bool {
 	out := map[ssa.Value]bool{}
 	cand := map[ssa.Value]bool{}
@@ -397,11 +589,11 @@ func finalCells(st *state, fn *ssa.Function) map[ssa.Value]bool {
 				if !x.Heap {
 					continue
 				}
-				if ptr, ok := x.Type().Underlying().(*types.Pointer); ok && st.cls.Shareable(ptr.Elem()) {
+				if _, ok := x.Type().Underlying().(*types.Pointer); ok {
 					cand[x] = true
 				}
 			case *ssa.Phi:
-				if ptr, ok := x.Type().Underlying().(*types.Pointer); ok && len(x.Edges) > 0 && st.cls.Shareable(ptr.Elem()) {
+				if _, ok := x.Type().Underlying().(*types.Pointer); ok && len(x.Edges) > 0 {
 					cand[x] = true
 					phis = append(phis, x)
 				}
@@ -472,51 +664,14 @@ func finalCells(st *state, fn *ssa.Function) map[ssa.Value]bool {
 	return out
 }
 
-func storesTrackedValue(st *state, v ssa.Value, seen map[ssa.Value]bool) bool {
-	if v == nil || seen[v] {
-		return false
-	}
-	seen[v] = true
-	switch v := v.(type) {
-	case *ssa.Const, *ssa.Function, *ssa.Builtin:
-		return false
-	case *ssa.MakeInterface:
-		return !st.cls.Shareable(v.X.Type()) || storesTrackedValue(st, v.X, seen)
-	case *ssa.ChangeType:
-		switch v.X.(type) {
-		case *ssa.Const, *ssa.Function, *ssa.Builtin:
-			return false
-		}
-		return !st.cls.Shareable(v.X.Type()) || storesTrackedValue(st, v.X, seen)
-	case *ssa.ChangeInterface:
-		return storesTrackedValue(st, v.X, seen)
-	case *ssa.Phi:
-		for _, e := range v.Edges {
-			if storesTrackedValue(st, e, seen) {
-				return true
-			}
-		}
-		return false
-	case *ssa.UnOp:
-		if v.Op == token.MUL {
-			if alloc, ok := v.X.(*ssa.Alloc); ok && alloc.Referrers() != nil {
-				for _, r := range *alloc.Referrers() {
-					if s, ok := r.(*ssa.Store); ok && s.Addr == alloc && storesTrackedValue(st, s.Val, seen) {
-						return true
-					}
-				}
-			}
-		}
-		return !st.cls.Shareable(v.Type())
-	default:
-		return !st.cls.Shareable(v.Type())
-	}
-}
-
 func cellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bool) bool {
 	var captures []*ssa.MakeClosure
 	var stores []*ssa.Store
+	allTypeShareable := true
 	for _, v := range comp {
+		if ptr, ok := v.Type().Underlying().(*types.Pointer); !ok || !st.cls.Shareable(ptr.Elem()) {
+			allTypeShareable = false
+		}
 		refs := v.Referrers()
 		if refs == nil {
 			return false
@@ -532,9 +687,6 @@ func cellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bool) bo
 				}
 			case *ssa.Store:
 				if r.Addr != v {
-					return false
-				}
-				if storesTrackedValue(st, r.Val, map[ssa.Value]bool{}) {
 					return false
 				}
 				stores = append(stores, r)
@@ -556,6 +708,26 @@ func cellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bool) bo
 	if len(captures) == 0 {
 		return false
 	}
+	if !allTypeShareable {
+		for _, s := range stores {
+			if isProvenShareable(st, s.Val) {
+				continue
+			}
+			// A non-shareable store (such as a parameter copied into its heap cell at entry)
+			// does not taint the cell if a proven-shareable store overwrites the same cell on
+			// every path to every capture.
+			overwritten := true
+			for _, mc := range captures {
+				if storeReachesCapture(st, s, mc, inComp) {
+					overwritten = false
+					break
+				}
+			}
+			if !overwritten {
+				return false
+			}
+		}
+	}
 	for _, mc := range captures {
 		var after func(ssa.Instruction) bool
 		for _, s := range stores {
@@ -574,6 +746,68 @@ func cellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bool) bo
 		}
 	}
 	return true
+}
+
+// storeReachesCapture reports whether there is a CFG path from store s to capture mc that does not
+// overwrite the cell with a proven-shareable store (or re-allocate the cell).
+func storeReachesCapture(st *state, s *ssa.Store, mc *ssa.MakeClosure, inComp map[ssa.Value]bool) bool {
+	sb := s.Block()
+	if sb == nil || sb.Parent() == nil {
+		return true
+	}
+	alloc, _ := s.Addr.(*ssa.Alloc)
+	startIdx := ssautil.IndexIn(s)
+	if startIdx < 0 {
+		return true
+	}
+	for i := startIdx + 1; i < len(sb.Instrs); i++ {
+		ins := sb.Instrs[i]
+		if ins == ssa.Instruction(mc) {
+			return true
+		}
+		if alloc != nil && ins == ssa.Instruction(alloc) {
+			return false
+		}
+		if st2, ok := ins.(*ssa.Store); ok && inComp[st2.Addr] && isProvenShareable(st, st2.Val) {
+			return false
+		}
+	}
+	visited := make([]bool, len(sb.Parent().Blocks))
+	stack := make([]*ssa.BasicBlock, 0, len(sb.Succs))
+	for _, succ := range sb.Succs {
+		if succ.Index >= 0 && succ.Index < len(visited) && !visited[succ.Index] {
+			visited[succ.Index] = true
+			stack = append(stack, succ)
+		}
+	}
+	for len(stack) > 0 {
+		b := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		killed := false
+		for _, ins := range b.Instrs {
+			if ins == ssa.Instruction(mc) {
+				return true
+			}
+			if alloc != nil && ins == ssa.Instruction(alloc) {
+				killed = true
+				break
+			}
+			if st2, ok := ins.(*ssa.Store); ok && inComp[st2.Addr] && isProvenShareable(st, st2.Val) {
+				killed = true
+				break
+			}
+		}
+		if killed {
+			continue
+		}
+		for _, succ := range b.Succs {
+			if succ.Index >= 0 && succ.Index < len(visited) && !visited[succ.Index] {
+				visited[succ.Index] = true
+				stack = append(stack, succ)
+			}
+		}
+	}
+	return false
 }
 
 func freeVarWritten(fv *ssa.FreeVar) bool {

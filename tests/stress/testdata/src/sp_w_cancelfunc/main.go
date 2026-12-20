@@ -16,6 +16,6 @@ func main() {
 	n := 0
 	done := make(chan struct{})
 	go run(context.CancelFunc(func() { n++ }), done)
-	n = 5 // HIT(SAFE003): the closure over n crossed as a CancelFunc, which tracks its captured mutable state
+	n = 5 // HIT(SAFE003): the closure over n crossed as a CancelFunc and is now tracked
 	<-done
 }

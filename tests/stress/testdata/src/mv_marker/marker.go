@@ -70,7 +70,7 @@ func methodMarkerValue(p Pool) {
 	j.ID = 1 // HIT(SAFE003)
 }
 
-// a local alias of the marker type is resolved through types.Alias chains, so the parameter is recognized as cap.Iso.
+// a local alias of the marker type is recognised through go/types *types.Alias chain resolution.
 type Owned[T any] = cap.Iso[T]
 
 func takeAliased(j Owned[Job]) { go func() { j.ID++ }() }

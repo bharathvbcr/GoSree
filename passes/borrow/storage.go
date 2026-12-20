@@ -169,7 +169,7 @@ func (sc *storageChecker) reportAt(pos token.Pos, cat, msg string, located bool)
 	if located {
 		sc.located = append(sc.located, locatedFinding{pos: pos, cat: cat})
 	}
-	if sc.ix.Mute(pos) {
+	if sc.ix.Mute(pos, cat) {
 		return
 	}
 	p := sc.pass.Fset.Position(pos)
@@ -229,8 +229,15 @@ func commentGroupHasBorrow(cg *ast.CommentGroup) (string, bool) {
 	return "", false
 }
 
-func isBorrowTypeExpr(info *types.Info, expr ast.Expr) bool {
-	return annot.IsBorrowTypeExpr(info, expr)
+func ssaFuncObj(fn *ssa.Function) *types.Func {
+	if fn == nil {
+		return nil
+	}
+	if o := fn.Origin(); o != nil {
+		fn = o
+	}
+	obj, _ := fn.Object().(*types.Func)
+	return obj
 }
 
 func (sc *storageChecker) checkStructDeclarations() {
@@ -252,7 +259,7 @@ func (sc *storageChecker) checkStructDeclarations() {
 				for _, f := range st.Fields.List {
 					_, hasDocBorrow := commentGroupHasBorrow(f.Doc)
 					_, hasLineBorrow := commentGroupHasBorrow(f.Comment)
-					isMarker := isBorrowTypeExpr(sc.pass.TypesInfo, f.Type)
+					isMarker := annot.IsBorrowTypeExpr(sc.pass.TypesInfo, f.Type)
 
 					if hasDocBorrow || hasLineBorrow || isMarker {
 						for _, id := range f.Names {
@@ -286,7 +293,7 @@ func (sc *storageChecker) checkGlobalDeclarations() {
 				}
 				_, hasDocBorrow := commentGroupHasBorrow(vs.Doc)
 				_, hasLineBorrow := commentGroupHasBorrow(vs.Comment)
-				isMarker := isBorrowTypeExpr(sc.pass.TypesInfo, vs.Type)
+				isMarker := annot.IsBorrowTypeExpr(sc.pass.TypesInfo, vs.Type)
 
 				if hasDocBorrow || hasLineBorrow || gdHasBorrow || isMarker {
 					for _, id := range vs.Names {
@@ -1400,16 +1407,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				pos = resolveInstructionPos(ins, fn)
 			}
 			if callee := ins.Common().StaticCallee(); callee != nil {
-				var pkg *types.Package
-				var name string
-				if obj := callee.Object(); obj != nil {
-					pkg, name = obj.Pkg(), obj.Name()
-				} else if orig := callee.Origin(); orig != nil && orig.Object() != nil {
-					pkg, name = orig.Object().Pkg(), orig.Object().Name()
-				} else if callee.Pkg != nil {
-					pkg, name = callee.Pkg.Pkg, callee.Name()
-				}
-				if annot.IsCapBorrowHelperName(pkg, name) {
+				if _, ok := annot.IsCapBorrowFunc(ssaFuncObj(callee)); ok {
 					isBorrowVal[ins] = true
 					for _, arg := range ins.Common().Args {
 						isBorrowVal[arg] = true
