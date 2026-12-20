@@ -1902,6 +1902,9 @@ func (st *state) checkLeaves(ins ssa.Instruction) {
 	case *ssa.Call:
 		if sp, ok := spawnOf(x); ok && sp.via != "" {
 			leaves(sp.fn, "passed to "+sp.via+", which runs it on another goroutine")
+			for _, a := range sp.args {
+				leaves(a, "passed to "+sp.via+", which runs it on another goroutine")
+			}
 		}
 		callee := x.Call.StaticCallee()
 		if callee == nil || x.Call.IsInvoke() {

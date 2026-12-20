@@ -580,6 +580,13 @@ func (sc *storageChecker) varEscapes(v *types.Var, syntax ast.Node) bool {
 					return false
 				}
 			}
+		case *ast.CallExpr:
+			for _, arg := range sc.spawnerCallArgsAST(stmt) {
+				if sc.exprUsesVar(arg, v) {
+					escapes = true
+					return false
+				}
+			}
 		case *ast.AssignStmt:
 			for i, lhs := range stmt.Lhs {
 				if id, ok := unparen(lhs).(*ast.Ident); ok {
@@ -1451,6 +1458,35 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 					}
 				}
 			}
+			// Check callback spawners (runtime.AddCleanup, runtime.SetFinalizer, time.AfterFunc, etc.)
+			for _, sArg := range borrowSpawnerCallSSA(ins.Common()) {
+				v := sArg
+				for {
+					if mi, ok := v.(*ssa.MakeInterface); ok {
+						v = mi.X
+						continue
+					}
+					if ct, ok := v.(*ssa.ChangeType); ok {
+						v = ct.X
+						continue
+					}
+					break
+				}
+				if isBorrowVal[sArg] || isBorrowVal[v] {
+					sc.report(pos, StorageViolation,
+						"goroutine cannot capture second-class borrow")
+				}
+				if fld, ok := structHoldsBorrow[sArg]; ok {
+					sc.report(pos, StorageViolation, fmt.Sprintf(
+						"borrow stored in struct field '%s' escapes stack frame", fld))
+				} else if fld, ok := structHoldsBorrow[v]; ok {
+					sc.report(pos, StorageViolation, fmt.Sprintf(
+						"borrow stored in struct field '%s' escapes stack frame", fld))
+				} else if fld, ok := derivedHolderField(structHoldsBorrow, v); ok {
+					sc.report(pos, StorageViolation, fmt.Sprintf(
+						"borrow stored in struct field '%s' escapes stack frame", fld))
+				}
+			}
 			// Check built-in append(s, t)
 			if b, ok := ins.Common().Value.(*ssa.Builtin); ok && b.Name() == "append" {
 				for _, arg := range ins.Common().Args[1:] {
@@ -1554,8 +1590,10 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 
 		case *ssa.MakeClosure:
 			for _, b := range ins.Bindings {
-				if ptr, ok := b.Type().Underlying().(*types.Pointer); ok && !canHoldBorrow(ptr.Elem()) {
-					continue
+				if _, isAlloc := b.(*ssa.Alloc); isAlloc {
+					if ptr, ok := b.Type().Underlying().(*types.Pointer); ok && !canHoldBorrow(ptr.Elem()) {
+						continue
+					}
 				}
 				if isBorrowVal[b] {
 					isBorrowVal[ins] = true
@@ -1715,6 +1753,115 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			}
 		}
 	})
+}
+
+type borrowSpawner struct {
+	arg       int
+	extraArgs []int
+	boxed     bool
+}
+
+var borrowSpawners = map[string]borrowSpawner{
+	"time.AfterFunc":                            {arg: 1},
+	"context.AfterFunc":                         {arg: 1},
+	"(*sync.WaitGroup).Go":                      {arg: 1},
+	"(*golang.org/x/sync/errgroup.Group).Go":    {arg: 1},
+	"(*golang.org/x/sync/errgroup.Group).TryGo": {arg: 1},
+	"net/http.HandleFunc":                       {arg: 1},
+	"(*net/http.ServeMux).HandleFunc":           {arg: 2},
+	"net/http.Handle":                           {arg: 1},
+	"(*net/http.ServeMux).Handle":               {arg: 2},
+	"runtime.AddCleanup":                        {arg: 1, extraArgs: []int{2}},
+	"runtime.SetFinalizer":                      {arg: 1, boxed: true},
+}
+
+func (sc *storageChecker) spawnerCallArgsAST(call *ast.CallExpr) []ast.Expr {
+	fun := unparen(call.Fun)
+	switch f := fun.(type) {
+	case *ast.IndexExpr:
+		fun = unparen(f.X)
+	case *ast.IndexListExpr:
+		fun = unparen(f.X)
+	}
+	var id *ast.Ident
+	offset := 0
+	switch f := fun.(type) {
+	case *ast.Ident:
+		id = f
+	case *ast.SelectorExpr:
+		id = f.Sel
+		if sel, ok := sc.pass.TypesInfo.Selections[f]; ok && sel.Kind() == types.MethodVal {
+			offset = 1
+		}
+	default:
+		return nil
+	}
+	fn, ok := sc.pass.TypesInfo.Uses[id].(*types.Func)
+	if !ok || fn == nil {
+		return nil
+	}
+	sp, ok := borrowSpawners[fn.Origin().FullName()]
+	if !ok {
+		return nil
+	}
+	cbIdx := sp.arg - offset
+	if cbIdx < 0 || cbIdx >= len(call.Args) {
+		return nil
+	}
+	if sp.boxed {
+		if tv, ok := sc.pass.TypesInfo.Types[call.Args[cbIdx]]; ok && tv.IsNil() {
+			return nil
+		}
+	}
+	args := []ast.Expr{call.Args[cbIdx]}
+	for _, idx := range sp.extraArgs {
+		ai := idx - offset
+		if ai >= 0 && ai < len(call.Args) {
+			args = append(args, call.Args[ai])
+		}
+	}
+	return args
+}
+
+func borrowSpawnerCallSSA(cc *ssa.CallCommon) []ssa.Value {
+	if cc.IsInvoke() {
+		return nil
+	}
+	callee := cc.StaticCallee()
+	if callee == nil {
+		return nil
+	}
+	obj, ok := callee.Object().(*types.Func)
+	if !ok {
+		return nil
+	}
+	sp, ok := borrowSpawners[obj.Origin().FullName()]
+	if !ok || sp.arg >= len(cc.Args) {
+		return nil
+	}
+	cb := cc.Args[sp.arg]
+	if sp.boxed {
+		if c, ok := cb.(*ssa.Const); ok && c.IsNil() {
+			return nil
+		}
+		for {
+			if mi, ok := cb.(*ssa.MakeInterface); ok {
+				cb = mi.X
+				continue
+			}
+			break
+		}
+		if c, ok := cb.(*ssa.Const); ok && c.IsNil() {
+			return nil
+		}
+	}
+	vals := []ssa.Value{cb}
+	for _, idx := range sp.extraArgs {
+		if idx >= 0 && idx < len(cc.Args) {
+			vals = append(vals, cc.Args[idx])
+		}
+	}
+	return vals
 }
 
 func (sc *storageChecker) isPackageGlobal(v *types.Var) bool {

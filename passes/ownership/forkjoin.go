@@ -63,7 +63,7 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 		}
 	}
 	for i, a := range sp.args {
-		if g.val(a) != nil {
+		if i < len(f.Params) && g.val(a) != nil {
 			roots = append(roots, f.Params[i])
 		}
 	}

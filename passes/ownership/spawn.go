@@ -15,7 +15,7 @@ type spawnSite struct {
 	fn  ssa.Value       // the function (or, for a handler, the value) that runs on the other goroutine
 	// arg is the index of fn in the call's arguments, or -1 for a go statement.
 	arg int
-	// args are the arguments the parent itself passes to fn (go statements only).
+	// args are the arguments the parent itself passes to fn (go statements and spawners with extraArgs).
 	args []ssa.Value
 	// via names the spawning function, or is "" for a go statement.
 	via string
@@ -26,6 +26,12 @@ type spawnSite struct {
 type spawner struct {
 	// arg indexes the call's arguments; a static method call's receiver is argument 0.
 	arg int
+	// extraArgs indexes additional call arguments transferred to the spawned goroutine (e.g.
+	// runtime.AddCleanup's payload arg S).
+	extraArgs []int
+	// boxed: the callback argument is passed through an interface parameter (e.g. any in
+	// runtime.SetFinalizer) and may be nil.
+	boxed bool
 	// repeated: the callback may run many times, concurrently with itself (an HTTP handler). It
 	// never owns what it captured and never hands anything back.
 	repeated bool
@@ -50,6 +56,8 @@ var spawners = map[string]spawner{
 	"(*net/http.ServeMux).HandleFunc":           {arg: 2, repeated: true},
 	"net/http.Handle":                           {arg: 1, repeated: true, handler: true},
 	"(*net/http.ServeMux).Handle":               {arg: 2, repeated: true, handler: true},
+	"runtime.AddCleanup":                        {arg: 1, extraArgs: []int{2}},
+	"runtime.SetFinalizer":                      {arg: 1, boxed: true},
 }
 
 // spawnOf returns the spawn site ins is, if any.
@@ -70,12 +78,34 @@ func spawnOf(ins ssa.Instruction) (spawnSite, bool) {
 		if !ok {
 			return spawnSite{}, false
 		}
-		name := obj.FullName()
+		name := obj.Origin().FullName()
 		sp, ok := spawners[name]
 		if !ok || sp.arg >= len(cc.Args) {
 			return spawnSite{}, false
 		}
-		return spawnSite{ins: ins, fn: cc.Args[sp.arg], arg: sp.arg, via: name, spawner: sp}, true
+		fn := cc.Args[sp.arg]
+		if sp.boxed {
+			if c, ok := fn.(*ssa.Const); ok && c.IsNil() {
+				return spawnSite{}, false
+			}
+			for {
+				if mi, ok := fn.(*ssa.MakeInterface); ok {
+					fn = mi.X
+					continue
+				}
+				break
+			}
+			if c, ok := fn.(*ssa.Const); ok && c.IsNil() {
+				return spawnSite{}, false
+			}
+		}
+		var args []ssa.Value
+		for _, idx := range sp.extraArgs {
+			if idx >= 0 && idx < len(cc.Args) {
+				args = append(args, cc.Args[idx])
+			}
+		}
+		return spawnSite{ins: ins, fn: fn, arg: sp.arg, args: args, via: name, spawner: sp}, true
 	}
 	return spawnSite{}, false
 }
@@ -160,13 +190,14 @@ func spawnedFunc(prog *ssa.Program, v ssa.Value, handler bool) *ssa.Function {
 		case *ssa.ChangeType:
 			v = x.X
 		case *ssa.MakeInterface:
-			if !handler {
-				return nil
-			}
-			// http.HandlerFunc(f) boxes a converted function; any other handler runs its ServeHTTP.
+			// http.HandlerFunc(f) or a boxed callback (e.g. runtime.SetFinalizer) boxes a function;
+			// any other handler runs its ServeHTTP.
 			if _, isFunc := x.X.Type().Underlying().(*types.Signature); isFunc {
 				v = x.X
 				continue
+			}
+			if !handler {
+				return nil
 			}
 			return serveHTTP(prog, x.X.Type())
 		case *ssa.MakeClosure:

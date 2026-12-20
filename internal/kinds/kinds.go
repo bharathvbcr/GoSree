@@ -120,6 +120,12 @@ func (c *Classifier) shareable(t types.Type) bool {
 		if c.imm(t) {
 			return true
 		}
+		if name == "unique.Handle" {
+			if n, ok := t.(*types.Named); ok && n.TypeArgs().Len() == 1 {
+				return c.Shareable(n.TypeArgs().At(0))
+			}
+			return false
+		}
 	}
 	switch u := t.Underlying().(type) {
 	case *types.Basic:
