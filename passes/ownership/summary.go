@@ -624,7 +624,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			publishedAt := map[ssa.Instruction]bool{}
 			forwardedAt := map[ssa.Instruction]bool{}
 			for c := range g.region(n) {
-				for _, e := range c.events {
+				for _, e := range c.Data {
 					if e.accountedTo(i) && e.instr != nil {
 						switch e.kind {
 						case evTransfer:
@@ -731,7 +731,7 @@ func mergeLinks(a, b []Link) []Link {
 func regionScan(g *graph, n *node, f func(event) bool) bool {
 	found := false
 	for c := range g.region(n) {
-		for _, e := range c.events {
+		for _, e := range c.Data {
 			if f(e) {
 				found = true
 			}
@@ -742,7 +742,7 @@ func regionScan(g *graph, n *node, f func(event) bool) bool {
 
 func regionHas(g *graph, n *node, bad func(event) bool) bool {
 	for c := range g.region(n) {
-		for _, e := range c.events {
+		for _, e := range c.Data {
 			if bad(e) {
 				return true
 			}
@@ -754,7 +754,7 @@ func regionHas(g *graph, n *node, bad func(event) bool) bool {
 // fwdHas reports whether an event bad lies on n's forward pointee chain (pointsTo).
 func fwdHas(g *graph, n *node, bad func(event) bool) bool {
 	for _, c := range g.pointsTo(n) {
-		for _, e := range c.events {
+		for _, e := range c.Data {
 			if bad(e) {
 				return true
 			}
