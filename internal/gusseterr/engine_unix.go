@@ -43,11 +43,21 @@ var (
 	bufferMem sync.RWMutex
 )
 
-func register() error {
-	if n := C.gosree_gusset_init(); n != 0 {
-		return fmt.Errorf("gusseterr: %d engine opcodes failed to register", int(n))
+func registerError(rc int) error {
+	switch {
+	case rc == 0:
+		return nil
+	case rc == -1:
+		return fmt.Errorf("gusseterr: engine initialization panicked: %w", gusset.ErrPanic)
+	case rc < 0:
+		return fmt.Errorf("gusseterr: engine initialization failed with status %d", rc)
+	default:
+		return fmt.Errorf("gusseterr: %d engine opcodes failed to register", rc)
 	}
-	return nil
+}
+
+func register() error {
+	return registerError(int(C.gosree_gusset_init()))
 }
 
 // NativeActive reports whether the in-process Rust Gusset engine is linked.
