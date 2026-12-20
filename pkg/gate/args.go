@@ -14,8 +14,14 @@ type CompileInvocation struct {
 	HasStd bool
 	// PkgPath is the package import path passed via -p.
 	PkgPath string
+	// Lang is the Go language version passed via -lang.
+	Lang string
 	// OutputFile is the output object/archive path passed via -o.
 	OutputFile string
+	// ImportCfg is the importcfg file path passed via -importcfg.
+	ImportCfg string
+	// BuildID is the build ID passed via -buildid.
+	BuildID string
 	// GoFiles contains all positional arguments ending in ".go", including
 	// dash-prefixed filenames following "--".
 	GoFiles []string
@@ -119,9 +125,21 @@ func ParseCompileArgs(args []string) CompileInvocation {
 			if hasVal {
 				inv.PkgPath = val
 			}
+		case "lang":
+			if hasVal {
+				inv.Lang = val
+			}
 		case "o":
 			if hasVal {
 				inv.OutputFile = val
+			}
+		case "importcfg":
+			if hasVal {
+				inv.ImportCfg = val
+			}
+		case "buildid":
+			if hasVal {
+				inv.BuildID = val
 			}
 		}
 	}

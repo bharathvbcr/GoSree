@@ -2,9 +2,11 @@
 // `go build -toolexec`.
 //
 // It intercepts `compile` invocations before object files (.a / .o) are emitted,
-// verifies standard library provenance without trusting user-authored //line
-// directives, sanitizes GOFLAGS, and runs the configured go/analysis passes
-// in-process with fail-closed error handling.
+// salts `compile -V` / `compile -V=full` with a deterministic gate fingerprint so
+// gated builds never reuse ungated GOCACHE artifacts, verifies standard library
+// provenance without trusting user-authored //line directives, sanitizes GOFLAGS,
+// enforces configurable package policies, and drives go/analysis/unitchecker with
+// content-addressed sidecar `.vetx` fact caching and fail-closed error handling.
 package gate
 
 import (
@@ -14,11 +16,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/checker"
+	"golang.org/x/tools/go/analysis/unitchecker"
 	"golang.org/x/tools/go/packages"
 )
 
@@ -30,20 +32,39 @@ const (
 	ExitFindings = 3 // safety findings detected or analysis halted fail-closed
 )
 
+const fullSyntaxLoadMode = packages.NeedName |
+	packages.NeedFiles |
+	packages.NeedCompiledGoFiles |
+	packages.NeedImports |
+	packages.NeedDeps |
+	packages.NeedExportFile |
+	packages.NeedTypes |
+	packages.NeedSyntax |
+	packages.NeedTypesInfo |
+	packages.NeedTypesSizes
+
 // Config configures a compiler gate instance.
 type Config struct {
 	// Name is the binary name used in usage and diagnostic messages.
 	Name string
-	// Analyzers is the slice of analysis passes executed in-process on each
-	// non-stdlib compilation unit.
+	// Analyzers is the slice of analysis passes executed on each non-stdlib
+	// compilation unit.
 	Analyzers []*analysis.Analyzer
+
+	// ExternalBinEnv optionally names an environment variable (e.g. "GOSREE_BIN")
+	// pointing to an external unitchecker-compatible checker binary.
+	ExternalBinEnv string
+	// ExternalBinName optionally names a sibling or PATH checker binary (e.g. "gosree")
+	// used when ExternalBinEnv is unset. When neither resolves, the gate runs its
+	// built-in unitchecker driver using Analyzers.
+	ExternalBinName string
 
 	// Stdin, Stdout, and Stderr default to os.Stdin, os.Stdout, and os.Stderr.
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
 
-	// Goroot optionally overrides runtime.GOROOT() (primarily for testing).
+	// Goroot optionally overrides ResolveGOROOT() (primarily for testing).
 	Goroot string
 	// Env optionally overrides os.Environ() (primarily for testing).
 	Env []string
@@ -81,7 +102,7 @@ func (c Config) goroot() string {
 	if c.Goroot != "" {
 		return c.Goroot
 	}
-	return runtime.GOROOT()
+	return ResolveGOROOT()
 }
 
 func (c Config) environ() []string {
@@ -91,9 +112,45 @@ func (c Config) environ() []string {
 	return os.Environ()
 }
 
+func (c Config) findExternalBin() string {
+	if c.ExternalBinEnv != "" {
+		if bin := os.Getenv(c.ExternalBinEnv); bin != "" {
+			if fi, err := os.Stat(bin); err == nil && !fi.IsDir() {
+				return bin
+			}
+		}
+	}
+	if c.ExternalBinName != "" {
+		if self, err := os.Executable(); err == nil {
+			adj := filepath.Join(filepath.Dir(self), c.ExternalBinName)
+			if fi, err := os.Stat(adj); err == nil && !fi.IsDir() {
+				return adj
+			}
+		}
+		if p, err := exec.LookPath(c.ExternalBinName); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
 // Run executes the gate for args (typically os.Args[1:]) and returns the process
 // exit code.
 func Run(cfg Config, args []string) int {
+	// Internal built-in unitchecker entry point used when no external checker binary is used.
+	if os.Getenv(UnitcheckerChildEnv) == "1" {
+		if err := analysis.Validate(cfg.Analyzers); err != nil {
+			fmt.Fprintf(cfg.stderr(), "%s: invalid analyzers: %v\n", cfg.name(), err)
+			return ExitFailed
+		}
+		if len(args) != 1 {
+			fmt.Fprintf(cfg.stderr(), "%s: internal unitchecker mode requires a single .cfg path\n", cfg.name())
+			return ExitUsage
+		}
+		unitchecker.Run(args[0], cfg.Analyzers)
+		return ExitClean
+	}
+
 	if len(args) < 1 {
 		fmt.Fprintf(cfg.stderr(), "Usage: %s <tool> [args...]\n", cfg.name())
 		return ExitUsage
@@ -103,36 +160,109 @@ func Run(cfg Config, args []string) int {
 	toolArgs := args[1:]
 
 	// 1. Only intercept compiler invocations; transparently pass through asm, link, cgo, etc.
+	//    (including their -V / -V=full version queries).
 	toolName := strings.TrimSuffix(filepath.Base(tool), ".exe")
 	if toolName != "compile" {
 		return execTool(cfg, tool, toolArgs)
 	}
 
-	// 2. Single-pass, flag-aware parse of compiler arguments.
+	// 2. Single-pass, flag-aware parse of compiler arguments so flag values like
+	//    "-D -V" or "-o foo.go" are never misclassified as version queries or inputs.
 	inv := ParseCompileArgs(toolArgs)
 
-	// 3. Forward toolchain version queries (-V / -V=*) verbatim when no .go inputs exist.
-	if inv.VersionQuery {
-		return execTool(cfg, tool, toolArgs)
+	// 3. Load active policy and compute deterministic gate fingerprint (fail closed on policy error).
+	pol, err := LoadPolicy("")
+	if err != nil {
+		fmt.Fprintf(cfg.stderr(), "%s: %v\n", cfg.name(), err)
+		return ExitFindings
+	}
+	selfBin, _ := os.Executable()
+	toolBin := cfg.findExternalBin()
+	fingerprint, err := ComputeGateFingerprint(selfBin, toolBin, pol)
+	if err != nil {
+		fmt.Fprintf(cfg.stderr(), "%s: %v\n", cfg.name(), err)
+		return ExitFindings
 	}
 
-	// 4. Forward compile invocations that have no positional .go files.
+	// 4. Salt `compile -V` / `compile -V=full` only when -V appeared as a real flag
+	//    token with no positional .go inputs.
+	if inv.VersionQuery {
+		return handleCompileVersionQuery(cfg, tool, toolArgs, fingerprint)
+	}
+
+	// 5. Forward compile invocations that have no positional .go files.
 	if len(inv.GoFiles) == 0 {
 		return execTool(cfg, tool, toolArgs)
 	}
 
-	// 5. Skip verified standard library compilation units.
-	if IsStandardLibrary(inv, cfg.goroot()) {
+	// 6. Skip verified standard library compilation units.
+	goroot := cfg.goroot()
+	if IsStandardLibrary(inv, goroot) {
 		return execTool(cfg, tool, toolArgs)
 	}
 
-	// 6. Run unified fail-closed in-process analysis before invoking compile.
-	if err := RunAnalysis(cfg, inv); err != nil {
+	// 7. Apply package policy (default: enforce).
+	pkgPath := inv.PkgPath
+	if pkgPath == "" {
+		pkgPath = "main"
+	}
+	mode := pol.ModeFor(pkgPath)
+	if mode == ModeSkip {
+		return execTool(cfg, tool, toolArgs)
+	}
+
+	// 8. Execute unitchecker with sidecar .vetx fact reuse.
+	tmpDir, err := os.MkdirTemp("", "gosree-gate-unit-*")
+	if err != nil {
+		fmt.Fprintf(cfg.stderr(), "%s: failed to create temp dir: %v\n", cfg.name(), err)
+		return ExitFindings
+	}
+	defer os.RemoveAll(tmpDir)
+
+	cfgPath := filepath.Join(tmpDir, "unit.cfg")
+	vetxOut := filepath.Join(tmpDir, "out.vetx")
+	cacheDir := resolveCacheDir()
+	vetxOnly := mode == ModeFactsOnly
+
+	unitCfg, err := buildUnitcheckerConfig(inv, pol, goroot, cfg.environ(), fingerprint, cacheDir, vetxOut, vetxOnly)
+	if err != nil {
+		fmt.Fprintf(cfg.stderr(), "%s: %v\n", cfg.name(), err)
+		return ExitFindings
+	}
+	if err := writeUnitcheckerConfig(unitCfg, cfgPath); err != nil {
+		fmt.Fprintf(cfg.stderr(), "%s: failed to write unitchecker config: %v\n", cfg.name(), err)
 		return ExitFindings
 	}
 
-	// 7. Clean analysis: execute the underlying compiler.
-	return execTool(cfg, tool, toolArgs)
+	if err := runUnitchecker(cfg, toolBin, cfgPath); err != nil {
+		// Compilation halted: suppress object emission and abort the build.
+		return ExitFindings
+	}
+
+	// 9. Clean analysis (or facts-only export): execute the underlying compiler.
+	code := execTool(cfg, tool, toolArgs)
+	if code != ExitClean {
+		return code
+	}
+
+	// 10. Atomically commit exported .vetx facts to the sidecar cache.
+	var archiveKey string
+	if aid := actionIDPrefix(inv.BuildID); aid != "" {
+		archiveKey = "bid:" + aid
+	} else if inv.OutputFile != "" {
+		if k, err := readArchiveKey(inv.OutputFile); err == nil {
+			archiveKey = k
+		}
+	}
+	if archiveKey != "" {
+		dst := vetxCachePath(cacheDir, fingerprint, pkgPath, archiveKey)
+		if err := commitFileAtomic(vetxOut, dst); err != nil {
+			fmt.Fprintf(cfg.stderr(), "%s: failed to cache facts for %s: %v\n", cfg.name(), pkgPath, err)
+			return ExitFindings
+		}
+	}
+
+	return ExitClean
 }
 
 // RunAnalysis loads the compilation unit's Go files in-process with a sanitized
@@ -163,7 +293,7 @@ func RunAnalysis(cfg Config, inv CompileInvocation) error {
 
 	dir := selectLoadDir(absFiles, inv.OutputFile)
 	pkgCfg := &packages.Config{
-		Mode:    packages.LoadAllSyntax,
+		Mode:    fullSyntaxLoadMode,
 		Dir:     dir,
 		Env:     CleanEnv(cfg.environ()),
 		Overlay: overlay,

@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -116,6 +115,18 @@ func TestParseCompileArgs(t *testing.T) {
 				GoFiles:      []string{"a.go"},
 			},
 		},
+		{
+			name: "parses -lang, -importcfg, and -buildid",
+			args: []string{"-p", "example.com/pkg", "-lang=go1.27", "-importcfg", "/tmp/importcfg", "-buildid=abc/def", "-o", "/tmp/_pkg_.a", "a.go"},
+			want: CompileInvocation{
+				PkgPath:    "example.com/pkg",
+				Lang:       "go1.27",
+				OutputFile: "/tmp/_pkg_.a",
+				ImportCfg:  "/tmp/importcfg",
+				BuildID:    "abc/def",
+				GoFiles:    []string{"a.go"},
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -169,7 +180,7 @@ func TestIsStandardImportPath(t *testing.T) {
 }
 
 func TestIsStandardLibrary(t *testing.T) {
-	goroot := runtime.GOROOT()
+	goroot := ResolveGOROOT()
 	if goroot == "" {
 		t.Skip("GOROOT not available")
 	}

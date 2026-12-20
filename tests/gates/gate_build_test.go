@@ -9,15 +9,15 @@ import (
 )
 
 func TestGoBuildGateCleanPackages(t *testing.T) {
-	gateBin, _ := getGateAndGosree(t)
+	gateBin, gosreeBin := getGateAndGosree(t)
 	repoRoot := getRepoRoot(t)
 
 	// 1. Build clean library package (t1_valid)
 	t.Run("clean library package t1_valid", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		outArchive := filepath.Join(tmpDir, "t1_valid.a")
-		res := runCommand(t, repoRoot, nil,
-			"go", "build", "-toolexec="+gateBin, "-a", "-o", outArchive, "./tests/e2e/testdata/src/t1_valid")
+		res := runCommand(t, repoRoot, []string{"GOSREE_BIN=" + gosreeBin},
+			"go", "build", "-toolexec="+gateBin, "-o", outArchive, "./tests/e2e/testdata/src/t1_valid")
 		if res.code != 0 {
 			t.Fatalf("expected build exit 0 on clean package, got %d\nstdout: %s\nstderr: %s", res.code, res.stdout, res.stderr)
 		}
@@ -34,8 +34,8 @@ func TestGoBuildGateCleanPackages(t *testing.T) {
 			t.Fatalf("failed to write clean main.go: %v", err)
 		}
 		outBin := filepath.Join(tmpDir, "clean_app")
-		res := runCommand(t, repoRoot, nil,
-			"go", "build", "-toolexec="+gateBin, "-a", "-o", outBin, cleanSrc)
+		res := runCommand(t, repoRoot, []string{"GOSREE_BIN=" + gosreeBin},
+			"go", "build", "-toolexec="+gateBin, "-o", outBin, cleanSrc)
 		if res.code != 0 {
 			t.Fatalf("expected build exit 0 on clean main, got %d\nstdout: %s\nstderr: %s", res.code, res.stdout, res.stderr)
 		}
@@ -73,7 +73,7 @@ func TestGoBuildGateCleanPackages(t *testing.T) {
 }
 
 func TestGoBuildGateHaltsOnConcurrencyWitnesses(t *testing.T) {
-	gateBin, _ := getGateAndGosree(t)
+	gateBin, gosreeBin := getGateAndGosree(t)
 	repoRoot := getRepoRoot(t)
 
 	witnesses := []struct {
@@ -108,8 +108,8 @@ func TestGoBuildGateHaltsOnConcurrencyWitnesses(t *testing.T) {
 			tmpDir := t.TempDir()
 			outBin := filepath.Join(tmpDir, "should_not_exist")
 
-			res := runCommand(t, repoRoot, nil,
-				"go", "build", "-toolexec="+gateBin, "-a", "-o", outBin, w.relPath)
+			res := runCommand(t, repoRoot, []string{"GOSREE_BIN=" + gosreeBin},
+				"go", "build", "-toolexec="+gateBin, "-o", outBin, w.relPath)
 
 			// Gate verification: build MUST fail with non-zero exit code
 			if res.code == 0 {
@@ -131,7 +131,7 @@ func TestGoBuildGateHaltsOnConcurrencyWitnesses(t *testing.T) {
 }
 
 func TestGoBuildGateHaltsOnRuleViolations(t *testing.T) {
-	gateBin, _ := getGateAndGosree(t)
+	gateBin, gosreeBin := getGateAndGosree(t)
 	repoRoot := getRepoRoot(t)
 
 	rulePackages := []struct {
@@ -161,8 +161,8 @@ func TestGoBuildGateHaltsOnRuleViolations(t *testing.T) {
 			tmpDir := t.TempDir()
 			outArchive := filepath.Join(tmpDir, "should_not_exist.a")
 
-			res := runCommand(t, repoRoot, nil,
-				"go", "build", "-toolexec="+gateBin, "-a", "-o", outArchive, rp.relPath)
+			res := runCommand(t, repoRoot, []string{"GOSREE_BIN=" + gosreeBin},
+				"go", "build", "-toolexec="+gateBin, "-o", outArchive, rp.relPath)
 
 			// Gate verification: build MUST fail with non-zero exit code
 			if res.code == 0 {
@@ -187,15 +187,15 @@ func TestGoBuildGateHaltsOnRuleViolations(t *testing.T) {
 // using compiler flag injection such as -gcflags="-std", forged cgo //line directives,
 // or space-separated GOFLAGS.
 func TestGoBuildGateEvasionResistance(t *testing.T) {
-	gateBin, _ := getGateAndGosree(t)
+	gateBin, gosreeBin := getGateAndGosree(t)
 	repoRoot := getRepoRoot(t)
 
 	// 1. Evasion attempt via -gcflags="-std" on rule violation (SAFE001)
 	t.Run("evasion_gcflags_std_rule_violation_halt", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		targetArchive := filepath.Join(tmpDir, "evaded_u.a")
-		res := runCommand(t, repoRoot, nil,
-			"go", "build", "-toolexec="+gateBin, "-a", "-gcflags=-std", "-o", targetArchive, "./passes/unsafeban/testdata/src/u")
+		res := runCommand(t, repoRoot, []string{"GOSREE_BIN=" + gosreeBin},
+			"go", "build", "-toolexec="+gateBin, "-gcflags=-std", "-o", targetArchive, "./passes/unsafeban/testdata/src/u")
 
 		if res.code == 0 {
 			t.Fatalf("gate breached: expected build failure with -gcflags=-std, got exit 0")
@@ -213,8 +213,8 @@ func TestGoBuildGateEvasionResistance(t *testing.T) {
 	t.Run("evasion_gcflags_std_concurrency_witness_halt", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		targetBin := filepath.Join(tmpDir, "evaded_sp")
-		res := runCommand(t, repoRoot, nil,
-			"go", "build", "-toolexec="+gateBin, "-a", "-gcflags=-std", "-o", targetBin, "./tests/stress/testdata/src/sp_w_error")
+		res := runCommand(t, repoRoot, []string{"GOSREE_BIN=" + gosreeBin},
+			"go", "build", "-toolexec="+gateBin, "-gcflags=-std", "-o", targetBin, "./tests/stress/testdata/src/sp_w_error")
 
 		if res.code == 0 {
 			t.Fatalf("gate breached: expected build failure with -gcflags=-std, got exit 0")
@@ -232,8 +232,8 @@ func TestGoBuildGateEvasionResistance(t *testing.T) {
 	t.Run("clean_package_gcflags_std_pass", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		targetArchive := filepath.Join(tmpDir, "clean_std.a")
-		res := runCommand(t, repoRoot, nil,
-			"go", "build", "-toolexec="+gateBin, "-a", "-gcflags=-std", "-o", targetArchive, "./tests/e2e/testdata/src/t1_valid")
+		res := runCommand(t, repoRoot, []string{"GOSREE_BIN=" + gosreeBin},
+			"go", "build", "-toolexec="+gateBin, "-gcflags=-std", "-o", targetArchive, "./tests/e2e/testdata/src/t1_valid")
 
 		if res.code != 0 {
 			t.Fatalf("expected build exit 0 on clean package with -gcflags=-std, got %d\nstdout: %s\nstderr: %s", res.code, res.stdout, res.stderr)
@@ -279,8 +279,8 @@ func main() {
 		}
 
 		targetBin := filepath.Join(tmpDir, "evaded_mixed_bin")
-		res := runCommand(t, tmpDir, nil,
-			"go", "build", "-toolexec="+gateBin, "-a", "-gcflags=-std", "-o", targetBin, ".")
+		res := runCommand(t, tmpDir, []string{"GOSREE_BIN=" + gosreeBin},
+			"go", "build", "-toolexec="+gateBin, "-gcflags=-std", "-o", targetBin, ".")
 
 		if res.code == 0 {
 			t.Fatalf("gate breached: symlink stdlib evasion succeeded with exit code 0!")
@@ -364,6 +364,425 @@ func main() {
 		}
 		if _, err := os.Stat(outArchive); !os.IsNotExist(err) {
 			t.Fatalf("archive %s was emitted despite ill-typed source", outArchive)
+		}
+	})
+}
+
+// TestGoBuildGateNoCacheBypassAfterPlainBuild verifies that running a plain
+// `go build` followed by `go build -toolexec=gosree-gate` WITHOUT `-a` never
+// reuses ungated GOCACHE artifacts and halts on safety findings.
+func TestGoBuildGateNoCacheBypassAfterPlainBuild(t *testing.T) {
+	gateBin, gosreeBin := getGateAndGosree(t)
+	gocache := t.TempDir()
+	modDir := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/cachebypass\n\ngo 1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vulnSrc := `package main
+
+import "unsafe"
+
+func main() {
+	var x int
+	_ = unsafe.Pointer(&x)
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "main.go"), []byte(vulnSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env := []string{
+		"GOCACHE=" + gocache,
+		"GOSREE_BIN=" + gosreeBin,
+	}
+
+	// 1. Plain ungated build succeeds and populates GOCACHE.
+	plainOut := filepath.Join(modDir, "plain_bin")
+	plainRes := runCommand(t, modDir, env, "go", "build", "-o", plainOut, ".")
+	if plainRes.code != 0 {
+		t.Fatalf("plain go build failed: code=%d\nstdout: %s\nstderr: %s", plainRes.code, plainRes.stdout, plainRes.stderr)
+	}
+
+	// 2. Gated build WITHOUT -a must NOT reuse ungated GOCACHE and must halt on SAFE001.
+	gatedOut := filepath.Join(modDir, "gated_bin")
+	gatedRes := runCommand(t, modDir, env, "go", "build", "-toolexec="+gateBin, "-o", gatedOut, ".")
+	if gatedRes.code == 0 {
+		t.Fatalf("gate breached: gated build without -a reused ungated GOCACHE and exited 0")
+	}
+	combined := gatedRes.stdout + gatedRes.stderr
+	if !strings.Contains(combined, "SAFE001") {
+		t.Errorf("expected SAFE001 diagnostic, got:\n%s", combined)
+	}
+	if _, err := os.Stat(gatedOut); !os.IsNotExist(err) {
+		t.Fatalf("gate breached: gated binary %s was created despite SAFE001!", gatedOut)
+	}
+}
+
+// TestGoBuildGateIncrementalCacheReuseAndInvalidation verifies:
+//  1. A multi-package chain (app -> mid -> leaf) analyzes each package exactly once (linear).
+//  2. A second unchanged gated build hits GOCACHE with zero re-analysis.
+//  3. Changing the policy file or the gosree binary changes `compile -V=full` and
+//     invalidates stale gated GOCACHE entries.
+func TestGoBuildGateIncrementalCacheReuseAndInvalidation(t *testing.T) {
+	gateBin, gosreeBin := getGateAndGosree(t)
+	gocache := t.TempDir()
+	modDir := t.TempDir()
+	logFile := filepath.Join(t.TempDir(), "invocations.log")
+
+	// Create a spy wrapper script around gosree that logs the unitchecker .cfg path.
+	spyBin := filepath.Join(t.TempDir(), "gosree-spy.sh")
+	spyScript := "#!/bin/sh\n" +
+		"echo \"$1\" >> " + logFile + "\n" +
+		"exec \"" + gosreeBin + "\" \"$@\"\n"
+	if err := os.WriteFile(spyBin, []byte(spyScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(modDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile("go.mod", "module example.com/chain\n\ngo 1.27\n")
+	writeFile("leaf/leaf.go", "package leaf\n\nfunc Value() int { return 42 }\n")
+	writeFile("mid/mid.go", "package mid\n\nimport \"example.com/chain/leaf\"\n\nfunc Double() int { return leaf.Value() * 2 }\n")
+	writeFile("app/main.go", "package main\n\nimport \"example.com/chain/mid\"\n\nfunc main() { _ = mid.Double() }\n")
+
+	readCount := func() int {
+		data, err := os.ReadFile(logFile)
+		if err != nil {
+			return 0
+		}
+		trimmed := strings.TrimSpace(string(data))
+		if trimmed == "" {
+			return 0
+		}
+		return len(strings.Split(trimmed, "\n"))
+	}
+
+	env := []string{
+		"GOCACHE=" + gocache,
+		"GOSREE_BIN=" + spyBin,
+	}
+
+	// 1. First gated build: each of the 3 packages (leaf, mid, app) is analyzed once.
+	res1 := runCommand(t, modDir, env, "go", "build", "-toolexec="+gateBin, "./...")
+	if res1.code != 0 {
+		t.Fatalf("first gated build failed: code=%d\nstdout: %s\nstderr: %s", res1.code, res1.stdout, res1.stderr)
+	}
+	count1 := readCount()
+	if count1 != 3 {
+		t.Fatalf("expected exactly 3 linear unitchecker invocations (leaf, mid, app), got %d", count1)
+	}
+
+	// 2. Second unchanged gated build: GOCACHE hit, zero new analyzer invocations.
+	res2 := runCommand(t, modDir, env, "go", "build", "-toolexec="+gateBin, "./...")
+	if res2.code != 0 {
+		t.Fatalf("second gated build failed: code=%d\nstdout: %s\nstderr: %s", res2.code, res2.stdout, res2.stderr)
+	}
+	count2 := readCount()
+	if count2 != count1 {
+		t.Fatalf("expected second unchanged build to hit GOCACHE (0 new invocations), got %d new invocations", count2-count1)
+	}
+
+	// 3. Policy change alters compile -V=full and invalidates stale gated GOCACHE entries.
+	compileToolOut, err := exec.Command("go", "tool", "-n", "compile").CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to locate compile tool: %v", err)
+	}
+	compileTool := strings.TrimSpace(string(compileToolOut))
+
+	vBefore := runCommand(t, modDir, env, gateBin, compileTool, "-V=full")
+	if vBefore.code != 0 {
+		t.Fatalf("compile -V=full failed: %s", vBefore.stderr)
+	}
+
+	polPath := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(polPath, []byte(`{"default":"enforce","rules":[{"prefix":"example.com/unrelated","mode":"skip"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	envWithPol := append(append([]string{}, env...), "GOSREE_GATE_POLICY="+polPath)
+
+	vAfterPol := runCommand(t, modDir, envWithPol, gateBin, compileTool, "-V=full")
+	if vAfterPol.code != 0 {
+		t.Fatalf("compile -V=full with policy failed: %s", vAfterPol.stderr)
+	}
+	if vAfterPol.stdout == vBefore.stdout {
+		t.Fatalf("expected policy change to alter compile -V=full output, both were %q", vBefore.stdout)
+	}
+
+	res3 := runCommand(t, modDir, envWithPol, "go", "build", "-toolexec="+gateBin, "./...")
+	if res3.code != 0 {
+		t.Fatalf("gated build after policy change failed: code=%d\nstdout: %s\nstderr: %s", res3.code, res3.stdout, res3.stderr)
+	}
+	count3 := readCount()
+	if count3 != count2+3 {
+		t.Fatalf("expected policy change to invalidate GOCACHE and re-analyze 3 packages, got %d new invocations", count3-count2)
+	}
+
+	// 4. Changing the resolved gosree binary alters compile -V=full and invalidates GOCACHE.
+	if err := os.WriteFile(spyBin, []byte(spyScript+"# rebuilt\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	vAfterBin := runCommand(t, modDir, envWithPol, gateBin, compileTool, "-V=full")
+	if vAfterBin.code != 0 {
+		t.Fatalf("compile -V=full after gosree change failed: %s", vAfterBin.stderr)
+	}
+	if vAfterBin.stdout == vAfterPol.stdout {
+		t.Fatalf("expected gosree binary change to alter compile -V=full output, both were %q", vAfterPol.stdout)
+	}
+
+	res4 := runCommand(t, modDir, envWithPol, "go", "build", "-toolexec="+gateBin, "./...")
+	if res4.code != 0 {
+		t.Fatalf("gated build after gosree change failed: code=%d\nstdout: %s\nstderr: %s", res4.code, res4.stdout, res4.stderr)
+	}
+	count4 := readCount()
+	if count4 != count3+3 {
+		t.Fatalf("expected gosree binary change to invalidate GOCACHE and re-analyze 3 packages, got %d new invocations", count4-count3)
+	}
+}
+
+// TestGoBuildGateSidecarVetxEvictionFailClosed verifies that if the sidecar
+// .vetx cache is evicted while GOCACHE still holds a compiled dependency .a,
+// recompiling a dependent package fails closed with a clear rebuild diagnostic.
+func TestGoBuildGateSidecarVetxEvictionFailClosed(t *testing.T) {
+	gateBin, gosreeBin := getGateAndGosree(t)
+	gocache := t.TempDir()
+	vetxCache := t.TempDir()
+	modDir := t.TempDir()
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(modDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile("go.mod", "module example.com/evict\n\ngo 1.27\n")
+	writeFile("dep/dep.go", "package dep\n\nfunc Value() int { return 1 }\n")
+	writeFile("app/main.go", "package main\n\nimport \"example.com/evict/dep\"\n\nfunc main() { _ = dep.Value() }\n")
+
+	env := []string{
+		"GOCACHE=" + gocache,
+		"GOSREE_GATE_CACHE=" + vetxCache,
+		"GOSREE_BIN=" + gosreeBin,
+	}
+
+	// 1. Initial gated build populates both GOCACHE and GOSREE_GATE_CACHE.
+	res1 := runCommand(t, modDir, env, "go", "build", "-toolexec="+gateBin, "./...")
+	if res1.code != 0 {
+		t.Fatalf("initial build failed: code=%d\nstderr: %s", res1.code, res1.stderr)
+	}
+
+	// 2. Evict sidecar .vetx cache while leaving GOCACHE intact, then modify app/main.go
+	//    so dep is served from GOCACHE while app must be recompiled.
+	if err := os.RemoveAll(vetxCache); err != nil {
+		t.Fatal(err)
+	}
+	writeFile("app/main.go", "package main\n\nimport \"example.com/evict/dep\"\n\nfunc main() { _ = dep.Value() + 1 }\n")
+
+	res2 := runCommand(t, modDir, env, "go", "build", "-toolexec="+gateBin, "./...")
+	if res2.code == 0 {
+		t.Fatalf("expected fail-closed build failure after sidecar .vetx eviction, got exit 0")
+	}
+	combined := res2.stdout + res2.stderr
+	if !strings.Contains(combined, "missing cached facts (.vetx)") || !strings.Contains(combined, "go build -a") {
+		t.Errorf("expected clear rebuild diagnostic, got:\n%s", combined)
+	}
+
+	// 3. Rebuilding with -a regenerates facts and succeeds.
+	res3 := runCommand(t, modDir, env, "go", "build", "-toolexec="+gateBin, "-a", "./...")
+	if res3.code != 0 {
+		t.Fatalf("rebuild with -a failed: code=%d\nstderr: %s", res3.code, res3.stderr)
+	}
+}
+
+// TestGoBuildGateThirdPartyPolicyModes verifies enforce, facts-only (with
+// cross-package ownership and errcheck fact propagation), skip, and fail-closed
+// behavior on invalid policies.
+func TestGoBuildGateThirdPartyPolicyModes(t *testing.T) {
+	gateBin, gosreeBin := getGateAndGosree(t)
+	gocache := t.TempDir()
+	modDir := t.TempDir()
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(modDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile("go.mod", `module example.com/firstparty
+
+go 1.27
+
+require example.com/thirdparty v0.0.0
+
+replace example.com/thirdparty => ./thirdparty
+`)
+	writeFile("thirdparty/go.mod", "module example.com/thirdparty\n\ngo 1.27\n")
+	// Third-party package has a SAFE001 violation, plus exported functions whose
+	// ownership.FuncFact (Spawn) and errcheck.FuncFact (MayNilErr) must propagate
+	// to first-party callers in facts-only mode.
+	writeFile("thirdparty/lib/lib.go", `package lib
+
+import "unsafe"
+
+type MyErr struct{}
+
+func (*MyErr) Error() string { return "thirdparty error" }
+
+func UnsafeHelper(p *int) uintptr {
+	return uintptr(unsafe.Pointer(p))
+}
+
+func Spawn(fn func()) {
+	go fn()
+}
+
+func MayNilErr(flag bool) *MyErr {
+	if flag {
+		return &MyErr{}
+	}
+	return nil
+}
+`)
+	writeFile("cleanapp/main.go", `package main
+
+import "example.com/thirdparty/lib"
+
+func main() {
+	x := 1
+	_ = lib.UnsafeHelper(&x)
+}
+`)
+	writeFile("badownership/main.go", `package main
+
+import "example.com/thirdparty/lib"
+
+func main() {
+	x := new(int)
+	lib.Spawn(func() { _ = *x })
+	*x = 2
+}
+`)
+	writeFile("baderrcheck/main.go", `package main
+
+import "example.com/thirdparty/lib"
+
+func wrap(flag bool) error {
+	return lib.MayNilErr(flag)
+}
+
+func main() {
+	if err := wrap(false); err != nil {
+		panic(err)
+	}
+}
+`)
+
+	baseEnv := []string{
+		"GOCACHE=" + gocache,
+		"GOSREE_BIN=" + gosreeBin,
+	}
+
+	// 1. Default strict mode (enforce): third-party SAFE001 halts the build.
+	t.Run("default_enforce_halts_thirdparty", func(t *testing.T) {
+		outBin := filepath.Join(t.TempDir(), "cleanapp")
+		res := runCommand(t, modDir, baseEnv, "go", "build", "-toolexec="+gateBin, "-o", outBin, "./cleanapp")
+		if res.code == 0 {
+			t.Fatalf("expected enforce mode to halt on third-party SAFE001")
+		}
+		if !strings.Contains(res.stdout+res.stderr, "SAFE001") {
+			t.Errorf("expected SAFE001 diagnostic, got:\n%s%s", res.stdout, res.stderr)
+		}
+	})
+
+	// 2. facts-only mode: third-party compiles cleanly, while first-party callers
+	//    still receive ownership (SAFE003 via Spawn) and errcheck (ERR004 via MayNilErr) facts.
+	factsPolicy := filepath.Join(t.TempDir(), "facts-only.json")
+	if err := os.WriteFile(factsPolicy, []byte(`{
+  "default": "enforce",
+  "rules": [
+    {"prefix": "example.com/thirdparty", "mode": "facts-only"}
+  ]
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	factsEnv := append(append([]string{}, baseEnv...), "GOSREE_GATE_POLICY="+factsPolicy)
+
+	t.Run("facts_only_clean_caller_passes", func(t *testing.T) {
+		outBin := filepath.Join(t.TempDir(), "cleanapp")
+		res := runCommand(t, modDir, factsEnv, "go", "build", "-toolexec="+gateBin, "-o", outBin, "./cleanapp")
+		if res.code != 0 {
+			t.Fatalf("expected facts-only mode to allow clean caller, got code=%d\nstdout: %s\nstderr: %s", res.code, res.stdout, res.stderr)
+		}
+	})
+
+	t.Run("facts_only_propagates_ownership_facts", func(t *testing.T) {
+		outBin := filepath.Join(t.TempDir(), "badownership")
+		res := runCommand(t, modDir, factsEnv, "go", "build", "-toolexec="+gateBin, "-o", outBin, "./badownership")
+		if res.code == 0 {
+			t.Fatalf("expected ownership fact from facts-only third-party to trigger SAFE003 in caller")
+		}
+		if !strings.Contains(res.stdout+res.stderr, "SAFE003") {
+			t.Errorf("expected SAFE003 diagnostic from propagated FuncFact.Spawns, got:\n%s%s", res.stdout, res.stderr)
+		}
+	})
+
+	t.Run("facts_only_propagates_errcheck_facts", func(t *testing.T) {
+		outBin := filepath.Join(t.TempDir(), "baderrcheck")
+		res := runCommand(t, modDir, factsEnv, "go", "build", "-toolexec="+gateBin, "-o", outBin, "./baderrcheck")
+		if res.code == 0 {
+			t.Fatalf("expected errcheck fact from facts-only third-party to trigger ERR004 in caller")
+		}
+		if !strings.Contains(res.stdout+res.stderr, "ERR004") {
+			t.Errorf("expected ERR004 diagnostic from propagated errcheck.FuncFact, got:\n%s%s", res.stdout, res.stderr)
+		}
+	})
+
+	// 3. skip mode: bypasses analysis of explicitly trusted third-party module.
+	skipPolicy := filepath.Join(t.TempDir(), "skip.json")
+	if err := os.WriteFile(skipPolicy, []byte(`{
+  "default": "enforce",
+  "rules": [
+    {"prefix": "example.com/thirdparty", "mode": "skip"}
+  ]
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skipEnv := append(append([]string{}, baseEnv...), "GOSREE_GATE_POLICY="+skipPolicy)
+
+	t.Run("skip_mode_allows_clean_caller", func(t *testing.T) {
+		outBin := filepath.Join(t.TempDir(), "cleanapp")
+		res := runCommand(t, modDir, skipEnv, "go", "build", "-toolexec="+gateBin, "-o", outBin, "./cleanapp")
+		if res.code != 0 {
+			t.Fatalf("expected skip mode to allow clean caller, got code=%d\nstdout: %s\nstderr: %s", res.code, res.stdout, res.stderr)
+		}
+	})
+
+	// 4. Missing policy file fails closed.
+	t.Run("missing_policy_fails_closed", func(t *testing.T) {
+		outBin := filepath.Join(t.TempDir(), "cleanapp")
+		badEnv := append(append([]string{}, baseEnv...), "GOSREE_GATE_POLICY="+filepath.Join(t.TempDir(), "missing.json"))
+		res := runCommand(t, modDir, badEnv, "go", "build", "-toolexec="+gateBin, "-o", outBin, "./cleanapp")
+		if res.code == 0 {
+			t.Fatalf("expected missing policy file to fail closed, got exit 0")
 		}
 	})
 }

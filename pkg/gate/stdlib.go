@@ -4,9 +4,48 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 )
+
+var (
+	gorootOnce sync.Once
+	gorootVal  string
+)
+
+// ResolveGOROOT returns the active Go toolchain GOROOT without relying on the
+// deprecated runtime.GOROOT().
+func ResolveGOROOT() string {
+	gorootOnce.Do(func() {
+		if root := strings.TrimSpace(os.Getenv("GOROOT")); root != "" {
+			gorootVal = root
+			return
+		}
+		out, err := exec.Command("go", "env", "GOROOT").Output()
+		if err != nil {
+			return
+		}
+		gorootVal = strings.TrimSpace(string(out))
+	})
+	return gorootVal
+}
+
+// IsStdlibPackage reports whether pkgPath is a valid standard library import
+// path whose directory exists strictly inside $GOROOT/src.
+func IsStdlibPackage(pkgPath, goroot string) bool {
+	if pkgPath == "" || goroot == "" || !IsStandardImportPath(pkgPath) {
+		return false
+	}
+	gorootSrc := filepath.Join(filepath.Clean(goroot), "src")
+	stdDir := filepath.Join(gorootSrc, filepath.FromSlash(pkgPath))
+	if !dirStrictlyUnder(stdDir, gorootSrc) {
+		return false
+	}
+	fi, err := os.Stat(stdDir)
+	return err == nil && fi.IsDir()
+}
 
 // maxHeaderBytes caps file reads when checking generated cgo headers so the gate
 // never performs unbounded reads on untrusted inputs.
@@ -215,7 +254,7 @@ func isValidStdlibGeneratedCgoFile(filePath, workDir, stdDir string) bool {
 		}
 		return hasCgoGeneratedHeader(filePath)
 
-	case base == "_cgo_gotypes.go":
+	case base == "_cgo_gotypes.go", base == "_cgo_export.go":
 		return hasCgoGeneratedHeader(filePath)
 
 	case base == "_cgo_import.go":
