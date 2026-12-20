@@ -127,7 +127,7 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 			printFlags = truthy()
 		case name == "fix" || name == "diff":
 			if truthy() {
-				return plan{}, errors.New("-" + name + " is not supported: gosree offers no suggested fixes, and the driver exits 0 and prints no findings in this mode, so a gate would pass code that has findings")
+				return plan{}, errors.New("-" + name + " is not supported on normal gosree checks (the driver exits 0 and prints no findings in this mode, so a gate would pass code that has findings); use 'gosree fix --prune-stale' to prune stale directives")
 			}
 		case name == "tags":
 			if v := strings.TrimSpace(f.value); v != "" {
@@ -198,6 +198,7 @@ func hasFalse(enabled map[string]bool, name string) bool {
 // covers says what each analysis pass checks, for the warning when one is switched off.
 var covers = map[string]string{
 	"safeannot":     "directive parsing, SAFE007",
+	"safestale":     "stale escape hatch detection, SAFE007",
 	"safeunsafe":    "SAFE001, the unsafe ban",
 	"safeownership": "the ownership and sharing rules SAFE002 to SAFE009 and CAP003",
 	"borrow":        "the borrow rules",

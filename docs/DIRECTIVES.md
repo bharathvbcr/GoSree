@@ -17,8 +17,8 @@ All GoSree comment directives adhere to standard Go comment conventions:
 - **No whitespace** between the leading slashes and `gosree:`.
 - Directives may appear as line comments (`//gosree:...`) or inline block comments (`/*gosree:...*/`).
 - A trailing `// note` after a directive is commentary, not arguments. The verb ends at any whitespace.
-- The verbs are `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut` and `ref` (`internal/annot/nearmiss.go`, `verbs`).
-- An unknown verb is reported as `SAFE007`: `unknown directive //gosree:frobnicate (known: unsafe, iso, imm, guarded_by, holds, mub, rob, mut, ref)`.
+- The verbs are `unsafe`, `trust`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut` and `ref` (`internal/annot/nearmiss.go`, `verbs`).
+- An unknown verb is reported as `SAFE007`: `unknown directive //gosree:frobnicate (known: unsafe, trust, iso, imm, guarded_by, holds, mub, rob, mut, ref)`.
 - A **near miss** is reported as `SAFE007` too. It is a comment whose text, after the comment marker and optional white space, starts with `gosree:` in any letter case but that is not a valid directive: `// gosree:iso p`, `//Gosree:holds mu`, `/* gosree:mut */`. `gofmt` rewrites a bare `//gosree:` to `// gosree:`, which is why the no-space spelling is the one that works. The rule (`internal/annot/nearmiss.go`) is that when a space follows the colon the word must be a verb exactly, so prose such as `// gosree: this lock is held` is left alone. When the word follows the colon directly (`//Gosree:guardedby`) it is a near miss if it is within edit distance 2 of `guarded_by`, 1 of `unsafe` or `holds`, or 0 of the three-letter verbs, ignoring case.
 
 ```mermaid
@@ -169,7 +169,7 @@ type SafeCounter struct {
 ```
 
 - **Scope:** Unexported struct fields, unexported package variables, local variables. The mutex must be a sibling field, a package variable, or a local in scope, of type `sync.Mutex`/`sync.RWMutex`. Guarding an exported name, guarding the mutex itself, an embedded field, or a second guard on one variable is `SAFE007`.
-- **Several names on one declaration:** extra names after the mutex (`//gosree:guarded_by mu a`) restrict the guard to those names.
+- **Several names on one declaration:** extra names after the mutex (`//gosree:guarded_by mu a`) restrict the guard to those names. Every listed name must match a field or variable in that declaration; an unknown filter name is reported as `SAFE007`.
 - **Access Discipline (`SAFE009`):**
   - Read access requires `mu.Lock()` or `mu.RLock()`.
   - Write access requires `mu.Lock()`.
@@ -194,22 +194,41 @@ func (s *SafeCounter) incrementLocked() {
 
 ---
 
-### 2.7 `//gosree:unsafe <reason>` (Scoped Escape Hatch)
+### 2.7 `//gosree:unsafe(RULE,...) <reason>` and `//gosree:trust(<binding>, iso|imm) <reason>` (Scoped Escape Hatches & Witnesses)
 
-Selectively suppresses diagnostics for the attached statement, spec, or function declaration.
+Selectively suppresses specific diagnostics or attaches a scoped transfer / shared-load witness to the attached statement, spec, or function declaration.
 
 ```go
-//gosree:unsafe legacy interop with external library
-externalLibrary.UnsafeCall(ptr)
+// Local per-rule suppression (requires explicit rule ID(s)):
+//gosree:unsafe(SAFE001) legacy C interop pointer cast
+_ = unsafe.Pointer(ptr)
+
+// Transfer-scoped witness (suppresses SAFE002, SAFE003, SAFE003-forkjoin, SAFE004
+// derived from this exact transfer root, without silencing SAFE001/006/008/009/CAP003):
+//gosree:unsafe(TRANSFER) worker only reads immutable header fields
+go worker(req)
+
+// Binding-scoped transfer or shared-load witness:
+//gosree:trust(req, iso) exclusive handoff of req only
+go workerTwo(req, other)
+
+//gosree:unsafe(SHARED_LOAD) exclusive writer owns loaded snapshot
+cfg := liveConfig.Load()
+cfg.Port = 8080
 ```
 
-- **Requirement:** A reason with at least one letter or digit. A missing or invisible-only reason, an unattached hatch, a hatch on the line of a multi-line block's opening brace, or an exact duplicate scope is `SAFE007`.
-- **Coverage:** On its own line above a statement, or in a declaration's doc comment, it covers the whole statement or declaration. At the end of a code line it covers that line's statement except the bodies of multi-line blocks in it.
-- **Borrow-conflict span:** `BORROW002` is reported at the second borrow of a pair. A hatch whose coverage (above) contains the statement of *either* borrow of the pair mutes it, so a hatch on the first borrow silences a conflict reported at the second; a hatch on some other statement between them does not. Both hatches are recorded as used when both cover a borrow site.
-- **Shared-load writes (`SAFE005`):** a write through a value loaded from an atomic container (`atomic.Pointer.Load`, `atomic.Value.Load`) is muted by a hatch on the `Load` only while *every* `Load` that reaches the written value is hatched. If an unhatched `Load` of the same container reaches the same write, even through a different chain of calls (directly or through helpers), the write is reported and the hatch on the other `Load` mutes nothing for it. Reaching is followed to a fixpoint before anything is reported, so the verdict, and whether `safestale` counts the hatch as used, does not depend on how many calls lie between a `Load` and the write. A hatch that mutes nothing else is then stale.
-- **Which passes honor it:** `unsafeban`, `ownership`, `borrow` (`passes/borrow/check.go`, `passes/borrow/storage.go`) and `errcheck` (mutes `ERR001`-`ERR005`, `passes/errcheck/errcheck.go`). Each pass reports a muted finding through `Index.Mute`, which is what marks the hatch as used. An escape hatch that mutes only a `BORROW004` or `ERR001` finding is properly recorded as used and is never falsely flagged as stale (`RB-STALE`).
+- **Explicit Rule or Witness Required:** Bare `//gosree:unsafe <reason>` is rejected as `SAFE007`. Every `//gosree:unsafe(...)` directive must list one or more valid rule IDs (`SAFE001`–`SAFE009`, `CAP003`, `BORROW001`–`BORROW005`, `ERR001`–`ERR005`, `SAFEERR001`–`SAFEERR005`) or witness tags (`TRANSFER`, `SHARED_LOAD`), followed by a reason with at least one letter or digit. Duplicate rules within one directive or overlapping rules on the same scope are `SAFE007`.
+- **Transfer Witnesses (`TRANSFER`, `//gosree:trust(<binding>, iso)`):** Bound to the exact transfer root (channel send, `go` statement, or move call). Suppresses only derived ownership findings (`SAFE002`, `SAFE003`, `SAFE003-forkjoin`, `SAFE004`) originating from that transfer root (and matching `<binding>` for `//gosree:trust`). Fails closed for `SAFE001`, `SAFE006`, `SAFE008`, `SAFE009`, `CAP003`, nested transfers inside closures, and other unhatched transfers.
+- **Shared-Load Witnesses (`SHARED_LOAD`, `//gosree:trust(<binding>, imm)`):** Suppresses only `SAFE005` writes whose sole unhatched origin is that `atomic.Pointer.Load` / `atomic.Value.Load` call. If an unhatched `Load` also reaches the same write, the write is reported and the witness mutes nothing for it.
+- **Coverage:** On its own line above a statement, or in a declaration's doc comment, a hatch covers the whole statement or declaration. At the end of a code line it covers that line's statement except the bodies of multi-line blocks in it. Transfer witnesses also exclude nested `func` literal bodies so an outer `go func() { ... }()` witness never masks an unhatched transfer inside the closure.
+- **Borrow-conflict span:** `BORROW002` is reported at the second borrow of a pair and is muted only by a hatch covering that second borrow's position.
+- **Which passes honor it:** `unsafeban`, `ownership`, `borrow` (`passes/borrow/check.go`, `passes/borrow/storage.go`) and `errcheck` (`passes/errcheck/errcheck.go`). Each pass records muted findings through `Index.Mute` / `Index.MarkWitnessUsed` per `(directive, rule/tag)`.
 - **Auditability:** `cmd/gosree-corpus` reports a hatch ratio (suppressed transfers over all transfers, `hatch_ratio` in its JSON).
-- **Stale Detection:** The `safestale` analyzer (`internal/annot/stale`) reports a hatch that mutes nothing as `SAFE007` (`stale escape hatch: this //gosree:unsafe mutes no finding of any rule; remove it`), but `cmd/gosree` does not register it, so the shipped binary does not emit that diagnostic. The ownership pass still counts such scopes in its stats (`UnsafeStale`).
+- **Stale Detection & Pruning:** Both `gosree` and `gosree-gate` run `safestale` (`internal/annot/stale`) and report unused directives or unused rule tags within a multi-rule directive as `SAFE007` (exit code 3). `safestale` attaches `analysis.SuggestedFix` edits that remove whole stale directives or prune unused rule tags. To apply only `SAFE007` stale-pruning edits, run:
+  ```bash
+  gosree fix --prune-stale ./...
+  ```
+  Normal `gosree` runs continue to refuse `-fix` (exit code 2), and `gosree-gate` remains strictly read-only.
 
 ---
 

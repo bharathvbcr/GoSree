@@ -3,7 +3,10 @@
 // Directives are ordinary Go line comments with no space after the slashes, so gofmt, gopls and the
 // compiler leave them alone:
 //
-//	//gosree:unsafe <reason>   exempts the statement or declaration it is attached to from every gosree rule
+//	//gosree:unsafe(RULE,...) <reason>   exempts the statement or declaration it is attached to from the listed gosree rule(s)
+//	//gosree:unsafe(TRANSFER) <reason>   exempts transfer-derived findings (SAFE002, SAFE003, SAFE004) for the attached transfer
+//	//gosree:unsafe(SHARED_LOAD) <reason> exempts SAFE005 writes whose sole origin is the attached shared Load
+//	//gosree:trust(x, iso|imm) <reason>  binding-scoped transfer (iso) or shared-load (imm) witness
 //	//gosree:iso p, q          on a func: parameters p and q are owned; passing an argument to them moves it
 //	//gosree:imm               on a type: values of the type are deeply immutable
 //	//gosree:guarded_by mu     on a struct field, package variable or local: every access must hold mu, a
@@ -76,12 +79,14 @@ type span struct{ start, end token.Pos }
 
 // Index holds the directives of one package.
 type Index struct {
-	// hatches are the //gosree:unsafe scopes, in source order.
-	hatches []*hatch
-	// used marks the //gosree:unsafe scopes that muted at least one finding. Every pass that requires
-	// this analyzer shares the Index and may run concurrently, so mu guards it.
+	// hatches are the //gosree:unsafe(...) and //gosree:trust(...) scopes, in source order.
+	hatches  []*hatch
+	hasTrust bool
+	// used marks the hatch scopes and specific normalized rule/witness tags that muted at least
+	// one finding. Every pass that requires this analyzer shares the Index and may run concurrently,
+	// so mu guards it.
 	mu   sync.Mutex
-	used map[int]bool
+	used map[int]map[string]bool
 	// IsoVars holds the parameters named by //gosree:iso.
 	IsoVars map[*types.Var]bool
 	// ImmTypes holds the types annotated //gosree:imm. They are candidates: the ownership pass decides
@@ -132,70 +137,209 @@ func (ix *Index) BorrowAt(pos token.Pos) BorrowKind {
 	return ix.Borrows[pos]
 }
 
-// Suppressed reports whether pos lies inside a //gosree:unsafe scope. It only asks;
-// a pass that mutes a finding because of the scope calls Mute, so the scope is not counted as stale.
-func (ix *Index) Suppressed(pos token.Pos) bool { return ix.scope(pos) >= 0 }
+// Suppressed reports whether pos lies inside a //gosree:unsafe scope that explicitly lists rule.
+// It only asks; a pass that mutes a finding because of the scope calls Mute, so the scope and rule
+// are not counted as stale.
+func (ix *Index) Suppressed(pos token.Pos, rule string) bool { return ix.scope(pos, rule) >= 0 }
 
-// scope returns the innermost //gosree:unsafe scope covering pos, or -1.
-func (ix *Index) scope(pos token.Pos) int {
+// scope returns the innermost //gosree:unsafe scope covering pos for normalized rule, or -1.
+func (ix *Index) scope(pos token.Pos, rule string) int {
+	norm := normalizeRule(rule)
+	if norm == "" {
+		return -1
+	}
 	best := -1
 	for i, h := range ix.hatches {
-		if h.covers(pos) && (best < 0 || h.size() < ix.hatches[best].size()) {
+		if h.covers(pos, norm) && (best < 0 || h.size() < ix.hatches[best].size()) {
 			best = i
 		}
 	}
 	return best
 }
 
-// Mute reports whether pos lies inside a //gosree:unsafe scope and, if it does, records that the
-// innermost such scope muted a finding.
-func (ix *Index) Mute(pos token.Pos) bool {
-	i := ix.scope(pos)
+// Mute reports whether pos lies inside a //gosree:unsafe scope that explicitly lists rule and, if
+// it does, records that the innermost such scope muted a finding for that rule.
+func (ix *Index) Mute(pos token.Pos, rule string) bool {
+	norm := normalizeRule(rule)
+	if norm == "" {
+		return false
+	}
+	i := ix.scope(pos, norm)
 	if i < 0 {
 		return false
+	}
+	ix.markUsed(i, norm)
+	return true
+}
+
+func (ix *Index) markUsed(i int, tag string) {
+	if i < 0 || i >= len(ix.hatches) {
+		return
 	}
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	if ix.used == nil {
-		ix.used = map[int]bool{}
+		ix.used = map[int]map[string]bool{}
 	}
-	ix.used[i] = true
-	return true
+	if ix.used[i] == nil {
+		ix.used[i] = map[string]bool{}
+	}
+	ix.used[i][tag] = true
 }
 
-// StaleScopes counts the //gosree:unsafe scopes that have muted nothing so far. Read it after every pass
-// over the package has run: a scope one pass leaves unused may mute another pass's finding.
+// MatchTransferWitness returns the innermost transfer-witness directive (//gosree:unsafe(TRANSFER)
+// or //gosree:trust(<binding>, iso)) covering pos (and matching one of bindings for trust), or
+// (-1, "", false) if none matches. It prefers a binding-specific //gosree:trust over a generic
+// //gosree:unsafe(TRANSFER) of the same scope size.
+func (ix *Index) MatchTransferWitness(pos token.Pos, bindings []string) (int, string, bool) {
+	best, bestTag := -1, ""
+	for i, h := range ix.hatches {
+		tag, ok := h.coversTransfer(pos, bindings)
+		if !ok {
+			continue
+		}
+		if best < 0 || h.size() < ix.hatches[best].size() || (h.size() == ix.hatches[best].size() && h.isTrust && !ix.hatches[best].isTrust) {
+			best, bestTag = i, tag
+		}
+	}
+	if best < 0 {
+		return -1, "", false
+	}
+	return best, bestTag, true
+}
+
+// MatchSharedLoadWitness returns the innermost shared-load witness directive
+// (//gosree:unsafe(SHARED_LOAD) or //gosree:trust(<binding>, imm)) covering pos (and matching one
+// of bindings for trust), or (-1, "", false) if none matches.
+func (ix *Index) MatchSharedLoadWitness(pos token.Pos, bindings []string) (int, string, bool) {
+	best, bestTag := -1, ""
+	for i, h := range ix.hatches {
+		tag, ok := h.coversSharedLoad(pos, bindings)
+		if !ok {
+			continue
+		}
+		if best < 0 || h.size() < ix.hatches[best].size() || (h.size() == ix.hatches[best].size() && h.isTrust && !ix.hatches[best].isTrust) {
+			best, bestTag = i, tag
+		}
+	}
+	if best < 0 {
+		return -1, "", false
+	}
+	return best, bestTag, true
+}
+
+// MarkWitnessUsed records that the witness directive at hatchIdx muted at least one derived finding.
+func (ix *Index) MarkWitnessUsed(hatchIdx int, tag string) {
+	ix.markUsed(hatchIdx, tag)
+}
+
+// StaleScopes counts the stale escape-hatch entries (unused hatches and unused rule/witness tags)
+// so far. Read it after every pass over the package has run: a scope one pass leaves unused may
+// mute another pass's finding.
 func (ix *Index) StaleScopes() int {
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	return len(ix.hatches) - len(ix.used)
+	return len(ix.StaleHatches())
 }
 
-// StaleHatches returns, in source order, the //gosree:unsafe directives that have muted nothing so far.
-// Like StaleScopes, it is the final answer only once every pass that can mute has run on the package.
+// StaleHatches returns, in source order, the //gosree:unsafe(...) and //gosree:trust(...)
+// directives (or specific unused rule/witness entries within multi-tag directives) that have muted
+// nothing so far. Like StaleScopes, it is the final answer only once every pass that can mute has
+// run on the package.
 func (ix *Index) StaleHatches() []Hatch {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	var stale []Hatch
 	for i, h := range ix.hatches {
-		if !ix.used[i] {
-			stale = append(stale, Hatch{h.at, h.atEnd})
+		usedRules := ix.used[i]
+		if len(usedRules) == 0 {
+			stale = append(stale, Hatch{
+				Pos:       h.at,
+				End:       h.atEnd,
+				DeletePos: h.deletePos,
+				DeleteEnd: h.deleteEnd,
+				IsTrust:   h.isTrust,
+			})
+			continue
+		}
+		if h.isTrust {
+			continue
+		}
+		var remaining []string
+		for _, r := range h.rules {
+			if usedRules[r] {
+				remaining = append(remaining, r)
+			}
+		}
+		for _, r := range h.rules {
+			if !usedRules[r] {
+				stale = append(stale, Hatch{
+					Pos:            h.at,
+					End:            h.atEnd,
+					Rule:           r,
+					DeletePos:      h.deletePos,
+					DeleteEnd:      h.deleteEnd,
+					RulesPos:       h.rulesPos,
+					RulesEnd:       h.rulesEnd,
+					RemainingRules: remaining,
+				})
+			}
 		}
 	}
 	return stale
 }
 
-// ReportStale reports each stale //gosree:unsafe directive as SAFE007, at the directive. Call it from
-// an analyzer that requires every analyzer that mutes findings through this Index, so that it runs
-// after all of them.
+// ReportStale reports each stale //gosree:unsafe(...) or //gosree:trust(...) directive (or unused
+// rule/witness tag inside one) as SAFE007, at the directive, with a SuggestedFix to prune it. Call
+// it from an analyzer that requires every analyzer that mutes findings through this Index, so that
+// it runs after all of them.
 func (ix *Index) ReportStale(pass *analysis.Pass) {
 	for _, h := range ix.StaleHatches() {
-		pass.Report(analysis.Diagnostic{Pos: h.Pos, End: h.End, Category: CategoryMalformed,
-			Message: CategoryMalformed + ": stale escape hatch: this //gosree:unsafe mutes no finding of any rule; remove it"})
+		var msg string
+		var fixes []analysis.SuggestedFix
+		if h.Rule != "" {
+			msg = CategoryMalformed + ": stale escape hatch rule " + h.Rule + ": this rule entry in //gosree:unsafe mutes no finding; remove " + h.Rule
+			if h.RulesPos.IsValid() && h.RulesEnd.IsValid() && len(h.RemainingRules) > 0 {
+				fixes = []analysis.SuggestedFix{{
+					Message: "remove unused rule " + h.Rule,
+					TextEdits: []analysis.TextEdit{{
+						Pos:     h.RulesPos,
+						End:     h.RulesEnd,
+						NewText: []byte("(" + strings.Join(h.RemainingRules, ",") + ")"),
+					}},
+				}}
+			}
+		} else {
+			if h.IsTrust {
+				msg = CategoryMalformed + ": stale escape hatch: this //gosree:trust mutes no finding of any rule; remove it"
+			} else {
+				msg = CategoryMalformed + ": stale escape hatch: this //gosree:unsafe mutes no finding of any rule; remove it"
+			}
+			delPos, delEnd := h.DeletePos, h.DeleteEnd
+			if !delPos.IsValid() || !delEnd.IsValid() {
+				delPos, delEnd = h.Pos, h.End
+			}
+			fixes = []analysis.SuggestedFix{{
+				Message: "remove stale escape hatch",
+				TextEdits: []analysis.TextEdit{{
+					Pos:     delPos,
+					End:     delEnd,
+					NewText: nil,
+				}},
+			}}
+		}
+		pass.Report(analysis.Diagnostic{
+			Pos:            h.Pos,
+			End:            h.End,
+			Category:       CategoryMalformed,
+			Message:        msg,
+			SuggestedFixes: fixes,
+		})
 	}
 }
 
-// UnsafeScopes reports how many //gosree:unsafe scopes the package declares.
+// HasTrust reports whether the package declares any //gosree:trust directive.
+func (ix *Index) HasTrust() bool { return ix.hasTrust }
+
+// UnsafeScopes reports how many //gosree:unsafe or //gosree:trust scopes the package declares.
 func (ix *Index) UnsafeScopes() int { return len(ix.hatches) }
 
 // Analyzer parses the directives and reports the malformed ones.
@@ -228,7 +372,7 @@ func run(pass *analysis.Pass) (any, error) {
 		var dirs []*ast.Comment
 		for _, cg := range file.Comments {
 			for _, c := range cg.List {
-				if _, _, _, ok := parseDirective(c.Text); ok {
+				if _, _, _, _, ok := parseDirective(c.Text); ok {
 					dirs = append(dirs, c)
 				} else if written, meant, near := nearMiss(c.Text); near {
 					// A comment a reader takes for a directive but gosree does not is reported, never
@@ -246,7 +390,7 @@ func run(pass *analysis.Pass) (any, error) {
 		inField := fieldListsOf(file, dirs)
 		for _, cg := range file.Comments {
 			for _, c := range cg.List {
-				lead, verb, args, ok := parseDirective(c.Text)
+				lead, verb, args, hasParen, ok := parseDirective(c.Text)
 				if !ok {
 					continue
 				}
@@ -256,7 +400,7 @@ func run(pass *analysis.Pass) (any, error) {
 					continue
 				}
 				target, inline := attach(pass.Fset, cg, c, starts, ends)
-				a.apply(cg, lead, verb, args, target, inline, structOf)
+				a.apply(cg, lead, verb, args, hasParen, target, inline, structOf)
 			}
 		}
 		scanCapMarkers(pass, ix, file)
@@ -275,7 +419,7 @@ func quoted(s string) string {
 	return s
 }
 
-func parseDirective(raw string) (lead, verb, args string, ok bool) {
+func parseDirective(raw string) (lead, verb, args string, hasParen, ok bool) {
 	text := strings.TrimSpace(raw)
 	var body string
 	switch {
@@ -284,7 +428,7 @@ func parseDirective(raw string) (lead, verb, args string, ok bool) {
 	case strings.HasPrefix(text, "/*gosree:"):
 		body = strings.TrimSuffix(text[len("/*gosree:"):], "*/")
 	default:
-		return "", "", "", false
+		return "", "", "", false, false
 	}
 	lead = Prefix
 
@@ -293,13 +437,19 @@ func parseDirective(raw string) (lead, verb, args string, ok bool) {
 		body = body[:i]
 	}
 	body = strings.TrimSpace(body)
+	if strings.HasPrefix(body, "unsafe(") {
+		return lead, "unsafe", body[len("unsafe"):], true, true
+	}
+	if strings.HasPrefix(body, "trust(") {
+		return lead, "trust", body[len("trust"):], true, true
+	}
 	// The verb ends at any white space: a tab between verb and arguments is a separator.
 	if i := strings.IndexFunc(body, unicode.IsSpace); i >= 0 {
 		verb, args = body[:i], strings.TrimSpace(body[i:])
 	} else {
 		verb = body
 	}
-	return lead, verb, args, true
+	return lead, verb, args, false, true
 }
 
 // visibleReason reports whether a hatch's reason has at least one letter or digit: a reason made of
@@ -315,11 +465,13 @@ func visibleReason(s string) bool {
 
 // apply applies one directive outside a field list. A directive that is reported as malformed has no
 // effect at all: every check below runs before the Index changes.
-func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target ast.Node, inline bool, structOf map[*ast.Field]*ast.StructType) {
+func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, hasParen bool, target ast.Node, inline bool, structOf map[*ast.Field]*ast.StructType) {
 	pass, ix := a.pass, a.ix
 	switch verb {
 	case "unsafe":
-		a.applyHatch(cg, lead, verb, args, target, inline)
+		a.applyHatch(cg, lead, verb, args, hasParen, target, inline)
+	case "trust":
+		a.applyTrust(cg, lead, verb, args, hasParen, target, inline)
 	case "iso":
 		fd, ok := target.(*ast.FuncDecl)
 		if !ok {
@@ -361,34 +513,200 @@ func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target as
 	}
 }
 
-// applyHatch installs a //gosree:unsafe scope.
-func (a *applier) applyHatch(cg *ast.CommentGroup, lead, verb, args string, target ast.Node, inline bool) {
+// computeDeleteSpan computes the [pos, end) byte span to delete when removing directive comment c.
+// If c occupies its own line (only horizontal whitespace before it), the entire line including its
+// trailing newline is deleted; if c trails code on the same line, preceding horizontal whitespace
+// and c are deleted.
+func (a *applier) computeDeleteSpan(c *ast.Comment) (token.Pos, token.Pos) {
+	b, ok := a.source(c.Pos())
+	if !ok {
+		return c.Pos(), c.End()
+	}
+	tf := a.pass.Fset.File(c.Pos())
+	if tf == nil {
+		return c.Pos(), c.End()
+	}
+	startOff := tf.Offset(c.Pos())
+	endOff := tf.Offset(c.End())
+	if startOff < 0 || endOff > len(b) || startOff > endOff {
+		return c.Pos(), c.End()
+	}
+	// Walk back over horizontal spaces/tabs on the same line.
+	wsStart := startOff
+	for wsStart > 0 && (b[wsStart-1] == ' ' || b[wsStart-1] == '\t') {
+		wsStart--
+	}
+	atLineStart := wsStart == 0 || b[wsStart-1] == '\n'
+	if atLineStart && strings.HasPrefix(c.Text, "//") {
+		delEnd := endOff
+		if delEnd < len(b) && b[delEnd] == '\r' {
+			delEnd++
+		}
+		if delEnd < len(b) && b[delEnd] == '\n' {
+			delEnd++
+		}
+		return tf.Pos(wsStart), tf.Pos(delEnd)
+	}
+	if !atLineStart {
+		// Inline trailing comment (e.g. `x := 1 //gosree:unsafe(...) reason`): strip preceding spaces.
+		return tf.Pos(wsStart), c.End()
+	}
+	return c.Pos(), c.End()
+}
+
+// applyHatch installs a rule- or witness-scoped //gosree:unsafe(RULE1,RULE2) <reason> scope.
+func (a *applier) applyHatch(cg *ast.CommentGroup, lead, verb, args string, hasParen bool, target ast.Node, inline bool) {
 	if target == nil {
 		a.malformed("%s%s is not attached to a statement or declaration", lead, verb)
 		return
 	}
-	if args == "" {
+	if !hasParen {
+		a.malformed("%s%s requires explicit rule tag(s), e.g. //gosree:unsafe(SAFE001) <reason> or //gosree:unsafe(TRANSFER) <reason>", lead, verb)
+		return
+	}
+	closeIdx := strings.IndexByte(args, ')')
+	if closeIdx < 0 {
+		a.malformed("%s%s has unclosed rule list: write //gosree:unsafe(RULE) <reason>", lead, verb)
+		return
+	}
+	rawRules := args[1:closeIdx]
+	rest := args[closeIdx+1:]
+	if rest != "" {
+		if firstSpace := strings.IndexFunc(rest, unicode.IsSpace); firstSpace != 0 {
+			a.malformed("%s%s needs white space between rule list and reason", lead, verb)
+			return
+		}
+	}
+	reason := strings.TrimSpace(rest)
+	if strings.TrimSpace(rawRules) == "" {
+		a.malformed("%s%s requires at least one rule name inside ()", lead, verb)
+		return
+	}
+	var rules []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(rawRules, ",") {
+		tok := strings.TrimSpace(part)
+		if tok == "" {
+			a.malformed("%s%s has an empty rule entry in (%s)", lead, verb, rawRules)
+			return
+		}
+		norm := strings.ToUpper(tok)
+		if !validHatchRules[norm] && !validWitnessTags[norm] {
+			a.malformed("%s%s names unknown rule %q", lead, verb, tok)
+			return
+		}
+		if seen[norm] {
+			a.malformed("%s%s repeats rule %s", lead, verb, norm)
+			return
+		}
+		seen[norm] = true
+		rules = append(rules, norm)
+	}
+	if reason == "" {
 		a.malformed("%s%s needs a reason after the directive", lead, verb)
 		return
 	}
-	if !visibleReason(args) {
-		a.malformed("%s%s needs a reason after the directive: %q has no visible letter or digit", lead, verb, args)
+	if !visibleReason(reason) {
+		a.malformed("%s%s needs a reason after the directive: %q has no visible letter or digit", lead, verb, reason)
 		return
 	}
-	h, ok := newHatch(a.pass.Fset, target, cg, a.c, inline)
+	h, ok := newHatch(a.pass.Fset, target, cg, a.c, inline, rules)
 	if !ok {
 		a.malformed("%s%s on the line of an opening brace covers nothing: write it above the statement it is for", lead, verb)
 		return
 	}
+	h.deletePos, h.deleteEnd = a.computeDeleteSpan(a.c)
+	if openRel := strings.IndexByte(a.c.Text, '('); openRel >= 0 {
+		if closeRel := strings.IndexByte(a.c.Text[openRel:], ')'); closeRel >= 0 {
+			h.rulesPos = a.c.Pos() + token.Pos(openRel)
+			h.rulesEnd = a.c.Pos() + token.Pos(openRel+closeRel+1)
+		}
+	}
 	key := span{h.start, h.end}
 	for _, o := range a.scopes[key] {
 		if o.sameScope(h) {
-			a.malformed("%s%s repeats a //gosree:unsafe that already covers exactly this code", lead, verb)
-			return
+			if dup := o.overlappingRule(h); dup != "" {
+				a.malformed("%s%s repeats rule %s on a //gosree:unsafe that already covers exactly this code", lead, verb, dup)
+				return
+			}
 		}
 	}
 	a.scopes[key] = append(a.scopes[key], h)
 	a.ix.hatches = append(a.ix.hatches, h)
+}
+
+// applyTrust installs a binding-scoped //gosree:trust(<binding>, <cap>) <reason> witness scope.
+func (a *applier) applyTrust(cg *ast.CommentGroup, lead, verb, args string, hasParen bool, target ast.Node, inline bool) {
+	if target == nil {
+		a.malformed("%s%s is not attached to a statement or declaration", lead, verb)
+		return
+	}
+	if !hasParen {
+		a.malformed("%s%s requires (<binding>, <cap>), e.g. //gosree:trust(req, iso) <reason>", lead, verb)
+		return
+	}
+	closeIdx := strings.IndexByte(args, ')')
+	if closeIdx < 0 {
+		a.malformed("%s%s has unclosed argument list: write //gosree:trust(<binding>, <cap>) <reason>", lead, verb)
+		return
+	}
+	rawSpec := args[1:closeIdx]
+	rest := args[closeIdx+1:]
+	if rest != "" {
+		if firstSpace := strings.IndexFunc(rest, unicode.IsSpace); firstSpace != 0 {
+			a.malformed("%s%s needs white space between (<binding>, <cap>) and reason", lead, verb)
+			return
+		}
+	}
+	reason := strings.TrimSpace(rest)
+	parts := strings.Split(rawSpec, ",")
+	if len(parts) != 2 {
+		a.malformed("%s%s requires (<binding>, <cap>) with two comma-separated arguments", lead, verb)
+		return
+	}
+	binding := strings.TrimSpace(parts[0])
+	capName := strings.ToLower(strings.TrimSpace(parts[1]))
+	if !isIdent(binding) {
+		a.malformed("%s%s names invalid binding %q", lead, verb, binding)
+		return
+	}
+	if capName != "iso" && capName != "imm" {
+		a.malformed("%s%s names unsupported capability %q (expected iso or imm)", lead, verb, strings.TrimSpace(parts[1]))
+		return
+	}
+	if reason == "" {
+		a.malformed("%s%s needs a reason after the directive", lead, verb)
+		return
+	}
+	if !visibleReason(reason) {
+		a.malformed("%s%s needs a reason after the directive: %q has no visible letter or digit", lead, verb, reason)
+		return
+	}
+	tag := WitnessTransfer
+	if capName == "imm" {
+		tag = WitnessSharedLoad
+	}
+	h, ok := newHatch(a.pass.Fset, target, cg, a.c, inline, []string{tag})
+	if !ok {
+		a.malformed("%s%s on the line of an opening brace covers nothing: write it above the statement it is for", lead, verb)
+		return
+	}
+	h.isTrust = true
+	h.trustBinding = binding
+	h.trustCap = capName
+	h.deletePos, h.deleteEnd = a.computeDeleteSpan(a.c)
+	key := span{h.start, h.end}
+	for _, o := range a.scopes[key] {
+		if o.sameScope(h) {
+			if dup := o.overlappingRule(h); dup != "" {
+				a.malformed("%s%s repeats //gosree:trust(%s, %s) on a directive that already covers exactly this code", lead, verb, binding, capName)
+				return
+			}
+		}
+	}
+	a.scopes[key] = append(a.scopes[key], h)
+	a.ix.hatches = append(a.ix.hatches, h)
+	a.ix.hasTrust = true
 }
 
 // paramVars resolves a doc-comment directive's parameter names on fd.

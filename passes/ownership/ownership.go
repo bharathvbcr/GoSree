@@ -127,6 +127,41 @@ type releaseMetrics struct {
 	work, stepCaps, countCaps int
 }
 
+// activeTransferWitness binds a matched //gosree:unsafe(TRANSFER) or //gosree:trust(x, iso)
+// directive to the single transfer root currently being checked in checkTransfers. It can mute
+// only transfer-derived findings (SAFE002, SAFE003, SAFE003-forkjoin, SAFE004) originating from
+// that exact transfer root.
+type activeTransferWitness struct {
+	pos      token.Pos
+	v        ssa.Value
+	instr    ssa.Instruction
+	hatchIdx int
+	tag      string
+	used     bool
+}
+
+// activeSharedLoadWitness binds a matched //gosree:unsafe(SHARED_LOAD) or //gosree:trust(x, imm)
+// directive to the shared Load call currently emitting a SAFE005 finding.
+type activeSharedLoadWitness struct {
+	pos      token.Pos
+	call     *ssa.Call
+	hatchIdx int
+	tag      string
+	used     bool
+}
+
+// isTransferDerivedCategory reports whether cat is in the transfer-derived finding set that a
+// transfer witness (//gosree:unsafe(TRANSFER) or //gosree:trust(x, iso)) may suppress.
+// SAFE001, SAFE005, SAFE006, SAFE008, SAFE009, CAP003, and *-incomplete fail closed.
+func isTransferDerivedCategory(cat string) bool {
+	switch cat {
+	case NotOwned, UseAfter, UseAfterSynced, Escapes:
+		return true
+	default:
+		return false
+	}
+}
+
 type state struct {
 	pass *analysis.Pass
 	ix   *annot.Index
@@ -141,12 +176,15 @@ type state struct {
 	sumReaders map[*ssa.Function]map[*ssa.Function]bool
 	stats      *Stats
 	reports    map[reportKey]bool
-	// suppressed holds the findings muted by //gosree:unsafe, so each counts once in Stats.
+	// suppressed holds the findings muted by //gosree:unsafe or //gosree:trust, so each counts once in Stats.
 	suppressed map[reportKey]bool
-	// muted is set while checking a transfer that lies in a //gosree:unsafe scope: every finding it
-	// produces is muted, wherever it is. mutedFindings counts findings muted that way.
-	muted         bool
-	mutedFindings int
+	// activeWitness binds a transfer-witness directive to the exact transfer root being checked.
+	activeWitness *activeTransferWitness
+	// activeSharedLoad binds a shared-load witness directive to the exact Load call being checked.
+	activeSharedLoad *activeSharedLoadWitness
+	// transferMuted is set while checking a transfer when a finding derived from or at the transfer
+	// was muted, solely to update Stats.SuppressedTransfers.
+	transferMuted bool
 	// findings counts every finding the pass produced, muted or not, before de-duplication; a
 	// transfer whose check raised it is flagged.
 	findings int
@@ -405,12 +443,25 @@ func (st *state) reportRelated(pos token.Pos, cat, msg string, related []analysi
 	if st.transferAt.IsValid() && pos != st.transferAt && related == nil {
 		related = []analysis.RelatedInformation{{Pos: st.transferAt, Message: TransferRelated}}
 	}
-	// A finding muted by the transfer's scope is recorded against that scope (checkTransfers);
-	// otherwise the scope around the finding's own position mutes it.
-	if st.muted || st.ix.Mute(pos) {
-		if st.muted {
-			st.mutedFindings++
+	// Match in strict precedence order:
+	// 1. An active transfer witness bound to this exact transfer root, ONLY for transfer-derived rules.
+	// 2. An active shared-load witness bound to this exact Load root, ONLY for SAFE005.
+	// 3. A local rule-scoped hatch covering the finding's own position with a matching rule.
+	muted := false
+	if w := st.activeWitness; w != nil && w.hatchIdx >= 0 && isTransferDerivedCategory(cat) && st.transferAt == w.pos {
+		w.used = true
+		st.transferMuted = true
+		muted = true
+	} else if sw := st.activeSharedLoad; sw != nil && sw.hatchIdx >= 0 && cat == Imm && st.transferAt == sw.pos {
+		sw.used = true
+		muted = true
+	} else if st.ix.Mute(pos, cat) {
+		if st.transferAt.IsValid() && (pos == st.transferAt || st.ix.Suppressed(st.transferAt, cat)) {
+			st.transferMuted = true
 		}
+		muted = true
+	}
+	if muted {
 		sk := reportKey{pos, cat, ""}
 		if !located {
 			sk.extra = msg

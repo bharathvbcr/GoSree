@@ -404,3 +404,40 @@ func main() {
 		t.Errorf("gate breached: object file %s was created despite SAFE001 violation with symlink stdlib evasion!", outObj)
 	}
 }
+
+// TestGateHaltOnStaleDirectiveReadOnly verifies that gosree-gate fails closed with exit code 3
+// on stale directives (SAFE007) and never mutates the source file.
+func TestGateHaltOnStaleDirectiveReadOnly(t *testing.T) {
+	compileTool := getGoCompileTool(t)
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("failed to resolve repo root: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	staleFile := filepath.Join(tmpDir, "stale.go")
+	origSrc := "package main\n\nfunc main() {\n\t//gosree:unsafe(TRANSFER) obsolete hatch\n\tx := 1\n\t_ = x\n}\n"
+	if err := os.WriteFile(staleFile, []byte(origSrc), 0o644); err != nil {
+		t.Fatalf("failed to write stale file: %v", err)
+	}
+
+	outObj := filepath.Join(tmpDir, "_pkg_.a")
+	_, stderr, code := runGate(t, nil, repoRoot, compileTool, "-o", outObj, "-p", "main", staleFile)
+	if code != 3 {
+		t.Fatalf("expected exit code 3 on stale directive, got %d\nstderr: %s", code, stderr)
+	}
+	if !strings.Contains(stderr, "SAFE007") {
+		t.Errorf("expected SAFE007 diagnostic on stderr, got:\n%s", stderr)
+	}
+	if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+		t.Errorf("expected object file %s to NOT be created on stale directive", outObj)
+	}
+	gotSrc, err := os.ReadFile(staleFile)
+	if err != nil {
+		t.Fatalf("failed to re-read stale file: %v", err)
+	}
+	if string(gotSrc) != origSrc {
+		t.Errorf("gosree-gate must remain read-only; file was modified:\n%s", string(gotSrc))
+	}
+}
+

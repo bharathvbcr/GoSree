@@ -1953,10 +1953,14 @@ func (st *question) resolveCallContract(caller *ssa.Function, cc *ssa.CallCommon
 }
 
 type sharedLoadOrigin struct {
-	desc  string
-	pos   token.Pos
-	muted bool
+	desc       string
+	pos        token.Pos
+	call       *ssa.Call
+	witnessIdx int    // >= 0 when covered by //gosree:unsafe(SHARED_LOAD) or //gosree:trust(x, imm)
+	witnessTag string
 }
+
+func (o sharedLoadOrigin) hasWitness() bool { return o.witnessIdx >= 0 }
 
 // checkSharedLoadWrites enforces the read-only `\imm` capability on values loaded from shared
 // concurrent containers (`(*sync/atomic.Pointer[T]).Load`/`Swap`, `(*sync/atomic.Value).Load`/`Swap`,
@@ -1968,10 +1972,11 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 	var queue []*ssa.Function
 	enqueued := map[*ssa.Function]bool{}
 
-	// A value is muted only while every origin that reaches it is muted: a //gosree:unsafe on one
-	// Load never covers what another, unhatched Load reaches. An origin therefore changes at most
-	// once (muted to unmuted), so each (function, value) pair is queued at most twice and the
-	// worklist below terminates without a step cap.
+	// A value is witness-covered only while every origin that reaches it is covered by a
+	// shared-load witness: a witness on one Load never covers what another, unwitnessed Load
+	// reaches. An origin therefore changes at most once (witnessed to unwitnessed), so each
+	// (function, value) pair is queued at most twice and the worklist below terminates without a
+	// step cap.
 	add := func(fn *ssa.Function, v ssa.Value, orig sharedLoadOrigin) {
 		if fn == nil || v == nil || st.cls.Shareable(v.Type()) {
 			return
@@ -1980,7 +1985,7 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 			shared[fn] = map[ssa.Value]sharedLoadOrigin{}
 			order = append(order, fn)
 		}
-		if prev, exists := shared[fn][v]; exists && (!prev.muted || orig.muted) {
+		if prev, exists := shared[fn][v]; exists && (!prev.hasWitness() || orig.hasWitness()) {
 			return
 		}
 		shared[fn][v] = orig
@@ -2033,10 +2038,17 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 			if desc == "" {
 				desc = "shared atomic load"
 			}
+			var bindings []string
+			if st.ix.HasTrust() && fn.Syntax() != nil && callIns.Pos().IsValid() {
+				bindings = astAssignedNamesAt(fn.Syntax(), callIns.Pos())
+			}
+			wIdx, wTag, _ := st.ix.MatchSharedLoadWitness(callIns.Pos(), bindings)
 			seedCallResult(fn, callIns, sharedLoadOrigin{
-				desc:  desc,
-				pos:   callIns.Pos(),
-				muted: st.ix.Suppressed(callIns.Pos()),
+				desc:       desc,
+				pos:        callIns.Pos(),
+				call:       callIns,
+				witnessIdx: wIdx,
+				witnessTag: wTag,
 			})
 		})
 	}
@@ -2044,17 +2056,17 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 		return
 	}
 
-	// A line is reported once per mutedness, so a muted report made before an unmuted origin
-	// arrived does not swallow the unmuted one.
+	// A line is reported once per witness status, so a witnessed report made before an unwitnessed
+	// origin arrived does not swallow the unwitnessed one.
 	type lineKey struct {
-		file  string
-		line  int
-		muted bool
+		file      string
+		line      int
+		witnessed bool
 	}
 	reported := map[lineKey]bool{}
-	once := func(pos token.Pos, muted bool) bool {
+	once := func(pos token.Pos, witnessed bool) bool {
 		p := st.pass.Fset.Position(pos)
-		k := lineKey{p.Filename, p.Line, muted}
+		k := lineKey{p.Filename, p.Line, witnessed}
 		if reported[k] {
 			return false
 		}
@@ -2066,17 +2078,25 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 		// Where ins has no position (sharedLoadPos), the finding is reported at the Load, and that
 		// line does not tell two findings apart: their messages do (reportRelated).
 		pos, located, ok := st.sharedLoadPos(ins, orig)
-		if !ok || (located && !once(pos, orig.muted)) {
+		if !ok || (located && !once(pos, orig.hasWitness())) {
 			return
 		}
-		prevMuted, prevAt := st.muted, st.transferAt
-		before := st.mutedFindings
-		st.muted, st.transferAt = orig.muted, orig.pos
-		st.report(pos, Imm, detail)
-		st.muted, st.transferAt = prevMuted, prevAt
-		if orig.muted && st.mutedFindings > before {
-			st.ix.Mute(orig.pos)
+		prevShared, prevAt := st.activeSharedLoad, st.transferAt
+		var sw *activeSharedLoadWitness
+		if orig.hasWitness() {
+			sw = &activeSharedLoadWitness{
+				pos:      orig.pos,
+				call:     orig.call,
+				hatchIdx: orig.witnessIdx,
+				tag:      orig.witnessTag,
+			}
 		}
+		st.activeSharedLoad, st.transferAt = sw, orig.pos
+		st.report(pos, Imm, detail)
+		if sw != nil && sw.used {
+			st.ix.MarkWitnessUsed(sw.hatchIdx, sw.tag)
+		}
+		st.activeSharedLoad, st.transferAt = prevShared, prevAt
 	}
 
 	// Findings are emitted only after the origins reach their fixpoint: a hatch is recorded as used
@@ -2099,7 +2119,7 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 		unmuted := make(map[ssa.Value]string, len(origins))
 		for v, o := range origins {
 			roots[v] = o.desc
-			if !o.muted {
+			if !o.hasWitness() {
 				unmuted[v] = o.desc
 			}
 		}

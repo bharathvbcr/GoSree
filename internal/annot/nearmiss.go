@@ -7,7 +7,7 @@ import (
 )
 
 // verbs lists every directive verb, in the order the unknown-directive message names them.
-var verbs = []string{"unsafe", "iso", "imm", "guarded_by", "holds", "mub", "rob", "mut", "ref"}
+var verbs = []string{"unsafe", "trust", "iso", "imm", "guarded_by", "holds", "mub", "rob", "mut", "ref"}
 
 // A comment that parseDirective does not accept but that a reader takes for a directive is a near
 // miss, and it is reported, because a directive that silently does nothing is a check the author
@@ -88,13 +88,16 @@ func nearMissLine(line string) (string, bool) {
 	verb, d := closestVerb(word)
 	if gap {
 		r, _ := utf8.DecodeRuneInString(s[n:])
-		if d != 0 || (n < len(s) && !unicode.IsSpace(r)) {
+		if d != 0 || (n < len(s) && !unicode.IsSpace(r) && !((verb == "unsafe" || verb == "trust") && s[n] == '(')) {
 			return "", false
 		}
 	} else if d > fuzz(verb) {
 		return "", false
 	}
 	if rest != "" {
+		if (verb == "unsafe" || verb == "trust") && strings.HasPrefix(rest, "(") {
+			return lead + verb + rest, true
+		}
 		return lead + verb + " " + rest, true
 	}
 	return lead + verb, true

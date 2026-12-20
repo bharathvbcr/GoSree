@@ -26,21 +26,236 @@ func (st *state) checkTransfers(g *graph) {
 	}
 	for _, t := range g.transfers {
 		st.stats.Transfers++
-		// A //gosree:unsafe on the transfer covers everything the transfer causes, including uses
-		// after it that lie outside the scope.
-		muted := st.ix.Suppressed(t.pos)
-		before, raised := st.mutedFindings, st.findings
-		st.muted, st.transferAt = muted, t.pos
+		raised := st.findings
+		var bindings []string
+		if st.ix.HasTrust() {
+			bindings = transferBindingNames(g.fn, t)
+		}
+		idx, tag, ok := st.ix.MatchTransferWitness(t.pos, bindings)
+		var witness *activeTransferWitness
+		if ok {
+			witness = &activeTransferWitness{
+				pos:      t.pos,
+				v:        t.v,
+				instr:    t.instr,
+				hatchIdx: idx,
+				tag:      tag,
+			}
+		}
+		st.activeWitness = witness
+		st.transferMuted, st.transferAt = false, t.pos
 		st.checkTransfer(g, t)
-		st.muted, st.transferAt = false, token.NoPos
+		if witness != nil && witness.used {
+			st.ix.MarkWitnessUsed(witness.hatchIdx, witness.tag)
+		}
+		st.activeWitness = nil
 		if st.findings > raised {
 			st.stats.FlaggedTransfers++
 		}
-		if muted && st.mutedFindings > before {
+		if st.transferMuted {
 			st.stats.SuppressedTransfers++
-			st.ix.Mute(t.pos)
+		}
+		st.transferMuted, st.transferAt = false, token.NoPos
+	}
+}
+
+// transferBindingNames extracts candidate Go source identifier names for a transfer's value t.v
+// so //gosree:trust(<binding>, iso) matches only the named variable.
+func transferBindingNames(fn *ssa.Function, t transfer) []string {
+	var names []string
+	seen := map[string]bool{}
+	addName := func(s string) {
+		if s != "" && s != "_" && !seen[s] {
+			seen[s] = true
+			names = append(names, s)
 		}
 	}
+	visited := map[ssa.Value]bool{}
+	var walk func(v ssa.Value)
+	walk = func(v ssa.Value) {
+		if v == nil || visited[v] {
+			return
+		}
+		visited[v] = true
+		switch x := v.(type) {
+		case *ssa.Alloc:
+			switch x.Comment {
+			case "", "complit", "makeslice", "slicelit", "varargs", "new", "rangeindex":
+			default:
+				addName(x.Comment)
+			}
+		case *ssa.Parameter:
+			addName(x.Name())
+		case *ssa.FreeVar:
+			addName(x.Name())
+		case *ssa.Global:
+			addName(x.Name())
+		case *ssa.UnOp:
+			if x.Op == token.MUL {
+				walk(x.X)
+			}
+		case *ssa.FieldAddr:
+			walk(x.X)
+		case *ssa.IndexAddr:
+			walk(x.X)
+		case *ssa.Field:
+			walk(x.X)
+		case *ssa.Slice:
+			walk(x.X)
+		case *ssa.ChangeType:
+			walk(x.X)
+		case *ssa.MakeInterface:
+			walk(x.X)
+		case *ssa.ChangeInterface:
+			walk(x.X)
+		case *ssa.Convert:
+			walk(x.X)
+		}
+	}
+	walk(t.v)
+	if fn != nil {
+		if syn := fn.Syntax(); syn != nil {
+			if t.v != nil && t.v.Pos().IsValid() {
+				for _, n := range astAssignedNamesAt(syn, t.v.Pos()) {
+					addName(n)
+				}
+			}
+			for _, n := range astTransferArgNames(syn, t) {
+				addName(n)
+			}
+		}
+	}
+	return names
+}
+
+// astExprRootIdent returns the root identifier name of an expression (e.g. `req` from `req`, `&req`, `req.F`).
+func astExprRootIdent(e ast.Expr) string {
+	for e != nil {
+		switch x := e.(type) {
+		case *ast.ParenExpr:
+			e = x.X
+		case *ast.Ident:
+			return x.Name
+		case *ast.UnaryExpr:
+			e = x.X
+		case *ast.StarExpr:
+			e = x.X
+		case *ast.SelectorExpr:
+			e = x.X
+		case *ast.IndexExpr:
+			e = x.X
+		case *ast.SliceExpr:
+			e = x.X
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+// astAssignedNamesAt finds LHS identifier names in an assignment or var spec whose RHS covers pos.
+func astAssignedNamesAt(root ast.Node, pos token.Pos) []string {
+	var out []string
+	ast.Inspect(root, func(n ast.Node) bool {
+		if n == nil || pos < n.Pos() || pos >= n.End() {
+			return false
+		}
+		switch s := n.(type) {
+		case *ast.AssignStmt:
+			for i, rhs := range s.Rhs {
+				if pos >= rhs.Pos() && pos < rhs.End() {
+					if i < len(s.Lhs) {
+						if id, ok := s.Lhs[i].(*ast.Ident); ok {
+							out = append(out, id.Name)
+						}
+					} else if len(s.Rhs) == 1 && len(s.Lhs) > 0 {
+						if id, ok := s.Lhs[0].(*ast.Ident); ok {
+							out = append(out, id.Name)
+						}
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for i, val := range s.Values {
+				if pos >= val.Pos() && pos < val.End() {
+					if i < len(s.Names) {
+						out = append(out, s.Names[i].Name)
+					} else if len(s.Values) == 1 && len(s.Names) > 0 {
+						out = append(out, s.Names[0].Name)
+					}
+				}
+			}
+		}
+		return true
+	})
+	return out
+}
+
+// astTransferArgNames extracts the identifier name from the AST transfer site (send, go, or call arg).
+func astTransferArgNames(root ast.Node, t transfer) []string {
+	if !t.pos.IsValid() {
+		return nil
+	}
+	var out []string
+	ast.Inspect(root, func(n ast.Node) bool {
+		if n == nil || t.pos < n.Pos() || t.pos >= n.End() {
+			return false
+		}
+		switch s := n.(type) {
+		case *ast.SendStmt:
+			if s.Arrow == t.pos || s.Pos() == t.pos {
+				if name := astExprRootIdent(s.Value); name != "" {
+					out = append(out, name)
+				}
+			}
+		case *ast.GoStmt:
+			if s.Go == t.pos && s.Call != nil && t.index >= 0 {
+				argIdx := t.index
+				// For method calls `go r.M(a, b)`, SSA arg 0 is receiver `r`.
+				if sel, ok := s.Call.Fun.(*ast.SelectorExpr); ok {
+					if argIdx == 0 {
+						if name := astExprRootIdent(sel.X); name != "" {
+							out = append(out, name)
+						}
+					}
+					if argIdx-1 >= 0 && argIdx-1 < len(s.Call.Args) {
+						if name := astExprRootIdent(s.Call.Args[argIdx-1]); name != "" {
+							out = append(out, name)
+						}
+					}
+				}
+				if argIdx < len(s.Call.Args) {
+					if name := astExprRootIdent(s.Call.Args[argIdx]); name != "" {
+						out = append(out, name)
+					}
+				}
+			}
+		case *ast.CallExpr:
+			if s.Lparen == t.pos || s.Pos() == t.pos {
+				if t.index >= 0 {
+					if sel, ok := s.Fun.(*ast.SelectorExpr); ok {
+						if t.index == 0 {
+							if name := astExprRootIdent(sel.X); name != "" {
+								out = append(out, name)
+							}
+						}
+						if t.index-1 >= 0 && t.index-1 < len(s.Args) {
+							if name := astExprRootIdent(s.Args[t.index-1]); name != "" {
+								out = append(out, name)
+							}
+						}
+					}
+					if t.index < len(s.Args) {
+						if name := astExprRootIdent(s.Args[t.index]); name != "" {
+							out = append(out, name)
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+	return out
 }
 
 func (st *state) checkTransfer(g *graph, t transfer) {

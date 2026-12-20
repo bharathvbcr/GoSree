@@ -22,7 +22,7 @@ type Config struct{ Limit int }
 var live atomic.Pointer[Config]
 
 func a() {
-	//gosree:unsafe the write in mutate was reviewed for this caller only
+	//gosree:unsafe(SHARED_LOAD) the write in mutate was reviewed for this caller only
 	c := live.Load()
 	mutate(c)
 }
@@ -38,7 +38,7 @@ func mutate(c *Config) {
 
 // A hatched and an unhatched Load merge at a phi whose first edge is the hatched one.
 func merged(cond bool) {
-	//gosree:unsafe the first Load was reviewed
+	//gosree:unsafe(SHARED_LOAD) the first Load was reviewed
 	x := live.Load()
 	if cond {
 		x = live.Load()
