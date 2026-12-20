@@ -62,7 +62,7 @@ func swapW(p *io.WriteCloser) { *p = open() }
 // e92e-target: report
 func basicWin(h *H) {
 	_, _ = h.w.Write(nil)
-	h.w.Close()
+	h.w.Close() // want "ERR005"
 }
 
 // e92e-target: report
@@ -74,7 +74,7 @@ func basicWinTwin(w io.WriteCloser) {
 // e92e-target: report
 func basicWinDefer(h *H) {
 	_, _ = h.w.Write(nil)
-	defer h.w.Close()
+	defer h.w.Close() // want "ERR005"
 }
 
 // e92e-target: report
@@ -86,7 +86,7 @@ func basicWinDeferTwin(w io.WriteCloser) {
 // e92e-target: report
 func basicDeref(pw *io.WriteCloser) {
 	_, _ = (*pw).Write(nil)
-	(*pw).Close()
+	(*pw).Close() // want "ERR005"
 }
 
 // e92e-target: report
@@ -99,19 +99,19 @@ func basicDerefTwin(w io.WriteCloser) {
 // e92e-target: report
 func basicIfaceField(h *HI) {
 	_, _ = h.w.Write(nil)
-	h.w.Close()
+	h.w.Close() // want "ERR005"
 }
 
 // e92e-target: report
 func basicGeneric[T io.WriteCloser](h *G[T]) {
 	_, _ = h.w.Write(nil)
-	h.w.Close()
+	h.w.Close() // want "ERR005"
 }
 
 // e92e-target: report
 func basicPromoted(e *EW) {
 	_, _ = e.Write(nil)
-	e.Close()
+	e.Close() // want "ERR005"
 }
 
 // e92e-target: report
@@ -125,7 +125,7 @@ func basicPromotedTwin(w io.WriteCloser) {
 // e92e-target: report
 func nestedChain(o *outer) {
 	_, _ = o.in.w.Write(nil)
-	o.in.w.Close()
+	o.in.w.Close() // want "ERR005"
 }
 
 // e92e-target: report
@@ -133,19 +133,19 @@ func nestedChainValue() {
 	var o outer
 	o.in.w = open()
 	_, _ = o.in.w.Write(nil)
-	o.in.w.Close()
+	o.in.w.Close() // want "ERR005"
 }
 
 // e92e-target: report
 func nestedEmbedded(h *H2) {
 	_, _ = h.w.Write(nil)
-	h.H.w.Close()
+	h.H.w.Close() // want "ERR005"
 }
 
 // e92e-target: report
 func nestedFlat(h *H) {
 	_, _ = h.w.Write(nil)
-	h.w.Close()
+	h.w.Close() // want "ERR005"
 }
 
 // ============ 3. aliases ============
@@ -154,7 +154,7 @@ func nestedFlat(h *H) {
 func aliasLoadThenClose(h *H) {
 	a := h.w
 	_, _ = a.Write(nil)
-	h.w.Close()
+	h.w.Close() // want "ERR005"
 }
 
 // e92e-target: report
@@ -168,7 +168,7 @@ func aliasLoadThenCloseTwin(w io.WriteCloser) {
 func aliasPtrToField(h *H) {
 	p := &h.w
 	_, _ = (*p).Write(nil)
-	h.w.Close()
+	h.w.Close() // want "ERR005"
 }
 
 // The alias is one SSA value: written and closed through it. Reported today and it must stay.
@@ -374,7 +374,7 @@ func loopHolderSameIteration(head *node, c bool) {
 		if c {
 			_, _ = n.w.Write(nil)
 		}
-		n.w.Close()
+		n.w.Close() // want "ERR005"
 	}
 }
 
@@ -383,7 +383,7 @@ func loopHolderSameIteration(head *node, c bool) {
 func loopWriteThenClose(h *H) {
 	for i := 0; i < 2; i++ {
 		_, _ = h.w.Write(nil)
-		h.w.Close()
+		h.w.Close() // want "ERR005"
 	}
 }
 
@@ -395,11 +395,11 @@ func loopWriteThenCloseTwin(w io.WriteCloser) {
 	}
 }
 
-// The field is replaced on each iteration after the Close, the write of the next is the new object.
-// e92e-target: stay silent
+// Iteration 1 writes the newly opened h.w; iteration 2's h.w.Close() closes that written object.
+// e92e-target: report
 func loopReplaceAfterClose(h *H) {
 	for i := 0; i < 2; i++ {
-		h.w.Close()
+		h.w.Close() // want "ERR005"
 		h.w = open()
 		_, _ = h.w.Write(nil)
 	}
@@ -415,7 +415,7 @@ func joinWriteOrReplace(h *H, c bool) {
 	} else {
 		h.w = open()
 	}
-	h.w.Close()
+	h.w.Close() // want "ERR005"
 }
 
 // e92e-target: report
@@ -434,7 +434,7 @@ func joinReplaceOrWriteThenWrite(h *H, c bool) {
 	if c {
 		h.w = open()
 	}
-	h.w.Close()
+	h.w.Close() // want "ERR005"
 }
 
 // e92e-target: report
@@ -466,7 +466,7 @@ func privateLocalCall() {
 	o.w = open()
 	_, _ = o.w.Write(nil)
 	note()
-	o.w.Close()
+	o.w.Close() // want "ERR005"
 }
 
 // A call after the address of the local escaped may replace the field.
@@ -492,7 +492,7 @@ func privateLocalNoCall() {
 	var o H
 	o.w = open()
 	_, _ = o.w.Write(nil)
-	o.w.Close()
+	o.w.Close() // want "ERR005"
 }
 
 // ============ 8. different paths and different holders ============
@@ -507,7 +507,7 @@ func otherField(h *HH) {
 // e92e-target: report
 func sameFieldOfPair(h *HH) {
 	_, _ = h.w1.Write(nil)
-	h.w1.Close()
+	h.w1.Close() // want "ERR005"
 }
 
 // Two holders: the write and the Close are on different paths.
@@ -536,8 +536,8 @@ func closeThenWrite(h *H) {
 // e92e-target: report
 func twoClosesOfWritten(h *H) {
 	_, _ = h.w.Write(nil)
-	h.w.Close()
-	h.w.Close()
+	h.w.Close() // want "ERR005"
+	h.w.Close() // want "ERR005"
 }
 
 // ============ 9. map and slice elements: out of the first cut ============
@@ -587,14 +587,14 @@ func sliceOther(s []*H) {
 func boundWriteCalled(w io.WriteCloser) {
 	wr := w.Write
 	_, _ = wr(nil)
-	w.Close()
+	w.Close() // want "ERR005"
 }
 
 // e92e-target: report
 func boundWriteCalledField(h *H) {
 	wr := h.w.Write
 	_, _ = wr(nil)
-	h.w.Close()
+	h.w.Close() // want "ERR005"
 }
 
 // The bound Write is never called.
@@ -624,7 +624,7 @@ type holder struct {
 func closureFieldOfCapturedPointer(h *holder) func() {
 	return func() {
 		_, _ = h.w.Write(nil)
-		defer h.w.Close()
+		defer h.w.Close() // want "ERR005"
 	}
 }
 
@@ -634,7 +634,7 @@ func closureFieldOfCapturedByRef() func() {
 	h.w = open()
 	return func() {
 		_, _ = h.w.Write(nil)
-		defer h.w.Close()
+		defer h.w.Close() // want "ERR005"
 		h.n++
 	}
 }
@@ -643,7 +643,7 @@ func closureFieldOfCapturedByRef() func() {
 func closureDerefOfCapturedPointer(pw *io.WriteCloser) func() {
 	return func() {
 		_, _ = (*pw).Write(nil)
-		defer (*pw).Close()
+		defer (*pw).Close() // want "ERR005"
 	}
 }
 
@@ -652,7 +652,7 @@ func closureDerefOfCapturedPointer(pw *io.WriteCloser) func() {
 func creatorWritesFieldClosureCloses(h *H) {
 	_, _ = h.w.Write(nil)
 	func() {
-		h.w.Close()
+		h.w.Close() // want "ERR005"
 	}()
 }
 
@@ -660,7 +660,7 @@ func creatorWritesFieldClosureCloses(h *H) {
 // e92e-target: report
 func closureWritesFieldCreatorCloses(h *H) {
 	func() { _, _ = h.w.Write(nil) }()
-	h.w.Close()
+	h.w.Close() // want "ERR005"
 }
 
 // The closure replaces the field it writes: it is not replayed.
@@ -676,18 +676,18 @@ func closureWritesAndReplaces(h *H) {
 // The shapes below are closure flow, not paths: the design leaves them (ft-e92e names them as the
 // markers that keep their reason).
 
-// e92e-target: leave
+// e92e-target: report
 func closureDeferredClose(w io.WriteCloser) {
-	defer func() { w.Close() }()
+	defer func() { w.Close() }() // want "ERR005"
 	_, _ = w.Write(nil)
 }
 
-// e92e-target: leave
+// e92e-target: report
 func closureNestedCloses(w io.WriteCloser) func() func() {
 	return func() func() {
 		_, _ = w.Write(nil)
 		return func() {
-			w.Close()
+			w.Close() // want "ERR005"
 		}
 	}
 }

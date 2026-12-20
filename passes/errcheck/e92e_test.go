@@ -113,5 +113,8 @@ func TestE92eTargetsAnnotated(t *testing.T) {
 		}
 	}
 	sort.Strings(wins)
+	if len(wins) > 0 {
+		t.Errorf("e92e-target: report functions not reported (%d): %s", len(wins), strings.Join(wins, ", "))
+	}
 	t.Logf("targets: %v; wins still to deliver (%d): %s", count, len(wins), strings.Join(wins, ", "))
 }
