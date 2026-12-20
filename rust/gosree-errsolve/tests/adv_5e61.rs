@@ -15,11 +15,13 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         LIVE.fetch_add(l.size(), Ordering::Relaxed);
         TOTAL.fetch_add(l.size(), Ordering::Relaxed);
-        System.alloc(l)
+        // SAFETY: `l` satisfies the `GlobalAlloc::alloc` precondition forwarded from our caller.
+        unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         LIVE.fetch_sub(l.size(), Ordering::Relaxed);
-        System.dealloc(p, l)
+        // SAFETY: `p` and `l` satisfy the `GlobalAlloc::dealloc` preconditions forwarded from our caller.
+        unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         if new >= l.size() {
@@ -28,7 +30,8 @@ unsafe impl GlobalAlloc for Counting {
         } else {
             LIVE.fetch_sub(l.size() - new, Ordering::Relaxed);
         }
-        System.realloc(p, l, new)
+        // SAFETY: `p`, `l`, and `new` satisfy the `GlobalAlloc::realloc` preconditions forwarded from our caller.
+        unsafe { System.realloc(p, l, new) }
     }
 }
 
@@ -132,8 +135,8 @@ fn per_scc_cap_matches_the_oracle() {
         solve_package_capped(&call_cycle(9), &mut || true, 2),
         Err(SolveError::CallgraphBudgetExceeded(2))
     ));
-    // 40 pairs A_i <-> B_i (8 under Miri), A_i returns A_{i+1}, B_i returns A_i, the last A is a nil source.
-    let k: usize = if cfg!(miri) { 8 } else { 40 };
+    // 40 pairs A_i <-> B_i (4 under Miri), A_i returns A_{i+1}, B_i returns A_i, the last A is a nil source.
+    let k = if cfg!(miri) { 4usize } else { 40usize };
     let mut v: Vec<FuncIR> = Vec::new();
     for i in 0..k {
         let (a, b) = (2 * i as u32, 2 * i as u32 + 1);
@@ -182,17 +185,20 @@ fn per_scc_cap_matches_the_oracle() {
 #[test]
 fn cancellation_on_a_max_funcs_chain() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let n_funcs = if cfg!(miri) { 32 } else { MAX_FUNCS };
-    let funcs = call_chain(n_funcs);
+    let chain_len = if cfg!(miri) { 32 } else { MAX_FUNCS };
+    let funcs = call_chain(chain_len);
     let mut calls = 0usize;
     solve_package(&funcs, &mut || {
         calls += 1;
         true
     })
     .expect("chain solves");
-    assert!(calls >= n_funcs, "{calls} polls for {n_funcs} components");
+    assert!(
+        calls >= chain_len,
+        "{calls} polls for {chain_len} components"
+    );
     let mut points = if cfg!(miri) {
-        vec![1, 2, 3, 10, calls / 4, calls / 2, calls]
+        vec![1, 2, calls / 2, calls]
     } else {
         vec![1, 2, 3, 10, 100, calls / 4, calls / 2, calls - 100, calls]
     };
@@ -233,7 +239,7 @@ fn polls_inside_a_giant_cycle_sweep() {
         true
     })
     .expect("cycle solves");
-    println!("cycle of {n}: {calls} polls");
+    println!("cycle of 20000: {calls} polls");
 }
 
 fn le32(vs: &[u32]) -> Vec<u8> {
@@ -303,7 +309,7 @@ fn hostile_claims_at_every_bound() {
 #[test]
 fn decoded_heap_against_charge() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    const BLOCKS: usize = if cfg!(miri) { 32 } else { 6000 };
+    const BLOCKS: usize = if cfg!(miri) { 8 } else { 6000 };
     const OPS: usize = 129;
     let blocks: Vec<BlockIR> = (0..BLOCKS)
         .map(|_| BlockIR {
@@ -348,75 +354,79 @@ fn decoded_heap_against_charge() {
 #[test]
 fn budget_refusal_text_is_stable() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let err = if cfg!(miri) {
-        // Reaching the 1M-unit PHASE1_WORK_FLOOR via a quadratic hub ladder is too slow in Miri;
-        // verify the error formatting, code, and wire message directly.
-        SolveError::WorkBudgetExceeded(PHASE1_WORK_FLOOR + 1, PHASE1_WORK_FLOOR)
-    } else {
-        let n = 2048usize;
-        let m = n - 1;
-        let mut hub_ops: Vec<OpIR> = (1..=m as u32)
-            .map(|c| OpIR::CallConcretePtr {
-                site_id: c,
-                dst_slot: 0,
-                callee_idx: c,
-            })
-            .collect();
-        hub_ops.push(OpIR::AssignSlot {
-            site_id: n as u32 + 1,
-            dst_slot: 1,
-            src_slot: NONE_U32,
-            nil_hint: ASSIGN_NIL_NON_NIL,
-            writable_hint: 0,
-        });
-        let ret = |slot: u32, flags: u8| Terminator::Return {
-            site_id: 4,
-            ret_slot: slot,
-            flags,
+    if cfg!(miri) {
+        let err = SolveError::WorkBudgetExceeded(PHASE1_WORK_FLOOR + 1, PHASE1_WORK_FLOOR);
+        let text = err.to_string();
+        assert!(text.starts_with("phase-1 work budget exceeded: "), "{text}");
+        assert_eq!(err.code(), "work_budget_exceeded");
+        assert!(err
+            .wire_message()
+            .starts_with("work_budget_exceeded: phase-1 work budget exceeded: "));
+        return;
+    }
+    let n = 2048usize;
+    let m = n - 1;
+    let mut hub_ops: Vec<OpIR> = (1..=m as u32)
+        .map(|c| OpIR::CallConcretePtr {
+            site_id: c,
+            dst_slot: 0,
+            callee_idx: c,
+        })
+        .collect();
+    hub_ops.push(OpIR::AssignSlot {
+        site_id: n as u32 + 1,
+        dst_slot: 1,
+        src_slot: NONE_U32,
+        nil_hint: ASSIGN_NIL_NON_NIL,
+        writable_hint: 0,
+    });
+    let ret = |slot: u32, flags: u8| Terminator::Return {
+        site_id: 4,
+        ret_slot: slot,
+        flags,
+    };
+    let call = |site_id: u32, dst_slot: u32, callee_idx: u32| OpIR::CallConcretePtr {
+        site_id,
+        dst_slot,
+        callee_idx,
+    };
+    let mut v = vec![FuncIR {
+        flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
+        slot_flags: vec![0, 0],
+        tuples: vec![],
+        blocks: vec![BlockIR {
+            phis: vec![],
+            ops: hub_ops,
+            term: Terminator::Return {
+                site_id: 1,
+                ret_slot: 1,
+                flags: 0,
+            },
+        }],
+    }];
+    for j in 1..=m as u32 {
+        let mut ops = vec![call(1, 0, 0)];
+        if j > 1 {
+            ops.push(call(2, 1, j - 1));
+        }
+        let term = if (j as usize) < m {
+            ops.push(call(3, 2, j + 1));
+            ret(2, 0)
+        } else {
+            ret(NONE_U32, RET_CONCRETE_LITERAL_NIL)
         };
-        let call = |site_id: u32, dst_slot: u32, callee_idx: u32| OpIR::CallConcretePtr {
-            site_id,
-            dst_slot,
-            callee_idx,
-        };
-        let mut v = vec![FuncIR {
+        v.push(FuncIR {
             flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
-            slot_flags: vec![0, 0],
+            slot_flags: vec![0, 0, 0],
             tuples: vec![],
             blocks: vec![BlockIR {
                 phis: vec![],
-                ops: hub_ops,
-                term: Terminator::Return {
-                    site_id: 1,
-                    ret_slot: 1,
-                    flags: 0,
-                },
+                ops,
+                term,
             }],
-        }];
-        for j in 1..=m as u32 {
-            let mut ops = vec![call(1, 0, 0)];
-            if j > 1 {
-                ops.push(call(2, 1, j - 1));
-            }
-            let term = if (j as usize) < m {
-                ops.push(call(3, 2, j + 1));
-                ret(2, 0)
-            } else {
-                ret(NONE_U32, RET_CONCRETE_LITERAL_NIL)
-            };
-            v.push(FuncIR {
-                flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
-                slot_flags: vec![0, 0, 0],
-                tuples: vec![],
-                blocks: vec![BlockIR {
-                    phis: vec![],
-                    ops,
-                    term,
-                }],
-            });
-        }
-        solve_package(&v, &mut || true).expect_err("hub ladder is refused")
-    };
+        });
+    }
+    let err = solve_package(&v, &mut || true).expect_err("hub ladder is refused");
     let text = err.to_string();
     assert!(text.starts_with("phase-1 work budget exceeded: "), "{text}");
     assert_eq!(err.code(), "work_budget_exceeded");

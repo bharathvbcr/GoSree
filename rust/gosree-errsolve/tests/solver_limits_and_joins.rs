@@ -32,32 +32,19 @@ fn rules(res: &PackageResult) -> Vec<(u32, u8)> {
 
 #[test]
 fn decoder_rejects_function_over_the_state_cell_budget() {
-    if cfg!(miri) {
-        // Construct the raw GSE1 header directly so Miri exercises the exact
-        // 4,096 slots x 2,049 blocks refusal without encoding thousands of blocks.
-        let mut frame = REQ_MAGIC.to_vec();
-        frame.extend_from_slice(&1u32.to_le_bytes()); // num_funcs = 1
-        frame.push(0); // flags
-        frame.extend_from_slice(&4_096u32.to_le_bytes()); // num_slots
-        frame.extend_from_slice(&0u32.to_le_bytes()); // num_tuples
-        frame.extend_from_slice(&2_049u32.to_le_bytes()); // num_blocks
-        assert_eq!(
-            decode_package(&frame).err(),
-            Some(SolveError::LimitExceeded("state cells (blocks x slots)"))
-        );
-        assert_eq!(
-            solve_frame(&frame, || true),
-            Err(SolveError::LimitExceeded("state cells (blocks x slots)"))
-        );
-        return;
-    }
     // 4,096 slots x 2,049 blocks = 8,392,704 cells > 8,388,608 (each factor is under its own limit).
-    let n_blocks = 2_049;
+    // Under Miri, use 262,144 slots x 33 blocks = 8,650,752 > 8,388,608 (and 32 blocks = 8,388,608)
+    // to exercise the exact same budget boundary with far fewer block allocations.
+    let (n_slots, n_blocks_over, n_blocks_ok) = if cfg!(miri) {
+        (MAX_SLOTS, 33usize, 32usize)
+    } else {
+        (4_096usize, 2_049usize, 2_048usize)
+    };
     let f = FuncIR {
         flags: 0,
-        slot_flags: vec![0; 4_096],
+        slot_flags: vec![0; n_slots],
         tuples: vec![],
-        blocks: (0..n_blocks)
+        blocks: (0..n_blocks_over)
             .map(|_| block(vec![], Terminator::Stop))
             .collect(),
     };
@@ -71,12 +58,12 @@ fn decoder_rejects_function_over_the_state_cell_budget() {
         Err(SolveError::LimitExceeded("state cells (blocks x slots)"))
     );
 
-    // Exactly on the budget is accepted: 4,096 x 2,048 = 2^23.
+    // Exactly on the budget is accepted: 2^23 cells.
     let ok = FuncIR {
         flags: 0,
-        slot_flags: vec![0; 4_096],
+        slot_flags: vec![0; n_slots],
         tuples: vec![],
-        blocks: (0..2_048)
+        blocks: (0..n_blocks_ok)
             .map(|_| block(vec![], Terminator::Stop))
             .collect(),
     };
@@ -181,7 +168,7 @@ fn public_entry_converges_on_chains_up_to_max_funcs() {
     // function). The cap is derived from the function count, so valid chains and cycles of any
     // length up to MAX_FUNCS converge.
     let sizes: &[usize] = if cfg!(miri) {
-        &[16, 32]
+        &[8, 16]
     } else {
         &[4_097, MAX_FUNCS]
     };
@@ -377,8 +364,8 @@ fn decoder_never_panics_on_arbitrary_frames() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     // Pure noise, noise behind a valid magic, and mutations of a valid frame.
     let seed_frame = encode_package(&[two_branch_tuple(true), two_branch_tuple(false)]);
+    let iters = if cfg!(miri) { 200usize } else { 20_000 };
     let mut accepted = 0usize;
-    let iters = if cfg!(miri) { 50 } else { 20_000 };
     for i in 0..iters {
         let frame: Vec<u8> = match i % 3 {
             0 => (0..(rng.next() % 200) as usize)
@@ -488,7 +475,7 @@ fn scattered_two_chain_package(n: usize) -> (Vec<FuncIR>, Vec<bool>) {
 /// now the frame decodes and every summary and finding is the exact expected one.
 #[test]
 fn package_over_the_old_function_limit_solves_with_cross_function_errors() {
-    let n = if cfg!(miri) { 32 } else { 20_480 };
+    let n = if cfg!(miri) { 16 } else { 20_480 };
     let (funcs, in_a) = scattered_two_chain_package(n);
     let frame = encode_package(&funcs);
     let resp = solve_frame(&frame, || true).expect("a 20,480-function package solves");
@@ -519,21 +506,26 @@ fn package_over_the_old_function_limit_solves_with_cross_function_errors() {
 
 #[test]
 fn function_count_limit_is_exact() {
-    if cfg!(miri) {
-        let mut over = REQ_MAGIC.to_vec();
-        over.extend_from_slice(&(MAX_FUNCS as u32 + 1).to_le_bytes());
-        assert_eq!(
-            decode_package(&over).err(),
-            Some(SolveError::LimitExceeded("num_funcs"))
-        );
-        return;
-    }
     let leaf = FuncIR {
         flags: 0,
         slot_flags: vec![],
         tuples: vec![],
         blocks: vec![],
     };
+    if cfg!(miri) {
+        let at = vec![leaf; 64];
+        assert_eq!(
+            decode_package(&encode_package(&at)).map(|f| f.len()),
+            Ok(64)
+        );
+        let mut over_hdr = REQ_MAGIC.to_vec();
+        over_hdr.extend_from_slice(&(MAX_FUNCS as u32 + 1).to_le_bytes());
+        assert_eq!(
+            decode_package(&over_hdr).err(),
+            Some(SolveError::LimitExceeded("num_funcs"))
+        );
+        return;
+    }
     let at = vec![leaf.clone(); MAX_FUNCS];
     assert_eq!(
         decode_package(&encode_package(&at)).map(|f| f.len()),
@@ -550,16 +542,6 @@ fn function_count_limit_is_exact() {
 /// byte of it is read (the zeroed allocation is not touched, so this costs no resident memory).
 #[test]
 fn frame_over_max_frame_bytes_is_refused() {
-    if cfg!(miri) {
-        // Miri eagerly materializes the full 1 GiB allocation; verify the constant and error path
-        // without allocating 1 GiB inside the interpreter.
-        assert_eq!(MAX_FRAME_BYTES, 1 << 30);
-        assert_eq!(
-            SolveError::LimitExceeded("frame_bytes").to_string(),
-            format!("GSE1 limit exceeded: frame_bytes over the bound of {MAX_FRAME_BYTES}")
-        );
-        return;
-    }
     let frame = vec![0u8; MAX_FRAME_BYTES + 1];
     assert_eq!(
         decode_package(&frame).err(),

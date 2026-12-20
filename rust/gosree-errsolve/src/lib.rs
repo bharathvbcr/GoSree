@@ -113,15 +113,19 @@ pub const PHASE1_WORK_FLOOR: u64 = 1 << 20;
 pub const FUNC_RETURNS_ERROR: u8 = 1 << 0;
 pub const FUNC_RETURNS_CONCRETE_ERR_PTR: u8 = 1 << 1;
 pub const FUNC_EXTERNAL_MAY_NIL: u8 = 1 << 2;
+pub const FUNC_FLAGS_MASK: u8 =
+    FUNC_RETURNS_ERROR | FUNC_RETURNS_CONCRETE_ERR_PTR | FUNC_EXTERNAL_MAY_NIL;
 
 // Slot flags.
 pub const SLOT_IS_ERROR: u8 = 1 << 0;
 pub const SLOT_INIT_MAY_NIL_PARAM: u8 = 1 << 1;
 pub const SLOT_INIT_WRITABLE: u8 = 1 << 2;
+pub const SLOT_FLAGS_MASK: u8 = SLOT_IS_ERROR | SLOT_INIT_MAY_NIL_PARAM | SLOT_INIT_WRITABLE;
 
 // Tuple flags.
 pub const TUPLE_ERR_BLANKED: u8 = 1 << 0;
 pub const TUPLE_IO_READ: u8 = 1 << 1;
+pub const TUPLE_FLAGS_MASK: u8 = TUPLE_ERR_BLANKED | TUPLE_IO_READ;
 
 // Terminator kinds.
 pub const TERM_JUMP: u8 = 0;
@@ -138,6 +142,7 @@ pub const COND_GT_ZERO: u8 = 3;
 // Return flags.
 pub const RET_LITERAL_NIL_ERR: u8 = 1 << 0;
 pub const RET_CONCRETE_LITERAL_NIL: u8 = 1 << 1;
+pub const RET_FLAGS_MASK: u8 = RET_LITERAL_NIL_ERR | RET_CONCRETE_LITERAL_NIL;
 
 // Operation kinds.
 pub const OP_UNHANDLED_ERR: u8 = 1;
@@ -540,6 +545,9 @@ pub fn decode_package_bounded(
     let mut funcs = Vec::with_capacity(num_funcs);
     for _ in 0..num_funcs {
         let flags = cur.read_u8()?;
+        if flags & !FUNC_FLAGS_MASK != 0 {
+            return Err(SolveError::InvalidEnum("func_flags", flags));
+        }
         let num_slots_u32 = cur.read_u32()?;
         let num_slots = num_slots_u32 as usize;
         if num_slots > MAX_SLOTS {
@@ -562,7 +570,13 @@ pub fn decode_package_bounded(
         budget.charge(num_slots as u64, 1)?;
         budget.charge(num_tuples as u64, DECODED_TUPLE_BYTES)?;
 
-        let slot_flags = cur.read_exact(num_slots)?.to_vec();
+        let raw_slot_flags = cur.read_exact(num_slots)?;
+        for &sf in raw_slot_flags {
+            if sf & !SLOT_FLAGS_MASK != 0 {
+                return Err(SolveError::InvalidEnum("slot_flags", sf));
+            }
+        }
+        let slot_flags = raw_slot_flags.to_vec();
 
         cur.need(num_tuples, TUPLE_WIRE_BYTES)?;
         let mut tuples = Vec::with_capacity(num_tuples);
@@ -571,6 +585,9 @@ pub fn decode_package_bounded(
             check_slot(err_slot, num_slots_u32, true)?;
             let call_site_id = cur.read_u32()?;
             let tflags = cur.read_u8()?;
+            if tflags & !TUPLE_FLAGS_MASK != 0 {
+                return Err(SolveError::InvalidEnum("tuple_flags", tflags));
+            }
             tuples.push(TupleMeta {
                 err_slot,
                 call_site_id,
@@ -613,6 +630,9 @@ pub fn decode_package_bounded(
                     let ret_slot = cur.read_u32()?;
                     check_slot(ret_slot, num_slots_u32, true)?;
                     let rflags = cur.read_u8()?;
+                    if rflags & !RET_FLAGS_MASK != 0 {
+                        return Err(SolveError::InvalidEnum("ret_flags", rflags));
+                    }
                     Terminator::Return {
                         site_id,
                         ret_slot,
@@ -2336,11 +2356,29 @@ mod tests {
 
     #[test]
     fn rejects_malformed_frames() {
-        assert_eq!(solve_frame(b"", || true), Err(SolveError::Truncated));
-        assert_eq!(
-            solve_frame(b"NOPE\x00\x00\x00\x00", || true),
-            Err(SolveError::BadMagic)
-        );
+        for short in [&b""[..], &b"G"[..], &b"GS"[..], &b"GSE"[..], &b"BAD"[..]] {
+            assert_eq!(solve_frame(short, || true), Err(SolveError::Truncated));
+        }
+        for bad_magic in [
+            &b"BAD!"[..],
+            &b"BAD!1"[..],
+            &b"BAD!12"[..],
+            &b"BAD!123"[..],
+            &b"NOPE\x00\x00\x00\x00"[..],
+        ] {
+            assert_eq!(solve_frame(bad_magic, || true), Err(SolveError::BadMagic));
+        }
+        for short_valid_magic in [
+            &b"GSE1"[..],
+            &b"GSE1\x01"[..],
+            &b"GSE1\x01\x02"[..],
+            &b"GSE1\x01\x02\x03"[..],
+        ] {
+            assert_eq!(
+                solve_frame(short_valid_magic, || true),
+                Err(SolveError::Truncated)
+            );
+        }
         assert_eq!(
             solve_frame(b"GSE1\x00\x00\x00\x00extra", || true),
             Err(SolveError::TrailingBytes(5))
@@ -2352,6 +2390,66 @@ mod tests {
             solve_frame(&huge, || true),
             Err(SolveError::LimitExceeded("num_funcs"))
         );
+    }
+
+    #[test]
+    fn rejects_unknown_flag_bits_and_accepts_valid_combinations() {
+        let base_func = FuncIR {
+            flags: FUNC_FLAGS_MASK,
+            slot_flags: vec![SLOT_FLAGS_MASK],
+            tuples: vec![TupleMeta {
+                err_slot: 0,
+                call_site_id: 1,
+                flags: TUPLE_FLAGS_MASK,
+            }],
+            blocks: vec![BlockIR {
+                phis: vec![],
+                ops: vec![],
+                term: Terminator::Return {
+                    site_id: 2,
+                    ret_slot: 0,
+                    flags: RET_FLAGS_MASK,
+                },
+            }],
+        };
+        let valid_frame = encode_package(std::slice::from_ref(&base_func));
+        assert!(decode_package(&valid_frame).is_ok());
+
+        for bad in [1u8 << 3, 1u8 << 7, 0xff] {
+            let mut f = base_func.clone();
+            f.flags = bad;
+            let err = decode_package(&encode_package(&[f])).unwrap_err();
+            assert_eq!(err, SolveError::InvalidEnum("func_flags", bad));
+            assert_eq!(err.to_string(), format!("invalid func_flags tag: {bad}"));
+        }
+
+        for bad in [1u8 << 3, 1u8 << 7, 0xff] {
+            let mut f = base_func.clone();
+            f.slot_flags = vec![bad];
+            let err = decode_package(&encode_package(&[f])).unwrap_err();
+            assert_eq!(err, SolveError::InvalidEnum("slot_flags", bad));
+            assert_eq!(err.to_string(), format!("invalid slot_flags tag: {bad}"));
+        }
+
+        for bad in [1u8 << 2, 1u8 << 7, 0xff] {
+            let mut f = base_func.clone();
+            f.tuples[0].flags = bad;
+            let err = decode_package(&encode_package(&[f])).unwrap_err();
+            assert_eq!(err, SolveError::InvalidEnum("tuple_flags", bad));
+            assert_eq!(err.to_string(), format!("invalid tuple_flags tag: {bad}"));
+        }
+
+        for bad in [1u8 << 2, 1u8 << 7, 0xff] {
+            let mut f = base_func.clone();
+            f.blocks[0].term = Terminator::Return {
+                site_id: 2,
+                ret_slot: 0,
+                flags: bad,
+            };
+            let err = decode_package(&encode_package(&[f])).unwrap_err();
+            assert_eq!(err, SolveError::InvalidEnum("ret_flags", bad));
+            assert_eq!(err.to_string(), format!("invalid ret_flags tag: {bad}"));
+        }
     }
 
     #[test]
@@ -3063,14 +3161,14 @@ mod tests {
 
     #[test]
     fn phase1_work_is_linear_on_hub_and_chain() {
-        let sizes: &[usize] = if cfg!(miri) {
-            &[8, 16, 32]
+        let sizes = if cfg!(miri) {
+            [4usize, 8, 16]
         } else {
-            &[4_096, 16_384, 65_536]
+            [4_096usize, 16_384, 65_536]
         };
         for hub_first in [true, false] {
             let mut prev = 0u64;
-            for &n in sizes {
+            for n in sizes {
                 let funcs = hub_chain(n, hub_first, false);
                 let (res, stats) = limited(&funcs, PHASE1_WORK_FACTOR, PHASE1_WORK_FLOOR);
                 let res = res.expect("solves");
@@ -3102,12 +3200,11 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
+        let trials = if cfg!(miri) { 5usize } else { 400 };
+        let max_n = if cfg!(miri) { 12u64 } else { 60 };
         let mut flipped = 0usize;
-        let trials = if cfg!(miri) { 10 } else { 400 };
-        let max_nodes = if cfg!(miri) { 12 } else { 60 };
-        let min_flipped = if cfg!(miri) { 5 } else { 400 };
         for _ in 0..trials {
-            let n = 1 + (next() % max_nodes) as usize;
+            let n = 1 + (next() % max_n) as usize;
             let funcs: Vec<FuncIR> = (0..n)
                 .map(|_| {
                     let flags = match next() % 8 {
@@ -3146,7 +3243,7 @@ mod tests {
             assert_eq!(got.may_return_nil, want, "n={n}");
         }
         assert!(
-            flipped > min_flipped,
+            flipped > trials,
             "the random graphs flipped only {flipped} summaries"
         );
     }
@@ -3180,8 +3277,8 @@ mod tests {
             [false]
         );
         // One cycle through every function, a chain in both directions, hubs in all orders.
-        let (chain_n, hub_n, closed_hub_n, max_n) = if cfg!(miri) {
-            (16, 16, 12, 32)
+        let (chain_n, hub_n, hub_cycle_n, big_n) = if cfg!(miri) {
+            (6, 6, 6, 16)
         } else {
             (1_000, 600, 60, MAX_FUNCS)
         };
@@ -3190,17 +3287,17 @@ mod tests {
             chain(chain_n, false),
             hub_chain(hub_n, true, false),
             hub_chain(hub_n, false, false),
-            hub_chain(closed_hub_n, true, true),
-            hub_chain(closed_hub_n, false, true),
+            hub_chain(hub_cycle_n, true, true),
+            hub_chain(hub_cycle_n, false, true),
         ] {
             let got = solve_package(&funcs, &mut || true).expect("solves");
             assert_eq!(got.may_return_nil, naive_summaries(&funcs));
         }
-        // Chain length exactly at MAX_FUNCS (scaled under Miri): a hub calling all of it is solved once each.
-        let funcs = hub_chain(max_n, true, false);
+        // Chain length exactly at MAX_FUNCS: a hub calling all of it is solved once each.
+        let funcs = hub_chain(big_n, true, false);
         let (res, stats) = limited(&funcs, PHASE1_WORK_FACTOR, PHASE1_WORK_FLOOR);
         assert!(res.is_ok());
-        assert_eq!(stats.solves, max_n as u64);
+        assert_eq!(stats.solves, big_n as u64);
     }
 
     #[test]
@@ -3208,13 +3305,13 @@ mod tests {
         // f0dea98 re-solved the hub once per member (quadratic); 65e2cd4 refused this package
         // from n = 1,024 because it ordered the cycle by function index. Callee-first order inside
         // the cycle solves the hub twice, at any size.
-        let sizes: &[usize] = if cfg!(miri) {
-            &[8, 24]
+        let sizes = if cfg!(miri) {
+            [4usize, 8, 12]
         } else {
-            &[1_024, 4_096, 16_384]
+            [1_024usize, 4_096, 16_384]
         };
         for hub_first in [true, false] {
-            for &n in sizes {
+            for n in sizes {
                 let funcs = hub_chain(n, hub_first, true);
                 let (res, stats) = limited(&funcs, PHASE1_WORK_FACTOR, PHASE1_WORK_FLOOR);
                 res.expect("solves");
@@ -3231,9 +3328,9 @@ mod tests {
     #[test]
     fn hub_ladder_fails_closed_after_bounded_work() {
         let (n, factor, floor) = if cfg!(miri) {
-            (16, 4, 256)
+            (32usize, 4u64, 256u64)
         } else {
-            (4_096, PHASE1_WORK_FACTOR, PHASE1_WORK_FLOOR)
+            (4_096usize, PHASE1_WORK_FACTOR, PHASE1_WORK_FLOOR)
         };
         let funcs = hub_ladder(n);
         let size = package_size(&funcs);
@@ -3244,7 +3341,8 @@ mod tests {
             SolveError::WorkBudgetExceeded(stats.work, budget)
         );
         assert!(stats.work > budget && stats.work <= budget + size);
-        // Through the public entry point and the frame path too (full scale on native).
+        // Through the public entry point and the frame path too (requires exceeding
+        // PHASE1_WORK_FLOOR = 2^20 work units, so keep native-only to bound Miri runtime).
         if !cfg!(miri) {
             assert!(matches!(
                 solve_package(&funcs, &mut || true),
@@ -3290,10 +3388,10 @@ mod tests {
     fn phase1_polls_cancellation_per_component_and_sweep() {
         let cases = if cfg!(miri) {
             [
-                chain(6, false),
-                chain(5, true),
-                hub_chain(6, true, false),
-                hub_chain(5, true, true),
+                chain(4, false),
+                chain(4, true),
+                hub_chain(4, true, false),
+                hub_chain(4, true, true),
             ]
         } else {
             [
@@ -3339,7 +3437,7 @@ mod tests {
 
     #[test]
     fn call_sccs_is_iterative_and_callees_first() {
-        const N: usize = if cfg!(miri) { 256 } else { 2_000_000 };
+        const N: usize = if cfg!(miri) { 128 } else { 2_000_000 };
         let mut callers: Vec<Vec<u32>> = (0..N)
             .map(|v| if v == 0 { vec![] } else { vec![(v - 1) as u32] })
             .collect();
@@ -3540,12 +3638,12 @@ mod tests {
 
     #[test]
     fn phase1_work_unit_counts_state_cells() {
-        let cases: &[(usize, usize)] = if cfg!(miri) {
-            &[(64, 1), (32, 64), (7, 0), (1, 3)]
+        let cases = if cfg!(miri) {
+            [(32usize, 1usize), (32, 64), (7, 0), (1, 3)]
         } else {
-            &[(2048, 1), (2048, 4096), (7, 0), (1, 3)]
+            [(2048usize, 1usize), (2048, 4096), (7, 0), (1, 3)]
         };
-        for &(blocks, slots) in cases {
+        for (blocks, slots) in cases {
             let mut bl: Vec<BlockIR> = (0..blocks)
                 .map(|i| BlockIR {
                     phis: vec![],

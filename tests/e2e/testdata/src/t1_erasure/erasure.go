@@ -17,12 +17,12 @@ type LegacyImmType struct {
 	Val int
 }
 
-// TC-T1-9.3: //gosree:unsafe <reason> suppresses diagnostics for attached statement
+// TC-T1-9.3: //gosree:unsafe(RULE) <reason> suppresses that rule's diagnostics for attached statement
 func UnsafeEscapeHatch() {
 	x := 10
 	//gosree:mut
 	b1 := &x
-	//gosree:unsafe deliberate alias test for benchmarking
+	//gosree:unsafe(BORROW002) deliberate alias test for benchmarking
 	//gosree:mut
 	b2 := &x
 	*b1 = 20
