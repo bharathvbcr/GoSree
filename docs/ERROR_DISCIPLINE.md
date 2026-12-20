@@ -303,7 +303,7 @@ The analyzer's result is a `*Summary` with `FunctionsAnalyzed`, `FindingsReporte
 
 ### 5.4 Stress families
 
-The stress harness (`tests/stress`) runs all five analyzers, including `errcheck.Analyzer` (`cliAnalyzers` in `harness_test.go`), over `tests/stress/testdata/src`. Its marker convention is `HIT(CODE)` (must fire; a regression lock), `MISS(CODE): reason` (a known hole; the suite goes red if it starts firing so it can be promoted), and `FP(CODE)`. The error-discipline fixtures are:
+The stress harness (`tests/stress`) runs all seven analyzers, including `errcheck.Analyzer` (`cliAnalyzers` in `harness_test.go`), over `tests/stress/testdata/src`. Its marker convention is `HIT(CODE)` (must fire; a regression lock), `MISS(CODE): reason` (a known hole; the suite goes red if it starts firing so it can be promoted), and `FP(CODE)`. The error-discipline fixtures are:
 
 | Package | Targets |
 |---------|---------|
