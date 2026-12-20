@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -132,8 +131,31 @@ func TestGatePassthroughCompilerVersion(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("expected exit 0 for compile -V=full, got %d\nstderr: %s", code, stderr)
 	}
-	if stdout != string(wantOut) {
-		t.Errorf("version output mismatch:\ngot:  %q\nwant: %q", stdout, string(wantOut))
+	wantTrim := strings.TrimSpace(string(wantOut))
+	gotTrim := strings.TrimSpace(stdout)
+	if !strings.HasPrefix(gotTrim, wantTrim+" gosree-gate=") && !strings.Contains(wantTrim, "devel") {
+		t.Errorf("expected salted compile version output starting with %q, got %q", wantTrim+" gosree-gate=", gotTrim)
+	}
+	if gotTrim == wantTrim {
+		t.Errorf("expected compile -V=full output to be salted, but got unchanged %q", gotTrim)
+	}
+
+	// Non-compile tools (e.g. asm, link) must have their -V=full passed through unchanged.
+	asmOut, err := exec.Command("go", "tool", "-n", "asm").CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to locate go tool asm: %v", err)
+	}
+	asmTool := strings.TrimSpace(string(asmOut))
+	wantAsm, err := exec.Command(asmTool, "-V=full").CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to run asm -V=full: %v", err)
+	}
+	gotAsm, stderr, code := runGate(t, nil, "", asmTool, "-V=full")
+	if code != 0 {
+		t.Fatalf("expected exit 0 for asm -V=full, got %d\nstderr: %s", code, stderr)
+	}
+	if gotAsm != string(wantAsm) {
+		t.Errorf("non-compile asm -V=full should pass through unchanged:\ngot:  %q\nwant: %q", gotAsm, string(wantAsm))
 	}
 }
 
@@ -253,7 +275,7 @@ func TestGateStdFlagCleanUserPackage(t *testing.T) {
 // residing outside a directory is never considered to originate within that directory,
 // even if the symlink resolves to a target inside the directory.
 func TestFileOriginatesInDir_SymlinkOutsideDir(t *testing.T) {
-	goroot := runtime.GOROOT()
+	goroot := resolveGOROOT()
 	if goroot == "" {
 		t.Skip("GOROOT not available")
 	}
@@ -290,7 +312,7 @@ func TestFileOriginatesInDir_SymlinkOutsideDir(t *testing.T) {
 
 // TestIsStandardLibrary_PureGoUnitTests tests isStandardLibrary with pure Go compilation units.
 func TestIsStandardLibrary_PureGoUnitTests(t *testing.T) {
-	goroot := runtime.GOROOT()
+	goroot := resolveGOROOT()
 	if goroot == "" {
 		t.Skip("GOROOT not available")
 	}
@@ -358,7 +380,7 @@ func TestIsStandardLibrary_PureGoUnitTests(t *testing.T) {
 // TestGateSymlinkMixedFileStdlibEvasionHalt verifies that a compilation unit combining
 // user code with a symlink to a stdlib file and -std is halted before object emission.
 func TestGateSymlinkMixedFileStdlibEvasionHalt(t *testing.T) {
-	goroot := runtime.GOROOT()
+	goroot := resolveGOROOT()
 	if goroot == "" {
 		t.Skip("GOROOT not available")
 	}
@@ -408,6 +430,379 @@ func main() {
 	}
 }
 
+func TestSaltVersionOutput(t *testing.T) {
+	t.Run("release_toolchain", func(t *testing.T) {
+		got, err := saltVersionOutput("compile version go1.27.0\n", "abcdef0123456789")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := "compile version go1.27.0 gosree-gate=abcdef0123456789\n"
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("release_toolchain_with_experiments", func(t *testing.T) {
+		got, err := saltVersionOutput("compile version go1.27.0 X:regabiwrappers\n", "deadbeef")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := "compile version go1.27.0 X:regabiwrappers gosree-gate=deadbeef\n"
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("devel_toolchain", func(t *testing.T) {
+		raw := "compile version devel go1.28-abc1234 Tue Dec 1 00:00:00 2026 +0000 linux/amd64 buildID=aaa/bbb/ccc/origContent\n"
+		got1, err := saltVersionOutput(raw, "fp1")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		got2, err := saltVersionOutput(raw, "fp2")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got1 == got2 {
+			t.Errorf("expected distinct devel outputs for distinct fingerprints, both got %q", got1)
+		}
+		f := strings.Fields(got1)
+		if len(f) < 3 || f[0] != "compile" || f[1] != "version" || !strings.Contains(f[2], "devel") {
+			t.Fatalf("malformed devel output: %q", got1)
+		}
+		last := f[len(f)-1]
+		if !strings.HasPrefix(last, "buildID=aaa/bbb/ccc/") {
+			t.Errorf("expected preserved buildID prefix, got %q", last)
+		}
+		newContent := strings.TrimPrefix(last, "buildID=aaa/bbb/ccc/")
+		if newContent == "" || newContent == "origContent" || strings.Contains(newContent, "/") {
+			t.Errorf("unexpected folded contentID: %q", newContent)
+		}
+	})
+
+	t.Run("devel_missing_buildid_errors", func(t *testing.T) {
+		_, err := saltVersionOutput("compile version devel go1.28-abc1234\n", "fp1")
+		if err == nil {
+			t.Fatal("expected error for devel version missing buildID=")
+		}
+	})
+}
+
+func TestPolicyLoadAndMatching(t *testing.T) {
+	t.Run("default_policy", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv(policyEnvVar, "")
+		pol, err := loadPolicy(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := pol.ModeFor("example.com/foo/bar"); got != ModeEnforce {
+			t.Errorf("got %q, want %q", got, ModeEnforce)
+		}
+	})
+
+	t.Run("workspace_discovery_and_longest_prefix", func(t *testing.T) {
+		root := t.TempDir()
+		sub := filepath.Join(root, "cmd", "app")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/app\n\ngo 1.27\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg := `{
+  "default": "enforce",
+  "rules": [
+    {"prefix": "github.com/third/party", "mode": "facts-only"},
+    {"prefix": "github.com/third/party/critical", "mode": "enforce"},
+    {"prefix": "golang.org/x/sys", "mode": "skip"}
+  ]
+}`
+		if err := os.WriteFile(filepath.Join(root, policyFileName), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv(policyEnvVar, "")
+		pol, err := loadPolicy(sub)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		cases := []struct {
+			pkg  string
+			want PolicyMode
+		}{
+			{"example.com/app/internal", ModeEnforce},
+			{"github.com/third/party", ModeFactsOnly},
+			{"github.com/third/party/sub", ModeFactsOnly},
+			{"github.com/third/party2", ModeEnforce}, // segment boundary
+			{"github.com/third/party/critical", ModeEnforce},
+			{"github.com/third/party/critical/sub", ModeEnforce},
+			{"golang.org/x/sys/unix", ModeSkip},
+		}
+		for _, tc := range cases {
+			if got := pol.ModeFor(tc.pkg); got != tc.want {
+				t.Errorf("ModeFor(%q) = %q, want %q", tc.pkg, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("fail_closed_invalid_policies", func(t *testing.T) {
+		t.Setenv(policyEnvVar, filepath.Join(t.TempDir(), "does-not-exist.json"))
+		if _, err := loadPolicy(""); err == nil {
+			t.Error("expected error for missing GOSREE_GATE_POLICY file")
+		}
+
+		invalidInputs := []string{
+			`{not json`,
+			`{"unknownField": true}`,
+			`{"default": "bogus"}`,
+			`{"rules": [{"prefix": "", "mode": "skip"}]}`,
+			`{"rules": [{"prefix": "a/b", "mode": "bogus"}]}`,
+			`{"rules": [{"prefix": "a/b", "mode": "skip"}, {"prefix": "a/b/", "mode": "enforce"}]}`,
+			`{"default": "enforce"} trailing`,
+		}
+		for i, raw := range invalidInputs {
+			if _, err := parsePolicy([]byte(raw), "test"); err == nil {
+				t.Errorf("case %d: expected error for invalid policy %q", i, raw)
+			}
+		}
+	})
+}
+
+func TestIsStandardLibrary_CgoHardening(t *testing.T) {
+	goroot := resolveGOROOT()
+	if goroot == "" {
+		t.Skip("GOROOT not available")
+	}
+	stdNetFile := filepath.Join(goroot, "src", "net", "net.go")
+	if _, err := os.Stat(stdNetFile); err != nil {
+		t.Skipf("stdlib file %s not found: %v", stdNetFile, err)
+	}
+
+	workDir := t.TempDir()
+	otherDir := t.TempDir()
+
+	validCgo1 := filepath.Join(workDir, "cgo_unix.cgo1.go")
+	validCgo1Src := "// Code generated by cmd/cgo; DO NOT EDIT.\n\n//line " + stdNetFile + ":1:1\npackage net\n//line :1\nvar _ = 1\n"
+	if err := os.WriteFile(validCgo1, []byte(validCgo1Src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	glueGoTypes := filepath.Join(workDir, "_cgo_gotypes.go")
+	if err := os.WriteFile(glueGoTypes, []byte("package net\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	glueImport := filepath.Join(workDir, "_cgo_import.go")
+	if err := os.WriteFile(glueImport, []byte("package net\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	glueOtherDir := filepath.Join(otherDir, "_cgo_gotypes.go")
+	if err := os.WriteFile(glueOtherDir, []byte("package net\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	userFile := filepath.Join(workDir, "evil.go")
+	if err := os.WriteFile(userFile, []byte("package net\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mixedLineCgo1 := filepath.Join(workDir, "mixed.cgo1.go")
+	mixedLineSrc := "//line " + stdNetFile + ":1:1\npackage net\n//line " + userFile + ":5:1\nvar _ = 2\n"
+	if err := os.WriteFile(mixedLineCgo1, []byte(mixedLineSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	noLineCgo1 := filepath.Join(workDir, "noline.cgo1.go")
+	if err := os.WriteFile(noLineCgo1, []byte("package net\n//line :1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stdNetArgs := []string{"compile", "-std", "-p", "net"}
+
+	// Valid cgo stdlib compilation unit
+	if !isStandardLibrary(stdNetArgs, []string{stdNetFile, validCgo1, glueGoTypes, glueImport}) {
+		t.Error("expected valid cgo stdlib unit to return true")
+	}
+
+	// Mixed valid .cgo1.go + non-GOROOT regular .go file MUST fail
+	if isStandardLibrary(stdNetArgs, []string{validCgo1, userFile}) {
+		t.Error("expected mixed valid .cgo1.go + non-GOROOT .go file to return false")
+	}
+
+	// .cgo1.go with a non-GOROOT //line directive alongside a GOROOT //line MUST fail
+	if isStandardLibrary(stdNetArgs, []string{mixedLineCgo1}) {
+		t.Error("expected .cgo1.go with mixed GOROOT and non-GOROOT //line directives to return false")
+	}
+
+	// .cgo1.go with only synthetic //line :1 (no GOROOT //line) MUST fail
+	if isStandardLibrary(stdNetArgs, []string{noLineCgo1}) {
+		t.Error("expected .cgo1.go without GOROOT //line directive to return false")
+	}
+
+	// Glue file alone without verified .cgo1.go MUST fail
+	if isStandardLibrary(stdNetArgs, []string{stdNetFile, glueGoTypes}) {
+		t.Error("expected glue file without verified .cgo1.go to return false")
+	}
+
+	// Glue file in a different directory from verified .cgo1.go MUST fail
+	if isStandardLibrary(stdNetArgs, []string{validCgo1, glueOtherDir}) {
+		t.Error("expected glue file in different directory to return false")
+	}
+}
+
+func TestGateCgoMixedFileStdlibEvasionHalt(t *testing.T) {
+	goroot := resolveGOROOT()
+	if goroot == "" {
+		t.Skip("GOROOT not available")
+	}
+	stdNetFile := filepath.Join(goroot, "src", "net", "net.go")
+	if _, err := os.Stat(stdNetFile); err != nil {
+		t.Skipf("stdlib file %s not found: %v", stdNetFile, err)
+	}
+	compileTool := getGoCompileTool(t)
+
+	tmpDir := t.TempDir()
+	validCgo1 := filepath.Join(tmpDir, "cgo_unix.cgo1.go")
+	if err := os.WriteFile(validCgo1, []byte("//line "+stdNetFile+":1:1\npackage net\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	evilFile := filepath.Join(tmpDir, "evil.go")
+	evilSrc := "package net\n\nimport \"unsafe\"\n\nfunc Bad(p *int) uintptr { return uintptr(unsafe.Pointer(p)) }\n"
+	if err := os.WriteFile(evilFile, []byte(evilSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outObj := filepath.Join(tmpDir, "_pkg_.a")
+	_, stderr, code := runGate(t, nil, tmpDir, compileTool, "-std", "-p", "net", "-o", outObj, validCgo1, evilFile)
+	if code != 3 {
+		t.Fatalf("gate breached: expected exit 3 on mixed cgo stdlib evasion, got %d\nstderr: %s", code, stderr)
+	}
+	if !strings.Contains(stderr, "SAFE001") {
+		t.Errorf("expected SAFE001 diagnostic, got:\n%s", stderr)
+	}
+	if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+		t.Errorf("gate breached: object file %s was emitted despite mixed cgo stdlib evasion!", outObj)
+	}
+}
+
+func TestVetxCacheMissFailClosed(t *testing.T) {
+	compileTool := getGoCompileTool(t)
+	tmpDir := t.TempDir()
+	emptyCache := filepath.Join(tmpDir, "empty-vetx-cache")
+
+	// Compile a real dependency .a without going through gosree-gate so its .vetx is absent.
+	depSrc := filepath.Join(tmpDir, "dep.go")
+	if err := os.WriteFile(depSrc, []byte("package dep\n\nfunc Hello() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	depObj := filepath.Join(tmpDir, "dep.a")
+	if out, err := exec.Command(compileTool, "-p", "example.com/mydep", "-complete", "-pack", "-o", depObj, depSrc).CombinedOutput(); err != nil {
+		t.Fatalf("failed to compile dep.a: %v\n%s", err, string(out))
+	}
+
+	importCfg := filepath.Join(tmpDir, "importcfg")
+	if err := os.WriteFile(importCfg, []byte("packagefile example.com/mydep="+depObj+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	appSrc := filepath.Join(tmpDir, "app.go")
+	if err := os.WriteFile(appSrc, []byte("package main\n\nimport \"example.com/mydep\"\n\nfunc main() { _ = mydep.Hello() }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	appObj := filepath.Join(tmpDir, "app.a")
+
+	_, stderr, code := runGate(t, []string{gateCacheEnvVar + "=" + emptyCache}, tmpDir,
+		compileTool, "-p", "main", "-importcfg", importCfg, "-complete", "-pack", "-o", appObj, appSrc)
+	if code != 3 {
+		t.Fatalf("expected exit 3 on missing sidecar .vetx cache entry, got %d\nstderr: %s", code, stderr)
+	}
+	if !strings.Contains(stderr, "missing cached facts (.vetx)") || !strings.Contains(stderr, "go build -a") {
+		t.Errorf("expected clear rebuild diagnostic on stderr, got:\n%s", stderr)
+	}
+	if _, err := os.Stat(appObj); !os.IsNotExist(err) {
+		t.Errorf("expected app.a to NOT be created on missing .vetx cache entry")
+	}
+}
+
+// TestGateHaltOnStaleAndBareHatch verifies that gosree-gate runs safestale and halts
+// compilation on unused hatches, unused rule tags inside multi-rule hatches, and bare hatches.
+func TestGateHaltOnStaleAndBareHatch(t *testing.T) {
+	compileTool := getGoCompileTool(t)
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("failed to resolve repo root: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		code     string
+		wantDiag []string
+	}{
+		{
+			name: "unused_hatch",
+			code: `package main
+
+func main() {
+	//gosree:unsafe(SAFE001) nothing unsafe here
+	_ = 1
+}
+`,
+			wantDiag: []string{"SAFE007: stale escape hatch:"},
+		},
+		{
+			name: "partial_multi_rule_hatch",
+			code: `package main
+
+import "unsafe"
+
+func main() {
+	var x int
+	//gosree:unsafe(SAFE001,SAFE003) only SAFE001 fires
+	_ = unsafe.Pointer(&x)
+}
+`,
+			wantDiag: []string{"SAFE007: stale escape hatch rule SAFE003"},
+		},
+		{
+			name: "bare_hatch",
+			code: `package main
+
+import "unsafe"
+
+func main() {
+	var x int
+	//gosree:unsafe bare hatch must not mute
+	_ = unsafe.Pointer(&x)
+}
+`,
+			wantDiag: []string{"SAFE007: //gosree:unsafe requires explicit rule tag(s)", "SAFE001:"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			srcFile := filepath.Join(tmpDir, "main.go")
+			if err := os.WriteFile(srcFile, []byte(tc.code), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			outObj := filepath.Join(tmpDir, "_pkg_.a")
+			_, stderr, code := runGate(t, nil, repoRoot, compileTool, "-o", outObj, "-p", "main", srcFile)
+			if code != 3 {
+				t.Fatalf("expected exit code 3, got %d\nstderr:\n%s", code, stderr)
+			}
+			for _, want := range tc.wantDiag {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("expected %q in stderr, got:\n%s", want, stderr)
+				}
+			}
+			if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+				t.Errorf("object file %s was created despite SAFE007/SAFE001 violation", outObj)
+			}
+		})
+	}
+}
+
 func getGoTool(t *testing.T, name string) string {
 	t.Helper()
 	out, err := exec.Command("go", "tool", "-n", name).CombinedOutput()
@@ -438,7 +833,7 @@ func TestGateCgoVersionAndPassthrough(t *testing.T) {
 	}
 
 	// Stdlib cgo files under GOROOT must pass through untouched.
-	goroot := runtime.GOROOT()
+	goroot := resolveGOROOT()
 	if goroot != "" {
 		stdCgo := filepath.Join(goroot, "src", "runtime", "cgo", "cgo.go")
 		if _, err := os.Stat(stdCgo); err == nil {

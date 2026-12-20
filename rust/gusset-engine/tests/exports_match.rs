@@ -5,6 +5,8 @@
 //! Rust toolchain's `llvm-nm` (so fat-LTO archives are readable), and fails loudly
 //! if no archive exists or if `nm` reports any unreadable member.
 
+#![cfg(not(miri))]
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
