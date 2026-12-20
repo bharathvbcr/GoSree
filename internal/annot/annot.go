@@ -681,16 +681,6 @@ func attach(fset *token.FileSet, cg *ast.CommentGroup, c *ast.Comment, starts, e
 	return n, false
 }
 
-func unparen(e ast.Expr) ast.Expr {
-	for {
-		p, ok := e.(*ast.ParenExpr)
-		if !ok {
-			return e
-		}
-		e = p.X
-	}
-}
-
 // CapPkgPath is the canonical import path of GoSree's capability marker package.
 const CapPkgPath = "github.com/bharathvbcr/gosree/cap"
 
@@ -781,7 +771,7 @@ func CapSymbol(info *types.Info, expr ast.Expr) string {
 	if info == nil || expr == nil {
 		return ""
 	}
-	expr = unparen(expr)
+	expr = ast.Unparen(expr)
 	if tv, ok := info.Types[expr]; ok && tv.IsType() && tv.Type != nil {
 		if sym := CapTypeSymbol(tv.Type); sym != "" {
 			return sym
@@ -811,7 +801,7 @@ func IsBorrowTypeExpr(info *types.Info, expr ast.Expr) bool {
 }
 
 func borrowKindForCapCall(info *types.Info, expr ast.Expr) BorrowKind {
-	call, ok := unparen(expr).(*ast.CallExpr)
+	call, ok := ast.Unparen(expr).(*ast.CallExpr)
 	if !ok {
 		return BorrowNone
 	}
@@ -927,7 +917,7 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 
 		case *ast.AssignStmt:
 			for i, rhs := range node.Rhs {
-				rhsExpr := unparen(rhs)
+				rhsExpr := ast.Unparen(rhs)
 				kind := borrowKindForCapCall(pass.TypesInfo, rhsExpr)
 				var callSym string
 				if call, ok := rhsExpr.(*ast.CallExpr); ok {
@@ -937,7 +927,7 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 					ix.Borrows[rhsExpr.Pos()] = kind
 					ix.Borrows[node.Pos()] = kind
 					if i < len(node.Lhs) {
-						lhsExpr := unparen(node.Lhs[i])
+						lhsExpr := ast.Unparen(node.Lhs[i])
 						ix.Borrows[lhsExpr.Pos()] = kind
 						if id, ok := lhsExpr.(*ast.Ident); ok {
 							var v *types.Var
@@ -957,7 +947,7 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 						}
 					}
 				} else if (callSym == "Imm" || callSym == "Iso") && i < len(node.Lhs) {
-					if id, ok := unparen(node.Lhs[i]).(*ast.Ident); ok {
+					if id, ok := ast.Unparen(node.Lhs[i]).(*ast.Ident); ok {
 						var v *types.Var
 						if tv, ok := pass.TypesInfo.Defs[id].(*types.Var); ok {
 							v = tv
@@ -1008,7 +998,7 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 						}
 					}
 					for i, val := range vs.Values {
-						valExpr := unparen(val)
+						valExpr := ast.Unparen(val)
 						kind := borrowKindForCapCall(pass.TypesInfo, valExpr)
 						var callSym string
 						if call, ok := valExpr.(*ast.CallExpr); ok {
