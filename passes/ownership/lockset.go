@@ -361,10 +361,11 @@ func (st *state) slotOf(v ssa.Value) (slot, bool) {
 }
 
 // slotsOf returns every guarded memory slot that v may derive from, tracing through derivations,
-// loads, ssa.Phi merges, ssa.Call results (via FuncFact/summary Links), and local alloc stores.
+// loads, ssa.Phi merges, ssa.Call results (via FuncFact/summary Links), and container alloc stores
+// while tracking dereference depth.
 func (st *state) slotsOf(v ssa.Value) []slot {
 	var out []slot
-	seen := map[ssa.Value]bool{}
+	seen := map[ssa.Value]int{}
 	seenSlot := map[slot]bool{}
 	addSlot := func(s slot) {
 		if !seenSlot[s] {
@@ -372,12 +373,53 @@ func (st *state) slotsOf(v ssa.Value) []slot {
 			out = append(out, s)
 		}
 	}
-	var walk func(cur ssa.Value)
-	callResult := func(call *ssa.Call, resIdx int) {
+	var walk func(cur ssa.Value, depth int)
+	var walkAlloc func(addr ssa.Value, wantField int, depth int)
+	walkAlloc = func(addr ssa.Value, wantField int, depth int) {
+		refs := addr.Referrers()
+		if refs == nil {
+			return
+		}
+		for _, ref := range *refs {
+			switch r := ref.(type) {
+			case *ssa.Store:
+				if r.Addr == addr {
+					walk(r.Val, depth)
+				}
+			case *ssa.FieldAddr:
+				if r.X == addr && (wantField < 0 || r.Field == wantField) {
+					walkAlloc(r, -1, depth)
+				}
+			case *ssa.IndexAddr:
+				if r.X == addr && wantField < 0 {
+					walkAlloc(r, -1, depth)
+				}
+			}
+		}
+	}
+	incDepth := func(d int) int {
+		if d < rootWalkDepth {
+			return d + 1
+		}
+		return d
+	}
+	callResult := func(call *ssa.Call, resIdx int, depth int) {
 		cc := call.Common()
 		if b, ok := cc.Value.(*ssa.Builtin); ok {
-			if (b.Name() == "append" || b.Name() == "ssa:wrapnilchk") && len(cc.Args) > 0 {
-				walk(cc.Args[0])
+			switch b.Name() {
+			case "append":
+				if len(cc.Args) > 0 {
+					walk(cc.Args[0], depth)
+				}
+				if depth > 0 {
+					for _, a := range cc.Args[1:] {
+						walk(a, depth)
+					}
+				}
+			case "ssa:wrapnilchk":
+				if len(cc.Args) > 0 {
+					walk(cc.Args[0], depth)
+				}
 			}
 			return
 		}
@@ -391,78 +433,120 @@ func (st *state) slotsOf(v ssa.Value) []slot {
 		}
 		nArgs := len(cc.Args)
 		for _, l := range sum.links {
-			if l.B == nArgs+resIdx && l.DepthB == 0 && l.A < nArgs {
-				walk(cc.Args[l.A])
+			if l.B == nArgs+resIdx && l.DepthB <= depth && l.A < nArgs {
+				walk(cc.Args[l.A], depth-l.DepthB)
 			}
 		}
 	}
-	walk = func(cur ssa.Value) {
-		if cur == nil || seen[cur] {
+	walk = func(cur ssa.Value, depth int) {
+		if cur == nil {
 			return
 		}
-		seen[cur] = true
+		if prev, ok := seen[cur]; ok && prev >= depth {
+			return
+		}
+		seen[cur] = depth
 		if s, ok := st.guardedAt(cur); ok {
 			addSlot(s)
 			return
 		}
 		switch x := cur.(type) {
 		case *ssa.FieldAddr:
-			walk(x.X)
+			walk(x.X, depth)
 		case *ssa.IndexAddr:
-			walk(x.X)
+			walk(x.X, depth)
 		case *ssa.Field:
-			walk(x.X)
+			walk(x.X, depth)
 		case *ssa.Index:
-			walk(x.X)
+			walk(x.X, depth)
+		case *ssa.Range:
+			walk(x.X, depth)
 		case *ssa.Lookup:
-			walk(x.X)
+			walk(x.X, incDepth(depth))
+		case *ssa.Next:
+			walk(x.Iter, incDepth(depth))
 		case *ssa.Extract:
 			if call, ok := x.Tuple.(*ssa.Call); ok {
-				callResult(call, x.Index)
+				callResult(call, x.Index, depth)
 				return
 			}
-			walk(x.Tuple)
+			walk(x.Tuple, depth)
 		case *ssa.Slice:
-			walk(x.X)
+			walk(x.X, depth)
 		case *ssa.SliceToArrayPointer:
-			walk(x.X)
+			walk(x.X, depth)
 		case *ssa.ChangeType:
-			walk(x.X)
+			walk(x.X, depth)
 		case *ssa.Convert:
-			walk(x.X)
+			walk(x.X, depth)
 		case *ssa.MultiConvert:
-			walk(x.X)
+			walk(x.X, depth)
 		case *ssa.MakeInterface:
-			walk(x.X)
+			walk(x.X, depth)
 		case *ssa.ChangeInterface:
-			walk(x.X)
+			walk(x.X, depth)
 		case *ssa.TypeAssert:
-			walk(x.X)
+			walk(x.X, depth)
 		case *ssa.Phi:
 			for _, e := range x.Edges {
-				walk(e)
+				walk(e, depth)
 			}
 		case *ssa.Call:
 			if x.Call.Signature().Results().Len() == 1 {
-				callResult(x, 0)
+				callResult(x, 0, depth)
 			}
 		case *ssa.UnOp:
 			if x.Op != token.MUL {
 				return
 			}
-			if a, ok := x.X.(*ssa.Alloc); ok && a.Referrers() != nil {
-				if _, isLocalGuard := st.localGuards[a]; !isLocalGuard {
-					for _, ref := range *a.Referrers() {
-						if store, ok := ref.(*ssa.Store); ok && store.Addr == a {
-							walk(store.Val)
-						}
-					}
+			var alloc *ssa.Alloc
+			wantField := -1
+			switch base := x.X.(type) {
+			case *ssa.Alloc:
+				alloc = base
+			case *ssa.FieldAddr:
+				if a, ok := base.X.(*ssa.Alloc); ok {
+					alloc = a
+					wantField = base.Field
+				}
+			case *ssa.IndexAddr:
+				if a, ok := base.X.(*ssa.Alloc); ok {
+					alloc = a
 				}
 			}
-			walk(x.X)
+			if alloc != nil {
+				if s, ok := st.guardedAt(x.X); ok {
+					addSlot(s)
+					return
+				}
+				if _, isLocalGuard := st.localGuards[alloc]; isLocalGuard {
+					walk(x.X, incDepth(depth))
+					return
+				}
+				walkAlloc(alloc, wantField, depth)
+				return
+			}
+			walk(x.X, incDepth(depth))
+		case *ssa.Alloc:
+			if depth <= 0 {
+				return
+			}
+			if _, isLocalGuard := st.localGuards[x]; !isLocalGuard {
+				walkAlloc(x, -1, depth-1)
+			}
+		case *ssa.MakeMap:
+			if depth <= 0 || x.Referrers() == nil {
+				return
+			}
+			for _, ref := range *x.Referrers() {
+				if mu, ok := ref.(*ssa.MapUpdate); ok && mu.Map == x {
+					walk(mu.Value, depth-1)
+					walk(mu.Key, depth-1)
+				}
+			}
 		}
 	}
-	walk(v)
+	walk(v, 0)
 	return out
 }
 

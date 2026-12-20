@@ -112,7 +112,7 @@ func register(mux *http.ServeMux) {
 // (value, ok) getter was not followed at all; a function's results are now solved as a fixpoint, so
 // direct recursion, mutual recursion and a recursion that swaps its arguments all lead back to the
 // shared loop. A new wrapper around the loop is not the loop: writing the wrapper's own field is
-// clean. Writing through the wrapper to the loop is a write this walk still does not see.
+// clean, while writing through the wrapper to the shared loop is reported.
 func TestHandlerWriteThroughRecursiveGetter(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{"getterrec/getterrec.go": `package getterrec
 
@@ -186,7 +186,7 @@ func (h *handler) serveBoxOwn(http.ResponseWriter, *http.Request) {
 
 func (h *handler) serveBoxContents(http.ResponseWriter, *http.Request) {
 	b := h.boxed()
-	b.l.runs++ // the box holds the shared loop; not reported (a known miss, lk_w_getter)
+	b.l.runs++ // want "is written here by a handler"
 }
 
 func register(mux *http.ServeMux) {
@@ -276,4 +276,427 @@ func TestHandlerWriteGetterChainTerminates(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHandlerWriteThroughWrappedGetters exercises cross-package and same-package getters returning
+// shared memory inside freshly allocated containers (*Box, (*Box, bool), []*Loop, map[string]*Loop,
+// nested *Outer, any(&Box), value Box, value [1]*Loop) along with fresh-wrapper negative controls,
+// sibling-field discrimination, and cyclic linked-list termination.
+func TestHandlerWriteThroughWrappedGetters(t *testing.T) {
+	t.Run("cross-package", func(t *testing.T) {
+		dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+			"wrap/dep/dep.go": `package dep
+
+type Loop struct{ runs int }
+
+func (l *Loop) Run() { l.runs++ }
+
+func NewLoop() *Loop { return &Loop{} }
+
+type Box struct {
+	L *Loop
+	N int
+}
+
+func (b *Box) Touch() { b.N++ }
+
+type Outer struct {
+	Box *Box
+	N   int
+}
+
+func (o *Outer) Touch() { o.N++ }
+
+type Gateway struct {
+	plain *Loop
+}
+
+func New() *Gateway { return &Gateway{plain: &Loop{}} }
+
+func (g *Gateway) Plain() *Loop                   { return g.plain }
+func (g *Gateway) BoxVal() Box                    { return Box{L: g.plain} }
+func (g *Gateway) ArrVal() [1]*Loop               { return [1]*Loop{g.plain} }
+func (g *Gateway) Boxed() *Box                    { return &Box{L: g.plain} }
+func (g *Gateway) BoxedOK() (*Box, bool)          { return &Box{L: g.plain}, true }
+func (g *Gateway) Slice() []*Loop                 { return []*Loop{g.plain} }
+func (g *Gateway) AppendSlice() []*Loop           { return append([]*Loop(nil), g.plain) }
+func (g *Gateway) Map() map[string]*Loop          { return map[string]*Loop{"k": g.plain} }
+func (g *Gateway) Nested() *Outer                 { return &Outer{Box: &Box{L: g.plain}} }
+func (g *Gateway) AnyBoxed() any                  { return &Box{L: g.plain} }
+`,
+			"wrap/wrap.go": `package wrap
+
+import (
+	"net/http"
+
+	"wrap/dep"
+)
+
+type handler struct{ gw *dep.Gateway }
+
+func (h *handler) viaPlain(http.ResponseWriter, *http.Request) {
+	l := h.gw.Plain()
+	l.Run() // want "is passed to .*Loop..Run, which may write it"
+}
+
+func (h *handler) viaBoxVal(http.ResponseWriter, *http.Request) {
+	b := h.gw.BoxVal()
+	b.L.Run() // want "is passed to .*Loop..Run, which may write it"
+}
+
+func (h *handler) viaArrVal(http.ResponseWriter, *http.Request) {
+	a := h.gw.ArrVal()
+	a[0].Run() // want "is passed to .*Loop..Run, which may write it"
+}
+
+func (h *handler) viaBoxed(http.ResponseWriter, *http.Request) {
+	b := h.gw.Boxed()
+	b.L.Run() // want "is passed to .*Loop..Run, which may write it"
+}
+
+func (h *handler) viaBoxedOK(http.ResponseWriter, *http.Request) {
+	b, ok := h.gw.BoxedOK()
+	if !ok {
+		return
+	}
+	b.L.Run() // want "is passed to .*Loop..Run, which may write it"
+}
+
+func (h *handler) viaSlice(http.ResponseWriter, *http.Request) {
+	s := h.gw.Slice()
+	s[0].Run() // want "is passed to .*Loop..Run, which may write it"
+}
+
+func (h *handler) viaAppendSlice(http.ResponseWriter, *http.Request) {
+	s := h.gw.AppendSlice()
+	s[0].Run() // want "is passed to .*Loop..Run, which may write it"
+}
+
+func (h *handler) viaMap(http.ResponseWriter, *http.Request) {
+	m := h.gw.Map()
+	m["k"].Run() // want "is passed to .*Loop..Run, which may write it"
+}
+
+func (h *handler) viaMapOK(http.ResponseWriter, *http.Request) {
+	m := h.gw.Map()
+	if l, ok := m["k"]; ok {
+		l.Run() // want "is passed to .*Loop..Run, which may write it"
+	}
+}
+
+func (h *handler) viaMapRange(http.ResponseWriter, *http.Request) {
+	for _, l := range h.gw.Map() {
+		l.Run() // want "is passed to .*Loop..Run, which may write it"
+	}
+}
+
+func (h *handler) viaNested(http.ResponseWriter, *http.Request) {
+	o := h.gw.Nested()
+	o.Box.L.Run() // want "is passed to .*Loop..Run, which may write it"
+}
+
+func (h *handler) viaAnyBoxed(http.ResponseWriter, *http.Request) {
+	b := h.gw.AnyBoxed().(*dep.Box)
+	b.L.Run() // want "is passed to .*Loop..Run, which may write it"
+}
+
+// Negative controls: mutating only fresh containers must not be flagged.
+func (h *handler) freshBoxTouch(http.ResponseWriter, *http.Request) {
+	b := h.gw.Boxed()
+	b.Touch()
+}
+
+func (h *handler) freshBoxField(http.ResponseWriter, *http.Request) {
+	b := h.gw.Boxed()
+	b.N++
+}
+
+func (h *handler) freshOuterTouch(http.ResponseWriter, *http.Request) {
+	o := h.gw.Nested()
+	o.Touch()
+}
+
+func (h *handler) freshInnerTouch(http.ResponseWriter, *http.Request) {
+	o := h.gw.Nested()
+	o.Box.Touch()
+}
+
+func (h *handler) freshAnyBoxTouch(http.ResponseWriter, *http.Request) {
+	b := h.gw.AnyBoxed().(*dep.Box)
+	b.Touch()
+}
+
+func (h *handler) freshMapWrite(http.ResponseWriter, *http.Request) {
+	m := h.gw.Map()
+	m["x"] = dep.NewLoop()
+}
+
+func register(mux *http.ServeMux) {
+	mux.HandleFunc("/plain", (&handler{gw: dep.New()}).viaPlain)
+	mux.HandleFunc("/boxval", (&handler{gw: dep.New()}).viaBoxVal)
+	mux.HandleFunc("/arrval", (&handler{gw: dep.New()}).viaArrVal)
+	mux.HandleFunc("/boxed", (&handler{gw: dep.New()}).viaBoxed)
+	mux.HandleFunc("/boxedok", (&handler{gw: dep.New()}).viaBoxedOK)
+	mux.HandleFunc("/slice", (&handler{gw: dep.New()}).viaSlice)
+	mux.HandleFunc("/append", (&handler{gw: dep.New()}).viaAppendSlice)
+	mux.HandleFunc("/map", (&handler{gw: dep.New()}).viaMap)
+	mux.HandleFunc("/mapok", (&handler{gw: dep.New()}).viaMapOK)
+	mux.HandleFunc("/maprange", (&handler{gw: dep.New()}).viaMapRange)
+	mux.HandleFunc("/nested", (&handler{gw: dep.New()}).viaNested)
+	mux.HandleFunc("/any", (&handler{gw: dep.New()}).viaAnyBoxed)
+	mux.HandleFunc("/f1", (&handler{gw: dep.New()}).freshBoxTouch)
+	mux.HandleFunc("/f2", (&handler{gw: dep.New()}).freshBoxField)
+	mux.HandleFunc("/f3", (&handler{gw: dep.New()}).freshOuterTouch)
+	mux.HandleFunc("/f4", (&handler{gw: dep.New()}).freshInnerTouch)
+	mux.HandleFunc("/f5", (&handler{gw: dep.New()}).freshAnyBoxTouch)
+	mux.HandleFunc("/f6", (&handler{gw: dep.New()}).freshMapWrite)
+}
+`,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+		analysistest.Run(t, dir, ownership.Analyzer, "wrap")
+	})
+
+	t.Run("same-package", func(t *testing.T) {
+		dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+			"wraplocal/wraplocal.go": `package wraplocal
+
+import "net/http"
+
+type loop struct{ runs int }
+
+type box struct {
+	l *loop
+	n int
+}
+
+type outer struct {
+	b *box
+	n int
+}
+
+type pairBox struct {
+	fresh  *loop
+	shared *loop
+}
+
+type node struct {
+	next *node
+	val  int
+}
+
+type handler struct{ l *loop }
+
+func (h *handler) plain() *loop            { return h.l }
+func (h *handler) boxVal() box             { return box{l: h.l} }
+func (h *handler) arrVal() [1]*loop        { return [1]*loop{h.l} }
+func (h *handler) boxed() *box             { return &box{l: h.l} }
+func (h *handler) boxedOK() (*box, bool)   { return &box{l: h.l}, true }
+func (h *handler) slice() []*loop          { return []*loop{h.l} }
+func (h *handler) appendSlice() []*loop    { return append([]*loop(nil), h.l) }
+func (h *handler) mp() map[string]*loop    { return map[string]*loop{"k": h.l} }
+func (h *handler) nested() *outer          { return &outer{b: &box{l: h.l}} }
+func (h *handler) anyBoxed() any           { return &box{l: h.l} }
+
+func (h *handler) viaPlain(http.ResponseWriter, *http.Request) {
+	l := h.plain()
+	l.runs++ // want "is written here by a handler"
+}
+
+func (h *handler) viaBoxVal(http.ResponseWriter, *http.Request) {
+	b := h.boxVal()
+	b.l.runs++ // want "is written here by a handler"
+}
+
+func (h *handler) viaArrVal(http.ResponseWriter, *http.Request) {
+	a := h.arrVal()
+	a[0].runs++ // want "is written here by a handler"
+}
+
+func (h *handler) viaBoxed(http.ResponseWriter, *http.Request) {
+	b := h.boxed()
+	b.l.runs++ // want "is written here by a handler"
+}
+
+func (h *handler) viaBoxedOK(http.ResponseWriter, *http.Request) {
+	b, ok := h.boxedOK()
+	if !ok {
+		return
+	}
+	b.l.runs++ // want "is written here by a handler"
+}
+
+func (h *handler) viaSlice(http.ResponseWriter, *http.Request) {
+	s := h.slice()
+	s[0].runs++ // want "is written here by a handler"
+}
+
+func (h *handler) viaAppendSlice(http.ResponseWriter, *http.Request) {
+	s := h.appendSlice()
+	s[0].runs++ // want "is written here by a handler"
+}
+
+func (h *handler) viaMap(http.ResponseWriter, *http.Request) {
+	m := h.mp()
+	m["k"].runs++ // want "is written here by a handler"
+}
+
+func (h *handler) viaNested(http.ResponseWriter, *http.Request) {
+	o := h.nested()
+	o.b.l.runs++ // want "is written here by a handler"
+}
+
+func (h *handler) viaAnyBoxed(http.ResponseWriter, *http.Request) {
+	b := h.anyBoxed().(*box)
+	b.l.runs++ // want "is written here by a handler"
+}
+
+func (h *handler) viaSiblingShared(http.ResponseWriter, *http.Request) {
+	p := &pairBox{fresh: &loop{}, shared: h.l}
+	p.shared.runs++ // want "is written here by a handler"
+}
+
+// Negative controls: fresh containers, fresh sibling fields, and cyclic fresh linked lists.
+func (h *handler) freshSibling(http.ResponseWriter, *http.Request) {
+	p := &pairBox{fresh: &loop{}, shared: h.l}
+	p.fresh.runs++
+}
+
+func (h *handler) freshBoxOwn(http.ResponseWriter, *http.Request) {
+	b := h.boxed()
+	b.n++
+}
+
+func (h *handler) freshNestedOwn(http.ResponseWriter, *http.Request) {
+	o := h.nested()
+	o.n++
+	o.b.n++
+}
+
+func (h *handler) freshMapWrite(http.ResponseWriter, *http.Request) {
+	m := h.mp()
+	m["x"] = &loop{}
+}
+
+func (h *handler) freshSliceWrite(http.ResponseWriter, *http.Request) {
+	s := h.slice()
+	s[0] = &loop{}
+}
+
+func (h *handler) freshLinkedList(http.ResponseWriter, *http.Request) {
+	head := &node{val: 1}
+	for p := head; p != nil; p = p.next {
+		p.val++
+	}
+}
+
+func register(mux *http.ServeMux) {
+	mux.HandleFunc("/plain", (&handler{l: &loop{}}).viaPlain)
+	mux.HandleFunc("/boxval", (&handler{l: &loop{}}).viaBoxVal)
+	mux.HandleFunc("/arrval", (&handler{l: &loop{}}).viaArrVal)
+	mux.HandleFunc("/boxed", (&handler{l: &loop{}}).viaBoxed)
+	mux.HandleFunc("/boxedok", (&handler{l: &loop{}}).viaBoxedOK)
+	mux.HandleFunc("/slice", (&handler{l: &loop{}}).viaSlice)
+	mux.HandleFunc("/append", (&handler{l: &loop{}}).viaAppendSlice)
+	mux.HandleFunc("/map", (&handler{l: &loop{}}).viaMap)
+	mux.HandleFunc("/nested", (&handler{l: &loop{}}).viaNested)
+	mux.HandleFunc("/any", (&handler{l: &loop{}}).viaAnyBoxed)
+	mux.HandleFunc("/sibs", (&handler{l: &loop{}}).viaSiblingShared)
+	mux.HandleFunc("/sibf", (&handler{l: &loop{}}).freshSibling)
+	mux.HandleFunc("/fbox", (&handler{l: &loop{}}).freshBoxOwn)
+	mux.HandleFunc("/fnest", (&handler{l: &loop{}}).freshNestedOwn)
+	mux.HandleFunc("/fmap", (&handler{l: &loop{}}).freshMapWrite)
+	mux.HandleFunc("/fslice", (&handler{l: &loop{}}).freshSliceWrite)
+	mux.HandleFunc("/flist", (&handler{l: &loop{}}).freshLinkedList)
+}
+`,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+		analysistest.Run(t, dir, ownership.Analyzer, "wraplocal")
+	})
+}
+
+// TestLocksetGuardedPointerInContainer verifies that SAFE009 (slotsOf) tracks dereference depth
+// across container wrappers (*Box, []*Loop, map[string]*Loop) while leaving fresh wrapper fields clean.
+func TestLocksetGuardedPointerInContainer(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"lockwrap/dep/dep.go": `package dep
+
+type Loop struct{ runs int }
+
+func (l *Loop) Run() { l.runs++ }
+
+type Box struct {
+	L *Loop
+	N int
+}
+
+func (b *Box) Touch() { b.N++ }
+
+func WrapBox(l *Loop) *Box              { return &Box{L: l} }
+func WrapSlice(l *Loop) []*Loop         { return []*Loop{l} }
+func WrapMap(l *Loop) map[string]*Loop  { return map[string]*Loop{"k": l} }
+`,
+		"lockwrap/lockwrap.go": `package lockwrap
+
+import (
+	"sync"
+
+	"lockwrap/dep"
+)
+
+type store struct {
+	mu sync.Mutex
+	//gosree:guarded_by mu
+	l *dep.Loop
+}
+
+func badBox(s *store) {
+	s.mu.Lock()
+	b := dep.WrapBox(s.l)
+	s.mu.Unlock()
+	b.L.Run() // want "is guarded by mu but is written here without holding it"
+}
+
+func badSlice(s *store) {
+	s.mu.Lock()
+	sl := dep.WrapSlice(s.l)
+	s.mu.Unlock()
+	sl[0].Run() // want "is guarded by mu but is written here without holding it"
+}
+
+func badMap(s *store) {
+	s.mu.Lock()
+	m := dep.WrapMap(s.l)
+	s.mu.Unlock()
+	m["k"].Run() // want "is guarded by mu but is written here without holding it"
+}
+
+func goodBoxOwn(s *store) {
+	s.mu.Lock()
+	b := dep.WrapBox(s.l)
+	s.mu.Unlock()
+	b.Touch()
+	b.N++
+}
+
+func goodHeld(s *store) {
+	s.mu.Lock()
+	b := dep.WrapBox(s.l)
+	b.L.Run()
+	s.mu.Unlock()
+}
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, ownership.Analyzer, "lockwrap")
 }
