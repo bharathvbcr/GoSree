@@ -460,51 +460,105 @@ func UseA(v int) int {
 	}
 }
 
-func TestNormalizeBranchTargetPC(t *testing.T) {
-	cases := []struct {
-		name   string
-		instPC uint64
-		in     []string
-		want   string
-	}{
-		{
-			name:   "forward_jbe",
-			instPC: 0x75b0,
-			in:     []string{"JBE", "0x75da"},
-			want:   "JBE pc+42",
-		},
-		{
-			name:   "backward_jne",
-			instPC: 0x8d0,
-			in:     []string{"JNE", "0x8c0"},
-			want:   "JNE pc-16",
-		},
-		{
-			name:   "call_with_reloc",
-			instPC: 0x75df,
-			in:     []string{"CALL", "0x75e4", "[1:5]R_CALL:runtime.morestack_noctxt"},
-			want:   "CALL pc+5 [1:5]R_CALL:runtime.morestack_noctxt",
-		},
-		{
-			name:   "arm64_cbz",
-			instPC: 0x1000,
-			in:     []string{"CBZ", "R0,", "0x1014"},
-			want:   "CBZ R0, pc+20",
-		},
-		{
-			name:   "non_branch_untouched",
-			instPC: 0x1000,
-			in:     []string{"MOVL", "$0x10,", "AX"},
-			want:   "MOVL $0x10, AX",
-		},
+func TestFormalEraseObjdumpOpcodeAndRelocations(t *testing.T) {
+	origDump := strings.Join([]string{
+		"TEXT main.demo(SB) /tmp/orig/main.go",
+		"  main.go:10\t\t0x75c0\t\t493b6610\t\tCMPQ SP, 0x10(R14)\t[2:2]R_USEIFACE:type:uint64 [2:2]R_USEIFACE:type:*os.File\t",
+		"  main.go:10\t\t0x75c4\t\t0f8610000000\t\tJBE 0x75da\t",
+		"  main.go:11\t\t0x75ca\t\t90\t\t\tNOPL\t",
+		"  main.go:11\t\t0x75cb\t\t0f0b\t\t\tUDF\t",
+		"  main.go:11\t\t0x75cd\t\t00000000\t\tWORD $0x0\t",
+		"  main.go:12\t\t0x75d1\t\tb805000000\t\tMOVL $0x5, AX\t",
+		"  main.go:13\t\t0x75d6\t\t488d0d00000000\t\tLEAQ 0(IP), CX\t\t[3:7]R_PCREL:go:string.\"; \"\t",
+		"  main.go:14\t\t0x75dd\t\t488d0500000000\t\tLEAQ 0(IP), AX\t\t[3:7]R_PCREL:main..stmp_12\t",
+		"  main.go:15\t\t0x75e4\t\te800000000\t\tCALL 0x75e9\t\t[1:5]R_CALL:runtime.convT64<1>\t",
+		"  main.go:16\t\t0x75e9\t\t488b0d00000000\t\tMOVQ 0(IP), CX\t\t[3:7]R_PCREL:main.demo.func1·f\t",
+	}, "\n")
+
+	// Identical machine code placed at shifted archive offsets (`0x75c0` -> `0x4b9c`),
+	// different ..stmp counter, and renumbered closure suffix.
+	shiftedDump := strings.Join([]string{
+		"TEXT main.demo(SB) /tmp/erased/main.go",
+		"  main.go:10\t\t0x4b9c\t\t493b6610\t\tCMPQ SP, 0x10(R14)\t[2:2]R_USEIFACE:type:uint64 [2:2]R_USEIFACE:type:*os.File\t",
+		"  main.go:10\t\t0x4ba0\t\t0f8610000000\t\tJBE 0x4bb6\t",
+		"  main.go:12\t\t0x4ba6\t\tb805000000\t\tMOVL $0x5, AX\t",
+		"  main.go:13\t\t0x4bab\t\t488d0d00000000\t\tLEAQ 0(IP), CX\t\t[3:7]R_PCREL:go:string.\"; \"\t",
+		"  main.go:14\t\t0x4bb2\t\t488d0500000000\t\tLEAQ 0(IP), AX\t\t[3:7]R_PCREL:main..stmp_99\t",
+		"  main.go:15\t\t0x4bb9\t\te800000000\t\tCALL 0x4bc0\t\t[1:5]R_CALL:runtime.convT64<1>\t",
+		"  main.go:16\t\t0x4bbe\t\t488b0d00000000\t\tMOVQ 0(IP), CX\t\t[3:7]R_PCREL:main.demo.func2·f\t",
+	}, "\n")
+
+	origParsed, err := parseObjdumpOutput(origDump, "main.", false, false)
+	if err != nil {
+		t.Fatalf("parseObjdumpOutput(origDump) failed: %v", err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fields := append([]string(nil), tc.in...)
-			normalizeBranchTargetPC(tc.instPC, fields)
-			if got := strings.Join(fields, " "); got != tc.want {
-				t.Fatalf("normalizeBranchTargetPC(%#x, %v) = %q, want %q", tc.instPC, tc.in, got, tc.want)
-			}
-		})
+	shiftedParsed, err := parseObjdumpOutput(shiftedDump, "main.", false, false)
+	if err != nil {
+		t.Fatalf("parseObjdumpOutput(shiftedDump) failed: %v", err)
+	}
+
+	origKeys := normalizeClosureRefs(insnKeys(origParsed["demo"]), "main.", "demo")
+	shiftedKeys := normalizeClosureRefs(insnKeys(shiftedParsed["demo"]), "main.", "demo")
+	if strings.Join(origKeys, "\n") != strings.Join(shiftedKeys, "\n") {
+		t.Fatalf("shifted archive addresses produced different opcode/reloc keys:\norig:    %v\nshifted: %v", origKeys, shiftedKeys)
+	}
+
+	// Verify multi-relocation and space-containing string relocations were preserved intact.
+	if len(origKeys) != 7 {
+		t.Fatalf("expected 7 non-padding instructions, got %d: %v", len(origKeys), origKeys)
+	}
+	if origKeys[0] != "493b6610 [2:2]R_USEIFACE:type:uint64 [2:2]R_USEIFACE:type:*os.File" {
+		t.Fatalf("multi-relocation entry corrupted: got %q", origKeys[0])
+	}
+	if origKeys[3] != `488d0d00000000 [3:7]R_PCREL:go:string."; "` {
+		t.Fatalf("space-containing relocation corrupted: got %q", origKeys[3])
+	}
+	if origKeys[4] != "488d0500000000 [3:7]R_PCREL:main..stmp" {
+		t.Fatalf("..stmp normalization failed: got %q", origKeys[4])
+	}
+	if origKeys[6] != "488b0d00000000 [3:7]R_PCREL:main.demo.func#·f" {
+		t.Fatalf("closure suffix normalization failed: got %q", origKeys[6])
+	}
+
+	// Mutated immediate (`5` -> `6`) and mutated branch displacement (`0x10` -> `0x14`)
+	// must produce distinct opcode bytes and readable diagnostics with mnemonics.
+	mutatedImmDump := strings.Replace(shiftedDump, "b805000000\t\tMOVL $0x5, AX", "b806000000\t\tMOVL $0x6, AX", 1)
+	mutatedImmParsed, err := parseObjdumpOutput(mutatedImmDump, "main.", false, false)
+	if err != nil {
+		t.Fatalf("parseObjdumpOutput(mutatedImmDump) failed: %v", err)
+	}
+	mutatedImmKeys := normalizeClosureRefs(insnKeys(mutatedImmParsed["demo"]), "main.", "demo")
+	if strings.Join(origKeys, "\n") == strings.Join(mutatedImmKeys, "\n") {
+		t.Fatal("mutated immediate produced identical opcode keys")
+	}
+	diag := formatInstructionMismatch("demo", origParsed["demo"], mutatedImmParsed["demo"], origKeys, mutatedImmKeys).Error()
+	if !strings.Contains(diag, "b805000000") || !strings.Contains(diag, "b806000000") || !strings.Contains(diag, "MOVL") {
+		t.Fatalf("mismatch diagnostic missing opcode or mnemonic context: %s", diag)
+	}
+
+	mutatedBranchDump := strings.Replace(shiftedDump, "0f8610000000\t\tJBE 0x4bb6", "0f8614000000\t\tJBE 0x4bba", 1)
+	mutatedBranchParsed, err := parseObjdumpOutput(mutatedBranchDump, "main.", false, false)
+	if err != nil {
+		t.Fatalf("parseObjdumpOutput(mutatedBranchDump) failed: %v", err)
+	}
+	mutatedBranchKeys := normalizeClosureRefs(insnKeys(mutatedBranchParsed["demo"]), "main.", "demo")
+	if strings.Join(origKeys, "\n") == strings.Join(mutatedBranchKeys, "\n") {
+		t.Fatal("mutated branch target produced identical opcode keys")
+	}
+
+	// Space-separated fallback (no tabs) must also parse opcode, mnemonic, and relocations.
+	spaceLine := "  main.go:15 0x75e4 e800000000 CALL 0x75e9 [1:5]R_CALL:runtime.convT64<1>"
+	insn, ok := parseObjdumpInsnLine(spaceLine)
+	if !ok {
+		t.Fatalf("parseObjdumpInsnLine failed on space-separated line")
+	}
+	if insn.key() != "e800000000 [1:5]R_CALL:runtime.convT64<1>" || insn.mnemonic != "CALL" {
+		t.Fatalf("unexpected space-separated parse: key=%q mnemonic=%q", insn.key(), insn.mnemonic)
+	}
+
+	// Forbidden symbol checks remain enforced.
+	forbiddenDump := "TEXT github.com/bharathvbcr/gosree/cap.Move(SB) /tmp/cap.go\n  cap.go:1\t0x10\tc3\tRET\t\n"
+	if _, err := parseObjdumpOutput(forbiddenDump, "main.", true, true); err == nil {
+		t.Fatal("expected parseObjdumpOutput to reject forbidden cap symbol")
 	}
 }
