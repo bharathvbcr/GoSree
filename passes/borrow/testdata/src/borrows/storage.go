@@ -128,7 +128,7 @@ func escapeViaGlobalStore() {
 // 5. Unsafe Escape Hatch (Suppressed 0 diagnostics)
 // ============================================================================
 
-//gosree:unsafe testing escape hatch
+//gosree:unsafe(BORROW001) testing escape hatch
 type UnsafeStruct struct {
 	//gosree:mut
 	p *int

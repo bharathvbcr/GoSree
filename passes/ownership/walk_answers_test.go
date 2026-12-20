@@ -235,7 +235,9 @@ var anyTargetCallers = map[string]struct {
 	why string
 }{
 	"goStmt":                       {1, "one closure stands for all the value may be, resolved or not: a phi or a cell joins them into one class and the transfer is of the class (TestGoOfVariableThatMayBeTwoClosures)"},
-	"checkBorrowEscape":            {1, "asks only whether a closure is in sight before looking for the borrows it captures"},
+	"checkBorrowEscape":            {2, "asks only whether a closure is in sight (for channel sends and call arguments) before looking for the borrows it captures"},
+	"checkBorrowCalls":             {1, "asks only whether a closure is in sight before checking borrows captured by an argument passed to a spawning helper"},
+	"borrowsInClosureValue":        {1, "what any closure in sight captures crosses; a closure not in sight is handled by fallback syntax or cannot be shown to capture a local borrow"},
 	"identifyCapturedBorrowsSpawn": {1, "what any closure in sight borrows crosses; when none is found it goes on to read the syntax at the spawn, so nothing rests on the list being all"},
 	"checkSharedLoadWrites":        {1, "the closures an argument may be are followed with what they capture; what else the argument may be is a callee that is not in sight, which is not reported (docs/RULES.md, SAFE005-incomplete)"},
 	"checkHandlerWrites":           {1, "the closures an argument may be are followed with what they capture; what else the argument may be travels as the argument's own value into the callee's parameter, and the callee's call of that parameter reads callTargets' second answer"},
