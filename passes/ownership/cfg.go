@@ -906,6 +906,23 @@ func structCellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bo
 		}
 	}
 
+	// A store through the cell into its value's fields, or into what they point to, at any depth
+	// and before or after the capture, must keep that memory the function's own: after
+	// w := &wrapper{}; w.q = p (or w.in.q = p), a goroutine reading w.q.n reads p's memory.
+	// Whole-cell stores are checked above.
+	for _, acc := range u.accesses {
+		if !acc.written || len(acc.steps) == 0 {
+			continue
+		}
+		stIns, ok := acc.anchor.(*ssa.Store)
+		if !ok {
+			continue
+		}
+		if !storedValueKeepsOwnership(stIns.Val, stIns, u.captures[0].mc, 0) {
+			return false
+		}
+	}
+
 	// Check every capture against parent accesses, loop self-conflicts, and sibling captures.
 	for i, cap1 := range u.captures {
 		if len(cap1.proj.places) == 0 {

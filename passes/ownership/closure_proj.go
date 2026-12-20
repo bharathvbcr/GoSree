@@ -436,8 +436,15 @@ func (g *graph) canSkipShareableCapture(mc *ssa.MakeClosure, b ssa.Value, proj f
 			break
 		}
 	}
-	after := reachableAfter(mc)
+	// parentMayWriteProjected sees only this function's writes. Memory this function did not
+	// allocate (reached through a parameter, a global, a call result, or a phi of them) can also be
+	// written by its caller or another goroutine, so only channel and synchronization fields are
+	// skipped there.
+	if !allSyncOrChan && (captureMayReachForeignMemory(b) || proj.reachesPastHeldPointer()) {
+		return false
+	}
 	alloc, isAlloc := b.(*ssa.Alloc)
+	after := reachableAfter(mc)
 	reachable := func(ins ssa.Instruction) bool {
 		if isAlloc {
 			return reachableWithoutKill(mc, ins, alloc)
@@ -445,6 +452,91 @@ func (g *graph) canSkipShareableCapture(mc *ssa.MakeClosure, b ssa.Value, proj f
 		return after(ins)
 	}
 	return !g.parentMayWriteProjected(b, proj.places, allSyncOrChan, reachable)
+}
+
+// captureMayReachForeignMemory reports whether the memory a closure reaches through binding b may
+// not have been allocated by the enclosing function. A binding that is not a cell is such a value
+// itself. A cell (go/ssa spills every captured variable, parameters included, to an *ssa.Alloc)
+// whose value may hold a pointer (a pointer itself, or a struct, array, slice, map, interface, chan
+// or func value that carries one, such as a by-value struct parameter with a pointer field) reaches
+// foreign memory unless every value stored into it is an *ssa.Alloc made in the cell's own block;
+// a cell whose value holds no pointer is the closure's own copy.
+func captureMayReachForeignMemory(b ssa.Value) bool {
+	alloc, ok := b.(*ssa.Alloc)
+	if !ok {
+		return true
+	}
+	ptr, ok := alloc.Type().Underlying().(*types.Pointer)
+	if !ok {
+		return true
+	}
+	if !typeMayHoldPointer(ptr.Elem(), nil) {
+		return false
+	}
+	refs := alloc.Referrers()
+	if refs == nil {
+		return true
+	}
+	for _, r := range *refs {
+		if s, ok := r.(*ssa.Store); ok && s.Addr == alloc {
+			// An Alloc in another block may be shared: one made before a loop is reached
+			// from the cell of every iteration.
+			if a, fresh := s.Val.(*ssa.Alloc); !fresh || a.Block() != alloc.Block() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// reachesPastHeldPointer reports whether some place is reached through more than the pointer the
+// capture cell holds directly: a dereference after the first step (a pointer loaded out of the
+// cell's value or out of what it points to, as in s.q.n or w.q.n), or a slice, whose backing array
+// is shared with whoever made it. captureMayReachForeignMemory vouches only for the cell's own
+// value and the pointer stored in it; anything past that may be memory the caller or another
+// goroutine writes, however the cell was filled.
+func (p freeVarProjection) reachesPastHeldPointer() bool {
+	for _, pl := range p.places {
+		for i, st := range pl.steps {
+			if st.deref && i > 0 {
+				return true
+			}
+		}
+		if pl.leafVal != nil {
+			if _, isSlice := pl.leafVal.Type().Underlying().(*types.Slice); isSlice {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// typeMayHoldPointer reports whether a value of type t can carry a reference to memory outside
+// itself. Strings are immutable and count as none.
+func typeMayHoldPointer(t types.Type, seen map[types.Type]bool) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		return u.Kind() == types.UnsafePointer
+	case *types.Array:
+		return typeMayHoldPointer(u.Elem(), seen)
+	case *types.Struct:
+		if seen[t] {
+			return false
+		}
+		if seen == nil {
+			seen = map[types.Type]bool{}
+		}
+		seen[t] = true
+		for i := 0; i < u.NumFields(); i++ {
+			if typeMayHoldPointer(u.Field(i).Type(), seen) {
+				return true
+			}
+		}
+		return false
+	default:
+		// Pointers, slices, maps, channels, functions, interfaces and type parameters.
+		return true
+	}
 }
 
 // parentMayWriteProjected checks whether any referrer of b in g.fn reachable after mc may write
@@ -822,10 +914,37 @@ func hasOnlyDebugRefs(v ssa.Value) bool {
 	return true
 }
 
+// storedValueKeepsOwnership reports whether storing v (by storeIns) into a field of memory the
+// function owns keeps everything reachable from that memory the function's own. A value that can
+// carry no pointer, or is a channel or synchronization handle (shared by design, see
+// isSyncOrChanType), always does; a constant (nil) or a static function carries no memory; any
+// other value must itself be exclusive and fresh, or the field would let a goroutine reach memory
+// a parameter, a package variable, a call result or an allocation outside the cell also reaches.
+func storedValueKeepsOwnership(v ssa.Value, storeIns ssa.Instruction, mc *ssa.MakeClosure, depth int) bool {
+	if !typeMayHoldPointer(v.Type(), nil) || isSyncOrChanType(v.Type()) {
+		return true
+	}
+	switch v.(type) {
+	case *ssa.Const, *ssa.Function:
+		return true
+	}
+	_, ok := exclusiveFreshFieldValueAt(v, storeIns, mc, depth+1)
+	return ok
+}
+
 // exclusiveFreshFieldValue reports whether v is a freshly allocated pointer (*ssa.Alloc) or slice
 // (*ssa.MakeSlice or *ssa.Slice of a fresh *ssa.Alloc) whose only non-init, non-debug use is being
-// stored into one struct field, so it cannot alias any other field or outer variable.
+// stored into one struct field, so it cannot alias any other field or outer variable. A fresh
+// struct's own field-initialising stores must keep it the function's own memory
+// (storedValueKeepsOwnership): &wrapper{q: p} is fresh, but w.q.n is p's memory.
 func exclusiveFreshFieldValue(v ssa.Value, storeIns ssa.Instruction, mc *ssa.MakeClosure) (*ssa.Alloc, bool) {
+	return exclusiveFreshFieldValueAt(v, storeIns, mc, 0)
+}
+
+func exclusiveFreshFieldValueAt(v ssa.Value, storeIns ssa.Instruction, mc *ssa.MakeClosure, depth int) (*ssa.Alloc, bool) {
+	if depth > closurePlaceMaxDepth {
+		return nil, false
+	}
 	switch x := v.(type) {
 	case *ssa.MakeSlice:
 		refs := x.Referrers()
@@ -902,6 +1021,9 @@ func exclusiveFreshFieldValue(v ssa.Value, storeIns ssa.Instruction, mc *ssa.Mak
 					return nil, false
 				}
 				if mc != nil && reachableWithoutKill(mc, st, x) {
+					return nil, false
+				}
+				if !storedValueKeepsOwnership(st.Val, st, mc, depth) {
 					return nil, false
 				}
 			}

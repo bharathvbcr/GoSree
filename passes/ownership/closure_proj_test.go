@@ -321,3 +321,48 @@ func dynamicIndexFallback(idx int) {
 }
 `)
 }
+
+// TestClosureProjForeignMemoryStaysInRegion pins captures whose projected places live in memory the
+// function did not allocate: the caller or another goroutine may write them, so a goroutine reading
+// them is still told the capture is not owned here, however few fields it reads.
+func TestClosureProjForeignMemoryStaysInRegion(t *testing.T) {
+	runClosureProjSnippet(t, `package p
+
+type sub struct{ value int }
+type cfg struct {
+	sub  *sub
+	rate int
+}
+type holder struct{ n int }
+type outer struct{ inner *holder }
+
+func byValueStructWithPointerField(c cfg) {
+	go func() { // want "is not owned here"
+		_ = c.sub.value
+	}()
+}
+
+func pointerParameterField(p *holder) {
+	go func() { // want "is not owned here"
+		_ = p.n
+	}()
+}
+
+func pointerFromParameterField(o *outer) {
+	q := o.inner
+	go func() { // want "is not owned here"
+		_ = q.n
+	}()
+}
+
+type wrapper struct{ q *holder }
+
+func localStructFieldStoredFromParameter(p *holder) {
+	var s wrapper
+	s.q = p
+	go func() { // want "is not owned here"
+		_ = s.q.n
+	}()
+}
+`)
+}
