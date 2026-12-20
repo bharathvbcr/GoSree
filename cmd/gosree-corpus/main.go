@@ -16,7 +16,7 @@
 //
 //	go run ./cmd/gosree-corpus -module ~/src/service [-tests] [packages]
 //
-// A reference service is measured on an archived commit instead, optionally with a table of //safe
+// A reference service is measured on an archived commit instead, optionally with a table of //gosree:
 // directives added to the archived copy, and -list writes every finding for diffing runs:
 //
 //	go run ./cmd/gosree-corpus -git ~/src/repo -rev <sha> -subdir backend/svc \
@@ -49,6 +49,7 @@ import (
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/annot/stale"
 	"github.com/bharathvbcr/gosree/passes/ownership"
+	"github.com/bharathvbcr/gosree/passes/syncproto"
 	"github.com/bharathvbcr/gosree/passes/unsafeban"
 )
 
@@ -163,10 +164,20 @@ func main() {
 	printAnnotated(rep, arep)
 }
 
+const packageLoadMode = packages.NeedName |
+	packages.NeedFiles |
+	packages.NeedCompiledGoFiles |
+	packages.NeedImports |
+	packages.NeedDeps |
+	packages.NeedTypes |
+	packages.NeedSyntax |
+	packages.NeedTypesInfo |
+	packages.NeedTypesSizes
+
 // measureCorpus loads the corpus copy in dir as a race build and scores gosree's findings on it.
 func measureCorpus(dir string) Report {
 	// The corpus calls runtime.RaceDisable, which only exists in race builds.
-	cfg := &packages.Config{Mode: packages.LoadAllSyntax, Tests: true, Dir: dir, BuildFlags: []string{"-race"}}
+	cfg := &packages.Config{Mode: packageLoadMode, Tests: true, Dir: dir, BuildFlags: []string{"-race"}}
 	pkgs, err := packages.Load(cfg, "./...")
 	if err != nil {
 		log.Fatalf("load corpus: %v", err)
@@ -225,7 +236,7 @@ func printAnnotated(plain, annotated Report) {
 // that mutes findings through //gosree:unsafe, so borrow and errcheck also run (as its dependencies,
 // not as roots), and its result is the final list of scopes that muted nothing.
 func analyze(pkgs []*packages.Package) []*checker.Action {
-	analyzers := []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, stale.Analyzer}
+	analyzers := []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, syncproto.Analyzer, stale.Analyzer}
 	graph, err := checker.Analyze(analyzers, pkgs, nil)
 	if err != nil {
 		log.Fatalf("analyze: %v", err)
@@ -236,6 +247,36 @@ func analyze(pkgs []*packages.Package) []*checker.Action {
 		}
 	}
 	return graph.Roots
+}
+
+// writeAtomic replaces path with data through a temporary file in the same directory so an
+// interrupted write cannot leave a truncated report.
+func writeAtomic(path string, data []byte, mode os.FileMode) (err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".gosree-corpus-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+	if _, err = tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Chmod(mode.Perm()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 func writeJSON(dir, name string, v any) string {
@@ -252,7 +293,7 @@ func writeJSON(dir, name string, v any) string {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+	if err := writeAtomic(path, append(data, '\n'), 0o644); err != nil {
 		log.Fatal(err)
 	}
 	return path
