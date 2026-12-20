@@ -177,7 +177,7 @@ func hatch() {
 	x := 0
 	_ = x
 	go func() { x = 1 }()
-	//gosree:unsafe the test only checks suppression
+	//gosree:unsafe(SAFE003) the test only checks suppression
 	x = 2
 }
 

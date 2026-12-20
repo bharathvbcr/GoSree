@@ -21,6 +21,7 @@ func TestFuncFactGobAtomicWritesAndBackwardCompat(t *testing.T) {
 	orig := &ownership.FuncFact{
 		Leaks:        []bool{true, false},
 		Writes:       []bool{false, false},
+		Reads:        []bool{true, false},
 		AtomicWrites: []bool{true, false},
 	}
 	raw, err := orig.GobEncode()
@@ -34,9 +35,13 @@ func TestFuncFactGobAtomicWritesAndBackwardCompat(t *testing.T) {
 	if !slices.Equal(dec.AtomicWrites, orig.AtomicWrites) {
 		t.Fatalf("AtomicWrites mismatch: got %v, want %v", dec.AtomicWrites, orig.AtomicWrites)
 	}
+	if !slices.Equal(dec.Reads, orig.Reads) {
+		t.Fatalf("Reads mismatch: got %v, want %v", dec.Reads, orig.Reads)
+	}
 
-	// Backward compatibility: strip the trailing AtomicWrites uvarint+bits (legacy payload).
-	legacy := raw[:len(raw)-2]
+	// Backward compatibility: clear bit 4 (hasAtomicWrites) and strip trailing AtomicWrites bytes.
+	legacy := append([]byte(nil), raw[:len(raw)-2]...)
+	legacy[0] &^= 1 << 4
 	var legacyDec ownership.FuncFact
 	if err := legacyDec.GobDecode(legacy); err != nil {
 		t.Fatalf("GobDecode legacy payload: %v", err)

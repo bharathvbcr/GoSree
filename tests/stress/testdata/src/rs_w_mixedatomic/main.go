@@ -23,6 +23,6 @@ func main() {
 			}
 		})
 	}
-	fmt.Println("so far:", requests) // HIT(SAFE006)
+	fmt.Println("so far:", requests) // HIT(SAFE010)
 	wg.Wait()
 }

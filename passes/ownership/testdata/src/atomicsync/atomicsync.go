@@ -12,7 +12,7 @@ var globalMixed int64
 
 func globalMixedRace() int64 {
 	go func() { atomic.AddInt64(&globalMixed, 1) }()
-	return globalMixed // want `SAFE006: package variable globalMixed is read plainly here while written atomically`
+	return globalMixed // want `SAFE010: package variable globalMixed is read plainly here while also written atomically`
 }
 
 var globalPure int64
@@ -34,7 +34,7 @@ func init() {
 func globalStructMixed() (string, int64) {
 	go func() { atomic.AddInt64(&globalStruct.hits, 1) }()
 	// Reading unrelated field name is clean; reading hits plainly is a race.
-	return globalStruct.name, globalStruct.hits // want `SAFE006: package variable globalStruct is read plainly here while written atomically`
+	return globalStruct.name, globalStruct.hits // want `SAFE010: field hits is read plainly here while also written atomically`
 }
 
 // --- 2. Struct fields ---
@@ -44,8 +44,8 @@ type mixedField struct {
 }
 
 func (m *mixedField) hit()        { atomic.AddInt64(&m.hits, 1) }
-func (m *mixedField) read() int64 { return m.hits } // want `SAFE009: field hits is read plainly here while written atomically`
-func (m *mixedField) reset()      { m.hits = 0 }    // want `SAFE009: field hits is written plainly here while also written atomically`
+func (m *mixedField) read() int64 { return m.hits } // want `SAFE010: field hits is read plainly here while also written atomically`
+func (m *mixedField) reset()      { m.hits = 0 }    // want `SAFE010: field hits is written plainly here while also written atomically`
 
 type pureField struct {
 	hits int64
@@ -61,7 +61,7 @@ func capturedMixed() int64 {
 	var count int64
 	inc := func() { atomic.AddInt64(&count, 1) }
 	_ = inc
-	return count // want `SAFE009: variable count is read plainly here while written atomically`
+	return count // want `SAFE010: local variable count is read plainly here while also written atomically`
 }
 
 func capturedPure() int64 {
@@ -106,7 +106,7 @@ func (g *guardedHybridBad) set(v int64) {
 }
 
 func (g *guardedHybridBad) badWrite(v int64) {
-	atomic.StoreInt64(&g.val, v) // want `SAFE009: field val is guarded by mu but is written here without holding it`
+	atomic.StoreInt64(&g.val, v) // want `SAFE009: field val is guarded by mu but is written atomically via sync/atomic\.StoreInt64 here without holding it`
 }
 
 func (g *guardedHybridBad) badRead() int64 {
@@ -169,7 +169,7 @@ func (h *unannotatedHybridBad) getLocked() int64 {
 }
 
 func (h *unannotatedHybridBad) badRead() int64 {
-	return h.val // want `SAFE009: field val is read plainly here while written atomically`
+	return h.val // want `SAFE010: field val is read plainly here while also written atomically`
 }
 
 // --- 6. HTTP handlers ---
@@ -190,6 +190,6 @@ func handlerMixedAtomic() {
 	s := &handlerMixedState{}
 	http.HandleFunc("/mixed", func(http.ResponseWriter, *http.Request) {
 		atomic.AddInt64(&s.hits, 1)
-		_ = s.hits // want `SAFE008: captured variable s is read plainly here while written atomically`
+		_ = s.hits // want `SAFE010: field hits is read plainly here while also written atomically`
 	})
 }

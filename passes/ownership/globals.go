@@ -6,70 +6,12 @@ import (
 	"go/types"
 	"slices"
 	"sort"
-	"strconv"
-	"strings"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
-
-type globalLoc struct {
-	g     *ssa.Global
-	steps string
-}
-
-func globalStepsOverlap(a, b string) bool {
-	if a == b {
-		return true
-	}
-	return hasStepPrefix(a, b) || hasStepPrefix(b, a)
-}
-
-func (st *state) globalLocOf(v ssa.Value) (globalLoc, bool) {
-	if v == nil || st.cls.Shareable(v.Type()) {
-		return globalLoc{}, false
-	}
-	if u := unwrapPublishedArg(v); u != nil && st.cls.Shareable(u.Type()) {
-		return globalLoc{}, false
-	}
-	if _, guarded := st.slotOf(v); guarded {
-		return globalLoc{}, false
-	}
-	var steps []string
-	cur := v
-	for cur != nil {
-		switch x := cur.(type) {
-		case *ssa.Global:
-			if x.Pkg != st.ssa.Pkg || st.cls.Shareable(x.Type()) {
-				return globalLoc{}, false
-			}
-			slices.Reverse(steps)
-			return globalLoc{g: x, steps: strings.Join(steps, "")}, true
-		case *ssa.FieldAddr:
-			steps = append(steps, "."+strconv.Itoa(x.Field))
-			cur = x.X
-		case *ssa.IndexAddr:
-			steps = append(steps, "[]")
-			cur = x.X
-		case *ssa.ChangeType:
-			cur = x.X
-		case *ssa.Convert:
-			cur = x.X
-		case *ssa.UnOp:
-			if x.Op != token.MUL {
-				return globalLoc{}, false
-			}
-			steps = append(steps, "*")
-			cur = x.X
-		default:
-			if g, ok := st.globalMutArg(v); ok {
-				return globalLoc{g: g}, true
-			}
-			return globalLoc{}, false
-		}
-	}
-	return globalLoc{}, false
-}
 
 // checkGlobals reports SAFE006 at the declaration of every package variable of this package that is
 // written outside initialisation and is not //gosree:guarded_by. A package variable is accessed in
@@ -83,20 +25,12 @@ func (st *state) globalLocOf(v ssa.Value) (globalLoc, bool) {
 func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 	initOnly := st.initFuncs(fns)
 	writes := map[*ssa.Global][]token.Pos{}
-	atomicWrites := map[globalLoc][]token.Pos{}
-	plainReads := map[globalLoc][]token.Pos{}
 	mutated := map[*ssa.Global]bool{}
 	for _, fn := range fns {
 		if initOnly[fn] {
 			continue
 		}
-		forEachInstr(fn, func(ins ssa.Instruction) {
-			if u, ok := ins.(*ssa.UnOp); ok && u.Op == token.MUL {
-				if loc, ok := st.globalLocOf(u.X); ok {
-					plainReads[loc] = append(plainReads[loc], posOf(ins, ins))
-				}
-				return
-			}
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			if w, ok := writeOf(ins); ok {
 				addr := w.addr
 				g, ok := st.globalRoot(addr)
@@ -138,9 +72,8 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 				targets, all := st.calledFunctions(fn, cc.Value)
 				for i, v := range cc.Args {
 					if all && slices.ContainsFunc(targets, func(t calledFunc) bool { return st.summary(t.fn).atomicWrites(i) }) {
-						if loc, ok := st.globalLocOf(v); ok {
-							mutated[loc.g] = true
-							atomicWrites[loc] = append(atomicWrites[loc], posOf(ins, ins))
+						if g, ok := st.globalRoot(v); ok && g.Pkg == st.ssa.Pkg {
+							mutated[g] = true
 						}
 					}
 					if all && !slices.ContainsFunc(targets, func(t calledFunc) bool { return st.summary(t.fn).writes(i) }) {
@@ -162,9 +95,8 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 			sum := st.summary(callee)
 			for i, a := range cc.Args {
 				if sum.atomicWrites(i) {
-					if loc, ok := st.globalLocOf(a); ok {
-						mutated[loc.g] = true
-						atomicWrites[loc] = append(atomicWrites[loc], posOf(ins, ins))
+					if g, ok := st.globalRoot(a); ok && g.Pkg == st.ssa.Pkg {
+						mutated[g] = true
 					}
 				}
 				if !sum.writes(i) {
@@ -188,7 +120,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		}
 		for _, fn := range scanFns {
 			exportedFn := fn.Parent() == nil && token.IsExported(fn.Name())
-			forEachInstr(fn, func(ins ssa.Instruction) {
+			ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 				switch x := ins.(type) {
 				case *ssa.Return:
 					if !exportedFn {
@@ -232,8 +164,6 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		}
 	}
 	st.globalWrites = writes
-	st.globalAtomicWrites = atomicWrites
-	st.globalPlainReads = plainReads
 	st.mutatedGlobals = mutated
 	st.globalFns = fns
 }
@@ -488,56 +418,6 @@ func (st *state) checkGlobals() {
 			"package variable %s is written outside init%s; guard it with //gosree:guarded_by or write it only during initialisation",
 			g.Name(), st.at(ws[0])), related)
 	}
-	if len(st.globalAtomicWrites) == 0 || len(st.globalPlainReads) == 0 {
-		return
-	}
-	// Report any plain read of an unguarded package variable location that is also written
-	// atomically outside init (mixed atomic and plain access is a data race).
-	rlocs := make([]globalLoc, 0, len(st.globalPlainReads))
-	for loc := range st.globalPlainReads {
-		rlocs = append(rlocs, loc)
-	}
-	sort.Slice(rlocs, func(i, j int) bool {
-		if c := st.comparePos(rlocs[i].g.Pos(), rlocs[j].g.Pos()); c != 0 {
-			return c < 0
-		}
-		return rlocs[i].steps < rlocs[j].steps
-	})
-	type readKey struct {
-		file string
-		line int
-		g    *ssa.Global
-	}
-	reportedRead := map[readKey]bool{}
-	for _, rloc := range rlocs {
-		var aws []token.Pos
-		for wloc, positions := range st.globalAtomicWrites {
-			if wloc.g == rloc.g && globalStepsOverlap(wloc.steps, rloc.steps) {
-				aws = append(aws, positions...)
-			}
-		}
-		if len(aws) == 0 {
-			continue
-		}
-		sort.Slice(aws, func(i, j int) bool { return st.comparePos(aws[i], aws[j]) < 0 })
-		related := make([]analysis.RelatedInformation, 0, len(aws))
-		for _, w := range aws {
-			related = append(related, analysis.RelatedInformation{Pos: w, Message: "written atomically here"})
-		}
-		rs := append([]token.Pos(nil), st.globalPlainReads[rloc]...)
-		sort.Slice(rs, func(i, j int) bool { return st.comparePos(rs[i], rs[j]) < 0 })
-		for _, rpos := range rs {
-			p := st.pass.Fset.Position(rpos)
-			rk := readKey{p.Filename, p.Line, rloc.g}
-			if reportedRead[rk] {
-				continue
-			}
-			reportedRead[rk] = true
-			st.reportRelated(rpos, GlobalUse, fmt.Sprintf(
-				"package variable %s is read plainly here while written atomically%s; use sync/atomic for all accesses or guard it with //gosree:guarded_by",
-				rloc.g.Name(), st.at(aws[0])), related)
-		}
-	}
 }
 
 // isInitOnlyImmutableGlobal reports whether g is a package variable of this package proven to be
@@ -620,7 +500,7 @@ func (st *state) initFuncs(fns []*ssa.Function) map[*ssa.Function]bool {
 	taken := map[*ssa.Function]bool{}
 	var opBuf [8]*ssa.Value
 	for _, fn := range scanFns {
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			var static *ssa.Function
 			switch c := ins.(type) {
 			case *ssa.Call, *ssa.Defer:
@@ -706,14 +586,6 @@ func isInit(fn *ssa.Function) bool {
 	return false
 }
 
-func forEachInstr(fn *ssa.Function, f func(ssa.Instruction)) {
-	for _, b := range fn.Blocks {
-		for _, ins := range b.Instrs {
-			f(ins)
-		}
-	}
-}
-
 func (st *state) globalMutArg(v ssa.Value) (*ssa.Global, bool) {
 	if v == nil || st.cls.Shareable(v.Type()) {
 		return nil, false
@@ -737,9 +609,8 @@ func (st *state) globalMutArg(v ssa.Value) (*ssa.Global, bool) {
 // is reported (GlobalCut) where v is computed: with the budget of 64 values this had, it stopped
 // thousands of times on one service and each time read as "not a package variable".
 func (st *state) globalRoot(v ssa.Value) (*ssa.Global, bool) {
-	w := globalWalk{seen: map[ssa.Value]bool{}}
-	g, ok := w.root(v)
-	if !ok && w.cut {
+	g, ok, cut := ssautil.GlobalRoot(v, globalWalkBudget)
+	if !ok && cut {
 		pos := v.Pos()
 		if ins, isIns := v.(ssa.Instruction); isIns {
 			pos = posOf(ins, ins)
@@ -753,143 +624,10 @@ func (st *state) globalRoot(v ssa.Value) (*ssa.Global, bool) {
 
 // globalWalkBudget is the number of values one walk back to a package variable may visit. It is a
 // variable so a test can lower it.
-var globalWalkBudget = 4096
-
-// globalWalk is one walk back to a package variable: the values visited, and whether the walk ran
-// out of budget before it was done.
-type globalWalk struct {
-	seen map[ssa.Value]bool
-	cut  bool
-}
-
-func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
-	seen := w.seen
-	for {
-		if v == nil || seen[v] {
-			return nil, false
-		}
-		if len(seen) >= globalWalkBudget {
-			w.cut = true
-			return nil, false
-		}
-		seen[v] = true
-		switch x := v.(type) {
-		case *ssa.Global:
-			return x, true
-		case *ssa.FieldAddr:
-			v = x.X
-		case *ssa.IndexAddr:
-			v = x.X
-		case *ssa.Field:
-			v = x.X
-		case *ssa.Index:
-			v = x.X
-		case *ssa.Slice:
-			v = x.X
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.Convert:
-			v = x.X
-		case *ssa.MakeInterface:
-			v = x.X
-		case *ssa.ChangeInterface:
-			v = x.X
-		case *ssa.TypeAssert:
-			v = x.X
-		case *ssa.Phi:
-			for _, e := range x.Edges {
-				if g, ok := w.root(e); ok {
-					return g, true
-				}
-			}
-			return nil, false
-		case *ssa.UnOp:
-			if x.Op != token.MUL {
-				return nil, false
-			}
-			var alloc *ssa.Alloc
-			if a, ok := x.X.(*ssa.Alloc); ok {
-				alloc = a
-			} else if fa, ok := x.X.(*ssa.FieldAddr); ok {
-				alloc, _ = fa.X.(*ssa.Alloc)
-			}
-			if alloc != nil && alloc.Referrers() != nil {
-				for _, ref := range *alloc.Referrers() {
-					if st, ok := ref.(*ssa.Store); ok && st.Addr == alloc {
-						if g, ok := w.root(st.Val); ok {
-							return g, true
-						}
-					}
-					if fa, ok := ref.(*ssa.FieldAddr); ok && fa.Referrers() != nil {
-						for _, r2 := range *fa.Referrers() {
-							if st, ok := r2.(*ssa.Store); ok && st.Addr == fa {
-								if g, ok := w.root(st.Val); ok {
-									return g, true
-								}
-							}
-						}
-					}
-					if ia, ok := ref.(*ssa.IndexAddr); ok && ia.Referrers() != nil {
-						for _, r2 := range *ia.Referrers() {
-							if st, ok := r2.(*ssa.Store); ok && st.Addr == ia {
-								if g, ok := w.root(st.Val); ok {
-									return g, true
-								}
-							}
-						}
-					}
-				}
-			}
-			v = x.X
-		case *ssa.Call:
-			callee := x.Call.StaticCallee()
-			if callee == nil || len(callee.Blocks) == 0 {
-				return nil, false
-			}
-			for _, b := range callee.Blocks {
-				for _, ins := range b.Instrs {
-					if ret, ok := ins.(*ssa.Return); ok && len(ret.Results) == 1 {
-						if g, ok := w.root(ret.Results[0]); ok {
-							return g, true
-						}
-						if pi := paramRootIndex(ret.Results[0], callee); pi >= 0 && pi < len(x.Call.Args) {
-							if g, ok := w.root(x.Call.Args[pi]); ok {
-								return g, true
-							}
-						}
-					}
-				}
-			}
-			return nil, false
-		default:
-			return nil, false
-		}
-	}
-}
+var globalWalkBudget = ssautil.DefaultGlobalWalkBudget
 
 // paramRootIndex is the index of the parameter of callee that v is, or is memory reached from, or
-// -1. Each step goes to an operand, defined strictly earlier, so the walk runs to the end; it used
-// to give up after 16 steps.
+// -1.
 func paramRootIndex(v ssa.Value, callee *ssa.Function) int {
-	for {
-		for i, p := range callee.Params {
-			if v == p {
-				return i
-			}
-		}
-		switch x := v.(type) {
-		case *ssa.FieldAddr:
-			v = x.X
-		case *ssa.IndexAddr:
-			v = x.X
-		case *ssa.Slice:
-			v = x.X
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.Convert:
-			v = x.X
-		default:
-			return -1
-		}
-	}
+	return ssautil.ParamRootIndex(v, callee)
 }

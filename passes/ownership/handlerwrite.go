@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // SAFE008: a callback that may run concurrently with itself (a repeated spawner such as an HTTP
@@ -24,7 +26,9 @@ import (
 // call returns is followed back to the call's arguments: through the callee's returns where its body
 // is here, through the links of its summary where it is not (rootWalk). It stops at spawn
 // sites (the transfer rules own a goroutine the handler starts). It runs inside the registration's
-// transfer check, so a //gosree:unsafe on the registration mutes every write it finds.
+// transfer check, and each finding points back at the registration. A //gosree:unsafe(SAFE008)
+// mutes a finding only when it covers the position the finding is reported at (#109), so a hatch on
+// the registration mutes what is reported inside that statement and nothing reported elsewhere.
 
 // The check is bounded in two places, and says so when it reaches either bound: a handler it could
 // not check to the end is reported (HandlerWriteCut), never passed as clean. They are variables so a
@@ -74,25 +78,6 @@ type handlerLine struct {
 	line int
 }
 
-func handlerFieldVar(v ssa.Value) *types.Var {
-	for v != nil {
-		switch x := v.(type) {
-		case *ssa.FieldAddr:
-			if s, ok := derefStruct(x.X.Type()); ok && x.Field >= 0 && x.Field < s.NumFields() {
-				return s.Field(x.Field).Origin()
-			}
-			return nil
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.Convert:
-			v = x.X
-		default:
-			return nil
-		}
-	}
-	return nil
-}
-
 // checkHandlerWrites reports SAFE008 for the handler registered at sp.
 func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 	walk := newRootWalk(st.summary)
@@ -134,28 +119,6 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 		reported[handlerLine{p.Filename, p.Line}] = true
 		return true
 	}
-	// Track atomic writes and plain reads on shared handler memory so pure-atomic writes stay
-	// exempt from SAFE008 while mixed atomic-and-plain accesses on the same shared state are flagged.
-	atomicFields := map[*types.Var]token.Pos{}
-	atomicRoots := map[ssa.Value]token.Pos{}
-	type handlerRead struct {
-		pos   token.Pos
-		root  ssa.Value
-		field *types.Var
-		desc  string
-	}
-	var plainReads []handlerRead
-	recordAtomic := func(v ssa.Value, root ssa.Value, pos token.Pos) {
-		if f := handlerFieldVar(v); f != nil {
-			if !atomicFields[f].IsValid() {
-				atomicFields[f] = pos
-			}
-			return
-		}
-		if !atomicRoots[root].IsValid() {
-			atomicRoots[root] = pos
-		}
-	}
 	steps := 0
 	for ; len(queue) > 0 && steps < handlerStepLimit; steps++ {
 		cur := queue[0]
@@ -164,7 +127,7 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 		fn, r := cur.fn, shared[cur]
 		at := func(ins ssa.Instruction) token.Pos { return cur.at(ins, regPos) }
 		into := func(callee *ssa.Function, ins ssa.Instruction) frame { return cur.into(callee, ins, regPos) }
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			// A walk back from a value this instruction uses that ran out of budget did not find
 			// shared memory and did not rule it out: say so here, where it gave up.
 			walk.cut = false
@@ -178,33 +141,22 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 			if _, ok := spawnOf(ins); ok {
 				return
 			}
-			if w, ok := writeOf(ins); ok {
-				if _, guarded := st.slotOf(w.addr); guarded {
+			wrote := false
+			for _, acc := range accessesOf(ins) {
+				if acc.kind != accessWrite {
+					continue
+				}
+				wrote = true
+				if _, guarded := st.slotOf(acc.addr); guarded {
 					return // SAFE009 checks guarded memory at every access
 				}
-				if root, ok := walk.root(w.addr, r); ok && once(at(ins)) {
+				if root, ok := walk.root(acc.addr, r); ok && once(at(ins)) {
 					st.report(at(ins), HandlerWrite, fmt.Sprintf(
 						"%s is written here by a handler registered with %s%s, which shares it with every concurrent request",
 						r[root], sp.via, st.at(regPos)))
 				}
-				return
 			}
-			if u, ok := ins.(*ssa.UnOp); ok && u.Op == token.MUL {
-				if _, guarded := st.slotOf(u.X); !guarded && !st.cls.Shareable(u.X.Type()) {
-					if root, ok := walk.root(u.X, r); ok {
-						f := handlerFieldVar(u.X)
-						// Record plain reads of struct fields or direct scalar shared roots (not
-						// pointer loads that merely dereference a captured struct pointer).
-						if f != nil || u.X == root {
-							plainReads = append(plainReads, handlerRead{
-								pos:   at(ins),
-								root:  root,
-								field: f,
-								desc:  r[root],
-							})
-						}
-					}
-				}
+			if wrote {
 				return
 			}
 			c, ok := ins.(ssa.CallInstruction)
@@ -294,18 +246,6 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				callee := t.fn
 				if len(callee.Blocks) == 0 || !st.followable(callee) {
 					st.checkCalleeWrites(at(ins), cc, callee, r, walk, sp, regPos, once)
-					sum := st.summary(callee)
-					for i, a := range cc.Args {
-						if !sum.atomicWrites(i) || st.cls.Shareable(a.Type()) {
-							continue
-						}
-						if _, guarded := st.slotOf(a); guarded {
-							continue
-						}
-						if root, ok := walk.root(a, r); ok {
-							recordAtomic(a, root, at(ins))
-						}
-					}
 					continue
 				}
 				for i, a := range cc.Args {
@@ -326,27 +266,6 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				}
 			}
 		})
-	}
-	if len(atomicFields) > 0 || len(atomicRoots) > 0 {
-		for _, rd := range plainReads {
-			var awPos token.Pos
-			if rd.field != nil {
-				awPos = atomicFields[rd.field]
-			} else {
-				awPos = atomicRoots[rd.root]
-			}
-			if !awPos.IsValid() || !once(rd.pos) {
-				continue
-			}
-			p := st.pass.Fset.Position(rd.pos)
-			if st.handlerMixedLines == nil {
-				st.handlerMixedLines = map[handlerLine]bool{}
-			}
-			st.handlerMixedLines[handlerLine{p.Filename, p.Line}] = true
-			st.report(rd.pos, HandlerWrite, fmt.Sprintf(
-				"%s is read plainly here while written atomically%s by a handler registered with %s%s, which shares it with every concurrent request",
-				rd.desc, st.at(awPos), sp.via, st.at(regPos)))
-		}
 	}
 	if len(queue) > 0 {
 		st.report(regPos, HandlerWriteCut, fmt.Sprintf(
@@ -441,6 +360,49 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 	}
 	seen := map[ssa.Value]bool{}
 	var resolve func(v ssa.Value)
+	var resolveMap func(m ssa.Value)
+	resolveMap = func(m ssa.Value) {
+		if m == nil || seen[m] {
+			return
+		}
+		seen[m] = true
+		switch mv := m.(type) {
+		case *ssa.MakeMap:
+			if mv.Referrers() != nil {
+				for _, ref := range *mv.Referrers() {
+					if mu, ok := ref.(*ssa.MapUpdate); ok && mu.Map == mv {
+						resolve(mu.Value)
+					}
+				}
+			}
+		case *ssa.UnOp:
+			if mv.Op == token.MUL {
+				if alloc, ok := mv.X.(*ssa.Alloc); ok && !seen[alloc] && alloc.Referrers() != nil {
+					seen[alloc] = true
+					for _, ref := range *alloc.Referrers() {
+						switch r := ref.(type) {
+						case *ssa.Store:
+							if r.Addr == alloc {
+								resolveMap(r.Val)
+							}
+						case *ssa.UnOp:
+							if r.Op == token.MUL && r.Referrers() != nil {
+								for _, r2 := range *r.Referrers() {
+									if mu, ok := r2.(*ssa.MapUpdate); ok && mu.Map == r {
+										resolve(mu.Value)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		case *ssa.Phi:
+			for _, e := range mv.Edges {
+				resolveMap(e)
+			}
+		}
+	}
 	resolve = func(v ssa.Value) {
 		if v == nil || seen[v] {
 			return
@@ -449,6 +411,25 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 		switch x := v.(type) {
 		case *ssa.ChangeType:
 			resolve(x.X)
+		case *ssa.Phi:
+			for _, e := range x.Edges {
+				resolve(e)
+			}
+		case *ssa.Lookup:
+			resolveMap(x.X)
+		case *ssa.Extract:
+			switch tup := x.Tuple.(type) {
+			case *ssa.Next:
+				if x.Index == 2 {
+					if rng, ok := tup.Iter.(*ssa.Range); ok {
+						resolveMap(rng.X)
+					}
+				}
+			case *ssa.Lookup:
+				if x.Index == 0 {
+					resolveMap(tup.X)
+				}
+			}
 		case *ssa.Call:
 			if callee := x.Call.StaticCallee(); callee != nil && len(callee.Blocks) > 0 {
 				returned := false
@@ -465,15 +446,15 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 				}
 			}
 			for _, a := range x.Call.Args {
-				if spawnedFunc(prog, a, true) != nil {
+				if spawnedFunc(prog, a, sp.handlerMethod) != nil {
 					resolve(a)
 					return
 				}
 			}
 		case *ssa.MakeInterface:
-			if fn := spawnedFunc(prog, x, true); fn != nil {
+			if fn := spawnedFunc(prog, x, sp.handlerMethod); fn != nil {
 				if _, isClosure := unwrapToClosure(x); !isClosure {
-					// A handler value: ServeHTTP shares its receiver.
+					// A handler value: ServeHTTP/Handle/String shares its receiver.
 					if len(fn.Params) > 0 {
 						add(fn, map[ssa.Value]string{fn.Params[0]: "receiver " + fn.Params[0].Name()})
 					}
@@ -537,6 +518,79 @@ func directCallee(v ssa.Value) (*ssa.Function, []ssa.Value) {
 	return nil, nil
 }
 
+// accessKind classifies whether an SSA instruction reads or writes memory.
+type accessKind uint8
+
+const (
+	accessRead accessKind = 1 + iota
+	accessWrite
+)
+
+// access is one memory read or write performed directly by an SSA instruction.
+type access struct {
+	addr     ssa.Value
+	kind     accessKind
+	wholeObj bool // whole-struct load (*s) or struct comparison (*a == *b)
+	grows    bool // append: writes backing array only when slice has room
+}
+
+func isStructType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	_, ok := t.Underlying().(*types.Struct)
+	return ok
+}
+
+// accessesOf is the shared classifier used by SAFE008, SAFE009, and graph summaries to identify
+// direct memory reads and writes: stores, loads, map lookups, map ranges, struct comparisons,
+// whole-struct loads, and builtin delete/clear/copy/append accesses.
+func accessesOf(ins ssa.Instruction) []access {
+	switch ins := ins.(type) {
+	case *ssa.Store:
+		return []access{{addr: ins.Addr, kind: accessWrite}}
+	case *ssa.MapUpdate:
+		return []access{{addr: ins.Map, kind: accessWrite}}
+	case *ssa.UnOp:
+		if ins.Op == token.MUL {
+			return []access{{addr: ins.X, kind: accessRead, wholeObj: isStructType(ins.Type())}}
+		}
+	case *ssa.BinOp:
+		if (ins.Op == token.EQL || ins.Op == token.NEQ) && isStructType(ins.X.Type()) {
+			return []access{
+				{addr: ins.X, kind: accessRead, wholeObj: true},
+				{addr: ins.Y, kind: accessRead, wholeObj: true},
+			}
+		}
+	case *ssa.Lookup:
+		if _, isMap := ins.X.Type().Underlying().(*types.Map); isMap {
+			return []access{{addr: ins.X, kind: accessRead}}
+		}
+	case *ssa.Range:
+		if _, isMap := ins.X.Type().Underlying().(*types.Map); isMap {
+			return []access{{addr: ins.X, kind: accessRead}}
+		}
+	case *ssa.Call:
+		if b, ok := ins.Call.Value.(*ssa.Builtin); ok && len(ins.Call.Args) > 0 {
+			switch b.Name() {
+			case "delete", "clear":
+				return []access{{addr: ins.Call.Args[0], kind: accessWrite}}
+			case "copy":
+				if len(ins.Call.Args) > 1 {
+					return []access{
+						{addr: ins.Call.Args[0], kind: accessWrite},
+						{addr: ins.Call.Args[1], kind: accessRead},
+					}
+				}
+				return []access{{addr: ins.Call.Args[0], kind: accessWrite}}
+			case "append":
+				return []access{{addr: ins.Call.Args[0], kind: accessWrite, grows: true}}
+			}
+		}
+	}
+	return nil
+}
+
 // write is one instruction writing memory: what it writes through (a pointer, map or slice).
 type write struct {
 	addr ssa.Value
@@ -550,19 +604,9 @@ type write struct {
 // package variable is only changed by storing the result back); SAFE008 and the summaries' writes
 // bit count it, because it writes the shared backing array.
 func writeOf(ins ssa.Instruction) (write, bool) {
-	switch ins := ins.(type) {
-	case *ssa.Store:
-		return write{addr: ins.Addr}, true
-	case *ssa.MapUpdate:
-		return write{addr: ins.Map}, true
-	case *ssa.Call:
-		if b, ok := ins.Call.Value.(*ssa.Builtin); ok && len(ins.Call.Args) > 0 {
-			switch b.Name() {
-			case "delete", "clear", "copy":
-				return write{addr: ins.Call.Args[0]}, true
-			case "append":
-				return write{addr: ins.Call.Args[0], grows: true}, true
-			}
+	for _, acc := range accessesOf(ins) {
+		if acc.kind == accessWrite {
+			return write{addr: acc.addr, grows: acc.grows}, true
 		}
 	}
 	return write{}, false

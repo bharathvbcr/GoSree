@@ -13,7 +13,7 @@ func crossGlobalInc() {
 }
 
 func crossGlobalBadRead() int64 {
-	return crossGlobal // want `SAFE006: package variable crossGlobal is read plainly here while written atomically`
+	return crossGlobal // want `SAFE010: package variable crossGlobal is read plainly here while also written atomically`
 }
 
 // Cross-package pure-atomic global control: zero diagnostics.
@@ -37,7 +37,7 @@ func (c *crossCounter) inc() {
 }
 
 func (c *crossCounter) badRead() int64 {
-	return c.hits // want `SAFE009: field hits is read plainly here while written atomically`
+	return c.hits // want `SAFE010: field hits is read plainly here while also written atomically`
 }
 
 // Cross-package pure-atomic struct field control: zero diagnostics.
