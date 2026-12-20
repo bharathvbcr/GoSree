@@ -2,12 +2,15 @@
 members = ["gosree-errsolve", "gusset-engine"]
 resolver = "2"
 
-[workspace.lints.clippy]
-undocumented_unsafe_blocks = "deny"
-
 [profile.dev]
 panic = "unwind"
 
 [profile.release]
 panic = "unwind"
 overflow-checks = true
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
