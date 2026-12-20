@@ -14,8 +14,10 @@ compile_error!(
     "gosree-gusset-engine requires panic = 'unwind'; building without stack unwinding disables the Gusset panic firewall (R2)."
 );
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::OnceLock;
 
+use gusset_core::ffi::guard::drop_panic_payload;
 use gusset_core::{register_engine, set_engine_handler, Counting, JobContext};
 
 /// Tracks every Rust heap allocation in the host Go process so `gusset.Stats()`
@@ -30,12 +32,26 @@ pub const OPCODE_SELF_TEST_PANIC: u32 = 0x7fff_0001;
 
 static INIT_STATUS: OnceLock<i32> = OnceLock::new();
 
+fn run_init_guarded<F>(f: F) -> i32
+where
+    F: FnOnce() -> i32,
+{
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(rc) => rc,
+        Err(payload) => {
+            drop_panic_payload(payload);
+            -1
+        }
+    }
+}
+
 /// Installs the GoSree error-discipline solver on Gusset's global handler
 /// (opcode 0) and registers `OPCODE_SELF_TEST_PANIC`.
 ///
 /// Idempotent: safe if invoked more than once in the same process.
-/// Returns `0` when all opcodes registered cleanly, the positive count of
-/// failed registrations otherwise, or `-1` if initialization panicked.
+/// Returns `0` when all opcodes registered cleanly, `-1` if initialization
+/// panicked across the firewall, or the positive count of failed registrations
+/// otherwise.
 ///
 /// # Safety
 ///
@@ -43,11 +59,11 @@ static INIT_STATUS: OnceLock<i32> = OnceLock::new();
 /// `gusset.Open` submission.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gosree_gusset_init() -> i32 {
-    catch_init_panic(init_engines)
-}
-
-fn catch_init_panic<F: FnOnce() -> i32>(f: F) -> i32 {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(-1)
+    run_init_guarded(|| {
+        #[cfg(test)]
+        fault::trip();
+        init_engines()
+    })
 }
 
 fn init_engines() -> i32 {
@@ -68,6 +84,52 @@ fn init_engines() -> i32 {
         )];
         results.iter().filter(|r| r.is_err()).count() as i32
     })
+}
+
+#[cfg(test)]
+mod fault {
+    use std::sync::Mutex;
+    use std::thread::{self, ThreadId};
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Kind {
+        Message,
+        PanickingDrop,
+    }
+
+    static ARMED: Mutex<Option<(ThreadId, Kind)>> = Mutex::new(None);
+
+    pub(super) fn arm(kind: Kind) {
+        let mut slot = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some((thread::current().id(), kind));
+    }
+
+    pub(super) fn trip() {
+        let me = thread::current().id();
+        let kind = {
+            let mut slot = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+            match *slot {
+                Some((id, k)) if id == me => {
+                    *slot = None;
+                    Some(k)
+                }
+                _ => None,
+            }
+        };
+        match kind {
+            Some(Kind::Message) => panic!("injected gosree_gusset_init panic"),
+            Some(Kind::PanickingDrop) => {
+                struct DropBomb;
+                impl Drop for DropBomb {
+                    fn drop(&mut self) {
+                        panic!("injected gosree_gusset_init destructor panic");
+                    }
+                }
+                std::panic::panic_any(DropBomb);
+            }
+            None => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -129,6 +191,22 @@ mod tests {
     }
 
     #[test]
+    fn init_catches_panic_and_returns_minus_one() {
+        fault::arm(fault::Kind::Message);
+        // SAFETY: `gosree_gusset_init` takes no pointers and guards unwinding via `catch_unwind`.
+        let rc = unsafe { gosree_gusset_init() };
+        assert_eq!(rc, -1);
+    }
+
+    #[test]
+    fn init_catches_panicking_destructor_payload_and_returns_minus_one() {
+        fault::arm(fault::Kind::PanickingDrop);
+        // SAFETY: `gosree_gusset_init` takes no pointers and disposes panicking payloads safely.
+        let rc = unsafe { gosree_gusset_init() };
+        assert_eq!(rc, -1);
+    }
+
+    #[test]
     #[should_panic(expected = "attempt to add with overflow")]
     fn integer_overflow_panics_in_release_profile() {
         let max = std::hint::black_box(u64::MAX);
@@ -137,11 +215,11 @@ mod tests {
     }
 
     #[test]
-    fn catch_init_panic_returns_minus_one_on_panic() {
-        assert_eq!(catch_init_panic(|| 0), 0);
-        assert_eq!(catch_init_panic(|| 2), 2);
+    fn run_init_guarded_returns_minus_one_on_panic() {
+        assert_eq!(run_init_guarded(|| 0), 0);
+        assert_eq!(run_init_guarded(|| 2), 2);
         assert_eq!(
-            catch_init_panic(|| -> i32 { panic!("simulated gosree_gusset_init panic") }),
+            run_init_guarded(|| -> i32 { panic!("simulated gosree_gusset_init panic") }),
             -1
         );
     }
