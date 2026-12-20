@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/kinds"
 )
 
 // The alias analysis is per-function Steensgaard unification: every pointer-bearing SSA value has a
@@ -1272,7 +1274,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 	}
 	fn := cc.StaticCallee()
 	if fn == nil {
-		if mc := rangeOverFuncClosure(g.fn, ins, cc); mc != nil {
+		if mc := rangeOverFuncClosure(cc); mc != nil && g.isSyncRangeOverFuncIter(cc.Value) {
 			yieldSum := g.st.summary(mc.Fn.(*ssa.Function))
 			for j, b := range mc.Bindings {
 				if yieldSum.freeLeaks(j) {
@@ -1554,7 +1556,7 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 	}
 }
 
-func rangeOverFuncClosure(parent *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommon) *ssa.MakeClosure {
+func rangeOverFuncClosure(cc *ssa.CallCommon) *ssa.MakeClosure {
 	if len(cc.Args) != 1 {
 		return nil
 	}
@@ -1572,31 +1574,105 @@ func rangeOverFuncClosure(parent *ssa.Function, ins ssa.Instruction, cc *ssa.Cal
 	if yieldFn.Signature.Params().Len() > 2 {
 		return nil
 	}
-	if yieldFn.Synthetic == "range-over-func" || strings.Contains(yieldFn.Name(), "$range") {
+	if yieldFn.Synthetic == "range-over-func yield" {
 		return mc
 	}
 	if _, isRange := yieldFn.Syntax().(*ast.RangeStmt); isRange {
 		return mc
 	}
-	if parent != nil && parent.Syntax() != nil {
-		found := false
-		ast.Inspect(parent.Syntax(), func(n ast.Node) bool {
-			if found || n == nil {
+	return nil
+}
+
+// isSyncRangeOverFuncIter reports whether v is a range-over-func iterator verified to invoke its
+// yield callback synchronously without retaining or spawning it: either every resolved target
+// function/closure neither leaks nor spawns parameter 0, or v originates exclusively from verified
+// non-leaking standard library iterator constructors (kinds.IsSyncIterator).
+func (g *graph) isSyncRangeOverFuncIter(v ssa.Value) bool {
+	if targets, all := g.st.calledFunctions(g.fn, v); all && len(targets) > 0 {
+		for _, t := range targets {
+			s := g.st.summary(t.fn)
+			if s.leaks(0) || s.spawns(0) || s.isIso(0) {
 				return false
 			}
-			if rng, ok := n.(*ast.RangeStmt); ok {
-				if ins.Pos() >= rng.Pos() && ins.Pos() <= rng.End() {
-					found = true
+		}
+		return true
+	}
+	return isStdlibSyncIter(v)
+}
+
+func isStdlibSyncIter(v ssa.Value) bool {
+	seen := map[ssa.Value]bool{}
+	found := false
+	var walk func(ssa.Value) bool
+	walk = func(v ssa.Value) bool {
+		if v == nil {
+			return false
+		}
+		if seen[v] {
+			return true
+		}
+		seen[v] = true
+		switch x := v.(type) {
+		case *ssa.Call:
+			cc := x.Common()
+			if cc.IsInvoke() {
+				return false
+			}
+			callee := cc.StaticCallee()
+			if callee == nil {
+				return false
+			}
+			if kinds.IsSyncIterator(canonicalCalleeFullName(callee)) {
+				found = true
+				return true
+			}
+			return false
+		case *ssa.ChangeType:
+			return walk(x.X)
+		case *ssa.Phi:
+			if len(x.Edges) == 0 {
+				return false
+			}
+			for _, e := range x.Edges {
+				if !walk(e) {
 					return false
 				}
 			}
 			return true
-		})
-		if found {
-			return mc
+		case *ssa.UnOp:
+			alloc, ok := x.X.(*ssa.Alloc)
+			if !ok || x.Op != token.MUL || alloc.Referrers() == nil {
+				return false
+			}
+			uses := usesOfCell(alloc)
+			if uses.open || len(uses.stores) == 0 {
+				return false
+			}
+			for _, st := range uses.stores {
+				if !walk(st.Val) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
 		}
 	}
-	return nil
+	return walk(v) && found
+}
+
+func canonicalCalleeFullName(fn *ssa.Function) string {
+	if fn == nil {
+		return ""
+	}
+	if o := fn.Origin(); o != nil {
+		fn = o
+	}
+	obj, ok := fn.Object().(*types.Func)
+	if !ok || obj == nil {
+		return ""
+	}
+	return obj.Origin().FullName()
 }
 
 func extractOfResult(result ssa.Value, idx int) ssa.Value {

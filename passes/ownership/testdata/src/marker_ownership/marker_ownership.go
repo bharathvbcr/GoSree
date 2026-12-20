@@ -239,7 +239,7 @@ func TestTupleResultDisjointLink(ch chan *Node, shared *Node) { // want TestTupl
 	ch <- r0 // want `SAFE002: .* is sent on a channel but is not owned here: it may alias parameter shared`
 }
 
-// 19 (Item 13): Range-over-func iterator obtained as a func value keeps ownership
+// 19 (Item 13): Unknown dynamic range-over-func iterator fails closed because it may retain or spawn yield
 func TestDynamicRangeOverFuncKeepsOwnership(ch chan *Node, iter func(func(int) bool)) { // want TestDynamicRangeOverFuncKeepsOwnership:"ownership summary"
 	n := &Node{Val: 1}
 	sum := 0
@@ -247,7 +247,7 @@ func TestDynamicRangeOverFuncKeepsOwnership(ch chan *Node, iter func(func(int) b
 		sum += v + n.Val
 	}
 	n.Val = sum
-	ch <- n
+	ch <- n // want `SAFE004: variable n is sent on a channel but also escapes: passed to a dynamic function call`
 }
 
 // 20 (Item 9): Timer.Stop and context.AfterFunc stop() on true branch restores ownership
