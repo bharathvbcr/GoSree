@@ -3,6 +3,7 @@ package gusseterr_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math/rand/v2"
 	"sync"
 	"testing"
@@ -33,25 +34,155 @@ func TestSelfTestAndPanicFirewall(t *testing.T) {
 
 func TestMalformedFramesFailClosedWithoutPoisoning(t *testing.T) {
 	ctx := context.Background()
-	badFrames := [][]byte{
-		nil,
-		{},
-		[]byte("BAD!"),
-		[]byte("GSE1\x00\x00\x00\x00"),
-		[]byte("GSE2\xff\xff\xff\x7f"),
-		[]byte("GSE2\x00\x00\x00\x00trailing"),
+	badFrames := []struct {
+		name  string
+		frame []byte
+		want  string
+	}{
+		{"nil", nil, "truncated GSE2 frame"},
+		{"empty", []byte{}, "truncated GSE2 frame"},
+		{"1_byte", []byte("G"), "truncated GSE2 frame"},
+		{"2_bytes", []byte("GS"), "truncated GSE2 frame"},
+		{"3_bytes", []byte("GSE"), "truncated GSE2 frame"},
+		{"3_bytes_bad", []byte("BAD"), "truncated GSE2 frame"},
+		{"4_bytes_bad_magic", []byte("BAD!"), "invalid GSE2 frame magic"},
+		{"5_bytes_bad_magic", []byte("BAD!1"), "invalid GSE2 frame magic"},
+		{"6_bytes_bad_magic", []byte("BAD!12"), "invalid GSE2 frame magic"},
+		{"7_bytes_bad_magic", []byte("BAD!123"), "invalid GSE2 frame magic"},
+		{"gse1_magic", []byte("GSE1\x00\x00\x00\x00"), "invalid GSE2 frame magic"},
+		{"4_bytes_valid_magic", []byte("GSE2"), "truncated GSE2 frame"},
+		{"5_bytes_valid_magic", []byte("GSE2\x01"), "truncated GSE2 frame"},
+		{"6_bytes_valid_magic", []byte("GSE2\x01\x02"), "truncated GSE2 frame"},
+		{"7_bytes_valid_magic", []byte("GSE2\x01\x02\x03"), "truncated GSE2 frame"},
+		{"oversized_num_funcs", []byte("GSE2\xff\xff\xff\x7f"), ""},
+		{"trailing_bytes", []byte("GSE2\x00\x00\x00\x00trailing"), "GSE2 frame has 8 trailing bytes"},
 	}
-	for i, bf := range badFrames {
-		if _, err := gusseterr.SolveFrame(ctx, bf); err == nil {
-			t.Fatalf("bad frame %d unexpectedly succeeded", i)
+	for _, bf := range badFrames {
+		_, err := gusseterr.SolveFrame(ctx, bf.frame)
+		if err == nil {
+			t.Fatalf("bad frame %s unexpectedly succeeded", bf.name)
 		}
-		if _, err := gusseterr.SolveFrameOracle(ctx, bf); err == nil {
-			t.Fatalf("oracle bad frame %d unexpectedly succeeded", i)
+		_, oErr := gusseterr.SolveFrameOracle(ctx, bf.frame)
+		if oErr == nil {
+			t.Fatalf("oracle bad frame %s unexpectedly succeeded", bf.name)
+		}
+		if err.Error() != oErr.Error() {
+			t.Fatalf("bad frame %s error mismatch: engine=%q oracle=%q", bf.name, err.Error(), oErr.Error())
+		}
+		if bf.want != "" && err.Error() != bf.want {
+			t.Fatalf("bad frame %s error = %q, want %q", bf.name, err.Error(), bf.want)
 		}
 	}
 	// Shared handle must remain healthy after rejecting malformed payloads.
 	if err := gusseterr.Check(ctx); err != nil {
 		t.Fatalf("Check after malformed frames failed: %v", err)
+	}
+}
+
+func TestFlagBitmaskParity(t *testing.T) {
+	ctx := context.Background()
+	validPkg := []gusseterr.FuncIR{{
+		Flags:     gusseterr.FuncFlagsMask,
+		SlotFlags: []uint8{gusseterr.SlotFlagsMask},
+		Tuples: []gusseterr.TupleMeta{{
+			ErrSlot:    0,
+			CallSiteID: 1,
+			Flags:      gusseterr.TupleFlagsMask,
+		}},
+		Blocks: []gusseterr.BlockIR{{
+			Term: gusseterr.Terminator{
+				Kind:     gusseterr.TermReturn,
+				SiteID:   2,
+				RetSlot:  0,
+				RetFlags: gusseterr.RetFlagsMask,
+			},
+		}},
+	}}
+
+	validFrame, err := gusseterr.EncodePackage(validPkg)
+	if err != nil {
+		t.Fatalf("EncodePackage(valid): %v", err)
+	}
+	got, err := gusseterr.SolveFrame(ctx, validFrame)
+	if err != nil {
+		t.Fatalf("SolveFrame(valid): %v", err)
+	}
+	want, err := gusseterr.SolveFrameOracle(ctx, validFrame)
+	if err != nil {
+		t.Fatalf("SolveFrameOracle(valid): %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("valid flag combination output mismatch: engine=%x oracle=%x", got, want)
+	}
+
+	type badCase struct {
+		field string
+		val   uint8
+		pkg   []gusseterr.FuncIR
+	}
+	var cases []badCase
+	for _, bad := range []uint8{1 << 5, 1 << 7, 0xff} {
+		cases = append(cases, badCase{
+			field: "func_flags",
+			val:   bad,
+			pkg: []gusseterr.FuncIR{{
+				Flags:     bad,
+				SlotFlags: []uint8{0},
+				Blocks:    []gusseterr.BlockIR{{Term: gusseterr.Terminator{Kind: gusseterr.TermStop}}},
+			}},
+		})
+	}
+	for _, bad := range []uint8{1 << 3, 1 << 7, 0xff} {
+		cases = append(cases,
+			badCase{
+				field: "slot_flags",
+				val:   bad,
+				pkg: []gusseterr.FuncIR{{
+					SlotFlags: []uint8{bad},
+					Blocks:    []gusseterr.BlockIR{{Term: gusseterr.Terminator{Kind: gusseterr.TermStop}}},
+				}},
+			},
+			badCase{
+				field: "ret_flags",
+				val:   bad,
+				pkg: []gusseterr.FuncIR{{
+					SlotFlags: []uint8{0},
+					Blocks: []gusseterr.BlockIR{{
+						Term: gusseterr.Terminator{Kind: gusseterr.TermReturn, SiteID: 2, RetSlot: 0, RetFlags: bad},
+					}},
+				}},
+			},
+		)
+	}
+	for _, bad := range []uint8{1 << 2, 1 << 7, 0xff} {
+		cases = append(cases, badCase{
+			field: "tuple_flags",
+			val:   bad,
+			pkg: []gusseterr.FuncIR{{
+				SlotFlags: []uint8{0},
+				Tuples:    []gusseterr.TupleMeta{{ErrSlot: 0, CallSiteID: 1, Flags: bad}},
+				Blocks:    []gusseterr.BlockIR{{Term: gusseterr.Terminator{Kind: gusseterr.TermStop}}},
+			}},
+		})
+	}
+
+	for _, tc := range cases {
+		frame, err := gusseterr.EncodePackage(tc.pkg)
+		if err != nil {
+			t.Fatalf("EncodePackage(%s=%d): %v", tc.field, tc.val, err)
+		}
+		wantMsg := fmt.Sprintf("invalid %s tag: %d", tc.field, tc.val)
+		_, err = gusseterr.SolveFrame(ctx, frame)
+		if err == nil {
+			t.Fatalf("SolveFrame(%s=%d) unexpectedly succeeded", tc.field, tc.val)
+		}
+		_, oErr := gusseterr.SolveFrameOracle(ctx, frame)
+		if oErr == nil {
+			t.Fatalf("SolveFrameOracle(%s=%d) unexpectedly succeeded", tc.field, tc.val)
+		}
+		if err.Error() != wantMsg || oErr.Error() != wantMsg {
+			t.Fatalf("%s=%d: engine=%q oracle=%q, want %q", tc.field, tc.val, err.Error(), oErr.Error(), wantMsg)
+		}
 	}
 }
 
