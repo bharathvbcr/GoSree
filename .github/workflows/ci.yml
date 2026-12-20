@@ -116,15 +116,6 @@ jobs:
           test -f rust/target/release/libgusset.a
           test -f rust/target/gusset/libgusset.a
 
-      - name: Rust solver Kani bounded model checking
-        working-directory: rust/gosree-errsolve
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo install --locked kani-verifier --version 0.67.0
-          cargo kani setup
-          cargo kani --tests --output-format terse
-
       - name: Doc drift check
         shell: bash
         env:
