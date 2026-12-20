@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/types"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -202,10 +203,34 @@ func canonical(pos string) string {
 	if !ok {
 		return pos
 	}
+	// cmd/go may print a path relative to the current directory (base.ShortPath); make it absolute
+	// first so it can equal packages.Load's absolute position.
+	if a, err := filepath.Abs(file); err == nil {
+		file = a
+	}
 	if r, err := filepath.EvalSymlinks(file); err == nil {
 		file = r
 	}
 	return file + ":" + rest
+}
+
+// TestCanonicalResolvesRelativePaths: cmd/go rewrites compiler output paths relative to the current
+// directory when that is shorter (base.ShortPath), which happens when GOROOT sits near the checkout
+// (a self-hosted runner's tool cache inside its work directory). packages.Load positions are absolute,
+// so canonical must make both forms equal or the oracle compares nothing.
+func TestCanonicalResolvesRelativePaths(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f.go"), []byte("package f\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	abs := canonical(filepath.Join(dir, "f.go") + ":3:4")
+	if rel := canonical("f.go:3:4"); rel != abs {
+		t.Fatalf("canonical(relative) = %q, canonical(absolute) = %q; want equal", rel, abs)
+	}
+	if rel := canonical("./f.go:3:4"); rel != abs {
+		t.Fatalf("canonical(./relative) = %q, canonical(absolute) = %q; want equal", rel, abs)
+	}
 }
 
 // TestEscapeOracleNoFreshOrWritesOracle is the differential test of gosree's std summaries against
@@ -325,7 +350,7 @@ func TestEscapeOracleNoFreshOrWritesOracle(t *testing.T) {
 
 // reviewedLeaks are compiler leaks gosree's summaries do not account for, each read by hand (item 4,
 // go1.27.3): the compiler's -m=2 explanation and the source of the callee it names (pathAddrs,
-// isRequestExempt, findHandler and matchOrRedirect, serveFile, genericReplacer.lookup,
+// isRequestExempt, findHandler and matchOrRedirect, genericReplacer.lookup,
 // url.EscapedPath, Cookie.String). What escapes is string data reached through the callee, or the
 // leak comes from an atomic or a lock inside it. excusedLeak cannot see through
 // the callee from the text. A new disagreement fails the test until it is read the same way, and an
@@ -334,7 +359,6 @@ var reviewedLeaks = map[string]string{
 	"(*net/http.CrossOriginProtection).Check#0": "isRequestExempt loads c.bypass atomically",
 	"(*net/http.CrossOriginProtection).Check#1": "isRequestExempt matches req's URL and host strings",
 	"(*net/http.ServeMux).Handler#1":            "findHandler matches r's host and path strings",
-	"(*net/http.fileHandler).ServeHTTP#2":       "serveFile reads r's header and URL strings",
 	"(*net/http.redirectHandler).ServeHTTP#2":   "Redirect reads r.URL's path strings",
 	"(*net/http.socksDialer).Dial#0":            "pathAddrs reads d's proxy address strings",
 	"(*net/http.socksDialer).DialContext#0":     "pathAddrs reads d's proxy address strings",
@@ -343,8 +367,6 @@ var reviewedLeaks = map[string]string{
 	"(*strings.genericReplacer).WriteString#0":  "lookup's replacement strings go to the writer",
 	"(net/http.Header).Clone#0":                 "copy copies the header's value strings",
 	"net/http.Redirect#1":                       "(*url.URL).EscapedPath reads r.URL's path strings",
-	"net/http.ServeFile#1":                      "serveFile reads r's header and URL strings",
-	"net/http.ServeFileFS#1":                    "serveFile reads r's header and URL strings",
 	"net/http.SetCookie#1":                      "(*Cookie).String formats the cookie's strings",
 }
 

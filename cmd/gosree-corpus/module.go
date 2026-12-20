@@ -85,15 +85,31 @@ func ratio(a, b int) float64 {
 	return float64(a) / float64(b)
 }
 
+// resolveArchiveDir resolves rev in repo to a verified commit SHA and derives the extraction
+// directory beneath out solely from the cleaned subdir basename and the first 12 hex digits of sha.
+// archiveDir refuses a subdir whose basename is empty, "." or ".." and any result that is not a
+// direct child of out, before anything on disk is removed or created.
+func resolveArchiveDir(out, repo, rev, subdir string) (sha, dir string, err error) {
+	sha, err = resolveCommit(repo, rev)
+	if err != nil {
+		return "", "", err
+	}
+	dir, err = archiveDir(out, subdir, sha)
+	if err != nil {
+		return "", "", err
+	}
+	return sha, dir, nil
+}
+
 func runModule(o moduleOpts) {
 	rep := ModuleReport{GoVersion: runtime.Version(), GosreeCommit: gosreeCommit(), Tests: o.tests}
 	if o.git != nil {
-		short := o.git.rev
-		if len(short) > 12 {
-			short = short[:12]
+		sha, dir, err := resolveArchiveDir(o.out, o.git.repo, o.git.rev, o.git.subdir)
+		if err != nil {
+			log.Fatal(err)
 		}
-		o.dir = filepath.Join(o.out, filepath.Base(filepath.Clean(o.git.subdir))+"@"+short)
-		sha, err := archiveRev(o.git.repo, o.git.rev, o.git.subdir, o.dir, o.diag)
+		o.dir = dir
+		sha, err = archiveRev(o.git.repo, sha, o.git.subdir, o.dir, o.diag)
 		if err != nil {
 			log.Fatal(err)
 		}
