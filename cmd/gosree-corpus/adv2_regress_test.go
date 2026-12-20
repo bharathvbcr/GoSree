@@ -175,6 +175,7 @@ var adv2RegressNames = []string{
 // adv2RegressIntended are the hatches whose closure the fix changes on purpose: each reaches a module
 // struct through a field the old walk skipped because the field's type was shareable or not a struct.
 var adv2RegressIntended = map[string]string{
+	"ctx":        "context.Context is no longer a blanket shareable override in internal/kinds; an arbitrary context.Context interface is external (X)",
 	"valSetter":  "a Setter held by value is now a child (the field type is shareable, but the struct is written)",
 	"valPlain":   "a Plain held by value is now a child: the closure gains OK beside C-frozen",
 	"embSetter":  "an embedded Setter is a child",

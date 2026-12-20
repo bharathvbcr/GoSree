@@ -236,7 +236,7 @@ func InterproceduralWaitGroupRace() {
 func SuppressedCloseSend() {
 	c := make(chan int, 1)
 	go func() {
-		//gosree:unsafe intentional test of suppression
+		//gosree:unsafe(SYNC001) intentional test of suppression
 		close(c)
 	}()
 	c <- 1

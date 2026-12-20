@@ -83,7 +83,7 @@ Every feature is listed with the milestone it belongs to and the command that ch
 | 4 | `//gosree:rob` / `//gosree:ref` Param Directive | Marks parameter as second-class read-only borrow (`&T` / `\rob`) | M1 | `go test ./internal/annot ./passes/borrow` |
 | 5 | `//gosree:mut` Local Binding Directive | Marks local pointer binding as active second-class mutable borrow | M1 | `go test ./passes/borrow` |
 | 6 | `//gosree:rob` Local Binding Directive | Marks local pointer binding as active second-class read-only borrow | M1 | `go test ./passes/borrow` |
-| 7 | `//gosree:unsafe <reason>` Escape Hatch | Suppresses diagnostics for attached declaration or statement; a missing reason is `SAFE007` | M1 | `go test ./internal/annot ./passes/ownership` |
+| 7 | `//gosree:unsafe(RULE) <reason>` Escape Hatch | Suppresses the named rules' diagnostics for attached declaration or statement; a missing rule list or reason is `SAFE007` | M1 | `go test ./internal/annot ./passes/ownership` |
 | 8 | Near-Miss Directive Reporting | A comment that reads as a directive but is not one (`// gosree:iso p`, `//Gosree:holds mu`) is reported as `SAFE007` instead of silently doing nothing | M1 | `go test ./internal/annot` |
 | 9 | Generic Marker Type `cap.Mut[T]` / `Mub[T]` | Type expression representing `&mut T` / `\mub` | M3 | `go test ./cap` |
 | 10 | Generic Marker Type `cap.Ref[T]` / `Rob[T]` | Type expression representing `&T` / `\rob` | M3 | `go test ./cap` |
@@ -177,11 +177,12 @@ A milestone is complete when its check command exits 0. The stress suite takes m
 
 ## Build Prerequisites
 
-With cgo on a unix target, build the Rust archive before the Go binary, with the gusset checkout as a sibling directory (`../gusset`, which `rust/gusset-engine` depends on by path), at the commit `go.mod` pins:
+With cgo on a unix target, build and stage the Rust archive before the Go binary, with the gusset checkout as a sibling directory (`../gusset`, which `rust/gusset-engine` depends on by path), at the commit `go.mod` pins, and `llvm-tools` (`rustup component add llvm-tools`) or `llvm-objcopy`/`objcopy` available for stripping LTO bitcode:
 
 ```bash
-(cd rust && cargo build --release)   # rust/target/release/libgusset.a
+(cd rust && cargo build --release)   # produces rust/target/release/libgusset.a
+bash scripts/stage-gusset.sh         # strips LTO bitcode -> rust/target/gusset/libgusset.a
 go build -o build/gosree ./cmd/gosree
 ```
 
-Skipping the first step fails at link time (`ld: library 'gusset' not found`). With `CGO_ENABLED=0`, or on a non-unix target, no Rust is needed and the pure-Go oracle runs instead. That build can also be installed without a checkout: `CGO_ENABLED=0 go install github.com/bharathvbcr/gosree/cmd/gosree@latest`.
+Skipping the build or staging step fails at link time (`ld: library 'gusset' not found`, because `internal/gusseterr/engine_unix.go` links `-L rust/target/gusset`). With `CGO_ENABLED=0`, or on a non-unix target, no Rust is needed and the pure-Go oracle runs instead. That build can also be installed without a checkout: `CGO_ENABLED=0 go install github.com/bharathvbcr/gosree/cmd/gosree@latest`.

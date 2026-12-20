@@ -173,7 +173,7 @@ func (st *state) report(pos token.Pos, cat, msg string, related ...analysis.Rela
 	if !pos.IsValid() {
 		return
 	}
-	if st.ix != nil && st.ix.Mute(pos) {
+	if st.ix != nil && st.ix.Mute(pos, cat) {
 		st.summary.Suppressed++
 		return
 	}
