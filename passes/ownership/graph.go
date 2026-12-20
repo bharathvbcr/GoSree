@@ -95,6 +95,11 @@ type transfer struct {
 	// closure that captured the variable publishes it (transferHeld). The variable and its
 	// value are one region, so the checks read v's as for any transfer.
 	held bool
+	// guardedStore: v is a non-shareable value stored into //gosree:guarded_by memory
+	// (guardedSlot). checkTransfer checks post-store uses (SAFE003) that execute without
+	// holding guardedSlot's mutex, skipping exempt stores (guardExempt) and SAFE002/SAFE004.
+	guardedStore bool
+	guardedSlot  slot
 }
 
 type graph struct {
@@ -577,6 +582,7 @@ func (g *graph) instr(ins ssa.Instruction) {
 		} else {
 			g.add(vn, ev(evEscape, ins, "stored through a shared pointer"))
 		}
+		g.guardedStoreTransfer(ins, ins.Addr, ins.Val)
 	case *ssa.MapUpdate:
 		mn := g.val(ins.Map)
 		for _, x := range []ssa.Value{ins.Key, ins.Value} {
@@ -588,6 +594,8 @@ func (g *graph) instr(ins ssa.Instruction) {
 				}
 			}
 		}
+		g.guardedStoreTransfer(ins, ins.Map, ins.Key)
+		g.guardedStoreTransfer(ins, ins.Map, ins.Value)
 	case *ssa.Send:
 		g.transferWithOp(ins, ins.X, ins.Pos(), 0, "sent on a channel")
 	case *ssa.Select:
@@ -623,6 +631,38 @@ func (g *graph) deriveOrForeign(v, x ssa.Value, desc string) {
 		return
 	}
 	g.add(vn, ev(evForeign, v.(ssa.Instruction), desc))
+}
+
+// guardedStoreTransfer records a guarded-publication transfer when val (a non-shareable,
+// non-constant value) is stored into a //gosree:guarded_by destination slot. Same-mutex moves
+// (src.muPath == dst.muPath) are skipped. Exemption checks (guardExempt) run in checkTransfers
+// once the function graph and guard summaries are available.
+func (g *graph) guardedStoreTransfer(ins ssa.Instruction, dstAddr, val ssa.Value) {
+	if val == nil {
+		return
+	}
+	if _, isConst := val.(*ssa.Const); isConst || g.st.cls.Shareable(val.Type()) {
+		return
+	}
+	if g.val(val) == nil {
+		return
+	}
+	dst, ok := g.st.slotOf(dstAddr)
+	if !ok {
+		return
+	}
+	if src, ok := g.st.slotOf(val); ok && src.known && dst.known && src.muPath == dst.muPath {
+		return
+	}
+	g.transfers = append(g.transfers, transfer{
+		instr:        ins,
+		v:            val,
+		pos:          posOf(ins, ins),
+		what:         fmt.Sprintf("stored into %s (guarded by %s)", dst.name(), dst.mu.Name()),
+		index:        -1,
+		guardedStore: true,
+		guardedSlot:  dst,
+	})
 }
 
 func (g *graph) transferWithCase(ins ssa.Instruction, cb *ssa.BasicBlock, v ssa.Value, opPos token.Pos, index int, what string) {

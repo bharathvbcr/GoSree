@@ -25,6 +25,9 @@ func (st *state) checkTransfers(g *graph) {
 			originCutNote()))
 	}
 	for _, t := range g.transfers {
+		if t.guardedStore && st.isGuardedStoreExempt(g.fn, t) {
+			continue
+		}
 		st.stats.Transfers++
 		raised := st.findings
 		st.transferMuted, st.transferAt = false, t.pos
@@ -47,7 +50,25 @@ func (st *state) checkTransfers(g *graph) {
 	}
 }
 
+func (st *state) isGuardedStoreExempt(fn *ssa.Function, t transfer) bool {
+	gs := st.ensureGuardSummaries(st.globalFns)
+	return st.guardExempt(gs, fn, t.instr, t.guardedSlot)
+}
+
 func (st *state) checkTransfer(g *graph, t transfer) {
+	if t.guardedStore {
+		n := g.val(t.v)
+		if n == nil {
+			return
+		}
+		reach := reachForTransfer(g, t)
+		ptReg := map[*node]bool{}
+		for _, c := range g.pointsTo(n) {
+			ptReg[c] = true
+		}
+		st.checkUseAfter(g, t, n, ptReg, reach)
+		return
+	}
 	borrowEscaped := st.checkBorrowEscape(g, t)
 	if sp, ok := st.spawnOf(g.fn, t.instr); ok && sp.Repeated && t.v == sp.fn && !borrowEscaped {
 		st.checkHandlerWrites(sp, t.pos)
@@ -120,16 +141,31 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 
 func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]bool, reach transferReach) {
 	root = root.find()
-	vals, cached := g.regionVals[root]
-	if !cached {
+	var vals []ssa.Value
+	if t.guardedStore {
 		classVals := g.ensureClassVals()
 		for c := range reg {
 			vals = append(vals, classVals[c]...)
 		}
 		sort.Slice(vals, func(i, j int) bool { return compareSSAValOrder(g, vals[i], vals[j]) < 0 })
-		if g.regionVals != nil {
-			g.regionVals[root] = vals
+	} else {
+		var cached bool
+		vals, cached = g.regionVals[root]
+		if !cached {
+			classVals := g.ensureClassVals()
+			for c := range reg {
+				vals = append(vals, classVals[c]...)
+			}
+			sort.Slice(vals, func(i, j int) bool { return compareSSAValOrder(g, vals[i], vals[j]) < 0 })
+			if g.regionVals != nil {
+				g.regionVals[root] = vals
+			}
 		}
+	}
+	var locksBefore map[ssa.Instruction]lockset
+	if t.guardedStore && t.guardedSlot.known {
+		gs := st.ensureGuardSummaries(st.globalFns)
+		locksBefore = st.locksOf(gs, g.fn)
 	}
 	var joins joinSet
 	var skipUse func(ssa.Instruction, ssa.Value) bool
@@ -154,7 +190,51 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			}
 			joinsReady = true
 		}
-		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, nil, &st.useScratch, skipUse)
+		var ignoreUse func(ssa.Instruction) bool
+		if t.guardedStore && locksBefore != nil {
+			muPath := t.guardedSlot.muPath
+			curW := w
+			ignoreUse = func(ins ssa.Instruction) bool {
+				ls, ok := locksBefore[ins]
+				if !ok {
+					return false
+				}
+				held := ls[muPath]
+				if held == 0 {
+					return false
+				}
+				switch x := ins.(type) {
+				case *ssa.Return, *ssa.Send, *ssa.Go, *ssa.Select:
+					return false
+				case *ssa.Store:
+					if x.Val == curW {
+						if a, ok := x.Addr.(*ssa.Alloc); ok && !a.Heap {
+							return true
+						}
+						if dst2, ok := st.slotOf(x.Addr); ok && dst2.known && dst2.muPath == muPath {
+							return held >= lockWrite
+						}
+						return false
+					}
+					return held >= lockWrite
+				case *ssa.MapUpdate:
+					if x.Key == curW || x.Value == curW {
+						if dst2, ok := st.slotOf(x.Map); ok && dst2.known && dst2.muPath == muPath {
+							return held >= lockWrite
+						}
+						return false
+					}
+					return held >= lockWrite
+				case ssa.CallInstruction:
+					return held >= lockWrite
+				}
+				if _, isWrite := writeOf(ins); isWrite {
+					return held >= lockWrite
+				}
+				return held >= lockRead
+			}
+		}
+		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, nil, &st.useScratch, skipUse, ignoreUse)
 		if !ok {
 			continue
 		}

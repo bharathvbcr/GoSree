@@ -10,6 +10,7 @@ import (
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
 
+	"github.com/bharathvbcr/gosree/internal/spawners"
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
@@ -440,6 +441,197 @@ func (st *state) checkGlobals() {
 			"package variable %s is written outside init%s; guard it with //gosree:guarded_by or write it only during initialisation",
 			g.Name(), st.at(ws[0])), related)
 	}
+}
+
+// checkInitClosures inspects initOnly functions (including init and package initialisers) for
+// stores of closures into package variables. When the target package variable is reachable from
+// concurrent execution or exported boundaries, each stored closure's captured free variables are
+// checked as shared roots via checkHandlerWrites (SAFE008).
+func (st *state) checkInitClosures(fns []*ssa.Function) {
+	initOnly := st.initFuncs(fns)
+	var initFns []*ssa.Function
+	for _, fn := range fns {
+		if initOnly[fn] && len(fn.Blocks) > 0 {
+			initFns = append(initFns, fn)
+		}
+	}
+	if pkgInit := st.ssa.Pkg.Func("init"); pkgInit != nil && len(pkgInit.Blocks) > 0 {
+		if !slices.Contains(initFns, pkgInit) {
+			initFns = append(initFns, pkgInit)
+		}
+	}
+	type initClosureStore struct {
+		ins ssa.Instruction
+		g   *ssa.Global
+		val ssa.Value
+	}
+	var stores []initClosureStore
+	addStore := func(ins ssa.Instruction, addr, val ssa.Value) {
+		if val == nil {
+			return
+		}
+		g, ok := st.globalRoot(addr)
+		if !ok || g.Pkg != st.ssa.Pkg {
+			return
+		}
+		if cands := closureCandidates(val); len(cands) > 0 {
+			for _, mc := range cands {
+				if len(mc.Bindings) > 0 {
+					stores = append(stores, initClosureStore{ins: ins, g: g, val: mc})
+				}
+			}
+			return
+		}
+		if _, isSig := val.Type().Underlying().(*types.Signature); isSig {
+			if _, isFn := val.(*ssa.Function); !isFn {
+				if _, isConst := val.(*ssa.Const); !isConst {
+					stores = append(stores, initClosureStore{ins: ins, g: g, val: val})
+				}
+			}
+		}
+	}
+	for _, fn := range initFns {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			switch x := ins.(type) {
+			case *ssa.Store:
+				addStore(ins, x.Addr, x.Val)
+			case *ssa.MapUpdate:
+				addStore(ins, x.Map, x.Value)
+			}
+		})
+	}
+	if len(stores) == 0 {
+		return
+	}
+	concGlobals := st.concurrentGlobals(fns)
+	for _, s := range stores {
+		if !concGlobals[s.g] {
+			continue
+		}
+		regPos := posOf(s.ins, s.ins)
+		sp := spawnSite{
+			ins:  s.ins,
+			fn:   s.val,
+			via:  "package variable " + s.g.Name(),
+			Spec: spawners.Spec{Repeated: true},
+		}
+		st.transferMuted, st.transferAt = false, regPos
+		st.checkHandlerWrites(sp, regPos)
+		st.transferMuted, st.transferAt = false, token.NoPos
+	}
+}
+
+// concurrentGlobals returns the package variables of st.ssa.Pkg that are reachable from concurrent
+// execution (goroutines, spawner callbacks) or exported boundaries in non-main packages.
+func (st *state) concurrentGlobals(fns []*ssa.Function) map[*ssa.Global]bool {
+	out := map[*ssa.Global]bool{}
+	nonMain := st.ssa.Pkg != nil && st.ssa.Pkg.Pkg != nil && st.ssa.Pkg.Pkg.Name() != "main"
+	if nonMain {
+		for _, m := range st.ssa.Pkg.Members {
+			if g, ok := m.(*ssa.Global); ok && token.IsExported(g.Name()) {
+				out[g] = true
+			}
+		}
+	}
+	inPkg := make(map[*ssa.Function]bool, len(fns))
+	for _, fn := range fns {
+		inPkg[fn] = true
+	}
+	conc := map[*ssa.Function]bool{}
+	var queue []*ssa.Function
+	enqueue := func(fn *ssa.Function) {
+		if fn != nil && inPkg[fn] && len(fn.Blocks) > 0 && !conc[fn] {
+			conc[fn] = true
+			queue = append(queue, fn)
+		}
+	}
+	enqueueVal := func(caller *ssa.Function, v ssa.Value) {
+		if v == nil {
+			return
+		}
+		if _, isSig := v.Type().Underlying().(*types.Signature); !isSig {
+			return
+		}
+		if f, ok := v.(*ssa.Function); ok {
+			enqueue(f)
+			return
+		}
+		for _, mc := range closureCandidates(v) {
+			if f, ok := mc.Fn.(*ssa.Function); ok {
+				enqueue(f)
+			}
+		}
+		if known, all := st.calledFunctions(caller, v); all {
+			for _, k := range known {
+				enqueue(k.fn)
+			}
+		}
+	}
+	for _, fn := range fns {
+		if len(fn.Blocks) == 0 {
+			continue
+		}
+		if nonMain {
+			if obj, ok := fn.Object().(*types.Func); ok && obj.Exported() {
+				enqueue(fn)
+			}
+		}
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			switch x := ins.(type) {
+			case *ssa.Go:
+				cc := x.Common()
+				enqueueVal(fn, cc.Value)
+				if g, ok := st.globalRoot(cc.Value); ok && g.Pkg == st.ssa.Pkg {
+					out[g] = true
+				}
+				for _, a := range cc.Args {
+					enqueueVal(fn, a)
+				}
+			case *ssa.Send:
+				enqueueVal(fn, x.X)
+			case *ssa.Select:
+				for _, s := range x.States {
+					if s.Dir == types.SendOnly && s.Send != nil {
+						enqueueVal(fn, s.Send)
+					}
+				}
+			}
+			if sp, ok := st.spawnOf(fn, ins); ok {
+				if sf := spawnedFunc(st.ssa.Pkg.Prog, sp.fn, sp.HandlerMethod); sf != nil {
+					enqueue(sf)
+				}
+				enqueueVal(fn, sp.fn)
+				if g, ok := st.globalRoot(sp.fn); ok && g.Pkg == st.ssa.Pkg {
+					out[g] = true
+				}
+			}
+		})
+	}
+	var opBuf [8]*ssa.Value
+	for head := 0; head < len(queue); head++ {
+		fn := queue[head]
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			for _, op := range ins.Operands(opBuf[:0]) {
+				if op == nil || *op == nil {
+					continue
+				}
+				if g, ok := (*op).(*ssa.Global); ok && g.Pkg == st.ssa.Pkg {
+					out[g] = true
+				}
+			}
+			if c, ok := ins.(ssa.CallInstruction); ok {
+				cc := c.Common()
+				if !cc.IsInvoke() {
+					enqueue(cc.StaticCallee())
+					enqueueVal(fn, cc.Value)
+				}
+				for _, a := range cc.Args {
+					enqueueVal(fn, a)
+				}
+			}
+		})
+	}
+	return out
 }
 
 // isInitOnlyImmutableGlobal reports whether g is a package variable of this package proven to be

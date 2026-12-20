@@ -354,6 +354,7 @@ func run(pass *analysis.Pass) (any, error) {
 	}
 	st.checkSharedLoadWrites(fns)
 	st.checkGlobals()
+	st.checkInitClosures(fns)
 	st.checkGuarded(fns)
 	st.checkAtomicDiscipline(fns)
 	return st.stats, nil

@@ -311,7 +311,7 @@ func (sc *useAfterScratch) markVisited(b *ssa.BasicBlock, synced bool, fallback 
 // if every such use is preceded by synchronisation, the returned use has synced set. A join (see
 // forkjoin.go) hands the moved memory back, so paths stop there like at a redefinition.
 func useAfter(s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins joinSet) (use, bool) {
-	return useAfterForGraph(nil, s, cb, w, joins, nil, nil, nil)
+	return useAfterForGraph(nil, s, cb, w, joins, nil, nil, nil, nil)
 }
 
 // tier1MayHaveUseAfter is the fast location-insensitive Tier 1 filter for checkUseAfter.
@@ -379,7 +379,7 @@ func tier1MayHaveUseAfter(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 	return false
 }
 
-func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins joinSet, reach *transferReach, sc *useAfterScratch, skipUse func(ssa.Instruction, ssa.Value) bool) (use, bool) {
+func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins joinSet, reach *transferReach, sc *useAfterScratch, skipUse func(ssa.Instruction, ssa.Value) bool, ignoreUse func(ssa.Instruction) bool) (use, bool) {
 	def, _ := w.(ssa.Instruction)
 	fn := s.Parent()
 	startBlock := s.Block()
@@ -442,6 +442,9 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 					if skipUse != nil && skipUse(ins, w) {
 						continue
 					}
+					if ignoreUse != nil && ignoreUse(ins) {
+						goto afterUseCheck
+					}
 					u := use{at: ins, pos: posOfWithGraph(g, ins, s), synced: synced}
 					if !synced {
 						return u, true
@@ -453,6 +456,7 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 					break
 				}
 			}
+		afterUseCheck:
 			if isSync(ins) {
 				synced = true
 			}

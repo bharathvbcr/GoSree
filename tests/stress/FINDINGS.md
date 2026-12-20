@@ -143,9 +143,9 @@ now modelled as transfers; unmodelled user registries and process/IO structs rem
 
 - `atomic.Pointer`: reported now in `seed_publish`, `rs_torn_slice`, `rs_torn_iface`, `rs_w_mapwrites`
 - `sync.Map.Store`: reported now in `sp_w_syncmap` and `sp_launder`. A mutex-guarded registry map
-  (the map is checked, its values are not): `sp_w_registry`
+  and guarded struct fields: reported now in `sp_w_registry` and `sp_publish`
 - `sync.Pool` Put-then-use: reported now in `seed_moves`, `rs_lifetime`, `rs_send`
-- a closure stored in a global during `init` and called from two goroutines: `sp_publish`
+- a closure stored in a global during `init` and called from two goroutines: reported now in `sp_publish`
 - `exec.Cmd.Stdout = &buf` then `Start`: `sp_boundary`, `mv_w_exec`, `mv_spawn`
 
 ### B. Types on the "assumed shareable" table launder pointers
