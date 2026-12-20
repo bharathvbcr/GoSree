@@ -420,10 +420,6 @@ func (st *state) borrowVarFromIdent(id *ast.Ident) *types.Var {
 	return nil
 }
 
-func (st *state) borrowFromExpr(expr ast.Expr) (*types.Var, string, string) {
-	return st.borrowFromExprInSyntax(expr, nil, nil)
-}
-
 // borrowFromExprInSyntax finds the borrow expr carries: a borrow variable at its root, one a
 // variable at its root was assigned from (looked up in syntax), or one passed to a call that hands
 // a parameter back. resolved holds the variables whose assignments have been looked at; nil starts
@@ -456,16 +452,16 @@ func (st *state) borrowFromExprInSyntax(expr ast.Expr, syntax ast.Node, resolved
 			}
 		}
 	}
-	unwrapped := unparen(expr)
+	unwrapped := ast.Unparen(expr)
 	if call, ok := unwrapped.(*ast.CallExpr); ok && len(call.Args) > 0 {
 		if k := st.ix.BorrowAt(call.Pos()); k != annot.BorrowNone {
 			kStr := `\rob`
 			if k == annot.BorrowMut {
 				kStr = `\mub`
 			}
-			arg := unparen(call.Args[0])
+			arg := ast.Unparen(call.Args[0])
 			if ue, ok := arg.(*ast.UnaryExpr); ok && ue.Op == token.AND {
-				arg = unparen(ue.X)
+				arg = ast.Unparen(ue.X)
 			}
 			if id := rootIdent(arg); id != nil {
 				if v, ok := st.pass.TypesInfo.Uses[id].(*types.Var); ok && v != nil {
@@ -476,7 +472,7 @@ func (st *state) borrowFromExprInSyntax(expr ast.Expr, syntax ast.Node, resolved
 				}
 			}
 		}
-		if funId, ok := unparen(call.Fun).(*ast.Ident); ok {
+		if funId, ok := ast.Unparen(call.Fun).(*ast.Ident); ok {
 			if fnObj, ok := st.pass.TypesInfo.Uses[funId].(*types.Func); ok && st.ssa != nil && st.ssa.Pkg != nil && st.ssa.Pkg.Prog != nil {
 				if callee := st.ssa.Pkg.Prog.FuncValue(fnObj); callee != nil && len(callee.Blocks) > 0 {
 					for _, b := range callee.Blocks {
@@ -520,7 +516,7 @@ func (st *state) resolveBorrowVarInSyntax(vr *types.Var, syntax ast.Node, resolv
 				if i >= len(stmt.Rhs) {
 					break
 				}
-				if lid, ok := unparen(lhs).(*ast.Ident); ok {
+				if lid, ok := ast.Unparen(lhs).(*ast.Ident); ok {
 					var lv *types.Var
 					if v, ok := st.pass.TypesInfo.Defs[lid].(*types.Var); ok {
 						lv = v
@@ -551,10 +547,6 @@ func (st *state) resolveBorrowVarInSyntax(vr *types.Var, syntax ast.Node, resolv
 		return true
 	})
 	return foundVr, foundName, foundKind
-}
-
-func (st *state) extractBorrowFromSend(snd *ast.SendStmt) (*types.Var, string, string) {
-	return st.extractBorrowFromSendInSyntax(snd, nil)
 }
 
 func (st *state) extractBorrowFromSendInSyntax(snd *ast.SendStmt, syntax ast.Node) (*types.Var, string, string) {
@@ -768,7 +760,7 @@ func (st *state) identifyBorrow(g *graph, t transfer) (*types.Var, string, strin
 						targetArg = targetGo.Call.Args[t.index]
 					}
 				} else {
-					if sel, ok := unparen(targetGo.Call.Fun).(*ast.SelectorExpr); ok && (cc.Method != nil || len(cc.Args) == len(targetGo.Call.Args)+1) {
+					if sel, ok := ast.Unparen(targetGo.Call.Fun).(*ast.SelectorExpr); ok && (cc.Method != nil || len(cc.Args) == len(targetGo.Call.Args)+1) {
 						if t.index == 0 {
 							targetArg = sel.X
 						} else if t.index > 0 && t.index-1 < len(targetGo.Call.Args) {
@@ -787,7 +779,7 @@ func (st *state) identifyBorrow(g *graph, t transfer) (*types.Var, string, strin
 				}
 				return st.borrowFromVal(t.v)
 			} else if t.what == "receiver of a method started as a goroutine" {
-				if sel, ok := unparen(targetGo.Call.Fun).(*ast.SelectorExpr); ok {
+				if sel, ok := ast.Unparen(targetGo.Call.Fun).(*ast.SelectorExpr); ok {
 					if vr, name, kStr := st.borrowFromExprInSyntax(sel.X, syntax, nil); vr != nil {
 						return vr, name, kStr
 					}
@@ -821,7 +813,7 @@ func (st *state) identifyBorrow(g *graph, t transfer) (*types.Var, string, strin
 			var targetArg ast.Expr
 			cc := callIns.Common()
 			if !cc.IsInvoke() {
-				if sel, ok := unparen(targetCall.Fun).(*ast.SelectorExpr); ok && (cc.Method != nil || len(cc.Args) == len(targetCall.Args)+1) {
+				if sel, ok := ast.Unparen(targetCall.Fun).(*ast.SelectorExpr); ok && (cc.Method != nil || len(cc.Args) == len(targetCall.Args)+1) {
 					if t.index == 0 {
 						targetArg = sel.X
 					} else if t.index > 0 && t.index-1 < len(targetCall.Args) {
@@ -850,10 +842,6 @@ type capturedBorrow struct {
 	kindStr string
 }
 
-func (st *state) findBorrowsInLit(fl *ast.FuncLit) []capturedBorrow {
-	return st.findBorrowsInLitInSyntax(fl, nil, nil)
-}
-
 // litKey identifies one findBorrowsInLitInSyntax search from the top.
 type litKey struct {
 	fl    *ast.FuncLit
@@ -870,7 +858,7 @@ func (st *state) closureBindings(syntax ast.Node) map[*types.Var][]*ast.FuncLit 
 	}
 	m := map[*types.Var][]*ast.FuncLit{}
 	bind := func(id *ast.Ident, rhs ast.Expr) {
-		fl, ok := unparen(rhs).(*ast.FuncLit)
+		fl, ok := ast.Unparen(rhs).(*ast.FuncLit)
 		if !ok {
 			return
 		}
@@ -882,7 +870,7 @@ func (st *state) closureBindings(syntax ast.Node) map[*types.Var][]*ast.FuncLit 
 		switch stmt := n.(type) {
 		case *ast.AssignStmt:
 			for i, lhs := range stmt.Lhs {
-				if id, ok := unparen(lhs).(*ast.Ident); ok && i < len(stmt.Rhs) {
+				if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && i < len(stmt.Rhs) {
 					bind(id, stmt.Rhs[i])
 				}
 			}
@@ -968,14 +956,6 @@ func (st *state) findBorrowsInLitInSyntax(fl *ast.FuncLit, outerSyntax ast.Node,
 	return res
 }
 
-func (st *state) identifyCapturedBorrows(g *graph, goIns *ssa.Go) []capturedBorrow {
-	sp, ok := spawnOf(goIns)
-	if !ok {
-		return nil
-	}
-	return st.identifyCapturedBorrowsSpawn(g, sp)
-}
-
 func (st *state) identifyCapturedBorrowsSpawn(g *graph, sp spawnSite) []capturedBorrow {
 	syntax := g.fn.Syntax()
 	if syntax == nil || sp.ins == nil {
@@ -1016,14 +996,14 @@ func (st *state) identifyCapturedBorrowsSpawn(g *graph, sp spawnSite) []captured
 				return true
 			}
 			// Case 2a: Direct FuncLit (go func() { ... }())
-			if fl, ok := unparen(node.Call.Fun).(*ast.FuncLit); ok {
+			if fl, ok := ast.Unparen(node.Call.Fun).(*ast.FuncLit); ok {
 				if borrows := st.findBorrowsInLitInSyntax(fl, syntax, nil); len(borrows) > 0 {
 					addBorrows(borrows)
 					return false
 				}
 			}
 			// Case 2b: Variable-bound closure (go fn())
-			if id, ok := unparen(node.Call.Fun).(*ast.Ident); ok {
+			if id, ok := ast.Unparen(node.Call.Fun).(*ast.Ident); ok {
 				if v, ok := st.pass.TypesInfo.ObjectOf(id).(*types.Var); ok {
 					// Every closure the variable may hold: the goroutine runs whichever it holds then.
 					for _, fl := range st.closureBindings(syntax)[v] {
@@ -1039,7 +1019,7 @@ func (st *state) identifyCapturedBorrowsSpawn(g *graph, sp spawnSite) []captured
 				return true
 			}
 			for _, arg := range node.Args {
-				if fl, ok := unparen(arg).(*ast.FuncLit); ok {
+				if fl, ok := ast.Unparen(arg).(*ast.FuncLit); ok {
 					if borrows := st.findBorrowsInLitInSyntax(fl, syntax, nil); len(borrows) > 0 {
 						addBorrows(borrows)
 					}
@@ -1057,17 +1037,9 @@ func (st *state) identifyCapturedBorrowsSpawn(g *graph, sp spawnSite) []captured
 	return foundBorrows
 }
 
-func (st *state) identifyCapturedBorrow(g *graph, goIns *ssa.Go) (*types.Var, string, string) {
-	borrows := st.identifyCapturedBorrows(g, goIns)
-	if len(borrows) > 0 {
-		return borrows[0].vr, borrows[0].name, borrows[0].kindStr
-	}
-	return nil, "", ""
-}
-
 func rootIdent(e ast.Expr) *ast.Ident {
 	for e != nil {
-		switch x := unparen(e).(type) {
+		switch x := ast.Unparen(e).(type) {
 		case *ast.Ident:
 			return x
 		case *ast.StarExpr:

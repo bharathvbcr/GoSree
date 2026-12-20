@@ -5,16 +5,9 @@ import (
 	"go/types"
 
 	"golang.org/x/tools/go/ssa"
-)
 
-func indexIn(ins ssa.Instruction) int {
-	for i, x := range ins.Block().Instrs {
-		if x == ins {
-			return i
-		}
-	}
-	return -1
-}
+	"github.com/bharathvbcr/gosree/internal/ssautil"
+)
 
 func reachableBlockMask(fn *ssa.Function, roots []*ssa.BasicBlock) []bool {
 	if fn == nil {
@@ -50,13 +43,13 @@ func blockInMask(seen []bool, b *ssa.BasicBlock) bool {
 // path (including later iterations of a loop that contains s).
 func reachableAfter(s ssa.Instruction) func(ssa.Instruction) bool {
 	start := s.Block()
-	sIdx := indexIn(s)
+	sIdx := ssautil.IndexIn(s)
 	seen := reachableBlockMask(start.Parent(), start.Succs)
 	return func(t ssa.Instruction) bool {
 		if blockInMask(seen, t.Block()) {
 			return true
 		}
-		return t.Block() == start && indexIn(t) > sIdx
+		return t.Block() == start && ssautil.IndexIn(t) > sIdx
 	}
 }
 
@@ -82,10 +75,6 @@ func reachableAfterTransferWithMask(g *graph, t transfer, seen []bool) func(ssa.
 		}
 		return target.Block() == start && g.idxOf(target) > sIdx
 	}
-}
-
-func reachableAfterTransfer(t transfer) func(ssa.Instruction) bool {
-	return reachableAfterTransferWithMask(nil, t, reachableBlocksForTransfer(t))
 }
 
 func usesValue(ins ssa.Instruction, w ssa.Value) bool {
@@ -348,7 +337,7 @@ func posOf(ins ssa.Instruction, fallback ssa.Instruction) token.Pos {
 // cell, so subsequent stores to kill do not mutate the earlier cell instance.
 func reachableWithoutKill(start, target, kill ssa.Instruction) bool {
 	sb := start.Block()
-	sIdx := indexIn(start)
+	sIdx := ssautil.IndexIn(start)
 	for i := sIdx + 1; i < len(sb.Instrs); i++ {
 		ins := sb.Instrs[i]
 		if ins == kill {

@@ -28,7 +28,7 @@ Fixture suite (`tests/stress`), 146 packages in 136 roots (this line read 144 an
 | Rule | Hits locked | Known misses | Known false positives |
 |---|---|---|---|
 | SAFE001 unsafe ban | 57 | 3 | 0 |
-| SAFE002 not owned | 33 | 0 | 9 |
+| SAFE002 not owned | 33 | 0 | 8 |
 | SAFE003 use after move | 179 | 44 | 12 |
 | SAFE004 moved and escapes | 3 | 0 | 1 |
 | SAFE005 immutability | 52 | 8 | 4 |
@@ -47,7 +47,7 @@ Fixture suite (`tests/stress`), 146 packages in 136 roots (this line read 144 an
 | ERR004 typed nil boxed into error | 11 | 1 | 0 |
 | ERR005 writable resource Close error discarded | 24 | 11 | 1 |
 | NORULE (no rule claims it) | 0 | 63 | 0 |
-| **Total** | **644** | **183** | **46** |
+| **Total** | **644** | **183** | **45** |
 
 The ERR005 row changed again on 2026-11-13 by 4 hits and -4 misses, all in `er_closureclose` (card ft-fe6e): a closure writes and its creator defers the Close; the creator writes and a closure closes; a closure defers the Close and its creator runs it after writing; a range-over-func body writes and a closure in it closes. A closure called once, on every path to a return, whose value is not stored, passed, deferred, started or returned, is replayed at its call: its writes mark the captured variable written and its discarded Closes, deferred or not, close it there. A captured variable the closure stores to or leaks is not replayed, and a Close of a variable the closure itself writes stays with the closure's own flow, so no Close is reported twice. The ten markers left are a closure that is deferred, escapes or is a range-over-func body, and a resource reached through a field or a pointer.
 
@@ -77,12 +77,14 @@ The totals above were counted after that change by
 `go test ./tests/stress -run '^(TestStress|TestWitnesses)$' -v` (58 of 58 witnesses convicted), in a
 working tree that also held uncommitted changes to `passes/ownership/contracts.go`. In one run of the
 whole package that day the race detector did not convict `lk_wit_maplookup`; it convicted it in each
-of 40 runs afterwards.
+of 40 runs afterwards. That witness's `main` let some runs end with no report; it was rewritten on
+2026-12-19 (section 5, the `b5f6c76` test entry).
 
 Other suites, counted from the test files:
 
-- `cmd/gosree-erase/stress_erase_test.go`: `TestStressEraseLedger` reports 80 locks and 1 known bug
-  (ER-23), measured by `go test ./cmd/gosree-erase -run TestStress`.
+- `cmd/gosree-erase/stress_erase_test.go` (80 locks) and `cmd/gosree-erase/fix_erase_test.go` (10 locks):
+  `TestStressEraseLedger` reports 90 locks and 1 known bug (ER-23), measured by
+  `go test ./cmd/gosree-erase -run '^(TestFix|TestStress)'`.
 - `tests/stress/scale_test.go` and `vetparity_test.go`: 4 open `RB-*` scale assertions (`RB-DIAMOND`,
   `RB-RESEND`, `RB-CHAIN`, `RB-LITERAL`), and 7 fixed and locked as regression assertions (`RB-FIX`,
   `RB-TAGS`, `RB-STALE`, `RB-ORDER`, `RB-NOPOS`, `RB-JSONDUP`, `RB-LOOPCOPY`); see section 5.
@@ -98,7 +100,7 @@ All on 2026-11-10, including the full `./tests/stress` package in one invocation
 | Command (`go test`) | Result |
 |---|---|
 | `./tests/stress` (full suite) | ok; all `TestStress`, `TestWitnesses` (57/57), `TestDeterministic`, `TestScale`, `TestScaleOddShapes`, `TestScaleDeterminism`, `TestScaleDeterminismProcesses`, `TestScaleUnsafeStaleBorrow`, `TestVetParity`, `TestVetCLIContract`, `TestVetModuleGoVersion` pass |
-| `./cmd/gosree-erase -run TestStress` | ok; 80 locks, ER-23 confirmed |
+| `./cmd/gosree-erase -run '^(TestFix|TestStress)'` | ok; 90 locks, ER-23 confirmed |
 
 ## 1. Memory corruption in safe Go
 
@@ -1211,6 +1213,23 @@ dependency in `gosree`; and an unknown go version (1.99) is a nonzero exit in bo
       `runWitness`); the checker has no part in it, and the program and the harness are the
       same files at both commits. It is a witness the race detector convicts most of the time
       and not every time.
+      Corrected on 2026-12-19. The old `main` could end with no report, for two reasons, one
+      found and one not. Found: `get` and `put` both take `mu`, so when the writer's 200 puts
+      all hold `mu` before main's first `get`, every write happens before every read and there
+      is no race to report. A copy whose `main` sleeps before its first `get` was convicted 0
+      times in 500. Not found: in a copy that counts, under `mu`, the puts seen by main's first
+      `get` and the gets seen by the writer's first `put` (go1.27.4 and go1.27.5), 5 of 19
+      misses had the writer first. In the 8 of the other 14 where the writer's side was
+      counted too, its first `put` came after 79 to 154 gets: schedules in which a read and a
+      write are unordered, and the detector still said nothing.
+      `main` now keeps the writer putting until a put has begun after main's last `get`
+      returned; in that window main only loads an atomic counter and sleeps, so that read and
+      that write are unordered on every schedule. It sleeps rather than spins: a spinning
+      version missed 89 times in 1000, and 30,000 atomic loads by main between an unordered
+      read and write hid the race in 64 of 64 runs (10,000: in 0 of 64). Built with go1.27.5
+      on darwin/arm64 and run 64 or 96 binaries at a time, the old and new files alternating in
+      rounds of 500: the old one missed 9 times in 6000 and the new one 0 times in 6000, every
+      new report naming the read in `get` and the write in `put`. Not run on linux.
       Not run at this commit: the tests with cgo, and `cargo test`; no Rust file and no cgo file
       changed since `dcbc28b`. Not measured: time. The corpus runs took 17 to 100 s of wall
       time each at loads that differed between runs.
@@ -1340,8 +1359,9 @@ reports them.
     are all known is read from their summaries in `callOfKnown` instead.
   - A channel is "may not be all" as soon as it is handed to any call, also one whose body is
     in sight and sends nothing.
-  - `TestWitnesses/lk_wit_maplookup` is not convicted by the race detector on every run (3
-    misses in about 200 runs under load).
+  - `TestWitnesses/lk_wit_maplookup` was not convicted by the race detector on every run (3
+    misses in about 200 runs under load). Its `main` was rewritten on 2026-12-19 and missed 0
+    times in 6000 runs where the old one missed 9 (section 5, the `b5f6c76` test entry).
 - Found on 2026-11-11 after the merge and not fixed:
   - A read of an argument after it is published, inside a helper. Written out, any use after
     the publish is SAFE003. A helper's summary says what it keeps, not in which order it does
