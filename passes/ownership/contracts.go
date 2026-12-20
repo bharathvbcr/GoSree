@@ -415,16 +415,19 @@ type structFieldKey struct {
 // of the address the store was made through (for a store to a field, the pointer to the struct):
 // the allocations it is, when the address itself says so (addressedAllocs).
 type indexedValue struct {
-	fn      *ssa.Function
-	v       ssa.Value
+	fn   *ssa.Function
+	v    ssa.Value
+	addr ssa.Value
+}
+
+type allocsCacheEntry struct {
 	at      []*ssa.Alloc
 	atKnown bool
 }
 
 // storedAt is the value v, stored in fn through the address addr.
 func storedAt(fn *ssa.Function, v, addr ssa.Value) indexedValue {
-	allocs, ok := addressedAllocs(addr, map[ssa.Value]bool{})
-	return indexedValue{fn: fn, v: v, at: allocs, atKnown: ok}
+	return indexedValue{fn: fn, v: v, addr: addr}
 }
 
 // addressedAllocs gives the allocations an address is, where the value itself says so: an
@@ -460,10 +463,36 @@ func addressedAllocs(v ssa.Value, seen map[ssa.Value]bool) (allocs []*ssa.Alloc,
 	return nil, false
 }
 
+// allocsOf resolves and caches addressedAllocs(addr) on contractIndex.
+func (ci *contractIndex) allocsOf(addr ssa.Value) allocsCacheEntry {
+	if ci != nil && ci.allocsCache != nil {
+		if e, ok := ci.allocsCache[addr]; ok {
+			return e
+		}
+	}
+	if ci != nil {
+		if ci.allocsSeen == nil {
+			ci.allocsSeen = map[ssa.Value]bool{}
+		} else {
+			clear(ci.allocsSeen)
+		}
+		allocs, ok := addressedAllocs(addr, ci.allocsSeen)
+		e := allocsCacheEntry{at: allocs, atKnown: ok}
+		if ci.allocsCache == nil {
+			ci.allocsCache = map[ssa.Value]allocsCacheEntry{}
+		}
+		ci.allocsCache[addr] = e
+		return e
+	}
+	allocs, ok := addressedAllocs(addr, map[ssa.Value]bool{})
+	return allocsCacheEntry{at: allocs, atKnown: ok}
+}
+
 // otherMemory reports whether the store is known to be made to memory other than the allocation
 // base. Two allocations are never the same memory, whatever their type.
-func (iv indexedValue) otherMemory(base *ssa.Alloc) bool {
-	return iv.atKnown && !slices.Contains(iv.at, base)
+func (ci *contractIndex) otherMemory(iv indexedValue, base *ssa.Alloc) bool {
+	e := ci.allocsOf(iv.addr)
+	return e.atKnown && !slices.Contains(e.at, base)
 }
 
 func derefStructTypeKey(ptrType types.Type) (string, bool) {
@@ -511,6 +540,8 @@ type contractIndex struct {
 	// variable, field or element it writes (*p = f): the stores that may be to a function
 	// variable whose address has gone where it is not read (writtenThroughPointer).
 	funcPointerStores []indexedValue
+	allocsCache       map[ssa.Value]allocsCacheEntry
+	allocsSeen        map[ssa.Value]bool
 	callForwards      map[*ssa.Function][]callForwardRule
 	retForwards       map[*ssa.Function][]retForwardRule
 	directPublish     map[*ssa.Function][]pubArgSpec
@@ -1648,7 +1679,20 @@ func (st *question) evalValueAsCallable(caller *ssa.Function, fnVal ssa.Value, c
 		return resolvedCallContract{}, false
 	}
 	var cands []candOutcome
+	seenFn := map[*ssa.Function]bool{}
+	seenLeaf := map[leafValue]bool{}
 	for _, lf := range leaves {
+		if fn, ok := lf.v.(*ssa.Function); ok {
+			if seenFn[fn] {
+				continue
+			}
+			seenFn[fn] = true
+		} else {
+			if seenLeaf[lf] {
+				continue
+			}
+			seenLeaf[lf] = true
+		}
 		switch x := lf.v.(type) {
 		case *ssa.Function:
 			cands = append(cands, st.evalFunctionOutcome(caller, x, callArgs, false, depth))
