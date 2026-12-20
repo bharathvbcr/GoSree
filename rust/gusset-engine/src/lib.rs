@@ -6,6 +6,14 @@
 //! the intentional panic self-test opcode (`OPCODE_SELF_TEST_PANIC`) so Go can
 //! prove the `catch_unwind` panic firewall against this archive.
 
+// Gusset R2: Enforce panic = "unwind" at compile time inside the umbrella crate.
+// Cargo omits profile-level panic overrides (e.g. CARGO_PROFILE_RELEASE_PANIC=abort)
+// from CARGO_CFG_PANIC in build.rs, and GoSree may pin an older Gusset commit.
+#[cfg(not(panic = "unwind"))]
+compile_error!(
+    "gosree-gusset-engine requires panic = 'unwind'; building without stack unwinding disables the Gusset panic firewall (R2)."
+);
+
 use std::sync::OnceLock;
 
 use gusset_core::{register_engine, set_engine_handler, Counting, JobContext};
@@ -26,8 +34,8 @@ static INIT_STATUS: OnceLock<i32> = OnceLock::new();
 /// (opcode 0) and registers `OPCODE_SELF_TEST_PANIC`.
 ///
 /// Idempotent: safe if invoked more than once in the same process.
-/// Returns `0` when all opcodes registered cleanly, or the count of failed
-/// registrations otherwise.
+/// Returns `0` when all opcodes registered cleanly, the positive count of
+/// failed registrations otherwise, or `-1` if initialization panicked.
 ///
 /// # Safety
 ///
@@ -35,6 +43,14 @@ static INIT_STATUS: OnceLock<i32> = OnceLock::new();
 /// `gusset.Open` submission.
 #[no_mangle]
 pub unsafe extern "C" fn gosree_gusset_init() -> i32 {
+    catch_init_panic(init_engines)
+}
+
+fn catch_init_panic<F: FnOnce() -> i32>(f: F) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(-1)
+}
+
+fn init_engines() -> i32 {
     *INIT_STATUS.get_or_init(|| {
         set_engine_handler(
             |ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
@@ -74,6 +90,9 @@ mod tests {
         let raw = Arc::as_ptr(handle) as *mut Handle;
         let (mut buf_id, mut out_ptr, mut out_len) = (0u64, std::ptr::null_mut(), 0usize);
         let mut st = FfiStatus::ok();
+        // SAFETY: `raw` comes from a live `Arc<Handle>` borrowed for this call, and
+        // `gusset_take` only reads it as `&Handle`. `buf_id`, `out_ptr`, `out_len` and
+        // `st` are locals, so every out-pointer is valid and writable (its `# Safety`).
         let rc = unsafe {
             gusset_take(
                 raw,
@@ -87,19 +106,44 @@ mod tests {
         let msg = if st.msg.is_null() {
             String::new()
         } else {
+            // SAFETY: `st.msg` is non-null here and was set by `gusset_take` to a
+            // Rust-allocated message of `st.msg_len` bytes, live until
+            // `gusset_status_free` below.
             String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(st.msg, st.msg_len) })
                 .into_owned()
         };
+        // SAFETY: `st` is a valid local `FfiStatus`, freed exactly once.
         unsafe { gusset_status_free(&mut st) };
         (rc, msg)
     }
 
     #[test]
     fn init_is_idempotent_and_succeeds() {
+        // SAFETY: `gosree_gusset_init` takes no pointers and initializes process-global
+        // handlers via `OnceLock`, so calling it directly in a unit test is sound.
         let rc1 = unsafe { gosree_gusset_init() };
+        // SAFETY: `gosree_gusset_init` is idempotent and returns the cached `OnceLock` status.
         let rc2 = unsafe { gosree_gusset_init() };
         assert_eq!(rc1, 0);
         assert_eq!(rc2, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "attempt to add with overflow")]
+    fn integer_overflow_panics_in_release_profile() {
+        let max = std::hint::black_box(u64::MAX);
+        let one = std::hint::black_box(1u64);
+        let _ = std::hint::black_box(max + one);
+    }
+
+    #[test]
+    fn catch_init_panic_returns_minus_one_on_panic() {
+        assert_eq!(catch_init_panic(|| 0), 0);
+        assert_eq!(catch_init_panic(|| 2), 2);
+        assert_eq!(
+            catch_init_panic(|| -> i32 { panic!("simulated gosree_gusset_init panic") }),
+            -1
+        );
     }
 
     #[test]
@@ -110,7 +154,11 @@ mod tests {
     }
 
     #[test]
+    // gusset's Handle::open sizes the completion pipe with fcntl(F_GETPIPE_SZ) on Linux
+    // (pool/sys.rs), which Miri does not emulate. `cargo test` still runs it.
+    #[cfg_attr(miri, ignore)]
     fn timeout_is_classified_by_runtime_and_engine_errors_stay_ffi_err() {
+        // SAFETY: `gosree_gusset_init` takes no pointers and is idempotent (`OnceLock`).
         assert_eq!(unsafe { gosree_gusset_init() }, 0);
 
         const SPOOF_OPCODE: u32 = 0x7fff_0002;
