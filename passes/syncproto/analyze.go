@@ -427,12 +427,12 @@ const (
 )
 
 type chanOp struct {
-	key    objKey
-	kind   chanOpKind
-	gorID  int // 0 = parent, 1..N = child goroutine index
-	pos    token.Pos
-	ins    ssa.Instruction // instruction in goroutine's entry func (or parent)
-	desc   string
+	key   objKey
+	kind  chanOpKind
+	gorID int // 0 = parent, 1..N = child goroutine index
+	pos   token.Pos
+	ins   ssa.Instruction // instruction in goroutine's entry func (or parent)
+	desc  string
 }
 
 type syncWriteOp struct {
