@@ -14,7 +14,7 @@ func suppressedHandler() {
 	http.HandleFunc("/s", func(_ http.ResponseWriter, r *http.Request) { hits[r.URL.Path]++ })
 }
 
-// One on a write covers that write only, and does not count as a suppressed transfer.
+// One on a write covers that write only; muting it still counts the registration as a suppressed transfer.
 func writeLineHatch() {
 	var a, b int
 	http.HandleFunc("/w", func(http.ResponseWriter, *http.Request) {

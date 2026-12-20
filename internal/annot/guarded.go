@@ -156,9 +156,37 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 	}
 }
 
-// applyHolds records `//gosree:holds mu` on a function: mu resolves to a field of the receiver's struct
-// first, then to a package variable. The ownership pass checks that every call site holds it.
-func applyHolds(pass *analysis.Pass, ix *Index, target ast.Node, args string, malformed func(string, ...any)) {
+// applyHolds records `//gosree:holds mu` on a function or interface method: for a function, mu
+// resolves to a field of the receiver's struct first, then to a package variable. For an interface
+// method, mu is recorded as a required mutex name (validated if it names a package variable). The
+// ownership pass checks that every call site holds it.
+func applyHolds(pass *analysis.Pass, ix *Index, target ast.Node, args string, ifaceOf map[*ast.Field]*ast.InterfaceType, malformed func(string, ...any)) {
+	if f, ok := target.(*ast.Field); ok && ifaceOf[f] != nil {
+		if _, isFunc := f.Type.(*ast.FuncType); isFunc && len(f.Names) == 1 {
+			if !isIdent(args) {
+				malformed("//gosree:holds needs one mutex name")
+				return
+			}
+			fn, ok := pass.TypesInfo.Defs[f.Names[0]].(*types.Func)
+			if !ok {
+				return
+			}
+			if v, ok := pass.Pkg.Scope().Lookup(args).(*types.Var); ok {
+				if why := notValueMutex(v.Type()); why != "" {
+					malformed("//gosree:holds names %s, which %s", args, why)
+					return
+				}
+			}
+			for _, held := range ix.IfaceHolds[fn] {
+				if held == args {
+					malformed("//gosree:holds %s repeats an earlier //gosree:holds on %s", args, fn.Name())
+					return
+				}
+			}
+			ix.IfaceHolds[fn] = append(ix.IfaceHolds[fn], args)
+			return
+		}
+	}
 	fd, ok := target.(*ast.FuncDecl)
 	if !ok {
 		malformed("//gosree:holds must be in a function's doc comment")
