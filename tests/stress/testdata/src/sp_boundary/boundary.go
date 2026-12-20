@@ -151,11 +151,11 @@ type countHandler struct {
 
 func (h *countHandler) Handle(ctx context.Context, r slog.Record) error {
 	h.n++ // HIT(SAFE008): slog.Logger calls Handler.Handle from every goroutine that logs; the receiver field is written without a lock
-	return h.Handler.Handle(ctx, r)
+	return h.Handler.Handle(ctx, r) // FP(SAFE008): base is any slog.Handler; slog documents that a Handler may be called concurrently, so delegating to it is not a write, but with no slog.Handler override the interface call is assumed to write its receiver
 }
 
 func slogHandler(base slog.Handler) *slog.Logger {
-	return slog.New(&countHandler{Handler: base})
+	return slog.New(&countHandler{Handler: base}) // HIT(SAFE002): the unverified slog.Handler parameter base is registered as a handler; slog.Handler is an interface, so it has no shareable override (same policy as sp_launder's embedded context.Context)
 }
 
 // os/exec: a Stdout that is not an *os.File is filled by a goroutine Start creates (os/exec docs:
