@@ -113,15 +113,19 @@ pub const PHASE1_WORK_FLOOR: u64 = 1 << 20;
 pub const FUNC_RETURNS_ERROR: u8 = 1 << 0;
 pub const FUNC_RETURNS_CONCRETE_ERR_PTR: u8 = 1 << 1;
 pub const FUNC_EXTERNAL_MAY_NIL: u8 = 1 << 2;
+pub const FUNC_FLAGS_MASK: u8 =
+    FUNC_RETURNS_ERROR | FUNC_RETURNS_CONCRETE_ERR_PTR | FUNC_EXTERNAL_MAY_NIL;
 
 // Slot flags.
 pub const SLOT_IS_ERROR: u8 = 1 << 0;
 pub const SLOT_INIT_MAY_NIL_PARAM: u8 = 1 << 1;
 pub const SLOT_INIT_WRITABLE: u8 = 1 << 2;
+pub const SLOT_FLAGS_MASK: u8 = SLOT_IS_ERROR | SLOT_INIT_MAY_NIL_PARAM | SLOT_INIT_WRITABLE;
 
 // Tuple flags.
 pub const TUPLE_ERR_BLANKED: u8 = 1 << 0;
 pub const TUPLE_IO_READ: u8 = 1 << 1;
+pub const TUPLE_FLAGS_MASK: u8 = TUPLE_ERR_BLANKED | TUPLE_IO_READ;
 
 // Terminator kinds.
 pub const TERM_JUMP: u8 = 0;
@@ -138,6 +142,7 @@ pub const COND_GT_ZERO: u8 = 3;
 // Return flags.
 pub const RET_LITERAL_NIL_ERR: u8 = 1 << 0;
 pub const RET_CONCRETE_LITERAL_NIL: u8 = 1 << 1;
+pub const RET_FLAGS_MASK: u8 = RET_LITERAL_NIL_ERR | RET_CONCRETE_LITERAL_NIL;
 
 // Operation kinds.
 pub const OP_UNHANDLED_ERR: u8 = 1;
@@ -540,6 +545,9 @@ pub fn decode_package_bounded(
     let mut funcs = Vec::with_capacity(num_funcs);
     for _ in 0..num_funcs {
         let flags = cur.read_u8()?;
+        if flags & !FUNC_FLAGS_MASK != 0 {
+            return Err(SolveError::InvalidEnum("func_flags", flags));
+        }
         let num_slots_u32 = cur.read_u32()?;
         let num_slots = num_slots_u32 as usize;
         if num_slots > MAX_SLOTS {
@@ -562,7 +570,13 @@ pub fn decode_package_bounded(
         budget.charge(num_slots as u64, 1)?;
         budget.charge(num_tuples as u64, DECODED_TUPLE_BYTES)?;
 
-        let slot_flags = cur.read_exact(num_slots)?.to_vec();
+        let raw_slot_flags = cur.read_exact(num_slots)?;
+        for &sf in raw_slot_flags {
+            if sf & !SLOT_FLAGS_MASK != 0 {
+                return Err(SolveError::InvalidEnum("slot_flags", sf));
+            }
+        }
+        let slot_flags = raw_slot_flags.to_vec();
 
         cur.need(num_tuples, TUPLE_WIRE_BYTES)?;
         let mut tuples = Vec::with_capacity(num_tuples);
@@ -571,6 +585,9 @@ pub fn decode_package_bounded(
             check_slot(err_slot, num_slots_u32, true)?;
             let call_site_id = cur.read_u32()?;
             let tflags = cur.read_u8()?;
+            if tflags & !TUPLE_FLAGS_MASK != 0 {
+                return Err(SolveError::InvalidEnum("tuple_flags", tflags));
+            }
             tuples.push(TupleMeta {
                 err_slot,
                 call_site_id,
@@ -613,6 +630,9 @@ pub fn decode_package_bounded(
                     let ret_slot = cur.read_u32()?;
                     check_slot(ret_slot, num_slots_u32, true)?;
                     let rflags = cur.read_u8()?;
+                    if rflags & !RET_FLAGS_MASK != 0 {
+                        return Err(SolveError::InvalidEnum("ret_flags", rflags));
+                    }
                     Terminator::Return {
                         site_id,
                         ret_slot,
@@ -2440,11 +2460,29 @@ mod tests {
 
     #[test]
     fn rejects_malformed_frames() {
-        assert_eq!(solve_frame(b"", || true), Err(SolveError::Truncated));
-        assert_eq!(
-            solve_frame(b"NOPE\x00\x00\x00\x00", || true),
-            Err(SolveError::BadMagic)
-        );
+        for short in [&b""[..], &b"G"[..], &b"GS"[..], &b"GSE"[..], &b"BAD"[..]] {
+            assert_eq!(solve_frame(short, || true), Err(SolveError::Truncated));
+        }
+        for bad_magic in [
+            &b"BAD!"[..],
+            &b"BAD!1"[..],
+            &b"BAD!12"[..],
+            &b"BAD!123"[..],
+            &b"NOPE\x00\x00\x00\x00"[..],
+        ] {
+            assert_eq!(solve_frame(bad_magic, || true), Err(SolveError::BadMagic));
+        }
+        for short_valid_magic in [
+            &b"GSE1"[..],
+            &b"GSE1\x01"[..],
+            &b"GSE1\x01\x02"[..],
+            &b"GSE1\x01\x02\x03"[..],
+        ] {
+            assert_eq!(
+                solve_frame(short_valid_magic, || true),
+                Err(SolveError::Truncated)
+            );
+        }
         assert_eq!(
             solve_frame(b"GSE1\x00\x00\x00\x00extra", || true),
             Err(SolveError::TrailingBytes(5))
@@ -2456,6 +2494,66 @@ mod tests {
             solve_frame(&huge, || true),
             Err(SolveError::LimitExceeded("num_funcs"))
         );
+    }
+
+    #[test]
+    fn rejects_unknown_flag_bits_and_accepts_valid_combinations() {
+        let base_func = FuncIR {
+            flags: FUNC_FLAGS_MASK,
+            slot_flags: vec![SLOT_FLAGS_MASK],
+            tuples: vec![TupleMeta {
+                err_slot: 0,
+                call_site_id: 1,
+                flags: TUPLE_FLAGS_MASK,
+            }],
+            blocks: vec![BlockIR {
+                phis: vec![],
+                ops: vec![],
+                term: Terminator::Return {
+                    site_id: 2,
+                    ret_slot: 0,
+                    flags: RET_FLAGS_MASK,
+                },
+            }],
+        };
+        let valid_frame = encode_package(std::slice::from_ref(&base_func));
+        assert!(decode_package(&valid_frame).is_ok());
+
+        for bad in [1u8 << 3, 1u8 << 7, 0xff] {
+            let mut f = base_func.clone();
+            f.flags = bad;
+            let err = decode_package(&encode_package(&[f])).unwrap_err();
+            assert_eq!(err, SolveError::InvalidEnum("func_flags", bad));
+            assert_eq!(err.to_string(), format!("invalid func_flags tag: {bad}"));
+        }
+
+        for bad in [1u8 << 3, 1u8 << 7, 0xff] {
+            let mut f = base_func.clone();
+            f.slot_flags = vec![bad];
+            let err = decode_package(&encode_package(&[f])).unwrap_err();
+            assert_eq!(err, SolveError::InvalidEnum("slot_flags", bad));
+            assert_eq!(err.to_string(), format!("invalid slot_flags tag: {bad}"));
+        }
+
+        for bad in [1u8 << 2, 1u8 << 7, 0xff] {
+            let mut f = base_func.clone();
+            f.tuples[0].flags = bad;
+            let err = decode_package(&encode_package(&[f])).unwrap_err();
+            assert_eq!(err, SolveError::InvalidEnum("tuple_flags", bad));
+            assert_eq!(err.to_string(), format!("invalid tuple_flags tag: {bad}"));
+        }
+
+        for bad in [1u8 << 2, 1u8 << 7, 0xff] {
+            let mut f = base_func.clone();
+            f.blocks[0].term = Terminator::Return {
+                site_id: 2,
+                ret_slot: 0,
+                flags: bad,
+            };
+            let err = decode_package(&encode_package(&[f])).unwrap_err();
+            assert_eq!(err, SolveError::InvalidEnum("ret_flags", bad));
+            assert_eq!(err.to_string(), format!("invalid ret_flags tag: {bad}"));
+        }
     }
 
     #[test]
