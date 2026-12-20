@@ -307,7 +307,6 @@ var walkBounds = map[string]string{
 	"sharedLoadRoot: for range 16":         "only the search for a reason not to check the write stops (a shareable type, a guarded field); the write is then checked like any other, so past 16 steps the check reports more, never less",
 	"sharedRootSeen: rootWalkBudget":       "the walk reports where it stopped (SAFE008-incomplete or SAFE005-incomplete, by the check that asked)",
 	"checkHandlerWrites: handlerStepLimit": "the handler is reported as not fully examined (SAFE008-incomplete)",
-	"root: globalWalkBudget":               "the walk reports where it stopped (SAFE006-incomplete) and the write is not attributed either way",
 	"GobDecode: for range 4":               "not a walk: a function fact holds four lists of bits and each is decoded",
 }
 

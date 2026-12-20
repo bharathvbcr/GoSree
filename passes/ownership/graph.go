@@ -12,6 +12,7 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // The alias analysis is per-function Steensgaard unification: every pointer-bearing SSA value has a
@@ -200,7 +201,7 @@ func (g *graph) idxOf(ins ssa.Instruction) int {
 			return i
 		}
 	}
-	return indexIn(ins)
+	return ssautil.IndexIn(ins)
 }
 
 func (g *graph) dominates(a, b ssa.Instruction) bool {
@@ -1066,7 +1067,7 @@ func cellOfFreeVar(fv *ssa.FreeVar) *ssa.Alloc {
 		}
 		idx := slices.Index(fn.FreeVars, fv)
 		var bound ssa.Value
-		forEachInstr(fn.Parent(), func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn.Parent(), func(ins ssa.Instruction) {
 			if mc, ok := ins.(*ssa.MakeClosure); ok && mc.Fn == ssa.Value(fn) && idx >= 0 && idx < len(mc.Bindings) {
 				bound = mc.Bindings[idx]
 			}
