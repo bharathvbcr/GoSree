@@ -834,7 +834,7 @@ func (st *state) summaryRead(fn *ssa.Function) *summary {
 	if !ok {
 		return nil
 	}
-	if st.sumFor != nil && st.sumFor != fn {
+	if st.sumFor != nil {
 		if idx, hasIdx := st.sumFnIdx[st.sumFor]; hasIdx {
 			if st.sumReaders == nil {
 				st.sumReaders = map[*ssa.Function]*readerList{}

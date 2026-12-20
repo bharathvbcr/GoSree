@@ -361,8 +361,20 @@ func (st *state) slotOf(v ssa.Value) (slot, bool) {
 }
 
 // slotsOf returns every guarded memory slot that v may derive from, tracing through derivations,
-// loads, ssa.Phi merges, ssa.Call results (via FuncFact/summary Links), and local alloc stores.
+// loads, ssa.Phi merges, ssa.Call results (via multi-depth alias-graph pointee chains over
+// st.graphOf(fn)), and local container/alloc stores.
 func (st *state) slotsOf(v ssa.Value) []slot {
+	if v == nil {
+		return nil
+	}
+	var g *graph
+	var origNode *node
+	if st.summariesDone {
+		if fn := v.Parent(); fn != nil && !st.buildingGraph[fn] {
+			g = st.graphOf(fn)
+			origNode = g.val(v)
+		}
+	}
 	var out []slot
 	seen := map[ssa.Value]bool{}
 	seenSlot := map[slot]bool{}
@@ -373,11 +385,23 @@ func (st *state) slotsOf(v ssa.Value) []slot {
 		}
 	}
 	var walk func(cur ssa.Value)
-	callResult := func(call *ssa.Call, resIdx int) {
+	callResult := func(call *ssa.Call, resIdx int, resVal ssa.Value) {
 		cc := call.Common()
 		if b, ok := cc.Value.(*ssa.Builtin); ok {
-			if (b.Name() == "append" || b.Name() == "ssa:wrapnilchk") && len(cc.Args) > 0 {
-				walk(cc.Args[0])
+			switch b.Name() {
+			case "ssa:wrapnilchk":
+				if len(cc.Args) > 0 {
+					walk(cc.Args[0])
+				}
+			case "append":
+				if len(cc.Args) > 0 {
+					walk(cc.Args[0])
+				}
+				if g != nil && origNode != nil && g.inPointsTo(nodeAtDepth(g.val(resVal), 1), origNode) {
+					for _, arg := range cc.Args[1:] {
+						walk(arg)
+					}
+				}
 			}
 			return
 		}
@@ -390,8 +414,19 @@ func (st *state) slotsOf(v ssa.Value) []slot {
 			return
 		}
 		nArgs := len(cc.Args)
+		var resNode *node
+		if g != nil && origNode != nil {
+			resNode = g.val(resVal)
+		}
 		for _, l := range sum.links {
-			if l.B == nArgs+resIdx && l.DepthB == 0 && l.A < nArgs {
+			if l.B != nArgs+resIdx || l.A >= nArgs {
+				continue
+			}
+			if resNode != nil {
+				if g.inPointsTo(nodeAtDepth(resNode, l.DepthB), origNode) {
+					walk(cc.Args[l.A])
+				}
+			} else if l.DepthB == 0 {
 				walk(cc.Args[l.A])
 			}
 		}
@@ -418,7 +453,7 @@ func (st *state) slotsOf(v ssa.Value) []slot {
 			walk(x.X)
 		case *ssa.Extract:
 			if call, ok := x.Tuple.(*ssa.Call); ok {
-				callResult(call, x.Index)
+				callResult(call, x.Index, x)
 				return
 			}
 			walk(x.Tuple)
@@ -444,7 +479,42 @@ func (st *state) slotsOf(v ssa.Value) []slot {
 			}
 		case *ssa.Call:
 			if x.Call.Signature().Results().Len() == 1 {
-				callResult(x, 0)
+				callResult(x, 0, x)
+			}
+		case *ssa.MakeMap:
+			if g != nil && origNode != nil && g.inPointsTo(nodeAtDepth(g.val(x), 1), origNode) && x.Referrers() != nil {
+				for _, ref := range *x.Referrers() {
+					if mu, ok := ref.(*ssa.MapUpdate); ok && mu.Map == x {
+						walk(mu.Value)
+					}
+				}
+			}
+		case *ssa.Alloc:
+			if _, isLocalGuard := st.localGuards[x]; !isLocalGuard && g != nil && origNode != nil && g.inPointsTo(nodeAtDepth(g.val(x), 1), origNode) && x.Referrers() != nil {
+				for _, ref := range *x.Referrers() {
+					switch r := ref.(type) {
+					case *ssa.Store:
+						if r.Addr == x {
+							walk(r.Val)
+						}
+					case *ssa.FieldAddr:
+						if r.Referrers() != nil {
+							for _, r2 := range *r.Referrers() {
+								if store, ok := r2.(*ssa.Store); ok && store.Addr == r {
+									walk(store.Val)
+								}
+							}
+						}
+					case *ssa.IndexAddr:
+						if r.Referrers() != nil {
+							for _, r2 := range *r.Referrers() {
+								if store, ok := r2.(*ssa.Store); ok && store.Addr == r {
+									walk(store.Val)
+								}
+							}
+						}
+					}
+				}
 			}
 		case *ssa.UnOp:
 			if x.Op != token.MUL {
@@ -456,6 +526,28 @@ func (st *state) slotsOf(v ssa.Value) []slot {
 						if store, ok := ref.(*ssa.Store); ok && store.Addr == a {
 							walk(store.Val)
 						}
+					}
+				}
+			} else if fa, ok := x.X.(*ssa.FieldAddr); ok {
+				if a, ok := fa.X.(*ssa.Alloc); ok && a.Referrers() != nil {
+					if _, isLocalGuard := st.localGuards[a]; !isLocalGuard {
+						for _, ref := range *a.Referrers() {
+							switch r := ref.(type) {
+							case *ssa.Store:
+								if r.Addr == a {
+									walk(r.Val)
+								}
+							case *ssa.FieldAddr:
+								if r.Field == fa.Field && r.Referrers() != nil {
+									for _, r2 := range *r.Referrers() {
+										if store, ok := r2.(*ssa.Store); ok && store.Addr == r {
+											walk(store.Val)
+										}
+									}
+								}
+							}
+						}
+						return
 					}
 				}
 			}

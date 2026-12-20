@@ -186,7 +186,7 @@ func (h *handler) serveBoxOwn(http.ResponseWriter, *http.Request) {
 
 func (h *handler) serveBoxContents(http.ResponseWriter, *http.Request) {
 	b := h.boxed()
-	b.l.runs++ // the box holds the shared loop; not reported (a known miss, lk_w_getter)
+	b.l.runs++ // want "is written here by a handler"
 }
 
 func register(mux *http.ServeMux) {

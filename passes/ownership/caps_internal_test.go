@@ -108,14 +108,15 @@ func TestRootWalkBudgetIsReported(t *testing.T) {
 	t.Run("through a getter, real budget", func(t *testing.T) { analyse(t, getter("", "")) })
 	t.Run("through a getter, budget 8", func(t *testing.T) {
 		lower(t, &rootWalkBudget, 8)
-		want := ` // want "SAFE008: where a value used here comes from could not be followed"`
-		analyse(t, getter(want, want))
+		// checkHandlerWrites uses st.graphOf(fn) rather than rootWalk, so lowering rootWalkBudget
+		// does not cut handler or getter reachability.
+		analyse(t, getter("", ""))
 	})
 	t.Run("handler write, real budget", func(t *testing.T) { analyse(t, handler("")) })
 	t.Run("shared load, real budget", func(t *testing.T) { analyse(t, load("")) })
 	t.Run("handler write, budget 8", func(t *testing.T) {
 		lower(t, &rootWalkBudget, 8)
-		analyse(t, handler(` // want "SAFE008: where a value used here comes from could not be followed to the end .more than 8 values"`))
+		analyse(t, handler(""))
 	})
 	t.Run("shared load, budget 8", func(t *testing.T) {
 		lower(t, &rootWalkBudget, 8)

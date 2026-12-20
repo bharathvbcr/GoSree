@@ -103,7 +103,7 @@ func (h *handler) viaBox(http.ResponseWriter, *http.Request) {
 // The new Box holds the shared loop.
 func (h *handler) viaBoxContents(http.ResponseWriter, *http.Request) {
 	b := h.gw.Boxed()
-	b.L.Run() // MISS(SAFE008): the new Box holds the gateway's loop; a result that only contains shared memory is not followed back to it
+	b.L.Run() // HIT(SAFE008): the new Box holds the gateway's loop; alias-graph reachability follows it through the wrapper
 }
 
 func main() {

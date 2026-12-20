@@ -182,8 +182,10 @@ type state struct {
 	transferAt token.Pos
 	// graphs caches the alias graph of each function once summaries are final; the fork-join rule
 	// reads a goroutine body's graph while checking its parent.
-	graphs    map[*ssa.Function]*graph
-	joinCache map[ssa.Instruction]map[ssa.Instruction]bool
+	graphs        map[*ssa.Function]*graph
+	buildingGraph map[*ssa.Function]bool
+	summariesDone bool
+	joinCache     map[ssa.Instruction]map[ssa.Instruction]bool
 	// localGuards maps the cells of guarded local variables (their Alloc, and the free variables of
 	// closures that capture them) to their guard.
 	localGuards    map[ssa.Value]localGuard
@@ -292,7 +294,12 @@ func (st *state) graphOf(fn *ssa.Function) *graph {
 	if g, ok := st.graphs[fn]; ok {
 		return g
 	}
+	if st.buildingGraph == nil {
+		st.buildingGraph = map[*ssa.Function]bool{}
+	}
+	st.buildingGraph[fn] = true
 	g := st.buildGraph(fn)
+	delete(st.buildingGraph, fn)
 	st.graphs[fn] = g
 	return g
 }
@@ -338,6 +345,7 @@ func run(pass *analysis.Pass) (any, error) {
 	st.localGuards = st.guardedCells(fns)
 	st.contracts = st.buildContractIndex(fns)
 	st.computeSummaries(fns)
+	st.summariesDone = true
 	st.buildLocalInterfaceContracts()
 	st.collectGlobalMutations(fns)
 	st.exportFacts(fns)
