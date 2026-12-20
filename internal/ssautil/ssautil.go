@@ -1,0 +1,255 @@
+// Package ssautil provides shared SSA traversal and root-resolution helpers
+// used across GoSree analysis passes.
+package ssautil
+
+import (
+	"go/token"
+
+	"golang.org/x/tools/go/ssa"
+)
+
+// DefaultGlobalWalkBudget is the default maximum number of SSA values that
+// GlobalRoot may visit in a single walk before stopping and reporting cut=true.
+const DefaultGlobalWalkBudget = 4096
+
+// ForEachInstr invokes f for every instruction in fn in basic-block order.
+// If fn is nil, ForEachInstr is a no-op.
+func ForEachInstr(fn *ssa.Function, f func(ssa.Instruction)) {
+	if fn == nil {
+		return
+	}
+	for _, b := range fn.Blocks {
+		for _, ins := range b.Instrs {
+			f(ins)
+		}
+	}
+}
+
+// IndexIn returns the index of ins within its enclosing basic block, or -1 if
+// ins is nil, has no enclosing block, or is not present in its block.
+func IndexIn(ins ssa.Instruction) int {
+	if ins == nil || ins.Block() == nil {
+		return -1
+	}
+	for i, x := range ins.Block().Instrs {
+		if x == ins {
+			return i
+		}
+	}
+	return -1
+}
+
+// GlobalRoot follows field, index, map lookup, tuple extract, slice, conversion,
+// interface, phi, local cell store, and getter call steps back to a package variable.
+// If budget <= 0, DefaultGlobalWalkBudget is used.
+//
+// It returns the resolved global, whether a global was found, and whether the
+// walk exhausted its value budget before finishing.
+func GlobalRoot(v ssa.Value, budget int) (global *ssa.Global, found bool, cut bool) {
+	if budget <= 0 {
+		budget = DefaultGlobalWalkBudget
+	}
+	w := globalWalk{
+		seen:   map[ssa.Value]bool{},
+		budget: budget,
+	}
+	g, ok := w.root(v)
+	return g, ok, w.cut
+}
+
+type globalWalk struct {
+	seen   map[ssa.Value]bool
+	budget int
+	cut    bool
+}
+
+func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
+	seen := w.seen
+	for {
+		if v == nil || seen[v] {
+			return nil, false
+		}
+		if len(seen) >= w.budget {
+			w.cut = true
+			return nil, false
+		}
+		seen[v] = true
+		switch x := v.(type) {
+		case *ssa.Global:
+			return x, true
+		case *ssa.FieldAddr:
+			v = x.X
+		case *ssa.IndexAddr:
+			v = x.X
+		case *ssa.Field:
+			v = x.X
+		case *ssa.Index:
+			v = x.X
+		case *ssa.Lookup:
+			v = x.X
+		case *ssa.Extract:
+			switch t := x.Tuple.(type) {
+			case *ssa.Call:
+				return w.callResult(t, x.Index)
+			case *ssa.Lookup:
+				if x.Index != 0 {
+					return nil, false
+				}
+				v = t.X
+			case *ssa.TypeAssert:
+				if x.Index != 0 {
+					return nil, false
+				}
+				v = t.X
+			default:
+				return nil, false
+			}
+		case *ssa.Slice:
+			v = x.X
+		case *ssa.ChangeType:
+			v = x.X
+		case *ssa.Convert:
+			v = x.X
+		case *ssa.MakeInterface:
+			v = x.X
+		case *ssa.ChangeInterface:
+			v = x.X
+		case *ssa.TypeAssert:
+			v = x.X
+		case *ssa.Phi:
+			for _, e := range x.Edges {
+				if g, ok := w.root(e); ok {
+					return g, true
+				}
+			}
+			return nil, false
+		case *ssa.UnOp:
+			if x.Op != token.MUL {
+				return nil, false
+			}
+			var alloc *ssa.Alloc
+			if a, ok := x.X.(*ssa.Alloc); ok {
+				alloc = a
+			} else if fa, ok := x.X.(*ssa.FieldAddr); ok {
+				alloc, _ = fa.X.(*ssa.Alloc)
+			}
+			if alloc != nil && alloc.Referrers() != nil {
+				for _, ref := range *alloc.Referrers() {
+					if st, ok := ref.(*ssa.Store); ok && st.Addr == alloc {
+						if g, ok := w.root(st.Val); ok {
+							return g, true
+						}
+					}
+					if fa, ok := ref.(*ssa.FieldAddr); ok && fa.Referrers() != nil {
+						for _, r2 := range *fa.Referrers() {
+							if st, ok := r2.(*ssa.Store); ok && st.Addr == fa {
+								if g, ok := w.root(st.Val); ok {
+									return g, true
+								}
+							}
+						}
+					}
+					if ia, ok := ref.(*ssa.IndexAddr); ok && ia.Referrers() != nil {
+						for _, r2 := range *ia.Referrers() {
+							if st, ok := r2.(*ssa.Store); ok && st.Addr == ia {
+								if g, ok := w.root(st.Val); ok {
+									return g, true
+								}
+							}
+						}
+					}
+				}
+			}
+			v = x.X
+		case *ssa.Call:
+			if x.Call.Signature().Results().Len() != 1 {
+				return nil, false
+			}
+			return w.callResult(x, 0)
+		default:
+			return nil, false
+		}
+	}
+}
+
+func (w *globalWalk) callResult(call *ssa.Call, idx int) (*ssa.Global, bool) {
+	callee := call.Call.StaticCallee()
+	if callee == nil || len(callee.Blocks) == 0 {
+		return nil, false
+	}
+	for _, b := range callee.Blocks {
+		for _, ins := range b.Instrs {
+			ret, ok := ins.(*ssa.Return)
+			if !ok || idx < 0 || idx >= len(ret.Results) {
+				continue
+			}
+			if g, ok := w.root(ret.Results[idx]); ok {
+				return g, true
+			}
+			if pi := ParamRootIndex(ret.Results[idx], callee); pi >= 0 && pi < len(call.Call.Args) {
+				if g, ok := w.root(call.Call.Args[pi]); ok {
+					return g, true
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+// ParamRootIndex returns the index of the parameter of callee that v is, or is
+// memory reached from via projections and conversions, or -1 if none.
+func ParamRootIndex(v ssa.Value, callee *ssa.Function) int {
+	for {
+		for i, p := range callee.Params {
+			if v == p {
+				return i
+			}
+		}
+		switch x := v.(type) {
+		case *ssa.FieldAddr:
+			v = x.X
+		case *ssa.IndexAddr:
+			v = x.X
+		case *ssa.Field:
+			v = x.X
+		case *ssa.Index:
+			v = x.X
+		case *ssa.Lookup:
+			v = x.X
+		case *ssa.Extract:
+			switch t := x.Tuple.(type) {
+			case *ssa.Lookup:
+				if x.Index != 0 {
+					return -1
+				}
+				v = t.X
+			case *ssa.TypeAssert:
+				if x.Index != 0 {
+					return -1
+				}
+				v = t.X
+			default:
+				return -1
+			}
+		case *ssa.Slice:
+			v = x.X
+		case *ssa.ChangeType:
+			v = x.X
+		case *ssa.Convert:
+			v = x.X
+		case *ssa.MakeInterface:
+			v = x.X
+		case *ssa.ChangeInterface:
+			v = x.X
+		case *ssa.TypeAssert:
+			v = x.X
+		case *ssa.UnOp:
+			if x.Op != token.MUL {
+				return -1
+			}
+			v = x.X
+		default:
+			return -1
+		}
+	}
+}
