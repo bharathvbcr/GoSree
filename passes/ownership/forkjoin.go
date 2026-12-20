@@ -128,9 +128,22 @@ func (st *state) computeJoins(g *graph, sp spawnSite) joinSet {
 	// parent. This is wider than any one transfer's region, which only makes the check stricter.
 	var roots []ssa.Value
 	for j, b := range mc.Bindings {
-		if g.val(b) != nil {
-			roots = append(roots, f.FreeVars[j])
+		if g.val(b) == nil || g.closureBindingSkipped(mc, j) {
+			continue
 		}
+		if proj, ok := g.closureBindingProj(mc, j); ok {
+			addedLeaf := false
+			for _, pl := range proj.places {
+				if pl.leafVal != nil && !pl.shareable {
+					roots = append(roots, pl.leafVal)
+					addedLeaf = true
+				}
+			}
+			if addedLeaf {
+				continue
+			}
+		}
+		roots = append(roots, f.FreeVars[j])
 	}
 	for i, a := range sp.args {
 		if i < len(f.Params) && g.val(a) != nil {

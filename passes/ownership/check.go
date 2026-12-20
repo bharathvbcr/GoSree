@@ -132,6 +132,7 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		}
 	}
 	var joins joinSet
+	var skipUse func(ssa.Instruction, ssa.Value) bool
 	joinsReady := false
 	for _, w := range vals {
 		if t.freezesToImm && st.directInitOnlyGlobal(w) {
@@ -144,9 +145,16 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		// Tier 2: location-sensitive BFS with reusable walkgen scratchpad.
 		if !joinsReady {
 			joins = st.joins(g, t)
+			if mc, ok := t.v.(*ssa.MakeClosure); ok && g.closureProj != nil && len(g.closureProj[mc]) > 0 {
+				if disjoint := g.disjointProjectedInstrs(mc); len(disjoint) > 0 {
+					skipUse = func(ins ssa.Instruction, _ ssa.Value) bool {
+						return disjoint[ins]
+					}
+				}
+			}
 			joinsReady = true
 		}
-		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, nil, &st.useScratch)
+		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, nil, &st.useScratch, skipUse)
 		if !ok {
 			continue
 		}

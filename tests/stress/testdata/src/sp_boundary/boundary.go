@@ -51,7 +51,7 @@ func addCleanup() {
 func timerGoroutine() {
 	j := &Job{}
 	t := time.NewTimer(time.Millisecond)
-	go func() { // FP(SAFE002): time.NewTimer returns a new timer nothing else holds; reading t.C in the goroutine is the documented use
+	go func() {
 		<-t.C
 		j.ID = 2
 	}()

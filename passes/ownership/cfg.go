@@ -311,7 +311,7 @@ func (sc *useAfterScratch) markVisited(b *ssa.BasicBlock, synced bool, fallback 
 // if every such use is preceded by synchronisation, the returned use has synced set. A join (see
 // forkjoin.go) hands the moved memory back, so paths stop there like at a redefinition.
 func useAfter(s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins joinSet) (use, bool) {
-	return useAfterForGraph(nil, s, cb, w, joins, nil, nil)
+	return useAfterForGraph(nil, s, cb, w, joins, nil, nil, nil)
 }
 
 // tier1MayHaveUseAfter is the fast location-insensitive Tier 1 filter for checkUseAfter.
@@ -379,7 +379,7 @@ func tier1MayHaveUseAfter(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 	return false
 }
 
-func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins joinSet, reach *transferReach, sc *useAfterScratch) (use, bool) {
+func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins joinSet, reach *transferReach, sc *useAfterScratch, skipUse func(ssa.Instruction, ssa.Value) bool) (use, bool) {
 	def, _ := w.(ssa.Instruction)
 	fn := s.Parent()
 	startBlock := s.Block()
@@ -439,6 +439,9 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 			}
 			if _, isPhi := ins.(*ssa.Phi); !isPhi {
 				if _, dbg := ins.(*ssa.DebugRef); !dbg && !joins.skipInstrs[ins] && (joins.afterBarrier == nil || joins.afterBarrier(ins)) && usesValueWithBuf(ins, w, sc.opBuf) {
+					if skipUse != nil && skipUse(ins, w) {
+						continue
+					}
 					u := use{at: ins, pos: posOfWithGraph(g, ins, s), synced: synced}
 					if !synced {
 						return u, true
@@ -575,12 +578,25 @@ func reachableWithoutKill(start, target, kill ssa.Instruction) bool {
 	return false
 }
 
+// isStructOrStructPtr reports whether elem is a struct or pointer to a struct.
+func isStructOrStructPtr(elem types.Type) bool {
+	switch u := elem.Underlying().(type) {
+	case *types.Struct:
+		return true
+	case *types.Pointer:
+		_, isStruct := u.Elem().Underlying().(*types.Struct)
+		return isStruct
+	}
+	return false
+}
+
 // finalCells returns the captured variable cells (heap Allocs, and Phis selecting exclusively
 // among such heap Allocs, such as Go 1.22+ 3-clause per-iteration loop cells) that hold a
 // proven-shareable value (either statically shareable by type or populated exclusively by
 // proven-shareable values such as stdlib context/net.Listen constructor results or //gosree:imm
-// concrete implementations) and are never written on the same cell instance after a closure
-// captures them.
+// concrete implementations), a captureless function value, or a struct/pointer-to-struct whose
+// post-capture accesses are provably read-only or field-disjoint, and are never written on the
+// same cell instance after a closure captures them.
 func finalCells(st *state, fn *ssa.Function) map[ssa.Value]bool {
 	out := map[ssa.Value]bool{}
 	cand := map[ssa.Value]bool{}
@@ -667,7 +683,79 @@ func finalCells(st *state, fn *ssa.Function) map[ssa.Value]bool {
 	return out
 }
 
+func isCapturelessFuncValue(v ssa.Value) bool {
+	switch x := v.(type) {
+	case *ssa.Function:
+		return true
+	case *ssa.MakeClosure:
+		return len(x.Bindings) == 0
+	case *ssa.ChangeType:
+		return isCapturelessFuncValue(x.X)
+	}
+	return false
+}
+
 func cellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bool) bool {
+	ptr, ok := comp[0].Type().Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	if simpleCellGroupIsFinal(st, comp, inComp) {
+		return true
+	}
+	elem := ptr.Elem()
+	if _, isSig := elem.Underlying().(*types.Signature); isSig {
+		return signatureCellGroupIsFinal(comp, inComp)
+	}
+	if isStructOrStructPtr(elem) {
+		return structCellGroupIsFinal(st, comp, inComp)
+	}
+	return false
+}
+
+func signatureCellGroupIsFinal(comp []ssa.Value, inComp map[ssa.Value]bool) bool {
+	var captures []*ssa.MakeClosure
+	var stores []*ssa.Store
+	for _, v := range comp {
+		refs := v.Referrers()
+		if refs == nil {
+			return false
+		}
+		for _, r := range *refs {
+			switch r := r.(type) {
+			case *ssa.MakeClosure:
+				captures = append(captures, r)
+				for j, bnd := range r.Bindings {
+					if bnd == v && freeVarWritten(r.Fn.(*ssa.Function).FreeVars[j]) {
+						return false
+					}
+				}
+			case *ssa.Store:
+				if r.Addr != v || !isCapturelessFuncValue(r.Val) {
+					return false
+				}
+				stores = append(stores, r)
+			case *ssa.UnOp:
+				if r.Op != token.MUL {
+					return false
+				}
+			case *ssa.Phi:
+				if !inComp[r] {
+					return false
+				}
+			case *ssa.DebugRef:
+			default:
+				return false
+			}
+		}
+	}
+	if len(captures) == 0 || len(stores) == 0 {
+		return false
+	}
+	return storesNotReachableAfterCaptures(captures, stores)
+}
+
+func simpleCellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bool) bool {
 	var captures []*ssa.MakeClosure
 	var stores []*ssa.Store
 	allTypeShareable := true
@@ -731,6 +819,10 @@ func cellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bool) bo
 			}
 		}
 	}
+	return storesNotReachableAfterCaptures(captures, stores)
+}
+
+func storesNotReachableAfterCaptures(captures []*ssa.MakeClosure, stores []*ssa.Store) bool {
 	for _, mc := range captures {
 		var after func(ssa.Instruction) bool
 		for _, s := range stores {
@@ -744,6 +836,141 @@ func cellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bool) bo
 				}
 				if after(s) {
 					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func structCellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bool) bool {
+	ptr, ok := comp[0].Type().Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	elem := ptr.Elem()
+	u, ok := collectParentCellUses(st.cls, comp, inComp)
+	if !ok || len(u.captures) == 0 {
+		return false
+	}
+
+	// Verify exclusivity of any non-Shareable field values or pointer-to-struct pointees so
+	// aliased pointers/slices across fields or loop iterations never enter finalCells.
+	pointeeAllocs := map[int]*ssa.Alloc{}
+	var rootPointeeAlloc *ssa.Alloc
+	switch et := elem.Underlying().(type) {
+	case *types.Pointer:
+		// Cell holds a *Struct pointer (e.g., p := &Point{x: i} in a loop).
+		if len(u.wholeStores) == 0 {
+			return false
+		}
+		for _, ws := range u.wholeStores {
+			pa, ok := exclusiveFreshFieldValue(ws.Val, ws, u.captures[0].mc)
+			if !ok || pa == nil {
+				return false
+			}
+			rootPointeeAlloc = pa
+		}
+	case *types.Struct:
+		if !st.cls.Shareable(elem) {
+			for _, ws := range u.wholeStores {
+				if !exclusiveFreshStructStore(st.cls, ws, et, u.captures[0].mc, pointeeAllocs) {
+					return false
+				}
+			}
+			for fIdx := 0; fIdx < et.NumFields(); fIdx++ {
+				if st.cls.Shareable(et.Field(fIdx).Type()) {
+					continue
+				}
+				// Find all field-header stores to this non-Shareable field and verify each stores
+				// an exclusive fresh value.
+				for _, acc := range u.accesses {
+					if !acc.written || len(acc.steps) != 1 || acc.steps[0].deref || acc.steps[0].field != fIdx {
+						continue
+					}
+					stIns, ok := acc.anchor.(*ssa.Store)
+					if !ok {
+						// Slice element writes (e.g. s.b[5] = 5) have *ssa.UnOp anchor and do not
+						// replace the slice header; they are checked for conflicts below.
+						continue
+					}
+					pa, ok := exclusiveFreshFieldValue(stIns.Val, stIns, u.captures[0].mc)
+					if !ok {
+						return false
+					}
+					if pa != nil {
+						pointeeAllocs[fIdx] = pa
+					}
+				}
+			}
+		}
+	}
+
+	// Check every capture against parent accesses, loop self-conflicts, and sibling captures.
+	for i, cap1 := range u.captures {
+		if len(cap1.proj.places) == 0 {
+			return false
+		}
+		var after func(ssa.Instruction) bool
+		reachAfter := func(target ssa.Instruction) bool {
+			if target == nil {
+				return true
+			}
+			if alloc, isAlloc := cap1.binding.(*ssa.Alloc); isAlloc {
+				return reachableWithoutKill(cap1.mc, target, alloc)
+			}
+			if after == nil {
+				after = reachableAfter(cap1.mc)
+			}
+			return after(target)
+		}
+
+		// 1. Check parent accesses reachable after cap1.mc.
+		for _, pa := range u.accesses {
+			conflict := false
+			for _, cp := range cap1.proj.places {
+				if placesConflict(cp, pa) {
+					conflict = true
+					break
+				}
+			}
+			if conflict && reachAfter(pa.anchor) {
+				return false
+			}
+		}
+
+		// 2. Check loop self-conflict: if cap1 writes any place, cap1.mc must not reach itself
+		// without re-allocating both the cell and (for deref writes) its pointee Alloc.
+		for _, cp := range cap1.proj.places {
+			if !cp.written {
+				continue
+			}
+			if reachAfter(cap1.mc) {
+				return false
+			}
+			if rootPointeeAlloc != nil && reachableWithoutKill(cap1.mc, cap1.mc, rootPointeeAlloc) {
+				return false
+			}
+			if len(cp.steps) > 0 && !cp.steps[0].deref {
+				if pa := pointeeAllocs[cp.steps[0].field]; pa != nil && reachableWithoutKill(cap1.mc, cap1.mc, pa) {
+					return false
+				}
+			}
+		}
+
+		// 3. Check pairwise conflicts with every other capture on this cell group.
+		for j := i + 1; j < len(u.captures); j++ {
+			cap2 := u.captures[j]
+			for _, cp1 := range cap1.proj.places {
+				for _, cp2 := range cap2.proj.places {
+					if placesConflict(cp1, cp2) {
+						return false
+					}
+					if placePathsOverlap(cp1.steps, cp2.steps) {
+						if cp1.leafVal == nil || !isSyncOrChanType(cp1.leafVal.Type()) {
+							return false
+						}
+					}
 				}
 			}
 		}
