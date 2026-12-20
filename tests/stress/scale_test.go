@@ -61,7 +61,7 @@ func scaleModule(t *testing.T, files map[string]string) string {
 func scaleLoad(t *testing.T, dir string) []*packages.Package {
 	t.Helper()
 	cfg := &packages.Config{
-		Mode: packages.LoadAllSyntax,
+		Mode: stressLoadMode,
 		Dir:  dir,
 		Env: append(os.Environ(),
 			"GO111MODULE=on", "GOFLAGS=-mod=mod", "GOPROXY=off", "GOWORK=off", "GOTOOLCHAIN=local"),
