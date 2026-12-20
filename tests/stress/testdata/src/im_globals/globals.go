@@ -107,3 +107,16 @@ var gmu sync.Mutex
 var neverLocked int //gosree:guarded_by gmu
 
 func writeUnlocked() { neverLocked = 1 } // HIT(SAFE009)
+
+// Twin of the onceCfg control above: the same sync.Once-guarded initialisation, plus a second
+// writer outside once.Do. Only the Once guard separates it from the control, and it races.
+var onceCfgTwin map[string]int // HIT(SAFE006): also written by resetOnceCfgTwin, outside once.Do
+
+var onceTwin sync.Once
+
+func onceInitTwin() map[string]int {
+	onceTwin.Do(func() { onceCfgTwin = map[string]int{"a": 1} })
+	return onceCfgTwin
+}
+
+func resetOnceCfgTwin() { onceCfgTwin = nil }
