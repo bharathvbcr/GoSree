@@ -169,7 +169,7 @@ func (sc *storageChecker) reportAt(pos token.Pos, cat, msg string, located bool)
 	if located {
 		sc.located = append(sc.located, locatedFinding{pos: pos, cat: cat})
 	}
-	if sc.ix.Mute(pos) {
+	if sc.ix.Mute(pos, cat) {
 		return
 	}
 	p := sc.pass.Fset.Position(pos)
@@ -229,39 +229,15 @@ func commentGroupHasBorrow(cg *ast.CommentGroup) (string, bool) {
 	return "", false
 }
 
-func isBorrowTypeExpr(expr ast.Expr) bool {
-	if expr == nil {
-		return false
+func ssaFuncObj(fn *ssa.Function) *types.Func {
+	if fn == nil {
+		return nil
 	}
-	switch e := expr.(type) {
-	case *ast.IndexExpr: // cap.Mut[T] or Mut[T]
-		return isBorrowTypeName(e.X)
-	case *ast.IndexListExpr:
-		return isBorrowTypeName(e.X)
-	case *ast.SelectorExpr:
-		return isBorrowIdent(e.Sel.Name)
-	case *ast.Ident:
-		return isBorrowIdent(e.Name)
+	if o := fn.Origin(); o != nil {
+		fn = o
 	}
-	return false
-}
-
-func isBorrowTypeName(expr ast.Expr) bool {
-	switch e := expr.(type) {
-	case *ast.Ident:
-		return isBorrowIdent(e.Name)
-	case *ast.SelectorExpr:
-		return isBorrowIdent(e.Sel.Name)
-	}
-	return false
-}
-
-func isBorrowIdent(name string) bool {
-	switch name {
-	case "Mut", "Mub", "Ref", "Rob":
-		return true
-	}
-	return false
+	obj, _ := fn.Object().(*types.Func)
+	return obj
 }
 
 func (sc *storageChecker) checkStructDeclarations() {
@@ -283,7 +259,7 @@ func (sc *storageChecker) checkStructDeclarations() {
 				for _, f := range st.Fields.List {
 					_, hasDocBorrow := commentGroupHasBorrow(f.Doc)
 					_, hasLineBorrow := commentGroupHasBorrow(f.Comment)
-					isMarker := isBorrowTypeExpr(f.Type)
+					isMarker := annot.IsBorrowTypeExpr(sc.pass.TypesInfo, f.Type)
 
 					if hasDocBorrow || hasLineBorrow || isMarker {
 						for _, id := range f.Names {
@@ -317,7 +293,7 @@ func (sc *storageChecker) checkGlobalDeclarations() {
 				}
 				_, hasDocBorrow := commentGroupHasBorrow(vs.Doc)
 				_, hasLineBorrow := commentGroupHasBorrow(vs.Comment)
-				isMarker := isBorrowTypeExpr(vs.Type)
+				isMarker := annot.IsBorrowTypeExpr(sc.pass.TypesInfo, vs.Type)
 
 				if hasDocBorrow || hasLineBorrow || gdHasBorrow || isMarker {
 					for _, id := range vs.Names {
@@ -1431,24 +1407,10 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				pos = resolveInstructionPos(ins, fn)
 			}
 			if callee := ins.Common().StaticCallee(); callee != nil {
-				cName := callee.Name()
-				if idx := strings.IndexByte(cName, '['); idx >= 0 {
-					cName = cName[:idx]
-				}
-				switch cName {
-				case "BorrowMut", "BorrowMub", "Borrow", "BorrowRef", "BorrowRob":
-					var pkg *types.Package
-					if callee.Pkg != nil {
-						pkg = callee.Pkg.Pkg
-					} else if callee.Object() != nil {
-						pkg = callee.Object().Pkg()
-					}
-					if (pkg != nil && (pkg.Name() == "cap" || strings.HasSuffix(pkg.Path(), "/cap"))) ||
-						strings.Contains(callee.String(), "/cap.Borrow") || strings.HasPrefix(callee.String(), "cap.Borrow") {
-						isBorrowVal[ins] = true
-						for _, arg := range ins.Common().Args {
-							isBorrowVal[arg] = true
-						}
+				if _, ok := annot.IsCapBorrowFunc(ssaFuncObj(callee)); ok {
+					isBorrowVal[ins] = true
+					for _, arg := range ins.Common().Args {
+						isBorrowVal[arg] = true
 					}
 				}
 			}

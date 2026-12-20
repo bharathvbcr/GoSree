@@ -3,14 +3,15 @@ package im_xpkg
 
 import "im_xpkg/sub"
 
-// Promoted exported field of an unexported embedded struct: written from another package.
+// Promoted exported field of an unexported embedded struct: sub.Config is now rejected at its
+// declaration in sub/sub.go:13, so it is no longer exported as an imm type.
 func promotedField(c *sub.Config) {
-	c.Port = 1 // HIT(SAFE005)
+	c.Port = 1
 }
 
 // Promoted pointer method of the embedded struct, called from another package.
 func promotedMethod(c *sub.Config) {
-	c.SetPort(2) // HIT(SAFE005)
+	c.SetPort(2)
 }
 
 // Another package's exported variable written here: SAFE006 skips globals of other packages,
