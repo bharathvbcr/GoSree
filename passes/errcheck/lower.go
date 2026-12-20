@@ -48,14 +48,14 @@ func newPackageBuilder(pass *analysis.Pass, funcs []*ssa.Function) *packageBuild
 		idxMap[fn] = uint32(i)
 	}
 	b := &packageBuilder{
-		pass:          pass,
-		funcs:         funcs,
-		funcIdxMap:    idxMap,
-		sites:         []siteMeta{{pos: token.NoPos}}, // site 0 reserved
-		blankedBySite: make(map[uint32]siteMeta),
-		closurePlans:  make(map[*ssa.Function]*closurePlan),
-		closureCalls:  make(map[*ssa.Function]*closureCall),
-		closureFxs:    make(map[*ssa.Function]*closureFx),
+		pass:              pass,
+		funcs:             funcs,
+		funcIdxMap:        idxMap,
+		sites:             []siteMeta{{pos: token.NoPos}}, // site 0 reserved
+		blankedBySite:     make(map[uint32]siteMeta),
+		closurePlans:      make(map[*ssa.Function]*closurePlan),
+		closureCalls:      make(map[*ssa.Function]*closureCall),
+		closureFxs:        make(map[*ssa.Function]*closureFx),
 		astInfos:          make(map[*ssa.Function]*funcASTInfo),
 		parentIndexes:     make(map[*ssa.Function]*parentIndex),
 		boxedErrSummaries: make(map[*ssa.Function]boxedErrSummary),

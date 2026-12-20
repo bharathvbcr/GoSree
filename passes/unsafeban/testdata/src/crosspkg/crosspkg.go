@@ -15,7 +15,7 @@ func bypassViaFuncReturn(p *int) *float64 {
 	return (*float64)(bridge.Leak(p)) // want `SAFE001: bridge.Leak passes or returns unsafe.Pointer`
 }
 
-//gosree:unsafe explicit unsafe annotation still permits reviewed FFI callers
+//gosree:unsafe(SAFE001) explicit unsafe annotation still permits reviewed FFI callers
 func allowedWhenAnnotated(p *int) *float64 {
 	return (*float64)(bridge.Leak(p))
 }
