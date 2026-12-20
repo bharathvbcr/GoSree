@@ -44,7 +44,7 @@ func addCleanup() {
 	j := &Job{}
 	k := new(int)
 	runtime.AddCleanup(k, func(int) { j.ID = 2 }, 0)
-	j.ID = 1 // MISS(SAFE003): runtime.AddCleanup runs the cleanup on the cleanup goroutine (runtime/mcleanup.go); not in the spawner table. Witness sp_w_cleanup
+	j.ID = 1 // HIT(SAFE003): runtime.AddCleanup runs the cleanup on the cleanup goroutine (runtime/mcleanup.go). Witness sp_w_cleanup
 }
 
 // time.NewTimer + a goroutine that waits on C: an ordinary go statement, so it is caught.

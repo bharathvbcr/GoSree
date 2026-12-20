@@ -328,7 +328,7 @@ type handlerBody struct {
 // Each value is looked at once, so the walk ends without a count: a constructor that leads back
 // to a value already visited (one that only ever returns its own result) builds no handler.
 func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
-	if !sp.repeated {
+	if !sp.Repeated {
 		return nil
 	}
 	var out []handlerBody

@@ -50,16 +50,26 @@ var overrides = []Override{
 	{"net.Listener", false, "documented: multiple goroutines may invoke methods on a Listener simultaneously"},
 }
 
-// Overrides returns the override table, sorted by name.
+// genericOverrides lists generic named types that are shareable by value only when every type
+// argument is itself shareable. Unlike valueOverride, these types cannot be assumed unconditionally
+// shareable because they may wrap a mutable pointer (e.g. unique.Handle[*State]).
+var genericOverrides = []Override{
+	{"unique.Handle", false, "immutable canonical handle to a comparable value; shareable iff its type argument T is shareable"},
+}
+
+// Overrides returns the override table (including generic overrides), sorted by name.
 func Overrides() []Override {
-	out := append([]Override(nil), overrides...)
+	out := make([]Override, 0, len(overrides)+len(genericOverrides))
+	out = append(out, overrides...)
+	out = append(out, genericOverrides...)
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 
 var (
-	pointerOverride = map[string]bool{}
-	valueOverride   = map[string]bool{}
+	pointerOverride      = map[string]bool{}
+	valueOverride        = map[string]bool{}
+	genericValueOverride = map[string]bool{}
 )
 
 func init() {
@@ -69,6 +79,9 @@ func init() {
 		} else {
 			valueOverride[o.Name] = true
 		}
+	}
+	for _, o := range genericOverrides {
+		genericValueOverride[o.Name] = true
 	}
 }
 
@@ -117,6 +130,9 @@ func (c *Classifier) shareable(t types.Type) bool {
 		if valueOverride[name] {
 			return true
 		}
+		if genericValueOverride[name] {
+			return c.genericShareable(t)
+		}
 		if c.imm(t) {
 			return true
 		}
@@ -152,6 +168,23 @@ func (c *Classifier) shareable(t types.Type) bool {
 	// Slices, maps, funcs, non-override interfaces and type parameters may all carry mutable
 	// shared memory.
 	return false
+}
+
+func (c *Classifier) genericShareable(t types.Type) bool {
+	n, ok := types.Unalias(t).(*types.Named)
+	if !ok {
+		return false
+	}
+	targs := n.TypeArgs()
+	if targs.Len() == 0 {
+		return false
+	}
+	for i := range targs.Len() {
+		if !c.Shareable(targs.At(i)) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Classifier) imm(t types.Type) bool {

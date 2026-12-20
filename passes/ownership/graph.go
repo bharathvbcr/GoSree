@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/spawners"
 )
 
 // The alias analysis is per-function Steensgaard unification: every pointer-bearing SSA value has a
@@ -277,7 +279,7 @@ func (g *graph) written(ins ssa.Instruction, v ssa.Value, desc string) {
 // writtenCaptures records a write through every value closure v captured: a function value whose
 // body runs where gosree cannot see it may write all of them.
 func (g *graph) writtenCaptures(ins ssa.Instruction, v ssa.Value, desc string) {
-	if mc, ok := v.(*ssa.MakeClosure); ok {
+	if mc, ok := spawners.UnwrapBoxed(v).(*ssa.MakeClosure); ok {
 		for _, b := range mc.Bindings {
 			g.written(ins, b, desc)
 		}
@@ -1132,7 +1134,7 @@ func (g *graph) closureUsedOnlyAtCallSites(mc *ssa.MakeClosure, v ssa.Value) boo
 			if cc.Value == v && v == mc {
 				continue
 			}
-			if sp, ok := spawnOf(r); ok && sp.fn == v {
+			if sp, ok := spawnOf(r); ok && sp.isCallbackValue(v) {
 				continue
 			}
 			if !g.isIsoArg(cc, v) {
@@ -1321,22 +1323,27 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		}
 		return
 	}
-	// A callback the callee runs on another goroutine moves there, like a go statement's function.
-	// Its argument is then a transfer and not also an escape into the callee.
-	spawned := -1
+	// A callback (and any payload arguments) the callee runs on another goroutine moves there, like
+	// a go statement's function and arguments. Those arguments are transfers and not also escapes
+	// into the callee.
+	var skipSpawned func(int) bool
 	if sp, ok := spawnOf(ins); ok && sp.via != "" {
-		spawned = sp.arg
-		g.transfer(ins, sp.fn, sp.what(sp.fn))
+		skipSpawned = sp.isSpawnedArg
+		g.transferWithOp(ins, sp.fn, token.NoPos, sp.arg, sp.what(sp.fn))
 		g.writtenCaptures(ins, sp.fn, "captured by a callback started by "+sp.via+", which may write it")
+		for i, a := range sp.args {
+			g.transferWithOp(ins, a, token.NoPos, sp.argIndices[i], sp.whatArg())
+			g.written(ins, a, "passed to a goroutine started by "+sp.via+", which may write it")
+		}
 	}
 	published, rc, hasContract := g.applyCallContract(ins, cc)
 	sum := g.st.summary(fn)
 	name := calleeName(fn)
 	note := sum.unavailable()
-	g.link(cc, sum, result, spawned)
+	g.link(cc, sum, result, skipSpawned)
 	for i, a := range cc.Args {
 		an := g.val(a)
-		if an == nil || i == spawned {
+		if an == nil || (skipSpawned != nil && skipSpawned(i)) {
 			continue
 		}
 		switch {
@@ -1469,7 +1476,7 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 	sums := make([]*summary, len(targets))
 	for k, t := range targets {
 		sums[k] = g.st.summary(t.fn)
-		g.link(cc, sums[k], result, -1)
+		g.link(cc, sums[k], result, nil)
 	}
 	// which names the first target that does something with an argument, for the report.
 	which := func(does func(*summary) bool) (string, bool) {
@@ -1616,12 +1623,12 @@ func extractOfResult(result ssa.Value, idx int) ssa.Value {
 // where the callee's own graph joined them. A callback the callee runs on another goroutine (argument
 // skip) is a transfer, not memory joined to the others: a spawner that keeps its callback (a ServeMux
 // storing a handler) owns that link.
-func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip int) {
+func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip func(int) bool) {
 	n := len(cc.Args) + cc.Signature().Results().Len()
 	at := func(pos, depth int) *node {
 		var v ssa.Value
 		switch {
-		case pos == skip || pos >= n || (pos < len(cc.Args) && sum.spawns(pos)):
+		case (skip != nil && skip(pos)) || pos >= n || (pos < len(cc.Args) && sum.spawns(pos)):
 			return nil
 		case pos < len(cc.Args):
 			v = cc.Args[pos]

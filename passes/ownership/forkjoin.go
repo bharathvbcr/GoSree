@@ -46,7 +46,7 @@ func (st *state) joins(g *graph, t transfer) map[ssa.Instruction]bool {
 }
 
 func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
-	if sp.repeated {
+	if sp.Repeated {
 		// A handler runs again on the next request: it never hands anything back.
 		return nil
 	}
@@ -63,7 +63,7 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 		}
 	}
 	for i, a := range sp.args {
-		if g.val(a) != nil {
+		if i < len(f.Params) && g.val(a) != nil {
 			roots = append(roots, f.Params[i])
 		}
 	}
@@ -116,7 +116,7 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 	}
 	if recv := sp.receiver(); recv != nil {
 		// Every access of F happens before F returns, so no release check is needed.
-		for _, w := range waitCalls(g.fn, recv, sp.wait) {
+		for _, w := range waitCalls(g.fn, recv, sp.Wait) {
 			join(w)
 		}
 	}
