@@ -71,12 +71,12 @@ func TestGoListOnThisModule(t *testing.T) {
 	t.Chdir(dir)
 	t.Setenv("GOFLAGS", "")
 
-	got, err := goListMatches([]string{"./a", "./empty/...", "./a/...", "./tagged/..."}, nil)
+	got, err := goListMatches([]string{"./a", "./empty/...", "./a/...", "./tagged/..."})
 	if err != nil || !got["./a"] || !got["./a/..."] || got["./empty/..."] || got["./tagged/..."] {
 		t.Errorf("go list without tags: %v, %v", got, err)
 	}
 
-	gotTagged, err := goListMatches([]string{"./a", "./empty/...", "./tagged/..."}, []string{"foo"})
+	gotTagged, err := goListMatchesWithTags([]string{"foo"}, []string{"./a", "./empty/...", "./tagged/..."})
 	if err != nil || !gotTagged["./a"] || !gotTagged["./tagged/..."] || gotTagged["./empty/..."] {
 		t.Errorf("go list with explicit tags: %v, %v", gotTagged, err)
 	}

@@ -7,15 +7,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-)
 
-// Exit codes. multichecker and the standalone driver already use 0, 1 and 3; the others are listed
-// so the contract is in one place.
-const (
-	exitClean    = 0 // every package loaded, type-checked and analysed, and nothing was reported
-	exitFailed   = 1 // a package could not be loaded or type-checked, or an analyzer failed: no verdict
-	exitUsage    = 2 // a flag gosree does not accept, or one it refuses because it would change the verdict
-	exitFindings = 3 // every package was analysed and at least one finding was reported
+	"github.com/bharathvbcr/gosree/internal/pipeline"
 )
 
 // valueFlags are the flags of the driver that take a value, so that "-tags x" is read as one flag.
@@ -95,7 +88,7 @@ func parseTags(s string) ([]string, error) {
 // plan is what gosree does with its command line before the driver sees it.
 type plan struct {
 	args     []string // the arguments the driver gets (without argv[0])
-	tags     []string // validated build tags from -tags
+	tags     []string // validated build tags passed explicitly to go list and packages.Load
 	json     bool     // -json: the driver exits 0 even with findings, so gosree re-derives the exit code
 	warnings []string // printed to stderr before the run
 }
@@ -151,8 +144,11 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 				return plan{}, errors.New("-" + name + " is not supported: gosree offers no suggested fixes, and the driver exits 0 and prints no findings in this mode, so a gate would pass code that has findings")
 			}
 		case name == "tags":
+			if !f.hasValue {
+				break // keep for flag parsing to report the missing argument
+			}
 			rawTags = append(rawTags, f.value)
-			continue // consumed here: the driver would accept it and ignore it
+			continue // consumed here: passed explicitly to go list and packages.Load
 		case name == "json":
 			p.json = truthy()
 		case name == "test":
@@ -212,7 +208,7 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 			what = append(what, "-"+a+" ("+covers[a]+")")
 		}
 		p.warnings = append(p.warnings, "analysis passes are switched off by the command line: "+strings.Join(what, "; ")+
-			". Exit status "+strconv.Itoa(exitClean)+" then does not mean those rules were checked")
+			". Exit status "+strconv.Itoa(pipeline.ExitClean)+" then does not mean those rules were checked")
 	}
 	return p, nil
 }
@@ -229,6 +225,8 @@ var covers = map[string]string{
 	"safeownership": "the ownership and sharing rules SAFE002 to SAFE009 and CAP003",
 	"borrow":        "the borrow rules",
 	"safeerr":       "the error-discipline rules ERR001 to ERR005",
+	"safestale":     "stale escape hatches, SAFE007",
+	"syncproto":     "the sync primitive protocol rules SYNC001 to SYNC003",
 }
 
 // usage formats a refusal.

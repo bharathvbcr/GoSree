@@ -62,11 +62,16 @@ func goListArgs(patterns, tags []string) []string {
 	return append(args, patterns...)
 }
 
-// goListMatches runs one `go list -e` over all patterns with any validated build tags passed
-// explicitly and reads each package's Match field, the patterns that matched it, so every result
-// is attributed to its pattern by go itself. -e keeps a package with errors in the list: only
-// "no package at all" leaves a pattern unmatched.
-func goListMatches(patterns, tags []string) (map[string]bool, error) {
+// goListMatches runs one `go list -e` over all patterns with no extra build tags.
+func goListMatches(patterns []string) (map[string]bool, error) {
+	return goListMatchesWithTags(nil, patterns)
+}
+
+// goListMatchesWithTags runs one `go list -e` over all patterns, passing any validated build tags
+// as an explicit -tags=<comma-joined> argument (never via GOFLAGS), and reads each package's Match
+// field so every result is attributed to its pattern by go itself. -e keeps a package with errors
+// in the list: only "no package at all" leaves a pattern unmatched.
+func goListMatchesWithTags(tags, patterns []string) (map[string]bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), goListTimeout)
 	defer cancel()
 	args := goListArgs(patterns, tags)
