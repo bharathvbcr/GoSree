@@ -17,7 +17,9 @@ permissions:
 jobs:
   verify:
     name: Rust solver, Go analyzer, and Lean 4 spec
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run on the owner's forge runner; everything else stays on GitHub-hosted.
+    # The forge job-started guard enforces the same rule on the box and refuses anything else.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:
       - name: Checkout GoSree
@@ -71,6 +73,32 @@ jobs:
           [[ "$pinned" =~ ^[0-9a-f]{12}$ ]] || { echo "gusset pin $version is not a pseudo-version"; exit 1; }
           test "$pinned" = "$checkout"
 
+      - name: Verify build docs match cgo linker path
+        shell: bash
+        run: |
+          set -euo pipefail
+          ldflags_line="$(grep -E '^#cgo[[:space:]].*LDFLAGS:.*-L' internal/gusseterr/engine_unix.go | head -n 1)"
+          raw_dir="$(printf '%s\n' "$ldflags_line" | sed -n 's/.*-L\([^[:space:]]*\).*/\1/p')"
+          expected_dir="$(printf '%s\n' "$raw_dir" | sed -E 's|^\$\{SRCDIR\}/||; s|^(\.\./)+||; s|/$||')"
+          if [[ -z "$expected_dir" ]]; then
+            echo "failed to extract -L directory from internal/gusseterr/engine_unix.go" >&2
+            exit 1
+          fi
+          echo "active cgo -L directory: $expected_dir"
+          status=0
+          while IFS= read -r file; do
+            while IFS= read -r match; do
+              lineno="${match%%:*}"
+              token="${match#*:}"
+              cited="$(printf '%s\n' "$token" | sed -E 's|^.*-L[[:space:]]*||; s|^\$\{SRCDIR\}/||; s|^(\.\.\./)+||; s|^(\.\./)+||; s|^\./||; s|[./]+$||')"
+              if [[ "$cited" != "$expected_dir" ]]; then
+                echo "doc drift: $file:$lineno cites -L path '$cited' (expected '$expected_dir' from internal/gusseterr/engine_unix.go)" >&2
+                status=1
+              fi
+            done < <(grep -noE '(^|[[:space:]`("'\''])-L[[:space:]]*[^[:space:]`)"'\'',;:]*/[^[:space:]`)"'\'',;:]+' "$file" || true)
+          done < <(printf '%s\n' README.md rust/gusset-engine/Cargo.toml; find docs -type f -name '*.md' | sort)
+          exit "$status"
+
       - name: Rust solver format, clippy, test, and release archive
         shell: bash
         run: |
@@ -78,9 +106,9 @@ jobs:
           cargo fmt --manifest-path rust/Cargo.toml --all -- --check
           cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
           cargo test --manifest-path rust/Cargo.toml --locked --workspace
-          cargo build --manifest-path rust/Cargo.toml --locked --release
+          cargo test --manifest-path rust/Cargo.toml --locked --workspace --release
+          bash scripts/build-gusset.sh
           test -f rust/target/release/libgusset.a
-          bash scripts/stage-gusset.sh
           test -f rust/target/gusset/libgusset.a
 
       - name: Doc drift check
@@ -91,6 +119,22 @@ jobs:
           set -euo pipefail
           go test ./tests/stress -short -count=1 -run '^TestDocDrift$' -v
 
+      - name: Refuse panic=abort profile override (R2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if CARGO_PROFILE_RELEASE_PANIC=abort cargo check --manifest-path rust/Cargo.toml --locked -p gosree-gusset-engine --release 2>err.txt; then
+            echo "::error::CARGO_PROFILE_RELEASE_PANIC=abort succeeded; R2 requires panic = 'unwind'"
+            exit 1
+          fi
+          if ! grep -q "requires panic = 'unwind'" err.txt || ! grep -q "(R2)" err.txt; then
+            echo "::error::panic=abort build failed, but not with the declared R2 error"
+            cat err.txt
+            exit 1
+          fi
+          rm -f err.txt
+          echo "panic=abort profile override correctly refused with R2 error"
+
       - name: Go vet and full test suite
         shell: bash
         env:
@@ -98,13 +142,31 @@ jobs:
         run: |
           set -euo pipefail
           go vet ./...
+          gussetvet="${RUNNER_TEMP:-/tmp}/gussetvet"
+          (cd third_party/gusset/tools/gussetvet && go build -o "$gussetvet" .)
+          if "$gussetvet" -flags >/dev/null 2>&1; then
+            go vet -vettool="$gussetvet" ./...
+          else
+            "$gussetvet" -exports internal/gusseterr/exports.txt internal/gusseterr
+          fi
           go test -timeout 30m -count=1 ./...
+
+      - name: Bounded Go differential smoke fuzzing
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          go test -run '^$' -fuzz '^FuzzDecoders$' -fuzztime 15s ./internal/gusseterr
+          go test -run '^$' -fuzz '^FuzzDifferentialStructuredIR$' -fuzztime 15s ./internal/gusseterr
 
       - name: Install pinned Lean 4 kernel and lean4checker
         shell: bash
         run: |
           set -euo pipefail
           ELAN_TAR="/tmp/elan-x86_64-unknown-linux-gnu.tar.gz"
+          # A self-hosted runner keeps /tmp between jobs; start from a clean slate.
+          rm -rf /tmp/lean4checker /tmp/elan-bin "$ELAN_TAR"
           curl -fsSL "https://github.com/leanprover/elan/releases/download/v4.2.4/elan-x86_64-unknown-linux-gnu.tar.gz" -o "$ELAN_TAR"
           echo "42b94d4244e8353142c456ec0e4ca6528fd898a6c604d4059f494e706e431f63  $ELAN_TAR" | sha256sum -c -
           mkdir -p /tmp/elan-bin
@@ -167,3 +229,88 @@ jobs:
                         if !(allowedAx.contains ax) then
                           throwError s!"TCB declaration {cname} depends on non-standard axiom {ax}"
           EOF
+
+  miri:
+    name: Miri (Rust workspace)
+    # Owner-branch PRs run on the owner's forge runner; everything else stays on GitHub-hosted.
+    # The forge job-started guard enforces the same rule on the box and refuses anything else.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      RUST_NIGHTLY: nightly-2026-10-05
+    steps:
+      - name: Checkout GoSree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned Gusset sibling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: 0ab48cae95fe126b94cc02189b88f47f36da19f1
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Link Gusset where rust/gusset-engine resolves ../../../gusset
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/third_party/gusset"
+          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
+          test -f "$src/go.mod"
+          test -f "$src/crates/gusset/Cargo.toml"
+          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+            ln -s "$src" "$dest"
+          fi
+          test -f "$dest/go.mod"
+
+      - name: Setup Rust Nightly with Miri
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+          components: miri
+
+      - name: Run Miri across rust/ workspace
+        shell: bash
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        run: |
+          set -euo pipefail
+          cargo miri test --manifest-path rust/Cargo.toml --locked --workspace 2>&1 | tee miri.txt
+          passed=$(grep -oE '[0-9]+ passed' miri.txt | awk '{ sum += $1 } END { print sum + 0 }')
+          echo "miri executed: ${passed} test(s)"
+          if [ "${passed}" -lt 45 ]; then
+            echo "::error::Miri executed only ${passed} test(s); expected at least 45"
+            exit 1
+          fi
+
+  verify-nocgo:
+    name: Pure-Go fallback (CGO_ENABLED=0)
+    # Owner-branch PRs run on the owner's forge runner; everything else stays on GitHub-hosted.
+    # The forge job-started guard enforces the same rule on the box and refuses anything else.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout GoSree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Go toolchain
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Go vet and test suite without cgo
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -timeout 30m -count=1 ./...
