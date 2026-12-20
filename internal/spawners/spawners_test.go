@@ -13,12 +13,12 @@ import (
 )
 
 func TestRegistryEntries(t *testing.T) {
-	if got := Count(); got != 11 {
-		t.Fatalf("Count() = %d, want 11", got)
+	if got := Count(); got != 14 {
+		t.Fatalf("Count() = %d, want 14", got)
 	}
 	entries := Entries()
-	if len(entries) != 11 {
-		t.Fatalf("len(Entries()) = %d, want 11", len(entries))
+	if len(entries) != 14 {
+		t.Fatalf("len(Entries()) = %d, want 14", len(entries))
 	}
 	for i := 1; i < len(entries); i++ {
 		if entries[i-1].Name >= entries[i].Name {

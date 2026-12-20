@@ -19,8 +19,9 @@ type Spec struct {
 	// Repeated says the callback may run many times, concurrently with itself (an HTTP handler).
 	// It never owns what it captured and never hands anything back.
 	Repeated bool
-	// Handler says the callback argument is an http.Handler value rather than a function.
-	Handler bool
+	// HandlerMethod, when non-empty, says the callback argument is a handler interface value
+	// (e.g. http.Handler, slog.Handler, expvar.Var) whose named method runs on other goroutines.
+	HandlerMethod string
 	// Boxed says the callback argument has an interface type (such as any in runtime.SetFinalizer)
 	// and should be unwrapped through *ssa.MakeInterface / *ssa.ChangeType.
 	Boxed bool
@@ -71,10 +72,13 @@ var table = map[string]Spec{
 	"(*sync.WaitGroup).Go":                      {CallbackArg: 1, Wait: "(*sync.WaitGroup).Wait"},
 	"(*golang.org/x/sync/errgroup.Group).Go":    {CallbackArg: 1, Wait: "(*golang.org/x/sync/errgroup.Group).Wait"},
 	"(*golang.org/x/sync/errgroup.Group).TryGo": {CallbackArg: 1, Wait: "(*golang.org/x/sync/errgroup.Group).Wait"},
+	"(*testing.B).RunParallel":                  {CallbackArg: 1, Repeated: true},
 	"net/http.HandleFunc":                       {CallbackArg: 1, Repeated: true},
 	"(*net/http.ServeMux).HandleFunc":           {CallbackArg: 2, Repeated: true},
-	"net/http.Handle":                           {CallbackArg: 1, Repeated: true, Handler: true},
-	"(*net/http.ServeMux).Handle":               {CallbackArg: 2, Repeated: true, Handler: true},
+	"net/http.Handle":                           {CallbackArg: 1, Repeated: true, HandlerMethod: "ServeHTTP"},
+	"(*net/http.ServeMux).Handle":               {CallbackArg: 2, Repeated: true, HandlerMethod: "ServeHTTP"},
+	"expvar.Publish":                            {CallbackArg: 1, Repeated: true, HandlerMethod: "String"},
+	"log/slog.New":                              {CallbackArg: 0, Repeated: true, HandlerMethod: "Handle"},
 	"runtime.AddCleanup":                        {CallbackArg: 1, PayloadArgs: []int{2}},
 	"runtime.SetFinalizer":                      {CallbackArg: 1, Boxed: true, SkipNil: true},
 }
@@ -147,6 +151,9 @@ func MatchCall(cc *ssa.CallCommon) (Match, bool) {
 	callee := cc.StaticCallee()
 	if callee == nil {
 		return Match{}, false
+	}
+	if orig := callee.Origin(); orig != nil {
+		callee = orig
 	}
 	obj, ok := callee.Object().(*types.Func)
 	if !ok {

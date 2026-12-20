@@ -34,8 +34,16 @@ type capContract struct {
 	// (SAFE005), so referencing a proven init-only immutable package variable inside the published
 	// value cannot race with readers or other goroutines.
 	freezesToImm bool
+	// shareableResults lists result indices whose returned values are proven safe to share across
+	// goroutines by the standard-library constructor's contract (e.g. context.Background,
+	// context.WithCancel, net.Listen), replacing blanket type-name overrides.
+	shareableResults []int
 	// displayName is the human-readable function/method name in diagnostics.
 	displayName string
+}
+
+func (c capContract) isShareableResult(idx int) bool {
+	return slices.Contains(c.shareableResults, idx)
 }
 
 var capContracts = map[string]capContract{
@@ -124,11 +132,133 @@ var capContracts = map[string]capContract{
 		freshResult: true,
 		displayName: "(*sync.Pool).Get",
 	},
-	"context.WithValue": {
-		publishArgs: []int{1, 2},
-		what:        "stored in shared context.Context via context.WithValue",
-		displayName: "context.WithValue",
+	"context.Background": {
+		shareableResults: []int{0},
+		displayName:      "context.Background",
 	},
+	"context.TODO": {
+		shareableResults: []int{0},
+		displayName:      "context.TODO",
+	},
+	"context.WithCancel": {
+		shareableResults: []int{0, 1},
+		displayName:      "context.WithCancel",
+	},
+	"context.WithCancelCause": {
+		shareableResults: []int{0, 1},
+		displayName:      "context.WithCancelCause",
+	},
+	"context.WithTimeout": {
+		shareableResults: []int{0, 1},
+		displayName:      "context.WithTimeout",
+	},
+	"context.WithTimeoutCause": {
+		shareableResults: []int{0, 1},
+		displayName:      "context.WithTimeoutCause",
+	},
+	"context.WithDeadline": {
+		shareableResults: []int{0, 1},
+		displayName:      "context.WithDeadline",
+	},
+	"context.WithDeadlineCause": {
+		shareableResults: []int{0, 1},
+		displayName:      "context.WithDeadlineCause",
+	},
+	"context.WithoutCancel": {
+		shareableResults: []int{0},
+		displayName:      "context.WithoutCancel",
+	},
+	"context.WithValue": {
+		publishArgs:      []int{1, 2},
+		what:             "stored in shared context.Context via context.WithValue",
+		shareableResults: []int{0},
+		displayName:      "context.WithValue",
+	},
+	"net.Listen": {
+		shareableResults: []int{0},
+		displayName:      "net.Listen",
+	},
+	"(*net.ListenConfig).Listen": {
+		shareableResults: []int{0},
+		displayName:      "(*net.ListenConfig).Listen",
+	},
+	"net.FileListener": {
+		shareableResults: []int{0},
+		displayName:      "net.FileListener",
+	},
+}
+
+// isProvenShareable reports whether v is safe to share across goroutines either by its static
+// type (Classifier.Shareable) or by explicit provenance: a constant/nil value, a result of a
+// standard-library constructor with a shareableResults contract (such as context.Background,
+// context.WithCancel, or net.Listen), a conversion/boxing of a proven-shareable value (such as a
+// //gosree:imm concrete type boxed into context.Context or net.Listener), or a Phi whose edges
+// are all proven shareable.
+func isProvenShareable(st *state, v ssa.Value) bool {
+	return isProvenShareableSeen(st, v, nil)
+}
+
+func isProvenShareableSeen(st *state, v ssa.Value, seen map[ssa.Value]bool) bool {
+	if v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case *ssa.Const:
+		return true
+	case *ssa.MakeInterface:
+		// Boxing a value into an interface (even a shareable interface like error) is only
+		// shareable if the boxed concrete value itself is proven shareable.
+		return isProvenShareableSeen(st, x.X, seen)
+	case *ssa.ChangeInterface:
+		if isProvenShareableSeen(st, x.X, seen) {
+			return true
+		}
+	case *ssa.ChangeType:
+		if isProvenShareableSeen(st, x.X, seen) {
+			return true
+		}
+	case *ssa.Call:
+		cc := x.Common()
+		if !cc.IsInvoke() && cc.Signature().Results().Len() == 1 {
+			if callee := cc.StaticCallee(); callee != nil {
+				if c, ok := capContractFor(callee); ok && c.isShareableResult(0) {
+					return true
+				}
+			}
+		}
+	case *ssa.Extract:
+		if call, ok := x.Tuple.(*ssa.Call); ok {
+			cc := call.Common()
+			if !cc.IsInvoke() {
+				if callee := cc.StaticCallee(); callee != nil {
+					if c, ok := capContractFor(callee); ok && c.isShareableResult(x.Index) {
+						return true
+					}
+				}
+			}
+		}
+	case *ssa.Phi:
+		if len(x.Edges) > 0 {
+			if seen == nil {
+				seen = map[ssa.Value]bool{}
+			}
+			if seen[x] {
+				return true
+			}
+			seen[x] = true
+			allShareable := true
+			for _, e := range x.Edges {
+				if !isProvenShareableSeen(st, e, seen) {
+					allShareable = false
+					break
+				}
+			}
+			if allShareable {
+				return true
+			}
+		}
+	}
+	return st != nil && st.cls != nil && st.cls.Shareable(v.Type())
 }
 
 // capMethod says what a call of an interface method could do: under capContracts, or by what a
@@ -415,16 +545,19 @@ type structFieldKey struct {
 // of the address the store was made through (for a store to a field, the pointer to the struct):
 // the allocations it is, when the address itself says so (addressedAllocs).
 type indexedValue struct {
-	fn      *ssa.Function
-	v       ssa.Value
+	fn   *ssa.Function
+	v    ssa.Value
+	addr ssa.Value
+}
+
+type allocsCacheEntry struct {
 	at      []*ssa.Alloc
 	atKnown bool
 }
 
 // storedAt is the value v, stored in fn through the address addr.
 func storedAt(fn *ssa.Function, v, addr ssa.Value) indexedValue {
-	allocs, ok := addressedAllocs(addr, map[ssa.Value]bool{})
-	return indexedValue{fn: fn, v: v, at: allocs, atKnown: ok}
+	return indexedValue{fn: fn, v: v, addr: addr}
 }
 
 // addressedAllocs gives the allocations an address is, where the value itself says so: an
@@ -460,10 +593,36 @@ func addressedAllocs(v ssa.Value, seen map[ssa.Value]bool) (allocs []*ssa.Alloc,
 	return nil, false
 }
 
+// allocsOf resolves and caches addressedAllocs(addr) on contractIndex.
+func (ci *contractIndex) allocsOf(addr ssa.Value) allocsCacheEntry {
+	if ci != nil && ci.allocsCache != nil {
+		if e, ok := ci.allocsCache[addr]; ok {
+			return e
+		}
+	}
+	if ci != nil {
+		if ci.allocsSeen == nil {
+			ci.allocsSeen = map[ssa.Value]bool{}
+		} else {
+			clear(ci.allocsSeen)
+		}
+		allocs, ok := addressedAllocs(addr, ci.allocsSeen)
+		e := allocsCacheEntry{at: allocs, atKnown: ok}
+		if ci.allocsCache == nil {
+			ci.allocsCache = map[ssa.Value]allocsCacheEntry{}
+		}
+		ci.allocsCache[addr] = e
+		return e
+	}
+	allocs, ok := addressedAllocs(addr, map[ssa.Value]bool{})
+	return allocsCacheEntry{at: allocs, atKnown: ok}
+}
+
 // otherMemory reports whether the store is known to be made to memory other than the allocation
 // base. Two allocations are never the same memory, whatever their type.
-func (iv indexedValue) otherMemory(base *ssa.Alloc) bool {
-	return iv.atKnown && !slices.Contains(iv.at, base)
+func (ci *contractIndex) otherMemory(iv indexedValue, base *ssa.Alloc) bool {
+	e := ci.allocsOf(iv.addr)
+	return e.atKnown && !slices.Contains(e.at, base)
 }
 
 func derefStructTypeKey(ptrType types.Type) (string, bool) {
@@ -511,6 +670,8 @@ type contractIndex struct {
 	// variable, field or element it writes (*p = f): the stores that may be to a function
 	// variable whose address has gone where it is not read (writtenThroughPointer).
 	funcPointerStores []indexedValue
+	allocsCache       map[ssa.Value]allocsCacheEntry
+	allocsSeen        map[ssa.Value]bool
 	callForwards      map[*ssa.Function][]callForwardRule
 	retForwards       map[*ssa.Function][]retForwardRule
 	directPublish     map[*ssa.Function][]pubArgSpec
@@ -1648,7 +1809,20 @@ func (st *question) evalValueAsCallable(caller *ssa.Function, fnVal ssa.Value, c
 		return resolvedCallContract{}, false
 	}
 	var cands []candOutcome
+	seenFn := map[*ssa.Function]bool{}
+	seenLeaf := map[leafValue]bool{}
 	for _, lf := range leaves {
+		if fn, ok := lf.v.(*ssa.Function); ok {
+			if seenFn[fn] {
+				continue
+			}
+			seenFn[fn] = true
+		} else {
+			if seenLeaf[lf] {
+				continue
+			}
+			seenLeaf[lf] = true
+		}
 		switch x := lf.v.(type) {
 		case *ssa.Function:
 			cands = append(cands, st.evalFunctionOutcome(caller, x, callArgs, false, depth))
@@ -1955,9 +2129,8 @@ func (st *question) resolveCallContract(caller *ssa.Function, cc *ssa.CallCommon
 }
 
 type sharedLoadOrigin struct {
-	desc  string
-	pos   token.Pos
-	muted bool
+	desc string
+	pos  token.Pos
 }
 
 // checkSharedLoadWrites enforces the read-only `\imm` capability on values loaded from shared
@@ -1970,10 +2143,6 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 	var queue []*ssa.Function
 	enqueued := map[*ssa.Function]bool{}
 
-	// A value is muted only while every origin that reaches it is muted: a //gosree:unsafe on one
-	// Load never covers what another, unhatched Load reaches. An origin therefore changes at most
-	// once (muted to unmuted), so each (function, value) pair is queued at most twice and the
-	// worklist below terminates without a step cap.
 	add := func(fn *ssa.Function, v ssa.Value, orig sharedLoadOrigin) {
 		if fn == nil || v == nil || st.cls.Shareable(v.Type()) {
 			return
@@ -1982,7 +2151,7 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 			shared[fn] = map[ssa.Value]sharedLoadOrigin{}
 			order = append(order, fn)
 		}
-		if prev, exists := shared[fn][v]; exists && (!prev.muted || orig.muted) {
+		if _, exists := shared[fn][v]; exists {
 			return
 		}
 		shared[fn][v] = orig
@@ -2036,9 +2205,8 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 				desc = "shared atomic load"
 			}
 			seedCallResult(fn, callIns, sharedLoadOrigin{
-				desc:  desc,
-				pos:   callIns.Pos(),
-				muted: st.ix.Suppressed(callIns.Pos()),
+				desc: desc,
+				pos:  callIns.Pos(),
 			})
 		})
 	}
@@ -2046,17 +2214,14 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 		return
 	}
 
-	// A line is reported once per mutedness, so a muted report made before an unmuted origin
-	// arrived does not swallow the unmuted one.
 	type lineKey struct {
-		file  string
-		line  int
-		muted bool
+		file string
+		line int
 	}
 	reported := map[lineKey]bool{}
-	once := func(pos token.Pos, muted bool) bool {
+	once := func(pos token.Pos) bool {
 		p := st.pass.Fset.Position(pos)
-		k := lineKey{p.Filename, p.Line, muted}
+		k := lineKey{p.Filename, p.Line}
 		if reported[k] {
 			return false
 		}
@@ -2068,17 +2233,13 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 		// Where ins has no position (sharedLoadPos), the finding is reported at the Load, and that
 		// line does not tell two findings apart: their messages do (reportRelated).
 		pos, located, ok := st.sharedLoadPos(ins, orig)
-		if !ok || (located && !once(pos, orig.muted)) {
+		if !ok || (located && !once(pos)) {
 			return
 		}
-		prevMuted, prevAt := st.muted, st.transferAt
-		before := st.mutedFindings
-		st.muted, st.transferAt = orig.muted, orig.pos
+		prevAt := st.transferAt
+		st.transferAt = orig.pos
 		st.report(pos, Imm, detail)
-		st.muted, st.transferAt = prevMuted, prevAt
-		if orig.muted && st.mutedFindings > before {
-			st.ix.Mute(orig.pos)
-		}
+		st.transferAt = prevAt
 	}
 
 	// Findings are emitted only after the origins reach their fixpoint: a hatch is recorded as used
@@ -2098,19 +2259,10 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 		}
 		origins := shared[fn]
 		roots := make(map[ssa.Value]string, len(origins))
-		unmuted := make(map[ssa.Value]string, len(origins))
 		for v, o := range origins {
 			roots[v] = o.desc
-			if !o.muted {
-				unmuted[v] = o.desc
-			}
 		}
-		// rootOf prefers an unmuted origin: a value that several Loads reach (through a phi, or a
-		// cell stored on two paths) is muted only when no unhatched Load reaches it.
 		rootOf := func(v ssa.Value) (ssa.Value, bool) {
-			if r, ok := st.sharedLoadRoot(v, unmuted); ok {
-				return r, true
-			}
 			return st.sharedLoadRoot(v, roots)
 		}
 
