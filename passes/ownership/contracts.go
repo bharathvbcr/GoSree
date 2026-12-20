@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // capContract specifies the ownership/capability transfer contract of a standard-library
@@ -649,7 +651,7 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 		if name := bodyFn.Name(); bodyFn.Signature.Recv() != nil && len(bodyFn.Blocks) > 0 && !slices.Contains(ci.methodsNamed[name], bodyFn) {
 			ci.methodsNamed[name] = append(ci.methodsNamed[name], bodyFn)
 		}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			switch x := ins.(type) {
 			case *ssa.ChangeType:
 				from, okFrom := structValueTypeKey(x.X.Type())
@@ -759,7 +761,7 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 	// which are listed under the wrapper. Without it a method reached only through a value had no
 	// call in sight, and one that also had direct calls was read as if those were all.
 	for _, w := range wrappers {
-		forEachInstr(w, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(w, func(ins ssa.Instruction) {
 			c, ok := ins.(ssa.CallInstruction)
 			if !ok || c.Common().IsInvoke() {
 				return
@@ -818,7 +820,7 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 			continue
 		}
 		retCalls := returnedCallsOf(bodyFn)
-		forEachInstr(bodyFn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(bodyFn, func(ins ssa.Instruction) {
 			cIns, ok := ins.(ssa.CallInstruction)
 			if !ok {
 				return
@@ -902,7 +904,7 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 				continue
 			}
 			retCalls := returnedCallsOf(bodyFn)
-			forEachInstr(bodyFn, func(ins ssa.Instruction) {
+			ssautil.ForEachInstr(bodyFn, func(ins ssa.Instruction) {
 				cIns, ok := ins.(ssa.CallInstruction)
 				if !ok {
 					return
@@ -1103,7 +1105,7 @@ func fnReturnFreshness(st *state, bodyFn *ssa.Function) retFreshness {
 	}
 	sawRet := false
 	least := retFresh
-	forEachInstr(bodyFn, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(bodyFn, func(ins ssa.Instruction) {
 		ret, ok := ins.(*ssa.Return)
 		if !ok {
 			return
@@ -1178,7 +1180,7 @@ func returnedValueFreshness(st *state, bodyFn *ssa.Function, v ssa.Value, seen m
 
 func returnedCallsOf(fn *ssa.Function) map[ssa.CallInstruction]bool {
 	out := map[ssa.CallInstruction]bool{}
-	forEachInstr(fn, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		ret, ok := ins.(*ssa.Return)
 		if !ok || len(ret.Results) == 0 {
 			return
@@ -2009,7 +2011,7 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 		if len(fn.Blocks) == 0 {
 			continue
 		}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			callIns, ok := ins.(*ssa.Call)
 			if !ok {
 				return
@@ -2115,7 +2117,7 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 		bodyFn := canonicalBodyFn(fn)
 		hasRetForward := st.contracts != nil && len(st.contracts.retForwards[bodyFn]) > 0
 
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			defer st.sharedLoadCut(ins)()
 			if _, ok := spawnOf(ins); ok {
 				return
@@ -2328,7 +2330,7 @@ func invokedThrough(f *ssa.Function, names []string) []string {
 	if f.Synthetic == "" {
 		return names
 	}
-	forEachInstr(f, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(f, func(ins ssa.Instruction) {
 		if c, ok := ins.(ssa.CallInstruction); ok && c.Common().IsInvoke() && !slices.Contains(names, c.Common().Method.Name()) {
 			names = append(names, c.Common().Method.Name())
 		}
