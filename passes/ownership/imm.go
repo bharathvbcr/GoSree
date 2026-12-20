@@ -14,6 +14,7 @@ import (
 
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // validateImm decides which //gosree:imm annotations hold. An imm type must be a struct whose fields
@@ -159,7 +160,7 @@ func (st *state) checkImmStores(fn *ssa.Function) {
 			st.checkImmDerivedCalls(fv.Pos(), pt, fv, true, map[ssa.Value]bool{})
 		}
 	}
-	forEachInstr(fn, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		switch ins := ins.(type) {
 		case *ssa.Store:
 			st.checkImmStore(ins, final)
@@ -218,7 +219,12 @@ func (st *state) immInValueType(t types.Type) types.Type {
 }
 
 func (st *state) checkImmWrite(ins ssa.Instruction, addr ssa.Value) {
-	immType, x, firstPos := st.traceImmAddr(addr, map[ssa.Value]bool{})
+	if st.immSeen == nil {
+		st.immSeen = map[ssa.Value]bool{}
+	} else {
+		clear(st.immSeen)
+	}
+	immType, x, firstPos := st.traceImmAddr(addr, st.immSeen)
 	if immType == nil && addr != nil && addr.Type() != nil {
 		if sl, ok := addr.Type().Underlying().(*types.Slice); ok {
 			immType = st.immInValueType(sl.Elem())
@@ -676,7 +682,12 @@ func (st *state) checkImmStore(s *ssa.Store, final map[ssa.Value]bool) {
 		}
 	}
 	// Field or element store: walk back to the root, noting whether any step goes through imm memory.
-	immType, x, firstPos := st.traceImmAddr(s.Addr, map[ssa.Value]bool{})
+	if st.immSeen == nil {
+		st.immSeen = map[ssa.Value]bool{}
+	} else {
+		clear(st.immSeen)
+	}
+	immType, x, firstPos := st.traceImmAddr(s.Addr, st.immSeen)
 	if immType == nil {
 		return
 	}
@@ -774,16 +785,6 @@ func (st *state) checkImmAddr(a *ssa.Alloc) {
 	}
 }
 
-func unparen(e ast.Expr) ast.Expr {
-	for {
-		p, ok := e.(*ast.ParenExpr)
-		if !ok {
-			return e
-		}
-		e = p.X
-	}
-}
-
 func (st *state) checkImmBorrows(fn *ssa.Function) {
 	syntax := fn.Syntax()
 	if syntax == nil {
@@ -793,7 +794,7 @@ func (st *state) checkImmBorrows(fn *ssa.Function) {
 		switch stmt := n.(type) {
 		case *ast.AssignStmt:
 			for i, lhs := range stmt.Lhs {
-				id, ok := unparen(lhs).(*ast.Ident)
+				id, ok := ast.Unparen(lhs).(*ast.Ident)
 				if !ok {
 					continue
 				}
@@ -838,10 +839,10 @@ func (st *state) checkImmBorrows(fn *ssa.Function) {
 }
 
 func (st *state) checkMutBorrowExpr(pos token.Pos, expr ast.Expr) {
-	switch e := unparen(expr).(type) {
+	switch e := ast.Unparen(expr).(type) {
 	case *ast.UnaryExpr:
 		if e.Op == token.AND {
-			x := unparen(e.X)
+			x := ast.Unparen(e.X)
 			if sel, ok := x.(*ast.SelectorExpr); ok {
 				if imm := st.enclosingImmType(sel.X); imm != nil {
 					st.report(pos, Imm, fmt.Sprintf("cannot borrow field of immutable type %s as mutable", typeName(imm)))
@@ -894,7 +895,7 @@ func (st *state) checkMutBorrowExpr(pos token.Pos, expr ast.Expr) {
 func (st *state) enclosingImmType(expr ast.Expr) types.Type {
 	curr := expr
 	for curr != nil {
-		currExpr := unparen(curr)
+		currExpr := ast.Unparen(curr)
 		tv := st.pass.TypesInfo.TypeOf(currExpr)
 		if tv != nil {
 			elem := pointee(tv)
