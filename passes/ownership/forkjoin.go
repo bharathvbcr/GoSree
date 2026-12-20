@@ -135,9 +135,12 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 	}
 	switch sp.join {
 	case joinBalancedWaitGroup:
-		if recv := sp.receiver(); recv != nil && waitGroupGoBalanced(g.fn, recv) {
-			for _, w := range waitCalls(g.fn, recv, sp.waitMethod) {
-				join(w)
+		if recv := sp.receiver(); recv != nil {
+			// Validate counter balance and absence of stray Done/Add(-1)/escapes on the WaitGroup.
+			if so := syncObject(g.fn, recv); so != nil {
+				for _, w := range so.acquires {
+					join(w)
+				}
 			}
 		}
 	case joinReceiverWait:
@@ -178,54 +181,6 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 		}
 	}
 	return out
-}
-
-// waitGroupGoBalanced reports whether a WaitGroup used with WaitGroup.Go has no unbalancing
-// operations (such as a stray Done, a non-positive or non-constant Add, or an escaping use that
-// could decrement the counter early).
-func waitGroupGoBalanced(fn *ssa.Function, recv ssa.Value) bool {
-	refs := recv.Referrers()
-	if refs == nil {
-		return false
-	}
-	for _, r := range *refs {
-		switch r := r.(type) {
-		case *ssa.DebugRef:
-			continue
-		case *ssa.Call, *ssa.Defer:
-			cc := r.(ssa.CallInstruction).Common()
-			if cc.IsInvoke() || len(cc.Args) == 0 || cc.Args[0] != recv || slices.Contains(cc.Args[1:], recv) {
-				return false
-			}
-			callee := cc.StaticCallee()
-			if callee == nil {
-				return false
-			}
-			obj, ok := callee.Object().(*types.Func)
-			if !ok {
-				return false
-			}
-			switch funcFullName(obj) {
-			case "(*sync.WaitGroup).Go", "(*sync.WaitGroup).Wait":
-				// Go balances its own counter; Wait does not decrement it.
-			case "(*sync.WaitGroup).Add":
-				if len(cc.Args) < 2 {
-					return false
-				}
-				c, ok := cc.Args[1].(*ssa.Const)
-				if !ok || c.Value == nil || c.Int64() <= 0 {
-					return false
-				}
-			default:
-				// Includes (*sync.WaitGroup).Done and any unrecognized method.
-				return false
-			}
-		default:
-			// Escaping stores, captures, or conversions could call Done/Add(-1) elsewhere.
-			return false
-		}
-	}
-	return true
 }
 
 // waitCalls returns the non-deferred calls to the wait method on recv in fn. The receiver must be
@@ -361,11 +316,11 @@ func isChanCell(t types.Type) bool {
 }
 
 func isWaitGroupPtr(t types.Type) bool {
-	p, ok := t.(*types.Pointer)
+	p, ok := types.Unalias(t).(*types.Pointer)
 	if !ok {
 		return false
 	}
-	n, ok := p.Elem().(*types.Named)
+	n, ok := types.Unalias(p.Elem()).(*types.Named)
 	if !ok {
 		return false
 	}
@@ -514,9 +469,11 @@ func (so *syncObj) call(fn *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommo
 		if inParent && !deferred {
 			so.acquires = append(so.acquires, ins)
 		}
+	case "(*sync.WaitGroup).Go":
+		if !inParent || deferred {
+			return false
+		}
 	default:
-		// Includes (*sync.WaitGroup).Go: a WaitGroup that also starts callbacks is not a captured
-		// sync object here. Those callbacks join through their own Wait rule (computeJoins).
 		return false
 	}
 	return true

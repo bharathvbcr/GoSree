@@ -46,6 +46,54 @@ type spawnSite struct {
 	handlerOnly bool
 }
 
+// spawnSiteFromContract builds a spawnSite for ins/cc using the declarative callSpawnContract c at
+// argument index argIdx (which may differ from c.arg for interface invokes where the receiver is
+// not in cc.Args).
+func spawnSiteFromContract(ins ssa.Instruction, cc *ssa.CallCommon, name string, c callSpawnContract, argIdx int) (spawnSite, bool) {
+	if c.activatesFields != "" {
+		if len(cc.Args) == 0 {
+			return spawnSite{}, false
+		}
+		return spawnSite{
+			ins:             ins,
+			arg:             -1,
+			via:             name,
+			join:            c.join,
+			waitMethod:      c.waitMethod,
+			activatesFields: c.activatesFields,
+		}, true
+	}
+	if argIdx < 0 || argIdx >= len(cc.Args) {
+		return spawnSite{}, false
+	}
+	fnVal := cc.Args[argIdx]
+	repeated := c.mult == multRepeated
+	if c.mult == multConditional {
+		if !callbackCallsMethod(fnVal, c.triggerMethod) {
+			return spawnSite{}, false
+		}
+		repeated = true
+	}
+	if len(c.invalidators) > 0 {
+		if callIns, ok := ins.(*ssa.Call); ok && name == "time.AfterFunc" && timerCanRestart(callIns) {
+			repeated = true
+		}
+	}
+	return spawnSite{
+		ins:          ins,
+		fn:           fnVal,
+		arg:          argIdx,
+		via:          name,
+		repeated:     repeated,
+		ifaceMethod:  ifaceMethodFor(c.ifaceEntry),
+		join:         c.join,
+		waitMethod:   c.waitMethod,
+		stopMethod:   c.stopMethod,
+		invalidators: c.invalidators,
+		handlerOnly:  c.handlerOnly,
+	}, true
+}
+
 // spawnOf returns the spawn site ins is, if any.
 func spawnOf(ins ssa.Instruction) (spawnSite, bool) {
 	switch ins := ins.(type) {
@@ -60,52 +108,64 @@ func spawnOf(ins ssa.Instruction) (spawnSite, bool) {
 		if callee == nil {
 			return spawnSite{}, false
 		}
+		if orig := callee.Origin(); orig != nil {
+			callee = orig
+		}
 		obj, ok := callee.Object().(*types.Func)
 		if !ok {
 			return spawnSite{}, false
 		}
-		name := funcFullName(obj)
-		c, ok := callSpawnContracts[name]
+		c, name, ok := callSpawnContractForObj(obj)
 		if !ok {
 			return spawnSite{}, false
 		}
-		if c.activatesFields != "" {
-			if len(cc.Args) == 0 {
-				return spawnSite{}, false
+		return spawnSiteFromContract(ins, cc, name, c, c.arg)
+	}
+	return spawnSite{}, false
+}
+
+// spawnOf returns the spawn site ins is in fn, including interface invokes and dynamic function
+// variables whose concrete targets resolve to an entry in callSpawnContracts.
+func (st *state) spawnOf(fn *ssa.Function, ins ssa.Instruction) (spawnSite, bool) {
+	if sp, ok := spawnOf(ins); ok {
+		return sp, true
+	}
+	callIns, ok := ins.(*ssa.Call)
+	if !ok || st == nil || fn == nil {
+		return spawnSite{}, false
+	}
+	cc := callIns.Common()
+	if cc.IsInvoke() {
+		_, spHits, _, _ := st.interfaceCallTargets(fn, cc)
+		if len(spHits) > 0 {
+			h := spHits[0]
+			if sp, ok := spawnSiteFromContract(callIns, cc, h.name, h.contract, h.contract.arg-1); ok {
+				return sp, true
 			}
-			return spawnSite{
-				ins:             ins,
-				arg:             -1,
-				via:             name,
-				join:            c.join,
-				waitMethod:      c.waitMethod,
-				activatesFields: c.activatesFields,
-			}, true
 		}
-		if c.arg < 0 || c.arg >= len(cc.Args) {
-			return spawnSite{}, false
-		}
-		fnVal := cc.Args[c.arg]
-		repeated := c.mult == multRepeated
-		if c.mult == multConditional {
-			if !callbackCallsMethod(fnVal, c.triggerMethod) {
-				return spawnSite{}, false
+		return spawnSite{}, false
+	}
+	if cc.StaticCallee() == nil {
+		if targets, all := st.calledFunctions(fn, cc.Value); all {
+			for _, t := range targets {
+				if obj, ok := t.fn.Object().(*types.Func); ok {
+					if c, name, ok := callSpawnContractForObj(obj); ok {
+						if sp, ok := spawnSiteFromContract(callIns, cc, name, c, c.arg); ok {
+							return sp, true
+						}
+					}
+				}
 			}
-			repeated = true
 		}
-		return spawnSite{
-			ins:          ins,
-			fn:           fnVal,
-			arg:          c.arg,
-			via:          name,
-			repeated:     repeated,
-			ifaceMethod:  ifaceMethodFor(c.ifaceEntry),
-			join:         c.join,
-			waitMethod:   c.waitMethod,
-			stopMethod:   c.stopMethod,
-			invalidators: c.invalidators,
-			handlerOnly:  c.handlerOnly,
-		}, true
+		if gf, _ := st.globalFuncFact(cc.Value); gf != nil {
+			for _, name := range gf.SpawnerNames {
+				if c, ok := callSpawnContracts[name]; ok {
+					if sp, ok := spawnSiteFromContract(callIns, cc, name, c, c.arg); ok {
+						return sp, true
+					}
+				}
+			}
+		}
 	}
 	return spawnSite{}, false
 }
@@ -166,7 +226,7 @@ func isSpawnHandle(v ssa.Value, spawnCall *ssa.Call) bool {
 }
 
 // invalidatorCalls returns all calls in fn to any invalidating method of sp (such as
-// (*time.Timer).Reset on a time.AfterFunc handle).
+// (*time.Timer).Reset on a time.AfterFunc handle), following local cells and phis.
 func invalidatorCalls(fn *ssa.Function, sp spawnSite) []*ssa.Call {
 	if len(sp.invalidators) == 0 {
 		return nil
@@ -175,33 +235,56 @@ func invalidatorCalls(fn *ssa.Function, sp spawnSite) []*ssa.Call {
 	if !ok {
 		return nil
 	}
+	want := make(map[string]bool, len(sp.invalidators))
+	for _, inv := range sp.invalidators {
+		want[inv] = true
+	}
+	seen := map[ssa.Value]bool{}
 	var out []*ssa.Call
-	for _, b := range fn.Blocks {
-		for _, ins := range b.Instrs {
-			c, ok := ins.(*ssa.Call)
-			if !ok || c.Call.IsInvoke() || len(c.Call.Args) == 0 {
-				continue
+	var walkVal func(v ssa.Value)
+	var walkCell func(cell ssa.Value)
+
+	walkCell = func(cell ssa.Value) {
+		if seen[cell] || cell.Referrers() == nil {
+			return
+		}
+		seen[cell] = true
+		for _, r := range *cell.Referrers() {
+			if u, ok := r.(*ssa.UnOp); ok && u.Op == token.MUL {
+				walkVal(u)
 			}
-			if !isSpawnHandle(c.Call.Args[0], spawnCall) {
-				continue
-			}
-			callee := c.Call.StaticCallee()
-			if callee == nil {
-				continue
-			}
-			obj, ok := callee.Object().(*types.Func)
-			if !ok {
-				continue
-			}
-			name := funcFullName(obj)
-			for _, inv := range sp.invalidators {
-				if name == inv {
-					out = append(out, c)
-					break
+		}
+	}
+
+	walkVal = func(v ssa.Value) {
+		if seen[v] || v.Referrers() == nil {
+			return
+		}
+		seen[v] = true
+		for _, r := range *v.Referrers() {
+			switch r := r.(type) {
+			case *ssa.Phi:
+				walkVal(r)
+			case *ssa.Store:
+				if r.Val == v {
+					if alloc, ok := r.Addr.(*ssa.Alloc); ok {
+						walkCell(alloc)
+					}
+				}
+			case *ssa.Call:
+				cc := r.Common()
+				if r.Parent() == fn && !cc.IsInvoke() && len(cc.Args) >= 1 && cc.Args[0] == v {
+					if callee := cc.StaticCallee(); callee != nil {
+						if obj, ok := callee.Object().(*types.Func); ok && want[funcFullName(obj)] {
+							out = append(out, r)
+						}
+					}
 				}
 			}
 		}
 	}
+
+	walkVal(spawnCall)
 	return out
 }
 
@@ -212,6 +295,115 @@ func spawnInvalidated(sp spawnSite) bool {
 		return false
 	}
 	return len(invalidatorCalls(sp.ins.Parent(), sp)) > 0
+}
+
+// timerCanRestart reports whether the *time.Timer returned by a time.AfterFunc call may receive
+// (*time.Timer).Reset or escape to another function where Reset could be called.
+func timerCanRestart(call *ssa.Call) bool {
+	seen := map[ssa.Value]bool{}
+	var walkVal func(v ssa.Value) bool
+	var walkCell func(cell ssa.Value) bool
+
+	walkCell = func(cell ssa.Value) bool {
+		if seen[cell] {
+			return false
+		}
+		seen[cell] = true
+		if cell.Referrers() == nil {
+			return true
+		}
+		for _, r := range *cell.Referrers() {
+			switch r := r.(type) {
+			case *ssa.DebugRef:
+			case *ssa.Store:
+				if r.Addr != cell {
+					return true
+				}
+			case *ssa.UnOp:
+				if r.Op != token.MUL {
+					return true
+				}
+				if walkVal(r) {
+					return true
+				}
+			case *ssa.MakeClosure:
+				cf, ok := r.Fn.(*ssa.Function)
+				if !ok {
+					return true
+				}
+				for j, b := range r.Bindings {
+					if b == cell && j < len(cf.FreeVars) {
+						if walkCell(cf.FreeVars[j]) {
+							return true
+						}
+					}
+				}
+			default:
+				return true
+			}
+		}
+		return false
+	}
+
+	walkVal = func(v ssa.Value) bool {
+		if seen[v] {
+			return false
+		}
+		seen[v] = true
+		if v.Referrers() == nil {
+			return true
+		}
+		for _, r := range *v.Referrers() {
+			switch r := r.(type) {
+			case *ssa.DebugRef, *ssa.BinOp:
+			case *ssa.Phi:
+				if walkVal(r) {
+					return true
+				}
+			case *ssa.Store:
+				if r.Val != v {
+					return true
+				}
+				alloc, ok := r.Addr.(*ssa.Alloc)
+				if !ok {
+					return true
+				}
+				if walkCell(alloc) {
+					return true
+				}
+			case *ssa.MakeClosure:
+				cf, ok := r.Fn.(*ssa.Function)
+				if !ok {
+					return true
+				}
+				for j, b := range r.Bindings {
+					if b == v && j < len(cf.FreeVars) {
+						if walkVal(cf.FreeVars[j]) {
+							return true
+						}
+					}
+				}
+			case ssa.CallInstruction:
+				cc := r.Common()
+				if cc.IsInvoke() || len(cc.Args) != 1 || cc.Args[0] != v {
+					return true
+				}
+				callee := cc.StaticCallee()
+				if callee == nil {
+					return true
+				}
+				obj, ok := callee.Object().(*types.Func)
+				if !ok || funcFullName(obj) != "(*time.Timer).Stop" {
+					return true
+				}
+			default:
+				return true
+			}
+		}
+		return false
+	}
+
+	return walkVal(call)
 }
 
 // receiver returns the value a method spawner was called on.
@@ -385,6 +577,9 @@ func activatedFieldValues(sp spawnSite) []ssa.Value {
 			for _, fref := range *fa.Referrers() {
 				st, ok := fref.(*ssa.Store)
 				if !ok || st.Addr != fa {
+					continue
+				}
+				if c, isConst := st.Val.(*ssa.Const); isConst && c.IsNil() {
 					continue
 				}
 				if sp.activatesFields == "os/exec.Cmd" && isOSFileValue(st.Val) {

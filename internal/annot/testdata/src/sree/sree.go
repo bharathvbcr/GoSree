@@ -25,9 +25,9 @@ func sreeLocals() {
 	b2 := &x //gosree:rob
 	/*gosree:mut*/ b3 := &x
 	b4 := /*gosree:rob*/ &x
-	//gosree:unsafe testing sree suppression
+	//gosree:unsafe(SAFE001) testing sree suppression
 	_ = b1
-	//gosree:unsafe testing short sree suppression
+	//gosree:unsafe(SAFE001) testing short sree suppression
 	_ = b2
 	_ = b3
 	_ = b4

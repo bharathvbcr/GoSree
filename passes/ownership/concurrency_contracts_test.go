@@ -74,7 +74,7 @@ func afterFuncStopValid() {
 
 func afterFuncReset() {
 	j := &Job{}
-	t := time.AfterFunc(time.Hour, func() { j.ID++ })
+	t := time.AfterFunc(time.Hour, func() { j.ID++ }) // want "SAFE008"
 	t.Reset(0) // want "SAFE003"
 }
 
@@ -223,7 +223,7 @@ func (h *countingSlogHandler) Handle(ctx context.Context, r slog.Record) error {
 }
 
 func slogNewHandler(base slog.Handler) *slog.Logger {
-	return slog.New(&countingSlogHandler{Handler: base})
+	return slog.New(&countingSlogHandler{Handler: base}) // want "SAFE002"
 }
 
 func expvarPublishHandler() {

@@ -169,10 +169,9 @@ var callSpawnContracts = map[string]callSpawnContract{
 		triggerMethod: "(*testing.T).Parallel",
 	},
 	"log/slog.New": {
-		arg:         0,
-		mult:        multRepeated,
-		ifaceEntry:  "log/slog.Handler",
-		handlerOnly: true,
+		arg:        0,
+		mult:       multRepeated,
+		ifaceEntry: "log/slog.Handler",
 	},
 	"expvar.Publish": {
 		arg:        1,
@@ -304,6 +303,19 @@ func funcFullName(fn *types.Func) string {
 		return ""
 	}
 	return fn.Origin().FullName()
+}
+
+// callSpawnContractForObj returns the callSpawnContract for obj, if any.
+func callSpawnContractForObj(obj *types.Func) (callSpawnContract, string, bool) {
+	if obj == nil {
+		return callSpawnContract{}, "", false
+	}
+	name := funcFullName(obj)
+	c, ok := callSpawnContracts[name]
+	if !ok {
+		return callSpawnContract{}, "", false
+	}
+	return c, name, true
 }
 
 // ifaceMethodFor returns the concurrent entry-point method name for an interface entry key, or "".

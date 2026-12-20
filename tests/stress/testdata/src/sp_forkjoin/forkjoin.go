@@ -27,7 +27,7 @@ func wgGoStrayDone() {
 	wg.Go(func() { j.ID = 2 })
 	wg.Done()
 	wg.Wait()
-	j.ID = 1 // HIT(SAFE003): a stray Done lets Wait return while the callback runs. Witness sp_w_straydone
+	j.ID = 1 // HIT(SAFE003): stray Done invalidates WaitGroup.Go join. Witness sp_w_straydone
 }
 
 // The same with Add(-1).

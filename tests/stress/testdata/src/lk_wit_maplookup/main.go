@@ -23,7 +23,7 @@ func (s *Store) get(k string) int {
 	s.mu.Lock()
 	m := s.m
 	s.mu.Unlock()
-	return m[k] // MISS(SAFE009): reads the guarded map after Unlock
+	return m[k] // HIT(SAFE009): reads the guarded map after Unlock
 }
 
 func (s *Store) put(k string, v int) {

@@ -20,7 +20,7 @@ func main() {
 	wg.Add(2)
 	t := time.AfterFunc(0, func() {
 		started <- struct{}{}
-		j.Runs++
+		j.Runs++ // HIT(SAFE008): Reset re-runs the callback concurrently
 		wg.Done()
 	})
 	<-started

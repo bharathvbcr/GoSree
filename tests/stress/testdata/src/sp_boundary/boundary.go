@@ -118,7 +118,7 @@ func poolNew() *sync.Pool {
 func expvarFunc() {
 	n := 0
 	expvar.Publish("sp_boundary_n", expvar.Func(func() any { n++; return n })) // HIT(SAFE008): expvar.Func runs concurrently on /debug/vars handler goroutines
-	n = 5                                                                     // HIT(SAFE003): Publish makes the Func reachable from the /debug/vars handler goroutines at once
+	n = 5                                                                      // HIT(SAFE003): Publish makes the Func reachable from the /debug/vars handler goroutines at once
 }
 
 // testing: subtests that call t.Parallel run at the same time as each other (testing.go: Run
@@ -155,7 +155,7 @@ func (h *countHandler) Handle(ctx context.Context, r slog.Record) error {
 }
 
 func slogHandler(base slog.Handler) *slog.Logger {
-	return slog.New(&countHandler{Handler: base})
+	return slog.New(&countHandler{Handler: base}) // HIT(SAFE002): the unverified slog.Handler parameter base is registered as a handler; slog.Handler is an interface, so it has no shareable override (same policy as sp_launder's embedded context.Context)
 }
 
 // os/exec: a Stdout that is not an *os.File is filled by a goroutine Start creates (os/exec docs:
