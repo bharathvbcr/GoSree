@@ -3,10 +3,49 @@ package annot
 import (
 	"go/ast"
 	"go/token"
+	"strings"
+	"unicode"
 )
 
-// A hatch is one //gosree:unsafe scope. It covers the positions in [start, end) that are in none of
-// its holes. Which code that is follows one rule a reader can apply by eye:
+// validHatchRules lists every normalized GoSree diagnostic rule code that a //gosree:unsafe(...)
+// hatch may suppress. SAFE007 (malformed/stale directive) cannot be suppressed.
+var validHatchRules = map[string]bool{
+	"SAFE001":   true,
+	"SAFE002":   true,
+	"SAFE003":   true,
+	"SAFE004":   true,
+	"SAFE005":   true,
+	"SAFE006":   true,
+	"SAFE008":   true,
+	"SAFE009":   true,
+	"SAFE010":   true,
+	"BORROW001": true,
+	"BORROW002": true,
+	"BORROW003": true,
+	"BORROW004": true,
+	"CAP003":    true,
+	"ERR001":    true,
+	"ERR002":    true,
+	"ERR003":    true,
+	"ERR004":    true,
+	"ERR005":    true,
+	"SYNC001":   true,
+	"SYNC002":   true,
+	"SYNC003":   true,
+}
+
+// normalizeRule canonicalizes a rule or diagnostic category (e.g. "SAFE003-forkjoin" -> "SAFE003").
+func normalizeRule(rule string) string {
+	rule = strings.TrimSpace(rule)
+	if base, _, ok := strings.Cut(rule, "-"); ok {
+		rule = base
+	}
+	return strings.ToUpper(rule)
+}
+
+// A hatch is one //gosree:unsafe(RULE,...) scope. It covers the positions in [start, end) that are
+// in none of its holes, and only for the normalized rule codes in ruleSet. Which code that is
+// follows one rule a reader can apply by eye:
 //
 // A hatch covers the code written under it: on its own line above a statement, or in a declaration's
 // doc comment, it covers that whole statement or declaration (doc comment included); written on the
@@ -18,12 +57,23 @@ type hatch struct {
 	holes []span
 	// at and atEnd delimit the directive comment, where a stale hatch is reported.
 	at, atEnd token.Pos
+	// rules are the normalized rule codes this hatch suppresses, in source order.
+	rules   []string
+	ruleSet map[string]bool
 }
 
 // Hatch is a //gosree:unsafe directive: Pos and End delimit its comment.
-type Hatch struct{ Pos, End token.Pos }
+// Rule is non-empty when only a specific rule entry inside a multi-rule hatch is stale,
+// or empty when the entire hatch muted nothing.
+type Hatch struct {
+	Pos, End token.Pos
+	Rule     string
+}
 
-func (h *hatch) covers(pos token.Pos) bool {
+func (h *hatch) covers(pos token.Pos, rule string) bool {
+	if !h.ruleSet[rule] {
+		return false
+	}
 	if pos < h.start || pos >= h.end {
 		return false
 	}
@@ -50,12 +100,26 @@ func (h *hatch) sameScope(o *hatch) bool {
 	return true
 }
 
+// overlappingRule returns the first rule (in o's source order) that both h and o suppress, or "".
+func (h *hatch) overlappingRule(o *hatch) string {
+	for _, r := range o.rules {
+		if h.ruleSet[r] {
+			return r
+		}
+	}
+	return ""
+}
+
 // newHatch builds the hatch the directive c (in group cg) installs on target. inline is true when the
 // directive shares a line with the code it is attached to. It returns ok=false when the hatch would
 // cover nothing at all: a hatch on the line of an opening brace, which no reader can tell apart from a
 // hatch on the block's first statement.
-func newHatch(fset *token.FileSet, target ast.Node, cg *ast.CommentGroup, c *ast.Comment, inline bool) (*hatch, bool) {
-	h := &hatch{start: target.Pos(), end: target.End(), at: c.Pos(), atEnd: c.End()}
+func newHatch(fset *token.FileSet, target ast.Node, cg *ast.CommentGroup, c *ast.Comment, inline bool, rules []string) (*hatch, bool) {
+	ruleSet := make(map[string]bool, len(rules))
+	for _, r := range rules {
+		ruleSet[r] = true
+	}
+	h := &hatch{start: target.Pos(), end: target.End(), at: c.Pos(), atEnd: c.End(), rules: rules, ruleSet: ruleSet}
 	if doc := docOf(target); doc != nil && doc == cg {
 		// A declaration's doc comment is part of the declaration: it holds //go:linkname and the
 		// like, which the hatch on the declaration is about.
@@ -122,33 +186,72 @@ func docOf(n ast.Node) *ast.CommentGroup {
 	return nil
 }
 
-// UnsafeMatcherFromAST parses //gosree:unsafe <reason> directives in a single parsed AST
+// UnsafeMatcherFromAST parses //gosree:unsafe(RULE,...) <reason> directives in a single parsed AST
 // (without requiring type information) and returns a predicate reporting whether a token.Pos
-// lies inside any valid //gosree:unsafe scope.
-func UnsafeMatcherFromAST(fset *token.FileSet, file *ast.File) func(token.Pos) bool {
+// lies inside any valid //gosree:unsafe scope that explicitly lists rule.
+func UnsafeMatcherFromAST(fset *token.FileSet, file *ast.File) func(token.Pos, string) bool {
 	if fset == nil || file == nil {
-		return func(token.Pos) bool { return false }
+		return func(token.Pos, string) bool { return false }
 	}
 	var hatches []*hatch
-	starts, ends, _ := lineStarts(fset, file)
+	starts, ends, _, _ := lineStarts(fset, file)
 	for _, cg := range file.Comments {
 		for _, c := range cg.List {
-			_, verb, args, ok := parseDirective(c.Text)
-			if !ok || verb != "unsafe" || args == "" || !visibleReason(args) {
+			_, verb, args, hasRuleParen, ok := parseDirective(c.Text)
+			if !ok || verb != "unsafe" || !hasRuleParen {
+				continue
+			}
+			closeIdx := strings.IndexByte(args, ')')
+			if closeIdx < 0 {
+				continue
+			}
+			rawRules := args[1:closeIdx]
+			rest := args[closeIdx+1:]
+			if rest != "" {
+				if firstSpace := strings.IndexFunc(rest, unicode.IsSpace); firstSpace != 0 {
+					continue
+				}
+			}
+			reason := strings.TrimSpace(rest)
+			if reason == "" || !visibleReason(reason) || strings.TrimSpace(rawRules) == "" {
+				continue
+			}
+			var rules []string
+			seen := map[string]bool{}
+			valid := true
+			for _, part := range strings.Split(rawRules, ",") {
+				tok := strings.TrimSpace(part)
+				if tok == "" {
+					valid = false
+					break
+				}
+				norm := strings.ToUpper(tok)
+				if !validHatchRules[norm] || seen[norm] {
+					valid = false
+					break
+				}
+				seen[norm] = true
+				rules = append(rules, norm)
+			}
+			if !valid || len(rules) == 0 {
 				continue
 			}
 			target, inline := attach(fset, cg, c, starts, ends)
 			if target == nil {
 				continue
 			}
-			if h, ok := newHatch(fset, target, cg, c, inline); ok {
+			if h, ok := newHatch(fset, target, cg, c, inline, rules); ok {
 				hatches = append(hatches, h)
 			}
 		}
 	}
-	return func(pos token.Pos) bool {
+	return func(pos token.Pos, rule string) bool {
+		norm := normalizeRule(rule)
+		if norm == "" {
+			return false
+		}
 		for _, h := range hatches {
-			if h.covers(pos) {
+			if h.covers(pos, norm) {
 				return true
 			}
 		}

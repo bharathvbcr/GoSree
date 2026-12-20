@@ -18,6 +18,7 @@ type S struct {
 	e  int //gosree:guarded_by // want `SAFE007: //gosree:guarded_by needs one mutex name`
 
 	Exp int //gosree:guarded_by mu // want `SAFE007: //gosree:guarded_by on exported Exp`
+	f1, f2 int //gosree:guarded_by mu f1, missingField // want `SAFE007: //gosree:guarded_by names "missingField", which is not a field declared on this line`
 }
 
 // An embedded mutex is named by its type.
@@ -36,6 +37,7 @@ var total int //gosree:guarded_by gmu
 var notMu int
 
 var other int //gosree:guarded_by notMu // want `SAFE007: //gosree:guarded_by names notMu, which is not a sync.Mutex`
+var pkgA, pkgB int //gosree:guarded_by gmu pkgA, missingPkg // want `SAFE007: //gosree:guarded_by names "missingPkg", which is not a variable declared on this line`
 
 //gosree:holds mu
 func (s *S) bumpLocked() { s.n++ }
@@ -63,10 +65,12 @@ func local() {
 	var later sync.Mutex
 	x = 2        //gosree:guarded_by lmu // want `SAFE007: //gosree:guarded_by must be on a struct field or a variable declaration`
 	x, w := 3, 4 //gosree:guarded_by lmu // want `SAFE007: //gosree:guarded_by on a := that redeclares x; declare guarded variables on their own line`
+	u1, u2 := 5, 6 //gosree:guarded_by lmu u1, missingLocal // want `SAFE007: //gosree:guarded_by names "missingLocal", which is not a variable declared on this line`
+	var _ = 7      //gosree:guarded_by lmu // want `SAFE007: //gosree:guarded_by matches no declared variable`
 	func() {
 		var inner int //gosree:guarded_by lmu
 		_ = inner
 	}()
 	_, _, _, _, _, _, _, _ = &lmu, &lrw, &later, x, y, z, c, w
-	_, _, _ = p, bad, early
+	_, _, _, _, _ = p, bad, early, u1, u2
 }

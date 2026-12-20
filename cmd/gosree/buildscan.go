@@ -21,10 +21,9 @@ type excludedPkgFindings struct {
 }
 
 // scanExcludedPackages discovers build-excluded .go files (behind //go:build constraints,
-// GOOS/GOARCH suffixes, or ignore tags) in the package directories matched by args and scans
+// GOOS/GOARCH suffixes, or ignore tags) in the package directories matched by pkgArgs and scans
 // them with unsafeban.ScanExcludedFile.
-func scanExcludedPackages(args []string, testsOff bool) []excludedPkgFindings {
-	pkgArgs := packageArgs(args)
+func scanExcludedPackages(pkgArgs, tags []string, testsOff bool) []excludedPkgFindings {
 	if len(pkgArgs) == 0 {
 		return nil
 	}
@@ -93,7 +92,7 @@ func scanExcludedPackages(args []string, testsOff bool) []excludedPkgFindings {
 	}
 
 	if len(patterns) > 0 {
-		pkgs, err := goListExcluded(patterns)
+		pkgs, err := goListExcluded(tags, patterns)
 		if err == nil {
 			for _, pkg := range pkgs {
 				if pkg.Dir == "" || len(pkg.IgnoredGoFiles) == 0 {
@@ -144,12 +143,17 @@ type goListPkg struct {
 	IgnoredGoFiles []string `json:"IgnoredGoFiles"`
 }
 
-// goListExcluded runs `go list -e -json` (honouring GOFLAGS, including -tags) to retrieve
+// goListExcluded runs `go list -e -json` with explicit -tags (never mutating GOFLAGS) to retrieve
 // package directories and IgnoredGoFiles for the given patterns.
-func goListExcluded(patterns []string) ([]goListPkg, error) {
+func goListExcluded(tags, patterns []string) ([]goListPkg, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), goListTimeout)
 	defer cancel()
-	args := append([]string{"list", "-e", "-json", "--"}, patterns...)
+	args := []string{"list", "-e"}
+	if len(tags) > 0 {
+		args = append(args, "-tags="+strings.Join(tags, ","))
+	}
+	args = append(args, "-json", "--")
+	args = append(args, patterns...)
 	out, err := exec.CommandContext(ctx, "go", args...).Output()
 	if err != nil && len(bytes.TrimSpace(out)) == 0 {
 		return nil, fmt.Errorf("go list -json: %w", err)

@@ -65,7 +65,7 @@ func DiscoverExcludedFiles(dir string, loaded map[string]bool, includeTests bool
 }
 
 // ScanExcludedFile parses filename with go/parser and inspects its AST for SAFE001 escape
-// hatches not muted by //gosree:unsafe <reason>: unsafe pointer members, import "C",
+// hatches not muted by //gosree:unsafe(SAFE001) <reason>: unsafe pointer members, import "C",
 // //go:linkname, //go:noescape, bodyless functions, raw syscall.*Syscall* calls, and banned
 // reflect calls.
 func ScanExcludedFile(filename string) ([]ExcludedFinding, error) {
@@ -79,7 +79,7 @@ func ScanExcludedFile(filename string) ([]ExcludedFinding, error) {
 	var findings []ExcludedFinding
 	seen := map[ExcludedFinding]bool{}
 	report := func(pos token.Pos, msg string) {
-		if muted(pos) {
+		if muted(pos, Category) {
 			return
 		}
 		p := fset.PositionFor(pos, false)
@@ -111,7 +111,7 @@ func ScanExcludedFile(filename string) ([]ExcludedFinding, error) {
 		}
 		switch path {
 		case "C":
-			report(imp.Pos(), `cgo (import "C") bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>`)
+			report(imp.Pos(), `cgo (import "C") bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>`)
 		case "unsafe":
 			switch localName {
 			case "":
@@ -180,11 +180,11 @@ func ScanExcludedFile(filename string) ([]ExcludedFinding, error) {
 		case *ast.SelectorExpr:
 			if id, ok := ast.Unparen(x.X).(*ast.Ident); ok {
 				if unsafeNames[id.Name] && unsafeMembers[x.Sel.Name] {
-					report(x.Sel.Pos(), "unsafe."+x.Sel.Name+" bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>")
+					report(x.Sel.Pos(), "unsafe."+x.Sel.Name+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 					return true
 				}
 				if syscallNames[id.Name] && isRawSyscallName(x.Sel.Name) {
-					report(x.Pos(), "syscall."+x.Sel.Name+" bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>")
+					report(x.Pos(), "syscall."+x.Sel.Name+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 					return true
 				}
 				if reflectNames[id.Name] && isBannedReflectPkgSymbol(x.Sel.Name) {
@@ -200,9 +200,9 @@ func ScanExcludedFile(filename string) ([]ExcludedFinding, error) {
 				return true
 			}
 			if dotUnsafe && unsafeMembers[x.Name] {
-				report(x.Pos(), "unsafe."+x.Name+" bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>")
+				report(x.Pos(), "unsafe."+x.Name+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 			} else if dotSyscall && isRawSyscallName(x.Name) {
-				report(x.Pos(), "syscall."+x.Name+" bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>")
+				report(x.Pos(), "syscall."+x.Name+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 			} else if dotReflect && isBannedReflectPkgSymbol(x.Name) {
 				report(x.Pos(), "reflect."+x.Name+" writes or exposes memory through reflection")
 			}

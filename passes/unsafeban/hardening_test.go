@@ -32,7 +32,7 @@ func allowedSyscall() int {
 	return syscall.Getpid()
 }
 
-//gosree:unsafe reviewed low-level syscall wrapper
+//gosree:unsafe(SAFE001) reviewed low-level syscall wrapper
 func mutedSyscall(fd, addr uintptr) {
 	_, _, _ = syscall.Syscall(syscall.SYS_READ, fd, addr, 16)
 }
@@ -83,7 +83,7 @@ func badViaIface(v reflect.Value) {
 	_ = d.CallSlice(nil)    // want "SAFE001: reflect.Value.CallSlice writes or exposes memory through reflection"
 }
 
-//gosree:unsafe reviewed dynamic dispatch
+//gosree:unsafe(SAFE001) reviewed dynamic dispatch
 func mutedDispatch(v reflect.Value, cases []reflect.SelectCase) {
 	_, _, _ = reflect.Select(cases)
 	_ = v.MethodByName("Write").Call(nil)
@@ -138,7 +138,7 @@ func viaLocalIface(p *int) {
 	}
 }
 
-//gosree:unsafe audited wrapper call
+//gosree:unsafe(SAFE001) audited wrapper call
 func muted(p *int) {
 	s := wrap.NewSetter(p)
 	s.SetInt(1)
@@ -181,7 +181,7 @@ func bad(p *int, v reflect.Value, cases []reflect.SelectCase) {
 	_ = reflect.ValueOf(p).Pointer()
 }
 
-//gosree:unsafe reviewed platform shim
+//gosree:unsafe(SAFE001) reviewed platform shim
 func allowed(p *int) {
 	_ = u.Pointer(p)
 	_, _, _ = syscall.Syscall(0, 0, 0, 0)

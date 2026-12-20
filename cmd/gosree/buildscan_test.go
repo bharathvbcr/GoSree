@@ -127,7 +127,7 @@ func Clean(x int) int { return x + 1 }
 
 import "unsafe"
 
-//gosree:unsafe reviewed windows interop
+//gosree:unsafe(SAFE001) reviewed windows interop
 func punWindows(p *int) *float64 { return (*float64)(unsafe.Pointer(p)) }
 `,
 	}
