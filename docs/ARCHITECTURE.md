@@ -42,7 +42,7 @@ flowchart TD
         Lower["SSA CFG lowering + AST scan\n(passes/errcheck/lower.go, astscan.go)"]
         Bridge["Wire frame GSE1 / GSR1\n(internal/gusseterr)"]
         RustEngine["Rust solver via gusset\n(rust/gosree-errsolve)\nunix and cgo only"]
-        GoOracle["Pure-Go reference oracle\n(internal/gusseterr/oracle.go)\n!unix or !cgo"]
+        GoOracle["Pure-Go reference oracle\n(internal/gusseterr/oracle.go)\n!(linux || darwin) or !cgo"]
     end
 
     subgraph Tooling ["Toolchain & Drivers"]
@@ -253,7 +253,7 @@ flowchart LR
 **Data flow.**
 1. `run` collects every source function and its anonymous closures (`collectPackageFuncs`, `errcheck.go`).
 2. Each function's SSA CFG is lowered to a `gusseterr.FuncIR`, with facts the AST supplies (shadowing, blanked tuple assignments, discarded calls) merged in (`lowerFunc` in `lower.go`; `scanFuncAST` in `astscan.go`).
-3. `gusseterr.Solve` encodes the whole package as one batched request frame, crosses into the solver once, and decodes the response (`engine_unix.go`). On `unix && cgo` the solver is the Rust crate `rust/gosree-errsolve`, linked in-process through gusset (`rust/gusset-engine` builds the `gusset` static library). On `!unix || !cgo` the same call runs the pure-Go oracle (`engine_other.go`), which is documented as bit-exact; `internal/gusseterr/parity_test.go` compares the two.
+3. `gusseterr.Solve` encodes the whole package as one batched request frame, crosses into the solver once, and decodes the response (`engine_unix.go`). On `(linux || darwin) && cgo` the solver is the Rust crate `rust/gosree-errsolve`, linked in-process through gusset (`rust/gusset-engine` builds the `gusset` static library). On `!(linux || darwin) || !cgo` the same call runs the pure-Go oracle (`engine_other.go`), which is documented as bit-exact; `internal/gusseterr/parity_test.go` compares the two.
 4. A solver error fails the package analysis (`run` returns it as `safeerr solver failed`); it is not reported as a clean result.
 
 **Where results surface.**
@@ -435,7 +435,7 @@ flowchart TD
     subgraph gusseterr_internals ["internal/gusseterr (Internal Modules)"]
         gusseterr_wire["wire.go (GSE1/GSR1 frames)"]
         gusseterr_unix["engine_unix.go (unix and cgo)"]
-        gusseterr_other["engine_other.go (!unix or !cgo)"]
+        gusseterr_other["engine_other.go (!(linux || darwin) or !cgo)"]
         gusseterr_oracle["oracle.go (pure-Go solver)"]
     end
     internal_gusseterr -.-> gusseterr_internals
