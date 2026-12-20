@@ -15,7 +15,7 @@ import (
 
 func loadCensusModule(t *testing.T, dir string) []*packages.Package {
 	t.Helper()
-	pkgs, err := packages.Load(&packages.Config{Mode: packages.LoadAllSyntax, Dir: dir}, "./...")
+	pkgs, err := packages.Load(&packages.Config{Mode: packageLoadMode, Dir: dir}, "./...")
 	if err != nil {
 		t.Fatal(err)
 	}
