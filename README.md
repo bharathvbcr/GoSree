@@ -42,7 +42,7 @@ The code stays plain, idiomatic Go: annotations are comments (`//gosree:`) or ze
 | **Read-Only Borrow (`\rob`)** | `//gosree:rob p` · `//gosree:ref p` · `//gosree:rob` on a local binding | `cap.Ref[T]` / `cap.Rob[T]` | Stack-confined shared read-only borrow (`&T`); multiple readers allowed, no concurrent `\mub`, no heap/goroutine escape | `BORROW001`–`004`, `CAP003` |
 | **Guarded Memory** | `//gosree:guarded_by mu [x, y]` | — | Unexported struct field, package global, or local variable accessed only while mutex `mu` is held (`RLock` for reads, `Lock` for writes) | `SAFE009`; `SAFE007` for a malformed declaration |
 | **Lock Precondition** | `//gosree:holds mu` | — | Function or method requires caller to hold `mu` on every incoming CFG path and must not unlock it | `SAFE007` (unlocks `mu`), `SAFE009` (called without `mu`) |
-| **Escape Hatch** | `//gosree:unsafe <reason>` | — | Audited, reason-mandatory suppression for a declaration, transfer, or statement; counted in the module hatch ratio | `SAFE007` (missing reason), `ownership.Stats` |
+| **Escape Hatch** | `//gosree:unsafe(RULE[,RULE]) <reason>` | — | Audited, reason-mandatory suppression of the named rules for a declaration, transfer, or statement; mutes only findings at its own position; counted in the module hatch ratio | `SAFE007` (missing rule list, unknown rule or missing reason), `ownership.Stats` |
 
 Those are all the verbs: `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut`, `ref`. The block form `/*gosree:mut*/` reads the same way. A comment that looks like a directive but is not one (`// gosree:iso p`, `//Gosree:holds mu`) is reported as `SAFE007` so it cannot silently do nothing; a comment with any other prefix is plain prose.
 
@@ -116,17 +116,17 @@ flowchart TD
 
 ### Analyzers
 
-`cmd/gosree` registers five analyzers, in this order ([`cmd/gosree/main.go`](cmd/gosree/main.go)):
+`cmd/gosree` and `gosree-gate` register seven analyzers, in this order (`Analyzers()` in [`internal/pipeline`](internal/pipeline/pipeline.go)):
 
 | Analyzer (`-NAME` flag) | Package | Rules |
 |---|---|---|
 | `safeannot` | [`internal/annot`](internal/annot/annot.go) | Directive parsing; `SAFE007` (malformed directives, near misses, bad `guarded_by` declarations, missing hatch reasons) |
 | `safeunsafe` | [`passes/unsafeban`](passes/unsafeban/unsafeban.go) | `SAFE001` |
-| `safeownership` | [`passes/ownership`](passes/ownership/ownership.go) | `SAFE002`–`SAFE006`, `SAFE007` (a `holds` function that unlocks its mutex), `SAFE008`, `SAFE009`, `CAP003` |
+| `safeownership` | [`passes/ownership`](passes/ownership/ownership.go) | `SAFE002`–`SAFE006`, `SAFE007` (a `holds` function that unlocks its mutex), `SAFE008`, `SAFE009`, `SAFE010`, `CAP003` |
 | `borrow` | [`passes/borrow`](passes/borrow/borrow.go) | `BORROW001`–`BORROW004` |
 | `safeerr` | [`passes/errcheck`](passes/errcheck/errcheck.go) | `ERR001`–`ERR005` |
-
-A sixth analyzer, `safestale` ([`internal/annot/stale`](internal/annot/stale/stale.go)), requires the five above and reports escape hatches that mute nothing (`SAFE007`). The driver does not register it; `cmd/gosree-corpus` runs it to count stale hatches (`unsafe_stale`), and its own tests run it.
+| `syncproto` | [`passes/syncproto`](passes/syncproto/syncproto.go) | `SYNC001`–`SYNC003` |
+| `safestale` | [`internal/annot/stale`](internal/annot/stale/stale.go) | `SAFE007` for escape hatches that mute nothing; it requires the six above, so it runs after every pass that mutes. `cmd/gosree-corpus` also runs it to count stale hatches (`unsafe_stale`) |
 
 ---
 
@@ -200,7 +200,7 @@ go build -toolexec=$(pwd)/build/gosree-gate ./...
 
 - **Salted `GOCACHE` keys (no `-a` required).** `gosree-gate` salts `compile -V=full` with a deterministic fingerprint of `gosree-gate`, `gosree`, and the active policy, so gated builds never reuse ungated `GOCACHE` artifacts while unchanged gated builds remain incremental.
 - **Single-pass `unitchecker` with sidecar `.vetx` fact reuse.** Each compiled package is analysed once using `-importcfg` and cached `.vetx` facts (`$GOSREE_GATE_CACHE` or `$GOCACHE/gosree-vetx`), avoiding transitive re-analysis. Missing sidecar `.vetx` entries fail closed with a rebuild diagnostic.
-- **Finds the checker** at `$GOSREE_BIN`, next to `gosree-gate`, or on `PATH` (invoked in `unitchecker` mode). With none, it runs its built-in `unitchecker` driver with all five analyzers.
+- **Finds the checker** at `$GOSREE_BIN`, next to `gosree-gate`, or on `PATH` (invoked in `unitchecker` mode). With none, it runs its built-in `unitchecker` driver with the same seven analyzers.
 - **Fails closed.** A finding, policy error, missing sidecar `.vetx` entry, or analysis failure makes the compile step exit 3 before any object file is written, and `go build` then exits 1.
 - **Exempts only the real standard library.** `-gcflags=-std`, symlinks into `GOROOT`, and mixed user/cgo files do not exempt your own code.
 - **Configurable third-party policy.** Defaults to strict `enforce` for all non-stdlib packages. Configure per-prefix `enforce`, `facts-only` (`VetxOnly: true`, preserving cross-package `ownership` and `errcheck` facts), or `skip` rules via `$GOSREE_GATE_POLICY` or `.gosree-gate.json`.
@@ -378,7 +378,7 @@ func update(p *int) { *p++ }
 //gosree:rob p          // on a func: parameter p is a read-only second-class borrow (&T)
 func read(p *int) int { return *p }
 
-//gosree:unsafe <reason> // exempts the next statement, or the whole function from its doc comment
+//gosree:unsafe(SAFE003) <reason> // mutes the named rules in the next statement, or the whole function from its doc comment
 
 type Server struct {
 	mu   sync.Mutex
@@ -593,9 +593,9 @@ Per annotated test, the categories without the directives and with them, as pred
 go run ./cmd/gosree-corpus -module ~/src/service [-tests] [packages]
 ```
 
-This analyses any module (patterns default to `./...`) and prints, per package and in total, the transfers GoSree checked, how many needed `//gosree:unsafe` (a transfer counts once, and only if the directive actually muted a finding), the findings the ownership pass muted, and the findings that remain. The JSON goes to `build/module-report.json`. With `-tests`, each package is counted once through its test variant, so no file is counted twice. It reads `ownership.Stats`, which the analyzer returns for every package, and the stale analyzer's result, so a driver never parses diagnostic text.
+This analyses any module (patterns default to `./...`) and prints, per package and in total, the transfers GoSree checked, how many needed `//gosree:unsafe` (a transfer counts once, when at least one finding it caused was muted, at the transfer, at a use after it or at a write in a handler it registered), the findings the ownership pass muted, and the findings that remain. The JSON goes to `build/module-report.json`. With `-tests`, each package is counted once through its test variant, so no file is counted twice. It reads `ownership.Stats`, which the analyzer returns for every package, and the stale analyzer's result, so a driver never parses diagnostic text.
 
-The hatch ratio, suppressed transfers over transfers, is the measurand of the [abandon criterion](docs/ROADMAP.md). Callbacks count as transfers, so a `net/http` service's handlers are in the denominator. Goroutines started by a library function missing from the spawner table are not. Beside the ratio the report counts:
+The hatch ratio, suppressed transfers over transfers, is the measurand of the [abandon criterion](docs/ROADMAP.md). Callbacks count as transfers, so a `net/http` service's handlers are in the denominator. Goroutines started by a library function missing from the spawner table are not. The numerator changed on the analysis stack (2026-12-19): a transfer now counts when any finding it caused was muted, wherever the hatch sits, where before only a mute at the transfer itself counted, so ratios measured earlier, the reference service figures in the ROADMAP among them, are not comparable with ratios measured now. Beside the ratio the report counts:
 - flagged transfers (any finding, muted or not) and clean ones;
 - `//gosree:unsafe` directives that muted nothing (`unsafe_stale`), taken from `safestale` after every pass that mutes (borrow and errcheck run as its dependencies);
 - the checked claims: `guarded_by`, `holds`, valid imm types and iso parameters.
@@ -658,7 +658,7 @@ go test ./tests/stress -short               # markers and harness self-tests onl
 go test ./tests/stress -run TestStress -v   # print the per-rule HIT / MISS / FP ledger
 ```
 
-The stress ledger records **644 hits locked**, 183 known misses, 45 known false positives, and 0 crashes across 146 fixture packages in 136 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-11-13). Of its 58 runtime witnesses, 25 are convicted statically (`HIT` only).
+The stress ledger records **762 hits locked**, 92 known misses, 46 known false positives, and 0 crashes across 146 fixture packages in 136 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-12-19). Of its 58 runtime witnesses, 46 are convicted statically (`HIT` only).
 
 Each rule has `analysistest` cases with `// want` expectations, so a disabled rule fails its test:
 - [`cmd/gosree/`](cmd/gosree/main.go): the multichecker driver for standalone and `go vet -vettool` execution, with the exit-code and flag preflight ([`preflight.go`](cmd/gosree/preflight.go), tested in `cmd/gosree/preflight_test.go` and `cmd/gosree/main_test.go`).

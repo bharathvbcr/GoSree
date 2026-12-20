@@ -32,12 +32,12 @@ var tier2WorklistBudget = 8192
 // tier2MaxAccessDepth bounds intra-package callee recursion when collecting place footprints.
 const tier2MaxAccessDepth = 6
 
-type accessKind uint8
+type placeAccessKind uint8
 
 const (
-	accessRead accessKind = iota
-	accessWrite
-	accessAtomic
+	placeAccessRead placeAccessKind = iota
+	placeAccessWrite
+	placeAccessAtomic
 )
 
 type heldLock struct {
@@ -47,7 +47,7 @@ type heldLock struct {
 
 type placeAccess struct {
 	place place
-	kind  accessKind
+	kind  placeAccessKind
 	instr ssa.Instruction
 	fn    *ssa.Function
 	// locks are the local mutex Alloc/FreeVar roots held at instr.
@@ -1038,7 +1038,7 @@ func isScalarAtomicEvent(e event) bool {
 }
 
 func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins ssa.Instruction, rootMap map[ssa.Value]place, lockBefore map[ssa.Instruction]lockset, seenFns map[*ssa.Function]bool, depth int, out *[]placeAccess) bool {
-	addAcc := func(v ssa.Value, kind accessKind) {
+	addAcc := func(v ssa.Value, kind placeAccessKind) {
 		p, ok := placeOf(v)
 		if !ok {
 			return
@@ -1066,16 +1066,16 @@ func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins 
 			return
 		}
 		locks := st.locksHeldAt(ins, lockBefore, rootMap)
-		*out = append(*out, placeAccess{place: mp.appendStep(placeStep{kind: stepHeader}), kind: accessRead, instr: ins, fn: fn, locks: locks})
+		*out = append(*out, placeAccess{place: mp.appendStep(placeStep{kind: stepHeader}), kind: placeAccessRead, instr: ins, fn: fn, locks: locks})
 	}
 
 	switch x := ins.(type) {
 	case *ssa.Store:
 		// If storing into a slice/map/pointer variable cell, that writes the header/cell.
-		addAcc(x.Addr, accessWrite)
+		addAcc(x.Addr, placeAccessWrite)
 		return true
 	case *ssa.MapUpdate:
-		addAcc(x.Map, accessWrite)
+		addAcc(x.Map, placeAccessWrite)
 		return true
 	case *ssa.UnOp:
 		if x.Op == token.MUL {
@@ -1086,27 +1086,27 @@ func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins 
 					return true
 				}
 			}
-			addAcc(x.X, accessRead)
+			addAcc(x.X, placeAccessRead)
 		}
 		return true
 	case *ssa.Lookup:
-		addAcc(x.X, accessRead)
+		addAcc(x.X, placeAccessRead)
 		return true
 	case *ssa.Next:
-		addAcc(x.Iter, accessRead)
+		addAcc(x.Iter, placeAccessRead)
 		return true
 	case *ssa.Range:
-		addAcc(x.X, accessRead)
+		addAcc(x.X, placeAccessRead)
 		return true
 	case *ssa.Field:
-		addAcc(x.X, accessRead)
+		addAcc(x.X, placeAccessRead)
 		return true
 	case *ssa.Index:
-		addAcc(x, accessRead)
+		addAcc(x, placeAccessRead)
 		return true
 	case *ssa.Convert:
 		if _, isSlice := x.X.Type().Underlying().(*types.Slice); isSlice {
-			addAcc(x.X, accessRead)
+			addAcc(x.X, placeAccessRead)
 		}
 		return true
 	case *ssa.Call:
@@ -1118,19 +1118,19 @@ func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins 
 					if _, isSlice := cc.Args[0].Type().Underlying().(*types.Slice); isSlice {
 						addHeaderRead(cc.Args[0])
 					} else {
-						addAcc(cc.Args[0], accessRead)
+						addAcc(cc.Args[0], placeAccessRead)
 					}
 				}
 				return true
 			case "delete", "clear":
 				if len(cc.Args) > 0 {
-					addAcc(cc.Args[0], accessWrite)
+					addAcc(cc.Args[0], placeAccessWrite)
 				}
 				return true
 			case "copy":
 				if len(cc.Args) >= 2 {
-					addAcc(cc.Args[0], accessWrite)
-					addAcc(cc.Args[1], accessRead)
+					addAcc(cc.Args[0], placeAccessWrite)
+					addAcc(cc.Args[1], placeAccessRead)
 				}
 				return true
 			case "append":
@@ -1144,7 +1144,7 @@ func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins 
 								locks := st.locksHeldAt(ins, lockBefore, rootMap)
 								*out = append(*out, placeAccess{
 									place: mp.appendStep(placeStep{kind: stepWildcard}),
-									kind:  accessWrite,
+									kind:  placeAccessWrite,
 									instr: ins,
 									fn:    fn,
 									locks: locks,
@@ -1154,7 +1154,7 @@ func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins 
 					}
 				}
 				if len(cc.Args) >= 2 {
-					addAcc(cc.Args[1], accessRead)
+					addAcc(cc.Args[1], placeAccessRead)
 				}
 				return true
 			}
@@ -1162,7 +1162,7 @@ func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins 
 		}
 		if isAtomicCall(cc) {
 			if len(cc.Args) > 0 {
-				addAcc(cc.Args[0], accessAtomic)
+				addAcc(cc.Args[0], placeAccessAtomic)
 			}
 			return true
 		}
@@ -1171,7 +1171,7 @@ func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins 
 				if p, ok := placeOf(a); ok {
 					if _, mapped := mapPlaceToParent(p, rootMap); mapped {
 						if !st.cls.Shareable(a.Type()) {
-							addAcc(a, accessWrite)
+							addAcc(a, placeAccessWrite)
 						}
 					}
 				}
@@ -1212,7 +1212,7 @@ func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins 
 			for _, a := range cc.Args {
 				if p, ok := placeOf(a); ok {
 					if _, mapped := mapPlaceToParent(p, rootMap); mapped && !st.cls.Shareable(a.Type()) {
-						addAcc(a, accessWrite)
+						addAcc(a, placeAccessWrite)
 					}
 				}
 			}
@@ -1258,9 +1258,9 @@ func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins 
 						continue
 					}
 					if sum.writes(i) {
-						addAcc(a, accessWrite)
+						addAcc(a, placeAccessWrite)
 					} else {
-						addAcc(a, accessRead)
+						addAcc(a, placeAccessRead)
 					}
 				}
 			}
@@ -1269,7 +1269,7 @@ func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins 
 	case *ssa.Defer:
 		// Defer evaluates its arguments at the defer statement and runs the callee before exit.
 		for _, a := range x.Call.Args {
-			addAcc(a, accessRead)
+			addAcc(a, placeAccessRead)
 		}
 		callCopy := &ssa.Call{Call: x.Call}
 		return st.collectOneInstrFootprint(parentG, fn, callCopy, rootMap, lockBefore, seenFns, depth, out)
@@ -1468,8 +1468,8 @@ func commonLockProtects(ca, pa placeAccess) bool {
 	if len(ca.locks) == 0 || len(pa.locks) == 0 {
 		return false
 	}
-	needExclA := ca.kind == accessWrite
-	needExclB := pa.kind == accessWrite
+	needExclA := ca.kind == placeAccessWrite
+	needExclB := pa.kind == placeAccessWrite
 	for _, la := range ca.locks {
 		if needExclA && !la.exclusive {
 			continue
@@ -1571,12 +1571,12 @@ func accessesConflict(g *graph, child, parent []placeAccess, hasJoin bool) bool 
 				continue
 			}
 			// Atomic vs Atomic on the same place does not race.
-			if ca.kind == accessAtomic && pa.kind == accessAtomic {
+			if ca.kind == placeAccessAtomic && pa.kind == placeAccessAtomic {
 				continue
 			}
 			// Read vs Read on overlapping places is cleared ONLY when a valid scoped join exists
 			// (Requirement 6; preserves Attack1DoubleMove and user.go:98 which have no join).
-			if ca.kind == accessRead && pa.kind == accessRead && hasJoin {
+			if ca.kind == placeAccessRead && pa.kind == placeAccessRead && hasJoin {
 				continue
 			}
 			// Mutex-protected: both accesses hold the same local mutex (exclusive for write).
