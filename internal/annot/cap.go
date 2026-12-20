@@ -75,7 +75,7 @@ func ResolveCapTypeExpr(info *types.Info, expr ast.Expr) CapKind {
 	if info == nil || expr == nil {
 		return CapNone
 	}
-	return ResolveCapType(info.TypeOf(unparen(expr)))
+	return ResolveCapType(info.TypeOf(ast.Unparen(expr)))
 }
 
 // IsBorrowType reports whether t resolves to cap.Mut, cap.Mub, cap.Ref, or cap.Rob.
@@ -131,7 +131,7 @@ func ResolveCapCallFunc(info *types.Info, fun ast.Expr) *types.Func {
 		return nil
 	}
 	for {
-		fun = unparen(fun)
+		fun = ast.Unparen(fun)
 		switch e := fun.(type) {
 		case *ast.IndexExpr:
 			fun = e.X
@@ -166,7 +166,7 @@ func ResolveCapCallExpr(info *types.Info, call *ast.CallExpr) CapKind {
 	}
 	// Type conversion (e.g. cap.Mut[T](&x) or nested alias MyMut[T](&x)):
 	// info.Types[call.Fun].IsType() is true, and tv.Type preserves *types.Alias.
-	if tv, ok := info.Types[unparen(call.Fun)]; ok && tv.IsType() {
+	if tv, ok := info.Types[ast.Unparen(call.Fun)]; ok && tv.IsType() {
 		return ResolveCapType(tv.Type)
 	}
 	return CapNone

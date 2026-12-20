@@ -681,16 +681,6 @@ func attach(fset *token.FileSet, cg *ast.CommentGroup, c *ast.Comment, starts, e
 	return n, false
 }
 
-func unparen(e ast.Expr) ast.Expr {
-	for {
-		p, ok := e.(*ast.ParenExpr)
-		if !ok {
-			return e
-		}
-		e = p.X
-	}
-}
-
 func recordCapVar(ix *Index, v *types.Var, capKind CapKind, positions ...token.Pos) {
 	if v == nil || capKind == CapNone {
 		return
@@ -745,7 +735,7 @@ func resolveCapRHS(info *types.Info, rhs ast.Expr) CapKind {
 	if info == nil || rhs == nil {
 		return CapNone
 	}
-	if call, ok := unparen(rhs).(*ast.CallExpr); ok {
+	if call, ok := ast.Unparen(rhs).(*ast.CallExpr); ok {
 		return ResolveCapCallExpr(info, call)
 	}
 	return CapNone
@@ -780,7 +770,7 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 
 		case *ast.AssignStmt:
 			for i, rhs := range node.Rhs {
-				rhsExpr := unparen(rhs)
+				rhsExpr := ast.Unparen(rhs)
 				capKind := resolveCapRHS(pass.TypesInfo, rhsExpr)
 				if capKind == CapNone {
 					continue
@@ -791,7 +781,7 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 					ix.Borrows[node.Pos()] = bk
 				}
 				if i < len(node.Lhs) {
-					lhsExpr := unparen(node.Lhs[i])
+					lhsExpr := ast.Unparen(node.Lhs[i])
 					if bk != BorrowNone {
 						ix.Borrows[lhsExpr.Pos()] = bk
 					}
@@ -833,7 +823,7 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 						}
 					}
 					for i, val := range vs.Values {
-						valExpr := unparen(val)
+						valExpr := ast.Unparen(val)
 						capKind := resolveCapRHS(pass.TypesInfo, valExpr)
 						if capKind == CapNone {
 							continue
