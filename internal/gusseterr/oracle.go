@@ -65,6 +65,9 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 	if !bytes.Equal(frame[:4], reqMagic[:]) {
 		return nil, errors.New("invalid GSE1 frame magic")
 	}
+	if len(frame) < 8 {
+		return nil, errors.New("truncated GSE1 frame")
+	}
 	pos := 4
 	readU8 := func() (uint8, error) {
 		if pos+1 > len(frame) {
@@ -377,7 +380,7 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 						return nil, err
 					}
 					if tid >= numTuples {
-						return nil, fmt.Errorf("tuple index %d out of bounds", tid)
+						return nil, fmt.Errorf("tuple index %d out of bounds (len %d)", tid, numTuples)
 					}
 					es, err := readU32()
 					if err != nil {
@@ -468,7 +471,7 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 						return nil, err
 					}
 					if callee >= numFuncsU32 {
-						return nil, fmt.Errorf("callee_func index %d out of bounds", callee)
+						return nil, fmt.Errorf("callee_func index %d out of bounds (len %d)", callee, numFuncsU32)
 					}
 					op.SlotA = dst
 					op.SlotB = callee
@@ -1642,6 +1645,78 @@ func reachableBlocksFromOracle(fn *FuncIR, start uint32) []bool {
 	return seen
 }
 
+func funcIsTriviallyEmptyOracle(fn *FuncIR) bool {
+	if fn.Flags&(FuncReturnsError|FuncReturnsConcreteErrPtr) != 0 || len(fn.Tuples) > 0 {
+		return false
+	}
+	nBlocks := len(fn.Blocks)
+	if nBlocks == 0 {
+		return true
+	}
+	if nBlocks > MaxIterationsPerFunc {
+		return false
+	}
+	inDeg := make([]uint32, nBlocks)
+	for i := range fn.Blocks {
+		b := &fn.Blocks[i]
+		for j := range b.Ops {
+			switch b.Ops[j].Kind {
+			case OpUnhandledErr, OpBindTuple, OpBindErr, OpShadowErr, OpBoxConcreteErr, OpUnhandledClose:
+				return false
+			}
+		}
+		switch b.Term.Kind {
+		case TermJump:
+			if int(b.Term.Target) < nBlocks {
+				inDeg[b.Term.Target]++
+			}
+		case TermCond:
+			if int(b.Term.Target) < nBlocks {
+				inDeg[b.Term.Target]++
+			}
+			if int(b.Term.FalseBB) < nBlocks {
+				inDeg[b.Term.FalseBB]++
+			}
+		}
+	}
+	// Verify CFG is acyclic (DAG) via Kahn's algorithm so worklist cannot loop past MaxIterationsPerFunc.
+	queue := make([]uint32, 0, nBlocks)
+	for i, d := range inDeg {
+		if d == 0 {
+			queue = append(queue, uint32(i))
+		}
+	}
+	visited := 0
+	for head := 0; head < len(queue); head++ {
+		bb := queue[head]
+		visited++
+		term := fn.Blocks[bb].Term
+		switch term.Kind {
+		case TermJump:
+			if int(term.Target) < nBlocks {
+				inDeg[term.Target]--
+				if inDeg[term.Target] == 0 {
+					queue = append(queue, term.Target)
+				}
+			}
+		case TermCond:
+			if int(term.Target) < nBlocks {
+				inDeg[term.Target]--
+				if inDeg[term.Target] == 0 {
+					queue = append(queue, term.Target)
+				}
+			}
+			if int(term.FalseBB) < nBlocks {
+				inDeg[term.FalseBB]--
+				if inDeg[term.FalseBB] == 0 {
+					queue = append(queue, term.FalseBB)
+				}
+			}
+		}
+	}
+	return visited == nBlocks
+}
+
 func solveFuncOracle(
 	ctx context.Context,
 	funcIdx uint32,
@@ -1649,6 +1724,9 @@ func solveFuncOracle(
 	mayReturnNil []bool,
 	collectFindings bool,
 ) (bool, []Finding, error) {
+	if funcIsTriviallyEmptyOracle(fn) {
+		return false, nil, nil
+	}
 	nBlocks := len(fn.Blocks)
 	nSlots := len(fn.SlotFlags)
 
