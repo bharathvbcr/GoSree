@@ -231,56 +231,72 @@ func TestVerifyDirectoriesCancelled(t *testing.T) {
 	}
 }
 
-// TestParseObjdumpTextRebasesPCAndMatchesGenericHeaders: Go 1.27's `go tool objdump`
-// emits non-zero archive offsets for each TEXT symbol, and generic/pointer-receiver
-// headers contain parentheses and spaces before `(SB)`.
-func TestParseObjdumpTextRebasesPCAndMatchesGenericHeaders(t *testing.T) {
-	origDump := `TEXT example.com/p.Main(SB) main.go
-  main.go:1	0x3c40	493b6610	CMPQ SP, 0x10(R14)
-  main.go:1	0x3c44	7657		JBE 0x3c9d
-  main.go:2	0x3c46	b810000000	MOVL $0x10, AX
-  main.go:3	0x3c54	e800000000	CALL 0x3c59	[1:5]R_CALL:runtime.convT64<1>
-  main.go:4	0x3c9d	e800000000	CALL 0x3ca2	[1:5]R_CALL:runtime.morestack_noctxt
-TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) atomic.go
-  atomic.go:1	0x8900	493b6610	CMPQ SP, 0x10(R14)
-  atomic.go:2	0x8904	c3		RET
-TEXT example.com/p.(*Box).Get(SB) box.go
-  box.go:1	0x9000	488b00		MOVQ 0(AX), AX
-  box.go:2	0x9003	c3		RET
-`
-	erasedDump := `TEXT example.com/p.Main(SB) main.go
-  main.go:1	0x2f75	493b6610	CMPQ SP, 0x10(R14)
-  main.go:1	0x2f79	7657		JBE 0x2fd2
-  main.go:2	0x2f7b	b810000000	MOVL $0x10, AX
-  main.go:3	0x2f89	e800000000	CALL 0x2f8e	[1:5]R_CALL:runtime.convT64<1>
-  main.go:4	0x2fd2	e800000000	CALL 0x2fd7	[1:5]R_CALL:runtime.morestack_noctxt
-TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) atomic.go
-  atomic.go:1	0x8898	493b6610	CMPQ SP, 0x10(R14)
-  atomic.go:2	0x889c	c3		RET
-TEXT example.com/p.(*Box).Get(SB) box.go
-  box.go:1	0x8100	488b00		MOVQ 0(AX), AX
-  box.go:2	0x8103	c3		RET
-`
-	orig, err := parseObjdumpText(origDump, "example.com/p.", false, false)
-	if err != nil {
-		t.Fatalf("parseObjdumpText(orig): %v", err)
+func TestAnyTextHeaderReGenerics(t *testing.T) {
+	cases := []struct {
+		line string
+		want string
+	}{
+		{
+			line: "TEXT main.main(SB) example.com/probe/main.go",
+			want: "main.main",
+		},
+		{
+			line: "TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go",
+			want: "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap",
+		},
+		{
+			line: "TEXT example.com/equivprobe.(*Box[map[string]interface {}]).Get(SB)",
+			want: "example.com/equivprobe.(*Box[map[string]interface {}]).Get",
+		},
 	}
-	erased, err := parseObjdumpText(erasedDump, "example.com/p.", true, true)
-	if err != nil {
-		t.Fatalf("parseObjdumpText(erased): %v", err)
-	}
-	if len(orig) != 2 || len(erased) != 2 {
-		t.Fatalf("unexpected function counts: orig=%d erased=%d (want 2: Main and (*Box).Get)", len(orig), len(erased))
-	}
-	for _, fn := range []string{"Main", "(*Box).Get"} {
-		if strings.Join(orig[fn], "\n") != strings.Join(erased[fn], "\n") {
-			t.Errorf("function %s mismatch:\norig:   %v\nerased: %v", fn, orig[fn], erased[fn])
+	for _, tc := range cases {
+		m := anyTextHeaderRe.FindStringSubmatch(tc.line)
+		if m == nil {
+			t.Fatalf("anyTextHeaderRe did not match %q", tc.line)
+		}
+		if m[1] != tc.want {
+			t.Errorf("anyTextHeaderRe(%q) = %q, want %q", tc.line, m[1], tc.want)
 		}
 	}
-	if got := orig["Main"][1]; got != "JBE 0x5d" {
-		t.Errorf("rebased branch target = %q, want %q", got, "JBE 0x5d")
+}
+
+// A TEXT header the parser fails to recognise leaves the previous function
+// current, so the unrecognised function's instructions are billed to it and
+// its own symbol never reaches the forbidden-symbol check. Pointer-receiver
+// methods and generic instantiations are the headers that used to be missed.
+func TestParseObjdumpOutputMethodAndGenericHeaders(t *testing.T) {
+	dump := strings.Join([]string{
+		"TEXT main.plain(SB) /tmp/main.go",
+		"  main.go:3\t\t0x10\t\tb807000000\t\tMOVL $0x7, AX\t",
+		"TEXT main.(*T).Inc(SB) /tmp/main.go",
+		"  main.go:5\t\t0x20\t\t48ffc0\t\tINCQ AX\t",
+		"TEXT main.(*Box[go.shape.struct { ID int }]).Get(SB) /tmp/main.go",
+		"  main.go:7\t\t0x30\t\t488b00\t\tMOVQ 0(AX), AX\t",
+	}, "\n")
+	parsed, err := parseObjdumpOutput(dump, "main.", false, false)
+	if err != nil {
+		t.Fatalf("parseObjdumpOutput failed: %v", err)
 	}
-	if got := orig["Main"][2]; got != "MOVL $0x10, AX" {
-		t.Errorf("immediate operand mutated: got %q, want %q", got, "MOVL $0x10, AX")
+	want := map[string]string{
+		"plain":                                  "b807000000",
+		"(*T).Inc":                               "48ffc0",
+		"(*Box[go.shape.struct { ID int }]).Get": "488b00",
+	}
+	if len(parsed) != len(want) {
+		t.Fatalf("parsed %d functions, want %d: %v", len(parsed), len(want), parsed)
+	}
+	for fn, opcode := range want {
+		insns := parsed[fn]
+		if len(insns) != 1 || insns[0].opcode != opcode {
+			t.Errorf("function %s: got %v, want exactly one instruction with opcode %s", fn, insns, opcode)
+		}
+	}
+
+	forbidden := "TEXT main.plain(SB) /tmp/main.go\n" +
+		"  main.go:3\t0x10\tc3\tRET\t\n" +
+		"TEXT github.com/bharathvbcr/gosree/cap.(*Token).Move(SB) /tmp/cap.go\n" +
+		"  cap.go:1\t0x20\tc3\tRET\t\n"
+	if _, err := parseObjdumpOutput(forbidden, "main.", true, true); err == nil {
+		t.Fatal("expected parseObjdumpOutput to reject a forbidden pointer-receiver cap method")
 	}
 }

@@ -1,0 +1,133 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+
+	"github.com/bharathvbcr/gosree/internal/pipeline"
+)
+
+const gateFingerprintVersion = "gosree-gate-v1"
+
+// computeGateFingerprint hashes the gate format version, the gosree-gate binary,
+// the resolved gosree binary (or "in-process"), and the active policy config.
+func computeGateFingerprint(selfBin, gosreeBin string, pol *Policy) (string, error) {
+	h := sha256.New()
+	fmt.Fprintf(h, "version=%s\n", gateFingerprintVersion)
+
+	if selfBin != "" {
+		selfHash, err := hashFileSHA256(selfBin)
+		if err != nil {
+			return "", fmt.Errorf("failed to hash gosree-gate binary %q: %w", selfBin, err)
+		}
+		fmt.Fprintf(h, "gate=%s\n", selfHash)
+	} else {
+		fmt.Fprintf(h, "gate=unknown\n")
+	}
+
+	if gosreeBin != "" {
+		gosreeHash, err := hashFileSHA256(gosreeBin)
+		if err != nil {
+			return "", fmt.Errorf("failed to hash gosree binary %q: %w", gosreeBin, err)
+		}
+		fmt.Fprintf(h, "gosree=%s\n", gosreeHash)
+	} else {
+		fmt.Fprintf(h, "gosree=in-process\n")
+	}
+
+	fmt.Fprintf(h, "policy=%s\n", pol.CanonicalString())
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:16]), nil
+}
+
+func hashFileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// saltVersionOutput salts the stdout of `compile -V` / `compile -V=full` with
+// the gate fingerprint so cmd/go computes distinct ActionIDs for gated builds.
+//
+// For release toolchains, cmd/go uses the entire trimmed version line as toolID,
+// so we append `gosree-gate=<fingerprint>`.
+// For devel toolchains, cmd/go requires the final whitespace-delimited field to
+// begin with `buildID=` and extracts the trailing contentID segment after the
+// last `/`; we fold the fingerprint into that contentID segment.
+func saltVersionOutput(raw, fingerprint string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("empty compiler version output")
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) < 3 || fields[1] != "version" {
+		return "", fmt.Errorf("unexpected compiler version output: %q", trimmed)
+	}
+
+	if strings.Contains(fields[2], "devel") {
+		last := fields[len(fields)-1]
+		if !strings.HasPrefix(last, "buildID=") {
+			return "", fmt.Errorf("devel compiler version missing buildID= field: %q", trimmed)
+		}
+		buildIDVal := strings.TrimPrefix(last, "buildID=")
+		slash := strings.LastIndexByte(buildIDVal, '/')
+		var prefix, origContentID string
+		if slash >= 0 {
+			prefix = buildIDVal[:slash+1]
+			origContentID = buildIDVal[slash+1:]
+		} else {
+			origContentID = buildIDVal
+		}
+		saltedContentID := foldContentID(origContentID, fingerprint)
+		fields[len(fields)-1] = "buildID=" + prefix + saltedContentID
+		return strings.Join(fields, " ") + "\n", nil
+	}
+
+	return trimmed + " gosree-gate=" + fingerprint + "\n", nil
+}
+
+func foldContentID(origContentID, fingerprint string) string {
+	sum := sha256.Sum256([]byte(origContentID + "\x00gosree-gate\x00" + fingerprint))
+	// RawURLEncoding never contains '/' or whitespace, keeping cmd/go's contentID() exact.
+	return base64.RawURLEncoding.EncodeToString(sum[:15])
+}
+
+func handleCompileVersionQuery(tool string, args []string, fingerprint string) {
+	cmd := exec.Command(tool, args...)
+	cmd.Stdin = os.Stdin
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			os.Exit(ee.ExitCode())
+		}
+		fmt.Fprintf(os.Stderr, "gosree-gate: failed to execute %s: %v\n", tool, err)
+		os.Exit(pipeline.ExitFailed)
+	}
+
+	salted, err := saltVersionOutput(stdout.String(), fingerprint)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gosree-gate: %v\n", err)
+		os.Exit(pipeline.ExitFailed)
+	}
+	if _, err := io.WriteString(os.Stdout, salted); err != nil {
+		fmt.Fprintf(os.Stderr, "gosree-gate: failed to write version output: %v\n", err)
+		os.Exit(pipeline.ExitFailed)
+	}
+	os.Exit(pipeline.ExitClean)
+}
