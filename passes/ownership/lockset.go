@@ -2153,7 +2153,11 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 						}
 					}
 					if !cc.IsInvoke() {
-						if callee := cc.StaticCallee(); callee != nil {
+						if callee := cc.StaticCallee(); callee != nil && isAtomicPtrWriteCall(callee) {
+							// A sync/atomic write to guarded memory is reported by checkAtomicDiscipline
+							// (atomic.go), which names the atomic operation; reporting it here as well
+							// would put a second, less precise SAFE009 at the same position.
+						} else if callee != nil {
 							sum := st.summary(callee)
 							for i, a := range cc.Args {
 								checkArg(a, sum.writes(i), sum.reads(i), sum.reflectsStruct(i))

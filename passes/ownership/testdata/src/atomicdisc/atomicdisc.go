@@ -222,11 +222,11 @@ func incSuppressed() {
 }
 
 func readSuppressedLine() int64 {
-	//gosree:unsafe read only after all workers have stopped
+	//gosree:unsafe(SAFE010) read only after all workers have stopped
 	return suppressedGlobal
 }
 
-//gosree:unsafe diagnostic snapshot after shutdown
+//gosree:unsafe(SAFE010) diagnostic snapshot after shutdown
 func readSuppressedScope() int64 {
 	return suppressedGlobal
 }
