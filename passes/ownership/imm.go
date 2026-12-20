@@ -197,7 +197,12 @@ func (st *state) immInValueType(t types.Type) types.Type {
 }
 
 func (st *state) checkImmWrite(ins ssa.Instruction, addr ssa.Value) {
-	immType, x, firstPos := st.traceImmAddr(addr, map[ssa.Value]bool{})
+	if st.immSeen == nil {
+		st.immSeen = map[ssa.Value]bool{}
+	} else {
+		clear(st.immSeen)
+	}
+	immType, x, firstPos := st.traceImmAddr(addr, st.immSeen)
 	if immType == nil && addr != nil && addr.Type() != nil {
 		if sl, ok := addr.Type().Underlying().(*types.Slice); ok {
 			immType = st.immInValueType(sl.Elem())
@@ -578,7 +583,12 @@ func (st *state) checkImmStore(s *ssa.Store) {
 		}
 	}
 	// Field or element store: walk back to the root, noting whether any step goes through imm memory.
-	immType, x, firstPos := st.traceImmAddr(s.Addr, map[ssa.Value]bool{})
+	if st.immSeen == nil {
+		st.immSeen = map[ssa.Value]bool{}
+	} else {
+		clear(st.immSeen)
+	}
+	immType, x, firstPos := st.traceImmAddr(s.Addr, st.immSeen)
 	if immType == nil {
 		return
 	}
