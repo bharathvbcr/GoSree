@@ -109,7 +109,7 @@ func bump() {
 }
 
 func hatched() {
-	//gosree:unsafe the list is built before any goroutine starts
+	//gosree:unsafe(SAFE006) the list is built before any goroutine starts
 	root`+strings.Repeat(".next", 10)+`.n = 2
 }
 `)

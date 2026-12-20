@@ -6,6 +6,8 @@ import (
 	"slices"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // trace is one walk backwards from a value to what it may be. There is one walk (follow), with one
@@ -30,6 +32,7 @@ type trace struct {
 	// stored value is marked as visited when it is read, so a second reading finds nothing.
 	byType     map[structFieldKey]int
 	inSubTrace bool
+	budgetCut  bool
 }
 
 // firstOrShallower reports whether a reading that is made once on a walk is to be made at this
@@ -140,6 +143,7 @@ func (t *trace) follow(fn *ssa.Function, v ssa.Value, a ask, depth int) ([]leafV
 			// Out of budget: what v may be is not known. This used to answer "nothing more, and that
 			// is all", which made a callee chosen among more values than the budget look fully known.
 			t.q.cut = true
+			t.budgetCut = true
 			return nil, true
 		}
 		t.seen[key] = true
@@ -346,7 +350,7 @@ func (t *trace) arguments(bodyFn *ssa.Function, p *ssa.Parameter, a ask, depth i
 // functions this package stores through a pointer stand in for what is written there
 // (writtenThroughPointer). fn stands in for a store with no function.
 func (t *trace) storedInCell(alloc *ssa.Alloc, fn *ssa.Function, a ask, depth int) ([]leafValue, bool) {
-	uses := usesOfCell(alloc)
+	uses := t.q.usesOfCell(alloc)
 	var out []leafValue
 	incomplete := uses.open
 	if uses.open {
@@ -410,7 +414,7 @@ func (t *trace) returned(caller *ssa.Function, callIns *ssa.Call, resIdx int, a 
 	var out []leafValue
 	incomplete := false
 	sawRet := false
-	forEachInstr(bodyFn, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(bodyFn, func(ins ssa.Instruction) {
 		ret, ok := ins.(*ssa.Return)
 		if !ok || resIdx >= len(ret.Results) {
 			return
@@ -457,7 +461,7 @@ func (t *trace) fieldBehind(fn *ssa.Function, ptr ssa.Value, field int, depth in
 		}
 	}
 	if len(out) == 0 && t.q.contracts != nil && ptr != nil {
-		if keyStr, ok := derefStructTypeKey(ptr.Type()); ok {
+		if keyStr, ok := t.q.derefStructTypeKey(ptr.Type()); ok {
 			if firstOrShallower(&t.byType, structFieldKey{typ: keyStr, field: field}, depth) {
 				for _, iv := range t.q.contracts.fieldStores(keyStr, field) {
 					sub, _ := t.follow(iv.fn, iv.v, ask{kind: askValue}, depth+1)
@@ -489,7 +493,7 @@ func (t *trace) fieldOfBase(lf leafValue, field int, depth int) ([]leafValue, bo
 		if base.Referrers() == nil {
 			return nil, true
 		}
-		uses := t.q.contracts.usesOfAddress(base)
+		uses := t.q.usesOfCell(base)
 		var out []leafValue
 		incomplete := uses.open
 		fieldOpen := false
@@ -510,7 +514,7 @@ func (t *trace) fieldOfBase(lf leafValue, field int, depth int) ([]leafValue, bo
 			}
 			// The field is memory of its own, with its own addresses: this one, and the parameter
 			// of a function it is passed to.
-			fu := t.q.contracts.usesOfAddress(fa)
+			fu := t.q.usesOfAddress(fa)
 			if fu.open || len(fu.fields)+len(fu.elems)+len(fu.slices) > 0 {
 				incomplete = true // handed on, or a part of the field is written on its own
 			}
@@ -530,7 +534,7 @@ func (t *trace) fieldOfBase(lf leafValue, field int, depth int) ([]leafValue, bo
 			// which stores those are is not followed. The stores the package makes to this field
 			// of this struct type stand in for them, and this field of each struct value it stores
 			// whole. A store made to another allocation is not one of them: that is other memory.
-			if keyStr, ok := derefStructTypeKey(base.Type()); ok {
+			if keyStr, ok := t.q.derefStructTypeKey(base.Type()); ok {
 				ci := t.q.contracts
 				fs := ci.fieldStores(keyStr, field)
 				if len(fs) > 0 {
@@ -550,7 +554,11 @@ func (t *trace) fieldOfBase(lf leafValue, field int, depth int) ([]leafValue, bo
 							subQ := t.q.state.ask()
 							subT := &trace{q: subQ, seen: map[valVisitKey]bool{}, inSubTrace: true}
 							for _, iv := range fs {
-								if iv.atKnown {
+								if subT.budgetCut {
+									incomplete = true
+									break
+								}
+								if ci.allocsOf(iv.addr).atKnown {
 									continue
 								}
 								sub, inc := subT.follow(iv.fn, iv.v, ask{kind: askValue}, depth+1)
@@ -572,7 +580,11 @@ func (t *trace) fieldOfBase(lf leafValue, field int, depth int) ([]leafValue, bo
 						}
 					} else {
 						for _, iv := range fs {
-							if iv.atKnown {
+							if t.budgetCut {
+								incomplete = true
+								break
+							}
+							if ci.allocsOf(iv.addr).atKnown {
 								continue
 							}
 							sub, inc := t.follow(iv.fn, iv.v, ask{kind: askValue}, depth+1)
@@ -583,7 +595,11 @@ func (t *trace) fieldOfBase(lf leafValue, field int, depth int) ([]leafValue, bo
 						}
 					}
 					for _, iv := range fs {
-						if !iv.atKnown || iv.otherMemory(base) {
+						if t.budgetCut {
+							incomplete = true
+							break
+						}
+						if !ci.allocsOf(iv.addr).atKnown || ci.otherMemory(iv, base) {
 							continue
 						}
 						sub, _ := t.follow(iv.fn, iv.v, ask{kind: askValue}, depth+1)
@@ -609,7 +625,11 @@ func (t *trace) fieldOfBase(lf leafValue, field int, depth int) ([]leafValue, bo
 								subQ := t.q.state.ask()
 								subT := &trace{q: subQ, seen: map[valVisitKey]bool{}, inSubTrace: true}
 								for _, iv := range ws {
-									if iv.atKnown {
+									if subT.budgetCut {
+										incomplete = true
+										break
+									}
+									if ci.allocsOf(iv.addr).atKnown {
 										continue
 									}
 									sub, inc := subT.follow(iv.fn, iv.v, ask{kind: askField, field: field}, depth+1)
@@ -631,7 +651,11 @@ func (t *trace) fieldOfBase(lf leafValue, field int, depth int) ([]leafValue, bo
 							}
 						} else {
 							for _, iv := range ws {
-								if iv.atKnown {
+								if t.budgetCut {
+									incomplete = true
+									break
+								}
+								if ci.allocsOf(iv.addr).atKnown {
 									continue
 								}
 								sub, inc := t.follow(iv.fn, iv.v, ask{kind: askField, field: field}, depth+1)
@@ -642,7 +666,11 @@ func (t *trace) fieldOfBase(lf leafValue, field int, depth int) ([]leafValue, bo
 							}
 						}
 						for _, iv := range ws {
-							if !iv.atKnown || iv.otherMemory(base) {
+							if t.budgetCut {
+								incomplete = true
+								break
+							}
+							if !ci.allocsOf(iv.addr).atKnown || ci.otherMemory(iv, base) {
 								continue
 							}
 							sub, _ := t.follow(iv.fn, iv.v, ask{kind: askField, field: field}, depth+1)
@@ -707,7 +735,7 @@ func (t *trace) writtenThroughPointer(cell *ssa.Alloc, typ types.Type, a ask, de
 	}
 	var out []leafValue
 	for _, iv := range t.q.contracts.funcPointerStores {
-		if !types.Identical(iv.v.Type().Underlying(), sig) || iv.otherMemory(cell) {
+		if !types.Identical(iv.v.Type().Underlying(), sig) || t.q.contracts.otherMemory(iv, cell) {
 			continue
 		}
 		sub, _ := t.follow(iv.fn, iv.v, a, depth+1)
@@ -720,7 +748,7 @@ func (t *trace) writtenThroughPointer(cell *ssa.Alloc, typ types.Type, a ask, de
 // left when the struct value itself leads nowhere, and its answer may never be all.
 func (t *trace) fieldByType(structVal ssa.Value, field int, depth int) ([]leafValue, bool) {
 	if t.q.contracts != nil {
-		if keyStr, ok := structValueTypeKey(structVal.Type()); ok {
+		if keyStr, ok := t.q.structValueTypeKey(structVal.Type()); ok {
 			var out []leafValue
 			for _, iv := range t.q.contracts.fieldStores(keyStr, field) {
 				sub, _ := t.follow(iv.fn, iv.v, ask{kind: askValue}, depth+1)
@@ -771,11 +799,11 @@ func (t *trace) elemsBehind(fn *ssa.Function, ptr ssa.Value, depth int) ([]leafV
 			out = append(out, sub...)
 		}
 		element := func(ia *ssa.IndexAddr) {
-			for _, stIns := range usesOfAddress(ia).stores {
+			for _, stIns := range t.q.usesOfAddress(ia).stores {
 				walk(stIns, ask{kind: askValue})
 			}
 		}
-		uses := usesOfCell(alloc)
+		uses := t.q.usesOfCell(alloc)
 		for _, ia := range uses.elems {
 			element(ia)
 		}

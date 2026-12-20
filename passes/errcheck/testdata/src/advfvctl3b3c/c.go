@@ -32,7 +32,7 @@ func ptrIface(pw *io.WriteCloser) func() {
 func ptrIfaceNoReassign(pw *io.WriteCloser) func() {
 	return func() {
 		_, _ = (*pw).Write(nil)
-		(*pw).Close() // C4
+		(*pw).Close() // want "ERR005"
 	}
 }
 

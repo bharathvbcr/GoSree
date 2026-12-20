@@ -143,8 +143,9 @@ Done:
    Beside the ratio:
    - checked claims: 14 `guarded_by`, 9 `holds`, 1 imm, 8 iso;
    - 0 stale `//gosree:unsafe`;
-   - overrides 42 of 100. This item added `context.CancelFunc`, whose documentation says it may be
-     called by several goroutines at once.
+   - overrides 42 of 100 when this item was measured. This item added `context.CancelFunc`, whose
+     documentation says it may be called by several goroutines at once. The analysis stack
+     (2026-12-19) removed it again (#98), so the count below this list is dated, not current.
 
    What changed the count, in order:
    - **Spawn wrappers.** `//gosree:iso` on the service's spawn wrappers (`safego.SafeGo*`,
@@ -251,4 +252,21 @@ The project should be abandoned if a `net/http` reference service has a hatch ra
 override tables together hold 100 entries. Item 4 applied a sharper test to the reference service: it
 fails if census v2's fully annotated bound cannot reach 20% in production. At `bb60b53` the bound is
 53.2%, so it fails at that pin with 42 of the 100 entries used.
+
+**Analysis stack, 2026-12-19: what no longer matches the figures above.**
+- **Entries.** Before this stack the 42 were 29 type overrides, 4 function overrides and 9
+  spawners. The stack removed the `context.Context`, `context.CancelFunc` and `net.Listener` type
+  overrides (#98) and the `log/slog.Handler` interface row #104 brought (ruling r40), and added the
+  concrete `*slog.TextHandler` and `*slog.JSONHandler` rows, the `os/exec.Command` function row and
+  four spawners (#104). The count is now 46 of 100 (28, 5 and 13), as `TestOverrideBudget` logs.
+- **Hatches.** The figures at `bb60b53` were measured with bare `//gosree:unsafe <reason>` hatches
+  that muted every finding of the transfer they sat on. Since #109 a hatch must name its rules and
+  mutes only findings at its own position, and a bare one is SAFE007 and mutes nothing, so the
+  annotation set in `cmd/gosree-corpus/refservice/scholarlm-bb60b53.tsv` cannot be replayed as it
+  is. It must be regenerated before the reference service is measured again.
+- **Hatch ratio.** `SuppressedTransfers` now counts a transfer when any finding it caused was
+  muted, wherever the hatch sits (ruling r42). Before #109 a hatch on the transfer muted
+  everything and a use-site hatch did not count; between #109 and r42 only a mute at the
+  transfer's own position counted. Ratios measured under the earlier definitions, including every
+  one in this file, are not comparable with ratios measured now.
 

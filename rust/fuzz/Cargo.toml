@@ -1,0 +1,36 @@
+# Isolated libFuzzer workspace for `gosree-errsolve`.
+#
+# Own [workspace] table keeps `rust/Cargo.toml` stable builds, clippy, and
+# `libgusset.a` staging completely untouched. Run with pinned nightly:
+#   cd rust/fuzz && cargo +nightly-2026-10-05 fuzz run -O decode_solve_frame -- -max_total_time=300 -rss_limit_mb=2048
+#   cd rust/fuzz && cargo +nightly-2026-10-05 fuzz run -O structured_ir -- -max_total_time=300 -rss_limit_mb=2048
+[package]
+name = "gosree-errsolve-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+gosree-errsolve = { path = "../gosree-errsolve" }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "decode_solve_frame"
+path = "fuzz_targets/decode_solve_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "structured_ir"
+path = "fuzz_targets/structured_ir.rs"
+test = false
+doc = false
+bench = false
