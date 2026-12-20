@@ -4,9 +4,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/gosree/internal/pipeline"
 )
 
-var testAnalyzers = []string{"safeannot", "safeunsafe", "safeownership", "borrow", "safeerr"}
+var testAnalyzers = []string{"safeannot", "safeunsafe", "safeownership", "borrow", "safeerr", "syncproto"}
 
 func TestParseCommandLine(t *testing.T) {
 	for _, c := range []struct {
@@ -25,7 +27,7 @@ func TestParseCommandLine(t *testing.T) {
 		{name: "tests off", args: []string{"-test=false", "./..."}, want: []string{"-test=false", "./..."}, warnWith: []string{"-test=false"}},
 		{name: "one pass off", args: []string{"-safeunsafe=false", "./..."}, want: []string{"-safeunsafe=false", "./..."}, warnWith: []string{"-safeunsafe (SAFE001"}},
 		{name: "one pass named", args: []string{"-borrow", "./..."}, want: []string{"-borrow", "./..."}, warnWith: []string{"-safeannot"}},
-		{name: "pass on", args: []string{"-borrow=true", "-safeannot=true", "-safeunsafe=true", "-safeownership=true", "-safeerr=true", "./..."}, want: []string{"-borrow=true", "-safeannot=true", "-safeunsafe=true", "-safeownership=true", "-safeerr=true", "./..."}},
+		{name: "pass on", args: []string{"-borrow=true", "-safeannot=true", "-safeunsafe=true", "-safeownership=true", "-safeerr=true", "-syncproto=true", "./..."}, want: []string{"-borrow=true", "-safeannot=true", "-safeunsafe=true", "-safeownership=true", "-safeerr=true", "-syncproto=true", "./..."}},
 		{name: "fix off", args: []string{"-fix=false", "./..."}, want: []string{"-fix=false", "./..."}},
 		{name: "flags after the pattern are packages", args: []string{"./...", "-fix"}, want: []string{"./...", "-fix"}},
 		{name: "version", args: []string{"-V=full"}, want: []string{"-V=full"}},
@@ -78,13 +80,13 @@ func TestJSONExit(t *testing.T) {
 		out  string
 		want int
 	}{
-		{"empty", "", exitClean},
-		{"no packages", "{}", exitClean},
-		{"empty list", `{"p":{"safeunsafe":[]}}`, exitClean},
-		{"finding", `{"p":{"safeunsafe":[{"posn":"a:1:1","message":"SAFE001: x"}]}}`, exitFindings},
-		{"error", `{"p":{"safeunsafe":{"error":"boom"}}}`, exitFailed},
-		{"finding and error", `{"p":{"safeunsafe":[{"posn":"a:1:1","message":"m"}],"borrow":{"error":"boom"}}}`, exitFailed},
-		{"not json", "garbage", exitFailed},
+		{"empty", "", pipeline.ExitClean},
+		{"no packages", "{}", pipeline.ExitClean},
+		{"empty list", `{"p":{"safeunsafe":[]}}`, pipeline.ExitClean},
+		{"finding", `{"p":{"safeunsafe":[{"posn":"a:1:1","message":"SAFE001: x"}]}}`, pipeline.ExitFindings},
+		{"error", `{"p":{"safeunsafe":{"error":"boom"}}}`, pipeline.ExitFailed},
+		{"finding and error", `{"p":{"safeunsafe":[{"posn":"a:1:1","message":"m"}],"borrow":{"error":"boom"}}}`, pipeline.ExitFailed},
+		{"not json", "garbage", pipeline.ExitFailed},
 	} {
 		if got := jsonExit([]byte(c.out)); got != c.want {
 			t.Errorf("%s: exit %d, want %d", c.name, got, c.want)
@@ -117,7 +119,7 @@ func TestDedupJSONUnit(t *testing.T) {
 	if !strings.Contains(out, `"error": "boom"`) && !strings.Contains(out, `"error":"boom"`) {
 		t.Errorf("analyzer error object lost; out:\n%s", out)
 	}
-	if code := jsonExit([]byte(out)); code != exitFailed {
-		t.Errorf("jsonExit = %d, want %d", code, exitFailed)
+	if code := jsonExit([]byte(out)); code != pipeline.ExitFailed {
+		t.Errorf("jsonExit = %d, want %d", code, pipeline.ExitFailed)
 	}
 }

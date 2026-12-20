@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/gosree/internal/pipeline"
 )
 
 func TestParseTagsValidation(t *testing.T) {
@@ -200,8 +202,8 @@ func TestTagsInjectionE2E(t *testing.T) {
 				{"-tags", payload, "./ok", "./tagged/..."},
 			} {
 				out, code := run(args...)
-				if code != exitUsage {
-					t.Errorf("args %q: exit %d, want %d\noutput:\n%s", args, code, exitUsage, out)
+				if code != pipeline.ExitUsage {
+					t.Errorf("args %q: exit %d, want %d\noutput:\n%s", args, code, pipeline.ExitUsage, out)
 				}
 				if _, err := os.Stat(sentinel); err == nil {
 					t.Fatalf("args %q: -toolexec payload executed and created sentinel file!", args)

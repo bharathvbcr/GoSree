@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/gob"
-	json "encoding/json/v2"
 	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
@@ -23,6 +23,8 @@ import (
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/checker"
 	"golang.org/x/tools/go/packages"
+
+	"github.com/bharathvbcr/gosree/internal/pipeline"
 )
 
 // runStandalone executes gosree in standalone mode using packages.Load (with explicit BuildFlags
@@ -34,7 +36,7 @@ func runStandalone(progname string, args, tags []string, allAnalyzers []*analysi
 
 	if err := analysis.Validate(allAnalyzers); err != nil {
 		log.Print(err)
-		return exitFailed
+		return pipeline.ExitFailed
 	}
 
 	fs := flag.NewFlagSet(progname, flag.ContinueOnError)
@@ -90,9 +92,9 @@ func runStandalone(progname string, args, tags []string, allAnalyzers []*analysi
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return exitClean
+			return pipeline.ExitClean
 		}
-		return exitUsage
+		return pipeline.ExitUsage
 	}
 
 	if printFlags {
@@ -113,7 +115,7 @@ Usage: %[1]s [-flag] [package]
 Run '%[1]s help' for more detail,
  or '%[1]s help name' for details and flags of a specific analyzer.
 `, progname)
-		return exitFailed
+		return pipeline.ExitFailed
 	}
 
 	if posArgs[0] == "help" {
@@ -129,12 +131,12 @@ Run '%[1]s help' for more detail,
 		f, err := os.Create(cpuProfile)
 		if err != nil {
 			log.Print(err)
-			return exitFailed
+			return pipeline.ExitFailed
 		}
 		if err := pprof.StartCPUProfile(f); err != nil {
 			f.Close()
 			log.Print(err)
-			return exitFailed
+			return pipeline.ExitFailed
 		}
 		defer func() {
 			pprof.StopCPUProfile()
@@ -146,12 +148,12 @@ Run '%[1]s help' for more detail,
 		f, err := os.Create(traceFile)
 		if err != nil {
 			log.Print(err)
-			return exitFailed
+			return pipeline.ExitFailed
 		}
 		if err := trace.Start(f); err != nil {
 			f.Close()
 			log.Print(err)
-			return exitFailed
+			return pipeline.ExitFailed
 		}
 		defer func() {
 			trace.Stop()
@@ -164,7 +166,7 @@ Run '%[1]s help' for more detail,
 		f, err := os.Create(memProfile)
 		if err != nil {
 			log.Print(err)
-			return exitFailed
+			return pipeline.ExitFailed
 		}
 		defer func() {
 			runtime.GC()
@@ -201,7 +203,7 @@ Run '%[1]s help' for more detail,
 	}
 	if err != nil {
 		log.Print(err)
-		return exitFailed
+		return pipeline.ExitFailed
 	}
 
 	hadLoadErr := packages.PrintErrors(initial) > 0
@@ -221,7 +223,7 @@ Run '%[1]s help' for more detail,
 	graph, err := checker.Analyze(selected, initial, opts)
 	if err != nil {
 		log.Print(err)
-		return exitFailed
+		return pipeline.ExitFailed
 	}
 
 	var code int
@@ -229,19 +231,19 @@ Run '%[1]s help' for more detail,
 		var buf bytes.Buffer
 		if err := graph.PrintJSON(&buf); err != nil {
 			log.Print(err)
-			return exitFailed
+			return pipeline.ExitFailed
 		}
 		cleaned := dedupJSON(buf.Bytes())
 		os.Stdout.Write(cleaned)
 		if hadLoadErr {
-			code = exitFailed
+			code = pipeline.ExitFailed
 		} else {
 			code = jsonExit(cleaned)
 		}
 	} else {
 		if err := graph.PrintText(os.Stderr, contextLines); err != nil {
 			log.Print(err)
-			return exitFailed
+			return pipeline.ExitFailed
 		}
 		var numErrors, rootDiags int
 		for act := range graph.All() {
@@ -253,11 +255,11 @@ Run '%[1]s help' for more detail,
 		}
 		switch {
 		case hadLoadErr || numErrors > 0:
-			code = exitFailed
+			code = pipeline.ExitFailed
 		case rootDiags > 0:
-			code = exitFindings
+			code = pipeline.ExitFindings
 		default:
-			code = exitClean
+			code = pipeline.ExitClean
 		}
 	}
 
@@ -354,10 +356,10 @@ func writeFlagsJSON(fs *flag.FlagSet, w io.Writer) int {
 	data, err := json.Marshal(flags, jsontext.WithIndent("\t"))
 	if err != nil {
 		log.Print(err)
-		return exitFailed
+		return pipeline.ExitFailed
 	}
 	w.Write(data)
-	return exitClean
+	return pipeline.ExitClean
 }
 
 func printTiming(graph *checker.Graph, sequential bool) {
@@ -415,7 +417,7 @@ func printHelp(progname string, fs *flag.FlagSet, analyzers []*analysis.Analyzer
 		core.PrintDefaults()
 
 		fmt.Printf("\nTo see details and flags of a specific analyzer, run '%s help name'.\n", progname)
-		return exitClean
+		return pipeline.ExitClean
 	}
 
 outer:
@@ -445,9 +447,9 @@ outer:
 			}
 		}
 		log.Printf("Analyzer %q not registered", arg)
-		return exitFailed
+		return pipeline.ExitFailed
 	}
-	return exitClean
+	return pipeline.ExitClean
 }
 
 // versionFlag minimally complies with the -V=full protocol required by "go vet".
