@@ -101,6 +101,12 @@ type graph struct {
 	// cutCalls are the calls whose callees could not all be found while they pass an argument one
 	// of them could publish (applyCallContract). checkTransfers reports them (TransferCut).
 	cutCalls []ssa.Instruction
+	// closureSkip records closure bindings that access only read-only Shareable fields (and have
+	// no conflicting post-capture parent write) and are therefore omitted from the closure region.
+	closureSkip map[*ssa.MakeClosure]map[int]bool
+	// closureProj records non-escaping field-path projections for closure bindings so checkUseAfter
+	// and computeJoins can operate at projected place granularity.
+	closureProj map[*ssa.MakeClosure]map[int]freeVarProjection
 }
 
 func (st *state) buildGraph(fn *ssa.Function) *graph {
@@ -278,9 +284,57 @@ func (g *graph) written(ins ssa.Instruction, v ssa.Value, desc string) {
 // body runs where gosree cannot see it may write all of them.
 func (g *graph) writtenCaptures(ins ssa.Instruction, v ssa.Value, desc string) {
 	if mc, ok := v.(*ssa.MakeClosure); ok {
-		for _, b := range mc.Bindings {
+		for j, b := range mc.Bindings {
+			if g.closureBindingSkipped(mc, j) {
+				continue
+			}
 			g.written(ins, b, desc)
 		}
+	}
+}
+
+func (g *graph) closureBindingSkipped(mc *ssa.MakeClosure, idx int) bool {
+	return g.closureSkip != nil && g.closureSkip[mc][idx]
+}
+
+func (g *graph) closureBindingProj(mc *ssa.MakeClosure, idx int) (freeVarProjection, bool) {
+	if g.closureProj == nil {
+		return freeVarProjection{}, false
+	}
+	p, ok := g.closureProj[mc][idx]
+	return p, ok
+}
+
+func (g *graph) bindClosureCaptures(mc *ssa.MakeClosure, c *node) {
+	fn, _ := mc.Fn.(*ssa.Function)
+	for j, b := range mc.Bindings {
+		bn := g.val(b)
+		if bn == nil || c == nil {
+			continue
+		}
+		if fn != nil && j < len(fn.FreeVars) {
+			proj := extractFreeVarPlaces(g.st.cls, fn.FreeVars[j])
+			if g.canSkipShareableCapture(mc, b, proj) {
+				if g.closureSkip == nil {
+					g.closureSkip = map[*ssa.MakeClosure]map[int]bool{}
+				}
+				if g.closureSkip[mc] == nil {
+					g.closureSkip[mc] = map[int]bool{}
+				}
+				g.closureSkip[mc][j] = true
+				continue
+			}
+			if proj.isFieldProjected() {
+				if g.closureProj == nil {
+					g.closureProj = map[*ssa.MakeClosure]map[int]freeVarProjection{}
+				}
+				if g.closureProj[mc] == nil {
+					g.closureProj[mc] = map[int]freeVarProjection{}
+				}
+				g.closureProj[mc][j] = proj
+			}
+		}
+		g.union(g.pointee(c), bn)
 	}
 }
 
@@ -293,11 +347,7 @@ func (g *graph) instr(ins ssa.Instruction) {
 		g.val(ins.(ssa.Value))
 	case *ssa.MakeClosure:
 		c := g.val(ins)
-		for _, b := range ins.Bindings {
-			if bn := g.val(b); bn != nil && c != nil {
-				g.union(g.pointee(c), bn)
-			}
-		}
+		g.bindClosureCaptures(ins, c)
 		g.closureRetains(ins)
 	case *ssa.Phi:
 		for _, e := range ins.Edges {
@@ -1092,6 +1142,9 @@ func (g *graph) closureRetains(mc *ssa.MakeClosure) {
 		}
 	}
 	for j, b := range mc.Bindings {
+		if g.closureBindingSkipped(mc, j) {
+			continue
+		}
 		if bn := g.val(b); bn != nil && leaks(j) {
 			g.add(bn, ev(evEscape, mc, "captured by a closure that may retain or share it"))
 		}

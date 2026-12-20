@@ -135,11 +135,19 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		}
 	}
 	joins := st.joins(g, t)
+	var skipUse func(ssa.Instruction, ssa.Value) bool
+	if mc, ok := t.v.(*ssa.MakeClosure); ok && g.closureProj != nil && len(g.closureProj[mc]) > 0 {
+		if disjoint := g.disjointProjectedInstrs(mc); len(disjoint) > 0 {
+			skipUse = func(ins ssa.Instruction, _ ssa.Value) bool {
+				return disjoint[ins]
+			}
+		}
+	}
 	for _, w := range vals {
 		if t.freezesToImm && st.directInitOnlyGlobal(w) {
 			continue
 		}
-		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, reachMask)
+		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, reachMask, skipUse)
 		if !ok {
 			continue
 		}
