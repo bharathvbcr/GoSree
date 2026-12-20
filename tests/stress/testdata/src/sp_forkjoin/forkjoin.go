@@ -242,3 +242,19 @@ func grandchildPlain() {
 	wg.Wait()
 	j.ID = 1 // HIT(SAFE003)
 }
+
+// twin of the selectJoin control above: the cancellation arm leaves the select without receiving
+// from done, so the goroutine may still be writing j when the parent writes it.
+func selectJoinTwin(ctx context.Context) {
+	j := &Job{}
+	done := make(chan struct{})
+	go func() {
+		j.ID = 2
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+	j.ID = 1 // HIT(SAFE003): the ctx.Done() arm reaches this write without joining done
+}
