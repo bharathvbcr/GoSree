@@ -60,6 +60,19 @@ var spawners = map[string]spawner{
 	"log/slog.New":                              {arg: 0, repeated: true, handlerMethod: "Handle"},
 }
 
+// spawnerForObj returns the spawners table entry for obj, if any.
+func spawnerForObj(obj *types.Func) (spawner, string, bool) {
+	if obj == nil {
+		return spawner{}, "", false
+	}
+	name := obj.Origin().FullName()
+	sp, ok := spawners[name]
+	if !ok {
+		return spawner{}, "", false
+	}
+	return sp, name, true
+}
+
 // spawnOf returns the spawn site ins is, if any.
 func spawnOf(ins ssa.Instruction) (spawnSite, bool) {
 	switch ins := ins.(type) {
@@ -81,8 +94,7 @@ func spawnOf(ins ssa.Instruction) (spawnSite, bool) {
 		if !ok {
 			return spawnSite{}, false
 		}
-		name := obj.Origin().FullName()
-		sp, ok := spawners[name]
+		sp, name, ok := spawnerForObj(obj)
 		if !ok || sp.arg >= len(cc.Args) {
 			return spawnSite{}, false
 		}
@@ -90,6 +102,51 @@ func spawnOf(ins ssa.Instruction) (spawnSite, bool) {
 			sp.repeated = true
 		}
 		return spawnSite{ins: ins, fn: cc.Args[sp.arg], arg: sp.arg, via: name, spawner: sp}, true
+	}
+	return spawnSite{}, false
+}
+
+// spawnOf returns the spawn site ins is in fn, including interface invokes and dynamic function
+// variables whose concrete targets resolve to an entry in spawners.
+func (st *state) spawnOf(fn *ssa.Function, ins ssa.Instruction) (spawnSite, bool) {
+	if sp, ok := spawnOf(ins); ok {
+		return sp, true
+	}
+	callIns, ok := ins.(*ssa.Call)
+	if !ok || st == nil || fn == nil {
+		return spawnSite{}, false
+	}
+	cc := callIns.Common()
+	if cc.IsInvoke() {
+		_, spHits, _, _ := st.interfaceCallTargets(fn, cc)
+		if len(spHits) > 0 {
+			h := spHits[0]
+			argIdx := h.sp.arg - 1
+			if argIdx >= 0 && argIdx < len(cc.Args) {
+				sp := h.sp
+				sp.arg = argIdx
+				return spawnSite{ins: callIns, fn: cc.Args[argIdx], arg: argIdx, via: h.name, spawner: sp}, true
+			}
+		}
+		return spawnSite{}, false
+	}
+	if cc.StaticCallee() == nil {
+		if targets, all := st.calledFunctions(fn, cc.Value); all {
+			for _, t := range targets {
+				if obj, ok := t.fn.Object().(*types.Func); ok {
+					if sp, name, ok := spawnerForObj(obj); ok && sp.arg < len(cc.Args) {
+						return spawnSite{ins: callIns, fn: cc.Args[sp.arg], arg: sp.arg, via: name, spawner: sp}, true
+					}
+				}
+			}
+		}
+		if gf, _ := st.globalFuncFact(cc.Value); gf != nil {
+			for _, name := range gf.SpawnerNames {
+				if sp, ok := spawners[name]; ok && sp.arg < len(cc.Args) {
+					return spawnSite{ins: callIns, fn: cc.Args[sp.arg], arg: sp.arg, via: name, spawner: sp}, true
+				}
+			}
+		}
 	}
 	return spawnSite{}, false
 }

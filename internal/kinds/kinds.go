@@ -38,8 +38,6 @@ var overrides = []Override{
 	{"testing.B", true, "reporting methods are documented safe from other goroutines"},
 	{"testing.F", true, "reporting methods are documented safe from other goroutines"},
 	{"testing.TB", false, "interface over *testing.T/*testing.B/*testing.F"},
-	{"context.Context", false, "documented safe for simultaneous use by multiple goroutines"},
-	{"context.CancelFunc", false, "documented: a CancelFunc may be called by multiple goroutines simultaneously"},
 	{"error", false, "assumed: error values are not mutated after creation (convention, not checked)"},
 	{"time.Time", false, "value type; its *Location is never mutated after creation"},
 	{"time.Location", true, "never mutated after creation"},
@@ -47,10 +45,8 @@ var overrides = []Override{
 	{"regexp.Regexp", true, "documented safe for concurrent use"},
 	{"log.Logger", true, "documented safe for concurrent use"},
 	{"log/slog.Logger", true, "documented safe for concurrent use"},
-	{"log/slog.Handler", false, "documented: a Handler may be called concurrently from multiple goroutines"},
 	{"log/slog.TextHandler", true, "documented: a Handler may be called concurrently from multiple goroutines"},
 	{"log/slog.JSONHandler", true, "documented: a Handler may be called concurrently from multiple goroutines"},
-	{"net.Listener", false, "documented: multiple goroutines may invoke methods on a Listener simultaneously"},
 }
 
 // Overrides returns the override table, sorted by name.

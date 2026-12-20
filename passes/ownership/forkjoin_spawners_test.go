@@ -331,8 +331,12 @@ func mk(base slog.Handler) *slog.Logger {
 		if got := advDiagLines(t, src, "SAFE008"); len(got) == 0 {
 			t.Fatal("expected SAFE008 for slog.New handler shared write, got none")
 		}
-		if got := advDiagLines(t, src, "SAFE002"); len(got) != 0 {
-			t.Fatalf("unexpected SAFE002 on slog.New middleware: %v", got)
+		// slog.Handler is an interface, so there is no shareable override for it (#98's policy:
+		// an interface override trusts every implementation). The unverified parameter base
+		// registered inside the handler must therefore be reported, as an embedded
+		// context.Context parameter is in sp_launder.
+		if got := advDiagLines(t, src, "SAFE002"); len(got) == 0 {
+			t.Fatal("expected SAFE002 for unverified slog.Handler parameter registered by slog.New, got none")
 		}
 	})
 
