@@ -81,6 +81,10 @@ var (
 	shutdownGusset = gusset.Shutdown
 )
 
+var cGosreeGussetInit = func() int {
+	return int(C.gosree_gusset_init())
+}
+
 func defaultOpenHandle() (engineHandle, error) {
 	h, err := gusset.Open(gusset.WithPoolSize(poolSize))
 	if err != nil {
@@ -90,8 +94,12 @@ func defaultOpenHandle() (engineHandle, error) {
 }
 
 func register() error {
-	if n := C.gosree_gusset_init(); n != 0 {
-		return fmt.Errorf("gusseterr: %d engine opcodes failed to register", int(n))
+	n := cGosreeGussetInit()
+	if n < 0 {
+		return fmt.Errorf("gusseterr: engine initialization panicked (code %d)", n)
+	}
+	if n != 0 {
+		return fmt.Errorf("gusseterr: %d engine opcodes failed to register", n)
 	}
 	return nil
 }
@@ -296,14 +304,19 @@ func SelfTest(ctx context.Context) error {
 	return Check(ctx)
 }
 
+var drainGussetLogs = gusset.DrainLogs
+
 // DrainLogs drains Gusset's internal Rust log ring into w.
 func DrainLogs(w io.Writer) (int, error) {
 	buf := make([]byte, 64<<10)
 	total := 0
 	for {
-		n := gusset.DrainLogs(buf)
-		if n == 0 {
+		n := drainGussetLogs(buf)
+		if n <= 0 {
 			return total, nil
+		}
+		if n > len(buf) {
+			n = len(buf)
 		}
 		wrote, err := w.Write(buf[:n])
 		total += wrote
