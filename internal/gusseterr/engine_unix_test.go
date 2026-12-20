@@ -46,7 +46,7 @@ func openTestManagedHandle(t *testing.T) *managedHandle {
 	if err != nil {
 		t.Fatalf("gusset.Open failed: %v", err)
 	}
-	m := newManagedHandle(h)
+	m := newManagedHandle(gussetHandleAdapter{h})
 	t.Cleanup(func() { _ = m.close() })
 	return m
 }
@@ -59,7 +59,7 @@ func TestManagedHandleBufferPoolReuseAndCaps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("acquireBuffer(8192) failed: %v", err)
 	}
-	id1 := e1.buf.ID()
+	id1 := e1.buf.(*gusset.Buffer).ID()
 	if id1 == 0 {
 		t.Fatal("expected non-zero Rust buffer ID")
 	}
@@ -70,7 +70,7 @@ func TestManagedHandleBufferPoolReuseAndCaps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("acquireBuffer(8193) failed: %v", err)
 	}
-	if eOther.buf.ID() == id1 {
+	if eOther.buf.(*gusset.Buffer).ID() == id1 {
 		t.Fatal("mismatched size reused 8192-byte buffer")
 	}
 	m.releaseBuffer(eOther)
@@ -80,8 +80,8 @@ func TestManagedHandleBufferPoolReuseAndCaps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second acquireBuffer(8192) failed: %v", err)
 	}
-	if e2.buf.ID() != id1 {
-		t.Fatalf("expected pooled buffer ID %d, got %d", id1, e2.buf.ID())
+	if e2.buf.(*gusset.Buffer).ID() != id1 {
+		t.Fatalf("expected pooled buffer ID %d, got %d", id1, e2.buf.(*gusset.Buffer).ID())
 	}
 	m.releaseBuffer(e2)
 
@@ -157,14 +157,14 @@ func TestManagedHandleBuffersNotSharedAcrossHandles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("m1.acquireBuffer failed: %v", err)
 	}
-	id1 := e1.buf.ID()
+	id1 := e1.buf.(*gusset.Buffer).ID()
 	m1.releaseBuffer(e1)
 
 	e2, err := m2.acquireBuffer(8192)
 	if err != nil {
 		t.Fatalf("m2.acquireBuffer failed: %v", err)
 	}
-	if e2.buf.ID() == id1 {
+	if e2.buf.(*gusset.Buffer).ID() == id1 {
 		t.Fatal("m2 unexpectedly reused a buffer owned by m1")
 	}
 	m2.releaseBuffer(e2)
@@ -187,7 +187,7 @@ func TestManagedHandleStripedReadersOrderAgainstClose(t *testing.T) {
 
 	for range rounds {
 		m := openTestManagedHandle(t)
-		buf, err := m.h.NewBuffer(8192)
+		buf, err := m.NewBuffer(8192)
 		if err != nil {
 			t.Fatalf("NewBuffer failed: %v", err)
 		}

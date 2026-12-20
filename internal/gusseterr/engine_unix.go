@@ -37,13 +37,45 @@ const (
 	maxPooledBufBytes = 1 << 20 // 1 MiB max single pooled input buffer size
 )
 
+type engineBuffer interface {
+	Bytes() []byte
+	Free() error
+}
+
+type engineHandle interface {
+	Call(ctx context.Context, payload []byte) ([]byte, error)
+	NewBuffer(size int) (engineBuffer, error)
+	CallBuffer(ctx context.Context, in engineBuffer) (engineBuffer, error)
+	Close() error
+}
+
+type gussetHandleAdapter struct {
+	*gusset.Handle
+}
+
+func (a gussetHandleAdapter) NewBuffer(size int) (engineBuffer, error) {
+	b, err := a.Handle.NewBuffer(size)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func (a gussetHandleAdapter) CallBuffer(ctx context.Context, in engineBuffer) (engineBuffer, error) {
+	b, err := a.Handle.CallBuffer(ctx, in.(*gusset.Buffer))
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
 type paddedInt64 struct {
 	v   atomic.Int64
 	pad [56]byte
 }
 
 type pooledBuf struct {
-	buf        *gusset.Buffer
+	buf        engineBuffer
 	size       int
 	lruPrev    *pooledBuf
 	lruNext    *pooledBuf
@@ -51,11 +83,11 @@ type pooledBuf struct {
 	bucketNext *pooledBuf
 }
 
-// managedHandle owns one *gusset.Handle together with its striped reader
+// managedHandle owns one engineHandle together with its striped reader
 // counters (ordering Buffer slice accesses against Handle.Close) and a bounded
 // per-handle free list of reusable Rust input buffers.
 type managedHandle struct {
-	h         *gusset.Handle
+	engineHandle
 	closing   atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
@@ -78,11 +110,13 @@ var (
 	registerOnce sync.Once
 	registerErr  error
 
-	engineMu  sync.Mutex
-	current   atomic.Pointer[managedHandle]
-	closed    atomic.Bool
-	opens     atomic.Int64
-	crossings atomic.Int64
+	engineMu       sync.Mutex
+	current        atomic.Pointer[managedHandle]
+	closed         atomic.Bool
+	opens          atomic.Int64
+	crossings      atomic.Int64
+	openHandle     = defaultOpenHandle
+	shutdownGusset = gusset.Shutdown
 )
 
 func clampPoolSize(n int) int {
@@ -99,19 +133,25 @@ func desiredPoolSize() int {
 	return clampPoolSize(runtime.GOMAXPROCS(0))
 }
 
-func newManagedHandle(h *gusset.Handle) *managedHandle {
+func newManagedHandle(h engineHandle) *managedHandle {
 	return &managedHandle{
-		h:           h,
-		poolBuckets: make(map[int]*pooledBuf),
+		engineHandle: h,
+		poolBuckets:  make(map[int]*pooledBuf),
 	}
 }
 
-func stripeIndex(b *gusset.Buffer) uint64 {
-	addr := uint64(uintptr(unsafe.Pointer(b))) >> 6
+func stripeIndex(b engineBuffer) uint64 {
+	var addr uint64
+	if gb, ok := b.(*gusset.Buffer); ok {
+		addr = uint64(uintptr(unsafe.Pointer(gb))) >> 6
+	} else {
+		words := *(*[2]uintptr)(unsafe.Pointer(&b))
+		addr = uint64(words[1]) >> 6
+	}
 	return (addr * 0x9e3779b97f4a7c15) >> (64 - readerStripeBits)
 }
 
-func (m *managedHandle) withBuffer(b *gusset.Buffer, fn func([]byte) bool) bool {
+func (m *managedHandle) withBuffer(b engineBuffer, fn func([]byte) bool) bool {
 	if m.closing.Load() {
 		return false
 	}
@@ -175,6 +215,9 @@ func (m *managedHandle) pushHeadLocked(e *pooledBuf) {
 	}
 	m.lruHead = e
 
+	if m.poolBuckets == nil {
+		m.poolBuckets = make(map[int]*pooledBuf)
+	}
 	head := m.poolBuckets[e.size]
 	e.bucketPrev = nil
 	e.bucketNext = head
@@ -199,7 +242,7 @@ func (m *managedHandle) acquireBuffer(size int) (*pooledBuf, error) {
 		}
 		m.poolMu.Unlock()
 	}
-	buf, err := m.h.NewBuffer(size)
+	buf, err := m.NewBuffer(size)
 	if err != nil {
 		return nil, err
 	}
@@ -214,7 +257,7 @@ func (m *managedHandle) releaseBuffer(entry *pooledBuf) {
 		_ = entry.buf.Free()
 		return
 	}
-	var evicted []*gusset.Buffer
+	var evicted []engineBuffer
 	m.poolMu.Lock()
 	if m.poolDrained {
 		m.poolMu.Unlock()
@@ -241,7 +284,7 @@ func (m *managedHandle) drainPool() {
 		m.poolMu.Unlock()
 		return
 	}
-	toFree := make([]*gusset.Buffer, 0, m.poolCount)
+	toFree := make([]engineBuffer, 0, m.poolCount)
 	for e := m.lruHead; e != nil; {
 		next := e.lruNext
 		toFree = append(toFree, e.buf)
@@ -267,13 +310,21 @@ func (m *managedHandle) close() error {
 	m.closeOnce.Do(func() {
 		m.drainReaders()
 		m.drainPool()
-		m.closeErr = m.h.Close()
+		m.closeErr = m.Close()
 	})
 	return m.closeErr
 }
 
 var cGosreeGussetInit = func() int {
 	return int(C.gosree_gusset_init())
+}
+
+func defaultOpenHandle() (engineHandle, error) {
+	h, err := gusset.Open(gusset.WithPoolSize(desiredPoolSize()))
+	if err != nil {
+		return nil, err
+	}
+	return gussetHandleAdapter{h}, nil
 }
 
 func register() error {
@@ -312,11 +363,11 @@ func sharedHandle() (*managedHandle, error) {
 	if registerErr != nil {
 		return nil, registerErr
 	}
-	h, err := gusset.Open(gusset.WithPoolSize(desiredPoolSize()))
+	raw, err := openHandle()
 	if err != nil {
 		return nil, err
 	}
-	m := newManagedHandle(h)
+	m := newManagedHandle(raw)
 	opens.Add(1)
 	current.Store(m)
 	return m, nil
@@ -336,15 +387,19 @@ func poisoned(err error) bool {
 	return errors.Is(err, gusset.ErrPanic) || errors.Is(err, gusset.ErrPoisoned)
 }
 
+func withBuffer(m *managedHandle, b engineBuffer, fn func([]byte) bool) bool {
+	return m.withBuffer(b, fn)
+}
+
 func roundTrip(ctx context.Context, m *managedHandle, frame []byte) ([]byte, error) {
 	if len(frame) <= maxInlineFrame {
-		return m.h.Call(ctx, frame)
+		return m.Call(ctx, frame)
 	}
 	in, err := m.acquireBuffer(len(frame))
 	if err != nil {
 		return nil, err
 	}
-	if !m.withBuffer(in.buf, func(dst []byte) bool {
+	if !withBuffer(m, in.buf, func(dst []byte) bool {
 		if len(dst) != len(frame) {
 			return false
 		}
@@ -354,7 +409,7 @@ func roundTrip(ctx context.Context, m *managedHandle, frame []byte) ([]byte, err
 		_ = in.buf.Free()
 		return nil, fmt.Errorf("gusseterr: input buffer unavailable: %w", gusset.ErrClosed)
 	}
-	out, err := m.h.CallBuffer(ctx, in.buf)
+	out, err := m.CallBuffer(ctx, in.buf)
 	if err != nil {
 		_ = in.buf.Free()
 		return nil, err
@@ -362,7 +417,7 @@ func roundTrip(ctx context.Context, m *managedHandle, frame []byte) ([]byte, err
 	m.releaseBuffer(in)
 	defer out.Free()
 	var result []byte
-	if !m.withBuffer(out, func(src []byte) bool {
+	if !withBuffer(m, out, func(src []byte) bool {
 		if src == nil {
 			return false
 		}
@@ -531,11 +586,10 @@ func Shutdown(drain time.Duration) error {
 		m.drainReaders()
 		m.drainPool()
 	}
-	err := gusset.Shutdown(drain)
+	shutdownErr := shutdownGusset(drain)
+	var closeErr error
 	if m != nil {
-		if closeErr := closeHandle(m); err == nil {
-			err = closeErr
-		}
+		closeErr = closeHandle(m)
 	}
-	return err
+	return errors.Join(shutdownErr, closeErr)
 }

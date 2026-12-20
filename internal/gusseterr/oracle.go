@@ -137,6 +137,9 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 		if err != nil {
 			return nil, err
 		}
+		if flags&^FuncFlagsMask != 0 {
+			return nil, fmt.Errorf("invalid func_flags tag: %d", flags)
+		}
 		numSlots, err := readU32()
 		if err != nil {
 			return nil, err
@@ -170,7 +173,13 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 		if pos+int(numSlots) > len(frame) {
 			return nil, errors.New("truncated GSE1 frame")
 		}
-		slotFlags := append([]uint8(nil), frame[pos:pos+int(numSlots)]...)
+		rawSlotFlags := frame[pos : pos+int(numSlots)]
+		for _, sf := range rawSlotFlags {
+			if sf&^SlotFlagsMask != 0 {
+				return nil, fmt.Errorf("invalid slot_flags tag: %d", sf)
+			}
+		}
+		slotFlags := append([]uint8(nil), rawSlotFlags...)
 		pos += int(numSlots)
 
 		if err := need(int(numTuples), tupleWireBytes); err != nil {
@@ -192,6 +201,9 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 			tf, err := readU8()
 			if err != nil {
 				return nil, err
+			}
+			if tf&^TupleFlagsMask != 0 {
+				return nil, fmt.Errorf("invalid tuple_flags tag: %d", tf)
 			}
 			tuples = append(tuples, TupleMeta{ErrSlot: errSlot, CallSiteID: callSite, Flags: tf})
 		}
@@ -268,6 +280,9 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 				rf, err := readU8()
 				if err != nil {
 					return nil, err
+				}
+				if rf&^RetFlagsMask != 0 {
+					return nil, fmt.Errorf("invalid ret_flags tag: %d", rf)
 				}
 				term.SiteID = sid
 				term.RetSlot = rs
@@ -1630,6 +1645,78 @@ func reachableBlocksFromOracle(fn *FuncIR, start uint32) []bool {
 	return seen
 }
 
+func funcIsTriviallyEmptyOracle(fn *FuncIR) bool {
+	if fn.Flags&(FuncReturnsError|FuncReturnsConcreteErrPtr) != 0 || len(fn.Tuples) > 0 {
+		return false
+	}
+	nBlocks := len(fn.Blocks)
+	if nBlocks == 0 {
+		return true
+	}
+	if nBlocks > MaxIterationsPerFunc {
+		return false
+	}
+	inDeg := make([]uint32, nBlocks)
+	for i := range fn.Blocks {
+		b := &fn.Blocks[i]
+		for j := range b.Ops {
+			switch b.Ops[j].Kind {
+			case OpUnhandledErr, OpBindTuple, OpBindErr, OpShadowErr, OpBoxConcreteErr, OpUnhandledClose:
+				return false
+			}
+		}
+		switch b.Term.Kind {
+		case TermJump:
+			if int(b.Term.Target) < nBlocks {
+				inDeg[b.Term.Target]++
+			}
+		case TermCond:
+			if int(b.Term.Target) < nBlocks {
+				inDeg[b.Term.Target]++
+			}
+			if int(b.Term.FalseBB) < nBlocks {
+				inDeg[b.Term.FalseBB]++
+			}
+		}
+	}
+	// Verify CFG is acyclic (DAG) via Kahn's algorithm so worklist cannot loop past MaxIterationsPerFunc.
+	queue := make([]uint32, 0, nBlocks)
+	for i, d := range inDeg {
+		if d == 0 {
+			queue = append(queue, uint32(i))
+		}
+	}
+	visited := 0
+	for head := 0; head < len(queue); head++ {
+		bb := queue[head]
+		visited++
+		term := fn.Blocks[bb].Term
+		switch term.Kind {
+		case TermJump:
+			if int(term.Target) < nBlocks {
+				inDeg[term.Target]--
+				if inDeg[term.Target] == 0 {
+					queue = append(queue, term.Target)
+				}
+			}
+		case TermCond:
+			if int(term.Target) < nBlocks {
+				inDeg[term.Target]--
+				if inDeg[term.Target] == 0 {
+					queue = append(queue, term.Target)
+				}
+			}
+			if int(term.FalseBB) < nBlocks {
+				inDeg[term.FalseBB]--
+				if inDeg[term.FalseBB] == 0 {
+					queue = append(queue, term.FalseBB)
+				}
+			}
+		}
+	}
+	return visited == nBlocks
+}
+
 func solveFuncOracle(
 	ctx context.Context,
 	funcIdx uint32,
@@ -1637,6 +1724,9 @@ func solveFuncOracle(
 	mayReturnNil []bool,
 	collectFindings bool,
 ) (bool, []Finding, error) {
+	if funcIsTriviallyEmptyOracle(fn) {
+		return false, nil, nil
+	}
 	nBlocks := len(fn.Blocks)
 	nSlots := len(fn.SlotFlags)
 
