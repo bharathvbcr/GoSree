@@ -451,6 +451,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		} else {
 			f.Leaks = append([]bool(nil), s.leakParam...)
 			f.Spawns = append([]bool(nil), s.spawnParam...)
+			f.SyncCall = append([]bool(nil), s.syncCallParam...)
 			f.Crosses = append([]bool(nil), s.crossesParam...)
 			f.Writes = append([]bool(nil), s.writeParam...)
 			f.Reads = append([]bool(nil), s.readParam...)

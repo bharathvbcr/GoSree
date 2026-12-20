@@ -1285,7 +1285,7 @@ func (g *graph) closureUsedOnlyAtCallSites(mc *ssa.MakeClosure, v ssa.Value) boo
 			if sp, ok := g.st.spawnOf(g.fn, r); ok && sp.isCallbackValue(v) {
 				continue
 			}
-			if !g.isIsoArg(cc, v) {
+			if !g.isIsoArg(cc, v) && !g.isSyncCallArg(r, cc, v) {
 				return false
 			}
 		case *ssa.DebugRef:
@@ -1294,6 +1294,115 @@ func (g *graph) closureUsedOnlyAtCallSites(mc *ssa.MakeClosure, v ssa.Value) boo
 		}
 	}
 	return true
+}
+
+// isSyncCallArg reports whether every argument position where v is passed to ins is a SyncCall
+// parameter of the callee (static or all known dynamic targets).
+func (g *graph) isSyncCallArg(ins ssa.Instruction, cc *ssa.CallCommon, v ssa.Value) bool {
+	if cc.IsInvoke() || cc.Value == v {
+		return false
+	}
+	if _, isSpawn := g.st.spawnOf(g.fn, ins); isSpawn {
+		return false
+	}
+	found := false
+	for _, a := range cc.Args {
+		if a == v {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	if fn := cc.StaticCallee(); fn != nil {
+		sum := g.st.summary(fn)
+		for i, a := range cc.Args {
+			if a == v && !sum.syncCalls(i) {
+				return false
+			}
+		}
+		return true
+	}
+	targets, all := g.st.calledFunctions(g.fn, cc.Value)
+	if !all || len(targets) == 0 {
+		return false
+	}
+	for _, t := range targets {
+		sum := g.st.summary(t.fn)
+		for i, a := range cc.Args {
+			if a == v && !sum.syncCalls(i) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func unwrapClosureArg(v ssa.Value) *ssa.MakeClosure {
+	for {
+		switch x := v.(type) {
+		case *ssa.MakeClosure:
+			return x
+		case *ssa.ChangeType:
+			v = x.X
+		default:
+			return nil
+		}
+	}
+}
+
+// applySyncClosure applies a closure's own freeLeaks, writesFree, readsFree, reflectsStructFree,
+// releasesFree, releasesGlobal, and (for non-deferred calls) freePublish contracts at the
+// synchronous call site ins where it is passed to a SyncCall parameter, instead of charging
+// evEscape at MakeClosure or pessimistic dynamic-call writes.
+func (g *graph) applySyncClosure(ins ssa.Instruction, mc *ssa.MakeClosure) {
+	fn, _ := mc.Fn.(*ssa.Function)
+	var sum *summary
+	if fn != nil {
+		if !strings.HasPrefix(fn.Synthetic, "bound method wrapper") || methodBehind(fn) != nil {
+			sum = g.st.summary(fn)
+		}
+	}
+	if sum == nil {
+		sum = pessimistic
+	}
+	var publishes []pubArgSpec
+	if fn != nil && g.st.contracts != nil {
+		publishes = g.st.contracts.freePublish[canonicalBodyFn(fn)]
+	}
+	_, deferred := ins.(*ssa.Defer)
+	for j, b := range mc.Bindings {
+		published := false
+		for _, spec := range publishes {
+			if spec.argIdx == j && !deferred {
+				g.transferHeld(ins, b, spec.what, spec.freezesToImm)
+				published = true
+			}
+		}
+		if sum.freeLeaks(j) && !published {
+			e := ev(evEscape, ins, "captured by a closure that may retain or share it")
+			if slices.ContainsFunc(publishes, func(s pubArgSpec) bool { return s.argIdx == j }) {
+				e.byContract = g.publishedHeld(b)
+			}
+			g.add(g.val(b), e)
+		}
+		if sum.writesFree(j) {
+			g.written(ins, b, "captured by a closure that may write it")
+		}
+		if sum.readsFree(j) {
+			g.read(ins, b, "captured by a closure that may read it")
+		}
+		if sum.reflectsStructFree(j) {
+			g.reflectStruct(ins, b, "captured by a closure that may reflect on it")
+		}
+		if sum.releasesFree(j) {
+			g.released(ins, b, "captured by a closure that may unlock it")
+		}
+	}
+	if sum.releasesGlobal {
+		g.releasesGlobal = true
+	}
 }
 
 // isIsoArg reports whether v is passed to a //gosree:iso parameter of the callee (static,
@@ -1640,6 +1749,12 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		if an == nil || (skipSpawned != nil && skipSpawned(i)) {
 			continue
 		}
+		if sum.syncCalls(i) {
+			if mc := unwrapClosureArg(a); mc != nil {
+				g.applySyncClosure(ins, mc)
+				continue
+			}
+		}
 		switch {
 		case published[i]:
 			// The contract stands for the publish. Whatever else the callee does with the
@@ -1826,6 +1941,12 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 			g.transfer(ins, a, site.what(a))
 			g.writtenCaptures(ins, a, "captured by a callback started by "+h.name+", which may write it")
 			continue
+		}
+		if !slices.ContainsFunc(sums, func(s *summary) bool { return !s.syncCalls(i) }) {
+			if mc := unwrapClosureArg(a); mc != nil {
+				g.applySyncClosure(ins, mc)
+				continue
+			}
 		}
 		if published[i] {
 			// The contract stands for the publish; what else a callee does with it is an escape.

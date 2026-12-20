@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/binary"
 	"errors"
+	"go/token"
 	"go/types"
 	"slices"
 	"strings"
@@ -24,6 +25,10 @@ type FuncFact struct {
 	// Spawns[i]: parameter i is a function value that the callee starts on another goroutine or sends
 	// on a channel, so passing a callback to it is a goroutine boundary.
 	Spawns []bool
+	// SyncCall[i]: parameter i is a function value that the callee only invokes synchronously before
+	// returning (or forwards to another SyncCall parameter) and never stores, returns, sends, or
+	// spawns.
+	SyncCall []bool
 	// Fresh: every pointer-bearing result is a fresh allocation that nothing else references, or
 	// memory of the arguments it is linked to (Links).
 	Fresh bool
@@ -109,7 +114,7 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if f.ReleasesGlobal {
 		flags |= 1 << 2
 	}
-	hasV2 := len(f.Reads) > 0 || len(f.ReflectsStruct) > 0 || len(f.Releases) > 0 || len(f.Crosses) > 0
+	hasV2 := len(f.Reads) > 0 || len(f.ReflectsStruct) > 0 || len(f.Releases) > 0 || len(f.Crosses) > 0 || len(f.SyncCall) > 0
 	if hasV2 {
 		flags |= 1 << 3
 	}
@@ -140,6 +145,7 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = appendBoolBits(buf, f.ReflectsStruct)
 		buf = appendBoolBits(buf, f.Releases)
 		buf = appendBoolBits(buf, f.Crosses)
+		buf = appendBoolBits(buf, f.SyncCall)
 	}
 	return buf, nil
 }
@@ -241,11 +247,15 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		if f.Crosses, rest, err = readBoolBits(rest); err != nil {
 			return err
 		}
+		if f.SyncCall, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
 	} else {
 		f.Reads = nil
 		f.ReflectsStruct = nil
 		f.Releases = nil
 		f.Crosses = nil
+		f.SyncCall = nil
 	}
 	return nil
 }
@@ -436,11 +446,12 @@ type summary struct {
 	// leakBesides[i]: the function does something with argument i that leaks it and that its
 	// contract at a call does not account for (event.byContract). Only a function of this package
 	// has it: no other function has a contract worked out from its body.
-	leakBesides  []bool
-	isoParam     []bool
-	spawnParam   []bool
-	crossesParam []bool
-	leakFree     []bool
+	leakBesides   []bool
+	isoParam      []bool
+	spawnParam    []bool
+	syncCallParam []bool
+	crossesParam  []bool
+	leakFree      []bool
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
 	writeParam     []bool
@@ -479,6 +490,13 @@ func (s *summary) leaksBesidesContract(i int) bool {
 func (s *summary) isIso(i int) bool { return i < len(s.isoParam) && s.isoParam[i] }
 
 func (s *summary) spawns(i int) bool { return i < len(s.spawnParam) && s.spawnParam[i] }
+
+func (s *summary) syncCalls(i int) bool {
+	if s.pessimistic || i >= len(s.syncCallParam) {
+		return false
+	}
+	return s.syncCallParam[i]
+}
 
 func (s *summary) crosses(i int) bool { return i < len(s.crossesParam) && s.crossesParam[i] }
 
@@ -577,10 +595,11 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		leakParam: make([]bool, len(fn.Params)),
 		isoParam:  make([]bool, len(fn.Params)),
 
-		leakBesides:  make([]bool, len(fn.Params)),
-		spawnParam:   make([]bool, len(fn.Params)),
-		crossesParam: make([]bool, len(fn.Params)),
-		leakFree:     make([]bool, len(fn.FreeVars)),
+		leakBesides:   make([]bool, len(fn.Params)),
+		spawnParam:    make([]bool, len(fn.Params)),
+		syncCallParam: make([]bool, len(fn.Params)),
+		crossesParam:  make([]bool, len(fn.Params)),
+		leakFree:      make([]bool, len(fn.FreeVars)),
 
 		writeParam:   make([]bool, len(fn.Params)),
 		writeFree:    make([]bool, len(fn.FreeVars)),
@@ -595,6 +614,9 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 	}
 	for i, p := range fn.Params {
 		s.isoParam[i] = st.isIsoParam(p)
+		if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
+			s.syncCallParam[i] = true
+		}
 	}
 	return s
 }
@@ -693,6 +715,7 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		leakParam:      f.Leaks,
 		isoParam:       f.Iso,
 		spawnParam:     f.Spawns,
+		syncCallParam:  f.SyncCall,
 		crossesParam:   f.Crosses,
 		writeParam:     f.Writes,
 		readParam:      f.Reads,
@@ -757,6 +780,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		leakBesides:    make([]bool, n),
 		isoParam:       make([]bool, n),
 		spawnParam:     make([]bool, n),
+		syncCallParam:  make([]bool, n),
 		crossesParam:   make([]bool, n),
 		writeParam:     make([]bool, n),
 		readParam:      make([]bool, n),
@@ -776,6 +800,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		s.leakBesides[i] = ms.leaksBesidesContract(i + shift)
 		s.isoParam[i] = ms.isIso(i + shift)
 		s.spawnParam[i] = ms.spawns(i + shift)
+		s.syncCallParam[i] = ms.syncCalls(i + shift)
 		s.crossesParam[i] = ms.crosses(i + shift)
 		s.writeParam[i] = ms.writes(i + shift)
 		s.readParam[i] = ms.reads(i + shift)
@@ -811,6 +836,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		if other := l.B - shift; other < n {
 			if other >= 0 {
 				s.leakParam[other] = true
+				s.syncCallParam[other] = false
 			}
 		} else {
 			s.fresh = false
@@ -977,7 +1003,10 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			s.crossesParam[i] = hasTransfer
 			if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
 				s.spawnParam[i] = hasTransfer
+				s.syncCallParam[i] = !s.spawnParam[i] && !s.leakParam[i] && isSyncCallParam(fn, p, st)
 			}
+		} else {
+			s.syncCallParam[i] = false
 		}
 	}
 	for j, fv := range fn.FreeVars {
@@ -1048,6 +1077,101 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 	return s
 }
 
+// isSyncCallParam reports whether function-typed parameter p is only ever invoked synchronously
+// before fn returns (directly, via defer, or forwarded to another SyncCall parameter), and never
+// stored, returned, sent on a channel, spawned, or passed to an unknown or non-SyncCall callee.
+func isSyncCallParam(fn *ssa.Function, p *ssa.Parameter, st *state) bool {
+	seen := map[ssa.Value]bool{}
+	var check func(v ssa.Value) bool
+	check = func(v ssa.Value) bool {
+		if seen[v] {
+			return true
+		}
+		seen[v] = true
+		refs := v.Referrers()
+		if refs == nil {
+			return true
+		}
+		for _, r := range *refs {
+			switch ins := r.(type) {
+			case *ssa.DebugRef:
+				continue
+			case *ssa.ChangeType:
+				if !check(ins) {
+					return false
+				}
+			case *ssa.Phi:
+				if !check(ins) {
+					return false
+				}
+			case *ssa.BinOp:
+				if !isNilCheck(ins, v) {
+					return false
+				}
+			case *ssa.Call, *ssa.Defer:
+				cc := ins.(ssa.CallInstruction).Common()
+				if cc.IsInvoke() {
+					return false
+				}
+				if _, isSpawn := st.spawnOf(fn, ins); isSpawn {
+					return false
+				}
+				asVal := cc.Value == v
+				asArg := false
+				for _, a := range cc.Args {
+					if a == v {
+						asArg = true
+						break
+					}
+				}
+				if asVal && !asArg {
+					continue
+				}
+				if !asArg {
+					return false
+				}
+				if callee := cc.StaticCallee(); callee != nil {
+					sum := st.summary(callee)
+					for k, a := range cc.Args {
+						if a == v && !sum.syncCalls(k) {
+							return false
+						}
+					}
+					continue
+				}
+				targets, all := st.calledFunctions(fn, cc.Value)
+				if !all || len(targets) == 0 {
+					return false
+				}
+				for _, t := range targets {
+					sum := st.summary(t.fn)
+					for k, a := range cc.Args {
+						if a == v && !sum.syncCalls(k) {
+							return false
+						}
+					}
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	return check(p)
+}
+
+func isNilCheck(b *ssa.BinOp, v ssa.Value) bool {
+	if b.Op != token.EQL && b.Op != token.NEQ {
+		return false
+	}
+	other := b.Y
+	if b.Y == v {
+		other = b.X
+	}
+	c, ok := other.(*ssa.Const)
+	return ok && c.IsNil()
+}
+
 // Link says a function joins the memory of two of its parameters or results: positions index the
 // parameters followed by the results, and the memory DepthA pointers below A is the memory DepthB
 // pointers below B. A is the smaller position.
@@ -1113,6 +1237,7 @@ func sameSummary(a, b *summary) bool {
 	return a.fresh == b.fresh && a.releasesGlobal == b.releasesGlobal &&
 		slices.Equal(a.freshResult, b.freshResult) &&
 		slices.Equal(a.leakParam, b.leakParam) && slices.Equal(a.spawnParam, b.spawnParam) &&
+		slices.Equal(a.syncCallParam, b.syncCallParam) &&
 		slices.Equal(a.crossesParam, b.crossesParam) &&
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
@@ -1271,6 +1396,7 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.leakParam = orInto(prev.leakParam, next.leakParam)
 	out.leakBesides = orInto(prev.leakBesides, next.leakBesides)
 	out.spawnParam = orInto(prev.spawnParam, next.spawnParam)
+	out.syncCallParam = andInto(prev.syncCallParam, next.syncCallParam)
 	out.crossesParam = orInto(prev.crossesParam, next.crossesParam)
 	out.leakFree = orInto(prev.leakFree, next.leakFree)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
