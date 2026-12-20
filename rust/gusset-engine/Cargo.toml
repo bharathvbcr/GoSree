@@ -16,3 +16,6 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 gusset_core = { package = "gusset", path = "../../../gusset/crates/gusset" }
 gosree-errsolve = { path = "../gosree-errsolve" }
+
+[lints]
+workspace = true

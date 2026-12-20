@@ -137,7 +137,9 @@ A sixth analyzer, `safestale` ([`internal/annot/stale`](internal/annot/stale/sta
 The error-discipline pass (`safeerr`) solves its dataflow lattice in a Rust engine linked in-process through [Gusset](https://github.com/bharathvbcr/gusset). With cgo on a unix target, build and stage the Rust archive first:
 
 ```bash
-# Prerequisites: a Rust toolchain, and the gusset checkout as a sibling directory (../gusset)
+# Prerequisites: a Rust toolchain, an objcopy tool (llvm-objcopy, rust-objcopy via
+# `rustup component add llvm-tools`, or GNU objcopy on Linux; or set OBJCOPY), and
+# the gusset checkout as a sibling directory (../gusset)
 bash scripts/build-gusset.sh           # builds rust/target/release/libgusset.a and stages rust/target/gusset/libgusset.a (gitignored)
 go build -o build/gosree ./cmd/gosree
 ```
@@ -188,18 +190,20 @@ go test -timeout 30m ./tests/stress
 
 ### 5. Optional: Gate `go build` itself (`cmd/gosree-gate`)
 
-`cmd/gosree-gate` is a `-toolexec` wrapper. It runs GoSree on each package before the compiler writes that package's object file, and stops the build when anything is reported:
+`cmd/gosree-gate` is a `-toolexec` wrapper. It runs GoSree via `go/analysis/unitchecker` on each package before the compiler writes that package's object file, and stops the build when anything is reported:
 
 ```bash
 go build -o build/gosree ./cmd/gosree
 go build -o build/gosree-gate ./cmd/gosree-gate
-go build -toolexec=$(pwd)/build/gosree-gate -a ./...
+go build -toolexec=$(pwd)/build/gosree-gate ./...
 ```
 
-- **Finds the checker** at `$GOSREE_BIN`, next to `gosree-gate`, or on `PATH`. With none, it runs the five analyzers in-process.
-- **Fails closed.** A finding, or an analysis that cannot finish, makes the compile step exit 3 before any object file is written, and `go build` then exits 1. A clean package compiles as usual.
-- **Exempts only the real standard library.** `-gcflags=-std` and symlinks into `GOROOT` do not exempt your own code. Third-party dependencies are analysed too, with no allowlist.
-- **Pass `-a`, or use a separate `GOCACHE`.** A package already in the build cache from a build without the gate is not recompiled, so the gate never sees it.
+- **Salted `GOCACHE` keys (no `-a` required).** `gosree-gate` salts `compile -V=full` with a deterministic fingerprint of `gosree-gate`, `gosree`, and the active policy, so gated builds never reuse ungated `GOCACHE` artifacts while unchanged gated builds remain incremental.
+- **Single-pass `unitchecker` with sidecar `.vetx` fact reuse.** Each compiled package is analysed once using `-importcfg` and cached `.vetx` facts (`$GOSREE_GATE_CACHE` or `$GOCACHE/gosree-vetx`), avoiding transitive re-analysis. Missing sidecar `.vetx` entries fail closed with a rebuild diagnostic.
+- **Finds the checker** at `$GOSREE_BIN`, next to `gosree-gate`, or on `PATH` (invoked in `unitchecker` mode). With none, it runs its built-in `unitchecker` driver with all five analyzers.
+- **Fails closed.** A finding, policy error, missing sidecar `.vetx` entry, or analysis failure makes the compile step exit 3 before any object file is written, and `go build` then exits 1.
+- **Exempts only the real standard library.** `-gcflags=-std`, symlinks into `GOROOT`, and mixed user/cgo files do not exempt your own code.
+- **Configurable third-party policy.** Defaults to strict `enforce` for all non-stdlib packages. Configure per-prefix `enforce`, `facts-only` (`VetxOnly: true`, preserving cross-package `ownership` and `errcheck` facts), or `skip` rules via `$GOSREE_GATE_POLICY` or `.gosree-gate.json`.
 - `go test`, `go run` and `go install` take the same `-toolexec` flag.
 
 Details, exit statuses and limits: [Tooling §1.6](docs/TOOLING_AND_ERASURE.md#16-build-gate-cmdgosree-gate).
@@ -654,7 +658,7 @@ go test ./tests/stress -short               # markers and harness self-tests onl
 go test ./tests/stress -run TestStress -v   # print the per-rule HIT / MISS / FP ledger
 ```
 
-The stress ledger records **622 hits locked**, 178 known misses, 46 known false positives, and 0 crashes across 144 fixture packages in 134 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-11-11). Of its 58 runtime witnesses, 21 are convicted statically (`HIT` only).
+The stress ledger records **644 hits locked**, 183 known misses, 46 known false positives, and 0 crashes across 146 fixture packages in 136 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-11-13). Of its 58 runtime witnesses, 25 are convicted statically (`HIT` only).
 
 Each rule has `analysistest` cases with `// want` expectations, so a disabled rule fails its test:
 - [`cmd/gosree/`](cmd/gosree/main.go): the multichecker driver for standalone and `go vet -vettool` execution, with the exit-code and flag preflight ([`preflight.go`](cmd/gosree/preflight.go), tested in `cmd/gosree/preflight_test.go` and `cmd/gosree/main_test.go`).
