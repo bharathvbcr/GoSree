@@ -55,7 +55,7 @@ func Spawn(n int) {
 type Stats struct{ hits int64 }
 
 func (s *Stats) Hit()        { atomic.AddInt64(&s.hits, 1) }
-func (s *Stats) Read() int64 { return s.hits } // MISS(NORULE): a plain read of an atomically written field; Rust's AtomicI64 has no plain read
+func (s *Stats) Read() int64 { return s.hits } // HIT(SAFE010)
 
 // Through a parameter the sharing itself is caught.
 func Count(s *Stats) int64 {
@@ -68,7 +68,7 @@ var requests int64
 
 func Serve() int64 {
 	go atomic.AddInt64(&requests, 1) // HIT(SAFE002) HIT(SAFE004)
-	return requests
+	return requests                  // HIT(SAFE010)
 }
 
 // ...but the same add inside a closure is not: an atomic add is "synchronised, not a write" to
@@ -77,5 +77,5 @@ var served int64
 
 func ServeClosure() int64 {
 	go func() { atomic.AddInt64(&served, 1) }()
-	return served // MISS(NORULE): a plain read racing an atomic add; the race detector reports it
+	return served // HIT(SAFE010)
 }
