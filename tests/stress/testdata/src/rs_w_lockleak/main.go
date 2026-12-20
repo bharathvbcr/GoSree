@@ -16,7 +16,7 @@ type Account struct {
 func (a *Account) Withdraw(n int) bool {
 	a.mu.Lock()
 	if a.balance < n {
-		return false // MISS(NORULE): returns holding a.mu
+		return false // HIT(SAFE009): returns holding a.mu
 	}
 	a.balance -= n
 	a.mu.Unlock()
