@@ -168,7 +168,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm]
-    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
     steps:
       - name: Checkout GoSree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -183,11 +182,26 @@ jobs:
           path: third_party/gusset
           persist-credentials: false
 
-      - name: Install Alpine build tools and pinned Rust toolchain
+      # GitHub Actions does not support JavaScript actions (such as actions/checkout)
+      # inside Alpine containers on Linux Arm64 runners, so run checkout on the host
+      # runner and execute the Alpine musl build and test suite via docker run.
+      - name: Build and test inside Alpine musl container
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
+          # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+          ALPINE_IMAGE="golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c"
+          docker run --rm -i \
+            -v "$GITHUB_WORKSPACE:/work/GoSree" \
+            -w /work/GoSree \
+            "$ALPINE_IMAGE" \
+            sh -eu <<'EOF'
           apk add --no-cache bash build-base musl-dev binutils git
           apk info -v | sort
+          bash -euo pipefail <<'BASH'
+          git config --global --add safe.directory /work/GoSree
+          git config --global --add safe.directory /work/GoSree/third_party/gusset
+
           RUSTUP_VERSION=1.29.2
           RUSTUP_INIT_SHA256_X86_64_MUSL=2ba97d668c06dc4b1884f2a3fa6f4cf14b9bd0c1db379af7e4f87a705ff19edd
           RUSTUP_INIT_SHA256_AARCH64_MUSL=7fdbb23acf6495efee2e371580c52b365917551b4835090a225c44ac30915235
@@ -207,14 +221,10 @@ jobs:
           esac
           chmod +x /tmp/rustup-init
           /tmp/rustup-init -y --default-toolchain stable --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
 
-      - name: Link Gusset where rust/gusset-engine resolves ../../../gusset
-        shell: bash
-        run: |
-          set -euo pipefail
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
+          src="/work/GoSree/third_party/gusset"
+          dest="/work/gusset"
           test -f "$src/go.mod"
           test -f "$src/crates/gusset/Cargo.toml"
           if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
@@ -222,13 +232,9 @@ jobs:
           fi
           test -f "$dest/go.mod"
 
-      # The Go half of gusset comes from the go.mod pin and the Rust half from the
-      # sibling checkout above; they must be the same commit. This parses a
-      # pseudo-version (v0.0.0-<date>-<12-hex>) and must change if a tag is pinned.
-      - name: Gusset go.mod pin matches the Rust checkout
-        shell: bash
-        run: |
-          set -euo pipefail
+          # The Go half of gusset comes from the go.mod pin and the Rust half from the
+          # sibling checkout above; they must be the same commit. This parses a
+          # pseudo-version (v0.0.0-<date>-<12-hex>) and must change if a tag is pinned.
           version="$(go list -m -f '{{.Version}}' github.com/bharathvbcr/gusset)"
           pinned="${version##*-}"
           checkout="$(git -C third_party/gusset rev-parse --short=12 HEAD)"
@@ -236,21 +242,14 @@ jobs:
           [[ "$pinned" =~ ^[0-9a-f]{12}$ ]] || { echo "gusset pin $version is not a pseudo-version"; exit 1; }
           test "$pinned" = "$checkout"
 
-      - name: Rust solver test, release archive, and staging
-        shell: bash
-        run: |
-          set -euo pipefail
           cargo test --manifest-path rust/Cargo.toml --locked --workspace
           cargo build --manifest-path rust/Cargo.toml --locked --release
           test -f rust/target/release/libgusset.a
           bash scripts/stage-gusset.sh
           test -f rust/target/gusset/libgusset.a
 
-      - name: Go vet and full test suite
-        shell: bash
-        env:
-          GOWORK: "off"
-        run: |
-          set -euo pipefail
+          export GOWORK=off
           go vet ./...
           go test -timeout 30m -count=1 ./...
+          BASH
+          EOF
