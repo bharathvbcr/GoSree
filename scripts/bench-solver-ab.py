@@ -208,8 +208,10 @@ def run_engine_ab(
     arm_b: str,
     rounds: int,
     benchtime: str,
+    *,
+    subpath: str = "",
 ) -> Tuple[List[str], Dict[str, Dict[str, List[Dict[str, float]]]]]:
-    """Run interleaved rounds of suite/Case/arm_a vs suite/Case/arm_b."""
+    """Run interleaved rounds of suite/Case/[subpath/]arm_a vs arm_b."""
     collected: Dict[str, Dict[str, List[Dict[str, float]]]] = defaultdict(
         lambda: {arm_a: [], arm_b: []}
     )
@@ -219,7 +221,10 @@ def run_engine_ab(
     for r in range(rounds):
         order = (arm_a, arm_b) if r % 2 == 0 else (arm_b, arm_a)
         for arm in order:
-            pattern = f"^{suite}/.*/{arm}$"
+            if subpath:
+                pattern = f"^{suite}/[^/]+/^{subpath}$/^{arm}$"
+            else:
+                pattern = f"^{suite}/[^/]+/^{arm}$"
             out = run_cmd(
                 [
                     go_bin,
@@ -499,6 +504,7 @@ def main() -> None:
             "RustGusset",
             args.rounds,
             args.benchtime,
+            subpath="SolveFrame",
         )
         table, _ = format_ab_table(
             "Raw-Frame Engine A/B: GoOracle (SolveFrameOracle) vs RustGusset (SolveFrame)",

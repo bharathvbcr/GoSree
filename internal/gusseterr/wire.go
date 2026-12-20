@@ -201,6 +201,7 @@ const (
 	FuncReturnsError          uint8 = 1 << 0
 	FuncReturnsConcreteErrPtr uint8 = 1 << 1
 	FuncExternalMayNil        uint8 = 1 << 2
+	FuncFlagsMask                   = FuncReturnsError | FuncReturnsConcreteErrPtr | FuncExternalMayNil
 )
 
 // Slot flags.
@@ -208,12 +209,14 @@ const (
 	SlotIsError         uint8 = 1 << 0
 	SlotInitMayNilParam uint8 = 1 << 1
 	SlotInitWritable    uint8 = 1 << 2
+	SlotFlagsMask             = SlotIsError | SlotInitMayNilParam | SlotInitWritable
 )
 
 // Tuple flags.
 const (
 	TupleErrBlanked uint8 = 1 << 0
 	TupleIORead     uint8 = 1 << 1
+	TupleFlagsMask        = TupleErrBlanked | TupleIORead
 )
 
 // Terminator kinds.
@@ -236,6 +239,7 @@ const (
 const (
 	RetLiteralNilErr      uint8 = 1 << 0
 	RetConcreteLiteralNil uint8 = 1 << 1
+	RetFlagsMask                = RetLiteralNilErr | RetConcreteLiteralNil
 )
 
 // Operation kinds.
@@ -432,24 +436,27 @@ func funcWireSize(fn *FuncIR) uint64 {
 // budget accounting is guaranteed not to overflow on the local path.
 func sizeAndValidateLocalPackage(funcs []FuncIR, limit uint64) (uint64, bool, error) {
 	if len(funcs) > MaxFuncs {
-		return 0, false, fmt.Errorf("gusseterr: func count %d exceeds %d", len(funcs), MaxFuncs)
+		return 0, false, fmt.Errorf("%w: func count %d exceeds %d", ErrLimitExceeded, len(funcs), MaxFuncs)
 	}
 	numFuncsU32 := uint32(len(funcs))
 	total := uint64(8) // 4-byte magic + 4-byte numFuncs
 
 	for fi := range funcs {
 		fn := &funcs[fi]
+		if fn.Flags&^FuncFlagsMask != 0 {
+			return 0, false, fmt.Errorf("invalid func_flags tag: %d", fn.Flags)
+		}
 		nSlotsInt := len(fn.SlotFlags)
 		nTuplesInt := len(fn.Tuples)
 		nBlocksInt := len(fn.Blocks)
 		if nSlotsInt > MaxSlots {
-			return 0, false, fmt.Errorf("gusseterr: func %d slots %d exceeds %d", fi, nSlotsInt, MaxSlots)
+			return 0, false, fmt.Errorf("%w: func %d slots %d exceeds %d", ErrLimitExceeded, fi, nSlotsInt, MaxSlots)
 		}
 		if nTuplesInt > MaxTuples {
-			return 0, false, fmt.Errorf("gusseterr: func %d tuples %d exceeds %d", fi, nTuplesInt, MaxTuples)
+			return 0, false, fmt.Errorf("%w: func %d tuples %d exceeds %d", ErrLimitExceeded, fi, nTuplesInt, MaxTuples)
 		}
 		if nBlocksInt > MaxBlocks {
-			return 0, false, fmt.Errorf("gusseterr: func %d blocks %d exceeds %d", fi, nBlocksInt, MaxBlocks)
+			return 0, false, fmt.Errorf("%w: func %d blocks %d exceeds %d", ErrLimitExceeded, fi, nBlocksInt, MaxBlocks)
 		}
 		if err := checkStateCells(uint64(nBlocksInt), uint64(nSlotsInt)); err != nil {
 			return 0, false, fmt.Errorf("func %d: %w", fi, err)
@@ -464,7 +471,16 @@ func sizeAndValidateLocalPackage(funcs []FuncIR, limit uint64) (uint64, bool, er
 		nTuples := uint32(nTuplesInt)
 		nBlocks := uint32(nBlocksInt)
 
+		for _, sf := range fn.SlotFlags {
+			if sf&^SlotFlagsMask != 0 {
+				return 0, false, fmt.Errorf("invalid slot_flags tag: %d", sf)
+			}
+		}
+
 		for ti := range fn.Tuples {
+			if tf := fn.Tuples[ti].Flags; tf&^TupleFlagsMask != 0 {
+				return 0, false, fmt.Errorf("invalid tuple_flags tag: %d", tf)
+			}
 			if s := fn.Tuples[ti].ErrSlot; s != NoneU32 && s >= nSlots {
 				return 0, false, fmt.Errorf("slot index %d out of bounds (len %d)", s, nSlots)
 			}
@@ -494,6 +510,9 @@ func sizeAndValidateLocalPackage(funcs []FuncIR, limit uint64) (uint64, bool, er
 				}
 			case TermReturn:
 				total += 10
+				if rf := b.Term.RetFlags; rf&^RetFlagsMask != 0 {
+					return 0, false, fmt.Errorf("invalid ret_flags tag: %d", rf)
+				}
 				if s := b.Term.RetSlot; s != NoneU32 && s >= nSlots {
 					return 0, false, fmt.Errorf("slot index %d out of bounds (len %d)", s, nSlots)
 				}
@@ -504,13 +523,13 @@ func sizeAndValidateLocalPackage(funcs []FuncIR, limit uint64) (uint64, bool, er
 			}
 
 			if len(b.Phis) > MaxPhisPerBlock {
-				return 0, false, fmt.Errorf("gusseterr: func %d block %d phis %d exceeds %d", fi, bi, len(b.Phis), MaxPhisPerBlock)
+				return 0, false, fmt.Errorf("%w: func %d block %d phis %d exceeds %d", ErrLimitExceeded, fi, bi, len(b.Phis), MaxPhisPerBlock)
 			}
 			total += 4
 			for pi := range b.Phis {
 				phi := &b.Phis[pi]
 				if len(phi.Incoming) > MaxPhiArity {
-					return 0, false, fmt.Errorf("gusseterr: func %d block %d phi arity %d exceeds %d", fi, bi, len(phi.Incoming), MaxPhiArity)
+					return 0, false, fmt.Errorf("%w: func %d block %d phi arity %d exceeds %d", ErrLimitExceeded, fi, bi, len(phi.Incoming), MaxPhiArity)
 				}
 				total += 6 + 8*uint64(len(phi.Incoming))
 				if phi.DstSlot >= nSlots {
@@ -527,7 +546,7 @@ func sizeAndValidateLocalPackage(funcs []FuncIR, limit uint64) (uint64, bool, er
 			}
 
 			if len(b.Ops) > MaxOpsPerBlock {
-				return 0, false, fmt.Errorf("gusseterr: func %d block %d ops %d exceeds %d", fi, bi, len(b.Ops), MaxOpsPerBlock)
+				return 0, false, fmt.Errorf("%w: func %d block %d ops %d exceeds %d", ErrLimitExceeded, fi, bi, len(b.Ops), MaxOpsPerBlock)
 			}
 			total += 4
 			for oi := range b.Ops {
@@ -537,7 +556,7 @@ func sizeAndValidateLocalPackage(funcs []FuncIR, limit uint64) (uint64, bool, er
 				case OpUnhandledErr:
 				case OpBindTuple:
 					if len(op.Companions) > MaxCompanions {
-						return 0, false, fmt.Errorf("gusseterr: func %d block %d op %d companions %d exceeds %d", fi, bi, oi, len(op.Companions), MaxCompanions)
+						return 0, false, fmt.Errorf("%w: func %d block %d op %d companions %d exceeds %d", ErrLimitExceeded, fi, bi, oi, len(op.Companions), MaxCompanions)
 					}
 					total += 10 + 4*uint64(len(op.Companions))
 					if op.TupleID >= nTuples {
@@ -609,7 +628,7 @@ func sizeAndValidateLocalPackage(funcs []FuncIR, limit uint64) (uint64, bool, er
 // encoder never allocates beyond it.
 func encodePackage(funcs []FuncIR, maxFrameBytes int) ([]byte, error) {
 	if len(funcs) > MaxFuncs {
-		return nil, fmt.Errorf("gusseterr: func count %d exceeds %d", len(funcs), MaxFuncs)
+		return nil, fmt.Errorf("%w: func count %d exceeds %d", ErrLimitExceeded, len(funcs), MaxFuncs)
 	}
 	if maxFrameBytes < 8 {
 		return nil, fmt.Errorf("%w: frame bytes 8 over the bound of %d", ErrLimitExceeded, maxFrameBytes)
@@ -620,13 +639,13 @@ func encodePackage(funcs []FuncIR, maxFrameBytes int) ([]byte, error) {
 
 	for fi, fn := range funcs {
 		if len(fn.SlotFlags) > MaxSlots {
-			return nil, fmt.Errorf("gusseterr: func %d slots %d exceeds %d", fi, len(fn.SlotFlags), MaxSlots)
+			return nil, fmt.Errorf("%w: func %d slots %d exceeds %d", ErrLimitExceeded, fi, len(fn.SlotFlags), MaxSlots)
 		}
 		if len(fn.Tuples) > MaxTuples {
-			return nil, fmt.Errorf("gusseterr: func %d tuples %d exceeds %d", fi, len(fn.Tuples), MaxTuples)
+			return nil, fmt.Errorf("%w: func %d tuples %d exceeds %d", ErrLimitExceeded, fi, len(fn.Tuples), MaxTuples)
 		}
 		if len(fn.Blocks) > MaxBlocks {
-			return nil, fmt.Errorf("gusseterr: func %d blocks %d exceeds %d", fi, len(fn.Blocks), MaxBlocks)
+			return nil, fmt.Errorf("%w: func %d blocks %d exceeds %d", ErrLimitExceeded, fi, len(fn.Blocks), MaxBlocks)
 		}
 		if err := checkStateCells(uint64(len(fn.Blocks)), uint64(len(fn.SlotFlags))); err != nil {
 			return nil, fmt.Errorf("func %d: %w", fi, err)
@@ -675,12 +694,12 @@ func encodePackage(funcs []FuncIR, maxFrameBytes int) ([]byte, error) {
 			}
 
 			if len(b.Phis) > MaxPhisPerBlock {
-				return nil, fmt.Errorf("gusseterr: func %d block %d phis %d exceeds %d", fi, bi, len(b.Phis), MaxPhisPerBlock)
+				return nil, fmt.Errorf("%w: func %d block %d phis %d exceeds %d", ErrLimitExceeded, fi, bi, len(b.Phis), MaxPhisPerBlock)
 			}
 			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(b.Phis)))
 			for _, phi := range b.Phis {
 				if len(phi.Incoming) > MaxPhiArity {
-					return nil, fmt.Errorf("gusseterr: func %d block %d phi arity %d exceeds %d", fi, bi, len(phi.Incoming), MaxPhiArity)
+					return nil, fmt.Errorf("%w: func %d block %d phi arity %d exceeds %d", ErrLimitExceeded, fi, bi, len(phi.Incoming), MaxPhiArity)
 				}
 				buf = binary.LittleEndian.AppendUint32(buf, phi.DstSlot)
 				buf = binary.LittleEndian.AppendUint16(buf, uint16(len(phi.Incoming)))
@@ -691,7 +710,7 @@ func encodePackage(funcs []FuncIR, maxFrameBytes int) ([]byte, error) {
 			}
 
 			if len(b.Ops) > MaxOpsPerBlock {
-				return nil, fmt.Errorf("gusseterr: func %d block %d ops %d exceeds %d", fi, bi, len(b.Ops), MaxOpsPerBlock)
+				return nil, fmt.Errorf("%w: func %d block %d ops %d exceeds %d", ErrLimitExceeded, fi, bi, len(b.Ops), MaxOpsPerBlock)
 			}
 			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(b.Ops)))
 			for oi, op := range b.Ops {
@@ -702,7 +721,7 @@ func encodePackage(funcs []FuncIR, maxFrameBytes int) ([]byte, error) {
 					// No extra payload.
 				case OpBindTuple:
 					if len(op.Companions) > MaxCompanions {
-						return nil, fmt.Errorf("gusseterr: func %d block %d op %d companions %d exceeds %d", fi, bi, oi, len(op.Companions), MaxCompanions)
+						return nil, fmt.Errorf("%w: func %d block %d op %d companions %d exceeds %d", ErrLimitExceeded, fi, bi, oi, len(op.Companions), MaxCompanions)
 					}
 					buf = binary.LittleEndian.AppendUint32(buf, op.TupleID)
 					buf = binary.LittleEndian.AppendUint32(buf, op.SlotA)
@@ -770,7 +789,7 @@ func DecodeResult(frame []byte) (PackageResult, error) {
 		return PackageResult{}, fmt.Errorf("gusseterr: invalid GSR1 response magic %q", frame[:4])
 	}
 	nFuncs := int(binary.LittleEndian.Uint32(frame[4:8]))
-	if nFuncs > MaxFuncs || 8+nFuncs+4 > len(frame) {
+	if nFuncs < 0 || nFuncs > MaxFuncs || 8+nFuncs+4 > len(frame) {
 		return PackageResult{}, errors.New("gusseterr: invalid GSR1 func summary section")
 	}
 	mayNil := make([]bool, nFuncs)

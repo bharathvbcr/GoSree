@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -98,6 +99,93 @@ func TestSolveEnforcesLimitsOnEveryBuild(t *testing.T) {
 	}}
 	if _, err := gusseterr.Solve(ctx, badIndex); err == nil || !strings.Contains(err.Error(), "out of bounds") {
 		t.Fatalf("Solve with an out-of-range slot: err = %v, want an out-of-bounds error (not a panic)", err)
+	}
+}
+
+func TestEncodePackageWrapsErrLimitExceeded(t *testing.T) {
+	cases := []struct {
+		name string
+		pkg  []gusseterr.FuncIR
+		want string
+	}{
+		{
+			name: "num_funcs",
+			pkg:  make([]gusseterr.FuncIR, gusseterr.MaxFuncs+1),
+			want: "func count",
+		},
+		{
+			name: "num_slots",
+			pkg:  []gusseterr.FuncIR{{SlotFlags: make([]uint8, gusseterr.MaxSlots+1)}},
+			want: "slots",
+		},
+		{
+			name: "num_tuples",
+			pkg:  []gusseterr.FuncIR{{Tuples: make([]gusseterr.TupleMeta, gusseterr.MaxTuples+1)}},
+			want: "tuples",
+		},
+		{
+			name: "num_blocks",
+			pkg:  []gusseterr.FuncIR{{Blocks: stopBlocks(gusseterr.MaxBlocks + 1)}},
+			want: "blocks",
+		},
+		{
+			name: "num_phis",
+			pkg: []gusseterr.FuncIR{{
+				Blocks: []gusseterr.BlockIR{{
+					Phis: make([]gusseterr.PhiIR, gusseterr.MaxPhisPerBlock+1),
+					Term: gusseterr.Terminator{Kind: gusseterr.TermStop},
+				}},
+			}},
+			want: "phis",
+		},
+		{
+			name: "phi_arity",
+			pkg: []gusseterr.FuncIR{{
+				Blocks: []gusseterr.BlockIR{{
+					Phis: []gusseterr.PhiIR{{Incoming: make([]gusseterr.PhiEdge, gusseterr.MaxPhiArity+1)}},
+					Term: gusseterr.Terminator{Kind: gusseterr.TermStop},
+				}},
+			}},
+			want: "phi arity",
+		},
+		{
+			name: "num_ops",
+			pkg: []gusseterr.FuncIR{{
+				Blocks: []gusseterr.BlockIR{{
+					Ops:  make([]gusseterr.OpIR, gusseterr.MaxOpsPerBlock+1),
+					Term: gusseterr.Terminator{Kind: gusseterr.TermStop},
+				}},
+			}},
+			want: "ops",
+		},
+		{
+			name: "companions",
+			pkg: []gusseterr.FuncIR{{
+				Blocks: []gusseterr.BlockIR{{
+					Ops: []gusseterr.OpIR{{
+						Kind:       gusseterr.OpBindTuple,
+						Companions: make([]uint32, gusseterr.MaxCompanions+1),
+					}},
+					Term: gusseterr.Terminator{Kind: gusseterr.TermStop},
+				}},
+			}},
+			want: "companions",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := gusseterr.EncodePackage(tc.pkg)
+			if err == nil {
+				t.Fatalf("EncodePackage(%s) unexpectedly succeeded", tc.name)
+			}
+			if !errors.Is(err, gusseterr.ErrLimitExceeded) {
+				t.Fatalf("EncodePackage(%s) err = %v, want errors.Is(err, ErrLimitExceeded)", tc.name, err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("EncodePackage(%s) err = %q, want substring %q", tc.name, err.Error(), tc.want)
+			}
+		})
 	}
 }
 
