@@ -10,11 +10,10 @@ int gosree_gusset_init(void);
 */
 import "C"
 
-import "fmt"
+var cGosreeGussetInit = func() int {
+	return int(C.gosree_gusset_init())
+}
 
 func register() error {
-	if n := C.gosree_gusset_init(); n != 0 {
-		return fmt.Errorf("gusseterr: %d engine opcodes failed to register", int(n))
-	}
-	return nil
+	return checkInitResult(cGosreeGussetInit())
 }

@@ -15,7 +15,7 @@ func TestCensusClasses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pkgs, err := packages.Load(&packages.Config{Mode: packages.LoadAllSyntax, Dir: dir}, "./...")
+	pkgs, err := packages.Load(&packages.Config{Mode: packageLoadMode, Dir: dir}, "./...")
 	if err != nil {
 		t.Fatal(err)
 	}
