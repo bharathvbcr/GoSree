@@ -102,13 +102,13 @@ func f8(b *B) {
 
 func spawn(f func()) { go f() }
 `, 1},
-		{"PRE-EXISTING miss: closure sent on channel gives no CAP003 on 9161d81 or the fix", `
+		{"closure sent on channel reports CAP003", `
 //gosree:mub b
 func f9(b *B, ch chan func()) {
 	f := func() { b.n++ }
 	ch <- f
 }
-`, 0},
+`, 1},
 		{"closure reassigned later to benign literal", `
 //gosree:mub b
 func f10(b *B) {
