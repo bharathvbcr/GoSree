@@ -416,7 +416,9 @@ jobs:
 
   bench:
     name: Benchmarks and allocation gate
-    runs-on: ubuntu-latest
+    # Owner-branch PRs run on the owner's forge runner; everything else stays on GitHub-hosted.
+    # The forge job-started guard enforces the same rule on the box and refuses anything else.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -502,6 +504,9 @@ jobs:
           go test -c -o "$RUNNER_TEMP/new-errcheck.test" ./passes/errcheck
           go test -c -o "$RUNNER_TEMP/new-cap.test" ./cap
 
+          # A self-hosted runner keeps the checkout between jobs but empties RUNNER_TEMP,
+          # so a previous run's base worktree is registered and missing; clear it first.
+          git worktree prune
           git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
           (
             cd "$RUNNER_TEMP/base"
