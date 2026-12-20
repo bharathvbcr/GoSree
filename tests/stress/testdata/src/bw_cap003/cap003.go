@@ -62,7 +62,7 @@ func spawn(p *int) { go func() { *p = 1 }() } // HIT(SAFE002)
 
 //gosree:mub b
 func viaSpawningHelper(b *int) {
-	spawn(b) // HIT(CAP003): spawn starts a goroutine that writes through b while this frame may still use it
+	spawn(b) // HIT(CAP003) HIT(BORROW001): spawn starts a goroutine that writes through b while this frame may still use it
 }
 
 // 6b. control: the same spawner with its parameter marked iso, which makes the callee clean. The
@@ -73,7 +73,7 @@ func spawnIso(p *int) { go func() { *p = 1 }() }
 
 //gosree:mub b
 func viaIsoSpawner(b *int) {
-	spawnIso(b) // HIT(SAFE002)
+	spawnIso(b) // HIT(SAFE002) HIT(BORROW001)
 	*b = 2      // HIT(SAFE003)
 }
 
@@ -98,7 +98,7 @@ func goWith[T any](v T, f func(T)) { go f(v) } // HIT(SAFE002)
 
 //gosree:mub b
 func viaGeneric(b *int) {
-	goWith(b, func(p *int) { *p = 1 }) // HIT(CAP003): goWith starts f(b) on a new goroutine
+	goWith(b, func(p *int) { *p = 1 }) // HIT(CAP003) HIT(BORROW001): goWith starts f(b) on a new goroutine
 }
 
 // 10. a local borrow (not a parameter) inside a struct sent on a channel.
