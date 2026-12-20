@@ -95,19 +95,23 @@ type Stats struct {
 	// Transfers counts places a value crosses to another goroutine or to an owned parameter.
 	Transfers int `json:"transfers"`
 	// FlaggedTransfers counts transfers whose check produced at least one finding, muted or not, so
-	// SuppressedTransfers <= FlaggedTransfers and Transfers - FlaggedTransfers are clean. A transfer
-	// whose only findings were muted at their own line (a use after the move) is flagged but not
-	// suppressed: the hatch is not on the transfer.
+	// SuppressedTransfers <= FlaggedTransfers and Transfers - FlaggedTransfers are clean.
 	FlaggedTransfers int `json:"flagged_transfers"`
-	// SuppressedTransfers counts transfers inside a //gosree:unsafe scope that had a finding to mute.
+	// SuppressedTransfers counts transfers at least one of whose findings was muted, at any position:
+	// at the transfer itself, at a use after it, or at a write inside a handler it registered. Since
+	// a hatch mutes only the findings of its rules at its own position (#109), every finding a
+	// transfer causes needs its own hatch, and any one of them counts the transfer, once. This definition is
+	// new on the analysis stack (ruling r42): before #109 a hatch on the transfer muted everything it
+	// caused and a use-site hatch did not count; ratios measured under either earlier definition are
+	// not comparable with this one.
 	SuppressedTransfers int `json:"suppressed_transfers"`
 	// Suppressed counts distinct findings (position and rule) of this pass muted by //gosree:unsafe.
 	Suppressed int `json:"suppressed_findings"`
 	// UnsafeScope counts the //gosree:unsafe directives in the package. A finding is charged to the
-	// innermost scope around its own position, or, when the transfer that caused it is in a scope, to the
-	// transfer's scope. Which scopes muted nothing is not counted here: other passes mute through the
-	// same scopes, so only the stale analyzer (internal/annot/stale), which runs after every pass that
-	// mutes, has the final answer.
+	// innermost scope around its own position that names its rule; a scope around the transfer that
+	// caused it does not cover it. Which scopes muted nothing is not counted here: other passes mute
+	// through the same scopes, so only the stale analyzer (internal/annot/stale), which runs after
+	// every pass that mutes, has the final answer.
 	UnsafeScope int `json:"unsafe_directives"`
 	// Guarded counts fields and package variables annotated //gosree:guarded_by, and Holds the
 	// //gosree:holds directives. Like imm and iso they are checked claims, not escape hatches: neither
@@ -166,8 +170,10 @@ type state struct {
 	reports    map[reportKey]bool
 	// suppressed holds the findings muted by //gosree:unsafe, so each counts once in Stats.
 	suppressed map[reportKey]bool
-	// transferMuted is set while checking a transfer when a finding at the transfer's own position
-	// was muted, solely to update Stats.SuppressedTransfers.
+	// transferMuted is set while checking a transfer when any finding that transfer caused was muted,
+	// wherever it was reported, solely to update Stats.SuppressedTransfers. Only checkTransfers reads
+	// it; the fieldSpawns loop and checkSharedLoadWrites also set transferAt, but they are not counted
+	// as transfers, so they never add to SuppressedTransfers.
 	transferMuted bool
 	// findings counts every finding the pass produced, muted or not, before de-duplication; a
 	// transfer whose check raised it is flagged.
@@ -744,7 +750,7 @@ func (st *state) reportRelated(pos token.Pos, cat, msg string, related []analysi
 	}
 	// Only a hatch covering the finding's own position with a matching rule mutes it.
 	if st.ix.Mute(pos, cat) {
-		if st.transferAt.IsValid() && pos == st.transferAt {
+		if st.transferAt.IsValid() {
 			st.transferMuted = true
 		}
 		sk := reportKey{pos, cat, ""}
