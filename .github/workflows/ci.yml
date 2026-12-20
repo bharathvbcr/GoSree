@@ -92,6 +92,23 @@ jobs:
           go vet ./...
           go test -timeout 30m -count=1 ./...
 
+      - name: Cross-target pure-Go fallback verification
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          for target in freebsd:amd64 openbsd:amd64 netbsd:amd64 illumos:amd64 solaris:amd64 aix:ppc64; do
+            os="${target%%:*}"
+            arch="${target##*:}"
+            files="$(GOOS="$os" GOARCH="$arch" CGO_ENABLED=1 go list -f '{{.GoFiles}} {{.CgoFiles}}' ./internal/gusseterr)"
+            echo "$os/$arch CGO_ENABLED=1: $files"
+            echo "$files" | grep -q "engine_other.go"
+            ! echo "$files" | grep -q "engine_unix.go"
+          done
+          GOOS=freebsd GOARCH=amd64 CGO_ENABLED=1 go build -o /tmp/gosree-freebsd ./cmd/gosree
+          rm -f /tmp/gosree-freebsd
+
       - name: Install pinned Lean 4 kernel and lean4checker
         shell: bash
         run: |
