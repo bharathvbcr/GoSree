@@ -2,6 +2,7 @@ package gusseterr_test
 
 import (
 	"context"
+	"fmt"
 	"math/rand/v2"
 	"os"
 	"testing"
@@ -36,13 +37,18 @@ func BenchmarkSolveFrameFile(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	pkg, err := gusseterr.DecodePackage(req)
+	if err != nil {
+		b.Fatal(err)
+	}
 	ctx := context.Background()
 	if gusseterr.NativeActive() {
 		if _, err := gusseterr.SolveFrame(ctx, req); err != nil {
 			b.Fatal(err)
 		}
 	}
-	b.Run("GoOracle", func(b *testing.B) {
+
+	b.Run("SolveFrame/GoOracle", func(b *testing.B) {
 		b.ReportAllocs()
 		b.SetBytes(int64(len(req)))
 		for b.Loop() {
@@ -50,11 +56,11 @@ func BenchmarkSolveFrameFile(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
+		b.ReportMetric(float64(len(req)), "frame-B")
 	})
-	b.Run("Engine", func(b *testing.B) {
-		if !gusseterr.NativeActive() {
-			b.Skip("native Rust Gusset engine inactive (!unix or !cgo)")
-		}
+
+	b.Run("SolveFrame/RustGusset", func(b *testing.B) {
+		requireNative(b)
 		b.ReportAllocs()
 		b.SetBytes(int64(len(req)))
 		for b.Loop() {
@@ -62,6 +68,57 @@ func BenchmarkSolveFrameFile(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
+		b.ReportMetric(float64(len(req)), "frame-B")
+		b.ReportMetric(float64(gusseterr.RustAllocatedBytes()), "rust-live-B")
+	})
+
+	b.Run("EndToEndSolve/GoOracle", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(req)))
+		for b.Loop() {
+			if _, err := gusseterr.SolveOracle(ctx, pkg); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportMetric(float64(len(req)), "frame-B")
+	})
+
+	b.Run("EndToEndSolve/RustGusset", func(b *testing.B) {
+		requireNative(b)
+		b.ReportAllocs()
+		b.SetBytes(int64(len(req)))
+		for b.Loop() {
+			if _, err := gusseterr.Solve(ctx, pkg); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportMetric(float64(len(req)), "frame-B")
+		b.ReportMetric(float64(gusseterr.RustAllocatedBytes()), "rust-live-B")
+	})
+
+	b.Run("ParallelSolveFrame/GoOracle", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(req)))
+		runParallelBench(b, func() error {
+			if _, err := gusseterr.SolveFrameOracle(ctx, req); err != nil {
+				return fmt.Errorf("oracle failed: %w", err)
+			}
+			return nil
+		})
+		b.ReportMetric(float64(len(req)), "frame-B")
+	})
+
+	b.Run("ParallelSolveFrame/RustGusset", func(b *testing.B) {
+		requireNative(b)
+		b.ReportAllocs()
+		b.SetBytes(int64(len(req)))
+		runParallelBench(b, func() error {
+			if _, err := gusseterr.SolveFrame(ctx, req); err != nil {
+				return fmt.Errorf("gusset failed: %w", err)
+			}
+			return nil
+		})
+		b.ReportMetric(float64(len(req)), "frame-B")
 		b.ReportMetric(float64(gusseterr.RustAllocatedBytes()), "rust-live-B")
 	})
 }
