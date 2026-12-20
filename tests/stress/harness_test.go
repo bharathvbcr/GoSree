@@ -194,6 +194,16 @@ func gopath(t *testing.T) string {
 	return testdata + string(os.PathListSeparator) + gen
 }
 
+const stressLoadMode = packages.NeedName |
+	packages.NeedFiles |
+	packages.NeedCompiledGoFiles |
+	packages.NeedImports |
+	packages.NeedDeps |
+	packages.NeedTypes |
+	packages.NeedSyntax |
+	packages.NeedTypesInfo |
+	packages.NeedTypesSizes
+
 // analyze loads the named fixture roots (each with its sub-packages) and runs the CLI's analyzers
 // over them in one driver invocation. It fails the test on anything that stops a fixture from
 // being checked: a load error, a type error, or a root that matched no package.
@@ -204,7 +214,7 @@ func analyze(t *testing.T, roots []string) []*fixture {
 		patterns = append(patterns, r+"/...")
 	}
 	cfg := &packages.Config{
-		Mode: packages.LoadAllSyntax,
+		Mode: stressLoadMode,
 		Dir:  filepath.Join("testdata", "src"),
 		Env: append(os.Environ(),
 			"GOPATH="+gopath(t), "GO111MODULE=off", "GOPROXY=off", "GOWORK=off", "GOFLAGS="),
