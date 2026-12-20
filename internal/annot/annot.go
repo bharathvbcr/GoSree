@@ -680,16 +680,6 @@ func attach(fset *token.FileSet, cg *ast.CommentGroup, c *ast.Comment, starts, e
 	return n, false
 }
 
-func unparen(e ast.Expr) ast.Expr {
-	for {
-		p, ok := e.(*ast.ParenExpr)
-		if !ok {
-			return e
-		}
-		e = p.X
-	}
-}
-
 func isCapPkg(pkg *types.Package) bool {
 	if pkg == nil {
 		return false
@@ -704,7 +694,7 @@ func capSymbol(pass *analysis.Pass, expr ast.Expr) string {
 	if expr == nil {
 		return ""
 	}
-	expr = unparen(expr)
+	expr = ast.Unparen(expr)
 	switch e := expr.(type) {
 	case *ast.IndexExpr:
 		return capSymbol(pass, e.X)
@@ -729,7 +719,7 @@ func capSymbol(pass *analysis.Pass, expr ast.Expr) string {
 			if obj, ok := pass.TypesInfo.Uses[e.Sel]; ok && obj != nil && isCapPkg(obj.Pkg()) {
 				return obj.Name()
 			}
-			if xId, ok := unparen(e.X).(*ast.Ident); ok {
+			if xId, ok := ast.Unparen(e.X).(*ast.Ident); ok {
 				if obj, ok := pass.TypesInfo.Uses[xId]; ok && obj != nil {
 					if pkgName, ok := obj.(*types.PkgName); ok && isCapPkg(pkgName.Imported()) {
 						return e.Sel.Name
@@ -737,7 +727,7 @@ func capSymbol(pass *analysis.Pass, expr ast.Expr) string {
 				}
 			}
 		}
-		if xId, ok := unparen(e.X).(*ast.Ident); ok && (xId.Name == "cap" || strings.HasSuffix(xId.Name, "cap")) {
+		if xId, ok := ast.Unparen(e.X).(*ast.Ident); ok && (xId.Name == "cap" || strings.HasSuffix(xId.Name, "cap")) {
 			return e.Sel.Name
 		}
 	}
@@ -800,7 +790,7 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 
 		case *ast.AssignStmt:
 			for i, rhs := range node.Rhs {
-				rhsExpr := unparen(rhs)
+				rhsExpr := ast.Unparen(rhs)
 				var kind BorrowKind = BorrowNone
 				if call, ok := rhsExpr.(*ast.CallExpr); ok {
 					sym := capSymbol(pass, call.Fun)
@@ -815,7 +805,7 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 					ix.Borrows[rhsExpr.Pos()] = kind
 					ix.Borrows[node.Pos()] = kind
 					if i < len(node.Lhs) {
-						lhsExpr := unparen(node.Lhs[i])
+						lhsExpr := ast.Unparen(node.Lhs[i])
 						ix.Borrows[lhsExpr.Pos()] = kind
 						if id, ok := lhsExpr.(*ast.Ident); ok {
 							var v *types.Var
@@ -876,7 +866,7 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 						}
 					}
 					for i, val := range vs.Values {
-						valExpr := unparen(val)
+						valExpr := ast.Unparen(val)
 						var kind BorrowKind = BorrowNone
 						if call, ok := valExpr.(*ast.CallExpr); ok {
 							sym := capSymbol(pass, call.Fun)
