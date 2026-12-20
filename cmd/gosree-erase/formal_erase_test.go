@@ -329,7 +329,7 @@ func TestFormalEraseWorkspaceOverlayBuildTagsGenericsAndCrossPackageVerify(t *te
 		t.Fatal(err)
 	}
 	wsDir := t.TempDir()
-	goMod := "module mymod\n\ngo 1.27\n\nrequire github.com/bharathvbcr/gosree v0.0.0\nreplace github.com/bharathvbcr/gosree => " + gosreeRoot + "\n"
+	goMod := "module mymod\n\ngo 1.27.5\n\nrequire github.com/bharathvbcr/gosree v0.0.0\nreplace github.com/bharathvbcr/gosree => " + gosreeRoot + "\n"
 	if err := os.WriteFile(filepath.Join(wsDir, "go.mod"), []byte(goMod), 0o644); err != nil {
 		t.Fatal(err)
 	}

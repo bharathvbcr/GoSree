@@ -301,6 +301,7 @@ func synthesizeTypesOnlyVetx(archivePath, pkgPath, dstPath string) error {
 	}
 	defer f.Close()
 
+	//lint:ignore SA1019 archivePath is a compiler-produced .a archive requiring NewReader until Go 1.29
 	r, err := gcexportdata.NewReader(f)
 	if err != nil {
 		return fmt.Errorf("failed to locate export data in %q for %q: %w", archivePath, pkgPath, err)
@@ -408,6 +409,7 @@ func buildUnitcheckerConfig(
 	vetxOut string,
 	vetxOnly bool,
 ) (*unitchecker.Config, error) {
+	//lint:ignore SA1019 matches the active Go toolchain stdlib root without spawning a subprocess per compile
 	goroot := filepath.Clean(runtime.GOROOT())
 
 	var (

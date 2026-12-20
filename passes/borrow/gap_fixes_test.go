@@ -25,7 +25,7 @@ func loadBorrowTempModule(t *testing.T, files map[string]string) []*packages.Pac
 	if err != nil {
 		t.Fatal(err)
 	}
-	gomod := fmt.Sprintf("module testmod\n\ngo 1.27\n\nrequire github.com/bharathvbcr/gosree v0.0.0\nreplace github.com/bharathvbcr/gosree => %s\n", repoRoot)
+	gomod := fmt.Sprintf("module testmod\n\ngo 1.27.5\n\nrequire github.com/bharathvbcr/gosree v0.0.0\nreplace github.com/bharathvbcr/gosree => %s\n", repoRoot)
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(gomod), 0o644); err != nil {
 		t.Fatal(err)
 	}
