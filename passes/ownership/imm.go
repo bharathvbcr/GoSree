@@ -50,16 +50,6 @@ func (st *state) validateImm() {
 			}
 		}
 	}
-	for _, tn := range slices.SortedFunc(maps.Keys(st.imm), func(a, b *types.TypeName) int {
-		return cmp.Or(cmp.Compare(st.ix.ImmTypes[a], st.ix.ImmTypes[b]), strings.Compare(a.Name(), b.Name()))
-	}) {
-		if !st.imm[tn] {
-			continue
-		}
-		if msg := immPromotedExportedProblem(tn, st.ix.Guarded); msg != "" {
-			problems[tn] = msg
-		}
-	}
 	bad := slices.SortedFunc(maps.Keys(problems), func(a, b *types.TypeName) int {
 		return cmp.Or(cmp.Compare(st.ix.ImmTypes[a], st.ix.ImmTypes[b]), strings.Compare(a.Name(), b.Name()))
 	})
@@ -69,71 +59,31 @@ func (st *state) validateImm() {
 	}
 }
 
-// immPromotedExportedProblem walks embedded structs recursively to detect exported fields promoted
-// from unexported embedded structs (e.g. `type inner struct{ Port int }; type Config struct{ inner }`).
-func immPromotedExportedProblem(tn *types.TypeName, guarded map[*types.Var]*types.Var) string {
-	s, ok := tn.Type().Underlying().(*types.Struct)
-	if !ok {
-		return ""
-	}
-	return walkEmbeddedExported("", s, guarded, map[types.Type]bool{types.Unalias(tn.Type()): true})
-}
-
-func walkEmbeddedExported(prefix string, s *types.Struct, guarded map[*types.Var]*types.Var, seen map[types.Type]bool) string {
-	for f := range s.Fields() {
-		if guarded[f.Origin()] != nil {
-			continue
-		}
-		if !f.Embedded() {
-			continue
-		}
-		ft := types.Unalias(f.Type())
-		if p, ok := ft.Underlying().(*types.Pointer); ok {
-			ft = types.Unalias(p.Elem())
-		}
-		if seen[ft] {
-			continue
-		}
-		es, ok := ft.Underlying().(*types.Struct)
-		if !ok {
-			continue
-		}
-		seen[ft] = true
-		path := f.Name()
-		if prefix != "" {
-			path = prefix + "." + f.Name()
-		}
-		for ef := range es.Fields() {
-			if ef.Exported() {
-				return fmt.Sprintf("field %s.%s is exported, so other packages could write it", path, ef.Name())
-			}
-		}
-		if prob := walkEmbeddedExported(path, es, guarded, seen); prob != "" {
-			return prob
-		}
-	}
-	return ""
-}
-
-func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type, cls *kinds.Classifier, seen map[types.Type]bool) string {
+func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type, embedded bool, cls *kinds.Classifier, seen map[types.Type]bool) string {
 	cur := types.Unalias(curType)
 	if seen[cur] {
 		return ""
 	}
-	if _, isNamed := cur.(*types.Named); isNamed && cur != rootNamed {
+	if _, isNamed := cur.(*types.Named); isNamed && cur != rootNamed && !embedded {
 		return ""
 	}
 	seen[cur] = true
 	switch u := cur.Underlying().(type) {
+	case *types.Pointer:
+		if embedded {
+			if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, true, cls, seen); prob != "" {
+				return prob
+			}
+		}
 	case *types.Chan:
 		if !cls.Shareable(u.Elem()) {
 			return fmt.Sprintf("field %s has type %s", fieldPath, fieldType)
 		}
-		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, cls, seen); prob != "" {
+		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, false, cls, seen); prob != "" {
 			return prob
 		}
 	case *types.Array:
-		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, cls, seen); prob != "" {
+		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, false, cls, seen); prob != "" {
 			return prob
 		}
 	case *types.Struct:
@@ -142,7 +92,7 @@ func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type
 			if sf.Exported() {
 				return fmt.Sprintf("field %s is exported, so other packages could write it", subPath)
 			}
-			if prob := immNestedProblem(subPath, sf.Type(), sf.Type(), rootNamed, cls, seen); prob != "" {
+			if prob := immNestedProblem(subPath, sf.Type(), sf.Type(), rootNamed, embedded && sf.Embedded(), cls, seen); prob != "" {
 				return prob
 			}
 		}
@@ -165,7 +115,7 @@ func immShapeProblem(tn *types.TypeName, cls *kinds.Classifier, guarded map[*typ
 		if guarded[f.Origin()] != nil {
 			continue
 		}
-		if prob := immNestedProblem(f.Name(), f.Type(), f.Type(), tn.Type(), cls, map[types.Type]bool{}); prob != "" {
+		if prob := immNestedProblem(f.Name(), f.Type(), f.Type(), tn.Type(), f.Embedded(), cls, map[types.Type]bool{}); prob != "" {
 			return prob
 		}
 		if !cls.Shareable(f.Type()) {
@@ -182,7 +132,7 @@ func (st *state) isImmNamed(t types.Type) bool {
 	}
 	tn := n.Origin().Obj()
 	if tn.Pkg() == st.pass.Pkg {
-		return st.imm[tn]
+		return st.imm[tn] || st.ix.ImmTypes[tn].IsValid()
 	}
 	var f ImmFact
 	return st.pass.ImportObjectFact(tn, &f) && f.Imm
@@ -375,7 +325,7 @@ func (st *state) checkFrozenWrites(fg *graph) {
 		}
 		if !e.callWrite {
 			if store, ok := e.instr.(*ssa.Store); ok {
-				if a, ok := store.Addr.(*ssa.Alloc); ok && a.Comment != "complit" && a.Comment != "new" {
+				if a, ok := store.Addr.(*ssa.Alloc); ok && a.Comment != "complit" {
 					if !fg.allocEscapedBefore(a, store) {
 						continue
 					}
@@ -534,7 +484,14 @@ func (st *state) checkImmAddr(a *ssa.Alloc) {
 		return
 	}
 	t := pointee(a.Type())
-	if t == nil || !st.isImmNamed(t) {
+	if t == nil {
+		return
+	}
+	if st.immInValueType(t) == nil {
+		return
+	}
+	isDirect := st.isImmNamed(t)
+	if !isDirect && a.Comment == "new" {
 		return
 	}
 	for _, r := range *a.Referrers() {
@@ -551,6 +508,10 @@ func (st *state) checkImmAddr(a *ssa.Alloc) {
 			continue
 		case *ssa.FieldAddr:
 			if onlyReads(r) {
+				continue
+			}
+		case *ssa.IndexAddr:
+			if !isDirect && onlyReads(r) {
 				continue
 			}
 		}

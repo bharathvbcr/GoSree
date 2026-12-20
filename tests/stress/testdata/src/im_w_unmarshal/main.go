@@ -33,7 +33,7 @@ func main() {
 		_ = s
 	}()
 	for i := 0; i < 200; i++ {
-		_ = json.Unmarshal([]byte(`{"Port":5}`), c) // HIT(SAFE005): decodes into the shared imm value, writing c.Port
+		_ = json.Unmarshal([]byte(`{"Port":5}`), c) // HIT(SAFE005) HIT(SAFE003): decodes into the shared imm value, writing c.Port
 	}
 	wg.Wait()
 }

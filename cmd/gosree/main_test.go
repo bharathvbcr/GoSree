@@ -61,7 +61,9 @@ func TestGosreeFlags(t *testing.T) {
 		"safeannot":     false,
 		"safeerr":       false,
 		"safeownership": false,
+		"safestale":     false,
 		"safeunsafe":    false,
+		"syncproto":     false,
 	}
 	for _, f := range flags {
 		if _, ok := expected[f.Name]; ok {
@@ -82,7 +84,7 @@ func TestGosreeHelp(t *testing.T) {
 	out, _ := cmd.CombinedOutput()
 	helpStr := string(out)
 
-	analyzers := []string{"borrow", "safeannot", "safeerr", "safeownership", "safeunsafe"}
+	analyzers := []string{"borrow", "safeannot", "safeerr", "safeownership", "safestale", "safeunsafe", "syncproto"}
 	for _, a := range analyzers {
 		if !strings.Contains(helpStr, "-"+a) {
 			t.Errorf("help output missing flag -%s", a)
@@ -292,7 +294,9 @@ func TestGoSreeCLI(t *testing.T) {
 		"safeannot":     false,
 		"safeerr":       false,
 		"safeownership": false,
+		"safestale":     false,
 		"safeunsafe":    false,
+		"syncproto":     false,
 	}
 	for _, f := range flags {
 		if _, ok := want[f.Name]; ok {
@@ -384,6 +388,58 @@ func TestInVariant(t *testing.T) {
 	for k, n := range counts {
 		if n > 1 {
 			t.Errorf("duplicate finding emitted %d times in -json output: %s", n, k)
+		}
+	}
+}
+
+// TestGosreeStaleAndBareHatch verifies that the shipped gosree CLI runs safestale
+// (flagging both whole unused hatches and unused rule tags inside multi-rule hatches)
+// and rejects bare //gosree:unsafe directives without muting findings.
+func TestGosreeStaleAndBareHatch(t *testing.T) {
+	bin := getGosreeBin(t)
+	modDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module teststale\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := `package p
+
+import "unsafe"
+
+func unusedHatch() int {
+	//gosree:unsafe(SAFE001) nothing unsafe here
+	return 1
+}
+
+func partialMultiRule(p *int) uintptr {
+	//gosree:unsafe(SAFE001,SAFE003) only SAFE001 fires
+	return uintptr(unsafe.Pointer(p))
+}
+
+func bareHatch(p *int) uintptr {
+	//gosree:unsafe bare hatch must not mute
+	return uintptr(unsafe.Pointer(p))
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "p.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(bin, "./...")
+	cmd.Dir = modDir
+	out, err := cmd.CombinedOutput()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != 3 {
+		t.Fatalf("expected exit code 3, got err=%v\noutput:\n%s", err, string(out))
+	}
+	outStr := string(out)
+	for _, want := range []string{
+		"SAFE007: stale escape hatch:",
+		"SAFE007: stale escape hatch rule SAFE003",
+		"SAFE007: //gosree:unsafe requires explicit rule tag(s)",
+		"SAFE001:",
+	} {
+		if !strings.Contains(outStr, want) {
+			t.Errorf("expected %q in gosree output, got:\n%s", want, outStr)
 		}
 	}
 }

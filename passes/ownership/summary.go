@@ -33,6 +33,19 @@ type FuncFact struct {
 	// Writes[i]: the function may write memory reachable from argument i (through its pointers, map
 	// or slice), itself or through functions it calls.
 	Writes []bool
+	// Reads[i]: the function may read memory reachable from argument i (through its pointers, map
+	// or slice), itself or through functions it calls.
+	Reads []bool
+	// ReflectsStruct[i]: the function may inspect fields of argument i via reflection (e.g.
+	// reflect.ValueOf, fmt.Println, fmt.Fprintf, encoding/json.Marshal).
+	ReflectsStruct []bool
+	// Releases[i]: the function may unlock a mutex reachable from argument i (directly, through a
+	// field or container element, or through a callee).
+	Releases []bool
+	// ReleasesGlobal: the function may unlock a package-level mutex directly or through a callee.
+	ReleasesGlobal bool
+	// Crosses[i]: parameter i (of any type) reaches a goroutine boundary (evTransfer) in the callee.
+	Crosses []bool
 	// Links are the parameters and results whose memory the function joins, as root.Add(child) or
 	// root.First() do (see Link).
 	Links []Link
@@ -101,7 +114,18 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if f.Unknown {
 		flags |= 1 << 1
 	}
-	buf := make([]byte, 0, 16+len(f.Links)*8+len(f.Acquires)*12)
+	if f.ReleasesGlobal {
+		flags |= 1 << 2
+	}
+	hasV2 := len(f.Reads) > 0 || len(f.ReflectsStruct) > 0 || len(f.Releases) > 0 || len(f.Crosses) > 0
+	if hasV2 {
+		flags |= 1 << 3
+	}
+	hasFrozen := len(f.FrozenWrites) > 0 || len(f.FrozenResult) > 0 || len(f.FrozenLinks) > 0
+	if hasFrozen {
+		flags |= 1 << 4
+	}
+	buf := make([]byte, 0, 20+len(f.Links)*8+len(f.Acquires)*12)
 	buf = append(buf, flags)
 	buf = appendBoolBits(buf, f.Leaks)
 	buf = appendBoolBits(buf, f.Iso)
@@ -123,7 +147,13 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = append(buf, a.Steps...)
 		buf = append(buf, byte(a.Mode))
 	}
-	if len(f.FrozenWrites) > 0 || len(f.FrozenResult) > 0 || len(f.FrozenLinks) > 0 {
+	if hasV2 {
+		buf = appendBoolBits(buf, f.Reads)
+		buf = appendBoolBits(buf, f.ReflectsStruct)
+		buf = appendBoolBits(buf, f.Releases)
+		buf = appendBoolBits(buf, f.Crosses)
+	}
+	if hasFrozen {
 		buf = appendBoolBits(buf, f.FrozenWrites)
 		buf = appendBoolBits(buf, f.FrozenResult)
 		buf = binary.AppendUvarint(buf, uint64(len(f.FrozenLinks)))
@@ -145,6 +175,9 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	flags := data[0]
 	f.Fresh = (flags & (1 << 0)) != 0
 	f.Unknown = (flags & (1 << 1)) != 0
+	f.ReleasesGlobal = (flags & (1 << 2)) != 0
+	hasV2 := (flags & (1 << 3)) != 0
+	hasFrozen := (flags & (1 << 4)) != 0
 	rest := data[1:]
 	var err error
 	if f.Leaks, rest, err = readBoolBits(rest); err != nil {
@@ -219,7 +252,26 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.Acquires = nil
 	}
-	if len(rest) > 0 {
+	if hasV2 {
+		if f.Reads, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if f.ReflectsStruct, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if f.Releases, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if f.Crosses, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+	} else {
+		f.Reads = nil
+		f.ReflectsStruct = nil
+		f.Releases = nil
+		f.Crosses = nil
+	}
+	if hasFrozen {
 		if f.FrozenWrites, rest, err = readBoolBits(rest); err != nil {
 			return err
 		}
@@ -279,21 +331,187 @@ func (f *ImmFact) GobDecode(data []byte) error {
 	return nil
 }
 
+// InterfaceMethodFact summarizes ownership and lock contracts on one interface method.
+// Parameter indices are 0-based (excluding the receiver).
+type InterfaceMethodFact struct {
+	Name   string
+	Iso    []bool
+	Spawns []bool
+	Holds  []string
+}
+
+// InterfaceFact summarizes ownership and lock contracts on a named interface's methods,
+// from explicit //gosree:iso and //gosree:holds directives on the interface and from
+// concrete implementations in the interface's package.
+type InterfaceFact struct {
+	Methods []InterfaceMethodFact
+}
+
+// AFact marks InterfaceFact as an analysis fact.
+func (*InterfaceFact) AFact() {}
+
+func (f *InterfaceFact) String() string { return "interface contract" }
+
+func appendStringBytes(buf []byte, s string) []byte {
+	buf = binary.AppendUvarint(buf, uint64(len(s)))
+	return append(buf, s...)
+}
+
+func readStringBytes(data []byte) (string, []byte, error) {
+	n, r := binary.Uvarint(data)
+	if r <= 0 || n > 1<<20 || n > uint64(len(data)-r) {
+		return "", nil, errors.New("corrupt string length")
+	}
+	data = data[r:]
+	return string(data[:n]), data[n:], nil
+}
+
+func (f *InterfaceFact) GobEncode() ([]byte, error) {
+	buf := make([]byte, 0, 32)
+	buf = binary.AppendUvarint(buf, uint64(len(f.Methods)))
+	for _, m := range f.Methods {
+		buf = appendStringBytes(buf, m.Name)
+		buf = appendBoolBits(buf, m.Iso)
+		buf = appendBoolBits(buf, m.Spawns)
+		buf = binary.AppendUvarint(buf, uint64(len(m.Holds)))
+		for _, h := range m.Holds {
+			buf = appendStringBytes(buf, h)
+		}
+	}
+	return buf, nil
+}
+
+func (f *InterfaceFact) GobDecode(data []byte) error {
+	nMethods, r := binary.Uvarint(data)
+	if r <= 0 || nMethods > 1<<20 || nMethods > uint64(len(data)-r)/4 {
+		return errors.New("corrupt InterfaceFact methods length")
+	}
+	rest := data[r:]
+	if nMethods == 0 {
+		f.Methods = nil
+		return nil
+	}
+	f.Methods = make([]InterfaceMethodFact, int(nMethods))
+	var err error
+	for i := range f.Methods {
+		var m InterfaceMethodFact
+		if m.Name, rest, err = readStringBytes(rest); err != nil {
+			return err
+		}
+		if m.Iso, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if m.Spawns, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		nHolds, nr := binary.Uvarint(rest)
+		if nr <= 0 || nHolds > 1<<20 || nHolds > uint64(len(rest)-nr) {
+			return errors.New("corrupt InterfaceFact holds length")
+		}
+		rest = rest[nr:]
+		if nHolds > 0 {
+			m.Holds = make([]string, int(nHolds))
+			for j := range m.Holds {
+				if m.Holds[j], rest, err = readStringBytes(rest); err != nil {
+					return err
+				}
+			}
+		}
+		f.Methods[i] = m
+	}
+	return nil
+}
+
+// GlobalFact summarizes an init-only package-level function variable whose address is not
+// taken and which has no post-init writes in its declaring package.
+type GlobalFact struct {
+	InitOnly     bool
+	Summary      FuncFact
+	SpawnerNames []string
+}
+
+// AFact marks GlobalFact as an analysis fact.
+func (*GlobalFact) AFact() {}
+
+func (f *GlobalFact) String() string { return "init-only global func" }
+
+func (f *GlobalFact) GobEncode() ([]byte, error) {
+	sumBytes, err := f.Summary.GobEncode()
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 0, 16+len(sumBytes))
+	if f.InitOnly {
+		buf = append(buf, 1)
+	} else {
+		buf = append(buf, 0)
+	}
+	buf = binary.AppendUvarint(buf, uint64(len(sumBytes)))
+	buf = append(buf, sumBytes...)
+	buf = binary.AppendUvarint(buf, uint64(len(f.SpawnerNames)))
+	for _, s := range f.SpawnerNames {
+		buf = appendStringBytes(buf, s)
+	}
+	return buf, nil
+}
+
+func (f *GlobalFact) GobDecode(data []byte) error {
+	if len(data) < 1 {
+		return errors.New("empty GlobalFact payload")
+	}
+	f.InitOnly = data[0] != 0
+	rest := data[1:]
+	sLen, r := binary.Uvarint(rest)
+	if r <= 0 || sLen > 1<<20 || sLen > uint64(len(rest)-r) {
+		return errors.New("corrupt GlobalFact summary length")
+	}
+	rest = rest[r:]
+	if err := f.Summary.GobDecode(rest[:sLen]); err != nil {
+		return err
+	}
+	rest = rest[sLen:]
+	nSp, r := binary.Uvarint(rest)
+	if r <= 0 || nSp > 1<<20 || nSp > uint64(len(rest)-r) {
+		return errors.New("corrupt GlobalFact spawner length")
+	}
+	rest = rest[r:]
+	if nSp > 0 {
+		f.SpawnerNames = make([]string, int(nSp))
+		var err error
+		for i := range f.SpawnerNames {
+			if f.SpawnerNames[i], rest, err = readStringBytes(rest); err != nil {
+				return err
+			}
+		}
+	} else {
+		f.SpawnerNames = nil
+	}
+	return nil
+}
+
 type summary struct {
 	leakParam []bool
 	// leakBesides[i]: the function does something with argument i that leaks it and that its
 	// contract at a call does not account for (event.byContract). Only a function of this package
 	// has it: no other function has a contract worked out from its body.
-	leakBesides []bool
-	isoParam    []bool
-	spawnParam  []bool
-	leakFree    []bool
+	leakBesides  []bool
+	isoParam     []bool
+	spawnParam   []bool
+	crossesParam []bool
+	leakFree     []bool
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
-	writeParam  []bool
-	writeFree   []bool
-	fresh       bool
-	freshResult []bool
+	writeParam     []bool
+	writeFree      []bool
+	readParam      []bool
+	readFree       []bool
+	reflectParam   []bool
+	reflectFree    []bool
+	releaseParam   []bool
+	releaseFree    []bool
+	releasesGlobal bool
+	fresh          bool
+	freshResult    []bool
 	// links are the parameters and results the function joins (FuncFact.Links).
 	links    []Link
 	acquires []acquire
@@ -325,6 +543,8 @@ func (s *summary) leaksBesidesContract(i int) bool {
 func (s *summary) isIso(i int) bool { return i < len(s.isoParam) && s.isoParam[i] }
 
 func (s *summary) spawns(i int) bool { return i < len(s.spawnParam) && s.spawnParam[i] }
+
+func (s *summary) crosses(i int) bool { return i < len(s.crossesParam) && s.crossesParam[i] }
 
 func (s *summary) freeLeaks(j int) bool {
 	if s.pessimistic || j >= len(s.leakFree) {
@@ -369,6 +589,45 @@ func (s *summary) isFrozenResult(k int) bool {
 	return k >= 0 && k < len(s.frozenResult) && s.frozenResult[k]
 }
 
+// reads reports whether calling the function may read memory reachable from argument i.
+func (s *summary) reads(i int) bool {
+	if s.pessimistic || i >= len(s.readParam) {
+		return true
+	}
+	return s.readParam[i]
+}
+
+func (s *summary) readsFree(j int) bool {
+	if s.pessimistic || j >= len(s.readFree) {
+		return true
+	}
+	return s.readFree[j]
+}
+
+// reflectsStruct reports whether calling the function may inspect struct fields of argument i via reflection.
+func (s *summary) reflectsStruct(i int) bool {
+	return !s.pessimistic && i < len(s.reflectParam) && s.reflectParam[i]
+}
+
+func (s *summary) reflectsStructFree(j int) bool {
+	return !s.pessimistic && j < len(s.reflectFree) && s.reflectFree[j]
+}
+
+// releases reports whether calling the function may unlock a mutex reachable from argument i.
+func (s *summary) releases(i int) bool {
+	if s.pessimistic {
+		return true
+	}
+	return i < len(s.releaseParam) && s.releaseParam[i]
+}
+
+func (s *summary) releasesFree(j int) bool {
+	if s.pessimistic {
+		return true
+	}
+	return j < len(s.releaseFree) && s.releaseFree[j]
+}
+
 func (s *summary) isFreshResult(k int) bool {
 	if s.pessimistic {
 		return false
@@ -403,12 +662,19 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		leakParam: make([]bool, len(fn.Params)),
 		isoParam:  make([]bool, len(fn.Params)),
 
-		leakBesides: make([]bool, len(fn.Params)),
-		spawnParam:  make([]bool, len(fn.Params)),
-		leakFree:    make([]bool, len(fn.FreeVars)),
+		leakBesides:  make([]bool, len(fn.Params)),
+		spawnParam:   make([]bool, len(fn.Params)),
+		crossesParam: make([]bool, len(fn.Params)),
+		leakFree:     make([]bool, len(fn.FreeVars)),
 
 		writeParam:       make([]bool, len(fn.Params)),
 		writeFree:        make([]bool, len(fn.FreeVars)),
+		readParam:        make([]bool, len(fn.Params)),
+		readFree:         make([]bool, len(fn.FreeVars)),
+		reflectParam:     make([]bool, len(fn.Params)),
+		reflectFree:      make([]bool, len(fn.FreeVars)),
+		releaseParam:     make([]bool, len(fn.Params)),
+		releaseFree:      make([]bool, len(fn.FreeVars)),
 		frozenWriteParam: make([]bool, len(fn.Params)),
 		frozenWriteFree:  make([]bool, len(fn.FreeVars)),
 		frozenResult:     make([]bool, nRes),
@@ -476,18 +742,36 @@ func (st *state) summary(fn *ssa.Function) *summary {
 	}
 	if o, ok := kinds.FuncOverrideFor(obj.FullName()); ok {
 		// An assumption replaces the computed summary (internal/kinds/funcs.go).
-		return &summary{leakParam: o.Leaks, writeParam: o.Writes, fresh: o.Fresh}
+		reads := make([]bool, len(o.Leaks))
+		for i := range reads {
+			reads[i] = true
+		}
+		var reflects []bool
+		if obj.FullName() == "encoding/json.Marshal" {
+			reflects = []bool{true}
+		}
+		return &summary{leakParam: o.Leaks, writeParam: o.Writes, readParam: reads, reflectParam: reflects, fresh: o.Fresh}
 	}
 	var f FuncFact
 	if !st.pass.ImportObjectFact(obj, &f) || f.Unknown {
+		if obj.FullName() == "reflect.ValueOf" {
+			return &summary{
+				leakParam:    []bool{true},
+				writeParam:   []bool{false},
+				readParam:    []bool{true},
+				reflectParam: []bool{true},
+			}
+		}
 		if c, ok := capContracts[obj.FullName()]; ok && c.freshResult {
 			leaks := make([]bool, kinds.Params(obj))
 			writes := make([]bool, len(leaks))
+			reads := make([]bool, len(leaks))
 			for i := range leaks {
 				leaks[i] = true
 				writes[i] = true
+				reads[i] = true
 			}
-			return &summary{leakParam: leaks, writeParam: writes, fresh: true}
+			return &summary{leakParam: leaks, writeParam: writes, readParam: reads, fresh: true}
 		}
 		if obj.Pkg().Path() == atomicPkg {
 			return atomicSummary(kinds.Params(obj))
@@ -504,7 +788,12 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		leakParam:        f.Leaks,
 		isoParam:         f.Iso,
 		spawnParam:       f.Spawns,
+		crossesParam:     f.Crosses,
 		writeParam:       f.Writes,
+		readParam:        f.Reads,
+		reflectParam:     f.ReflectsStruct,
+		releaseParam:     f.Releases,
+		releasesGlobal:   f.ReleasesGlobal,
 		fresh:            f.Fresh,
 		freshResult:      f.FreshResult,
 		links:            f.Links,
@@ -512,6 +801,21 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		frozenWriteParam: frozenWrites,
 		frozenResult:     f.FrozenResult,
 		frozenLinks:      frozenLinks,
+	}
+	if obj.FullName() == "reflect.ValueOf" {
+		if len(s.reflectParam) == 0 {
+			s.reflectParam = []bool{true}
+		} else {
+			s.reflectParam[0] = true
+		}
+		if len(s.readParam) == 0 {
+			s.readParam = []bool{true}
+		} else {
+			s.readParam[0] = true
+		}
+	}
+	if obj.FullName() == "(*sync.Cond).Wait" {
+		s.releaseParam = make([]bool, len(f.Releases))
 	}
 	if c, ok := capContracts[obj.FullName()]; ok && c.freshResult {
 		s.fresh = true
@@ -551,9 +855,17 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		leakBesides:      make([]bool, n),
 		isoParam:         make([]bool, n),
 		spawnParam:       make([]bool, n),
+		crossesParam:     make([]bool, n),
 		writeParam:       make([]bool, n),
+		readParam:        make([]bool, n),
+		reflectParam:     make([]bool, n),
+		releaseParam:     make([]bool, n),
 		leakFree:         make([]bool, len(w.FreeVars)),
 		writeFree:        make([]bool, len(w.FreeVars)),
+		readFree:         make([]bool, len(w.FreeVars)),
+		reflectFree:      make([]bool, len(w.FreeVars)),
+		releaseFree:      make([]bool, len(w.FreeVars)),
+		releasesGlobal:   ms.releasesGlobal,
 		frozenWriteParam: make([]bool, n),
 		frozenWriteFree:  make([]bool, len(w.FreeVars)),
 		frozenResult:     slices.Clone(ms.frozenResult),
@@ -566,8 +878,12 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		s.leakBesides[i] = ms.leaksBesidesContract(i + shift)
 		s.isoParam[i] = ms.isIso(i + shift)
 		s.spawnParam[i] = ms.spawns(i + shift)
+		s.crossesParam[i] = ms.crosses(i + shift)
 		s.writeParam[i] = ms.writes(i + shift)
 		s.frozenWriteParam[i] = ms.frozenWrites(i + shift)
+		s.readParam[i] = ms.reads(i + shift)
+		s.reflectParam[i] = ms.reflectsStruct(i + shift)
+		s.releaseParam[i] = ms.releases(i + shift)
 	}
 	keepReceiver := func() {
 		switch {
@@ -583,6 +899,9 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		s.leakFree[0] = ms.leaks(0) || ms.isIso(0) || ms.spawns(0)
 		s.writeFree[0] = ms.writes(0)
 		s.frozenWriteFree[0] = ms.frozenWrites(0)
+		s.readFree[0] = ms.reads(0)
+		s.reflectFree[0] = ms.reflectsStruct(0)
+		s.releaseFree[0] = ms.releases(0)
 	}
 	sameReceiver := shift == 0 && n > 0 && len(method.Params) > 0 && types.Identical(w.Params[0].Type(), method.Params[0].Type())
 	var links []Link
@@ -655,10 +974,12 @@ func (st *state) summaryRead(fn *ssa.Function) *summary {
 // cleared.
 func atomicSummary(n int) *summary {
 	leaks := make([]bool, n)
+	reads := make([]bool, n)
 	for i := range leaks {
 		leaks[i] = true
+		reads[i] = true
 	}
-	return &summary{leakParam: leaks, writeParam: make([]bool, n)}
+	return &summary{leakParam: leaks, writeParam: make([]bool, n), readParam: reads}
 }
 
 func (st *state) isIsoParam(p *ssa.Parameter) bool {
@@ -702,11 +1023,19 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 		return ok
 	}
 	isWrite := func(e event) bool { return e.kind == evWrite }
+	isRead := func(e event) bool { return e.kind == evRead }
+	isReflect := func(e event) bool { return e.kind == evReflectStruct }
+	isRelease := func(e event) bool { return e.kind == evRelease }
+	isNonLeakEvent := func(k eventKind) bool {
+		return k == evWrite || k == evRead || k == evReflectStruct || k == evRelease
+	}
+	s.releasesGlobal = g.releasesGlobal
 	for i, p := range fn.Params {
+		s.releaseParam[i] = i < len(g.releaseParams) && g.releaseParams[i]
 		if n := g.val(p); n != nil {
 			leak := func(e event) bool {
 				switch {
-				case e.kind == evWrite:
+				case isNonLeakEvent(e.kind):
 					return false
 				case e.kind == evForeign && e.param >= 0:
 					return !linkTo(i, n, e.param)
@@ -752,23 +1081,45 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 				return true
 			})
 			s.writeParam[i] = fwdHas(g, n, isWrite)
+			s.readParam[i] = fwdHas(g, n, isRead)
+			s.reflectParam[i] = fwdHas(g, n, isReflect)
+			s.releaseParam[i] = s.releaseParam[i] || fwdHas(g, n, isRelease)
+			hasTransfer := regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
+			s.crossesParam[i] = hasTransfer
 			if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
-				s.spawnParam[i] = regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
+				s.spawnParam[i] = hasTransfer
 			}
 		}
 	}
 	for j, fv := range fn.FreeVars {
+		s.releaseFree[j] = j < len(g.releaseFree) && g.releaseFree[j]
 		if n := g.val(fv); n != nil {
 			s.leakFree[j] = regionHas(g, n, func(e event) bool {
-				switch e.kind {
-				case evWrite:
+				switch {
+				case isNonLeakEvent(e.kind):
 					return false
-				case evForeign:
+				case e.kind == evForeign:
 					return e.free != j
 				}
 				return true
 			})
 			s.writeFree[j] = fwdHas(g, n, isWrite)
+			s.readFree[j] = fwdHas(g, n, isRead)
+			s.reflectFree[j] = fwdHas(g, n, isReflect)
+			s.releaseFree[j] = s.releaseFree[j] || fwdHas(g, n, isRelease)
+		}
+	}
+	if obj, ok := fn.Object().(*types.Func); ok {
+		switch obj.FullName() {
+		case "reflect.ValueOf":
+			if len(s.reflectParam) > 0 {
+				s.reflectParam[0] = true
+				s.readParam[0] = true
+			}
+		case "(*sync.Cond).Wait":
+			for i := range s.releaseParam {
+				s.releaseParam[i] = false
+			}
 		}
 	}
 	for _, b := range fn.Blocks {
@@ -790,7 +1141,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			}
 			if regionScan(g, n, func(e event) bool {
 				switch {
-				case e.kind == evReturn || e.kind == evWrite:
+				case e.kind == evReturn || isNonLeakEvent(e.kind):
 					return false
 				case e.kind == evForeign && e.param >= 0:
 					return !linkTo(np+k, n, e.param)
@@ -976,11 +1327,17 @@ func fwdHas(g *graph, n *node, bad func(event) bool) bool {
 }
 
 func sameSummary(a, b *summary) bool {
-	return a.fresh == b.fresh && slices.Equal(a.freshResult, b.freshResult) &&
+	return a.fresh == b.fresh && a.releasesGlobal == b.releasesGlobal &&
+		slices.Equal(a.freshResult, b.freshResult) &&
 		slices.Equal(a.leakParam, b.leakParam) && slices.Equal(a.spawnParam, b.spawnParam) &&
+		slices.Equal(a.crossesParam, b.crossesParam) &&
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
-		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) && slices.Equal(a.links, b.links) &&
+		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) &&
+		slices.Equal(a.readParam, b.readParam) && slices.Equal(a.readFree, b.readFree) &&
+		slices.Equal(a.reflectParam, b.reflectParam) && slices.Equal(a.reflectFree, b.reflectFree) &&
+		slices.Equal(a.releaseParam, b.releaseParam) && slices.Equal(a.releaseFree, b.releaseFree) &&
+		slices.Equal(a.links, b.links) &&
 		slices.Equal(a.frozenWriteParam, b.frozenWriteParam) && slices.Equal(a.frozenWriteFree, b.frozenWriteFree) &&
 		slices.Equal(a.frozenResult, b.frozenResult) && slices.Equal(a.frozenLinks, b.frozenLinks)
 }
@@ -1133,9 +1490,17 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.leakParam = orInto(prev.leakParam, next.leakParam)
 	out.leakBesides = orInto(prev.leakBesides, next.leakBesides)
 	out.spawnParam = orInto(prev.spawnParam, next.spawnParam)
+	out.crossesParam = orInto(prev.crossesParam, next.crossesParam)
 	out.leakFree = orInto(prev.leakFree, next.leakFree)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)
+	out.readParam = orInto(prev.readParam, next.readParam)
+	out.readFree = orInto(prev.readFree, next.readFree)
+	out.reflectParam = orInto(prev.reflectParam, next.reflectParam)
+	out.reflectFree = orInto(prev.reflectFree, next.reflectFree)
+	out.releaseParam = orInto(prev.releaseParam, next.releaseParam)
+	out.releaseFree = orInto(prev.releaseFree, next.releaseFree)
+	out.releasesGlobal = prev.releasesGlobal || next.releasesGlobal
 	out.links = mergeLinks(prev.links, next.links)
 	out.frozenWriteParam = orInto(prev.frozenWriteParam, next.frozenWriteParam)
 	out.frozenWriteFree = orInto(prev.frozenWriteFree, next.frozenWriteFree)

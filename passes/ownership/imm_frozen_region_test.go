@@ -87,7 +87,7 @@ func overwriteNewArray() {
 
 func overwriteAliasedLocalArray() {
 	var a [2]cfg
-	shared := &a[0]
+	shared := &a[0] // want "SAFE005: taking the address of variable a"
 	go func() { _ = shared.port }()
 	a = [2]cfg{} // want "SAFE005: store through a \\*\\[2\\]immarr\\.cfg overwrites an immutable value"
 }
