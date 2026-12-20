@@ -34,8 +34,16 @@ type capContract struct {
 	// (SAFE005), so referencing a proven init-only immutable package variable inside the published
 	// value cannot race with readers or other goroutines.
 	freezesToImm bool
+	// shareableResults lists result indices whose returned values are proven safe to share across
+	// goroutines by the standard-library constructor's contract (e.g. context.Background,
+	// context.WithCancel, net.Listen), replacing blanket type-name overrides.
+	shareableResults []int
 	// displayName is the human-readable function/method name in diagnostics.
 	displayName string
+}
+
+func (c capContract) isShareableResult(idx int) bool {
+	return slices.Contains(c.shareableResults, idx)
 }
 
 var capContracts = map[string]capContract{
@@ -124,11 +132,133 @@ var capContracts = map[string]capContract{
 		freshResult: true,
 		displayName: "(*sync.Pool).Get",
 	},
-	"context.WithValue": {
-		publishArgs: []int{1, 2},
-		what:        "stored in shared context.Context via context.WithValue",
-		displayName: "context.WithValue",
+	"context.Background": {
+		shareableResults: []int{0},
+		displayName:      "context.Background",
 	},
+	"context.TODO": {
+		shareableResults: []int{0},
+		displayName:      "context.TODO",
+	},
+	"context.WithCancel": {
+		shareableResults: []int{0, 1},
+		displayName:      "context.WithCancel",
+	},
+	"context.WithCancelCause": {
+		shareableResults: []int{0, 1},
+		displayName:      "context.WithCancelCause",
+	},
+	"context.WithTimeout": {
+		shareableResults: []int{0, 1},
+		displayName:      "context.WithTimeout",
+	},
+	"context.WithTimeoutCause": {
+		shareableResults: []int{0, 1},
+		displayName:      "context.WithTimeoutCause",
+	},
+	"context.WithDeadline": {
+		shareableResults: []int{0, 1},
+		displayName:      "context.WithDeadline",
+	},
+	"context.WithDeadlineCause": {
+		shareableResults: []int{0, 1},
+		displayName:      "context.WithDeadlineCause",
+	},
+	"context.WithoutCancel": {
+		shareableResults: []int{0},
+		displayName:      "context.WithoutCancel",
+	},
+	"context.WithValue": {
+		publishArgs:      []int{1, 2},
+		what:             "stored in shared context.Context via context.WithValue",
+		shareableResults: []int{0},
+		displayName:      "context.WithValue",
+	},
+	"net.Listen": {
+		shareableResults: []int{0},
+		displayName:      "net.Listen",
+	},
+	"(*net.ListenConfig).Listen": {
+		shareableResults: []int{0},
+		displayName:      "(*net.ListenConfig).Listen",
+	},
+	"net.FileListener": {
+		shareableResults: []int{0},
+		displayName:      "net.FileListener",
+	},
+}
+
+// isProvenShareable reports whether v is safe to share across goroutines either by its static
+// type (Classifier.Shareable) or by explicit provenance: a constant/nil value, a result of a
+// standard-library constructor with a shareableResults contract (such as context.Background,
+// context.WithCancel, or net.Listen), a conversion/boxing of a proven-shareable value (such as a
+// //gosree:imm concrete type boxed into context.Context or net.Listener), or a Phi whose edges
+// are all proven shareable.
+func isProvenShareable(st *state, v ssa.Value) bool {
+	return isProvenShareableSeen(st, v, nil)
+}
+
+func isProvenShareableSeen(st *state, v ssa.Value, seen map[ssa.Value]bool) bool {
+	if v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case *ssa.Const:
+		return true
+	case *ssa.MakeInterface:
+		// Boxing a value into an interface (even a shareable interface like error) is only
+		// shareable if the boxed concrete value itself is proven shareable.
+		return isProvenShareableSeen(st, x.X, seen)
+	case *ssa.ChangeInterface:
+		if isProvenShareableSeen(st, x.X, seen) {
+			return true
+		}
+	case *ssa.ChangeType:
+		if isProvenShareableSeen(st, x.X, seen) {
+			return true
+		}
+	case *ssa.Call:
+		cc := x.Common()
+		if !cc.IsInvoke() && cc.Signature().Results().Len() == 1 {
+			if callee := cc.StaticCallee(); callee != nil {
+				if c, ok := capContractFor(callee); ok && c.isShareableResult(0) {
+					return true
+				}
+			}
+		}
+	case *ssa.Extract:
+		if call, ok := x.Tuple.(*ssa.Call); ok {
+			cc := call.Common()
+			if !cc.IsInvoke() {
+				if callee := cc.StaticCallee(); callee != nil {
+					if c, ok := capContractFor(callee); ok && c.isShareableResult(x.Index) {
+						return true
+					}
+				}
+			}
+		}
+	case *ssa.Phi:
+		if len(x.Edges) > 0 {
+			if seen == nil {
+				seen = map[ssa.Value]bool{}
+			}
+			if seen[x] {
+				return true
+			}
+			seen[x] = true
+			allShareable := true
+			for _, e := range x.Edges {
+				if !isProvenShareableSeen(st, e, seen) {
+					allShareable = false
+					break
+				}
+			}
+			if allShareable {
+				return true
+			}
+		}
+	}
+	return st != nil && st.cls != nil && st.cls.Shareable(v.Type())
 }
 
 // capMethod says what a call of an interface method could do: under capContracts, or by what a
@@ -2002,7 +2132,7 @@ type sharedLoadOrigin struct {
 	desc       string
 	pos        token.Pos
 	call       *ssa.Call
-	witnessIdx int    // >= 0 when covered by //gosree:unsafe(SHARED_LOAD) or //gosree:trust(x, imm)
+	witnessIdx int // >= 0 when covered by //gosree:unsafe(SHARED_LOAD) or //gosree:trust(x, imm)
 	witnessTag string
 }
 
@@ -2169,8 +2299,6 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 				unmuted[v] = o.desc
 			}
 		}
-		// rootOf prefers an unmuted origin: a value that several Loads reach (through a phi, or a
-		// cell stored on two paths) is muted only when no unhatched Load reaches it.
 		rootOf := func(v ssa.Value) (ssa.Value, bool) {
 			if r, ok := st.sharedLoadRoot(v, unmuted); ok {
 				return r, true

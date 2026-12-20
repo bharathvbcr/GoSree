@@ -47,3 +47,18 @@ func plain() int {
 //go:linkname nanotime runtime.nanotime
 //gosree:unsafe(SAFE001) reviewed: monotonic clock read
 func nanotime() int64
+
+// Multi-rule hatch where SAFE001 is used but SAFE003 is unused: SAFE003 is flagged stale.
+func partialStale(p *int) uintptr {
+	//gosree:unsafe(SAFE001,SAFE003) only SAFE001 fires here // want `SAFE007: stale escape hatch rule SAFE003`
+	return uintptr(unsafe.Pointer(p))
+}
+
+// Disjoint rule-scoped hatches on the same statement: both are used, neither is stale.
+func disjointBothUsed(ch chan *Job, p *int) uintptr {
+	j := &Job{}
+	ch <- j
+	//gosree:unsafe(SAFE001) pointer cast reviewed
+	//gosree:unsafe(SAFE003) receiver only reads ID
+	return uintptr(unsafe.Pointer(p)) + uintptr(j.ID)
+}

@@ -169,7 +169,7 @@ type SafeCounter struct {
 ```
 
 - **Scope:** Unexported struct fields, unexported package variables, local variables. The mutex must be a sibling field, a package variable, or a local in scope, of type `sync.Mutex`/`sync.RWMutex`. Guarding an exported name, guarding the mutex itself, an embedded field, or a second guard on one variable is `SAFE007`.
-- **Several names on one declaration:** extra names after the mutex (`//gosree:guarded_by mu a`) restrict the guard to those names. Every listed name must match a field or variable in that declaration; an unknown filter name is reported as `SAFE007`.
+- **Several names on one declaration:** extra names after the mutex (`//gosree:guarded_by mu a`) restrict the guard to those names. Filter matching is **fail-closed**: every listed identifier must match a declared field or variable on that declaration, and at least one variable must be guarded; otherwise `SAFE007` is reported and no partial guard is recorded.
 - **Access Discipline (`SAFE009`):**
   - Read access requires `mu.Lock()` or `mu.RLock()`.
   - Write access requires `mu.Lock()`.
@@ -204,7 +204,7 @@ Selectively suppresses specific diagnostics or attaches a scoped transfer / shar
 _ = unsafe.Pointer(ptr)
 
 // Transfer-scoped witness (suppresses SAFE002, SAFE003, SAFE003-forkjoin, SAFE004
-// derived from this exact transfer root, without silencing SAFE001/006/008/009/CAP003):
+// derived from this exact transfer root, without silencing SAFE001/006/008/009/010/CAP003):
 //gosree:unsafe(TRANSFER) worker only reads immutable header fields
 go worker(req)
 
@@ -217,13 +217,14 @@ cfg := liveConfig.Load()
 cfg.Port = 8080
 ```
 
-- **Explicit Rule or Witness Required:** Bare `//gosree:unsafe <reason>` is rejected as `SAFE007`. Every `//gosree:unsafe(...)` directive must list one or more valid rule IDs (`SAFE001`–`SAFE009`, `CAP003`, `BORROW001`–`BORROW005`, `ERR001`–`ERR005`, `SAFEERR001`–`SAFEERR005`) or witness tags (`TRANSFER`, `SHARED_LOAD`), followed by a reason with at least one letter or digit. Duplicate rules within one directive or overlapping rules on the same scope are `SAFE007`.
-- **Transfer Witnesses (`TRANSFER`, `//gosree:trust(<binding>, iso)`):** Bound to the exact transfer root (channel send, `go` statement, or move call). Suppresses only derived ownership findings (`SAFE002`, `SAFE003`, `SAFE003-forkjoin`, `SAFE004`) originating from that transfer root (and matching `<binding>` for `//gosree:trust`). Fails closed for `SAFE001`, `SAFE006`, `SAFE008`, `SAFE009`, `CAP003`, nested transfers inside closures, and other unhatched transfers.
+- **Explicit Rule or Witness Required:** Bare `//gosree:unsafe <reason>` is rejected as `SAFE007`. Every `//gosree:unsafe(...)` directive must list one or more valid rule IDs (`SAFE001`–`SAFE006`, `SAFE008`–`SAFE010`, `BORROW001`–`BORROW004`, `CAP003`, `ERR001`–`ERR005`, `SYNC001`–`SYNC003`) or witness tags (`TRANSFER`, `SHARED_LOAD`), followed by whitespace and a reason with at least one letter or digit. `SAFE007` cannot be suppressed. Duplicate rules within one directive or overlapping rules on the exact same AST span are `SAFE007`; multiple hatches on the same AST span are permitted when their rule sets are disjoint.
+- **Local-Only Muting for Rule Hatches:** For rule-scoped hatches (`//gosree:unsafe(RULE)`), muting is strictly local to the diagnostic's reported source position. A rule hatch on a channel send, goroutine launch, `iso` call, `atomic.Pointer.Load`/`atomic.Value.Load`, or first borrow does not propagate to downstream findings reported at later statements.
+- **Transfer Witnesses (`TRANSFER`, `//gosree:trust(<binding>, iso)`):** Bound to the exact transfer root (channel send, `go` statement, or move call). Suppresses only derived ownership findings (`SAFE002`, `SAFE003`, `SAFE003-forkjoin`, `SAFE004`) originating from that transfer root (and matching `<binding>` for `//gosree:trust`). Fails closed for `SAFE001`, `SAFE006`, `SAFE008`, `SAFE009`, `SAFE010`, `CAP003`, nested transfers inside closures, and other unhatched transfers.
 - **Shared-Load Witnesses (`SHARED_LOAD`, `//gosree:trust(<binding>, imm)`):** Suppresses only `SAFE005` writes whose sole unhatched origin is that `atomic.Pointer.Load` / `atomic.Value.Load` call. If an unhatched `Load` also reaches the same write, the write is reported and the witness mutes nothing for it.
 - **Coverage:** On its own line above a statement, or in a declaration's doc comment, a hatch covers the whole statement or declaration. At the end of a code line it covers that line's statement except the bodies of multi-line blocks in it. Transfer witnesses also exclude nested `func` literal bodies so an outer `go func() { ... }()` witness never masks an unhatched transfer inside the closure.
 - **Borrow-conflict span:** `BORROW002` is reported at the second borrow of a pair and is muted only by a hatch covering that second borrow's position.
-- **Which passes honor it:** `unsafeban`, `ownership`, `borrow` (`passes/borrow/check.go`, `passes/borrow/storage.go`) and `errcheck` (`passes/errcheck/errcheck.go`). Each pass records muted findings through `Index.Mute` / `Index.MarkWitnessUsed` per `(directive, rule/tag)`.
-- **Auditability:** `cmd/gosree-corpus` reports a hatch ratio (suppressed transfers over all transfers, `hatch_ratio` in its JSON).
+- **Which passes honor it:** `unsafeban`, `ownership`, `borrow` (`passes/borrow/check.go`, `passes/borrow/storage.go`), `errcheck` (`passes/errcheck/errcheck.go`), and `syncproto` (`passes/syncproto/syncproto.go`). Each pass records muted findings through `Index.Mute` / `Index.MarkWitnessUsed` per `(directive, rule/tag)`.
+- **Auditability:** `cmd/gosree-corpus` reports a hatch ratio (suppressed transfers over all transfers, `hatch_ratio` in its JSON) and stale hatch count (`unsafe_stale`).
 - **Stale Detection & Pruning:** Both `gosree` and `gosree-gate` run `safestale` (`internal/annot/stale`) and report unused directives or unused rule tags within a multi-rule directive as `SAFE007` (exit code 3). `safestale` attaches `analysis.SuggestedFix` edits that remove whole stale directives or prune unused rule tags. To apply only `SAFE007` stale-pruning edits, run:
   ```bash
   gosree fix --prune-stale ./...

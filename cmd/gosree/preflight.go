@@ -220,11 +220,12 @@ func hasFalse(enabled map[string]bool, name string) bool {
 // covers says what each analysis pass checks, for the warning when one is switched off.
 var covers = map[string]string{
 	"safeannot":     "directive parsing, SAFE007",
-	"safestale":     "stale escape hatch detection, SAFE007",
 	"safeunsafe":    "SAFE001, the unsafe ban",
 	"safeownership": "the ownership and sharing rules SAFE002 to SAFE009 and CAP003",
 	"borrow":        "the borrow rules",
 	"safeerr":       "the error-discipline rules ERR001 to ERR005",
+	"safestale":     "stale escape hatches, SAFE007",
+	"syncproto":     "the sync primitive protocol rules SYNC001 to SYNC003",
 }
 
 // usage formats a refusal.

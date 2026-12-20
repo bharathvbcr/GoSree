@@ -25,6 +25,7 @@ var validHatchRules = map[string]bool{
 	"SAFE006":   true,
 	"SAFE008":   true,
 	"SAFE009":   true,
+	"SAFE010":   true,
 	"BORROW001": true,
 	"BORROW002": true,
 	"BORROW003": true,
@@ -35,6 +36,9 @@ var validHatchRules = map[string]bool{
 	"ERR003":    true,
 	"ERR004":    true,
 	"ERR005":    true,
+	"SYNC001":   true,
+	"SYNC002":   true,
+	"SYNC003":   true,
 }
 
 // validWitnessTags lists witness scope tags allowed inside //gosree:unsafe(...).

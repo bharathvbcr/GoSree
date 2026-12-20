@@ -27,7 +27,17 @@ func prose() {}
 func hatches() {
 	//gosree:unsafe // want `SAFE007: //gosree:unsafe requires explicit rule tag`
 	_ = 1
+	//gosree:unsafe bare reason // want `SAFE007: //gosree:unsafe requires explicit rule tag`
+	_ = 1
+	//gosree:unsafe(SAFE001) // want `SAFE007: //gosree:unsafe needs a reason after the directive`
+	_ = 1
 	//gosree:unsafe(SAFE001) ​ // want `SAFE007: //gosree:unsafe needs a reason after the directive: "\\u200b" has no visible letter or digit`
+	_ = 2
+	//gosree:unsafe(UNKNOWN999) bad rule // want `SAFE007: //gosree:unsafe names unknown rule "UNKNOWN999"`
+	_ = 2
+	//gosree:unsafe(SAFE007) cannot suppress SAFE007 // want `SAFE007: //gosree:unsafe names unknown rule "SAFE007"`
+	_ = 2
+	//gosree:unsafe() empty // want `SAFE007: //gosree:unsafe requires at least one rule name inside \(\)`
 	_ = 2
 	//gosree:unsafe(SAFE001)	tab-separated reason
 	_ = 3

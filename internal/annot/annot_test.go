@@ -130,7 +130,10 @@ func TestHatchSpans(t *testing.T) {
 				}
 				pos := tf.Pos(off)
 				if got := ix.Suppressed(pos, "SAFE001"); got != want {
-					t.Errorf("%s: Suppressed = %v, want %v", pass.Fset.Position(pos), got, want)
+					t.Errorf("%s: Suppressed(SAFE001) = %v, want %v", pass.Fset.Position(pos), got, want)
+				}
+				if got := ix.Suppressed(pos, "SAFE003"); got {
+					t.Errorf("%s: Suppressed(SAFE003) = true, want false (hatch only lists SAFE001)", pass.Fset.Position(pos))
 				}
 				checked++
 			}

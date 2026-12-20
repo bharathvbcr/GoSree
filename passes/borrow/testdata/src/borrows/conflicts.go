@@ -75,7 +75,7 @@ func testDeferExtendsBorrow() {
 	x = 2 // want `BORROW003: cannot assign to 'x' because it is borrowed at line 73`
 }
 
-// Unsafe escape hatch suppresses diagnostic
+// Unsafe escape hatch suppresses diagnostic at the conflict site
 func testUnsafeSuppressed() {
 	x := 1
 	b1 := &x /*gosree:mut*/

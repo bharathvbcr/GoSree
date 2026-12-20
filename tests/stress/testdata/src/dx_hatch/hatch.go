@@ -66,8 +66,8 @@ func multiLine(p *byte) {
 	_, _ = a, b
 }
 
-// 5. A hatch on a transfer covers what the transfer causes, including a write on an EARLIER line: the
-// next iteration's write races with the receiver whose reads the reason vouches for.
+// 5. A hatch on a transfer does not cover a write on an earlier line: the next iteration's write
+// races with the receiver whose reads the reason vouches for.
 func loopAboveControl(ch chan *Job) {
 	j := &Job{}
 	for i := 0; i < 2; i++ {
@@ -85,8 +85,8 @@ func loopAbove(ch chan *Job) {
 	}
 }
 
-// 6. The borrow pass skips a conflict when EITHER borrow lies in a hatch (passes/borrow/check.go:788):
-// a hatch on the first borrow's line, written for something else, hides a conflict lines later.
+// 6. The borrow pass mutes a conflict only when the hatch covers b2.Pos with BORROW002:
+// a hatch on the first borrow's line, written for something else, no longer hides a conflict lines later.
 func borrowControl() uintptr {
 	x, y := 1, 2
 	b1, raw := &x /*gosree:mut*/, uintptr(u.Pointer(&y)) // HIT(SAFE001)
@@ -105,28 +105,26 @@ func borrowHatched() uintptr {
 	return raw
 }
 
-// 7. A hatch rejected as malformed (no reason) was still installed and still muted until 2026-11-10.
+// 7. A hatch rejected as malformed (no reason or bare) has no effect.
 func noReason(p *int) uintptr {
 	//gosree:unsafe // HIT(SAFE007)
 	return uintptr(u.Pointer(p)) // HIT(SAFE001) a directive gosree rejects has no effect
 }
 
-// 8. A reason made of one zero-width space was a reason until 2026-11-10.
+// 8. A reason made of one zero-width space is rejected as SAFE007.
 func invisibleReason(p *int) uintptr {
 	//gosree:unsafe(SAFE001) ​ // HIT(SAFE007) the reason is U+200B ZERO WIDTH SPACE, invisible in review; DIRECTIVES.md 2.7 requires a reason
 	return uintptr(u.Pointer(p)) // HIT(SAFE001) the rejected hatch mutes nothing
 }
 
-// 9. A hatch that mutes nothing. DIRECTIVES.md: "it is flagged as stale". It is reported by the
-// safestale analyzer, which cmd/gosree does not register, so `gosree ./...` never prints it.
+// 9. A hatch that mutes nothing is reported as SAFE007 by safestale.
 func stale() int {
 	//gosree:unsafe(SAFE001) nothing here needs it // HIT(SAFE007)
 	return 1
 }
 
-// 10. A hatch on a //go:linkname declaration mutes the bodiless function and, since 2026-11-10, the
-// //go:linkname line in its own doc comment: a hatch in a declaration's doc comment covers the doc
-// comment too. Until then that comment lay before FuncDecl.Pos, outside every span.
+// 10. A hatch on a //go:linkname declaration mutes the bodiless function and the //go:linkname line
+// in its own doc comment.
 //
 //go:linkname nanotime runtime.nanotime // the declaration's hatch covers its doc comment
 //gosree:unsafe(SAFE001) reviewed: monotonic clock read for tracing
