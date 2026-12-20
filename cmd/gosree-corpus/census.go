@@ -164,7 +164,7 @@ func censusOf(pkgs []*packages.Package, facts map[*types.Func]*ownership.FuncFac
 		guarded:       map[*types.Var]bool{},
 		imm:           map[*types.TypeName]bool{},
 	}
-	// LoadAllSyntax does not load module information, so the module path comes from go.mod.
+	// packageLoadMode does not include packages.NeedModule, so the module path comes from go.mod.
 	mod, err := os.ReadFile(filepath.Join(dir, "go.mod"))
 	if err != nil {
 		return CensusReport{}, err

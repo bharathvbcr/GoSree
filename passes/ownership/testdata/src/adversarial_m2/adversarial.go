@@ -440,7 +440,7 @@ func escapeMubReassignedChannel(ch chan *int, b *int) {
 //gosree:mub b
 func escapeMubReassignedClosure(b *int) {
 	c := b
-	go func() { // want `SAFE002: the closure is captured by a goroutine but is not owned here: it may alias parameter b`
+	go func() { // want `CAP003: stack-scoped borrow 'b' \(\\mub\) cannot cross goroutine boundary: cannot be captured by a goroutine`
 		*c = 50
 	}()
 }
