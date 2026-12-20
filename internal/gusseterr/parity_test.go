@@ -14,7 +14,7 @@ import (
 func TestSelfTestAndPanicFirewall(t *testing.T) {
 	ctx := context.Background()
 	if !gusseterr.NativeActive() {
-		t.Skip("native Rust Gusset engine inactive (!unix or !cgo)")
+		t.Skip("native Rust Gusset engine inactive (not Linux/macOS, or !cgo)")
 	}
 	if err := gusseterr.SelfTest(ctx); err != nil {
 		t.Fatalf("SelfTest failed: %v", err)
