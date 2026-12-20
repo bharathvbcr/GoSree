@@ -26,26 +26,30 @@ func (st *state) checkTransfers(g *graph) {
 	}
 	for _, t := range g.transfers {
 		st.stats.Transfers++
-		// A //gosree:unsafe on the transfer covers everything the transfer causes, including uses
-		// after it that lie outside the scope.
-		muted := st.ix.Suppressed(t.pos)
-		before, raised := st.mutedFindings, st.findings
-		st.muted, st.transferAt = muted, t.pos
+		raised := st.findings
+		st.transferMuted, st.transferAt = false, t.pos
 		st.checkTransfer(g, t)
-		st.muted, st.transferAt = false, token.NoPos
 		if st.findings > raised {
 			st.stats.FlaggedTransfers++
 		}
-		if muted && st.mutedFindings > before {
+		if st.transferMuted {
 			st.stats.SuppressedTransfers++
-			st.ix.Mute(t.pos)
 		}
+		st.transferMuted, st.transferAt = false, token.NoPos
+	}
+	st.checkBorrowCalls(g)
+	// A handler registered by a struct-field store (#104) is checked like one started by a call: its
+	// findings point back at the store, and only a hatch at a finding's own position mutes it (#109).
+	for _, sp := range g.fieldSpawns {
+		st.transferMuted, st.transferAt = false, sp.ins.Pos()
+		st.checkHandlerWrites(sp, sp.ins.Pos())
+		st.transferMuted, st.transferAt = false, token.NoPos
 	}
 }
 
 func (st *state) checkTransfer(g *graph, t transfer) {
 	borrowEscaped := st.checkBorrowEscape(g, t)
-	if sp, ok := spawnOf(t.instr); ok && sp.repeated && t.v == sp.fn && !borrowEscaped {
+	if sp, ok := st.spawnOf(g.fn, t.instr); ok && sp.repeated && t.v == sp.fn && !borrowEscaped {
 		st.checkHandlerWrites(sp, t.pos)
 	}
 	if borrowEscaped && t.what != "captured by a goroutine" {
@@ -154,6 +158,16 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		}
 		st.report(u.pos, cat, fmt.Sprintf("%s is used after it was %s%s%s",
 			describe(w), t.what, st.at(t.pos), note))
+	}
+	if callIns, ok := t.instr.(*ssa.Call); ok {
+		if sp, ok := spawnOf(callIns); ok && sp.via == "time.AfterFunc" && t.v == sp.fn {
+			for _, rc := range timerResetCalls(callIns) {
+				if reach.after(rc) {
+					st.report(rc.Pos(), UseAfter, fmt.Sprintf("%s is restarted by (*time.Timer).Reset after it was %s%s",
+						describe(t.v), t.what, st.at(t.pos)))
+				}
+			}
+		}
 	}
 	st.checkDeferredUse(g, t, reg, reach)
 }
@@ -322,10 +336,19 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 			st.report(t.pos, BorrowEscape, msg)
 			return true
 		}
+		if len(closureCandidates(t.v)) > 0 {
+			if borrows := st.borrowsInClosureValue(g, t.v); len(borrows) > 0 {
+				for _, b := range borrows {
+					msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: cannot be sent on a channel", b.name, b.kindStr)
+					st.report(t.pos, BorrowEscape, msg)
+				}
+				return true
+			}
+		}
 	}
 
 	// 2. Goroutine closure capture (go statement or spawner callback)
-	if sp, ok := spawnOf(t.instr); ok {
+	if sp, ok := st.spawnOf(g.fn, t.instr); ok {
 		if t.what == "captured by a goroutine" || t.what == "started as a goroutine" || sp.via != "" {
 			borrows := st.identifyCapturedBorrowsSpawn(g, sp)
 			if len(borrows) > 0 {
@@ -1048,8 +1071,17 @@ func (st *state) identifyCapturedBorrowsSpawn(g *graph, sp spawnSite) []captured
 		}
 	}
 
-	// 1. Try SSA resolution: every closure sp.fn may be. The goroutine runs whichever it is, so what
-	// any of them borrows crosses; taking the first one found left the others' borrows out.
+	// 1. Try SSA borrow propagation over closure bindings and the alias graph. This handles
+	// direct captures, nested closures, struct tuples holding borrows, and bound method values.
+	addBorrows(st.borrowsInClosureValue(g, sp.fn))
+	if len(foundBorrows) > 0 {
+		sort.Slice(foundBorrows, func(i, j int) bool {
+			return foundBorrows[i].vr.Pos() < foundBorrows[j].vr.Pos()
+		})
+		return foundBorrows
+	}
+
+	// 2. Try AST-backed FuncLit resolution for any closure candidate not caught by SSA bindings.
 	for _, mc := range closureCandidates(sp.fn) {
 		if fn, ok := mc.Fn.(*ssa.Function); ok && fn != nil {
 			if fl, ok := fn.Syntax().(*ast.FuncLit); ok {
@@ -1058,6 +1090,9 @@ func (st *state) identifyCapturedBorrowsSpawn(g *graph, sp spawnSite) []captured
 		}
 	}
 	if len(foundBorrows) > 0 {
+		sort.Slice(foundBorrows, func(i, j int) bool {
+			return foundBorrows[i].vr.Pos() < foundBorrows[j].vr.Pos()
+		})
 		return foundBorrows
 	}
 
@@ -1099,6 +1134,141 @@ func (st *state) identifyCapturedBorrowsSpawn(g *graph, sp spawnSite) []captured
 		})
 	}
 	return foundBorrows
+}
+
+// borrowsInClosureValue propagates stack-scoped borrows through SSA closure bindings and the
+// function's alias graph, covering direct captures, nested closures, struct tuples, and bound
+// method values.
+func (st *state) borrowsInClosureValue(g *graph, v ssa.Value) []capturedBorrow {
+	if g == nil || v == nil {
+		return nil
+	}
+	var out []capturedBorrow
+	seenVar := map[*types.Var]bool{}
+	seenMC := map[*ssa.MakeClosure]bool{}
+	add := func(vr *types.Var, name, kindStr string) {
+		if vr == nil || seenVar[vr] {
+			return
+		}
+		seenVar[vr] = true
+		out = append(out, capturedBorrow{vr: vr, name: name, kindStr: kindStr})
+	}
+	var walk func(val ssa.Value)
+	walk = func(val ssa.Value) {
+		for _, mc := range closureCandidates(val) {
+			if seenMC[mc] {
+				continue
+			}
+			seenMC[mc] = true
+			for _, b := range mc.Bindings {
+				if vr, name, kindStr := st.borrowFromVal(b); vr != nil {
+					add(vr, name, kindStr)
+				}
+				if bn := g.val(b); bn != nil {
+					reg := g.region(bn)
+					for rv, rn := range g.nodes {
+						if rn == nil || !reg[rn.find()] {
+							continue
+						}
+						switch x := rv.(type) {
+						case *ssa.Parameter:
+							if vr, ok := x.Object().(*types.Var); ok {
+								if kStr, isB := st.borrowKind(vr); isB {
+									add(vr, vr.Name(), kStr)
+								}
+							}
+						case *ssa.Alloc:
+							if mv := varAtPos(st.ix.MubVars, x.Pos()); mv != nil {
+								add(mv, mv.Name(), `\mub`)
+							} else if rv := varAtPos(st.ix.RobVars, x.Pos()); rv != nil {
+								add(rv, rv.Name(), `\rob`)
+							}
+						case *ssa.MakeClosure:
+							walk(x)
+						}
+					}
+				}
+				walk(b)
+			}
+		}
+	}
+	walk(v)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].vr.Pos() < out[j].vr.Pos()
+	})
+	return out
+}
+
+// checkBorrowCalls reports CAP003 when a stack-scoped borrow is passed to a callee parameter
+// whose summary indicates the callee transfers that parameter across a goroutine boundary
+// (FuncFact.Crosses), such as unannotated spawning helpers and generic spawning helpers.
+func (st *state) checkBorrowCalls(g *graph) {
+	if g == nil || g.fn == nil {
+		return
+	}
+	checkArg := func(callIns *ssa.Call, sum *summary, paramIdx int, arg ssa.Value, calleeDesc string) {
+		if sum == nil || sum.pessimistic || !sum.crosses(paramIdx) || sum.isIso(paramIdx) || sum.spawns(paramIdx) {
+			return
+		}
+		if vr, name, kindStr := st.borrowFromVal(arg); vr != nil {
+			msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: passed to %s, which starts a goroutine with it", name, kindStr, calleeDesc)
+			st.report(posOf(callIns, callIns), BorrowEscape, msg)
+			return
+		}
+		if len(closureCandidates(arg)) > 0 {
+			for _, b := range st.borrowsInClosureValue(g, arg) {
+				msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: passed to %s, which starts a goroutine with it", b.name, b.kindStr, calleeDesc)
+				st.report(posOf(callIns, callIns), BorrowEscape, msg)
+			}
+		}
+	}
+	for _, blk := range g.fn.Blocks {
+		for _, ins := range blk.Instrs {
+			callIns, ok := ins.(*ssa.Call)
+			if !ok {
+				continue
+			}
+			cc := callIns.Common()
+			if cc.IsInvoke() {
+				targets, _, _, _ := st.interfaceCallTargets(g.fn, cc)
+				for _, mFn := range targets {
+					sum := st.summary(mFn)
+					for i, a := range cc.Args {
+						checkArg(callIns, sum, i+1, a, calleeName(mFn))
+					}
+				}
+				continue
+			}
+			if _, isBuiltin := cc.Value.(*ssa.Builtin); isBuiltin {
+				continue
+			}
+			if fn := cc.StaticCallee(); fn != nil {
+				sum := st.summary(fn)
+				for i, a := range cc.Args {
+					checkArg(callIns, sum, i, a, calleeName(fn))
+				}
+				continue
+			}
+			if targets, all := st.calledFunctions(g.fn, cc.Value); all {
+				for _, t := range targets {
+					sum := st.summary(t.fn)
+					for i, a := range cc.Args {
+						checkArg(callIns, sum, i, a, calleeName(t.fn))
+					}
+				}
+			} else if gf, gv := st.globalFuncFact(cc.Value); gf != nil {
+				sum := &summary{
+					isoParam:     gf.Summary.Iso,
+					spawnParam:   gf.Summary.Spawns,
+					crossesParam: gf.Summary.Crosses,
+					pessimistic:  gf.Summary.Unknown,
+				}
+				for i, a := range cc.Args {
+					checkArg(callIns, sum, i, a, gv.Name())
+				}
+			}
+		}
+	}
 }
 
 func rootIdent(e ast.Expr) *ast.Ident {

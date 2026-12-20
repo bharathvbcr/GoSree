@@ -17,7 +17,7 @@ func seq(n int) iter.Seq[int] {
 
 // P5a: the body writes; the close is deferred BEFORE the loop in the enclosing function.
 func deferBeforeLoopBodyWrites(w io.WriteCloser) {
-	defer w.Close() // P5a
+	defer w.Close() // want "ERR005"
 	for range seq(2) {
 		_, _ = w.Write(nil)
 	}
@@ -55,7 +55,7 @@ func bodyWritesClosureCloses(w io.WriteCloser) {
 func writeInClosureDeferInBody(w io.WriteCloser) {
 	write := func() { _, _ = w.Write(nil) }
 	for range seq(2) {
-		defer w.Close() // P5e
+		defer w.Close() // want "ERR005"
 		write()
 	}
 }
@@ -74,7 +74,7 @@ func rangeInClosure(w io.WriteCloser) func() {
 func rangeInClosureWriteAfter(w io.WriteCloser) func() {
 	return func() {
 		for range seq(2) {
-			defer w.Close() // P5g
+			defer w.Close() // want "ERR005"
 		}
 		_, _ = w.Write(nil)
 	}

@@ -45,6 +45,8 @@ var overrides = []Override{
 	{"regexp.Regexp", true, "documented safe for concurrent use"},
 	{"log.Logger", true, "documented safe for concurrent use"},
 	{"log/slog.Logger", true, "documented safe for concurrent use"},
+	{"log/slog.TextHandler", true, "documented: a Handler may be called concurrently from multiple goroutines"},
+	{"log/slog.JSONHandler", true, "documented: a Handler may be called concurrently from multiple goroutines"},
 }
 
 // Overrides returns the override table, sorted by name.
