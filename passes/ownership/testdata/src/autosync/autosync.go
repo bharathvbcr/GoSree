@@ -266,7 +266,7 @@ func (m *mixedAtomic) inc() {
 }
 
 func (m *mixedAtomic) badRead() int64 {
-	return m.n // want `SAFE009: //gosree:autosync type mixedAtomic mixes atomic and non-atomic accesses on field n`
+	return m.n // want `SAFE009: //gosree:autosync type mixedAtomic mixes atomic and non-atomic accesses on field n` `SAFE010: field n is read plainly here while also written atomically`
 }
 
 //gosree:autosync
