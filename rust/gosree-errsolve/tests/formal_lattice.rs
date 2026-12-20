@@ -252,7 +252,7 @@ fn cyclic_err_link_invalidation_converges_monotonically_without_oscillation() {
     // On iteration 1, `s0` is `ErrLink::Tuple(0)`, so `s0 == nil` promotes `s1` to `Safe`.
     // On iteration 2 via back-edge `bb2 -> bb1`, `s0` was reassigned (`ErrLink::None`),
     // so `s0 == nil` no longer proves `s1` (from an unchecked path if any) was checked —
-    // monotone `out_edges` join (`Safe ⊔ Single(0) = UncheckedMix(0)`) converges in 2 passes!
+    // monotone `out_edges` join (`Safe ⊔ Single(0) = Single(0)`) converges in 2 passes!
     assert!(
         res.findings.contains(&Finding {
             func_idx: 0,
@@ -315,4 +315,255 @@ fn gse1_gsr1_binary_protocol_enforces_exact_framing_and_determinism() {
     let enc2 = encode_result(&pkg_res);
     assert_eq!(enc1, enc2);
     assert_eq!(&enc1[0..4], &RESP_MAGIC);
+}
+
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn range(&mut self, upper: usize) -> usize {
+        (self.next() as usize) % upper
+    }
+}
+
+fn gen_random_cyclic_cfg(rng: &mut XorShift64) -> FuncIR {
+    use gosree_errsolve::{
+        ASSIGN_NIL_COPY, ASSIGN_NIL_MAY_NIL, COND_GT_ZERO, COND_NOT_NIL, FUNC_RETURNS_ERROR,
+        RET_CONCRETE_LITERAL_NIL, RET_LITERAL_NIL_ERR, SLOT_INIT_WRITABLE, TUPLE_ERR_BLANKED,
+        TUPLE_IO_READ,
+    };
+
+    let n_slots = 3 + rng.range(4); // 3..=6 slots
+    let n_tuples = 2 + rng.range(3); // 2..=4 tuples
+    let n_blocks = 4 + rng.range(6); // 4..=9 blocks
+
+    let mut slot_flags = vec![0u8; n_slots];
+    slot_flags[0] = SLOT_IS_ERROR;
+    if n_slots > 1 && rng.range(2) == 0 {
+        slot_flags[1] = SLOT_IS_ERROR;
+    }
+    if n_slots > 2 && rng.range(2) == 0 {
+        slot_flags[2] = SLOT_INIT_WRITABLE;
+    }
+
+    let mut tuples = Vec::with_capacity(n_tuples);
+    for t in 0..n_tuples {
+        let flags = match rng.range(4) {
+            0 => TUPLE_ERR_BLANKED,
+            1 => TUPLE_IO_READ,
+            _ => 0,
+        };
+        tuples.push(TupleMeta {
+            err_slot: (t % 2) as u32,
+            call_site_id: 100 + t as u32,
+            flags,
+        });
+    }
+
+    // Pre-pick terminators so we can build valid incoming predecessor lists for Phis.
+    let mut terms = Vec::with_capacity(n_blocks);
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n_blocks];
+    for bb in 0..n_blocks {
+        let term = if bb + 1 == n_blocks {
+            match rng.range(3) {
+                0 => Terminator::Stop,
+                1 => Terminator::Return {
+                    site_id: 900 + bb as u32,
+                    ret_slot: rng.range(n_slots) as u32,
+                    flags: if rng.range(2) == 0 {
+                        RET_LITERAL_NIL_ERR
+                    } else {
+                        0
+                    },
+                },
+                _ => Terminator::Return {
+                    site_id: 900 + bb as u32,
+                    ret_slot: NONE_U32,
+                    flags: RET_CONCRETE_LITERAL_NIL,
+                },
+            }
+        } else if rng.range(4) == 0 {
+            let target = rng.range(n_blocks) as u32;
+            preds[target as usize].push(bb as u32);
+            Terminator::Jump { target }
+        } else {
+            let true_bb = rng.range(n_blocks) as u32;
+            let false_bb = rng.range(n_blocks) as u32;
+            preds[true_bb as usize].push(bb as u32);
+            if false_bb != true_bb {
+                preds[false_bb as usize].push(bb as u32);
+            }
+            let cond_kind = match rng.range(4) {
+                0 => COND_IS_NIL,
+                1 => COND_NOT_NIL,
+                2 => COND_GT_ZERO,
+                _ => COND_OPAQUE,
+            };
+            let cond_slot = if cond_kind == COND_OPAQUE {
+                NONE_U32
+            } else {
+                rng.range(n_slots) as u32
+            };
+            Terminator::Cond {
+                true_bb,
+                false_bb,
+                cond_kind,
+                cond_slot,
+            }
+        };
+        terms.push(term);
+    }
+
+    let mut blocks = Vec::with_capacity(n_blocks);
+    let mut site_id = 1u32;
+    for (bb, term) in terms.into_iter().enumerate() {
+        let mut phis = Vec::new();
+        if bb > 0 && preds[bb].len() >= 2 && rng.range(2) == 0 {
+            let dst_slot = rng.range(n_slots) as u32;
+            let incoming = preds[bb]
+                .iter()
+                .map(|&p| (p, rng.range(n_slots) as u32))
+                .collect();
+            phis.push(PhiIR { dst_slot, incoming });
+        }
+
+        let n_ops = 1 + rng.range(4);
+        let mut ops = Vec::with_capacity(n_ops);
+        for _ in 0..n_ops {
+            site_id += 1;
+            let op = match rng.range(10) {
+                0 => OpIR::BindTuple {
+                    site_id,
+                    tuple_id: rng.range(n_tuples) as u32,
+                    err_slot: if rng.range(4) == 0 {
+                        NONE_U32
+                    } else {
+                        rng.range(n_slots) as u32
+                    },
+                    companions: vec![rng.range(n_slots) as u32],
+                },
+                1 => OpIR::BindErr {
+                    site_id,
+                    err_slot: rng.range(n_slots) as u32,
+                },
+                2 => OpIR::AssignSlot {
+                    site_id,
+                    dst_slot: rng.range(n_slots) as u32,
+                    src_slot: if rng.range(2) == 0 {
+                        NONE_U32
+                    } else {
+                        rng.range(n_slots) as u32
+                    },
+                    nil_hint: match rng.range(4) {
+                        0 => ASSIGN_NIL_COPY,
+                        1 => ASSIGN_NIL_NON_NIL,
+                        2 => ASSIGN_NIL_MUST_NIL,
+                        _ => ASSIGN_NIL_MAY_NIL,
+                    },
+                    writable_hint: rng.range(2) as u8,
+                },
+                3 => OpIR::ObserveErr {
+                    site_id,
+                    slot: rng.range(n_slots) as u32,
+                },
+                4 => OpIR::UseCompanion {
+                    site_id,
+                    slot: rng.range(n_slots) as u32,
+                },
+                5 => OpIR::BoxConcreteErr {
+                    site_id,
+                    ptr_slot: rng.range(n_slots) as u32,
+                },
+                6 => OpIR::MarkWritable {
+                    site_id,
+                    res_slot: rng.range(n_slots) as u32,
+                },
+                7 => OpIR::UnhandledClose {
+                    site_id,
+                    res_slot: rng.range(n_slots) as u32,
+                    is_defer: rng.range(2) == 0,
+                },
+                8 => OpIR::ShadowErr {
+                    site_id,
+                    inner_slot: rng.range(n_slots) as u32,
+                    outer_slot: rng.range(n_slots) as u32,
+                },
+                _ => OpIR::UnhandledErr { site_id },
+            };
+            ops.push(op);
+        }
+
+        blocks.push(BlockIR { phis, ops, term });
+    }
+
+    FuncIR {
+        flags: FUNC_RETURNS_ERROR | FUNC_RETURNS_CONCRETE_ERR_PTR,
+        slot_flags,
+        tuples,
+        blocks,
+    }
+}
+
+/// Proves that across 100 randomized cyclic CFGs (with tuple binds, nil/not-nil/gt-zero
+/// branches, back-edges, and multi-predecessor Phis), FIFO, LIFO (reversed), and multiple
+/// shuffled worklist schedules converge to bit-identical fixpoint states and `Finding` lists.
+#[test]
+fn randomized_cyclic_cfgs_are_worklist_order_invariant() {
+    use gosree_errsolve::{solve_function_with_worklist_order, WorklistOrder};
+
+    let mut rng = XorShift64(0x9E37_79B9_7F4A_7C15);
+    let orders = [
+        WorklistOrder::Fifo,
+        WorklistOrder::Lifo,
+        WorklistOrder::Shuffled(1),
+        WorklistOrder::Shuffled(42),
+        WorklistOrder::Shuffled(0xDEAD_BEEF),
+    ];
+
+    for case_idx in 0..100 {
+        let fn_ir = gen_random_cyclic_cfg(&mut rng);
+        let baseline = solve_function_with_worklist_order(0, &fn_ir, &[], WorklistOrder::Fifo)
+            .unwrap_or_else(|e| panic!("case {case_idx} FIFO failed: {e}"));
+
+        for &order in &orders[1..] {
+            let got = solve_function_with_worklist_order(0, &fn_ir, &[], order)
+                .unwrap_or_else(|e| panic!("case {case_idx} {order:?} failed: {e}"));
+            assert_eq!(
+                baseline, got,
+                "case {case_idx}: converged state or findings diverged between Fifo and {order:?}"
+            );
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_formal_lattice {
+    use gosree_errsolve::kani_support;
+
+    /// Proves that the cyclic `COND_IS_NIL` back-edge invalidation CFG converges to the exact
+    /// same unique least fixpoint under ANY arbitrary nondeterministic worklist schedule.
+    #[kani::proof]
+    fn prove_cyclic_err_link_invalidation_schedule_invariant() {
+        let det = kani_support::solve_cyclic_invalidation_nondet(false);
+        let nondet = kani_support::solve_cyclic_invalidation_nondet(true);
+        assert_eq!(det, nondet);
+    }
+
+    /// Proves that a cyclic `COND_NOT_NIL` or `COND_GT_ZERO` CFG converges to the exact same
+    /// unique least fixpoint under ANY arbitrary nondeterministic worklist schedule.
+    #[kani::proof]
+    fn prove_cyclic_not_nil_and_gt_zero_schedule_invariant() {
+        let use_gt_zero: bool = kani::any();
+        let det = kani_support::solve_cyclic_not_nil_or_gt_zero_nondet(use_gt_zero, false);
+        let nondet = kani_support::solve_cyclic_not_nil_or_gt_zero_nondet(use_gt_zero, true);
+        assert_eq!(det, nondet);
+    }
 }
