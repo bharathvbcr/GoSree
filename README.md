@@ -116,17 +116,17 @@ flowchart TD
 
 ### Analyzers
 
-`cmd/gosree` registers five analyzers, in this order ([`cmd/gosree/main.go`](cmd/gosree/main.go)):
+`cmd/gosree` and `gosree-gate` register seven analyzers, in this order (`Analyzers()` in [`internal/pipeline`](internal/pipeline/pipeline.go)):
 
 | Analyzer (`-NAME` flag) | Package | Rules |
 |---|---|---|
 | `safeannot` | [`internal/annot`](internal/annot/annot.go) | Directive parsing; `SAFE007` (malformed directives, near misses, bad `guarded_by` declarations, missing hatch reasons) |
 | `safeunsafe` | [`passes/unsafeban`](passes/unsafeban/unsafeban.go) | `SAFE001` |
-| `safeownership` | [`passes/ownership`](passes/ownership/ownership.go) | `SAFE002`–`SAFE006`, `SAFE007` (a `holds` function that unlocks its mutex), `SAFE008`, `SAFE009`, `CAP003` |
+| `safeownership` | [`passes/ownership`](passes/ownership/ownership.go) | `SAFE002`–`SAFE006`, `SAFE007` (a `holds` function that unlocks its mutex), `SAFE008`, `SAFE009`, `SAFE010`, `CAP003` |
 | `borrow` | [`passes/borrow`](passes/borrow/borrow.go) | `BORROW001`–`BORROW004` |
 | `safeerr` | [`passes/errcheck`](passes/errcheck/errcheck.go) | `ERR001`–`ERR005` |
-
-A sixth analyzer, `safestale` ([`internal/annot/stale`](internal/annot/stale/stale.go)), requires the five above and reports escape hatches that mute nothing (`SAFE007`). The driver does not register it; `cmd/gosree-corpus` runs it to count stale hatches (`unsafe_stale`), and its own tests run it.
+| `syncproto` | [`passes/syncproto`](passes/syncproto/syncproto.go) | `SYNC001`–`SYNC003` |
+| `safestale` | [`internal/annot/stale`](internal/annot/stale/stale.go) | `SAFE007` for escape hatches that mute nothing; it requires the six above, so it runs after every pass that mutes. `cmd/gosree-corpus` also runs it to count stale hatches (`unsafe_stale`) |
 
 ---
 
@@ -200,7 +200,7 @@ go build -toolexec=$(pwd)/build/gosree-gate ./...
 
 - **Salted `GOCACHE` keys (no `-a` required).** `gosree-gate` salts `compile -V=full` with a deterministic fingerprint of `gosree-gate`, `gosree`, and the active policy, so gated builds never reuse ungated `GOCACHE` artifacts while unchanged gated builds remain incremental.
 - **Single-pass `unitchecker` with sidecar `.vetx` fact reuse.** Each compiled package is analysed once using `-importcfg` and cached `.vetx` facts (`$GOSREE_GATE_CACHE` or `$GOCACHE/gosree-vetx`), avoiding transitive re-analysis. Missing sidecar `.vetx` entries fail closed with a rebuild diagnostic.
-- **Finds the checker** at `$GOSREE_BIN`, next to `gosree-gate`, or on `PATH` (invoked in `unitchecker` mode). With none, it runs its built-in `unitchecker` driver with all five analyzers.
+- **Finds the checker** at `$GOSREE_BIN`, next to `gosree-gate`, or on `PATH` (invoked in `unitchecker` mode). With none, it runs its built-in `unitchecker` driver with the same seven analyzers.
 - **Fails closed.** A finding, policy error, missing sidecar `.vetx` entry, or analysis failure makes the compile step exit 3 before any object file is written, and `go build` then exits 1.
 - **Exempts only the real standard library.** `-gcflags=-std`, symlinks into `GOROOT`, and mixed user/cgo files do not exempt your own code.
 - **Configurable third-party policy.** Defaults to strict `enforce` for all non-stdlib packages. Configure per-prefix `enforce`, `facts-only` (`VetxOnly: true`, preserving cross-package `ownership` and `errcheck` facts), or `skip` rules via `$GOSREE_GATE_POLICY` or `.gosree-gate.json`.

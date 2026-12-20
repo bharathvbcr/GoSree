@@ -21,6 +21,7 @@ This document provides a comprehensive reference for all diagnostic codes emitte
 | **[SAFE007](#safe007-malformed-directive)** | `internal/annot` | Malformed, mispositioned, unknown, or unresolvable directive (and, only when the `safestale` analyzer is run, a stale `//gosree:unsafe`) |
 | **[SAFE008](#safe008-self-racing-handler-writes)** | `passes/ownership` | HTTP handler writes shared receiver or captured memory |
 | **[SAFE009](#safe009-guarded-memory-access-violation)** | `passes/ownership` | Guarded memory accessed without holding required mutex |
+| **[SAFE010](#safe010-atomic-discipline-violation)** | `passes/ownership` | Plain read or write of memory that is also written through `sync/atomic` |
 | **[BORROW001](#borrow001-second-class-borrow-storage-violation)** | `passes/borrow` | Second-class borrow stored in struct field or package global |
 | **[BORROW002](#borrow002-conflicting-borrows)** | `passes/borrow` | Conflicting simultaneous mutable or aliased borrows (NLL) |
 | **[BORROW003](#borrow003-owner-mutation-during-active-borrow)** | `passes/borrow` | Owner mutated or moved while active borrow exists |
@@ -426,6 +427,49 @@ func (s *SafeMap) Get(key string) int {
     s.mu.RLock()
     defer s.mu.RUnlock()
     return s.data[key] // OK: s.mu held via RLock
+}
+```
+
+---
+
+## SAFE010: Atomic Discipline Violation
+
+### Semantics
+`checkAtomicDiscipline` (`passes/ownership/atomic.go`) finds every memory location (a package variable, a struct field, or a local cell) that a `sync/atomic` pointer call writes outside initialisation, then reports each plain read or plain write of that location:
+- Accesses that are all `sync/atomic` are synchronised with each other and are not reported (and pure-atomic counters stay clean under `SAFE006` and `SAFE008`).
+- A plain read or write of a location that also has a non-init `sync/atomic` write is a data race and is `SAFE010`; the conflicting atomic call is attached as a related position.
+- Initialisation (`init` functions and writes before the location escapes) is exempt.
+- A `//gosree:guarded_by` location that receives a `sync/atomic` write without its mutex held is reported as `SAFE009` (`... is written atomically via sync/atomic.<Op> here without holding it`), not `SAFE010`.
+- Hatch a reviewed access with `//gosree:unsafe(SAFE010) <reason>`.
+
+### Failing Example
+```go
+package example
+
+import "sync/atomic"
+
+var hits int64
+
+func hit() { atomic.AddInt64(&hits, 1) }
+
+func report() int64 {
+    // SAFE010: package variable hits is read plainly here while also written atomically via sync/atomic.AddInt64 (line 7); use sync/atomic for all accesses
+    return hits
+}
+```
+
+### Passing Remediation
+```go
+package example
+
+import "sync/atomic"
+
+var hits int64
+
+func hit() { atomic.AddInt64(&hits, 1) }
+
+func report() int64 {
+    return atomic.LoadInt64(&hits) // OK: every access goes through sync/atomic
 }
 ```
 
@@ -927,4 +971,4 @@ func GoodWaitGroupAdd() {
 
 ## Suppressing SYNC findings
 
-`syncproto` honors `//gosree:unsafe <reason>` via `annot.Index.Mute`, and `internal/annot/stale` (`safestale`) requires `syncproto.Analyzer` so active suppressions are never reported as stale.
+`syncproto` honors `//gosree:unsafe(SYNC001) <reason>` (or `SYNC002`, `SYNC003`) via `annot.Index.Mute`, which mutes only findings of a listed rule inside the code the hatch covers, and `internal/annot/stale` (`safestale`) requires `syncproto.Analyzer` so active suppressions are never reported as stale.
