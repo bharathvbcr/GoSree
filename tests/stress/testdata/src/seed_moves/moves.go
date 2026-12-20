@@ -179,5 +179,5 @@ func send[T any](ch chan T, v T) { ch <- v } // HIT(SAFE002)
 func genericSend(ch chan *Job) {
 	j := &Job{}
 	send(ch, j)
-	j.ID = 1
+	j.ID = 1 // HIT(SAFE003)
 }

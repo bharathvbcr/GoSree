@@ -974,7 +974,9 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			s.reflectParam[i] = fwdHas(g, n, isReflect)
 			s.releaseParam[i] = s.releaseParam[i] || fwdHas(g, n, isRelease)
 			hasTransfer := regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
-			s.crossesParam[i] = hasTransfer
+			s.crossesParam[i] = regionHas(g, n, func(e event) bool {
+				return e.kind == evTransfer && !e.accountedTo(i) && !isCapContractTransferWhat(e.desc)
+			})
 			if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
 				s.spawnParam[i] = hasTransfer
 			}

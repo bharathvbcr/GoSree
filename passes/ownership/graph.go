@@ -6,8 +6,12 @@ import (
 	"go/token"
 	"go/types"
 	"maps"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"golang.org/x/tools/go/ssa"
 
@@ -1383,7 +1387,7 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 	}
 	var published map[int]bool
 	if len(rc.publishArgs) > 0 {
-		published = make(map[int]bool, len(rc.publishArgs))
+		published = make(map[int]bool, len(rc.publishArgs)+len(rc.transferArgs))
 		for _, spec := range rc.publishArgs {
 			idx := spec.argIdx
 			if idx < 0 || idx >= len(cc.Args) || spec.delegatedToCallers {
@@ -1399,6 +1403,24 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 			}
 			g.transferPublish(ins, payload, idx, spec.what, spec.freezesToImm)
 			g.writtenCaptures(ins, payload, "captured by a closure "+spec.what+", which may write it")
+		}
+	}
+	if len(rc.transferArgs) > 0 {
+		if published == nil {
+			published = make(map[int]bool, len(rc.transferArgs))
+		}
+		for _, spec := range rc.transferArgs {
+			idx := spec.argIdx
+			if idx < 0 || idx >= len(cc.Args) || spec.delegatedToCallers || published[idx] {
+				continue
+			}
+			published[idx] = true
+			a := cc.Args[idx]
+			if a == nil {
+				continue
+			}
+			g.transferWithOp(ins, a, token.NoPos, idx, spec.what)
+			g.writtenCaptures(ins, a, "captured by a closure "+spec.what+", which may write it")
 		}
 	}
 	return published, rc, true
@@ -1495,6 +1517,15 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 					}
 				}
 			}
+			isCrosses := false
+			crossesName := cc.Method.Name()
+			for k, s := range sums {
+				if s.crosses(i+1) && !isStdlibFunc(targets[k]) {
+					isCrosses = true
+					crossesName = calleeName(targets[k])
+					break
+				}
+			}
 			switch {
 			case published[i]:
 				if rc.alsoEscapes(i) {
@@ -1510,6 +1541,9 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				}
 				g.transferWithOp(ins, a, token.NoPos, i, what)
 				g.writtenCaptures(ins, a, "captured by a callback started by "+spawnName+", which may write it")
+			case isCrosses:
+				g.transferWithOp(ins, a, token.NoPos, i, "passed to "+crossesName+", which passes it to a goroutine")
+				g.writtenCaptures(ins, a, "captured by a closure passed to "+crossesName+", which may write it")
 			default:
 				argLeaks := !complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.leaks(i + 1) })
 				if argLeaks {
@@ -1651,6 +1685,9 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			}
 			g.transferWithOp(ins, a, token.NoPos, i, what)
 			g.writtenCaptures(ins, a, "captured by a callback started by "+name+", which may write it")
+		case spawned < 0 && sum.crosses(i) && !isStdlibFunc(fn) && !(i == 0 && cc.Signature().Recv() != nil && slices.Contains(sum.spawnParam, true)):
+			g.transferWithOp(ins, a, token.NoPos, i, "passed to "+name+", which passes it to a goroutine")
+			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
 		case sum.leaks(i):
 			e := ev(evEscape, ins, "passed to "+name+", which may retain or share it"+note)
 			if !sum.leaksBesidesContract(i) {
@@ -1841,6 +1878,11 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 			}
 			g.transferWithOp(ins, a, token.NoPos, i, what)
 			g.writtenCaptures(ins, a, "captured by a callback started by "+name+", which may write it")
+		} else if name, ok := which(func(s *summary) bool {
+			return s.crosses(i) && !(i == 0 && cc.Signature().Recv() != nil && slices.Contains(s.spawnParam, true))
+		}); ok && !allTargetsStdlib(targets) {
+			g.transferWithOp(ins, a, token.NoPos, i, "passed to "+name+", which passes it to a goroutine")
+			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
 		} else if name, ok := which(func(s *summary) bool { return s.leaks(i) }); ok {
 			g.add(an, g.forwardedEscape(ins, cc, i, a, "passed to "+name+", which may retain or share it"))
 		}
@@ -2465,6 +2507,9 @@ func (g *graph) callOfGlobalFact(ins ssa.Instruction, cc *ssa.CallCommon, result
 			}
 			g.transferWithOp(ins, a, token.NoPos, i, what)
 			g.writtenCaptures(ins, a, "captured by a callback started by "+name+", which may write it")
+		case sum.crosses(i) && !(gv.Pkg != nil && gv.Pkg.Pkg != nil && isStdlibPkgPath(gv.Pkg.Pkg.Path())):
+			g.transferWithOp(ins, a, token.NoPos, i, "passed to "+name+", which passes it to a goroutine")
+			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
 		case sum.leaks(i):
 			g.add(an, g.forwardedEscape(ins, cc, i, a, "passed to "+name+", which may retain or share it"))
 		}
@@ -2483,4 +2528,56 @@ func (g *graph) callOfGlobalFact(ins ssa.Instruction, cc *ssa.CallCommon, result
 			g.add(g.val(result), ev(evForeign, ins, "result of "+name))
 		}
 	}
+}
+
+var stdlibPkgCache sync.Map
+
+// isStdlibPkgPath reports whether pkgPath resolves to a package under GOROOT/src.
+func isStdlibPkgPath(pkgPath string) bool {
+	if pkgPath == "" {
+		return false
+	}
+	if v, ok := stdlibPkgCache.Load(pkgPath); ok {
+		return v.(bool)
+	}
+	root := runtime.GOROOT()
+	isStd := false
+	if root != "" {
+		if info, err := os.Stat(filepath.Join(root, "src", filepath.FromSlash(pkgPath))); err == nil && info.IsDir() {
+			isStd = true
+		}
+	}
+	stdlibPkgCache.Store(pkgPath, isStd)
+	return isStd
+}
+
+func isStdlibFunc(fn *ssa.Function) bool {
+	if fn == nil {
+		return false
+	}
+	if m := methodBehind(fn); m != nil {
+		fn = m
+	}
+	if orig := fn.Origin(); orig != nil {
+		fn = orig
+	}
+	if fn.Pkg != nil && fn.Pkg.Pkg != nil {
+		return isStdlibPkgPath(fn.Pkg.Pkg.Path())
+	}
+	if obj, ok := fn.Object().(*types.Func); ok && obj.Pkg() != nil {
+		return isStdlibPkgPath(obj.Pkg().Path())
+	}
+	return false
+}
+
+func allTargetsStdlib(targets []calledFunc) bool {
+	if len(targets) == 0 {
+		return false
+	}
+	for _, t := range targets {
+		if !isStdlibFunc(t.fn) {
+			return false
+		}
+	}
+	return true
 }
