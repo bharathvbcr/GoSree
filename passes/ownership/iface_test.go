@@ -9,7 +9,7 @@ import (
 )
 
 // TestIfaceEffectConformanceAndCalls tests //gosree:readonly and //gosree:noescape across
-// package boundaries: exported IfaceEffectFact lookup in graph.call, SAFE010 conformance checking
+// package boundaries: exported IfaceEffectFact lookup in graph.call, SAFE011 conformance checking
 // on concrete implementations (including Link-based escapes), pessimistic fallback for unannotated
 // interfaces, and curated stdlib summary registry lookups.
 func TestIfaceEffectConformanceAndCalls(t *testing.T) {

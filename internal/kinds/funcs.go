@@ -1804,6 +1804,16 @@ var funcOverrides = []FuncOverride{
 		Why:    "documented safe to call concurrently with other writes; does not mutate or retain data",
 		Tier:   TierThirdParty,
 	},
+
+	// --- os/exec ---
+	{
+		Name:   "os/exec.Command",
+		Leaks:  []bool{false, false},
+		Writes: []bool{false, false},
+		Fresh:  true,
+		Why:    "allocates and returns a fresh *exec.Cmd; its arguments are strings",
+		Tier:   TierStdlib,
+	},
 }
 
 // ThirdPartyFuncOverrides returns the subset of funcOverrides belonging to curated third-party

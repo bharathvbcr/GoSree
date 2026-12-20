@@ -62,7 +62,7 @@ type ifaceCheckKey struct {
 // checkIfaceConformance verifies that every concrete type in this package (or converted to an
 // annotated interface in this package) that implements an annotated interface satisfies every
 // //gosree:noescape and //gosree:readonly bound declared on its methods. Violations are reported
-// as SAFE010.
+// as SAFE011.
 func (st *state) checkIfaceConformance(fns []*ssa.Function) {
 	allEffs := st.ix.AllIfaceEffects()
 	if len(allEffs) == 0 {

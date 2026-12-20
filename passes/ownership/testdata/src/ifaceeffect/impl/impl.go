@@ -28,15 +28,15 @@ func (g *goodLogger) Request(req *contract.Entry, resp *contract.Entry) { // wan
 // badGlobalLogger retains e in a package variable, violating //gosree:noescape.
 type badGlobalLogger struct{}
 
-func (b *badGlobalLogger) Info(e *contract.Entry) { // want Info:"ownership summary" "SAFE010: .*violates //gosree:noescape"
+func (b *badGlobalLogger) Info(e *contract.Entry) { // want Info:"ownership summary" "SAFE011: .*violates //gosree:noescape"
 	globalEntry = e
 }
 
-func (b *badGlobalLogger) Emit(e *contract.Entry) { // want Emit:"ownership summary" "SAFE010: .*violates //gosree:noescape"
+func (b *badGlobalLogger) Emit(e *contract.Entry) { // want Emit:"ownership summary" "SAFE011: .*violates //gosree:noescape"
 	globalEntry = e
 }
 
-func (b *badGlobalLogger) Request(req *contract.Entry, resp *contract.Entry) { // want Request:"ownership summary" "SAFE010: .*violates //gosree:noescape"
+func (b *badGlobalLogger) Request(req *contract.Entry, resp *contract.Entry) { // want Request:"ownership summary" "SAFE011: .*violates //gosree:noescape"
 	globalEntry = req
 }
 
@@ -46,22 +46,22 @@ type badLinkLogger struct {
 	saved *contract.Entry
 }
 
-func (b *badLinkLogger) Info(e *contract.Entry) { // want Info:"ownership summary" "SAFE010: .*noescape.*receiver" "SAFE010: .*noescape.*parameter \"e\"" "SAFE010: .*readonly.*receiver"
+func (b *badLinkLogger) Info(e *contract.Entry) { // want Info:"ownership summary" "SAFE011: .*noescape.*receiver" "SAFE011: .*noescape.*parameter \"e\"" "SAFE011: .*readonly.*receiver"
 	b.saved = e
 }
 
-func (b *badLinkLogger) Emit(e *contract.Entry) { // want Emit:"ownership summary" "SAFE010: .*noescape.*receiver" "SAFE010: .*noescape.*parameter \"e\""
+func (b *badLinkLogger) Emit(e *contract.Entry) { // want Emit:"ownership summary" "SAFE011: .*noescape.*receiver" "SAFE011: .*noescape.*parameter \"e\""
 	b.saved = e
 }
 
-func (b *badLinkLogger) Request(req *contract.Entry, resp *contract.Entry) { // want Request:"ownership summary" "SAFE010: .*noescape.*parameter \"req\""
+func (b *badLinkLogger) Request(req *contract.Entry, resp *contract.Entry) { // want Request:"ownership summary" "SAFE011: .*noescape.*parameter \"req\""
 	b.saved = req
 }
 
 // badWriteLogger mutates e, violating //gosree:readonly.
 type badWriteLogger struct{}
 
-func (b *badWriteLogger) Info(e *contract.Entry) { // want Info:"ownership summary" "SAFE010: .*violates //gosree:readonly"
+func (b *badWriteLogger) Info(e *contract.Entry) { // want Info:"ownership summary" "SAFE011: .*violates //gosree:readonly"
 	e.Count++
 }
 
@@ -69,7 +69,7 @@ func (b *badWriteLogger) Emit(e *contract.Entry) { // want Emit:"ownership summa
 	e.Count++
 }
 
-func (b *badWriteLogger) Request(req *contract.Entry, resp *contract.Entry) { // want Request:"ownership summary" "SAFE010: .*violates //gosree:readonly"
+func (b *badWriteLogger) Request(req *contract.Entry, resp *contract.Entry) { // want Request:"ownership summary" "SAFE011: .*violates //gosree:readonly"
 	req.Count++
 	resp.Count++
 }
@@ -77,7 +77,7 @@ func (b *badWriteLogger) Request(req *contract.Entry, resp *contract.Entry) { //
 // badReturner returns e (linking param 1 to result 0), violating //gosree:noescape.
 type badReturner struct{}
 
-func (b *badReturner) Inspect(e *contract.Entry) *contract.Entry { // want Inspect:"ownership summary" "SAFE010: .*violates //gosree:noescape"
+func (b *badReturner) Inspect(e *contract.Entry) *contract.Entry { // want Inspect:"ownership summary" "SAFE011: .*violates //gosree:noescape"
 	return e
 }
 
