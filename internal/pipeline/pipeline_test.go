@@ -4,10 +4,12 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/annot/stale"
 	"github.com/bharathvbcr/gosree/internal/pipeline"
 	"github.com/bharathvbcr/gosree/passes/borrow"
 	"github.com/bharathvbcr/gosree/passes/errcheck"
 	"github.com/bharathvbcr/gosree/passes/ownership"
+	"github.com/bharathvbcr/gosree/passes/syncproto"
 	"github.com/bharathvbcr/gosree/passes/unsafeban"
 	gussetanalyzers "github.com/bharathvbcr/gusset/tools/gussetvet/analyzers"
 )
@@ -34,6 +36,8 @@ func TestAnalyzersOrderAndIsolation(t *testing.T) {
 		ownership.Analyzer.Name,
 		borrow.Analyzer.Name,
 		errcheck.Analyzer.Name,
+		syncproto.Analyzer.Name,
+		stale.Analyzer.Name,
 	}
 	for _, a := range gussetanalyzers.GateAnalyzers() {
 		want = append(want, a.Name)
