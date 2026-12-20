@@ -88,15 +88,15 @@ func TestFuncFactV2DecodeRejectsCorruptPayloads(t *testing.T) {
 	svar := func(v int64) []byte { return binary.AppendVarint(nil, v) }
 
 	cases := map[string][]byte{
-		"truncated after v2 flag":        v2Head,
-		"huge freshProv count":           cat(v2Head, uvar(0), uvar(1<<20)),
-		"truncated freshProv kind":       cat(v2Head, uvar(0), uvar(1), []byte{1, 0}),
-		"huge capEdges count":            cat(v2Head, uvar(0), uvar(0), uvar(1<<20)),
-		"huge capEdge string len":        cat(v2Head, uvar(0), uvar(0), uvar(1), []byte{0}, svar(0), svar(0), uvar(1<<30), svar(0), svar(0), uvar(0)),
-		"huge spawnEffects count":        cat(v2Head, uvar(0), uvar(0), uvar(0), uvar(1<<20)),
-		"truncated spawnEffect":          cat(v2Head, uvar(0), uvar(0), uvar(0), uvar(1), []byte{1, 0, 0, 0}),
-		"huge waitEffects count":         cat(v2Head, uvar(0), uvar(0), uvar(0), uvar(0), uvar(1<<20)),
-		"truncated waitEffect string":    cat(v2Head, uvar(0), uvar(0), uvar(0), uvar(0), uvar(1), svar(0), uvar(10), []byte("abc")),
+		"truncated after v2 flag":     v2Head,
+		"huge freshProv count":        cat(v2Head, uvar(0), uvar(1<<20)),
+		"truncated freshProv kind":    cat(v2Head, uvar(0), uvar(1), []byte{1, 0}),
+		"huge capEdges count":         cat(v2Head, uvar(0), uvar(0), uvar(1<<20)),
+		"huge capEdge string len":     cat(v2Head, uvar(0), uvar(0), uvar(1), []byte{0}, svar(0), svar(0), uvar(1<<30), svar(0), svar(0), uvar(0)),
+		"huge spawnEffects count":     cat(v2Head, uvar(0), uvar(0), uvar(0), uvar(1<<20)),
+		"truncated spawnEffect":       cat(v2Head, uvar(0), uvar(0), uvar(0), uvar(1), []byte{1, 0, 0, 0}),
+		"huge waitEffects count":      cat(v2Head, uvar(0), uvar(0), uvar(0), uvar(0), uvar(1<<20)),
+		"truncated waitEffect string": cat(v2Head, uvar(0), uvar(0), uvar(0), uvar(0), uvar(1), svar(0), uvar(10), []byte("abc")),
 	}
 	for name, payload := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -387,18 +387,16 @@ func TestSummaryScalingLinearPerSCC(t *testing.T) {
 			TypesInfo: info,
 		}
 		st := &state{
-			pass:         pass,
-			ix:           &annot.Index{},
-			ssa:          &buildssa.SSA{Pkg: ssaPkg, SrcFuncs: fns},
-			sums:         map[*ssa.Function]*summary{},
-			sumReaders:   map[*ssa.Function]map[*ssa.Function]bool{},
-			sumReaderIdx: map[*ssa.Function][]int{},
-			fnIdx:        map[*ssa.Function]int{},
-			stats:        &Stats{},
-			reports:      map[reportKey]bool{},
-			suppressed:   map[reportKey]bool{},
-			graphs:       map[*ssa.Function]*graph{},
-			joinCache:    map[ssa.Instruction]map[ssa.Instruction]bool{},
+			pass:       pass,
+			ix:         &annot.Index{},
+			ssa:        &buildssa.SSA{Pkg: ssaPkg, SrcFuncs: fns},
+			sums:       map[*ssa.Function]*summary{},
+			sumReaders: map[*ssa.Function]*readerList{},
+			stats:      &Stats{},
+			reports:    map[reportKey]bool{},
+			suppressed: map[reportKey]bool{},
+			graphs:     map[*ssa.Function]*graph{},
+			joinCache:  map[ssa.Instruction]map[ssa.Instruction]bool{},
 		}
 		st.cls = st.newClassifier()
 		start := time.Now()

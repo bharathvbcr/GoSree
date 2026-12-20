@@ -27,7 +27,7 @@ func captureDirect(b *int) {
 //gosree:mub b
 func captureViaTuple(b *int) {
 	t := Tuple{p: b}
-	go func() { *t.p = 1 }() // HIT(SAFE002) MISS(CAP003): t.p is b; the goroutine writes through it while the caller may still use b
+	go func() { *t.p = 1 }() // HIT(CAP003): t.p is b; the goroutine writes through it while the caller may still use b
 }
 
 // 3. the tuple passed as a go-statement argument.
@@ -44,7 +44,7 @@ func tupleAsGoArg(b *int) {
 func methodValueOfTuple(b *int) {
 	t := Tuple{p: b}
 	f := t.bump
-	go f() // HIT(SAFE002) MISS(CAP003): f's receiver is t, which holds b
+	go f() // HIT(CAP003): f's receiver is t, which holds b
 }
 
 // 5. a closure capturing a closure that captures the borrow.

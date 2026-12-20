@@ -21,7 +21,7 @@ func main() {
 		runtime.GC()
 		time.Sleep(20 * time.Millisecond)
 	}
-	j.ID = 1 // MISS(SAFE003): the cleanup goroutine wrote j, with nothing ordering it before this write
+	j.ID = 1 // HIT(SAFE003): the cleanup goroutine wrote j, with nothing ordering it before this write
 }
 
 func attach(j *Job) {

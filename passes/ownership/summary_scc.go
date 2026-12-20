@@ -24,8 +24,8 @@ const (
 	// maxSCCRounds caps fixpoint iterations within a cyclic SCC; if exceeded, members widen to
 	// pessimistic summaries.
 	maxSCCRounds = 16
-	// flagExtV2 in FuncFact's flags byte indicates the v2 extended payload follows Acquires.
-	flagExtV2 byte = 1 << 2
+	// flagExtV2 in FuncFact's flags byte indicates the v2 extended payload follows Acquires (and hasV2).
+	flagExtV2 byte = 1 << 4
 )
 
 // CapEdgeKind classifies a directional capability flow edge between two summary endpoints.
@@ -627,7 +627,7 @@ func extractCapEdgesAndFreshProv(fn *ssa.Function, g *graph, s *summary, st *sta
 			hasOther := false
 			for c := range g.region(n) {
 				for _, e := range c.events {
-					if e.kind == evReturn || e.kind == evWrite {
+					if e.kind == evReturn || e.kind == evWrite || e.kind == evRead || e.kind == evReflectStruct || e.kind == evRelease {
 						continue
 					}
 					if e.global != nil {
@@ -927,7 +927,7 @@ func extractSpawnAndWaitEffects(fn *ssa.Function, g *graph, s *summary, st *stat
 				if callee == nil || callee == fn {
 					continue
 				}
-				sp, ok := st.spawnOf(ins)
+				sp, ok := st.spawnOf(fn, ins)
 				if !ok || sp.arg < 0 || sp.arg >= len(ins.Call.Args) {
 					continue
 				}
@@ -952,7 +952,7 @@ func extractSpawnAndWaitEffects(fn *ssa.Function, g *graph, s *summary, st *stat
 						spawnEffects = append(spawnEffects, SpawnEffect{
 							CallbackParam: pIdx,
 							Repeated:      rep,
-							Handler:       sp.handler,
+							Handler:       sp.handlerMethod != "",
 							SyncParam:     syncP,
 							SyncFieldPath: syncPath,
 							WaitMethod:    waitM,
@@ -973,7 +973,7 @@ func extractSpawnAndWaitEffects(fn *ssa.Function, g *graph, s *summary, st *stat
 							spawnEffects = append(spawnEffects, SpawnEffect{
 								CallbackParam: cbIdx,
 								Repeated:      rep,
-								Handler:       sp.handler,
+								Handler:       sp.handlerMethod != "",
 								SyncParam:     syncP,
 								SyncFieldPath: syncPath,
 								WaitMethod:    waitM,
