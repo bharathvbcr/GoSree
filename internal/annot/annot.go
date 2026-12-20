@@ -3,7 +3,7 @@
 // Directives are ordinary Go line comments with no space after the slashes, so gofmt, gopls and the
 // compiler leave them alone:
 //
-//	//gosree:unsafe <reason>   exempts the statement or declaration it is attached to from every gosree rule
+//	//gosree:unsafe(RULE,...) <reason> exempts the statement or declaration it is attached to from the listed gosree rule(s)
 //	//gosree:iso p, q          on a func: parameters p and q are owned; passing an argument to them moves it
 //	//gosree:imm               on a type: values of the type are deeply immutable
 //	//gosree:guarded_by mu     on a struct field, package variable or local: every access must hold mu, a
@@ -78,12 +78,15 @@ type span struct{ start, end token.Pos }
 type Index struct {
 	// hatches are the //gosree:unsafe scopes, in source order.
 	hatches []*hatch
-	// used marks the //gosree:unsafe scopes that muted at least one finding. Every pass that requires
-	// this analyzer shares the Index and may run concurrently, so mu guards it.
+	// used marks the //gosree:unsafe scopes and specific normalized rule codes that muted at least
+	// one finding. Every pass that requires this analyzer shares the Index and may run concurrently,
+	// so mu guards it.
 	mu   sync.Mutex
-	used map[int]bool
+	used map[int]map[string]bool
 	// IsoVars holds the parameters named by //gosree:iso.
 	IsoVars map[*types.Var]bool
+	// ImmVars holds parameters and variables typed with cap.Imm[T] (or aliases thereof).
+	ImmVars map[*types.Var]bool
 	// ImmTypes holds the types annotated //gosree:imm. They are candidates: the ownership pass decides
 	// whether each one actually satisfies the imm rules.
 	ImmTypes map[*types.TypeName]token.Pos
@@ -92,6 +95,8 @@ type Index struct {
 	Guarded map[*types.Var]*types.Var
 	// Holds maps a function annotated //gosree:holds to the mutexes its callers must hold.
 	Holds map[*types.Func][]*types.Var
+	// IfaceHolds maps an interface method annotated //gosree:holds to the mutex names its callers must hold.
+	IfaceHolds map[*types.Func][]string
 	// MubVars holds parameters and local variables marked as mutable borrows.
 	MubVars map[*types.Var]bool
 	// RobVars holds parameters and local variables marked as read-only borrows.
@@ -104,6 +109,9 @@ type Index struct {
 func (ix *Index) HoldsDirectives() int {
 	n := 0
 	for _, mus := range ix.Holds {
+		n += len(mus)
+	}
+	for _, mus := range ix.IfaceHolds {
 		n += len(mus)
 	}
 	return n
@@ -124,6 +132,11 @@ func (ix *Index) IsIso(v *types.Var) bool {
 	return v != nil && ix.IsoVars != nil && (ix.IsoVars[v] || ix.IsoVars[v.Origin()])
 }
 
+// IsImmVar reports whether v is marked as a deeply immutable pointer variable (cap.Imm[T]).
+func (ix *Index) IsImmVar(v *types.Var) bool {
+	return v != nil && ix.ImmVars != nil && (ix.ImmVars[v] || ix.ImmVars[v.Origin()])
+}
+
 // BorrowAt returns the BorrowKind at pos, or BorrowNone if none.
 func (ix *Index) BorrowAt(pos token.Pos) BorrowKind {
 	if ix.Borrows == nil {
@@ -132,66 +145,88 @@ func (ix *Index) BorrowAt(pos token.Pos) BorrowKind {
 	return ix.Borrows[pos]
 }
 
-// Suppressed reports whether pos lies inside a //gosree:unsafe scope. It only asks;
-// a pass that mutes a finding because of the scope calls Mute, so the scope is not counted as stale.
-func (ix *Index) Suppressed(pos token.Pos) bool { return ix.scope(pos) >= 0 }
+// Suppressed reports whether pos lies inside a //gosree:unsafe scope that explicitly lists rule.
+// It only asks; a pass that mutes a finding because of the scope calls Mute, so the scope and rule
+// are not counted as stale.
+func (ix *Index) Suppressed(pos token.Pos, rule string) bool { return ix.scope(pos, rule) >= 0 }
 
-// scope returns the innermost //gosree:unsafe scope covering pos, or -1.
-func (ix *Index) scope(pos token.Pos) int {
+// scope returns the innermost //gosree:unsafe scope covering pos for normalized rule, or -1.
+func (ix *Index) scope(pos token.Pos, rule string) int {
+	norm := normalizeRule(rule)
+	if norm == "" {
+		return -1
+	}
 	best := -1
 	for i, h := range ix.hatches {
-		if h.covers(pos) && (best < 0 || h.size() < ix.hatches[best].size()) {
+		if h.covers(pos, norm) && (best < 0 || h.size() < ix.hatches[best].size()) {
 			best = i
 		}
 	}
 	return best
 }
 
-// Mute reports whether pos lies inside a //gosree:unsafe scope and, if it does, records that the
-// innermost such scope muted a finding.
-func (ix *Index) Mute(pos token.Pos) bool {
-	i := ix.scope(pos)
+// Mute reports whether pos lies inside a //gosree:unsafe scope that explicitly lists rule and, if
+// it does, records that the innermost such scope muted a finding for that rule.
+func (ix *Index) Mute(pos token.Pos, rule string) bool {
+	norm := normalizeRule(rule)
+	if norm == "" {
+		return false
+	}
+	i := ix.scope(pos, norm)
 	if i < 0 {
 		return false
 	}
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	if ix.used == nil {
-		ix.used = map[int]bool{}
+		ix.used = map[int]map[string]bool{}
 	}
-	ix.used[i] = true
+	if ix.used[i] == nil {
+		ix.used[i] = map[string]bool{}
+	}
+	ix.used[i][norm] = true
 	return true
 }
 
-// StaleScopes counts the //gosree:unsafe scopes that have muted nothing so far. Read it after every pass
-// over the package has run: a scope one pass leaves unused may mute another pass's finding.
+// StaleScopes counts the stale //gosree:unsafe entries (unused hatches and unused rule tags) so far.
+// Read it after every pass over the package has run: a scope one pass leaves unused may mute another
+// pass's finding.
 func (ix *Index) StaleScopes() int {
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	return len(ix.hatches) - len(ix.used)
+	return len(ix.StaleHatches())
 }
 
-// StaleHatches returns, in source order, the //gosree:unsafe directives that have muted nothing so far.
-// Like StaleScopes, it is the final answer only once every pass that can mute has run on the package.
+// StaleHatches returns, in source order, the //gosree:unsafe directives (or specific unused rule
+// entries within multi-rule directives) that have muted nothing so far. Like StaleScopes, it is the
+// final answer only once every pass that can mute has run on the package.
 func (ix *Index) StaleHatches() []Hatch {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	var stale []Hatch
 	for i, h := range ix.hatches {
-		if !ix.used[i] {
-			stale = append(stale, Hatch{h.at, h.atEnd})
+		usedRules := ix.used[i]
+		if len(usedRules) == 0 {
+			stale = append(stale, Hatch{Pos: h.at, End: h.atEnd})
+			continue
+		}
+		for _, r := range h.rules {
+			if !usedRules[r] {
+				stale = append(stale, Hatch{Pos: h.at, End: h.atEnd, Rule: r})
+			}
 		}
 	}
 	return stale
 }
 
-// ReportStale reports each stale //gosree:unsafe directive as SAFE007, at the directive. Call it from
-// an analyzer that requires every analyzer that mutes findings through this Index, so that it runs
-// after all of them.
+// ReportStale reports each stale //gosree:unsafe directive (or unused rule entry inside one) as
+// SAFE007, at the directive. Call it from an analyzer that requires every analyzer that mutes
+// findings through this Index, so that it runs after all of them.
 func (ix *Index) ReportStale(pass *analysis.Pass) {
 	for _, h := range ix.StaleHatches() {
-		pass.Report(analysis.Diagnostic{Pos: h.Pos, End: h.End, Category: CategoryMalformed,
-			Message: CategoryMalformed + ": stale escape hatch: this //gosree:unsafe mutes no finding of any rule; remove it"})
+		msg := CategoryMalformed + ": stale escape hatch: this //gosree:unsafe mutes no finding of any rule; remove it"
+		if h.Rule != "" {
+			msg = CategoryMalformed + ": stale escape hatch rule " + h.Rule + ": this rule entry in //gosree:unsafe mutes no finding; remove " + h.Rule
+		}
+		pass.Report(analysis.Diagnostic{Pos: h.Pos, End: h.End, Category: CategoryMalformed, Message: msg})
 	}
 }
 
@@ -208,13 +243,15 @@ var Analyzer = &analysis.Analyzer{
 
 func run(pass *analysis.Pass) (any, error) {
 	ix := &Index{
-		IsoVars:  map[*types.Var]bool{},
-		ImmTypes: map[*types.TypeName]token.Pos{},
-		Guarded:  map[*types.Var]*types.Var{},
-		Holds:    map[*types.Func][]*types.Var{},
-		MubVars:  map[*types.Var]bool{},
-		RobVars:  map[*types.Var]bool{},
-		Borrows:  map[token.Pos]BorrowKind{},
+		IsoVars:    map[*types.Var]bool{},
+		ImmVars:    map[*types.Var]bool{},
+		ImmTypes:   map[*types.TypeName]token.Pos{},
+		Guarded:    map[*types.Var]*types.Var{},
+		Holds:      map[*types.Func][]*types.Var{},
+		IfaceHolds: map[*types.Func][]string{},
+		MubVars:    map[*types.Var]bool{},
+		RobVars:    map[*types.Var]bool{},
+		Borrows:    map[token.Pos]BorrowKind{},
 	}
 	a := &applier{
 		pass:   pass,
@@ -228,7 +265,7 @@ func run(pass *analysis.Pass) (any, error) {
 		var dirs []*ast.Comment
 		for _, cg := range file.Comments {
 			for _, c := range cg.List {
-				if _, _, _, ok := parseDirective(c.Text); ok {
+				if _, _, _, _, ok := parseDirective(c.Text); ok {
 					dirs = append(dirs, c)
 				} else if written, meant, near := nearMiss(c.Text); near {
 					// A comment a reader takes for a directive but gosree does not is reported, never
@@ -242,11 +279,11 @@ func run(pass *analysis.Pass) (any, error) {
 			scanCapMarkers(pass, ix, file)
 			continue
 		}
-		starts, ends, structOf := lineStarts(pass.Fset, file)
+		starts, ends, structOf, ifaceOf := lineStarts(pass.Fset, file)
 		inField := fieldListsOf(file, dirs)
 		for _, cg := range file.Comments {
 			for _, c := range cg.List {
-				lead, verb, args, ok := parseDirective(c.Text)
+				lead, verb, args, hasRuleParen, ok := parseDirective(c.Text)
 				if !ok {
 					continue
 				}
@@ -256,7 +293,7 @@ func run(pass *analysis.Pass) (any, error) {
 					continue
 				}
 				target, inline := attach(pass.Fset, cg, c, starts, ends)
-				a.apply(cg, lead, verb, args, target, inline, structOf)
+				a.apply(cg, lead, verb, args, hasRuleParen, target, inline, structOf, ifaceOf)
 			}
 		}
 		scanCapMarkers(pass, ix, file)
@@ -275,7 +312,7 @@ func quoted(s string) string {
 	return s
 }
 
-func parseDirective(raw string) (lead, verb, args string, ok bool) {
+func parseDirective(raw string) (lead, verb, args string, hasRuleParen, ok bool) {
 	text := strings.TrimSpace(raw)
 	var body string
 	switch {
@@ -284,7 +321,7 @@ func parseDirective(raw string) (lead, verb, args string, ok bool) {
 	case strings.HasPrefix(text, "/*gosree:"):
 		body = strings.TrimSuffix(text[len("/*gosree:"):], "*/")
 	default:
-		return "", "", "", false
+		return "", "", "", false, false
 	}
 	lead = Prefix
 
@@ -293,13 +330,16 @@ func parseDirective(raw string) (lead, verb, args string, ok bool) {
 		body = body[:i]
 	}
 	body = strings.TrimSpace(body)
+	if strings.HasPrefix(body, "unsafe(") {
+		return lead, "unsafe", body[len("unsafe"):], true, true
+	}
 	// The verb ends at any white space: a tab between verb and arguments is a separator.
 	if i := strings.IndexFunc(body, unicode.IsSpace); i >= 0 {
 		verb, args = body[:i], strings.TrimSpace(body[i:])
 	} else {
 		verb = body
 	}
-	return lead, verb, args, true
+	return lead, verb, args, false, true
 }
 
 // visibleReason reports whether a hatch's reason has at least one letter or digit: a reason made of
@@ -315,20 +355,28 @@ func visibleReason(s string) bool {
 
 // apply applies one directive outside a field list. A directive that is reported as malformed has no
 // effect at all: every check below runs before the Index changes.
-func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target ast.Node, inline bool, structOf map[*ast.Field]*ast.StructType) {
+func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, hasRuleParen bool, target ast.Node, inline bool, structOf map[*ast.Field]*ast.StructType, ifaceOf map[*ast.Field]*ast.InterfaceType) {
 	pass, ix := a.pass, a.ix
 	switch verb {
 	case "unsafe":
-		a.applyHatch(cg, lead, verb, args, target, inline)
+		a.applyHatch(cg, lead, verb, args, hasRuleParen, target, inline)
 	case "iso":
-		fd, ok := target.(*ast.FuncDecl)
-		if !ok {
-			a.malformed("%s%s must be in a function's doc comment", lead, verb)
+		if fd, ok := target.(*ast.FuncDecl); ok {
+			if vars, ok := a.paramVars(lead, verb, args, fd); ok {
+				a.applyParamCaps(lead, verb, vars)
+			}
 			return
 		}
-		if vars, ok := a.paramVars(lead, verb, args, fd); ok {
-			a.applyParamCaps(lead, verb, vars)
+		if f, ok := target.(*ast.Field); ok && ifaceOf[f] != nil {
+			if ft, ok := f.Type.(*ast.FuncType); ok && len(f.Names) == 1 {
+				if vars, ok := a.paramVarsInList(lead, verb, args, f.Names[0].Name, nil, ft.Params); ok {
+					a.applyParamCaps(lead, verb, vars)
+				}
+				return
+			}
 		}
+		a.malformed("%s%s must be in a function's doc comment", lead, verb)
+		return
 	case "imm":
 		ts := typeSpec(target)
 		if ts == nil {
@@ -351,7 +399,7 @@ func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target as
 	case "guarded_by":
 		applyGuardedBy(pass, ix, target, args, structOf, a.malformed)
 	case "holds":
-		applyHolds(pass, ix, target, args, a.malformed)
+		applyHolds(pass, ix, target, args, ifaceOf, a.malformed)
 	case "mub", "mut":
 		a.applyBorrow(lead, verb, args, target, BorrowMut)
 	case "rob", "ref":
@@ -361,21 +409,63 @@ func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, target as
 	}
 }
 
-// applyHatch installs a //gosree:unsafe scope.
-func (a *applier) applyHatch(cg *ast.CommentGroup, lead, verb, args string, target ast.Node, inline bool) {
+// applyHatch installs a rule-scoped //gosree:unsafe(RULE1,RULE2) <reason> scope.
+func (a *applier) applyHatch(cg *ast.CommentGroup, lead, verb, args string, hasRuleParen bool, target ast.Node, inline bool) {
 	if target == nil {
 		a.malformed("%s%s is not attached to a statement or declaration", lead, verb)
 		return
 	}
-	if args == "" {
+	if !hasRuleParen {
+		a.malformed("%s%s requires explicit rule tag(s), e.g. //gosree:unsafe(SAFE001) <reason>", lead, verb)
+		return
+	}
+	closeIdx := strings.IndexByte(args, ')')
+	if closeIdx < 0 {
+		a.malformed("%s%s has unclosed rule list: write //gosree:unsafe(RULE) <reason>", lead, verb)
+		return
+	}
+	rawRules := args[1:closeIdx]
+	rest := args[closeIdx+1:]
+	if rest != "" {
+		if firstSpace := strings.IndexFunc(rest, unicode.IsSpace); firstSpace != 0 {
+			a.malformed("%s%s needs white space between rule list and reason", lead, verb)
+			return
+		}
+	}
+	reason := strings.TrimSpace(rest)
+	if strings.TrimSpace(rawRules) == "" {
+		a.malformed("%s%s requires at least one rule name inside ()", lead, verb)
+		return
+	}
+	var rules []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(rawRules, ",") {
+		tok := strings.TrimSpace(part)
+		if tok == "" {
+			a.malformed("%s%s has an empty rule entry in (%s)", lead, verb, rawRules)
+			return
+		}
+		norm := strings.ToUpper(tok)
+		if !validHatchRules[norm] {
+			a.malformed("%s%s names unknown rule %q", lead, verb, tok)
+			return
+		}
+		if seen[norm] {
+			a.malformed("%s%s repeats rule %s", lead, verb, norm)
+			return
+		}
+		seen[norm] = true
+		rules = append(rules, norm)
+	}
+	if reason == "" {
 		a.malformed("%s%s needs a reason after the directive", lead, verb)
 		return
 	}
-	if !visibleReason(args) {
-		a.malformed("%s%s needs a reason after the directive: %q has no visible letter or digit", lead, verb, args)
+	if !visibleReason(reason) {
+		a.malformed("%s%s needs a reason after the directive: %q has no visible letter or digit", lead, verb, reason)
 		return
 	}
-	h, ok := newHatch(a.pass.Fset, target, cg, a.c, inline)
+	h, ok := newHatch(a.pass.Fset, target, cg, a.c, inline, rules)
 	if !ok {
 		a.malformed("%s%s on the line of an opening brace covers nothing: write it above the statement it is for", lead, verb)
 		return
@@ -383,8 +473,10 @@ func (a *applier) applyHatch(cg *ast.CommentGroup, lead, verb, args string, targ
 	key := span{h.start, h.end}
 	for _, o := range a.scopes[key] {
 		if o.sameScope(h) {
-			a.malformed("%s%s repeats a //gosree:unsafe that already covers exactly this code", lead, verb)
-			return
+			if dup := o.overlappingRule(h); dup != "" {
+				a.malformed("%s%s repeats rule %s on a //gosree:unsafe that already covers exactly this code", lead, verb, dup)
+				return
+			}
 		}
 	}
 	a.scopes[key] = append(a.scopes[key], h)
@@ -393,6 +485,10 @@ func (a *applier) applyHatch(cg *ast.CommentGroup, lead, verb, args string, targ
 
 // paramVars resolves a doc-comment directive's parameter names on fd.
 func (a *applier) paramVars(lead, verb, args string, fd *ast.FuncDecl) ([]*types.Var, bool) {
+	return a.paramVarsInList(lead, verb, args, fd.Name.Name, fd.Recv, fd.Type.Params)
+}
+
+func (a *applier) paramVarsInList(lead, verb, args, fnName string, recv, params *ast.FieldList) ([]*types.Var, bool) {
 	names := splitNames(args)
 	if len(names) == 0 {
 		a.malformed("%s%s needs at least one parameter name", lead, verb)
@@ -400,9 +496,9 @@ func (a *applier) paramVars(lead, verb, args string, fd *ast.FuncDecl) ([]*types
 	}
 	vars := make([]*types.Var, 0, len(names))
 	for _, name := range names {
-		v := paramVar(a.pass, fd, name)
+		v := paramVarInLists(a.pass, name, recv, params)
 		if v == nil {
-			a.malformed("%s%s names %q, which is not a parameter of %s", lead, verb, name, fd.Name.Name)
+			a.malformed("%s%s names %q, which is not a parameter of %s", lead, verb, name, fnName)
 			return nil, false
 		}
 		vars = append(vars, v)
@@ -587,8 +683,7 @@ func (a *applier) applyBorrow(lead, verb, args string, target ast.Node, kind Bor
 	}
 }
 
-func paramVar(pass *analysis.Pass, fd *ast.FuncDecl, name string) *types.Var {
-	lists := []*ast.FieldList{fd.Recv, fd.Type.Params}
+func paramVarInLists(pass *analysis.Pass, name string, lists ...*ast.FieldList) *types.Var {
 	for _, fl := range lists {
 		if fl == nil {
 			continue
@@ -618,12 +713,14 @@ func typeSpec(n ast.Node) *ast.TypeSpec {
 	return nil
 }
 
-// lineStarts maps each line to the outermost statement, declaration, spec or struct field that starts
-// on it (and ends on it, for multi-line statements), and records the struct each field belongs to.
-func lineStarts(fset *token.FileSet, file *ast.File) (map[int]ast.Node, map[int]ast.Node, map[*ast.Field]*ast.StructType) {
+// lineStarts maps each line to the outermost statement, declaration, spec, struct field or interface
+// method that starts on it (and ends on it, for multi-line statements), and records the struct or
+// interface each field belongs to.
+func lineStarts(fset *token.FileSet, file *ast.File) (map[int]ast.Node, map[int]ast.Node, map[*ast.Field]*ast.StructType, map[*ast.Field]*ast.InterfaceType) {
 	starts := map[int]ast.Node{}
 	ends := map[int]ast.Node{}
 	structOf := map[*ast.Field]*ast.StructType{}
+	ifaceOf := map[*ast.Field]*ast.InterfaceType{}
 	mark := func(n ast.Node) {
 		line := physLine(fset, n.Pos())
 		if _, seen := starts[line]; !seen {
@@ -652,10 +749,18 @@ func lineStarts(fset *token.FileSet, file *ast.File) (map[int]ast.Node, map[int]
 				mark(f)
 				markEnd(f)
 			}
+		case *ast.InterfaceType:
+			if n.Methods != nil {
+				for _, f := range n.Methods.List {
+					ifaceOf[f] = n
+					mark(f)
+					markEnd(f)
+				}
+			}
 		}
 		return true
 	})
-	return starts, ends, structOf
+	return starts, ends, structOf, ifaceOf
 }
 
 // attach finds the node a directive applies to: a node starting or ending on the same line (inline is
@@ -673,149 +778,118 @@ func attach(fset *token.FileSet, cg *ast.CommentGroup, c *ast.Comment, starts, e
 	return n, false
 }
 
-func isCapPkg(pkg *types.Package) bool {
-	if pkg == nil {
-		return false
+func recordCapVar(ix *Index, v *types.Var, capKind CapKind, positions ...token.Pos) {
+	if v == nil || capKind == CapNone {
+		return
 	}
-	path := pkg.Path()
-	return path == "github.com/bharathvbcr/gosree/cap" ||
-		strings.HasSuffix(path, "/cap") ||
-		pkg.Name() == "cap"
-}
-
-func capSymbol(pass *analysis.Pass, expr ast.Expr) string {
-	if expr == nil {
-		return ""
+	switch capKind {
+	case CapMut:
+		ix.MubVars[v] = true
+		ix.Borrows[v.Pos()] = BorrowMut
+		for _, pos := range positions {
+			if pos.IsValid() {
+				ix.Borrows[pos] = BorrowMut
+			}
+		}
+	case CapRob:
+		ix.RobVars[v] = true
+		ix.Borrows[v.Pos()] = BorrowRob
+		for _, pos := range positions {
+			if pos.IsValid() {
+				ix.Borrows[pos] = BorrowRob
+			}
+		}
+	case CapIso:
+		ix.IsoVars[v] = true
+	case CapImm:
+		ix.ImmVars[v] = true
 	}
-	expr = ast.Unparen(expr)
-	switch e := expr.(type) {
-	case *ast.IndexExpr:
-		return capSymbol(pass, e.X)
-	case *ast.IndexListExpr:
-		return capSymbol(pass, e.X)
-	case *ast.Ident:
-		if pass != nil && pass.TypesInfo != nil {
-			if obj, ok := pass.TypesInfo.Uses[e]; ok && obj != nil && isCapPkg(obj.Pkg()) {
-				return obj.Name()
-			}
-			if obj, ok := pass.TypesInfo.Defs[e]; ok && obj != nil && isCapPkg(obj.Pkg()) {
-				return obj.Name()
-			}
-		}
-		switch e.Name {
-		case "Mut", "Mub", "Ref", "Rob", "Iso", "Imm",
-			"BorrowMut", "BorrowMub", "Borrow", "BorrowRef", "BorrowRob", "Move":
-			return e.Name
-		}
-	case *ast.SelectorExpr:
-		if pass != nil && pass.TypesInfo != nil {
-			if obj, ok := pass.TypesInfo.Uses[e.Sel]; ok && obj != nil && isCapPkg(obj.Pkg()) {
-				return obj.Name()
-			}
-			if xId, ok := ast.Unparen(e.X).(*ast.Ident); ok {
-				if obj, ok := pass.TypesInfo.Uses[xId]; ok && obj != nil {
-					if pkgName, ok := obj.(*types.PkgName); ok && isCapPkg(pkgName.Imported()) {
-						return e.Sel.Name
-					}
-				}
-			}
-		}
-		if xId, ok := ast.Unparen(e.X).(*ast.Ident); ok && (xId.Name == "cap" || strings.HasSuffix(xId.Name, "cap")) {
-			return e.Sel.Name
-		}
-	}
-	return ""
 }
 
 func scanParamFieldLists(pass *analysis.Pass, ix *Index, lists []*ast.FieldList) {
+	if pass == nil || pass.TypesInfo == nil {
+		return
+	}
 	for _, fl := range lists {
 		if fl == nil {
 			continue
 		}
 		for _, f := range fl.List {
-			sym := capSymbol(pass, f.Type)
-			switch sym {
-			case "Mut", "Mub":
-				for _, id := range f.Names {
-					if v, ok := pass.TypesInfo.Defs[id].(*types.Var); ok && v != nil {
-						ix.MubVars[v] = true
-						ix.Borrows[v.Pos()] = BorrowMut
-						ix.Borrows[id.Pos()] = BorrowMut
-					}
-				}
-			case "Ref", "Rob":
-				for _, id := range f.Names {
-					if v, ok := pass.TypesInfo.Defs[id].(*types.Var); ok && v != nil {
-						ix.RobVars[v] = true
-						ix.Borrows[v.Pos()] = BorrowRob
-						ix.Borrows[id.Pos()] = BorrowRob
-					}
-				}
-			case "Iso":
-				for _, id := range f.Names {
-					if v, ok := pass.TypesInfo.Defs[id].(*types.Var); ok && v != nil {
-						ix.IsoVars[v] = true
-					}
+			capKind := ResolveCapTypeExpr(pass.TypesInfo, f.Type)
+			if capKind == CapNone {
+				continue
+			}
+			for _, id := range f.Names {
+				if v, ok := pass.TypesInfo.Defs[id].(*types.Var); ok && v != nil {
+					recordCapVar(ix, v, capKind, id.Pos())
 				}
 			}
 		}
 	}
 }
 
+func resolveCapRHS(info *types.Info, rhs ast.Expr) CapKind {
+	if info == nil || rhs == nil {
+		return CapNone
+	}
+	if call, ok := ast.Unparen(rhs).(*ast.CallExpr); ok {
+		return ResolveCapCallExpr(info, call)
+	}
+	return CapNone
+}
+
 func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
+	if pass == nil || pass.TypesInfo == nil {
+		return
+	}
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.FuncDecl:
-			scanParamFieldLists(pass, ix, []*ast.FieldList{node.Recv, node.Type.Params})
-		case *ast.FuncLit:
-			if node.Type != nil {
-				scanParamFieldLists(pass, ix, []*ast.FieldList{node.Type.Params})
+			scanParamFieldLists(pass, ix, []*ast.FieldList{node.Recv})
+
+		case *ast.FuncType:
+			// Covers FuncDecl.Type, FuncLit.Type, interface method signatures, and func types.
+			scanParamFieldLists(pass, ix, []*ast.FieldList{node.Params})
+			if sig, ok := pass.TypesInfo.TypeOf(node).(*types.Signature); ok && sig != nil {
+				for i := range sig.Params().Len() {
+					v := sig.Params().At(i)
+					if k := ResolveCapType(v.Type()); k != CapNone {
+						recordCapVar(ix, v, k)
+					}
+				}
 			}
 
 		case *ast.CallExpr:
-			sym := capSymbol(pass, node.Fun)
-			switch sym {
-			case "BorrowMut", "BorrowMub":
-				ix.Borrows[node.Pos()] = BorrowMut
-			case "Borrow", "BorrowRef", "BorrowRob":
-				ix.Borrows[node.Pos()] = BorrowRob
+			capKind := ResolveCapCallExpr(pass.TypesInfo, node)
+			if bk := capKind.BorrowKind(); bk != BorrowNone {
+				ix.Borrows[node.Pos()] = bk
 			}
 
 		case *ast.AssignStmt:
 			for i, rhs := range node.Rhs {
 				rhsExpr := ast.Unparen(rhs)
-				var kind BorrowKind = BorrowNone
-				if call, ok := rhsExpr.(*ast.CallExpr); ok {
-					sym := capSymbol(pass, call.Fun)
-					switch sym {
-					case "BorrowMut", "BorrowMub":
-						kind = BorrowMut
-					case "Borrow", "BorrowRef", "BorrowRob":
-						kind = BorrowRob
-					}
+				capKind := resolveCapRHS(pass.TypesInfo, rhsExpr)
+				if capKind == CapNone {
+					continue
 				}
-				if kind != BorrowNone {
-					ix.Borrows[rhsExpr.Pos()] = kind
-					ix.Borrows[node.Pos()] = kind
-					if i < len(node.Lhs) {
-						lhsExpr := ast.Unparen(node.Lhs[i])
-						ix.Borrows[lhsExpr.Pos()] = kind
-						if id, ok := lhsExpr.(*ast.Ident); ok {
-							var v *types.Var
-							if tv, ok := pass.TypesInfo.Defs[id].(*types.Var); ok {
-								v = tv
-							} else if tv, ok := pass.TypesInfo.Uses[id].(*types.Var); ok {
-								v = tv
-							}
-							if v != nil {
-								if kind == BorrowMut {
-									ix.MubVars[v] = true
-								} else {
-									ix.RobVars[v] = true
-								}
-								ix.Borrows[v.Pos()] = kind
-							}
+				bk := capKind.BorrowKind()
+				if bk != BorrowNone {
+					ix.Borrows[rhsExpr.Pos()] = bk
+					ix.Borrows[node.Pos()] = bk
+				}
+				if i < len(node.Lhs) {
+					lhsExpr := ast.Unparen(node.Lhs[i])
+					if bk != BorrowNone {
+						ix.Borrows[lhsExpr.Pos()] = bk
+					}
+					if id, ok := lhsExpr.(*ast.Ident); ok {
+						var v *types.Var
+						if tv, ok := pass.TypesInfo.Defs[id].(*types.Var); ok {
+							v = tv
+						} else if tv, ok := pass.TypesInfo.Uses[id].(*types.Var); ok {
+							v = tv
 						}
+						recordCapVar(ix, v, capKind, id.Pos())
 					}
 				}
 			}
@@ -828,63 +902,42 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 						continue
 					}
 					if vs.Type != nil {
-						sym := capSymbol(pass, vs.Type)
-						var kind BorrowKind = BorrowNone
-						switch sym {
-						case "Mut", "Mub":
-							kind = BorrowMut
-						case "Ref", "Rob":
-							kind = BorrowRob
-						case "Iso":
-							for _, id := range vs.Names {
-								if v, ok := pass.TypesInfo.Defs[id].(*types.Var); ok && v != nil {
-									ix.IsoVars[v] = true
-								}
+						capKind := ResolveCapTypeExpr(pass.TypesInfo, vs.Type)
+						if capKind != CapNone {
+							bk := capKind.BorrowKind()
+							if bk != BorrowNone {
+								ix.Borrows[vs.Pos()] = bk
+								ix.Borrows[node.Pos()] = bk
 							}
-						}
-						if kind != BorrowNone {
-							ix.Borrows[vs.Pos()] = kind
-							ix.Borrows[node.Pos()] = kind
 							for _, id := range vs.Names {
-								ix.Borrows[id.Pos()] = kind
+								if bk != BorrowNone {
+									ix.Borrows[id.Pos()] = bk
+								}
 								if v, ok := pass.TypesInfo.Defs[id].(*types.Var); ok && v != nil {
-									if kind == BorrowMut {
-										ix.MubVars[v] = true
-									} else {
-										ix.RobVars[v] = true
-									}
-									ix.Borrows[v.Pos()] = kind
+									recordCapVar(ix, v, capKind, id.Pos())
 								}
 							}
 						}
 					}
 					for i, val := range vs.Values {
 						valExpr := ast.Unparen(val)
-						var kind BorrowKind = BorrowNone
-						if call, ok := valExpr.(*ast.CallExpr); ok {
-							sym := capSymbol(pass, call.Fun)
-							switch sym {
-							case "BorrowMut", "BorrowMub":
-								kind = BorrowMut
-							case "Borrow", "BorrowRef", "BorrowRob":
-								kind = BorrowRob
-							}
+						capKind := resolveCapRHS(pass.TypesInfo, valExpr)
+						if capKind == CapNone {
+							continue
 						}
-						if kind != BorrowNone {
-							ix.Borrows[valExpr.Pos()] = kind
-							ix.Borrows[vs.Pos()] = kind
-							ix.Borrows[node.Pos()] = kind
-							if i < len(vs.Names) {
-								id := vs.Names[i]
-								ix.Borrows[id.Pos()] = kind
-								if v, ok := pass.TypesInfo.Defs[id].(*types.Var); ok && v != nil {
-									if kind == BorrowMut {
-										ix.MubVars[v] = true
-									} else {
-										ix.RobVars[v] = true
-									}
-									ix.Borrows[v.Pos()] = kind
-								}
+						bk := capKind.BorrowKind()
+						if bk != BorrowNone {
+							ix.Borrows[valExpr.Pos()] = bk
+							ix.Borrows[vs.Pos()] = bk
+							ix.Borrows[node.Pos()] = bk
+						}
+						if i < len(vs.Names) {
+							id := vs.Names[i]
+							if bk != BorrowNone {
+								ix.Borrows[id.Pos()] = bk
+							}
+							if v, ok := pass.TypesInfo.Defs[id].(*types.Var); ok && v != nil {
+								recordCapVar(ix, v, capKind, id.Pos())
 							}
 						}
 					}
@@ -892,15 +945,12 @@ func scanCapMarkers(pass *analysis.Pass, ix *Index, file *ast.File) {
 			} else if node.Tok == token.TYPE {
 				for _, spec := range node.Specs {
 					ts, ok := spec.(*ast.TypeSpec)
-					if !ok {
+					if !ok || ts.Assign.IsValid() || ts.Type == nil {
 						continue
 					}
-					if ts.Type != nil {
-						sym := capSymbol(pass, ts.Type)
-						if sym == "Imm" {
-							if tn, ok := pass.TypesInfo.Defs[ts.Name].(*types.TypeName); ok && tn != nil {
-								ix.ImmTypes[tn] = ts.Pos()
-							}
+					if ResolveCapTypeExpr(pass.TypesInfo, ts.Type) == CapImm {
+						if tn, ok := pass.TypesInfo.Defs[ts.Name].(*types.TypeName); ok && tn != nil {
+							ix.ImmTypes[tn] = ts.Pos()
 						}
 					}
 				}

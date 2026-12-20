@@ -29,33 +29,85 @@ const (
 	poolSize                   = 4
 )
 
+type engineBuffer interface {
+	Bytes() []byte
+	Free() error
+}
+
+type engineHandle interface {
+	Call(ctx context.Context, payload []byte) ([]byte, error)
+	NewBuffer(size int) (engineBuffer, error)
+	CallBuffer(ctx context.Context, in engineBuffer) (engineBuffer, error)
+	Close() error
+}
+
+type gussetHandleAdapter struct {
+	*gusset.Handle
+}
+
+func (a gussetHandleAdapter) NewBuffer(size int) (engineBuffer, error) {
+	b, err := a.Handle.NewBuffer(size)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func (a gussetHandleAdapter) CallBuffer(ctx context.Context, in engineBuffer) (engineBuffer, error) {
+	b, err := a.Handle.CallBuffer(ctx, in.(*gusset.Buffer))
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+type managedHandle struct {
+	engineHandle
+	// bufferMem orders reads/writes of Rust-owned Buffer slices against Handle.Close.
+	bufferMem sync.RWMutex
+}
+
 var (
 	registerOnce sync.Once
 	registerErr  error
 
 	engineMu  sync.Mutex
-	current   atomic.Pointer[gusset.Handle]
+	current   atomic.Pointer[managedHandle]
 	closed    atomic.Bool
 	opens     atomic.Int64
 	crossings atomic.Int64
 
-	// bufferMem orders reads/writes of Rust-owned Buffer slices against Handle.Close.
-	bufferMem sync.RWMutex
+	openHandle     = defaultOpenHandle
+	shutdownGusset = gusset.Shutdown
 )
 
 var cGosreeGussetInit = func() int {
 	return int(C.gosree_gusset_init())
 }
 
+func defaultOpenHandle() (engineHandle, error) {
+	h, err := gusset.Open(gusset.WithPoolSize(poolSize))
+	if err != nil {
+		return nil, err
+	}
+	return gussetHandleAdapter{h}, nil
+}
+
+func registerError(rc int) error {
+	switch {
+	case rc == 0:
+		return nil
+	case rc == -1:
+		return fmt.Errorf("gusseterr: engine initialization panicked: %w", gusset.ErrPanic)
+	case rc < 0:
+		return fmt.Errorf("gusseterr: engine initialization failed with status %d", rc)
+	default:
+		return fmt.Errorf("gusseterr: %d engine opcodes failed to register", rc)
+	}
+}
+
 func register() error {
-	n := cGosreeGussetInit()
-	if n < 0 {
-		return fmt.Errorf("gusseterr: engine initialization panicked (code %d)", n)
-	}
-	if n != 0 {
-		return fmt.Errorf("gusseterr: %d engine opcodes failed to register", n)
-	}
-	return nil
+	return registerError(cGosreeGussetInit())
 }
 
 // NativeActive reports whether the in-process Rust Gusset engine is linked.
@@ -67,7 +119,7 @@ func Crossings() int64 { return crossings.Load() }
 // Opens reports the total number of shared handles opened in this process.
 func Opens() int64 { return opens.Load() }
 
-func sharedHandle() (*gusset.Handle, error) {
+func sharedHandle() (*managedHandle, error) {
 	if h := current.Load(); h != nil {
 		return h, nil
 	}
@@ -83,24 +135,25 @@ func sharedHandle() (*gusset.Handle, error) {
 	if registerErr != nil {
 		return nil, registerErr
 	}
-	h, err := gusset.Open(gusset.WithPoolSize(poolSize))
+	raw, err := openHandle()
 	if err != nil {
 		return nil, err
 	}
+	h := &managedHandle{engineHandle: raw}
 	opens.Add(1)
 	current.Store(h)
 	return h, nil
 }
 
-func retire(h *gusset.Handle) {
+func retire(h *managedHandle) {
 	if current.CompareAndSwap(h, nil) {
 		go func() { _ = closeHandle(h) }()
 	}
 }
 
-func closeHandle(h *gusset.Handle) error {
-	bufferMem.Lock()
-	defer bufferMem.Unlock()
+func closeHandle(h *managedHandle) error {
+	h.bufferMem.Lock()
+	defer h.bufferMem.Unlock()
 	return h.Close()
 }
 
@@ -108,13 +161,13 @@ func poisoned(err error) bool {
 	return errors.Is(err, gusset.ErrPanic) || errors.Is(err, gusset.ErrPoisoned)
 }
 
-func withBuffer(b *gusset.Buffer, fn func([]byte) bool) bool {
-	bufferMem.RLock()
-	defer bufferMem.RUnlock()
+func withBuffer(h *managedHandle, b engineBuffer, fn func([]byte) bool) bool {
+	h.bufferMem.RLock()
+	defer h.bufferMem.RUnlock()
 	return fn(b.Bytes())
 }
 
-func roundTrip(ctx context.Context, h *gusset.Handle, frame []byte) ([]byte, error) {
+func roundTrip(ctx context.Context, h *managedHandle, frame []byte) ([]byte, error) {
 	if len(frame) <= maxInlineFrame {
 		return h.Call(ctx, frame)
 	}
@@ -123,7 +176,7 @@ func roundTrip(ctx context.Context, h *gusset.Handle, frame []byte) ([]byte, err
 		return nil, err
 	}
 	defer in.Free()
-	if !withBuffer(in, func(dst []byte) bool {
+	if !withBuffer(h, in, func(dst []byte) bool {
 		if len(dst) != len(frame) {
 			return false
 		}
@@ -138,7 +191,7 @@ func roundTrip(ctx context.Context, h *gusset.Handle, frame []byte) ([]byte, err
 	}
 	defer out.Free()
 	var result []byte
-	if !withBuffer(out, func(src []byte) bool {
+	if !withBuffer(h, out, func(src []byte) bool {
 		if src == nil {
 			return false
 		}
@@ -302,9 +355,7 @@ func Shutdown(drain time.Duration) error {
 	engineMu.Lock()
 	closed.Store(true)
 	engineMu.Unlock()
-	if err := gusset.Shutdown(drain); err != nil {
-		current.Store(nil)
-		return err
-	}
-	return Close()
+	shutdownErr := shutdownGusset(drain)
+	closeErr := Close()
+	return errors.Join(shutdownErr, closeErr)
 }
