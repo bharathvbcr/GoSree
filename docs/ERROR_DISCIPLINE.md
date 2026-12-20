@@ -234,10 +234,10 @@ Both engines expose the same surface (`Solve`, `SolveFrame`, `Check`, `SelfTest`
 
 | Build | File | Engine |
 |-------|------|--------|
-| `unix && cgo` | [`engine_unix.go`](../internal/gusseterr/engine_unix.go) | in-process Rust solver through Gusset; `NativeActive()` is true |
-| `!unix \|\| !cgo` | [`engine_other.go`](../internal/gusseterr/engine_other.go) | `SolveFrame` runs the Go oracle; `Solve` runs `EncodePackage`, then `SolveFrame`, then `DecodeResult`, exactly as the native build does; `NativeActive()` is false; `Opens`, `DrainLogs`, `RustAllocatedBytes`, `Close`, `Shutdown` are no-ops or zero |
+| `(linux \|\| darwin) && cgo` | [`engine_unix.go`](../internal/gusseterr/engine_unix.go) | in-process Rust solver through Gusset; `NativeActive()` is true |
+| `!(linux \|\| darwin) \|\| !cgo` | [`engine_other.go`](../internal/gusseterr/engine_other.go) | `SolveFrame` runs the Go oracle; `Solve` runs `EncodePackage`, then `SolveFrame`, then `DecodeResult`, exactly as the native build does; `NativeActive()` is false; `Opens`, `DrainLogs`, `RustAllocatedBytes`, `Close`, `Shutdown` are no-ops or zero |
 
-There is no runtime flag to switch between them: a binary has the native engine if and only if it was built with `unix` and cgo.
+There is no runtime flag to switch between them: a binary has the native engine if and only if it was built on Linux or macOS with `CGO_ENABLED=1` (`cgo` tag enabled).
 
 ### 4.1 The native engine
 
