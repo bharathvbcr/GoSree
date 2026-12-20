@@ -25,29 +25,32 @@ then. They were not re-derived afterwards, and the line numbers drift as the che
 
 Fixture suite (`tests/stress`), 146 packages in 136 roots (this line read 144 and 134 before `er_closureclose` and `er_exitdefer`; the earlier commit did not update it):
 
+The counts below were re-counted from the fixture markers on the analysis integration stack (`stack/analysis`, 2026-12-19, go1.27.5), where TestStress passes with every marker holding. From its base `stack/bench-gusseterr` (`872bf82`) the ledger went from 644/183/46 to 761/92/45 (hits +117, misses -91, false positives -1), with a new SAFE010 row.
+
 | Rule | Hits locked | Known misses | Known false positives |
 |---|---|---|---|
 | SAFE001 unsafe ban | 57 | 3 | 0 |
-| SAFE002 not owned | 33 | 0 | 9 |
-| SAFE003 use after move | 179 | 44 | 12 |
+| SAFE002 not owned | 32 | 0 | 8 |
+| SAFE003 use after move | 206 | 18 | 12 |
 | SAFE004 moved and escapes | 3 | 0 | 1 |
-| SAFE005 immutability | 52 | 8 | 4 |
+| SAFE005 immutability | 58 | 0 | 4 |
 | SAFE006 package variables | 22 | 7 | 1 |
-| SAFE007 directives | 77 | 1 | 0 |
-| SAFE008 handler writes | 20 | 13 | 0 |
-| SAFE009 lock discipline | 41 | 25 | 7 |
+| SAFE007 directives | 102 | 0 | 0 |
+| SAFE008 handler writes | 33 | 3 | 0 |
+| SAFE009 lock discipline | 65 | 3 | 7 |
+| SAFE010 atomic discipline | 4 | 0 | 0 |
 | BORROW001 storage | 33 | 0 | 1 |
-| BORROW002 conflicts | 30 | 1 | 3 |
+| BORROW002 conflicts | 31 | 0 | 3 |
 | BORROW003 owner invalidation | 26 | 0 | 1 |
 | BORROW004 dangling return | 1 | 0 | 6 |
-| CAP003 borrow crosses goroutine | 4 | 6 | 0 |
+| CAP003 borrow crosses goroutine | 10 | 0 | 0 |
 | ERR001 error result discarded | 11 | 0 | 0 |
 | ERR002 companion result unchecked | 12 | 0 | 0 |
 | ERR003 shadowed, overwritten or inverted error | 8 | 0 | 0 |
-| ERR004 typed nil boxed into error | 11 | 1 | 0 |
-| ERR005 writable resource Close error discarded | 24 | 11 | 1 |
-| NORULE (no rule claims it) | 0 | 63 | 0 |
-| **Total** | **644** | **183** | **46** |
+| ERR004 typed nil boxed into error | 12 | 0 | 0 |
+| ERR005 writable resource Close error discarded | 35 | 0 | 1 |
+| NORULE (no rule claims it) | 0 | 58 | 0 |
+| **Total** | **761** | **92** | **45** |
 
 The ERR005 row changed again on 2026-11-13 by 4 hits and -4 misses, all in `er_closureclose` (card ft-fe6e): a closure writes and its creator defers the Close; the creator writes and a closure closes; a closure defers the Close and its creator runs it after writing; a range-over-func body writes and a closure in it closes. A closure called once, on every path to a return, whose value is not stored, passed, deferred, started or returned, is replayed at its call: its writes mark the captured variable written and its discarded Closes, deferred or not, close it there. A captured variable the closure stores to or leaks is not replayed, and a Close of a variable the closure itself writes stays with the closure's own flow, so no Close is reported twice. The ten markers left are a closure that is deferred, escapes or is a range-over-func body, and a resource reached through a field or a pointer.
 
@@ -64,10 +67,10 @@ The SAFE003 row changed on 2026-11-12: five known misses are reported and their 
 `sp_table` and `sp_w_methodvalue`. No other marker changed in that day's seven commits.
 
 Runtime witnesses: 58 programs carry a `WITNESS` marker, 45 for the race detector and 13 for a panic
-or fatal error, and `TestWitnesses` passes on all 58 (the runtime convicts every one). For 33 of
-them the checker accepts the program (the file carries a `MISS`); the other 25 carry no `MISS` and
+or fatal error, and `TestWitnesses` passes on all 58 (the runtime convicts every one). For 12 of
+them the checker accepts the program (the file carries a `MISS`); the other 46 carry no `MISS` and
 at least one `HIT`, so the hazard is reported statically. Both numbers were counted from the files
-at `dcbc28b`. This text said 37 and 21 before; by the same count it was 34 and 24 until
+on `stack/analysis` (2026-12-19); they were 33 and 25 at `dcbc28b`. This text said 37 and 21 before; by the same count it was 34 and 24 until
 `sp_w_methodvalue` was promoted on 2026-11-12. Known analyzer crashes: 0.
 
 `lk_w_getter` (2 packages, one race witness) was added on 2026-11-11, after the run described
@@ -1274,8 +1277,12 @@ the suite: `lk_holdsvalue` (a `//gosree:holds` method called through a method va
 `lk_wit_globalrelease`, `lk_wit_holdsgo`, `lk_wit_middleware`, `im_w_accessor`, `im_w_convert`,
 `im_w_initgo`, `im_w_method`, `im_w_slice`, `rs_torn_slice`, `rs_torn_iface`, `rs_w_mapwrites`,
 `seed_publish`, `sp_w_syncmap`, `sp_w_ctxvalue`, `mv_w_ctxvalue`, `rs_send`, `sp_w_methodvalue`.
-Twenty-five witness programs carry no `MISS` today: the runtime convicts them and the checker
-reports them.
+Forty-six witness programs carry no `MISS` today: the runtime convicts them and the checker
+reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifacego`, `im_w_array`,
+`im_w_capture`, `im_w_errfield`, `im_w_unmarshal`, `lk_wit_guardedfield`, `lk_wit_maplookup`,
+`lk_wit_printstruct`, `lk_wit_redirect`, `mv_w_cancelfunc`, `mv_w_exec`, `mv_w_iso_iface`, `mv_w_reset`,
+`rs_w_lockleak`, `rs_w_mixedatomic`, `sp_w_cancelfunc`, `sp_w_isoiface`, `sp_w_poolnew`,
+`sp_w_runparallel`, `sp_w_slog`, `sp_w_straydone`.
 
 ## Not covered
 
