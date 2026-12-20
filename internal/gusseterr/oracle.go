@@ -577,38 +577,20 @@ func (a originVal) join(b originVal) originVal {
 	if b.kind == originBot {
 		return a
 	}
-	if a.kind == originBlanked && b.kind == originBlanked {
-		return originVal{originBlanked, min(a.tuple, b.tuple)}
+	if a.kind == originBlanked || b.kind == originBlanked {
+		return originVal{kind: originBlanked}
 	}
-	if a.kind == originBlanked {
-		return a
-	}
-	if b.kind == originBlanked {
-		return b
-	}
-	if a.kind == originUncheckedMix && b.kind == originUncheckedMix {
-		return originVal{originUncheckedMix, min(a.tuple, b.tuple)}
-	}
-	if a.kind == originUncheckedMix && b.kind == originSingle {
-		return originVal{originUncheckedMix, min(a.tuple, b.tuple)}
-	}
-	if a.kind == originSingle && b.kind == originUncheckedMix {
-		return originVal{originUncheckedMix, min(a.tuple, b.tuple)}
-	}
-	if a.kind == originUncheckedMix && b.kind == originSafe {
-		return a
-	}
-	if a.kind == originSafe && b.kind == originUncheckedMix {
-		return b
+	if a.kind == originUncheckedMix || b.kind == originUncheckedMix {
+		return originVal{kind: originUncheckedMix}
 	}
 	if a.kind == originSingle && b.kind == originSingle {
-		return originVal{originUncheckedMix, min(a.tuple, b.tuple)}
+		return originVal{kind: originUncheckedMix}
 	}
 	if a.kind == originSingle && b.kind == originSafe {
-		return originVal{originUncheckedMix, a.tuple}
+		return a
 	}
 	if a.kind == originSafe && b.kind == originSingle {
-		return originVal{originUncheckedMix, b.tuple}
+		return b
 	}
 	return originVal{kind: originSafe}
 }
@@ -656,7 +638,6 @@ const (
 
 type errVarVal struct {
 	kind errVarKind
-	site uint32
 }
 
 func (a errVarVal) join(b errVarVal) errVarVal {
@@ -666,16 +647,10 @@ func (a errVarVal) join(b errVarVal) errVarVal {
 	if b.kind == errVarBot {
 		return a
 	}
-	if a.kind == errVarClean && b.kind == errVarClean {
-		return errVarVal{kind: errVarClean}
+	if a.kind == errVarUnread || b.kind == errVarUnread {
+		return errVarVal{kind: errVarUnread}
 	}
-	if a.kind == errVarUnread && b.kind == errVarUnread {
-		return errVarVal{errVarUnread, min(a.site, b.site)}
-	}
-	if a.kind == errVarUnread {
-		return a
-	}
-	return b
+	return errVarVal{kind: errVarClean}
 }
 
 type writableKind uint8
@@ -824,6 +799,19 @@ func (st *absState) promoteTuple(tid uint32) {
 		if st.origin[i] == (originVal{originSingle, tid}) {
 			st.origin[i] = originVal{kind: originSafe}
 		}
+	}
+}
+
+func (st *absState) promoteForErrLink(el errLinkVal) {
+	switch el.kind {
+	case errLinkBot:
+		for i := range st.origin {
+			if st.origin[i].kind == originSingle {
+				st.origin[i] = originVal{kind: originSafe}
+			}
+		}
+	case errLinkTuple:
+		st.promoteTuple(el.tuple)
 	}
 }
 
@@ -1421,14 +1409,14 @@ func stepOpOracle(
 		blanked := (tmeta.Flags&TupleErrBlanked) != 0 || op.SlotA == NoneU32
 		compOrigin := originVal{originSingle, op.TupleID}
 		if blanked {
-			compOrigin = originVal{originBlanked, op.TupleID}
+			compOrigin = originVal{kind: originBlanked}
 		}
 		if op.SlotA != NoneU32 {
 			es := int(op.SlotA)
 			if st.errVar[es].kind == errVarUnread && emit != nil {
 				*emit = append(*emit, Finding{FuncIdx: funcIdx, SiteID: op.SiteID, RuleCode: RuleERR003, SubKind: SubERR003Overwritten})
 			}
-			st.errVar[es] = errVarVal{errVarUnread, op.SiteID}
+			st.errVar[es] = errVarVal{kind: errVarUnread}
 			st.nilv[es] = nilMayNil
 			st.errLink[es] = errLinkVal{errLinkTuple, op.TupleID}
 			st.origin[es] = originVal{kind: originSafe}
@@ -1446,7 +1434,7 @@ func stepOpOracle(
 		if st.errVar[es].kind == errVarUnread && emit != nil {
 			*emit = append(*emit, Finding{FuncIdx: funcIdx, SiteID: op.SiteID, RuleCode: RuleERR003, SubKind: SubERR003Overwritten})
 		}
-		st.errVar[es] = errVarVal{errVarUnread, op.SiteID}
+		st.errVar[es] = errVarVal{kind: errVarUnread}
 		st.nilv[es] = nilMayNil
 		st.errLink[es] = errLinkVal{kind: errLinkNone}
 		st.origin[es] = originVal{kind: originSafe}
@@ -1578,9 +1566,7 @@ func outgoingEdgesOracle(block *BlockIR, end *absState, fn *FuncIR) []edgePair {
 			tState.errVar[cs] = errVarVal{kind: errVarClean}
 			fState.errVar[cs] = errVarVal{kind: errVarClean}
 			tState.nilv[cs] = nilMustNil
-			if end.errLink[cs].kind == errLinkTuple {
-				tState.promoteTuple(end.errLink[cs].tuple)
-			}
+			tState.promoteForErrLink(end.errLink[cs])
 			if fn.SlotFlags[cs]&SlotIsError != 0 {
 				fState.nilv[cs] = nilNonNilChecked
 			} else {
@@ -1596,9 +1582,7 @@ func outgoingEdgesOracle(block *BlockIR, end *absState, fn *FuncIR) []edgePair {
 				tState.nilv[cs] = nilNonNil
 			}
 			fState.nilv[cs] = nilMustNil
-			if end.errLink[cs].kind == errLinkTuple {
-				fState.promoteTuple(end.errLink[cs].tuple)
-			}
+			fState.promoteForErrLink(end.errLink[cs])
 		case CondGtZero:
 			cs := int(block.Term.CondSlot)
 			if tState.origin[cs].kind == originSingle {
@@ -1643,6 +1627,22 @@ func reachableBlocksFromOracle(fn *FuncIR, start uint32) []bool {
 		}
 	}
 	return seen
+}
+
+type worklistOrder uint8
+
+const (
+	worklistFIFO worklistOrder = iota
+	worklistLIFO
+	worklistShuffled
+)
+
+type convergedFuncOracle struct {
+	mayNil    bool
+	findings  []Finding
+	inStates  []absState
+	endStates []absState
+	outEdges  [][]edgePair
 }
 
 func funcIsTriviallyEmptyOracle(fn *FuncIR) bool {
@@ -1727,6 +1727,22 @@ func solveFuncOracle(
 	if funcIsTriviallyEmptyOracle(fn) {
 		return false, nil, nil
 	}
+	res, err := solveFuncOracleWithOrder(ctx, funcIdx, fn, mayReturnNil, collectFindings, worklistFIFO, 0)
+	if err != nil {
+		return false, nil, err
+	}
+	return res.mayNil, res.findings, nil
+}
+
+func solveFuncOracleWithOrder(
+	ctx context.Context,
+	funcIdx uint32,
+	fn *FuncIR,
+	mayReturnNil []bool,
+	collectFindings bool,
+	order worklistOrder,
+	seed uint64,
+) (convergedFuncOracle, error) {
 	nBlocks := len(fn.Blocks)
 	nSlots := len(fn.SlotFlags)
 
@@ -1754,18 +1770,36 @@ func solveFuncOracle(
 	worklist := []uint32{0}
 	inQueue[0] = true
 
+	prng := seed | 1
 	steps := 0
 	for len(worklist) > 0 {
-		bb := worklist[0]
-		worklist = worklist[1:]
+		var bb uint32
+		switch order {
+		case worklistFIFO:
+			bb = worklist[0]
+			worklist = worklist[1:]
+		case worklistLIFO:
+			last := len(worklist) - 1
+			bb = worklist[last]
+			worklist = worklist[:last]
+		case worklistShuffled:
+			prng ^= prng << 13
+			prng ^= prng >> 7
+			prng ^= prng << 17
+			idx := int(prng % uint64(len(worklist)))
+			bb = worklist[idx]
+			last := len(worklist) - 1
+			worklist[idx] = worklist[last]
+			worklist = worklist[:last]
+		}
 		inQueue[bb] = false
 		steps++
 		if steps > MaxIterationsPerFunc {
-			return false, nil, refuse(ErrIterationBudgetExceeded, "CFG worklist iteration budget exceeded in func %d (bound %d steps)", funcIdx, MaxIterationsPerFunc)
+			return convergedFuncOracle{}, refuse(ErrIterationBudgetExceeded, "CFG worklist iteration budget exceeded in func %d (bound %d steps)", funcIdx, MaxIterationsPerFunc)
 		}
 		if (steps & 63) == 0 {
 			if err := ctx.Err(); err != nil {
-				return false, nil, err
+				return convergedFuncOracle{}, err
 			}
 		}
 
@@ -1816,7 +1850,12 @@ func solveFuncOracle(
 	}
 
 	if !collectFindings {
-		return funcMayNil, nil, nil
+		return convergedFuncOracle{
+			mayNil:    funcMayNil,
+			inStates:  inStates,
+			endStates: endStates,
+			outEdges:  outEdges,
+		}, nil
 	}
 
 	var findings []Finding
@@ -1875,5 +1914,11 @@ func solveFuncOracle(
 		}
 	}
 
-	return funcMayNil, findings, nil
+	return convergedFuncOracle{
+		mayNil:    funcMayNil,
+		findings:  findings,
+		inStates:  inStates,
+		endStates: endStates,
+		outEdges:  outEdges,
+	}, nil
 }

@@ -234,10 +234,10 @@ Both engines expose the same surface (`Solve`, `SolveFrame`, `Check`, `SelfTest`
 
 | Build | File | Engine |
 |-------|------|--------|
-| `unix && cgo` | [`engine_unix.go`](../internal/gusseterr/engine_unix.go) | in-process Rust solver through Gusset; `NativeActive()` is true |
-| `!unix \|\| !cgo` | [`engine_other.go`](../internal/gusseterr/engine_other.go) | `SolveFrame` runs the Go oracle; `Solve` runs `EncodePackage`, then `SolveFrame`, then `DecodeResult`, exactly as the native build does; `NativeActive()` is false; `Opens`, `DrainLogs`, `RustAllocatedBytes`, `Close`, `Shutdown` are no-ops or zero |
+| `(linux \|\| darwin) && cgo` | [`engine_unix.go`](../internal/gusseterr/engine_unix.go) | in-process Rust solver through Gusset; `NativeActive()` is true |
+| `!(linux \|\| darwin) \|\| !cgo` | [`engine_other.go`](../internal/gusseterr/engine_other.go) | `SolveFrame` runs the Go oracle; `Solve` runs `EncodePackage`, then `SolveFrame`, then `DecodeResult`, exactly as the native build does; `NativeActive()` is false; `Opens`, `DrainLogs`, `RustAllocatedBytes`, `Close`, `Shutdown` are no-ops or zero |
 
-There is no runtime flag to switch between them: a binary has the native engine if and only if it was built with `unix` and cgo.
+There is no runtime flag to switch between them: a binary has the native engine if and only if it was built on Linux or macOS with `CGO_ENABLED=1` (`cgo` tag enabled).
 
 ### 4.1 The native engine
 
@@ -303,7 +303,7 @@ The analyzer's result is a `*Summary` with `FunctionsAnalyzed`, `FindingsReporte
 
 ### 5.4 Stress families
 
-The stress harness (`tests/stress`) runs all five analyzers, including `errcheck.Analyzer` (`cliAnalyzers` in `harness_test.go`), over `tests/stress/testdata/src`. Its marker convention is `HIT(CODE)` (must fire; a regression lock), `MISS(CODE): reason` (a known hole; the suite goes red if it starts firing so it can be promoted), and `FP(CODE)`. The error-discipline fixtures are:
+The stress harness (`tests/stress`) runs all seven analyzers, including `errcheck.Analyzer` (`cliAnalyzers` in `harness_test.go`), over `tests/stress/testdata/src`. Its marker convention is `HIT(CODE)` (must fire; a regression lock), `MISS(CODE): reason` (a known hole; the suite goes red if it starts firing so it can be promoted), and `FP(CODE)`. The error-discipline fixtures are:
 
 | Package | Targets |
 |---------|---------|
@@ -343,7 +343,7 @@ The native engine needs three things to be true at link time.
 
 The umbrella is the single Rust staticlib in the Go binary. It owns the `Counting<System>` global allocator, installs the solver on opcode 0, and registers the self-test panic opcode (the crate comment of `rust/gusset-engine/src/lib.rs`).
 
-**Without cgo, or off unix.** `engine_unix.go` is excluded and `engine_other.go` is used: no Rust toolchain is needed and no Gusset code is linked into this package, the build needs no `rust/target`, and `Summary.UsedRustGusset` is false. The analyzer's results are the oracle's, which parity testing holds equal to the native engine's on the tested inputs. With cgo enabled on unix but no `rust/target/gusset/libgusset.a` staged, a build of `./cmd/gosree` fails at link time with `ld: library 'gusset' not found` (observed 2026-11-11 in a clean clone, with Gusset coming from the module cache). Under the old `replace => ../gusset` the error was an undefined `_gosree_gusset_init` instead, because the linker fell back to the placeholder archive in the sibling's `target/release`. There is no fallback at link time, since the choice is made by build tags, not by probing for the library. `CGO_ENABLED=0` builds and uses the pure-Go oracle.
+**Without cgo, or off Linux and macOS.** `engine_unix.go` is excluded and `engine_other.go` is used: no Rust toolchain is needed and no Gusset code is linked into this package, the build needs no `rust/target`, and `Summary.UsedRustGusset` is false. The analyzer's results are the oracle's, which parity testing holds equal to the native engine's on the tested inputs. With cgo enabled on Linux or macOS but no `rust/target/gusset/libgusset.a` staged, a build of `./cmd/gosree` fails at link time with `ld: library 'gusset' not found` (observed 2026-11-11 in a clean clone, with Gusset coming from the module cache). Under the old `replace => ../gusset` the error was an undefined `_gosree_gusset_init` instead, because the linker fell back to the placeholder archive in the sibling's `target/release`. There is no fallback at link time, since the choice is made by build tags, not by probing for the library. `CGO_ENABLED=0` builds and uses the pure-Go oracle.
 
 ---
 
