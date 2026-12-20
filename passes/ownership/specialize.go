@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -489,7 +490,7 @@ func findWaitGroupBarrier(callee *ssa.Function, innerMC *ssa.MakeClosure, innerF
 		dones = append(dones, doneSite{ins: insInInner, paramIdx: pIdx, fields: fPath})
 	}
 
-	forEachInstr(innerFn, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(innerFn, func(ins ssa.Instruction) {
 		switch x := ins.(type) {
 		case *ssa.Call:
 			if isWaitGroupMethod(x.Common(), "(*sync.WaitGroup).Done") && len(x.Common().Args) > 0 {
@@ -504,7 +505,7 @@ func findWaitGroupBarrier(callee *ssa.Function, innerMC *ssa.MakeClosure, innerF
 			// Also recognize `defer func() { ... wg.Done() }()` inside the wrapper goroutine.
 			if dmc, ok := cc.Value.(*ssa.MakeClosure); ok {
 				if dfn, ok := dmc.Fn.(*ssa.Function); ok && len(dfn.Blocks) > 0 {
-					forEachInstr(dfn, func(dins ssa.Instruction) {
+					ssautil.ForEachInstr(dfn, func(dins ssa.Instruction) {
 						var dcc *ssa.CallCommon
 						switch dx := dins.(type) {
 						case *ssa.Call:
@@ -537,7 +538,7 @@ func findWaitGroupBarrier(callee *ssa.Function, innerMC *ssa.MakeClosure, innerF
 		// stray Done or negative Add in callee.
 		var addCount int
 		var badOp bool
-		forEachInstr(callee, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(callee, func(ins ssa.Instruction) {
 			c, ok := ins.(*ssa.Call)
 			if !ok {
 				return
@@ -857,7 +858,7 @@ func (st *state) computeSpecializedJoins(g *graph, callIns *ssa.Call, t transfer
 	if !reachableAfter(callIns)(callIns) {
 		var accesses []ssa.Instruction
 		var defers []*ssa.Defer
-		forEachInstr(f, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(f, func(ins ssa.Instruction) {
 			if _, dbg := ins.(*ssa.DebugRef); dbg {
 				return
 			}
@@ -916,7 +917,7 @@ func soleUseAtCall(mc *ssa.MakeClosure, callIns *ssa.Call, slot int) bool {
 // waitMethod, including 1-level same-package wait helpers (e.g. r.waitShutdown()).
 func (st *state) matchingWaitCalls(fn *ssa.Function, baseVal ssa.Value, fieldPath []int, waitMethod string) []ssa.Instruction {
 	var out []ssa.Instruction
-	forEachInstr(fn, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		c, ok := ins.(*ssa.Call)
 		if !ok || c.Common().IsInvoke() || len(c.Common().Args) == 0 {
 			return
@@ -1694,7 +1695,7 @@ func (sg *specGraph) applySpecTargets(ins ssa.Instruction, cc *ssa.CallCommon, r
 			freshResult: sp.freshResult,
 			links:       sp.links,
 		}
-		sg.link(cc, synth, result, -1)
+		sg.link(cc, synth, result, -1, published, rc)
 	}
 	for i, a := range cc.Args {
 		an := sg.val(a)
@@ -1759,7 +1760,7 @@ func (sg *specGraph) applySpecResult(ins ssa.Instruction, cc *ssa.CallCommon, ca
 		links:       spec.links,
 	}
 	name := calleeName(callee)
-	sg.link(cc, synth, result, -1)
+	sg.link(cc, synth, result, -1, published, rc)
 	for i, a := range cc.Args {
 		an := sg.val(a)
 		if an == nil {
