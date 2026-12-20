@@ -82,7 +82,14 @@ func TestStale(t *testing.T) {
 	if len(results) != 1 {
 		t.Fatalf("got %d results, want 1", len(results))
 	}
-	if got := len(results[0].Result.([]annot.Hatch)); got != 1 {
-		t.Errorf("stale hatches: got %d, want 1 (plain)", got)
+	got := results[0].Result.([]annot.Hatch)
+	if len(got) != 2 {
+		t.Fatalf("stale hatches: got %d, want 2 (plain, partialStale SAFE003)", len(got))
+	}
+	if got[0].Rule != "" {
+		t.Errorf("first stale hatch Rule = %q, want empty (whole hatch in plain)", got[0].Rule)
+	}
+	if got[1].Rule != "SAFE003" {
+		t.Errorf("second stale hatch Rule = %q, want SAFE003 (partialStale)", got[1].Rule)
 	}
 }

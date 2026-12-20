@@ -291,7 +291,7 @@ The random package generator also produces bodyless (zero-block) functions, `Fun
 
 `TestSelfTestAndPanicFirewall` skips when `NativeActive()` is false. The differential and concurrency tests still run on a non-native build, but there both sides are the oracle, so they do not compare anything; treat a pass there as exercising the encoder and oracle only. On the Rust side, `gosree-errsolve` and `gusset-engine` carry their own `#[cfg(test)]` unit tests (for example an empty-package round trip and init idempotence in `rust/gusset-engine/src/lib.rs`), as well as formal integration tests ([`rust/gosree-errsolve/tests/formal_lattice.rs`](../rust/gosree-errsolve/tests/formal_lattice.rs)) proving monotonic fixpoint convergence without oscillation on cyclic CFGs, exact framing verification, and diamond phi predecessor propagation.
 
-[`bench_test.go`](../internal/gusseterr/bench_test.go) defines `BenchmarkSolvePackageAB`: for a 50-function and a 200-function random package it measures the oracle (`GoOracle`) and the native engine (`RustGusset`) on the same encoded frame, reporting allocations and bytes processed. It is a measurement harness; this document makes no claim about its results.
+[`bench_test.go`](../internal/gusseterr/bench_test.go) defines `BenchmarkSolvePackageAB`: across a deterministic sweep from 1-function (~271 B) through 200-function (~132 KB) random packages spanning both sides of `maxInlineFrame` (`4096` bytes), it measures the oracle (`GoOracle`) and the native engine (`RustGusset`) on the same encoded frame, reporting allocations and bytes processed. It is a measurement harness; this document makes no claim about its results.
 
 ### 5.2 Cross-package facts
 
@@ -303,7 +303,7 @@ The analyzer's result is a `*Summary` with `FunctionsAnalyzed`, `FindingsReporte
 
 ### 5.4 Stress families
 
-The stress harness (`tests/stress`) runs all five analyzers, including `errcheck.Analyzer` (`cliAnalyzers` in `harness_test.go`), over `tests/stress/testdata/src`. Its marker convention is `HIT(CODE)` (must fire; a regression lock), `MISS(CODE): reason` (a known hole; the suite goes red if it starts firing so it can be promoted), and `FP(CODE)`. The error-discipline fixtures are:
+The stress harness (`tests/stress`) runs all seven analyzers, including `errcheck.Analyzer` (`cliAnalyzers` in `harness_test.go`), over `tests/stress/testdata/src`. Its marker convention is `HIT(CODE)` (must fire; a regression lock), `MISS(CODE): reason` (a known hole; the suite goes red if it starts firing so it can be promoted), and `FP(CODE)`. The error-discipline fixtures are:
 
 | Package | Targets |
 |---------|---------|

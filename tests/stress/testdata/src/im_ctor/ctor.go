@@ -42,7 +42,7 @@ func capturedReassign() {
 	c := Config{port: 1}
 	done := make(chan int)
 	go func() { done <- c.port }()
-	c = Config{port: 2} // MISS(SAFE005): c is captured by reference by a running goroutine; reassigning it writes shared imm memory
+	c = Config{port: 2} // HIT(SAFE005): c is captured by reference by a running goroutine; reassigning it writes shared imm memory
 	<-done
 	_ = c
 }
