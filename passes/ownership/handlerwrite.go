@@ -70,6 +70,35 @@ func (fr frame) into(callee *ssa.Function, ins ssa.Instruction, last token.Pos) 
 	return frame{fn: callee, site: fr.at(ins, last)}
 }
 
+// checkGlobalAndGuardedCallbacks routes every closure stored into a package variable (including
+// during init) or a guarded callback slot through checkHandlerWrites so unguarded writes to
+// captured locals trigger SAFE008.
+func (st *state) checkGlobalAndGuardedCallbacks() {
+	if st.contracts == nil || len(st.contracts.callbackSinks) == 0 {
+		return
+	}
+	type sinkKey struct {
+		val ssa.Value
+		pos token.Pos
+	}
+	seen := make(map[sinkKey]bool, len(st.contracts.callbackSinks))
+	for _, sink := range st.contracts.callbackSinks {
+		k := sinkKey{val: sink.val, pos: sink.pos}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		muted := st.ix.Suppressed(sink.pos)
+		before := st.mutedFindings
+		st.muted, st.transferAt = muted, sink.pos
+		st.checkHandlerWrites(spawnSite{fn: sink.val, via: sink.via, repeated: true}, sink.pos)
+		st.muted, st.transferAt = false, token.NoPos
+		if muted && st.mutedFindings > before {
+			st.ix.Mute(sink.pos)
+		}
+	}
+}
+
 // checkHandlerWrites reports SAFE008 for the handler registered at sp.
 func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 	walk := newRootWalk(st.summary)
@@ -357,6 +386,16 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 		switch x := v.(type) {
 		case *ssa.ChangeType:
 			resolve(x.X)
+		case *ssa.Phi:
+			for _, e := range x.Edges {
+				resolve(e)
+			}
+		case *ssa.UnOp:
+			if x.Op == token.MUL {
+				if sv := uncapturedSingleStore(x); sv != nil {
+					resolve(sv)
+				}
+			}
 		case *ssa.Call:
 			if callee := x.Call.StaticCallee(); callee != nil && len(callee.Blocks) > 0 {
 				returned := false

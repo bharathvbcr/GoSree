@@ -98,7 +98,9 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 	}
 	// A variable published by a closure that captured it (t.held): whether it was the closure's
 	// to publish is said in the closure, where the publish is, and not a second time here.
-	if !borrowEscaped && !isForwardedCallback && !t.held && len(foreign) > 0 {
+	// Guarded-slot transfers (t.guardedSlot) gate SAFE002 so setter methods and callers without
+	// post-publication mutation do not produce noise.
+	if !borrowEscaped && !isForwardedCallback && !t.held && !t.guardedSlot && len(foreign) > 0 {
 		e := st.earliest(foreign)
 		why := "it may alias " + e.desc + st.at(e.pos)
 		if e.desc == what {
@@ -127,6 +129,14 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			g.regionVals[root] = vals
 		}
 	}
+	var skipUse func(ssa.Instruction, bool) bool
+	if t.hasGuardMu && st.guardSums != nil {
+		before := st.locksOf(st.guardSums, g.fn)
+		mu := t.guardMu
+		skipUse = func(ins ssa.Instruction, synced bool) bool {
+			return !synced && before[ins][mu] >= lockWrite
+		}
+	}
 	var joins map[ssa.Instruction]bool
 	joinsReady := false
 	for _, w := range vals {
@@ -142,7 +152,7 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			joins = st.joins(g, t)
 			joinsReady = true
 		}
-		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, nil, &st.useScratch)
+		u, ok := useAfterForGraphSkipping(g, t.instr, t.caseBlock, w, joins, nil, &st.useScratch, skipUse)
 		if !ok {
 			continue
 		}

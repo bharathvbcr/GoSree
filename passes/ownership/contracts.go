@@ -134,9 +134,10 @@ var capContracts = map[string]capContract{
 // capMethod says what a call of an interface method could do: under capContracts, or by what a
 // method of this package does in its own body.
 type capMethod struct {
-	known     bool // some entry or method with a contract could stand behind the call
-	publishes bool // one that could publishes an argument
-	loads     bool // one that could returns memory loaded from a container
+	known        bool // some entry or method with a contract could stand behind the call
+	publishes    bool // one that could publishes an argument
+	cutPublishes bool // one that could publishes via a stdlib/forwarded contract (triggers TransferCut)
+	loads        bool // one that could returns memory loaded from a container
 }
 
 // capMethodKeys lists the keys of capContracts' method entries by method name.
@@ -177,6 +178,7 @@ func (st *state) capMethodFor(recv types.Type, name string) capMethod {
 		c := capContracts[full]
 		m.known = true
 		m.publishes = m.publishes || len(c.publishArgs) > 0
+		m.cutPublishes = m.cutPublishes || len(c.publishArgs) > 0
 		m.loads = m.loads || c.sharedReadOnlyLoad
 	}
 	if ci := st.contracts; ci != nil {
@@ -188,6 +190,9 @@ func (st *state) capMethodFor(recv types.Type, name string) capMethod {
 			// one may do: it is not known here.
 			if len(ci.directPublish[fn]) > 0 || len(ci.callForwards[fn]) > 0 {
 				m.known, m.publishes = true, true
+				if len(ci.callForwards[fn]) > 0 || slices.ContainsFunc(ci.directPublish[fn], func(s pubArgSpec) bool { return !s.guardedSlot }) {
+					m.cutPublishes = true
+				}
 			}
 			if ci.directSharedRet[fn] != "" || len(ci.retForwards[fn]) > 0 {
 				m.known, m.loads = true, true
@@ -370,7 +375,14 @@ type pubArgSpec struct {
 	argIdx             int
 	what               string
 	freezesToImm       bool
+	guardedSlot        bool
 	delegatedToCallers bool
+}
+
+type callbackSink struct {
+	val ssa.Value
+	pos token.Pos
+	via string
 }
 
 type resolvedCallContract struct {
@@ -566,6 +578,14 @@ type contractIndex struct {
 	// methodsNamed lists this package's methods that have a body, by name: the methods an
 	// interface call may reach whose facts this index holds (capMethodFor).
 	methodsNamed map[string][]*ssa.Function
+
+	// initOnly holds the package's initialisation functions (init and init-only helpers),
+	// reused by guardedStoreExempt during contract indexing and graph construction.
+	initOnly map[*ssa.Function]bool
+
+	// callbackSinks records closures or function values stored into package variables (including
+	// during init) or guarded callback slots, in deterministic traversal order, for SAFE008.
+	callbackSinks []callbackSink
 }
 
 // fieldStores returns every value stored into the given field of the struct type with key typ, and
@@ -633,6 +653,7 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 		retFreshButForwards: map[*ssa.Function]bool{},
 		directImports:       map[string]*types.Package{},
 		methodsNamed:        map[string][]*ssa.Function{},
+		initOnly:            st.initFuncs(fns),
 	}
 	st.contracts = ci
 	if st.pass != nil && st.pass.Pkg != nil {
@@ -673,6 +694,19 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 	var wrappers []*ssa.Function
 	// invoked are the names of the methods this package calls through an interface.
 	var invoked []string
+	recordCallbackSink := func(val ssa.Value, pos token.Pos, via string) {
+		if val == nil {
+			return
+		}
+		for _, elem := range appendedValues(val) {
+			if mayHoldCallback(elem) {
+				ci.callbackSinks = append(ci.callbackSinks, callbackSink{val: elem, pos: pos, via: via})
+			}
+		}
+		if mayHoldCallback(val) {
+			ci.callbackSinks = append(ci.callbackSinks, callbackSink{val: val, pos: pos, via: via})
+		}
+	}
 	var opBuf [8]*ssa.Value
 	for _, fn := range scanFns {
 		bodyFn := canonicalBodyFn(fn)
@@ -706,18 +740,30 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 					addBoxedType(x.X.Type())
 				}
 			case *ssa.Store:
+				recordedSink := false
 				if g, ok := x.Addr.(*ssa.Global); ok {
 					ci.globalStores[g] = append(ci.globalStores[g], x.Val)
+					recordCallbackSink(x.Val, posOf(x, x), "package variable "+g.Name())
+					recordedSink = true
 				} else if fa, ok := x.Addr.(*ssa.FieldAddr); ok {
 					if g, ok := fa.X.(*ssa.Global); ok {
 						if ci.globalFieldStores[g] == nil {
 							ci.globalFieldStores[g] = map[int][]ssa.Value{}
 						}
 						ci.globalFieldStores[g][fa.Field] = append(ci.globalFieldStores[g][fa.Field], x.Val)
+						recordCallbackSink(x.Val, posOf(x, x), "package variable "+g.Name())
+						recordedSink = true
 					}
 					if keyStr, ok := derefStructTypeKey(fa.X.Type()); ok {
 						fk := structFieldKey{typ: keyStr, field: fa.Field}
 						ci.structFieldStores[fk] = append(ci.structFieldStores[fk], storedAt(bodyFn, x.Val, fa.X))
+					}
+				}
+				if !recordedSink {
+					if s, ok := st.slotOf(x.Addr); ok {
+						recordCallbackSink(x.Val, posOf(x, x), "guarded "+s.name())
+					} else if g, ok := st.globalRoot(x.Addr); ok && g.Pkg == st.ssa.Pkg {
+						recordCallbackSink(x.Val, posOf(x, x), "package variable "+g.Name())
 					}
 				}
 				if keyStr, ok := structValueTypeKey(x.Val.Type()); ok {
@@ -730,6 +776,12 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 					default:
 						ci.funcPointerStores = append(ci.funcPointerStores, storedAt(bodyFn, x.Val, x.Addr))
 					}
+				}
+			case *ssa.MapUpdate:
+				if s, ok := st.slotOf(x.Map); ok {
+					recordCallbackSink(x.Value, posOf(x, x), "guarded "+s.name())
+				} else if g, ok := st.globalRoot(x.Map); ok && g.Pkg == st.ssa.Pkg {
+					recordCallbackSink(x.Value, posOf(x, x), "package variable "+g.Name())
 				}
 			case ssa.CallInstruction:
 				cc := x.Common()
@@ -826,17 +878,24 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 		specs := into[fn]
 		for i := range specs {
 			if specs[i].argIdx == spec.argIdx {
+				updated := false
 				if specs[i].freezesToImm && !spec.freezesToImm {
 					specs[i].freezesToImm = false
-					return true
+					updated = true
 				}
-				return false
+				if specs[i].guardedSlot && !spec.guardedSlot {
+					specs[i].guardedSlot = false
+					specs[i].what = spec.what
+					updated = true
+				}
+				return updated
 			}
 		}
 		into[fn] = append(specs, pubArgSpec{
 			argIdx:       spec.argIdx,
 			what:         spec.what,
 			freezesToImm: spec.freezesToImm,
+			guardedSlot:  spec.guardedSlot,
 		})
 		return true
 	}
@@ -845,6 +904,19 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 	}
 
 	// Base forwarding rules inside each function body.
+	recordGuardedPublish := func(bodyFn *ssa.Function, ins ssa.Instruction, dst, val ssa.Value) {
+		s, ok := st.guardedStoreSlot(bodyFn, ins, dst, val)
+		if !ok {
+			return
+		}
+		payload := unwrapPublishedArg(val)
+		what := "stored in guarded " + s.name()
+		if pArg := paramFlowIndex(payload, bodyFn); pArg >= 0 {
+			addDirectPublish(bodyFn, pubArgSpec{argIdx: pArg, what: what, guardedSlot: true})
+		} else if free := capturedVariableRead(payload, bodyFn); free >= 0 {
+			addPublish(ci.freePublish, bodyFn, pubArgSpec{argIdx: free, what: what, guardedSlot: true})
+		}
+	}
 	for _, fn := range fns {
 		bodyFn := canonicalBodyFn(fn)
 		if len(bodyFn.Blocks) == 0 {
@@ -852,6 +924,15 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 		}
 		retCalls := returnedCallsOf(bodyFn)
 		ssautil.ForEachInstr(bodyFn, func(ins ssa.Instruction) {
+			if len(st.ix.Guarded) > 0 {
+				switch x := ins.(type) {
+				case *ssa.Store:
+					recordGuardedPublish(bodyFn, x, x.Addr, x.Val)
+				case *ssa.MapUpdate:
+					recordGuardedPublish(bodyFn, x, x.Map, x.Key)
+					recordGuardedPublish(bodyFn, x, x.Map, x.Value)
+				}
+			}
 			cIns, ok := ins.(ssa.CallInstruction)
 			if !ok {
 				return
@@ -960,11 +1041,12 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 								argIdx:       pArg,
 								what:         spec.what,
 								freezesToImm: spec.freezesToImm,
+								guardedSlot:  spec.guardedSlot,
 							}) {
 								changed = true
 							}
 						} else if free := capturedVariableRead(unwrapPublishedArg(cc.Args[spec.argIdx]), bodyFn); free >= 0 {
-							if addPublish(ci.freePublish, bodyFn, pubArgSpec{argIdx: free, what: spec.what, freezesToImm: spec.freezesToImm}) {
+							if addPublish(ci.freePublish, bodyFn, pubArgSpec{argIdx: free, what: spec.what, freezesToImm: spec.freezesToImm, guardedSlot: spec.guardedSlot}) {
 								changed = true
 							}
 						}
@@ -993,12 +1075,12 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 						}
 						switch b := mc.Bindings[fp.argIdx].(type) {
 						case *ssa.FreeVar:
-							if free := slices.Index(bodyFn.FreeVars, b); free >= 0 && addPublish(ci.freePublish, bodyFn, pubArgSpec{argIdx: free, what: fp.what, freezesToImm: fp.freezesToImm}) {
+							if free := slices.Index(bodyFn.FreeVars, b); free >= 0 && addPublish(ci.freePublish, bodyFn, pubArgSpec{argIdx: free, what: fp.what, freezesToImm: fp.freezesToImm, guardedSlot: fp.guardedSlot}) {
 								changed = true
 							}
 						case *ssa.Alloc:
 							for _, p := range parametersHeld(b, bodyFn) {
-								if addDirectPublish(bodyFn, pubArgSpec{argIdx: p, what: fp.what, freezesToImm: fp.freezesToImm}) {
+								if addDirectPublish(bodyFn, pubArgSpec{argIdx: p, what: fp.what, freezesToImm: fp.freezesToImm, guardedSlot: fp.guardedSlot}) {
 									changed = true
 								}
 							}
@@ -1513,6 +1595,7 @@ func mergeCandidateOutcomes(cands []candOutcome, incomplete bool) (resolvedCallC
 	type pubAcc struct {
 		what         string
 		freezesToImm bool
+		guardedSlot  bool
 	}
 	pubByIdx := map[int]pubAcc{}
 	var pubOrder []int
@@ -1544,9 +1627,13 @@ func mergeCandidateOutcomes(cands []candOutcome, incomplete bool) (resolvedCallC
 		for _, p := range c.publishArgs {
 			if prev, exists := pubByIdx[p.argIdx]; exists {
 				prev.freezesToImm = prev.freezesToImm && p.freezesToImm
+				if prev.guardedSlot && !p.guardedSlot {
+					prev.guardedSlot = false
+					prev.what = p.what
+				}
 				pubByIdx[p.argIdx] = prev
 			} else {
-				pubByIdx[p.argIdx] = pubAcc{what: p.what, freezesToImm: p.freezesToImm}
+				pubByIdx[p.argIdx] = pubAcc{what: p.what, freezesToImm: p.freezesToImm, guardedSlot: p.guardedSlot}
 				pubOrder = append(pubOrder, p.argIdx)
 			}
 		}
@@ -1563,6 +1650,7 @@ func mergeCandidateOutcomes(cands []candOutcome, incomplete bool) (resolvedCallC
 			what:   acc.what,
 			// Frozen only if every callee freezes it, and not every callee is known.
 			freezesToImm: acc.freezesToImm && !incomplete,
+			guardedSlot:  acc.guardedSlot,
 		})
 	}
 	return resolvedCallContract{
@@ -1845,6 +1933,7 @@ func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, 
 						argIdx:       aIdx,
 						what:         p.what,
 						freezesToImm: p.freezesToImm,
+						guardedSlot:  p.guardedSlot,
 					})
 					out.matched = true
 					publishes = true
@@ -1905,6 +1994,7 @@ func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, 
 			argIdx:       idx,
 			what:         dp.what,
 			freezesToImm: dp.freezesToImm,
+			guardedSlot:  dp.guardedSlot,
 		})
 		out.matched = true
 	}
@@ -2380,4 +2470,93 @@ func invokedThrough(f *ssa.Function, names []string) []string {
 		}
 	})
 	return names
+}
+
+// guardedStoreSlot reports whether storing val into dst at ins in fn publishes a non-shareable
+// value into a //gosree:guarded_by slot (excluding guard-exempt initialisation and same-mutex moves).
+func (st *state) guardedStoreSlot(fn *ssa.Function, ins ssa.Instruction, dst, val ssa.Value) (slot, bool) {
+	if val == nil {
+		return slot{}, false
+	}
+	payload := unwrapPublishedArg(val)
+	if payload == nil {
+		return slot{}, false
+	}
+	if _, isConst := payload.(*ssa.Const); isConst || st.cls.Shareable(payload.Type()) {
+		return slot{}, false
+	}
+	s, ok := st.slotOf(dst)
+	if !ok {
+		return slot{}, false
+	}
+	if src, ok := st.slotOf(payload); ok && s.known && src.known && s.muPath == src.muPath {
+		return slot{}, false // moved within memory the same mutex guards
+	}
+	if st.guardedStoreExempt(fn, ins, s) {
+		return slot{}, false
+	}
+	return s, true
+}
+
+// guardedStoreExempt reports guarded-slot stores that occur before the guarded object is shared
+// (init-only package variables, unshared guarded locals, and constructors filling in a fresh
+// allocation). It mirrors guardExempt without needing final alias graphs so it can run during
+// buildContractIndex and buildGraph.
+func (st *state) guardedStoreExempt(fn *ssa.Function, ins ssa.Instruction, s slot) bool {
+	if _, ok := s.base.root.(*ssa.Global); ok && !s.v.IsField() {
+		return st.contracts != nil && st.contracts.initOnly[fn]
+	}
+	if lg, ok := st.localGuards[s.base.root]; ok && lg.v == s.v {
+		a, ok := s.base.root.(*ssa.Alloc)
+		return ok && a.Parent() == fn && !sharedBefore(a, ins)
+	}
+	if !s.known {
+		return false
+	}
+	root, ok := s.base.root.(*ssa.Alloc)
+	if !ok || root.Parent() != fn {
+		return false
+	}
+	if root.Comment == "complit" {
+		pos := ins.Pos()
+		if store, ok := ins.(*ssa.Store); ok && !pos.IsValid() {
+			pos = store.Addr.Pos()
+		}
+		if pos.IsValid() && st.inComplit(root, pos) {
+			return true
+		}
+	}
+	return !sharedBefore(root, ins)
+}
+
+// mayHoldCallback reports whether v may carry a closure or function value (directly or boxed in an interface).
+func mayHoldCallback(v ssa.Value) bool {
+	if v == nil {
+		return false
+	}
+	v = unwrapPublishedArg(v)
+	if v == nil {
+		return false
+	}
+	if _, isConst := v.(*ssa.Const); isConst {
+		return false
+	}
+	if _, isClosure := v.(*ssa.MakeClosure); isClosure {
+		return true
+	}
+	_, isSig := v.Type().Underlying().(*types.Signature)
+	return isSig
+}
+
+// appendedValues extracts the element values appended by a builtin append call, if v is one.
+func appendedValues(v ssa.Value) []ssa.Value {
+	c, ok := v.(*ssa.Call)
+	if !ok || c.Call.IsInvoke() || len(c.Call.Args) != 2 {
+		return nil
+	}
+	b, ok := c.Call.Value.(*ssa.Builtin)
+	if !ok || b.Name() != "append" {
+		return nil
+	}
+	return argValues(c.Call.Args[1])
 }

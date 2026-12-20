@@ -82,6 +82,14 @@ type transfer struct {
 	opPos        token.Pos
 	index        int
 	freezesToImm bool
+	// guardedSlot: this publish originates from a store into a //gosree:guarded_by slot (directly
+	// or through a helper's directPublish contract). SAFE002 is gated on guarded-slot transfers
+	// so setter methods and callers without post-publication mutation do not produce noise.
+	guardedSlot bool
+	// hasGuardMu / guardMu: when set, writes to the published value while guardMu stays
+	// write-locked continuously after instr remain valid (checked against lockset state).
+	hasGuardMu bool
+	guardMu    guardPath
 	// held: v is the address of a variable, and what is transferred is the variable's value: a
 	// closure that captured the variable publishes it (transferHeld). The variable and its
 	// value are one region, so the checks read v's as for any transfer.
@@ -404,6 +412,14 @@ func (g *graph) instr(ins ssa.Instruction) {
 			}
 		}
 	case *ssa.Store:
+		if len(g.st.ix.Guarded) > 0 {
+			if s, ok := g.st.guardedStoreSlot(g.fn, ins, ins.Addr, ins.Val); ok {
+				payload := unwrapPublishedArg(ins.Val)
+				g.transferGuardedStore(ins, payload, s)
+				g.writtenCaptures(ins, payload, "captured by a closure stored in guarded "+s.name()+", which may write it")
+				return
+			}
+		}
 		vn := g.val(ins.Val)
 		if vn == nil {
 			return
@@ -416,6 +432,14 @@ func (g *graph) instr(ins ssa.Instruction) {
 	case *ssa.MapUpdate:
 		mn := g.val(ins.Map)
 		for _, x := range []ssa.Value{ins.Key, ins.Value} {
+			if len(g.st.ix.Guarded) > 0 {
+				if s, ok := g.st.guardedStoreSlot(g.fn, ins, ins.Map, x); ok {
+					payload := unwrapPublishedArg(x)
+					g.transferGuardedStore(ins, payload, s)
+					g.writtenCaptures(ins, payload, "captured by a closure stored in guarded "+s.name()+", which may write it")
+					continue
+				}
+			}
 			if xn := g.val(x); xn != nil {
 				if mn != nil {
 					g.union(g.pointee(mn), xn)
@@ -478,6 +502,26 @@ func (g *graph) transferWithOp(ins ssa.Instruction, v ssa.Value, opPos token.Pos
 // parameter (event.byContract).
 func (g *graph) transferPublish(ins ssa.Instruction, v ssa.Value, index int, what string, freezesToImm bool) {
 	g.transferFull(ins, nil, v, token.NoPos, index, what, freezesToImm, g.publishedParam(v))
+}
+
+func (g *graph) transferGuardedPublish(ins ssa.Instruction, v ssa.Value, index int, what string, hasGuardMu bool, guardMu guardPath) {
+	g.transfers = append(g.transfers, transfer{
+		instr:       ins,
+		v:           v,
+		pos:         ins.Pos(),
+		what:        what,
+		index:       index,
+		guardedSlot: true,
+		hasGuardMu:  hasGuardMu,
+		guardMu:     guardMu,
+	})
+	e := ev(evTransfer, ins, what)
+	e.byContract = g.publishedParam(v)
+	g.add(g.val(v), e)
+}
+
+func (g *graph) transferGuardedStore(ins ssa.Instruction, v ssa.Value, s slot) {
+	g.transferGuardedPublish(ins, v, -1, "stored in guarded "+s.name(), s.known, s.muPath)
 }
 
 // publishedParam is 1 + the index of the parameter v comes from, when the index records that this
@@ -573,7 +617,7 @@ func (g *graph) transferFull(ins ssa.Instruction, cb *ssa.BasicBlock, v ssa.Valu
 // transferHeld records that ins publishes the value of the variable at cell: a closure called at
 // ins captured the variable and publishes it. cell is the variable's address as this function
 // has it, its own or one it captured itself.
-func (g *graph) transferHeld(ins ssa.Instruction, cell ssa.Value, what string, freezesToImm bool) {
+func (g *graph) transferHeld(ins ssa.Instruction, cell ssa.Value, what string, freezesToImm, guardedSlot bool) {
 	cn := g.val(cell)
 	if cn == nil {
 		return
@@ -585,6 +629,7 @@ func (g *graph) transferHeld(ins ssa.Instruction, cell ssa.Value, what string, f
 		what:         what,
 		index:        -1,
 		freezesToImm: freezesToImm,
+		guardedSlot:  guardedSlot,
 		held:         true,
 	})
 	e := ev(evTransfer, ins, what)
@@ -1247,7 +1292,24 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 			if _, isConst := payload.(*ssa.Const); isConst || g.st.cls.Shareable(payload.Type()) {
 				continue
 			}
-			g.transferPublish(ins, payload, idx, spec.what, spec.freezesToImm)
+			if spec.guardedSlot {
+				var guardMu guardPath
+				hasGuardMu := false
+				if !cc.IsInvoke() {
+					if callee := cc.StaticCallee(); callee != nil && len(g.st.holdsOf(callee)) == 1 {
+						var recv ssa.Value
+						if len(cc.Args) > 0 {
+							recv = cc.Args[0]
+						}
+						if paths := g.st.holdsPaths(callee, recv); len(paths) == 1 && paths[0].root != nil {
+							guardMu, hasGuardMu = paths[0], true
+						}
+					}
+				}
+				g.transferGuardedPublish(ins, payload, idx, spec.what, hasGuardMu, guardMu)
+			} else {
+				g.transferPublish(ins, payload, idx, spec.what, spec.freezesToImm)
+			}
 			g.writtenCaptures(ins, payload, "captured by a closure "+spec.what+", which may write it")
 		}
 	}
@@ -1259,7 +1321,7 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 // of a type that is safe to share. A call of an interface method can publish only if a method that
 // could stand behind it does (capMethodFor).
 func (g *graph) couldPublish(cc *ssa.CallCommon, rc resolvedCallContract) bool {
-	if cc.IsInvoke() && !g.st.capMethodFor(cc.Value.Type(), cc.Method.Name()).publishes {
+	if cc.IsInvoke() && !g.st.capMethodFor(cc.Value.Type(), cc.Method.Name()).cutPublishes {
 		return false
 	}
 	for i, a := range cc.Args {
@@ -1419,7 +1481,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			published := false
 			for _, spec := range publishes {
 				if spec.argIdx == j && !deferred {
-					g.transferHeld(ins, b, spec.what, spec.freezesToImm)
+					g.transferHeld(ins, b, spec.what, spec.freezesToImm, spec.guardedSlot)
 					published = true
 				}
 			}

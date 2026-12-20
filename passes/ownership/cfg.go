@@ -380,6 +380,10 @@ func tier1MayHaveUseAfter(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 }
 
 func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins map[ssa.Instruction]bool, reach *transferReach, sc *useAfterScratch) (use, bool) {
+	return useAfterForGraphSkipping(g, s, cb, w, joins, reach, sc, nil)
+}
+
+func useAfterForGraphSkipping(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins map[ssa.Instruction]bool, reach *transferReach, sc *useAfterScratch, skipUse func(ssa.Instruction, bool) bool) (use, bool) {
 	def, _ := w.(ssa.Instruction)
 	fn := s.Parent()
 	startBlock := s.Block()
@@ -432,7 +436,7 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 				break
 			}
 			if _, isPhi := ins.(*ssa.Phi); !isPhi {
-				if _, dbg := ins.(*ssa.DebugRef); !dbg && usesValueWithBuf(ins, w, sc.opBuf) {
+				if _, dbg := ins.(*ssa.DebugRef); !dbg && usesValueWithBuf(ins, w, sc.opBuf) && (skipUse == nil || !skipUse(ins, synced)) {
 					u := use{at: ins, pos: posOfWithGraph(g, ins, s), synced: synced}
 					if !synced {
 						return u, true

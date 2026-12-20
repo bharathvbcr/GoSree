@@ -324,6 +324,9 @@ func run(pass *analysis.Pass) (any, error) {
 	st.exportFacts(fns)
 	st.collectGlobalMutations(fns)
 
+	if len(st.ix.Guarded) > 0 {
+		st.ensureGuardSummaries(fns)
+	}
 	for _, fn := range fns {
 		if len(fn.Blocks) == 0 {
 			continue
@@ -332,6 +335,7 @@ func run(pass *analysis.Pass) (any, error) {
 		st.checkTransfers(g)
 		st.checkImmStores(fn)
 	}
+	st.checkGlobalAndGuardedCallbacks()
 	st.checkSharedLoadWrites(fns)
 	st.checkGlobals()
 	st.checkGuarded(fns)

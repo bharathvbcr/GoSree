@@ -20,7 +20,7 @@ func register() {
 	regMu.Lock()
 	registry["a"] = j
 	regMu.Unlock()
-	j.ID = 1 // MISS(SAFE003): the map is guarded, the job in it is not; after Unlock the publisher writes j while bumpRegistered writes it under the lock
+	j.ID = 1 // HIT(SAFE003)
 }
 
 func bumpRegistered() {
@@ -53,7 +53,7 @@ func hubPublish(h *Hub) {
 	h.mu.Lock()
 	h.cur = j
 	h.mu.Unlock()
-	j.ID = 1 // MISS(SAFE003): j is stored into a guarded field of a Hub whose loop already runs on another goroutine; the write after Unlock races with loop
+	j.ID = 1 // HIT(SAFE003)
 }
 
 // control: a package-level channel is still a send.
@@ -72,7 +72,7 @@ var hook func()
 
 func init() {
 	n := 0
-	hook = func() { n++ } // MISS(SAFE008): hook is called from two goroutines at once (callHooks) and n++ races with itself; neither SAFE006 (written only in init) nor a transfer (each goroutine loads hook itself) sees it
+	hook = func() { n++ } // HIT(SAFE008)
 }
 
 func callHooks() {

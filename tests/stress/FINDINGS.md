@@ -29,12 +29,12 @@ Fixture suite (`tests/stress`), 146 packages in 136 roots (this line read 144 an
 |---|---|---|---|
 | SAFE001 unsafe ban | 57 | 3 | 0 |
 | SAFE002 not owned | 33 | 0 | 9 |
-| SAFE003 use after move | 179 | 44 | 12 |
+| SAFE003 use after move | 182 | 41 | 12 |
 | SAFE004 moved and escapes | 3 | 0 | 1 |
 | SAFE005 immutability | 52 | 8 | 4 |
 | SAFE006 package variables | 22 | 7 | 1 |
 | SAFE007 directives | 77 | 1 | 0 |
-| SAFE008 handler writes | 20 | 13 | 0 |
+| SAFE008 handler writes | 21 | 12 | 0 |
 | SAFE009 lock discipline | 41 | 25 | 7 |
 | BORROW001 storage | 33 | 0 | 1 |
 | BORROW002 conflicts | 30 | 1 | 3 |
@@ -47,7 +47,7 @@ Fixture suite (`tests/stress`), 146 packages in 136 roots (this line read 144 an
 | ERR004 typed nil boxed into error | 11 | 1 | 0 |
 | ERR005 writable resource Close error discarded | 24 | 11 | 1 |
 | NORULE (no rule claims it) | 0 | 63 | 0 |
-| **Total** | **644** | **183** | **46** |
+| **Total** | **648** | **179** | **46** |
 
 The ERR005 row changed again on 2026-11-13 by 4 hits and -4 misses, all in `er_closureclose` (card ft-fe6e): a closure writes and its creator defers the Close; the creator writes and a closure closes; a closure defers the Close and its creator runs it after writing; a range-over-func body writes and a closure in it closes. A closure called once, on every path to a return, whose value is not stored, passed, deferred, started or returned, is replayed at its call: its writes mark the captured variable written and its discarded Closes, deferred or not, close it there. A captured variable the closure stores to or leaks is not replayed, and a Close of a variable the closure itself writes stays with the closure's own flow, so no Close is reported twice. The ten markers left are a closure that is deferred, escapes or is a range-over-func body, and a resource reached through a field or a pointer.
 
@@ -64,8 +64,8 @@ The SAFE003 row changed on 2026-11-12: five known misses are reported and their 
 `sp_table` and `sp_w_methodvalue`. No other marker changed in that day's seven commits.
 
 Runtime witnesses: 58 programs carry a `WITNESS` marker, 45 for the race detector and 13 for a panic
-or fatal error, and `TestWitnesses` passes on all 58 (the runtime convicts every one). For 33 of
-them the checker accepts the program (the file carries a `MISS`); the other 25 carry no `MISS` and
+or fatal error, and `TestWitnesses` passes on all 58 (the runtime convicts every one). For 32 of
+them the checker accepts the program (the file carries a `MISS`); the other 26 carry no `MISS` and
 at least one `HIT`, so the hazard is reported statically. Both numbers were counted from the files
 at `dcbc28b`. This text said 37 and 21 before; by the same count it was 34 and 24 until
 `sp_w_methodvalue` was promoted on 2026-11-12. Known analyzer crashes: 0.

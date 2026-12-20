@@ -29,6 +29,6 @@ func main() {
 	regMu.Unlock()
 	done := make(chan struct{})
 	go bump(done)
-	j.ID = 1 // MISS(SAFE003): j is reachable from the registry, and bump writes it under a lock this write does not hold
+	j.ID = 1 // HIT(SAFE003)
 	<-done
 }
