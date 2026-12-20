@@ -12,7 +12,7 @@ This document describes the architectural subsystems, static analysis pipelines,
 
 ## 1. High-Level System Architecture
 
-`gosree` operates as a set of modular analyzers built on the official Go analysis framework (`golang.org/x/tools/go/analysis`, pinned in [`go.mod`](../go.mod)) and the SSA intermediate representation (`golang.org/x/tools/go/ssa`). The driver is `cmd/gosree`, a `multichecker` that registers five analyzers: `annot`, `safeunsafe`, `safeownership`, `borrow` and `safeerr`.
+`gosree` operates as a set of modular analyzers built on the official Go analysis framework (`golang.org/x/tools/go/analysis`, pinned in [`go.mod`](../go.mod)) and the SSA intermediate representation (`golang.org/x/tools/go/ssa`). The driver is `cmd/gosree`, a `multichecker` that registers the seven analyzers of `pipeline.Analyzers()`: `safeannot`, `safeunsafe`, `safeownership`, `borrow`, `safeerr`, `syncproto` and `safestale`.
 
 ```mermaid
 flowchart TD
@@ -152,7 +152,7 @@ The directive engine extracts safety claims, capabilities, and suppression scope
   - Deep immutability on a type: `//gosree:imm`
   - Concurrency locks: `//gosree:guarded_by <mu>` on a field, package variable or local, and `//gosree:holds <mu>` on a function
   - Local borrow bindings on an assignment: `//gosree:mut`, `//gosree:rob`, or inline `/*gosree:mut*/`, `/*gosree:rob*/`
-  - Scoped suppressions: `//gosree:unsafe <reason>`
+  - Scoped suppressions: `//gosree:unsafe(RULE[,RULE]) <reason>`, local to their own position; a bare `//gosree:unsafe` is `SAFE007` and mutes nothing
 - **Output Data Structure:** Produces an [`*annot.Index`](../internal/annot/annot.go) exported as the `analysis.Pass` result. It holds the `//gosree:unsafe` scopes (with a record of which ones muted a finding), `IsoVars`, `ImmTypes`, `Guarded`, `Holds`, `MubVars`, `RobVars` and `Borrows`.
 
 ### 3.2 Second-Class Borrow Checker ([`passes/borrow`](../passes/borrow/borrow.go))
@@ -234,7 +234,7 @@ stateDiagram-v2
 
 `safeerr` enforces `ERR001`-`ERR005` (discarded errors, unchecked companion values, lost or shadowed errors, typed-nil errors, dropped `Close()` on writable resources). Rule semantics and engine internals are in [ERROR_DISCIPLINE.md](ERROR_DISCIPLINE.md); this section covers only where it sits in the system.
 
-**Ordering.** `safeerr` requires `annot.Analyzer` and `buildssa.Analyzer` only (`Analyzer.Requires` in `errcheck.go`). It does not depend on `unsafeban`, `ownership` or `borrow`, so it is independent of them; the multichecker lists it last (`analyzers` in `cmd/gosree/main.go`). The `safestale` analyzer (`internal/annot/stale`) requires all five analyzers, so that a `//gosree:unsafe` is judged stale only after every rule, including `ERR*`, has had the chance to mute against it. It is defined but unregistered: only `annot`, `unsafeban`, `ownership`, `borrow` and `errcheck` run in `cmd/gosree`, and `safestale` is exercised only by its own test.
+**Ordering.** `safeerr` requires `annot.Analyzer` and `buildssa.Analyzer` only (`Analyzer.Requires` in `errcheck.go`). It does not depend on `unsafeban`, `ownership` or `borrow`, so it is independent of them; `pipeline.Analyzers()` lists it after `borrow`. The `safestale` analyzer (`internal/annot/stale`) requires the six analyzers before it, `syncproto` included, so that a `//gosree:unsafe` is judged stale only after every rule, including `ERR*` and `SYNC*`, has had the chance to mute against it; it is registered last in `cmd/gosree` and `gosree-gate`.
 
 ```mermaid
 flowchart LR
@@ -387,14 +387,18 @@ flowchart TD
     cmd_gosree --> passes_borrow["passes/borrow"]
     cmd_gosree --> passes_ownership["passes/ownership"]
     cmd_gosree --> passes_errcheck["passes/errcheck"]
+    cmd_gosree --> passes_syncproto["passes/syncproto"]
+    cmd_gosree --> internal_stale
 
     passes_unsafeban --> internal_annot
     passes_borrow --> internal_annot
     passes_ownership --> internal_annot
     passes_errcheck --> internal_annot
+    passes_syncproto --> internal_annot
     passes_errcheck --> internal_gusseterr["internal/gusseterr"]
     internal_gusseterr -.->|"unix and cgo"| rust_engine["rust/gosree-errsolve\n(via gusset)"]
-    internal_stale["internal/annot/stale (defined, unregistered)"] --> passes_errcheck
+    internal_stale["internal/annot/stale"] --> passes_errcheck
+    internal_stale --> passes_syncproto
     internal_stale --> passes_ownership
     internal_stale --> passes_borrow
     internal_stale --> passes_unsafeban
