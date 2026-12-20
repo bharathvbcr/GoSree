@@ -26,7 +26,7 @@ func (l *Log) locked(s string) {
 }
 
 func (l *Log) unlocked(s string) {
-	l.buf.WriteString(s) // HIT(SAFE009)
+	l.buf.WriteString(s) // HIT(SAFE009): writes the guarded buffer with no lock held
 }
 
 func main() {

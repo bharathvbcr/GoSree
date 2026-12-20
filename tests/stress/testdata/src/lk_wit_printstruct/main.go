@@ -36,7 +36,7 @@ func main() {
 		}
 	}()
 	for range 200 {
-		fmt.Fprintf(io.Discard, "%+v\n", s) // HIT(SAFE009)
+		fmt.Fprintf(io.Discard, "%+v\n", s) // HIT(SAFE009): reads s.n without s.mu
 	}
 	wg.Wait()
 }

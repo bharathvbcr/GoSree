@@ -238,7 +238,7 @@ func globalCallbackUnlock(done func()) {
 func (s *S) earlyReturnLeak(n int) bool {
 	s.mu.Lock()
 	if s.n < n {
-		return false // want `SAFE009: mutex mu is acquired in earlyReturnLeak and left held on this return path while another return releases it`
+		return false // want `SAFE009: early return still holds s\.mu while other return paths release it`
 	}
 	s.n -= n
 	s.mu.Unlock()
@@ -248,7 +248,7 @@ func (s *S) earlyReturnLeak(n int) bool {
 func (s *S) earlyReturnBeforeDefer(n int) bool {
 	s.mu.Lock()
 	if s.n < n {
-		return false // want `SAFE009: mutex mu is acquired in earlyReturnBeforeDefer and left held on this return path while another return releases it`
+		return false // want `SAFE009: early return still holds s\.mu while other return paths release it`
 	}
 	defer s.mu.Unlock()
 	s.n -= n
