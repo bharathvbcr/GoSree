@@ -9,5 +9,9 @@ description = "GoSree abstract-interpretation CFG/SSA solver for error-disciplin
 name = "gosree_errsolve"
 path = "src/lib.rs"
 
+[[bench]]
+name = "solver"
+harness = false
+
 [lints]
 workspace = true

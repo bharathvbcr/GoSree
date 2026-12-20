@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main, master]
   workflow_dispatch:
+    inputs:
+      allow_no_base:
+        description: "Allow a manual benchmark run to pass when no base revision is available"
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -151,6 +156,25 @@ jobs:
           fi
           go test -timeout 30m -count=1 ./...
 
+      - name: Cross-target pure-Go fallback verification
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          for target in freebsd:amd64 openbsd:amd64 netbsd:amd64 illumos:amd64 solaris:amd64 aix:ppc64; do
+            os="${target%%:*}"
+            arch="${target##*:}"
+            files="$(GOOS="$os" GOARCH="$arch" CGO_ENABLED=1 go list -f '{{.GoFiles}} {{.CgoFiles}}' ./internal/gusseterr)"
+            echo "$os/$arch CGO_ENABLED=1: $files"
+            echo "$files" | grep -q "engine_other.go"
+            # A `!`-negated command never trips `set -e`, so fail explicitly.
+            if echo "$files" | grep -q "engine_unix.go"; then
+              echo "::error::$os/$arch selected engine_unix.go"
+              exit 1
+            fi
+          done
+
       - name: Bounded Go differential smoke fuzzing
         shell: bash
         env:
@@ -184,16 +208,18 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           echo "/tmp/lean4checker/.lake/build/bin" >> "$GITHUB_PATH"
 
-      - name: Verify FeatherweightGoSree.lean under Lean 4 kernel and lean4checker --fresh
+      - name: Verify FeatherweightGoSree and ErrSolveSoundness under Lean 4 kernel and lean4checker --fresh
         working-directory: specs
         shell: bash
         run: |
           set -euo pipefail
           lake build -- -DwarningAsError=true
           lake env lean4checker --fresh FeatherweightGoSree
+          lake env lean4checker --fresh ErrSolveSoundness
           lake env lean --stdin <<'EOF'
           import Lean
           import FeatherweightGoSree
+          import ErrSolveSoundness
           open Lean Elab Command in
           #eval show CommandElabM Unit from do
             let env ← getEnv
@@ -228,6 +254,100 @@ jobs:
                       for ax in st.axioms do
                         if !(allowedAx.contains ax) then
                           throwError s!"TCB declaration {cname} depends on non-standard axiom {ax}"
+          EOF
+
+  verify-musl:
+    name: Alpine musl (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - name: Checkout GoSree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned Gusset sibling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: 0ab48cae95fe126b94cc02189b88f47f36da19f1
+          path: third_party/gusset
+          persist-credentials: false
+
+      # GitHub Actions does not support JavaScript actions (such as actions/checkout)
+      # inside Alpine containers on Linux Arm64 runners, so run checkout on the host
+      # runner and execute the Alpine musl build and test suite via docker run.
+      - name: Build and test inside Alpine musl container
+        shell: bash
+        run: |
+          set -euo pipefail
+          # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+          ALPINE_IMAGE="golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c"
+          docker run --rm -i \
+            -v "$GITHUB_WORKSPACE:/work/GoSree" \
+            -w /work/GoSree \
+            "$ALPINE_IMAGE" \
+            sh -eu <<'EOF'
+          apk add --no-cache bash build-base musl-dev binutils git
+          apk info -v | sort
+          bash -euo pipefail <<'BASH'
+          git config --global --add safe.directory /work/GoSree
+          git config --global --add safe.directory /work/GoSree/third_party/gusset
+
+          RUSTUP_VERSION=1.29.2
+          RUSTUP_INIT_SHA256_X86_64_MUSL=2ba97d668c06dc4b1884f2a3fa6f4cf14b9bd0c1db379af7e4f87a705ff19edd
+          RUSTUP_INIT_SHA256_AARCH64_MUSL=7fdbb23acf6495efee2e371580c52b365917551b4835090a225c44ac30915235
+          case "$(uname -m)" in
+            x86_64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            aarch64)
+              wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/aarch64-unknown-linux-musl/rustup-init"
+              echo "$RUSTUP_INIT_SHA256_AARCH64_MUSL  /tmp/rustup-init" | sha256sum -c -
+              ;;
+            *)
+              echo "::error::unsupported musl architecture: $(uname -m)"
+              exit 1
+              ;;
+          esac
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --default-toolchain stable --profile minimal
+          export PATH="$HOME/.cargo/bin:$PATH"
+
+          src="/work/GoSree/third_party/gusset"
+          dest="/work/gusset"
+          test -f "$src/go.mod"
+          test -f "$src/crates/gusset/Cargo.toml"
+          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+            ln -s "$src" "$dest"
+          fi
+          test -f "$dest/go.mod"
+
+          # The Go half of gusset comes from the go.mod pin and the Rust half from the
+          # sibling checkout above; they must be the same commit. This parses a
+          # pseudo-version (v0.0.0-<date>-<12-hex>) and must change if a tag is pinned.
+          version="$(go list -m -f '{{.Version}}' github.com/bharathvbcr/gusset)"
+          pinned="${version##*-}"
+          checkout="$(git -C third_party/gusset rev-parse --short=12 HEAD)"
+          echo "go.mod pins gusset $version; Rust checkout is $checkout"
+          [[ "$pinned" =~ ^[0-9a-f]{12}$ ]] || { echo "gusset pin $version is not a pseudo-version"; exit 1; }
+          test "$pinned" = "$checkout"
+
+          cargo test --manifest-path rust/Cargo.toml --locked --workspace
+          cargo build --manifest-path rust/Cargo.toml --locked --release
+          test -f rust/target/release/libgusset.a
+          bash scripts/stage-gusset.sh
+          test -f rust/target/gusset/libgusset.a
+
+          export GOWORK=off
+          go vet ./...
+          go test -timeout 30m -count=1 ./...
+          BASH
           EOF
 
   miri:
@@ -287,6 +407,79 @@ jobs:
             exit 1
           fi
 
+  kani:
+    # Not a required check: branch protection requires only the verify job above.
+    # Kani stays out of that job (owner decision, one pinned version).
+    name: Kani proofs (gosree-errsolve)
+    # Owner-branch PRs run on the owner's forge runner; everything else stays on GitHub-hosted.
+    # The forge job-started guard enforces the same rule on the box and refuses anything else.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      KANI_VERSION: 0.68.0
+    steps:
+      - name: Checkout GoSree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned Gusset sibling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: 0ab48cae95fe126b94cc02189b88f47f36da19f1
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Link Gusset where rust/gusset-engine resolves ../../../gusset
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/third_party/gusset"
+          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
+          test -f "$src/go.mod"
+          test -f "$src/crates/gusset/Cargo.toml"
+          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+            ln -s "$src" "$dest"
+          fi
+          test -f "$dest/go.mod"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Install pinned Kani
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A self-hosted runner keeps state between jobs: the Kani binaries and bundle go
+          # into the job's temp dir (cargo --root, KANI_HOME), not ~/.cargo/bin or ~/.kani.
+          # `cargo kani setup` still runs `rustup toolchain install` for Kani's pinned
+          # nightly, which lands in rustup's home like the Miri job's nightly does.
+          kani_root="$RUNNER_TEMP/kani"
+          rm -rf "$kani_root"
+          cargo install --locked --root "$kani_root" kani-verifier --version "$KANI_VERSION"
+          echo "$kani_root/bin" >> "$GITHUB_PATH"
+          echo "KANI_HOME=$kani_root/home" >> "$GITHUB_ENV"
+          PATH="$kani_root/bin:$PATH" KANI_HOME="$kani_root/home" cargo kani setup
+
+      - name: Run #126's Kani harnesses
+        working-directory: rust/gosree-errsolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo kani --version
+          cargo kani --tests --output-format terse 2>&1 | tee "$RUNNER_TEMP/kani.txt"
+          # 3 harnesses in src/lib.rs, 2 in tests/formal_lattice.rs. Sum every summary
+          # line (there may be one per target) and fail if fewer were verified.
+          verified=$(grep -oE '[0-9]+ successfully verified harness' "$RUNNER_TEMP/kani.txt" | awk '{ sum += $1 } END { print sum + 0 }')
+          echo "kani verified: ${verified} harness(es)"
+          if [ "${verified}" -lt 5 ]; then
+            echo "::error::Kani verified ${verified} harness(es); expected at least 5"
+            exit 1
+          fi
+
   verify-nocgo:
     name: Pure-Go fallback (CGO_ENABLED=0)
     # Owner-branch PRs run on the owner's forge runner; everything else stays on GitHub-hosted.
@@ -314,3 +507,180 @@ jobs:
           set -euo pipefail
           go vet ./...
           go test -timeout 30m -count=1 ./...
+
+  bench:
+    name: Benchmarks and allocation gate
+    # Owner-branch PRs run on the owner's forge runner; everything else stays on GitHub-hosted.
+    # The forge job-started guard enforces the same rule on the box and refuses anything else.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout GoSree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Checkout pinned Gusset sibling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: 0ab48cae95fe126b94cc02189b88f47f36da19f1
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Link Gusset where rust/gusset-engine resolves ../../../gusset
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/third_party/gusset"
+          test -f "$src/go.mod"
+          test -f "$src/crates/gusset/Cargo.toml"
+          for dest in "$(dirname "$GITHUB_WORKSPACE")/gusset" "$RUNNER_TEMP/gusset"; do
+            if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+              ln -s "$src" "$dest"
+            fi
+            test -f "$dest/go.mod"
+          done
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: llvm-tools
+
+      - name: Setup Go toolchain
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install benchstat
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          go install golang.org/x/perf/cmd/benchstat@v0.0.0-20260908200009-22c9c6c9d4da
+
+      - name: Build this revision and its base
+        shell: bash
+        env:
+          GOWORK: "off"
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          ALLOW_NO_BASE: ${{ inputs.allow_no_base }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]] || ! git cat-file -e "$BASE_SHA^{commit}"; then
+            BASE_SHA=$(git merge-base HEAD origin/main || true)
+            if [[ -n "$BASE_SHA" && "$BASE_SHA" == "$(git rev-parse HEAD)" ]]; then
+              BASE_SHA=
+            fi
+          fi
+          if [[ -z "$BASE_SHA" ]]; then
+            echo "::error title=Benchmark regression gate did not run::NOT COMPARED: no base revision (no PR base, no prior push commit, and HEAD is main's tip). Only the allocation gate ran."
+            {
+              echo "### Benchmarks: NOT COMPARED"
+              echo "No base revision was available, so no regression comparison was made. Only the allocation gate ran."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "BENCH_BASE=" >> "$GITHUB_ENV"
+            if [[ "${ALLOW_NO_BASE:-}" != "true" ]]; then
+              echo "BENCH_NOT_COMPARED=1" >> "$GITHUB_ENV"
+            fi
+            exit 0
+          fi
+          echo "BENCH_BASE=$BASE_SHA" >> "$GITHUB_ENV"
+
+          bash scripts/build-gusset.sh
+          GUSSETERR_WRITE_FRAME="$RUNNER_TEMP/bench.frame" go test -run '^TestWriteBenchFrame$' ./internal/gusseterr
+          go test -c -o "$RUNNER_TEMP/new-gusseterr.test" ./internal/gusseterr
+          go test -c -o "$RUNNER_TEMP/new-errcheck.test" ./passes/errcheck
+          go test -c -o "$RUNNER_TEMP/new-cap.test" ./cap
+
+          # A self-hosted runner keeps the checkout between jobs but empties RUNNER_TEMP,
+          # so a previous run's base worktree is registered and missing; clear it first.
+          git worktree prune
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          (
+            cd "$RUNNER_TEMP/base"
+            if [[ -f scripts/build-gusset.sh ]]; then
+              bash scripts/build-gusset.sh
+            else
+              cargo build --manifest-path rust/Cargo.toml --locked --release
+              bash scripts/stage-gusset.sh
+            fi
+            go test -c -o "$RUNNER_TEMP/old-gusseterr.test" ./internal/gusseterr
+            go test -c -o "$RUNNER_TEMP/old-errcheck.test" ./passes/errcheck
+            go test -c -o "$RUNNER_TEMP/old-cap.test" ./cap
+          )
+
+      - name: Benchmark both, interleaved
+        if: env.BENCH_BASE != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          bench_side() {
+            local tag=$1 dir=$2 out=$3
+            local common=(-test.run '^$' -test.benchtime=250ms -test.count=1 -test.benchmem)
+            {
+              (cd "$dir/internal/gusseterr" && GUSSETERR_BENCH_FRAME="$RUNNER_TEMP/bench.frame" "$RUNNER_TEMP/$tag-gusseterr.test" "${common[@]}" -test.bench '^(BenchmarkSolvePackageAB|BenchmarkSolveFrameFile)$')
+              (cd "$dir/passes/errcheck" && "$RUNNER_TEMP/$tag-errcheck.test" "${common[@]}" -test.bench '^BenchmarkShadowScan$')
+              (cd "$dir/cap" && "$RUNNER_TEMP/$tag-cap.test" "${common[@]}" -test.bench '^(BenchmarkBorrowMut|BenchmarkMove)$')
+            } >> "$out"
+          }
+          : > old.txt
+          : > new.txt
+          for _ in $(seq 8); do
+            bench_side old "$RUNNER_TEMP/base" old.txt
+            bench_side new "$PWD" new.txt
+          done
+
+      - name: Compare and enforce the 10% threshold
+        if: env.BENCH_BASE != ''
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          benchstat old.txt new.txt | tee delta.txt
+          benchstat -format csv old.txt new.txt > delta.csv
+          go run ./tools/ci/benchgate regress -threshold 10 -min-samples 8 delta.csv
+
+      - name: Benchmark this revision (no base)
+        if: env.BENCH_BASE == ''
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          bash scripts/build-gusset.sh
+          GUSSETERR_WRITE_FRAME="$RUNNER_TEMP/bench.frame" go test -run '^TestWriteBenchFrame$' ./internal/gusseterr
+          GUSSETERR_BENCH_FRAME="$RUNNER_TEMP/bench.frame" go test -run '^$' -bench '^(BenchmarkSolvePackageAB|BenchmarkSolveFrameFile)$' -benchtime=250ms -benchmem -count=8 ./internal/gusseterr > new.txt
+          go test -run '^$' -bench '^BenchmarkShadowScan$' -benchtime=250ms -benchmem -count=8 ./passes/errcheck >> new.txt
+          go test -run '^$' -bench '^(BenchmarkBorrowMut|BenchmarkMove)$' -benchtime=250ms -benchmem -count=8 ./cap >> new.txt
+
+      - name: Allocation gate
+        if: success() || failure()
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          go run ./tools/ci/benchgate allocs \
+            -max BorrowMut=0 \
+            -max Move=0 \
+            -max SolveFrameFile/SolveFrame/RustGusset=16 \
+            -max SolveFrameFile/EndToEndSolve/RustGusset=32 \
+            -max SolveFrameFile/ParallelSolveFrame/RustGusset=16 \
+            -max SolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset=8 \
+            -max SolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset=16 \
+            -max ShadowScan/N=100=400 \
+            new.txt
+
+      - name: Fail when nothing was compared
+        if: (success() || failure()) && env.BENCH_NOT_COMPARED == '1'
+        shell: bash
+        run: |
+          echo "::error title=Benchmark regression gate did not run::NOT COMPARED, failing the job; set allow_no_base on a manual run to accept this."
+          exit 1
