@@ -310,7 +310,7 @@ func (sc *useAfterScratch) markVisited(b *ssa.BasicBlock, synced bool, fallback 
 // path with no synchronisation (channel receive, select, WaitGroup.Wait, Lock) between s and the use;
 // if every such use is preceded by synchronisation, the returned use has synced set. A join (see
 // forkjoin.go) hands the moved memory back, so paths stop there like at a redefinition.
-func useAfter(s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins map[ssa.Instruction]bool) (use, bool) {
+func useAfter(s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins joinSet) (use, bool) {
 	return useAfterForGraph(nil, s, cb, w, joins, nil, nil)
 }
 
@@ -379,7 +379,7 @@ func tier1MayHaveUseAfter(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 	return false
 }
 
-func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins map[ssa.Instruction]bool, reach *transferReach, sc *useAfterScratch) (use, bool) {
+func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins joinSet, reach *transferReach, sc *useAfterScratch) (use, bool) {
 	def, _ := w.(ssa.Instruction)
 	fn := s.Parent()
 	startBlock := s.Block()
@@ -431,14 +431,14 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 				killed = true
 				break
 			}
-			if joins[ins] {
+			if joins.instrs[ins] {
 				if _, isIf := ins.(*ssa.If); !isIf {
 					killed = true
 					break
 				}
 			}
 			if _, isPhi := ins.(*ssa.Phi); !isPhi {
-				if _, dbg := ins.(*ssa.DebugRef); !dbg && usesValueWithBuf(ins, w, sc.opBuf) {
+				if _, dbg := ins.(*ssa.DebugRef); !dbg && !joins.skipInstrs[ins] && (joins.afterBarrier == nil || joins.afterBarrier(ins)) && usesValueWithBuf(ins, w, sc.opBuf) {
 					u := use{at: ins, pos: posOfWithGraph(g, ins, s), synced: synced}
 					if !synced {
 						return u, true
@@ -458,11 +458,14 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 			continue
 		}
 		for si, succ := range it.b.Succs {
-			if iff, ok := lastInstr(it.b).(*ssa.If); ok && joins[iff] {
+			if iff, ok := lastInstr(it.b).(*ssa.If); ok && joins.instrs[iff] {
 				_, negated := unwrapBoolCond(iff.Cond)
 				if (si == 0) != negated {
 					continue
 				}
+			}
+			if joins.edges[cfgEdge{from: it.b, to: succ}] {
+				continue
 			}
 			// A phi in the successor reads w on the edge from this block.
 			for pi, pred := range succ.Preds {

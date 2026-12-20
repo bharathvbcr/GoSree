@@ -131,7 +131,7 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			g.regionVals[root] = vals
 		}
 	}
-	var joins map[ssa.Instruction]bool
+	var joins joinSet
 	joinsReady := false
 	for _, w := range vals {
 		if t.freezesToImm && st.directInitOnlyGlobal(w) {

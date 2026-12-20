@@ -12,6 +12,7 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // FuncFact summarises how a function treats its arguments, so callers in other packages can check
@@ -56,6 +57,15 @@ type FuncFact struct {
 	Links []Link
 	// Acquires are the parameter mutexes the function returns holding (lockset.go).
 	Acquires []acquire
+	// ChanReleases[i]: parameter i is a channel that this function cleanly releases (sends or
+	// closes after all accesses to other parameters, without receiving from or leaking it).
+	ChanReleases []bool
+	// FutureInit names the struct field path (e.g. "errCh") on receiver 0 that this method
+	// initializes with a fresh MakeChan, or "".
+	FutureInit string
+	// FutureWait names the struct field path (e.g. "errCh") on receiver 0 that this method waits
+	// on via channel receive, or "".
+	FutureWait string
 	// Unknown: gosree could not analyse the function (it has no body, or depends on one that could
 	// not be), so Leaks and Writes are all set by assumption, not because it was seen to do either.
 	Unknown bool
@@ -118,6 +128,15 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if hasV2 {
 		flags |= 1 << 3
 	}
+	if len(f.ChanReleases) > 0 {
+		flags |= 1 << 4
+	}
+	if f.FutureInit != "" {
+		flags |= 1 << 5
+	}
+	if f.FutureWait != "" {
+		flags |= 1 << 6
+	}
 	buf := make([]byte, 0, 20+len(f.Links)*8+len(f.Acquires)*12)
 	buf = append(buf, flags)
 	buf = appendBoolBits(buf, f.Leaks)
@@ -146,6 +165,17 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = appendBoolBits(buf, f.Releases)
 		buf = appendBoolBits(buf, f.Crosses)
 		buf = appendBoolBits(buf, f.SyncCall)
+	}
+	if flags&(1<<4) != 0 {
+		buf = appendBoolBits(buf, f.ChanReleases)
+	}
+	if flags&(1<<5) != 0 {
+		buf = binary.AppendUvarint(buf, uint64(len(f.FutureInit)))
+		buf = append(buf, f.FutureInit...)
+	}
+	if flags&(1<<6) != 0 {
+		buf = binary.AppendUvarint(buf, uint64(len(f.FutureWait)))
+		buf = append(buf, f.FutureWait...)
 	}
 	return buf, nil
 }
@@ -256,6 +286,35 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		f.Releases = nil
 		f.Crosses = nil
 		f.SyncCall = nil
+	}
+	if flags&(1<<4) != 0 {
+		if f.ChanReleases, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+	} else {
+		f.ChanReleases = nil
+	}
+	if flags&(1<<5) != 0 {
+		sLen, nr := binary.Uvarint(rest)
+		if nr <= 0 || sLen > uint64(len(rest)-nr) {
+			return errors.New("truncated FuncFact futureInit")
+		}
+		rest = rest[nr:]
+		f.FutureInit = string(rest[:sLen])
+		rest = rest[sLen:]
+	} else {
+		f.FutureInit = ""
+	}
+	if flags&(1<<6) != 0 {
+		sLen, nr := binary.Uvarint(rest)
+		if nr <= 0 || sLen > uint64(len(rest)-nr) {
+			return errors.New("truncated FuncFact futureWait")
+		}
+		rest = rest[nr:]
+		f.FutureWait = string(rest[:sLen])
+		rest = rest[sLen:]
+	} else {
+		f.FutureWait = ""
 	}
 	return nil
 }
@@ -468,6 +527,11 @@ type summary struct {
 	// links are the parameters and results the function joins (FuncFact.Links).
 	links    []Link
 	acquires []acquire
+	// chanReleaseParam[i]: parameter i is cleanly released by this function (FuncFact.ChanReleases).
+	chanReleaseParam  []bool
+	chanMayCloseParam []bool
+	futureInit        string
+	futureWait        string
 	// pessimistic marks a summary for a function gosree could not analyse.
 	pessimistic bool
 }
@@ -496,6 +560,14 @@ func (s *summary) syncCalls(i int) bool {
 		return false
 	}
 	return s.syncCallParam[i]
+}
+
+func (s *summary) chanReleases(i int) bool {
+	return !s.pessimistic && i >= 0 && i < len(s.chanReleaseParam) && s.chanReleaseParam[i]
+}
+
+func (s *summary) chanMayClose(i int) bool {
+	return i >= 0 && i < len(s.chanMayCloseParam) && s.chanMayCloseParam[i]
 }
 
 func (s *summary) crosses(i int) bool { return i < len(s.crossesParam) && s.crossesParam[i] }
@@ -712,20 +784,28 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		return pessimistic
 	}
 	s := &summary{
-		leakParam:      f.Leaks,
-		isoParam:       f.Iso,
-		spawnParam:     f.Spawns,
-		syncCallParam:  f.SyncCall,
-		crossesParam:   f.Crosses,
-		writeParam:     f.Writes,
-		readParam:      f.Reads,
-		reflectParam:   f.ReflectsStruct,
-		releaseParam:   f.Releases,
-		releasesGlobal: f.ReleasesGlobal,
-		fresh:          f.Fresh,
-		freshResult:    f.FreshResult,
-		links:          f.Links,
-		acquires:       f.Acquires,
+		leakParam:        f.Leaks,
+		isoParam:         f.Iso,
+		spawnParam:       f.Spawns,
+		syncCallParam:    f.SyncCall,
+		crossesParam:     f.Crosses,
+		writeParam:       f.Writes,
+		readParam:        f.Reads,
+		reflectParam:     f.ReflectsStruct,
+		releaseParam:     f.Releases,
+		releasesGlobal:   f.ReleasesGlobal,
+		fresh:            f.Fresh,
+		freshResult:      f.FreshResult,
+		links:            f.Links,
+		acquires:         f.Acquires,
+		chanReleaseParam: f.ChanReleases,
+		futureInit:       f.FutureInit,
+		futureWait:       f.FutureWait,
+	}
+	if len(f.ChanReleases) > 0 {
+		// Cross-package facts do not distinguish send vs close; assume a released channel may close
+		// so sequential turn-taking stays conservative across package boundaries.
+		s.chanMayCloseParam = slices.Clone(f.ChanReleases)
 	}
 	if obj.FullName() == "reflect.ValueOf" {
 		if len(s.reflectParam) == 0 {
@@ -806,6 +886,14 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		s.readParam[i] = ms.reads(i + shift)
 		s.reflectParam[i] = ms.reflectsStruct(i + shift)
 		s.releaseParam[i] = ms.releases(i + shift)
+		if ms.chanReleases(i + shift) {
+			if s.chanReleaseParam == nil {
+				s.chanReleaseParam = make([]bool, n)
+				s.chanMayCloseParam = make([]bool, n)
+			}
+			s.chanReleaseParam[i] = true
+			s.chanMayCloseParam[i] = ms.chanMayClose(i + shift)
+		}
 	}
 	keepReceiver := func() {
 		switch {
@@ -846,7 +934,48 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		}
 	}
 	s.links = mergeLinks(nil, links)
+	if shift == 0 && len(w.Params) > 0 && (ms.futureInit != "" || ms.futureWait != "") {
+		if prefix, ok := promotedRecvPrefix(w, method); ok {
+			if ms.futureInit != "" {
+				s.futureInit = joinFieldPath(prefix, ms.futureInit)
+			}
+			if ms.futureWait != "" {
+				parts := strings.Split(ms.futureWait, ",")
+				for i, p := range parts {
+					parts[i] = joinFieldPath(prefix, p)
+				}
+				s.futureWait = strings.Join(parts, ",")
+			}
+		}
+	}
 	return s
+}
+
+// promotedRecvPrefix returns the struct field path from w.Params[0] to the receiver passed to
+// method inside a synthesised promoted-method wrapper w.
+func promotedRecvPrefix(w, method *ssa.Function) (string, bool) {
+	if len(w.Params) == 0 {
+		return "", false
+	}
+	for _, b := range w.Blocks {
+		for _, ins := range b.Instrs {
+			c, ok := ins.(*ssa.Call)
+			if !ok || c.Call.IsInvoke() || len(c.Call.Args) == 0 {
+				continue
+			}
+			callee := c.Call.StaticCallee()
+			if callee == nil {
+				continue
+			}
+			if o := callee.Origin(); o != nil {
+				callee = o
+			}
+			if callee == method {
+				return fieldPathFrom(c.Call.Args[0], w.Params[0])
+			}
+		}
+	}
+	return "", false
 }
 
 // summaryRead returns the summary worked out for a function of this package, or nil, and records
@@ -1074,6 +1203,8 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 		}
 	}
 	s.links = mergeLinks(nil, links)
+	s.chanReleaseParam, s.chanMayCloseParam = computeChanReleases(fn, g, st)
+	s.futureInit, s.futureWait = computeFutureProtocol(fn, s, st)
 	return s
 }
 
@@ -1245,7 +1376,9 @@ func sameSummary(a, b *summary) bool {
 		slices.Equal(a.readParam, b.readParam) && slices.Equal(a.readFree, b.readFree) &&
 		slices.Equal(a.reflectParam, b.reflectParam) && slices.Equal(a.reflectFree, b.reflectFree) &&
 		slices.Equal(a.releaseParam, b.releaseParam) && slices.Equal(a.releaseFree, b.releaseFree) &&
-		slices.Equal(a.links, b.links)
+		slices.Equal(a.links, b.links) &&
+		slices.Equal(a.chanReleaseParam, b.chanReleaseParam) && slices.Equal(a.chanMayCloseParam, b.chanMayCloseParam) &&
+		a.futureInit == b.futureInit && a.futureWait == b.futureWait
 }
 
 // orInto returns next with every flag prev set also set.
@@ -1409,5 +1542,329 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.releaseFree = orInto(prev.releaseFree, next.releaseFree)
 	out.releasesGlobal = prev.releasesGlobal || next.releasesGlobal
 	out.links = mergeLinks(prev.links, next.links)
+	// chanReleaseParam, futureInit, and futureWait are only credited when proven in next;
+	// keep them monotone by clearing if prev had already stabilized differently (or retaining next
+	// when prev is the initial empty optimistic state).
+	if len(prev.chanReleaseParam) > 0 && len(next.chanReleaseParam) > 0 {
+		out.chanReleaseParam = andInto(prev.chanReleaseParam, next.chanReleaseParam)
+		out.chanMayCloseParam = orInto(prev.chanMayCloseParam, next.chanMayCloseParam)
+	}
+	if prev.futureInit != "" && next.futureInit != prev.futureInit {
+		out.futureInit = ""
+	}
+	if prev.futureWait != "" && next.futureWait != prev.futureWait {
+		out.futureWait = ""
+	}
 	return &out
+}
+
+// computeChanReleases finds channel parameters of fn that fn cleanly releases (sends or closes
+// after all accesses to other pointer-bearing parameters/freevars, without receiving from or
+// leaking the channel).
+func computeChanReleases(fn *ssa.Function, g *graph, st *state) ([]bool, []bool) {
+	if len(fn.Blocks) == 0 || len(fn.Params) == 0 {
+		return nil, nil
+	}
+	var chanParams []int
+	for i, p := range fn.Params {
+		if _, ok := p.Type().Underlying().(*types.Chan); ok {
+			chanParams = append(chanParams, i)
+		}
+	}
+	if len(chanParams) == 0 {
+		return nil, nil
+	}
+	var releases, mayClose []bool
+	for _, i := range chanParams {
+		p := fn.Params[i]
+		var rels []ssa.Instruction
+		closed := false
+		var walkChan func(v ssa.Value) bool
+		walkChan = func(v ssa.Value) bool {
+			refs := v.Referrers()
+			if refs == nil {
+				return false
+			}
+			for _, r := range *refs {
+				switch r := r.(type) {
+				case *ssa.DebugRef:
+				case *ssa.ChangeType:
+					if _, ok := r.Type().Underlying().(*types.Chan); !ok || !walkChan(r) {
+						return false
+					}
+				case *ssa.Send:
+					if r.X == v {
+						return false
+					}
+					rels = append(rels, r)
+				case *ssa.Select:
+					for _, s := range r.States {
+						if s.Send == v {
+							return false
+						}
+						if s.Chan == v {
+							if s.Dir != types.SendOnly {
+								return false
+							}
+							rels = append(rels, r)
+						}
+					}
+				case *ssa.Call:
+					if !walkChanCall(r, r.Common(), v, &rels, &closed, fn, st) {
+						return false
+					}
+				case *ssa.Defer:
+					if !walkChanCall(r, r.Common(), v, &rels, &closed, fn, st) {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+			return true
+		}
+		if !walkChan(p) || len(rels) == 0 {
+			continue
+		}
+		// Check that every release in rels runs after all accesses to other parameters/freevars.
+		otherRegion := map[*node]bool{}
+		for j, op := range fn.Params {
+			if j == i {
+				continue
+			}
+			if n := g.val(op); n != nil {
+				for c := range g.region(n) {
+					otherRegion[c] = true
+				}
+			}
+		}
+		for _, fv := range fn.FreeVars {
+			if n := g.val(fv); n != nil {
+				for c := range g.region(n) {
+					otherRegion[c] = true
+				}
+			}
+		}
+		var accesses []ssa.Instruction
+		var defers []*ssa.Defer
+		if len(otherRegion) > 0 {
+			ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+				if _, dbg := ins.(*ssa.DebugRef); dbg {
+					return
+				}
+				var opBuf [8]*ssa.Value
+				for _, op := range ins.Operands(opBuf[:0]) {
+					if op == nil || *op == nil {
+						continue
+					}
+					if n := g.nodes[*op]; n != nil && otherRegion[n.find()] {
+						accesses = append(accesses, ins)
+						if d, ok := ins.(*ssa.Defer); ok {
+							defers = append(defers, d)
+						}
+						return
+					}
+				}
+			})
+		}
+		if !releasedClean(rels, accesses, defers) {
+			continue
+		}
+		if releases == nil {
+			releases = make([]bool, len(fn.Params))
+			mayClose = make([]bool, len(fn.Params))
+		}
+		releases[i] = true
+		mayClose[i] = closed
+	}
+	return releases, mayClose
+}
+
+func walkChanCall(ins ssa.Instruction, cc *ssa.CallCommon, v ssa.Value, rels *[]ssa.Instruction, closed *bool, fn *ssa.Function, st *state) bool {
+	if cc.IsInvoke() || cc.Value == v {
+		return false
+	}
+	if b, ok := cc.Value.(*ssa.Builtin); ok {
+		switch b.Name() {
+		case "len", "cap":
+			return true
+		case "close":
+			*rels = append(*rels, ins)
+			*closed = true
+			return true
+		}
+		return false
+	}
+	callee := cc.StaticCallee()
+	if callee == nil || callee == fn {
+		return false
+	}
+	argIdx := -1
+	for i, a := range cc.Args {
+		if a == v {
+			if argIdx >= 0 {
+				return false
+			}
+			argIdx = i
+		}
+	}
+	if argIdx < 0 {
+		return false
+	}
+	cs := st.summary(callee)
+	if !cs.chanReleases(argIdx) {
+		return false
+	}
+	*rels = append(*rels, ins)
+	if cs.chanMayClose(argIdx) {
+		*closed = true
+	}
+	return true
+}
+
+// fieldPathFrom returns the dot-separated struct field path from root to v if v is a chain of
+// *ssa.FieldAddr instructions rooted at root, or ("", false) otherwise.
+func fieldPathFrom(v, root ssa.Value) (string, bool) {
+	if v == root {
+		return "", true
+	}
+	var parts []string
+	cur := v
+	for cur != root {
+		fa, ok := cur.(*ssa.FieldAddr)
+		if !ok {
+			return "", false
+		}
+		ptr, ok := fa.X.Type().Underlying().(*types.Pointer)
+		if !ok {
+			return "", false
+		}
+		st, ok := ptr.Elem().Underlying().(*types.Struct)
+		if !ok || fa.Field < 0 || fa.Field >= st.NumFields() {
+			return "", false
+		}
+		parts = append(parts, st.Field(fa.Field).Name())
+		cur = fa.X
+	}
+	slices.Reverse(parts)
+	return strings.Join(parts, "."), true
+}
+
+// computeFutureProtocol detects single-use request-reply struct methods on receiver 0:
+//   - initField: method stores a fresh MakeChan into a channel field of receiver 0 without leaking it.
+//   - waitField: method receives from a channel field of receiver 0 without sending/closing/leaking it.
+func computeFutureProtocol(fn *ssa.Function, s *summary, st *state) (initField, waitField string) {
+	if len(fn.Blocks) == 0 || len(fn.Params) == 0 || s.leaks(0) {
+		return "", ""
+	}
+	recv := fn.Params[0]
+	ptr, ok := recv.Type().Underlying().(*types.Pointer)
+	if !ok {
+		return "", ""
+	}
+	if _, ok := ptr.Elem().Underlying().(*types.Struct); !ok {
+		return "", ""
+	}
+
+	var initCandidates []string
+	var waitCandidates []string
+	sentOrClosedFields := map[string]bool{}
+
+	for _, b := range fn.Blocks {
+		for _, ins := range b.Instrs {
+			switch x := ins.(type) {
+			case *ssa.Store:
+				if _, isMk := x.Val.(*ssa.MakeChan); isMk {
+					if path, ok := fieldPathFrom(x.Addr, recv); ok && path != "" {
+						initCandidates = append(initCandidates, path)
+					}
+				}
+			case *ssa.UnOp:
+				if x.Op == token.ARROW {
+					if ld, ok := x.X.(*ssa.UnOp); ok && ld.Op == token.MUL {
+						if path, ok := fieldPathFrom(ld.X, recv); ok && path != "" {
+							waitCandidates = append(waitCandidates, path)
+						}
+					}
+				}
+			case *ssa.Select:
+				for _, state := range x.States {
+					ld, ok := state.Chan.(*ssa.UnOp)
+					if !ok || ld.Op != token.MUL {
+						continue
+					}
+					path, ok := fieldPathFrom(ld.X, recv)
+					if !ok || path == "" {
+						continue
+					}
+					if state.Dir == types.RecvOnly {
+						waitCandidates = append(waitCandidates, path)
+					} else if state.Dir == types.SendOnly {
+						sentOrClosedFields[path] = true
+					}
+				}
+			case *ssa.Send:
+				if ld, ok := x.Chan.(*ssa.UnOp); ok && ld.Op == token.MUL {
+					if path, ok := fieldPathFrom(ld.X, recv); ok && path != "" {
+						sentOrClosedFields[path] = true
+					}
+				}
+			case *ssa.Call:
+				cc := x.Common()
+				if cc.IsInvoke() {
+					continue
+				}
+				if bi, ok := cc.Value.(*ssa.Builtin); ok && bi.Name() == "close" && len(cc.Args) == 1 {
+					if ld, ok := cc.Args[0].(*ssa.UnOp); ok && ld.Op == token.MUL {
+						if path, ok := fieldPathFrom(ld.X, recv); ok && path != "" {
+							sentOrClosedFields[path] = true
+						}
+					}
+					continue
+				}
+				callee := cc.StaticCallee()
+				if callee == nil || callee == fn || len(cc.Args) == 0 {
+					continue
+				}
+				prefix, ok := fieldPathFrom(cc.Args[0], recv)
+				if !ok {
+					continue
+				}
+				cs := st.summary(callee)
+				if cs.futureInit != "" {
+					p := cs.futureInit
+					if prefix != "" {
+						p = prefix + "." + p
+					}
+					initCandidates = append(initCandidates, p)
+				}
+				if cs.futureWait != "" {
+					for _, wp := range strings.Split(cs.futureWait, ",") {
+						if wp != "" {
+							waitCandidates = append(waitCandidates, joinFieldPath(prefix, wp))
+						}
+					}
+				}
+			}
+		}
+	}
+
+	slices.Sort(initCandidates)
+	initCandidates = slices.Compact(initCandidates)
+	if len(initCandidates) == 1 && !sentOrClosedFields[initCandidates[0]] {
+		initField = initCandidates[0]
+	}
+
+	slices.Sort(waitCandidates)
+	waitCandidates = slices.Compact(waitCandidates)
+	var cleanWait []string
+	for _, w := range waitCandidates {
+		if !sentOrClosedFields[w] {
+			cleanWait = append(cleanWait, w)
+		}
+	}
+	if len(cleanWait) > 0 {
+		waitField = strings.Join(cleanWait, ",")
+	}
+	return initField, waitField
 }
