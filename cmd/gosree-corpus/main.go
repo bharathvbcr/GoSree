@@ -163,10 +163,20 @@ func main() {
 	printAnnotated(rep, arep)
 }
 
+const packageLoadMode = packages.NeedName |
+	packages.NeedFiles |
+	packages.NeedCompiledGoFiles |
+	packages.NeedImports |
+	packages.NeedDeps |
+	packages.NeedTypes |
+	packages.NeedSyntax |
+	packages.NeedTypesInfo |
+	packages.NeedTypesSizes
+
 // measureCorpus loads the corpus copy in dir as a race build and scores gosree's findings on it.
 func measureCorpus(dir string) Report {
 	// The corpus calls runtime.RaceDisable, which only exists in race builds.
-	cfg := &packages.Config{Mode: packages.LoadAllSyntax, Tests: true, Dir: dir, BuildFlags: []string{"-race"}}
+	cfg := &packages.Config{Mode: packageLoadMode, Tests: true, Dir: dir, BuildFlags: []string{"-race"}}
 	pkgs, err := packages.Load(cfg, "./...")
 	if err != nil {
 		log.Fatalf("load corpus: %v", err)
@@ -238,6 +248,36 @@ func analyze(pkgs []*packages.Package) []*checker.Action {
 	return graph.Roots
 }
 
+// writeAtomic replaces path with data through a temporary file in the same directory so an
+// interrupted write cannot leave a truncated report.
+func writeAtomic(path string, data []byte, mode os.FileMode) (err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".gosree-corpus-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+	if _, err = tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Chmod(mode.Perm()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
 func writeJSON(dir, name string, v any) string {
 	data, err := json.Marshal(v, jsontext.WithIndent("  "), json.Deterministic(true))
 	if err != nil {
@@ -252,7 +292,7 @@ func writeJSON(dir, name string, v any) string {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+	if err := writeAtomic(path, append(data, '\n'), 0o644); err != nil {
 		log.Fatal(err)
 	}
 	return path
