@@ -5,6 +5,8 @@ import (
 	"go/types"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // Tier 2: Flow-sensitive Polonius origin-subset checking with Oxide place projections.
@@ -553,7 +555,7 @@ type foundUse struct {
 // refineUseAfter invokes Tier 2 Polonius + Oxide place-projection refinement on uses flagged by
 // Tier 1 in checkUseAfter. Returns a set of cleared indices into `uses` (and whether deferred uses
 // are also clear). Always falls back conservatively to Tier 1 if the worklist budget overflows.
-func (st *state) refineUseAfter(g *graph, t transfer, uses []foundUse, joins map[ssa.Instruction]bool, reachMask []bool) (cleared map[int]bool, clearDefers bool) {
+func (st *state) refineUseAfter(g *graph, t transfer, uses []foundUse, joins map[ssa.Instruction]bool, reach transferReach) (cleared map[int]bool, clearDefers bool) {
 	if len(uses) == 0 && len(g.defers) == 0 {
 		return nil, false
 	}
@@ -664,9 +666,8 @@ func (st *state) refineUseAfter(g *graph, t transfer, uses []foundUse, joins map
 	// Check deferred uses registered before t.instr.
 	if len(g.defers) > 0 {
 		allDefersSafe := true
-		after := reachableAfterTransferWithMask(g, t, reachMask)
 		for _, d := range g.defers {
-			if after(d) {
+			if reach.after(d) {
 				continue
 			}
 			parentAccs, ok := st.collectInstrAccesses(g, d, nil, 0)
@@ -1694,7 +1695,7 @@ func (st *state) syncClosureJoinsSpawn(g *graph, t transfer, useIns ssa.Instruct
 	}
 	var accesses []ssa.Instruction
 	var defers []*ssa.Defer
-	forEachInstr(f, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(f, func(ins ssa.Instruction) {
 		if _, dbg := ins.(*ssa.DebugRef); dbg {
 			return
 		}
@@ -2111,7 +2112,7 @@ func (st *state) siblingGoroutineChanHandoff(g *graph, t transfer, useIns ssa.In
 		return false
 	}
 	var f1Defers []*ssa.Defer
-	forEachInstr(f1, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(f1, func(ins ssa.Instruction) {
 		if d, ok := ins.(*ssa.Defer); ok {
 			f1Defers = append(f1Defers, d)
 		}
@@ -2140,7 +2141,7 @@ func (st *state) siblingGoroutineChanHandoff(g *graph, t transfer, useIns ssa.In
 		}
 		// Find a receive <-fv2 (or <-(*fv2)) in f2 that dominates every access in f2AccInstrs.
 		var recvs []*ssa.UnOp
-		forEachInstr(f2, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(f2, func(ins ssa.Instruction) {
 			if u, ok := ins.(*ssa.UnOp); ok && u.Op == token.ARROW && isChanValFrom(u.X, fv2) {
 				recvs = append(recvs, u)
 			}
