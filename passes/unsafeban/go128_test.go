@@ -28,15 +28,15 @@ var c_errno int
 //cgo:func c_add add // want "SAFE001.*//cgo:func"
 func c_add() // want "SAFE001.*no Go body"
 
-//gosree:unsafe FFI wrapper pinned by caller
+//gosree:unsafe(SAFE001) FFI wrapper pinned by caller
 //cgo:dynload libbar.so
 var mutedDynload int
 
-//gosree:unsafe FFI wrapper pinned by caller
+//gosree:unsafe(SAFE001) FFI wrapper pinned by caller
 //cgo:var c_muted_var muted_var
 var c_muted_var int
 
-//gosree:unsafe FFI wrapper pinned by caller
+//gosree:unsafe(SAFE001) FFI wrapper pinned by caller
 //cgo:func c_muted_fn muted_fn
 func c_muted_fn()
 `,
@@ -91,16 +91,16 @@ func unmutedLibrary(lib *cgo.Library) {
 	_ = lib
 }
 
-//gosree:unsafe FFI wrapper pinned by caller
+//gosree:unsafe(SAFE001) FFI wrapper pinned by caller
 func mutedFunc(lib *cgo.Library) {
 	_, _ = cgo.Open("libfoo.so")
 	_ = lib
 }
 
 func mutedStmt() {
-	//gosree:unsafe FFI wrapper pinned by caller
+	//gosree:unsafe(SAFE001) FFI wrapper pinned by caller
 	_, _ = cgo.Open("libfoo.so")
-	//gosree:unsafe FFI wrapper pinned by caller
+	//gosree:unsafe(SAFE001) FFI wrapper pinned by caller
 	var lib *cgo.Library
 	_ = lib
 }

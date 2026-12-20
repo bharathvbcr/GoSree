@@ -1,17 +1,19 @@
 package borrow
 
 import (
+	"cmp"
 	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
-	"strings"
+	"slices"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/buildssa"
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 	"github.com/bharathvbcr/gosree/internal/ssawalk"
 )
 
@@ -134,18 +136,52 @@ func (g *graph) instr(ins ssa.Instruction) {
 
 // Borrow represents an active or tracked second-class borrow.
 type Borrow struct {
-	ID        int
-	Kind      annot.BorrowKind
-	OwnerNode *node
-	OwnerName string
-	OwnerVar  *types.Var
-	OwnerVal  ssa.Value
-	Pos       token.Pos
-	Line      int
-	Site      ssa.Instruction
-	Var       *types.Var
-	Val       ssa.Value
-	Uses      map[ssa.Instruction]bool
+	ID         int
+	Kind       annot.BorrowKind
+	OwnerNode  *node
+	OwnerName  string
+	OwnerVar   *types.Var
+	OwnerVal   ssa.Value
+	Pos        token.Pos
+	Line       int
+	Site       ssa.Instruction
+	Var        *types.Var
+	Val        ssa.Value
+	Uses       map[ssa.Instruction]bool
+	targetVars []*types.Var
+	isDeferred bool
+}
+
+type posEntry struct {
+	pos token.Pos
+	ins ssa.Instruction
+}
+
+type lineEntry struct {
+	line int
+	ins  ssa.Instruction
+}
+
+type instrIndex struct {
+	posEntries   []posEntry
+	lineEntries  []lineEntry
+	firstByLine  map[int]ssa.Instruction
+	lineOf       map[ssa.Instruction]int
+	allocByPos   map[token.Pos]*ssa.Alloc
+	returnInstrs []*ssa.Return
+}
+
+type aliasTarget struct {
+	name string
+	vr   *types.Var
+}
+
+type borrowASTIndex struct {
+	assignTargets    map[*types.Var][]*types.Var
+	varAnyLine       map[*types.Var]map[int]bool
+	varNonLhsUseLine map[*types.Var]map[int]bool
+	aliasByVar       map[*types.Var]aliasTarget
+	aliasByName      map[string]aliasTarget
 }
 
 type borrowChecker struct {
@@ -158,6 +194,8 @@ type borrowChecker struct {
 	reports               map[reportKey]bool
 	deferred              map[*types.Var]bool
 	registeredBorrowExprs map[*ast.UnaryExpr]bool
+	insIdx                *instrIndex
+	astIdx                *borrowASTIndex
 }
 
 // CheckBorrows performs local SSA borrow checking and NLL conflict analysis for all functions in the package.
@@ -196,7 +234,7 @@ func enclosingFuncPos(fn *ssa.Function) token.Pos {
 
 func (bc *borrowChecker) report(pos token.Pos, cat, msg string) {
 	pos, msg, located := locate(bc.pass, pos, bc.fn, msg)
-	if bc.ix.Mute(pos) {
+	if bc.ix.Mute(pos, cat) {
 		return
 	}
 	k := reportKey{pos: pos, cat: cat}
@@ -283,7 +321,7 @@ func (bc *borrowChecker) findBorrows() {
 		switch stmt := n.(type) {
 		case *ast.AssignStmt:
 			for i, lhs := range stmt.Lhs {
-				lhsIdent, ok := unparen(lhs).(*ast.Ident)
+				lhsIdent, ok := ast.Unparen(lhs).(*ast.Ident)
 				if !ok {
 					continue
 				}
@@ -329,7 +367,7 @@ func (bc *borrowChecker) registerInlineCallBorrows(call *ast.CallExpr) {
 	site := bc.findInstructionAtOrAfter(call.Pos())
 	seenBorrowVarsInCall := map[*types.Var]int{}
 	for idx, arg := range call.Args {
-		unwrapped := unparen(arg)
+		unwrapped := ast.Unparen(arg)
 		var kind annot.BorrowKind
 		if k := bc.ix.BorrowAt(arg.Pos()); k != annot.BorrowNone {
 			kind = k
@@ -451,7 +489,7 @@ func (bc *borrowChecker) registerBorrowCandidate(stmtPos token.Pos, lhsIdent *as
 		if k := bc.ix.BorrowAt(rhs.Pos()); k != annot.BorrowNone {
 			kind = k
 		} else {
-			unwrapped := unparen(rhs)
+			unwrapped := ast.Unparen(rhs)
 			if ue, ok := unwrapped.(*ast.UnaryExpr); ok && bc.ix.BorrowAt(ue.OpPos) != annot.BorrowNone {
 				kind = bc.ix.BorrowAt(ue.OpPos)
 			}
@@ -549,113 +587,30 @@ func (bc *borrowChecker) resolveOwner(rhs ast.Expr) (string, *types.Var, ssa.Val
 		}
 		// Trace earlier pointer alias, sub-slice, or type-assertion assignments in AST across multiple hops:
 		// e.g. p := &x; q := p; in := &o.In; t := s[1:]; p := i.(*Pair)
-		if syntax := bc.fn.Syntax(); syntax != nil {
-			extractAliasBase := func(rhsExpr ast.Expr) *ast.Ident {
-				rhsVal := unparen(rhsExpr)
-				if call, ok := rhsVal.(*ast.CallExpr); ok && len(call.Args) > 0 {
-					rhsVal = unparen(call.Args[0])
-				}
-				switch rv := rhsVal.(type) {
-				case *ast.UnaryExpr:
-					if rv.Op == token.AND {
-						return rootIdent(rv.X)
-					}
-				case *ast.Ident:
-					if tv := bc.pass.TypesInfo.TypeOf(rv); tv != nil {
-						if _, isPtr := tv.Underlying().(*types.Pointer); isPtr {
-							return rv
-						}
-					}
-				case *ast.SliceExpr:
-					return rootIdent(rv.X)
-				case *ast.TypeAssertExpr:
-					return rootIdent(rv.X)
-				}
-				return nil
-			}
+		if bc.fn.Syntax() != nil {
+			astIdx := bc.ensureBorrowASTIndex()
 			for range 8 {
-				var origName string
-				var origVar *types.Var
-				ast.Inspect(syntax, func(n ast.Node) bool {
-					if asgn, ok := n.(*ast.AssignStmt); ok {
-						for idx, lhs := range asgn.Lhs {
-							if id, ok := unparen(lhs).(*ast.Ident); ok {
-								var idVar *types.Var
-								if v, ok := bc.pass.TypesInfo.Defs[id].(*types.Var); ok {
-									idVar = v
-								} else if v, ok := bc.pass.TypesInfo.Uses[id].(*types.Var); ok {
-									idVar = v
-								}
-								isTarget := false
-								if vr != nil && idVar != nil {
-									isTarget = (vr == idVar)
-								} else if id.Name == name {
-									isTarget = true
-								}
-								if isTarget && idx < len(asgn.Rhs) {
-									if baseId := extractAliasBase(asgn.Rhs[idx]); baseId != nil {
-										origName = baseId.Name
-										if v, ok := bc.pass.TypesInfo.Uses[baseId].(*types.Var); ok {
-											origVar = v
-										} else if v, ok := bc.pass.TypesInfo.Defs[baseId].(*types.Var); ok {
-											origVar = v
-										}
-										return false
-									}
-								}
-							}
-						}
-					}
-					if ds, ok := n.(*ast.DeclStmt); ok {
-						if gd, ok := ds.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
-							for _, spec := range gd.Specs {
-								if vs, ok := spec.(*ast.ValueSpec); ok {
-									for idx, nameId := range vs.Names {
-										var idVar *types.Var
-										if v, ok := bc.pass.TypesInfo.Defs[nameId].(*types.Var); ok {
-											idVar = v
-										}
-										isTarget := false
-										if vr != nil && idVar != nil {
-											isTarget = (vr == idVar)
-										} else if nameId.Name == name {
-											isTarget = true
-										}
-										if isTarget && idx < len(vs.Values) {
-											if baseId := extractAliasBase(vs.Values[idx]); baseId != nil {
-												origName = baseId.Name
-												if v, ok := bc.pass.TypesInfo.Uses[baseId].(*types.Var); ok {
-													origVar = v
-												} else if v, ok := bc.pass.TypesInfo.Defs[baseId].(*types.Var); ok {
-													origVar = v
-												}
-												return false
-											}
-										}
-									}
-								}
-							}
-						}
-					}
-					return true
-				})
-				if origName == "" || (origName == name && origVar == vr) {
+				var orig aliasTarget
+				var ok bool
+				if vr != nil {
+					orig, ok = astIdx.aliasByVar[vr]
+				}
+				if !ok {
+					orig, ok = astIdx.aliasByName[name]
+				}
+				if !ok || orig.name == "" || (orig.name == name && orig.vr == vr) {
 					break
 				}
-				name = origName
-				if origVar != nil {
-					vr = origVar
+				name = orig.name
+				if orig.vr != nil {
+					vr = orig.vr
 				}
 			}
 		}
 		// 1. If variable identity is known, prefer address-taken allocation in basic blocks
 		if vr != nil {
-			for _, b := range bc.fn.Blocks {
-				for _, ins := range b.Instrs {
-					if alloc, ok := ins.(*ssa.Alloc); ok && alloc.Pos() == vr.Pos() {
-						return name, vr, alloc
-					}
-				}
+			if alloc := bc.ensureInstrIndex().allocByPos[vr.Pos()]; alloc != nil {
+				return name, vr, alloc
 			}
 			for _, l := range bc.fn.Locals {
 				if l.Pos() == vr.Pos() {
@@ -696,37 +651,64 @@ func (bc *borrowChecker) resolveOwner(rhs ast.Expr) (string, *types.Var, ssa.Val
 	return "x", nil, nil
 }
 
-func (bc *borrowChecker) findInstructionAtOrAfter(pos token.Pos) ssa.Instruction {
-	line := bc.pass.Fset.Position(pos).Line
-	var bestAtOrAfter ssa.Instruction
-	var bestSameLine ssa.Instruction
-	var bestAfterLine ssa.Instruction
-
+func (bc *borrowChecker) ensureInstrIndex() *instrIndex {
+	if bc.insIdx != nil {
+		return bc.insIdx
+	}
+	idx := &instrIndex{
+		firstByLine: make(map[int]ssa.Instruction),
+		lineOf:      make(map[ssa.Instruction]int),
+		allocByPos:  make(map[token.Pos]*ssa.Alloc),
+	}
+	seenPos := make(map[token.Pos]bool)
 	for _, b := range bc.fn.Blocks {
 		for _, ins := range b.Instrs {
 			insPos := ins.Pos()
-			if insPos.IsValid() && insPos >= pos {
-				if bestAtOrAfter == nil || insPos < bestAtOrAfter.Pos() {
-					bestAtOrAfter = ins
-				}
+			if insPos.IsValid() && !seenPos[insPos] {
+				seenPos[insPos] = true
+				idx.posEntries = append(idx.posEntries, posEntry{pos: insPos, ins: ins})
 			}
 			insLine := bc.pass.Fset.Position(insPos).Line
-			if insLine == line && bestSameLine == nil {
-				bestSameLine = ins
+			idx.lineOf[ins] = insLine
+			if _, ok := idx.firstByLine[insLine]; !ok {
+				idx.firstByLine[insLine] = ins
+				idx.lineEntries = append(idx.lineEntries, lineEntry{line: insLine, ins: ins})
 			}
-			if insLine > line && (bestAfterLine == nil || insLine < bc.pass.Fset.Position(bestAfterLine.Pos()).Line) {
-				bestAfterLine = ins
+			if alloc, ok := ins.(*ssa.Alloc); ok {
+				if _, exists := idx.allocByPos[insPos]; !exists {
+					idx.allocByPos[insPos] = alloc
+				}
+			}
+			if ret, ok := ins.(*ssa.Return); ok {
+				idx.returnInstrs = append(idx.returnInstrs, ret)
 			}
 		}
 	}
-	if bestAtOrAfter != nil {
-		return bestAtOrAfter
+	slices.SortFunc(idx.posEntries, func(a, b posEntry) int {
+		return cmp.Compare(a.pos, b.pos)
+	})
+	slices.SortFunc(idx.lineEntries, func(a, b lineEntry) int {
+		return cmp.Compare(a.line, b.line)
+	})
+	bc.insIdx = idx
+	return idx
+}
+
+func (bc *borrowChecker) findInstructionAtOrAfter(pos token.Pos) ssa.Instruction {
+	idx := bc.ensureInstrIndex()
+	if i, _ := slices.BinarySearchFunc(idx.posEntries, pos, func(e posEntry, target token.Pos) int {
+		return cmp.Compare(e.pos, target)
+	}); i < len(idx.posEntries) {
+		return idx.posEntries[i].ins
 	}
-	if bestSameLine != nil {
-		return bestSameLine
+	line := bc.pass.Fset.Position(pos).Line
+	if ins := idx.firstByLine[line]; ins != nil {
+		return ins
 	}
-	if bestAfterLine != nil {
-		return bestAfterLine
+	if i, _ := slices.BinarySearchFunc(idx.lineEntries, line+1, func(e lineEntry, target int) int {
+		return cmp.Compare(e.line, target)
+	}); i < len(idx.lineEntries) {
+		return idx.lineEntries[i].ins
 	}
 	if len(bc.fn.Blocks) > 0 && len(bc.fn.Blocks[0].Instrs) > 0 {
 		return bc.fn.Blocks[0].Instrs[0]
@@ -747,19 +729,73 @@ func (bc *borrowChecker) varOfIdent(id *ast.Ident) *types.Var {
 	return nil
 }
 
-func (bc *borrowChecker) borrowTargetVars(b *Borrow) map[*types.Var]bool {
-	targetVars := map[*types.Var]bool{}
-	if b == nil || b.Var == nil {
-		return targetVars
+func (bc *borrowChecker) ensureBorrowASTIndex() *borrowASTIndex {
+	if bc.astIdx != nil {
+		return bc.astIdx
 	}
-	targetVars[b.Var] = true
+	idx := &borrowASTIndex{
+		assignTargets:    make(map[*types.Var][]*types.Var),
+		varAnyLine:       make(map[*types.Var]map[int]bool),
+		varNonLhsUseLine: make(map[*types.Var]map[int]bool),
+		aliasByVar:       make(map[*types.Var]aliasTarget),
+		aliasByName:      make(map[string]aliasTarget),
+	}
 	syntax := bc.fn.Syntax()
 	if syntax == nil {
-		return targetVars
+		bc.astIdx = idx
+		return idx
 	}
 
-	// Track pointer-to-local-var relationships (e.g. pc := &c) so stores `*pc = b1`
-	// mark `c` as holding a value derived from `b1`.
+	extractAliasBase := func(rhsExpr ast.Expr) *ast.Ident {
+		rhsVal := ast.Unparen(rhsExpr)
+		if call, ok := rhsVal.(*ast.CallExpr); ok && len(call.Args) > 0 {
+			rhsVal = ast.Unparen(call.Args[0])
+		}
+		switch rv := rhsVal.(type) {
+		case *ast.UnaryExpr:
+			if rv.Op == token.AND {
+				return rootIdent(rv.X)
+			}
+		case *ast.Ident:
+			if tv := bc.pass.TypesInfo.TypeOf(rv); tv != nil {
+				if _, isPtr := tv.Underlying().(*types.Pointer); isPtr {
+					return rv
+				}
+			}
+		case *ast.SliceExpr:
+			return rootIdent(rv.X)
+		case *ast.TypeAssertExpr:
+			return rootIdent(rv.X)
+		}
+		return nil
+	}
+	recordAlias := func(lhsId *ast.Ident, lhsVar *types.Var, rhs ast.Expr) {
+		baseId := extractAliasBase(rhs)
+		if baseId == nil {
+			return
+		}
+		tgt := aliasTarget{name: baseId.Name, vr: bc.varOfIdent(baseId)}
+		if lhsVar != nil {
+			if _, exists := idx.aliasByVar[lhsVar]; !exists {
+				idx.aliasByVar[lhsVar] = tgt
+			}
+		}
+		if lhsId != nil {
+			if _, exists := idx.aliasByName[lhsId.Name]; !exists {
+				idx.aliasByName[lhsId.Name] = tgt
+			}
+		}
+	}
+
+	type addrCopy struct {
+		lhs, rhs *types.Var
+	}
+	type rawAssign struct {
+		lhsVar    *types.Var
+		lhsPtrVar *types.Var // non-nil when lhs is *ptrVar
+		rhs       ast.Expr
+	}
+
 	addrOfVar := map[*types.Var]map[*types.Var]bool{}
 	addAddr := func(ptr, target *types.Var) bool {
 		if ptr == nil || target == nil {
@@ -776,135 +812,163 @@ func (bc *borrowChecker) borrowTargetVars(b *Borrow) map[*types.Var]bool {
 		m[target] = true
 		return true
 	}
-	recordAddrBind := func(lhsVar *types.Var, rhs ast.Expr) bool {
+
+	var addrCopies []addrCopy
+	var rawAssigns []rawAssign
+	lhsAssignIdents := make(map[*ast.Ident]bool)
+
+	recordAddrBind := func(lhsVar *types.Var, rhs ast.Expr) {
 		if lhsVar == nil || rhs == nil {
-			return false
+			return
 		}
-		switch r := unparen(rhs).(type) {
+		switch r := ast.Unparen(rhs).(type) {
 		case *ast.UnaryExpr:
 			if r.Op == token.AND {
-				if id, ok := unparen(r.X).(*ast.Ident); ok {
-					return addAddr(lhsVar, bc.varOfIdent(id))
+				if id, ok := ast.Unparen(r.X).(*ast.Ident); ok {
+					addAddr(lhsVar, bc.varOfIdent(id))
 				}
 			}
 		case *ast.Ident:
-			rv := bc.varOfIdent(r)
-			updated := false
-			for tgt := range addrOfVar[rv] {
-				if addAddr(lhsVar, tgt) {
-					updated = true
+			if rv := bc.varOfIdent(r); rv != nil {
+				addrCopies = append(addrCopies, addrCopy{lhs: lhsVar, rhs: rv})
+			}
+		}
+	}
+
+	// Single AST pass to collect address-of bindings, assignment records, alias targets, and ident lines.
+	ast.Inspect(syntax, func(n ast.Node) bool {
+		switch stmt := n.(type) {
+		case *ast.AssignStmt:
+			if stmt.Tok == token.ASSIGN || stmt.Tok == token.DEFINE {
+				for _, lhs := range stmt.Lhs {
+					if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
+						lhsAssignIdents[id] = true
+					}
 				}
 			}
-			return updated
-		}
-		return false
-	}
-	addrChanged := true
-	for addrChanged {
-		addrChanged = false
-		ast.Inspect(syntax, func(n ast.Node) bool {
-			switch stmt := n.(type) {
-			case *ast.AssignStmt:
-				for i, rhs := range stmt.Rhs {
-					if i < len(stmt.Lhs) {
-						if lhsId, ok := unparen(stmt.Lhs[i]).(*ast.Ident); ok {
-							if recordAddrBind(bc.varOfIdent(lhsId), rhs) {
-								addrChanged = true
+			for i, rhs := range stmt.Rhs {
+				if i >= len(stmt.Lhs) {
+					continue
+				}
+				switch lhs := ast.Unparen(stmt.Lhs[i]).(type) {
+				case *ast.Ident:
+					lhsVar := bc.varOfIdent(lhs)
+					recordAlias(lhs, lhsVar, rhs)
+					recordAddrBind(lhsVar, rhs)
+					if lhsVar != nil {
+						rawAssigns = append(rawAssigns, rawAssign{lhsVar: lhsVar, rhs: rhs})
+					}
+				case *ast.StarExpr:
+					if ptrId, ok := ast.Unparen(lhs.X).(*ast.Ident); ok {
+						if ptrVar := bc.varOfIdent(ptrId); ptrVar != nil {
+							rawAssigns = append(rawAssigns, rawAssign{lhsPtrVar: ptrVar, rhs: rhs})
+						}
+					}
+				}
+			}
+		case *ast.DeclStmt:
+			if gd, ok := stmt.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+				for _, spec := range gd.Specs {
+					if vs, ok := spec.(*ast.ValueSpec); ok {
+						for i, val := range vs.Values {
+							if i >= len(vs.Names) {
+								continue
+							}
+							lhsVar := bc.varOfIdent(vs.Names[i])
+							recordAlias(vs.Names[i], lhsVar, val)
+							recordAddrBind(lhsVar, val)
+							if lhsVar != nil {
+								rawAssigns = append(rawAssigns, rawAssign{lhsVar: lhsVar, rhs: val})
 							}
 						}
 					}
 				}
-			case *ast.DeclStmt:
-				if gd, ok := stmt.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
-					for _, spec := range gd.Specs {
-						if vs, ok := spec.(*ast.ValueSpec); ok {
-							for i, val := range vs.Values {
-								if i < len(vs.Names) {
-									if recordAddrBind(bc.varOfIdent(vs.Names[i]), val) {
-										addrChanged = true
-									}
-								}
-							}
-						}
+			}
+		case *ast.Ident:
+			var v *types.Var
+			isUse := false
+			if tv, ok := bc.pass.TypesInfo.Uses[stmt].(*types.Var); ok {
+				v = tv
+				isUse = true
+			} else if tv, ok := bc.pass.TypesInfo.Defs[stmt].(*types.Var); ok {
+				v = tv
+			}
+			if v != nil {
+				line := bc.pass.Fset.Position(stmt.Pos()).Line
+				anyMap := idx.varAnyLine[v]
+				if anyMap == nil {
+					anyMap = make(map[int]bool)
+					idx.varAnyLine[v] = anyMap
+				}
+				anyMap[line] = true
+				if isUse && !lhsAssignIdents[stmt] {
+					useMap := idx.varNonLhsUseLine[v]
+					if useMap == nil {
+						useMap = make(map[int]bool)
+						idx.varNonLhsUseLine[v] = useMap
 					}
+					useMap[line] = true
+				}
+			}
+		}
+		return true
+	})
+
+	// Close addrOfVar over pointer-variable copies.
+	for changed := true; changed; {
+		changed = false
+		for _, cp := range addrCopies {
+			for tgt := range addrOfVar[cp.rhs] {
+				if addAddr(cp.lhs, tgt) {
+					changed = true
+				}
+			}
+		}
+	}
+
+	// Build directed dependency edges: rhsVar -> lhsTarget(s).
+	for _, ra := range rawAssigns {
+		var targets []*types.Var
+		if ra.lhsVar != nil {
+			targets = []*types.Var{ra.lhsVar}
+		} else if ra.lhsPtrVar != nil {
+			for tgt := range addrOfVar[ra.lhsPtrVar] {
+				targets = append(targets, tgt)
+			}
+		}
+		if len(targets) == 0 {
+			continue
+		}
+		ast.Inspect(ra.rhs, func(sub ast.Node) bool {
+			if id, ok := sub.(*ast.Ident); ok {
+				if rv := bc.varOfIdent(id); rv != nil {
+					idx.assignTargets[rv] = append(idx.assignTargets[rv], targets...)
 				}
 			}
 			return true
 		})
 	}
 
-	changed := true
-	for changed {
-		changed = false
-		ast.Inspect(syntax, func(n ast.Node) bool {
-			switch stmt := n.(type) {
-			case *ast.AssignStmt:
-				for i, rhs := range stmt.Rhs {
-					if i >= len(stmt.Lhs) {
-						continue
-					}
-					rhsHasTarget := false
-					ast.Inspect(rhs, func(sub ast.Node) bool {
-						if id, ok := sub.(*ast.Ident); ok {
-							if v := bc.varOfIdent(id); v != nil && targetVars[v] {
-								rhsHasTarget = true
-								return false
-							}
-						}
-						return true
-					})
-					if rhsHasTarget {
-						switch lhs := unparen(stmt.Lhs[i]).(type) {
-						case *ast.Ident:
-							if lhsVar := bc.varOfIdent(lhs); lhsVar != nil && !targetVars[lhsVar] {
-								targetVars[lhsVar] = true
-								changed = true
-							}
-						case *ast.StarExpr:
-							if ptrId, ok := unparen(lhs.X).(*ast.Ident); ok {
-								if ptrVar := bc.varOfIdent(ptrId); ptrVar != nil {
-									for tgt := range addrOfVar[ptrVar] {
-										if !targetVars[tgt] {
-											targetVars[tgt] = true
-											changed = true
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-			case *ast.DeclStmt:
-				if gd, ok := stmt.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
-					for _, spec := range gd.Specs {
-						if vs, ok := spec.(*ast.ValueSpec); ok {
-							for i, val := range vs.Values {
-								if i >= len(vs.Names) {
-									continue
-								}
-								rhsHasTarget := false
-								ast.Inspect(val, func(sub ast.Node) bool {
-									if id, ok := sub.(*ast.Ident); ok {
-										if v := bc.varOfIdent(id); v != nil && targetVars[v] {
-											rhsHasTarget = true
-											return false
-										}
-									}
-									return true
-								})
-								if rhsHasTarget {
-									if lhsVar := bc.varOfIdent(vs.Names[i]); lhsVar != nil && !targetVars[lhsVar] {
-										targetVars[lhsVar] = true
-										changed = true
-									}
-								}
-							}
-						}
-					}
-				}
+	bc.astIdx = idx
+	return idx
+}
+
+func (bc *borrowChecker) borrowTargetVars(b *Borrow) map[*types.Var]bool {
+	targetVars := map[*types.Var]bool{}
+	if b == nil || b.Var == nil {
+		return targetVars
+	}
+	targetVars[b.Var] = true
+	idx := bc.ensureBorrowASTIndex()
+	queue := []*types.Var{b.Var}
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		for _, nxt := range idx.assignTargets[cur] {
+			if !targetVars[nxt] {
+				targetVars[nxt] = true
+				queue = append(queue, nxt)
 			}
-			return true
-		})
+		}
 	}
 	return targetVars
 }
@@ -914,61 +978,37 @@ func (bc *borrowChecker) collectUses(b *Borrow) {
 	if syntax == nil || b.Var == nil {
 		return
 	}
-
-	// 1. Collect all AST lines where b.Var (or any variable aliasing or pointing to it) is used
 	targetVars := bc.borrowTargetVars(b)
+	b.targetVars = make([]*types.Var, 0, len(targetVars))
+	for v := range targetVars {
+		b.targetVars = append(b.targetVars, v)
+	}
+	b.isDeferred = bc.deferred[b.Var]
+}
 
-	useLines := make(map[int]bool)
-	isDeferred := bc.deferred[b.Var]
-
-	lhsAssignIdents := make(map[*ast.Ident]bool)
-	ast.Inspect(syntax, func(n ast.Node) bool {
-		if as, ok := n.(*ast.AssignStmt); ok && (as.Tok == token.ASSIGN || as.Tok == token.DEFINE) {
-			for _, lhs := range as.Lhs {
-				if id, ok := unparen(lhs).(*ast.Ident); ok {
-					lhsAssignIdents[id] = true
-				}
-			}
-		}
+func (bc *borrowChecker) borrowUsedAt(b *Borrow, ins ssa.Instruction) bool {
+	if b.Uses[ins] {
 		return true
-	})
-
-	ast.Inspect(syntax, func(n ast.Node) bool {
-		id, ok := n.(*ast.Ident)
-		if !ok {
+	}
+	if b.isDeferred {
+		if _, ok := ins.(*ssa.Return); ok {
 			return true
 		}
-		var v *types.Var
-		isUse := false
-		if tv, ok := bc.pass.TypesInfo.Uses[id].(*types.Var); ok {
-			v = tv
-			isUse = true
-		} else if tv, ok := bc.pass.TypesInfo.Defs[id].(*types.Var); ok {
-			v = tv
+	}
+	if len(b.targetVars) == 0 {
+		return false
+	}
+	astIdx := bc.ensureBorrowASTIndex()
+	insLine := bc.ensureInstrIndex().lineOf[ins]
+	for _, v := range b.targetVars {
+		if insLine >= b.Line && astIdx.varAnyLine[v][insLine] {
+			return true
 		}
-		if v != nil && targetVars[v] {
-			line := bc.pass.Fset.Position(id.Pos()).Line
-			if line >= b.Line || (isUse && !lhsAssignIdents[id]) {
-				useLines[line] = true
-			}
-		}
-		return true
-	})
-
-	// 2. Map SSA instructions on those lines to b.Uses
-	for _, blk := range bc.fn.Blocks {
-		for _, ins := range blk.Instrs {
-			insLine := bc.pass.Fset.Position(ins.Pos()).Line
-			if useLines[insLine] {
-				b.Uses[ins] = true
-			}
-			if isDeferred {
-				if _, ok := ins.(*ssa.Return); ok {
-					b.Uses[ins] = true
-				}
-			}
+		if astIdx.varNonLhsUseLine[v][insLine] {
+			return true
 		}
 	}
+	return false
 }
 
 // borrowRecreatedAtSite reports whether re-entering b.Site's block along a back-edge
@@ -1035,7 +1075,7 @@ func (bc *borrowChecker) isBorrowActiveAt(b *Borrow, sitePos token.Pos, t ssa.In
 
 	recreated := bc.borrowRecreatedAtSite(b)
 	startBlock := t.Block()
-	tIdx := indexIn(t)
+	tIdx := ssautil.IndexIn(t)
 
 	// Check remaining instructions in startBlock (stopping if b is recreated before any use;
 	// when sitePos < b.Pos and t slid forward onto b.Site, b is recreated before b.Site executes).
@@ -1044,7 +1084,7 @@ func (bc *borrowChecker) isBorrowActiveAt(b *Borrow, sitePos token.Pos, t ssa.In
 		if (i > tIdx || (sitePos.IsValid() && sitePos < b.Pos)) && ins == b.Site && recreated {
 			return false
 		}
-		if b.Uses[ins] {
+		if bc.borrowUsedAt(b, ins) {
 			return true
 		}
 	}
@@ -1066,7 +1106,7 @@ func (bc *borrowChecker) isBorrowActiveAt(b *Borrow, sitePos token.Pos, t ssa.In
 				killed = true
 				break
 			}
-			if b.Uses[ins] {
+			if bc.borrowUsedAt(b, ins) {
 				return true
 			}
 			if ins == t {
@@ -1086,7 +1126,7 @@ func (bc *borrowChecker) isReachable(from, to ssa.Instruction) bool {
 	if from == nil || to == nil || from.Block() == nil || to.Block() == nil {
 		return false
 	}
-	if from.Block() == to.Block() && indexIn(to) >= indexIn(from) {
+	if from.Block() == to.Block() && ssautil.IndexIn(to) >= ssautil.IndexIn(from) {
 		return true
 	}
 	visited := map[*ssa.BasicBlock]bool{}
@@ -1135,63 +1175,88 @@ func (bc *borrowChecker) mayExecuteAfterBorrow(brw *Borrow, sitePos token.Pos, i
 
 // Pass A: Conflicting Borrow Check (BORROW002)
 func (bc *borrowChecker) checkConflictingBorrows() {
+	if len(bc.borrows) < 2 {
+		return
+	}
+	byOwnerVar := make(map[*types.Var][]int, len(bc.borrows))
+	var noOwnerVar []int
+	for idx, b := range bc.borrows {
+		if b.OwnerVar != nil {
+			byOwnerVar[b.OwnerVar] = append(byOwnerVar[b.OwnerVar], idx)
+		} else {
+			noOwnerVar = append(noOwnerVar, idx)
+		}
+	}
 	seenPair := map[[2]int]bool{}
+	checkPair := func(i, j int) {
+		if i == j {
+			return
+		}
+		pair := [2]int{min(i, j), max(i, j)}
+		if seenPair[pair] {
+			return
+		}
+		b2 := bc.borrows[i]
+		b1 := bc.borrows[j]
+		if !bc.mayExecuteAfterBorrow(b1, b2.Pos, b2.Site) {
+			return
+		}
+
+		// Check if both borrows target the same owner
+		sameOwner := false
+		if b1.OwnerVar != nil && b2.OwnerVar != nil {
+			sameOwner = (b1.OwnerVar == b2.OwnerVar)
+		} else if b1.OwnerNode != nil && b2.OwnerNode != nil && b1.OwnerNode.find() == b2.OwnerNode.find() {
+			sameOwner = true
+		} else if b1.OwnerVal != nil && b2.OwnerVal != nil && b1.OwnerVal == b2.OwnerVal {
+			sameOwner = true
+		} else if b1.OwnerName != "" && b1.OwnerName == b2.OwnerName {
+			sameOwner = true
+		}
+
+		if !sameOwner {
+			return
+		}
+
+		// Check if b1 is active at b2's creation site
+		if !bc.isBorrowActiveAt(b1, b2.Pos, b2.Site) {
+			return
+		}
+		seenPair[pair] = true
+
+		// Conflict rules:
+		var msg string
+		switch {
+		case b1.Kind == annot.BorrowMut && b2.Kind == annot.BorrowMut:
+			msg = fmt.Sprintf("cannot borrow '%s' as mutable more than once at a time: already borrowed as mutable at line %d",
+				b2.OwnerName, b1.Line)
+		case b1.Kind == annot.BorrowRob && b2.Kind == annot.BorrowMut:
+			msg = fmt.Sprintf("cannot borrow '%s' as mutable because it is also borrowed as read-only at line %d",
+				b2.OwnerName, b1.Line)
+		case b1.Kind == annot.BorrowMut && b2.Kind == annot.BorrowRob:
+			msg = fmt.Sprintf("cannot borrow '%s' as read-only because it is also borrowed as mutable at line %d",
+				b2.OwnerName, b1.Line)
+		default:
+			return
+		}
+		// Only an escape hatch at the reported conflict site b2.Pos with BORROW002 mutes the conflict.
+		if bc.ix.Mute(b2.Pos, ConflictingBorrow) {
+			return
+		}
+		bc.report(b2.Pos, ConflictingBorrow, msg)
+	}
 	for i, b2 := range bc.borrows {
-		for j, b1 := range bc.borrows {
-			if i == j {
-				continue
+		if b2.OwnerVar != nil {
+			for _, j := range byOwnerVar[b2.OwnerVar] {
+				checkPair(i, j)
 			}
-			pair := [2]int{min(i, j), max(i, j)}
-			if seenPair[pair] {
-				continue
+			for _, j := range noOwnerVar {
+				checkPair(i, j)
 			}
-			if !bc.mayExecuteAfterBorrow(b1, b2.Pos, b2.Site) {
-				continue
+		} else {
+			for j := range bc.borrows {
+				checkPair(i, j)
 			}
-
-			// Check if both borrows target the same owner
-			sameOwner := false
-			if b1.OwnerVar != nil && b2.OwnerVar != nil {
-				sameOwner = (b1.OwnerVar == b2.OwnerVar)
-			} else if b1.OwnerNode != nil && b2.OwnerNode != nil && b1.OwnerNode.find() == b2.OwnerNode.find() {
-				sameOwner = true
-			} else if b1.OwnerVal != nil && b2.OwnerVal != nil && b1.OwnerVal == b2.OwnerVal {
-				sameOwner = true
-			} else if b1.OwnerName != "" && b1.OwnerName == b2.OwnerName {
-				sameOwner = true
-			}
-
-			if !sameOwner {
-				continue
-			}
-
-			// Check if b1 is active at b2's creation site
-			if !bc.isBorrowActiveAt(b1, b2.Pos, b2.Site) {
-				continue
-			}
-			seenPair[pair] = true
-
-			// Conflict rules:
-			var msg string
-			switch {
-			case b1.Kind == annot.BorrowMut && b2.Kind == annot.BorrowMut:
-				msg = fmt.Sprintf("cannot borrow '%s' as mutable more than once at a time: already borrowed as mutable at line %d",
-					b2.OwnerName, b1.Line)
-			case b1.Kind == annot.BorrowRob && b2.Kind == annot.BorrowMut:
-				msg = fmt.Sprintf("cannot borrow '%s' as mutable because it is also borrowed as read-only at line %d",
-					b2.OwnerName, b1.Line)
-			case b1.Kind == annot.BorrowMut && b2.Kind == annot.BorrowRob:
-				msg = fmt.Sprintf("cannot borrow '%s' as read-only because it is also borrowed as mutable at line %d",
-					b2.OwnerName, b1.Line)
-			default:
-				continue
-			}
-			// An escape hatch on either borrow site mutes the conflict. Both are asked through Mute, so
-			// each hatch that covers a site is recorded as used and is not reported as stale.
-			if m1, m2 := bc.ix.Mute(b1.Pos), bc.ix.Mute(b2.Pos); m1 || m2 {
-				continue
-			}
-			bc.report(b2.Pos, ConflictingBorrow, msg)
 		}
 	}
 }
@@ -1214,7 +1279,7 @@ func (bc *borrowChecker) checkOwnerMutation() {
 				return
 			}
 		}
-		switch r := unparen(rhs).(type) {
+		switch r := ast.Unparen(rhs).(type) {
 		case *ast.UnaryExpr:
 			if r.Op == token.AND {
 				if id := rootIdent(r.X); id != nil {
@@ -1238,7 +1303,7 @@ func (bc *borrowChecker) checkOwnerMutation() {
 		case *ast.AssignStmt:
 			for i, rhs := range stmt.Rhs {
 				if i < len(stmt.Lhs) {
-					if id, ok := unparen(stmt.Lhs[i]).(*ast.Ident); ok {
+					if id, ok := ast.Unparen(stmt.Lhs[i]).(*ast.Ident); ok {
 						var v *types.Var
 						if tv, ok := bc.pass.TypesInfo.Defs[id].(*types.Var); ok {
 							v = tv
@@ -1269,7 +1334,7 @@ func (bc *borrowChecker) checkOwnerMutation() {
 		}
 		var out []*types.Var
 		addMutVar := func(expr ast.Expr) {
-			u := unparen(expr)
+			u := ast.Unparen(expr)
 			_, isStar := u.(*ast.StarExpr)
 			id := rootIdent(u)
 			if id == nil && isStar {
@@ -1297,7 +1362,7 @@ func (bc *borrowChecker) checkOwnerMutation() {
 			case *ast.IncDecStmt:
 				addMutVar(st.X)
 			case *ast.CallExpr:
-				if funId, ok := unparen(st.Fun).(*ast.Ident); ok && len(st.Args) > 0 {
+				if funId, ok := ast.Unparen(st.Fun).(*ast.Ident); ok && len(st.Args) > 0 {
 					switch funId.Name {
 					case "clear", "copy", "delete", "append":
 						addMutVar(st.Args[0])
@@ -1360,7 +1425,7 @@ func (bc *borrowChecker) checkOwnerMutation() {
 					if idx < sig.Params().Len() {
 						pVar := sig.Params().At(idx)
 						if bc.ix.IsRob(pVar) {
-							if ue, ok := unparen(arg).(*ast.UnaryExpr); ok && ue.Op == token.AND {
+							if ue, ok := ast.Unparen(arg).(*ast.UnaryExpr); ok && ue.Op == token.AND {
 								robArgExprs[ue] = true
 							}
 						}
@@ -1371,15 +1436,30 @@ func (bc *borrowChecker) checkOwnerMutation() {
 		return true
 	})
 
+	// Index borrows by variable/owner so AssignStmt does not scan all borrows on every assignment.
+	borrowsByVar := make(map[*types.Var][]*Borrow, len(bc.borrows))
+	borrowsByOwnerVar := make(map[*types.Var][]*Borrow, len(bc.borrows))
+	borrowsByOwnerNameNoVar := make(map[string][]*Borrow)
+	for _, brw := range bc.borrows {
+		if brw.Var != nil {
+			borrowsByVar[brw.Var] = append(borrowsByVar[brw.Var], brw)
+		}
+		if brw.OwnerVar != nil {
+			borrowsByOwnerVar[brw.OwnerVar] = append(borrowsByOwnerVar[brw.OwnerVar], brw)
+		} else if brw.OwnerName != "" {
+			borrowsByOwnerNameNoVar[brw.OwnerName] = append(borrowsByOwnerNameNoVar[brw.OwnerName], brw)
+		}
+	}
+
 	// 1. Direct Owner Assignment, IncDec, Builtin Mutation, Closure Call, Move, and Unannotated Address-Take in AST
 	ast.Inspect(syntax, func(n ast.Node) bool {
 		switch stmt := n.(type) {
 		case *ast.AssignStmt:
 			for _, lhs := range stmt.Lhs {
 				id := rootIdent(lhs)
-				_, isStar := unparen(lhs).(*ast.StarExpr)
+				_, isStar := ast.Unparen(lhs).(*ast.StarExpr)
 				if id == nil && isStar {
-					id = rootIdent(unparen(lhs).(*ast.StarExpr).X)
+					id = rootIdent(ast.Unparen(lhs).(*ast.StarExpr).X)
 				}
 				if id == nil {
 					continue
@@ -1393,13 +1473,28 @@ func (bc *borrowChecker) checkOwnerMutation() {
 					assignedVar = v
 				}
 				name := id.Name
+				var candidates []*Borrow
+				if assignedVar != nil {
+					candidates = append(candidates, borrowsByVar[assignedVar]...)
+					if !isStar {
+						candidates = append(candidates, borrowsByOwnerVar[assignedVar]...)
+					} else if target := ptrAliasOf[assignedVar]; target != nil {
+						candidates = append(candidates, borrowsByOwnerVar[target]...)
+					}
+				}
+				if !isStar {
+					candidates = append(candidates, borrowsByOwnerNameNoVar[name]...)
+				}
+				if len(candidates) == 0 {
+					continue
+				}
 				ins := bc.findInstructionAtOrAfter(lhs.Pos())
-				for _, brw := range bc.borrows {
+				for _, brw := range candidates {
 					if assignedVar != nil && brw.Var == assignedVar {
 						if brw.Kind == annot.BorrowRob {
-							_, isStar := unparen(lhs).(*ast.StarExpr)
-							_, isSel := unparen(lhs).(*ast.SelectorExpr)
-							_, isIdx := unparen(lhs).(*ast.IndexExpr)
+							_, isStar := ast.Unparen(lhs).(*ast.StarExpr)
+							_, isSel := ast.Unparen(lhs).(*ast.SelectorExpr)
+							_, isIdx := ast.Unparen(lhs).(*ast.IndexExpr)
 							if (isStar || isSel || isIdx) && bc.mayExecuteAfterBorrow(brw, id.Pos(), ins) {
 								bc.report(id.Pos(), OwnerInvalidation, fmt.Sprintf(
 									"cannot assign through read-only borrow '%s' (borrowed at line %d)",
@@ -1409,7 +1504,7 @@ func (bc *borrowChecker) checkOwnerMutation() {
 						continue
 					}
 					isOwner := false
-					_, isStar := unparen(lhs).(*ast.StarExpr)
+					_, isStar := ast.Unparen(lhs).(*ast.StarExpr)
 					if brw.OwnerVar != nil && assignedVar != nil {
 						if !isStar && brw.OwnerVar == assignedVar {
 							if isDef {
@@ -1431,11 +1526,11 @@ func (bc *borrowChecker) checkOwnerMutation() {
 			}
 		case *ast.IncDecStmt:
 			id := rootIdent(stmt.X)
-			_, isStar := unparen(stmt.X).(*ast.StarExpr)
-			_, isSel := unparen(stmt.X).(*ast.SelectorExpr)
-			_, isIdx := unparen(stmt.X).(*ast.IndexExpr)
+			_, isStar := ast.Unparen(stmt.X).(*ast.StarExpr)
+			_, isSel := ast.Unparen(stmt.X).(*ast.SelectorExpr)
+			_, isIdx := ast.Unparen(stmt.X).(*ast.IndexExpr)
 			if id == nil && isStar {
-				id = rootIdent(unparen(stmt.X).(*ast.StarExpr).X)
+				id = rootIdent(ast.Unparen(stmt.X).(*ast.StarExpr).X)
 			}
 			if id == nil {
 				break
@@ -1502,13 +1597,13 @@ func (bc *borrowChecker) checkOwnerMutation() {
 		case *ast.CallExpr:
 			ins := bc.findInstructionAtOrAfter(stmt.Pos())
 			// A. Built-in slice/map mutation: clear(s), copy(s, src), delete(m, k), append(s[:1], v)
-			if funId, ok := unparen(stmt.Fun).(*ast.Ident); ok {
+			if funId, ok := ast.Unparen(stmt.Fun).(*ast.Ident); ok {
 				switch funId.Name {
 				case "clear", "copy", "delete", "append":
 					if len(stmt.Args) > 0 {
 						// For append, skip if the first arg is not a slice expression (e.g. s = append(s, v) is handled by AssignStmt on s).
 						if funId.Name == "append" {
-							if _, isSliceExpr := unparen(stmt.Args[0]).(*ast.SliceExpr); !isSliceExpr {
+							if _, isSliceExpr := ast.Unparen(stmt.Args[0]).(*ast.SliceExpr); !isSliceExpr {
 								break
 							}
 						}
@@ -1557,7 +1652,7 @@ func (bc *borrowChecker) checkOwnerMutation() {
 			}
 			checkClosureVar(rootIdent(stmt.Fun))
 			for _, arg := range stmt.Args {
-				if argId, ok := unparen(arg).(*ast.Ident); ok {
+				if argId, ok := ast.Unparen(arg).(*ast.Ident); ok {
 					checkClosureVar(argId)
 				}
 			}
@@ -1594,7 +1689,7 @@ func (bc *borrowChecker) checkOwnerMutation() {
 											brw.OwnerName, brw.Line))
 									}
 								}
-							} else if _, isIdent := unparen(arg).(*ast.Ident); isIdent && !bc.ix.IsRob(pVar) && !bc.ix.IsMub(pVar) {
+							} else if _, isIdent := ast.Unparen(arg).(*ast.Ident); isIdent && !bc.ix.IsRob(pVar) && !bc.ix.IsMub(pVar) {
 								if ownerOfAlias := ptrAliasOf[argVar]; ownerOfAlias != nil {
 									for _, brw := range bc.borrows {
 										if brw.Var == argVar {
@@ -1609,7 +1704,7 @@ func (bc *borrowChecker) checkOwnerMutation() {
 								}
 								for _, brw := range bc.borrows {
 									if brw.Var == argVar && brw.Kind == annot.BorrowRob && bc.mayExecuteAfterBorrow(brw, stmt.Pos(), ins) {
-										if funId, ok := unparen(stmt.Fun).(*ast.Ident); ok {
+										if funId, ok := ast.Unparen(stmt.Fun).(*ast.Ident); ok {
 											if fnObj, ok := bc.pass.TypesInfo.Uses[funId].(*types.Func); ok && bc.ssa != nil && bc.ssa.Pkg != nil && bc.ssa.Pkg.Prog != nil {
 												if callee := bc.ssa.Pkg.Prog.FuncValue(fnObj); calleeMutatesParam(callee, idx) {
 													bc.report(stmt.Pos(), OwnerInvalidation, fmt.Sprintf(
@@ -1626,36 +1721,34 @@ func (bc *borrowChecker) checkOwnerMutation() {
 				}
 			}
 			// C. cap.Move(x) while x is borrowed
-			if sel, ok := unparen(stmt.Fun).(*ast.SelectorExpr); ok && sel.Sel.Name == "Move" && len(stmt.Args) == 1 {
-				if xId, ok := unparen(sel.X).(*ast.Ident); ok && xId.Name == "cap" {
-					if argId := rootIdent(stmt.Args[0]); argId != nil {
-						var argVar *types.Var
-						if v, ok := bc.pass.TypesInfo.Uses[argId].(*types.Var); ok {
-							argVar = v
-						} else if v, ok := bc.pass.TypesInfo.Defs[argId].(*types.Var); ok {
-							argVar = v
+			if len(stmt.Args) == 1 && annot.IsCapMoveFunc(annot.ResolveCapCallFunc(bc.pass.TypesInfo, stmt.Fun)) {
+				if argId := rootIdent(stmt.Args[0]); argId != nil {
+					var argVar *types.Var
+					if v, ok := bc.pass.TypesInfo.Uses[argId].(*types.Var); ok {
+						argVar = v
+					} else if v, ok := bc.pass.TypesInfo.Defs[argId].(*types.Var); ok {
+						argVar = v
+					}
+					for _, brw := range bc.borrows {
+						if argVar != nil && brw.Var == argVar {
+							continue
 						}
-						for _, brw := range bc.borrows {
-							if argVar != nil && brw.Var == argVar {
-								continue
-							}
-							isOwner := false
-							if brw.OwnerVar != nil && argVar != nil {
-								isOwner = (brw.OwnerVar == argVar)
-							} else if brw.OwnerName == argId.Name {
-								isOwner = true
-							}
-							if isOwner && bc.mayExecuteAfterBorrow(brw, stmt.Pos(), ins) && bc.isBorrowActiveAt(brw, stmt.Pos(), ins) {
-								bc.report(stmt.Pos(), OwnerInvalidation, fmt.Sprintf(
-									"cannot move '%s' because it is borrowed at line %d",
-									brw.OwnerName, brw.Line))
-							}
+						isOwner := false
+						if brw.OwnerVar != nil && argVar != nil {
+							isOwner = (brw.OwnerVar == argVar)
+						} else if brw.OwnerName == argId.Name {
+							isOwner = true
+						}
+						if isOwner && bc.mayExecuteAfterBorrow(brw, stmt.Pos(), ins) && bc.isBorrowActiveAt(brw, stmt.Pos(), ins) {
+							bc.report(stmt.Pos(), OwnerInvalidation, fmt.Sprintf(
+								"cannot move '%s' because it is borrowed at line %d",
+								brw.OwnerName, brw.Line))
 						}
 					}
 				}
 			}
 			// E. Implicit address-taking pointer-receiver method call on borrowed value owner: c.Inc()
-			if sel, ok := unparen(stmt.Fun).(*ast.SelectorExpr); ok {
+			if sel, ok := ast.Unparen(stmt.Fun).(*ast.SelectorExpr); ok {
 				if selection, ok := bc.pass.TypesInfo.Selections[sel]; ok && selection.Kind() == types.MethodVal {
 					if fnObj, ok := selection.Obj().(*types.Func); ok && fnObj.Signature() != nil && fnObj.Signature().Recv() != nil {
 						recvVar := fnObj.Signature().Recv()
@@ -2019,16 +2112,7 @@ func calleeReturnedParamIndex(callee *ssa.Function) int {
 	if callee == nil || len(callee.Blocks) == 0 || len(callee.Params) == 0 {
 		return -1
 	}
-	var pkg *types.Package
-	if callee.Pkg != nil {
-		pkg = callee.Pkg.Pkg
-	} else if callee.Object() != nil {
-		pkg = callee.Object().Pkg()
-	}
-	if pkg != nil && (pkg.Name() == "cap" || strings.HasSuffix(pkg.Path(), "/cap")) {
-		return -1
-	}
-	if strings.Contains(callee.String(), "/cap.Borrow") || strings.HasPrefix(callee.String(), "cap.Borrow") {
+	if fnObj := ssaFuncObj(callee); fnObj != nil && fnObj.Pkg() != nil && fnObj.Pkg().Path() == annot.CapPkgPath {
 		return -1
 	}
 	for _, b := range callee.Blocks {
@@ -2131,7 +2215,7 @@ func (bc *borrowChecker) checkLoopEscapes() {
 						continue
 					}
 					rhs := assign.Rhs[i]
-					unwrapped := unparen(rhs)
+					unwrapped := ast.Unparen(rhs)
 
 					// Case 1: RHS is an identifier referencing an active mutable borrow (or alias thereof)
 					if rhsId, ok := unwrapped.(*ast.Ident); ok {
@@ -2160,7 +2244,7 @@ func (bc *borrowChecker) checkLoopEscapes() {
 					// Case 2: RHS is a direct borrow expression (&x /*gosree:mut*/ or cap.BorrowMut(&x))
 					candExpr := unwrapped
 					if call, ok := candExpr.(*ast.CallExpr); ok && len(call.Args) == 1 && bc.ix.BorrowAt(call.Pos()) != annot.BorrowNone {
-						candExpr = unparen(call.Args[0])
+						candExpr = ast.Unparen(call.Args[0])
 					}
 					if ue, ok := candExpr.(*ast.UnaryExpr); ok && ue.Op == token.AND {
 						isMut := false
@@ -2198,16 +2282,6 @@ func (bc *borrowChecker) checkLoopEscapes() {
 	})
 }
 
-func unparen(e ast.Expr) ast.Expr {
-	for {
-		p, ok := e.(*ast.ParenExpr)
-		if !ok {
-			return e
-		}
-		e = p.X
-	}
-}
-
 func rootIdent(expr ast.Expr) *ast.Ident {
 	for {
 		switch e := expr.(type) {
@@ -2225,16 +2299,4 @@ func rootIdent(expr ast.Expr) *ast.Ident {
 			return nil
 		}
 	}
-}
-
-func indexIn(ins ssa.Instruction) int {
-	if ins == nil || ins.Block() == nil {
-		return -1
-	}
-	for i, x := range ins.Block().Instrs {
-		if x == ins {
-			return i
-		}
-	}
-	return -1
 }

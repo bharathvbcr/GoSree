@@ -170,7 +170,7 @@ func calledOrigins(t *testing.T, src string, pick func(*ssa.Package) *ssa.Functi
 		ssa:        &buildssa.SSA{Pkg: pkg, SrcFuncs: fns},
 		ix:         &annot.Index{},
 		sums:       map[*ssa.Function]*summary{},
-		sumReaders: map[*ssa.Function]map[*ssa.Function]bool{},
+		sumReaders: map[*ssa.Function]*readerList{},
 	}
 	st.contracts = st.buildContractIndex(fns)
 	found, mayMiss := st.ask().origins(fn, calledValue(t, fn))

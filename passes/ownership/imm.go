@@ -14,6 +14,7 @@ import (
 
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 	"github.com/bharathvbcr/gosree/internal/ssawalk"
 )
 
@@ -59,25 +60,31 @@ func (st *state) validateImm() {
 	}
 }
 
-func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type, cls *kinds.Classifier, seen map[types.Type]bool) string {
+func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type, embedded bool, cls *kinds.Classifier, seen map[types.Type]bool) string {
 	cur := types.Unalias(curType)
 	if seen[cur] {
 		return ""
 	}
-	if _, isNamed := cur.(*types.Named); isNamed && cur != rootNamed {
+	if _, isNamed := cur.(*types.Named); isNamed && cur != rootNamed && !embedded {
 		return ""
 	}
 	seen[cur] = true
 	switch u := cur.Underlying().(type) {
+	case *types.Pointer:
+		if embedded {
+			if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, true, cls, seen); prob != "" {
+				return prob
+			}
+		}
 	case *types.Chan:
 		if !cls.Shareable(u.Elem()) {
 			return fmt.Sprintf("field %s has type %s", fieldPath, fieldType)
 		}
-		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, cls, seen); prob != "" {
+		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, false, cls, seen); prob != "" {
 			return prob
 		}
 	case *types.Array:
-		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, cls, seen); prob != "" {
+		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, false, cls, seen); prob != "" {
 			return prob
 		}
 	case *types.Struct:
@@ -86,7 +93,7 @@ func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type
 			if sf.Exported() {
 				return fmt.Sprintf("field %s is exported, so other packages could write it", subPath)
 			}
-			if prob := immNestedProblem(subPath, sf.Type(), sf.Type(), rootNamed, cls, seen); prob != "" {
+			if prob := immNestedProblem(subPath, sf.Type(), sf.Type(), rootNamed, embedded && sf.Embedded(), cls, seen); prob != "" {
 				return prob
 			}
 		}
@@ -109,7 +116,7 @@ func immShapeProblem(tn *types.TypeName, cls *kinds.Classifier, guarded map[*typ
 		if guarded[f.Origin()] != nil {
 			continue
 		}
-		if prob := immNestedProblem(f.Name(), f.Type(), f.Type(), tn.Type(), cls, map[types.Type]bool{}); prob != "" {
+		if prob := immNestedProblem(f.Name(), f.Type(), f.Type(), tn.Type(), f.Embedded(), cls, map[types.Type]bool{}); prob != "" {
 			return prob
 		}
 		if !cls.Shareable(f.Type()) {
@@ -126,7 +133,7 @@ func (st *state) isImmNamed(t types.Type) bool {
 	}
 	tn := n.Origin().Obj()
 	if tn.Pkg() == st.pass.Pkg {
-		return st.imm[tn]
+		return st.imm[tn] || st.ix.ImmTypes[tn].IsValid()
 	}
 	var f ImmFact
 	return st.pass.ImportObjectFact(tn, &f) && f.Imm
@@ -143,10 +150,21 @@ func pointee(t types.Type) types.Type {
 // taking the address of an imm variable (which would let it be reassigned under a sharer), and for
 // mutable borrows targeting fields of immutable types.
 func (st *state) checkImmStores(fn *ssa.Function) {
-	forEachInstr(fn, func(ins ssa.Instruction) {
+	final := finalCells(st, fn)
+	for _, p := range fn.Params {
+		if pt := pointee(p.Type()); pt != nil && st.isImmNamed(pt) {
+			st.checkImmDerivedCalls(p.Pos(), pt, p, true, map[ssa.Value]bool{})
+		}
+	}
+	for _, fv := range fn.FreeVars {
+		if pt := pointee(fv.Type()); pt != nil && st.isImmNamed(pt) {
+			st.checkImmDerivedCalls(fv.Pos(), pt, fv, true, map[ssa.Value]bool{})
+		}
+	}
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		switch ins := ins.(type) {
 		case *ssa.Store:
-			st.checkImmStore(ins)
+			st.checkImmStore(ins, final)
 		case *ssa.Alloc:
 			st.checkImmAddr(ins)
 		case *ssa.FieldAddr:
@@ -154,6 +172,11 @@ func (st *state) checkImmStores(fn *ssa.Function) {
 		default:
 			if w, ok := writeOf(ins); ok {
 				st.checkImmWrite(ins, w.addr)
+			}
+		}
+		if v, ok := ins.(ssa.Value); ok {
+			if pt := pointee(v.Type()); pt != nil && st.isImmNamed(pt) {
+				st.checkImmDerivedCalls(ins.Pos(), pt, v, true, map[ssa.Value]bool{})
 			}
 		}
 	})
@@ -197,7 +220,12 @@ func (st *state) immInValueType(t types.Type) types.Type {
 }
 
 func (st *state) checkImmWrite(ins ssa.Instruction, addr ssa.Value) {
-	immType, x, firstPos := st.traceImmAddr(addr, map[ssa.Value]bool{})
+	if st.immSeen == nil {
+		st.immSeen = map[ssa.Value]bool{}
+	} else {
+		clear(st.immSeen)
+	}
+	immType, x, firstPos := st.traceImmAddr(addr, st.immSeen)
 	if immType == nil && addr != nil && addr.Type() != nil {
 		if sl, ok := addr.Type().Underlying().(*types.Slice); ok {
 			immType = st.immInValueType(sl.Elem())
@@ -217,10 +245,12 @@ func (st *state) checkImmWrite(ins ssa.Instruction, addr ssa.Value) {
 	st.report(pos, Imm, fmt.Sprintf("write to a field of %s, which is %s; imm values are only written by their composite literal", typeName(immType), prefix))
 }
 
-// immRet is what one single-result return of a function traces to: the imm type met on the way,
-// if any, and the value the trace stopped at. isParam is set when that value is a parameter, and
-// param is its index in the function's Params (-1 if it is another function's parameter).
+// immRet is what one return value (at result index resIdx) of a function traces to: the imm type
+// met on the way, if any, and the value the trace stopped at. isParam is set when that value is a
+// parameter, and param is its index in the function's Params (-1 if it is another function's
+// parameter).
 type immRet struct {
+	resIdx  int
 	immType types.Type
 	root    ssa.Value
 	isParam bool
@@ -311,15 +341,17 @@ func (st *state) traceReturns(callee *ssa.Function) []immRet {
 	for _, b := range callee.Blocks {
 		for _, ins := range b.Instrs {
 			ret, ok := ins.(*ssa.Return)
-			if !ok || len(ret.Results) != 1 {
+			if !ok || len(ret.Results) == 0 {
 				continue
 			}
-			it, root, _ := st.traceImmAddr(ret.Results[0], map[ssa.Value]bool{})
-			r := immRet{immType: it, root: root, param: -1}
-			if p, ok := root.(*ssa.Parameter); ok {
-				r.isParam, r.param = true, slices.Index(callee.Params, p)
+			for idx, res := range ret.Results {
+				it, root, _ := st.traceImmAddr(res, map[ssa.Value]bool{})
+				r := immRet{resIdx: idx, immType: it, root: root, param: -1}
+				if p, ok := root.(*ssa.Parameter); ok {
+					r.isParam, r.param = true, slices.Index(callee.Params, p)
+				}
+				rs = append(rs, r)
 			}
-			rs = append(rs, r)
 		}
 	}
 	return rs
@@ -328,7 +360,7 @@ func (st *state) traceReturns(callee *ssa.Function) []immRet {
 func immRetsEqual(a, b []immRet) bool {
 	return slices.EqualFunc(a, b, func(x, y immRet) bool {
 		sameType := x.immType == y.immType || (x.immType != nil && y.immType != nil && types.Identical(x.immType, y.immType))
-		return sameType && x.root == y.root && x.isParam == y.isParam && x.param == y.param
+		return x.resIdx == y.resIdx && sameType && x.root == y.root && x.isParam == y.isParam && x.param == y.param
 	})
 }
 
@@ -382,6 +414,40 @@ func (st *state) openDep(e immScratchEntry) int {
 	return -1
 }
 
+func (st *state) traceImmCallResult(a *ssa.Call, resIdx int, immType types.Type, firstPos token.Pos, seen map[ssa.Value]bool) (types.Type, ssa.Value, token.Pos) {
+	if callee := a.Call.StaticCallee(); callee != nil && len(callee.Blocks) > 0 {
+		for _, r := range st.immReturns(callee) {
+			if r.resIdx != resIdx {
+				continue
+			}
+			switch {
+			case r.isParam:
+				if r.param < 0 || r.param >= len(a.Call.Args) {
+					continue
+				}
+				if r.immType != nil {
+					if !firstPos.IsValid() {
+						firstPos = a.Pos()
+					}
+					return r.immType, a.Call.Args[r.param], firstPos
+				}
+				if argIt, argRoot, _ := st.traceImmAddr(a.Call.Args[r.param], seen); argIt != nil {
+					if !firstPos.IsValid() {
+						firstPos = a.Pos()
+					}
+					return argIt, argRoot, firstPos
+				}
+			case r.immType != nil:
+				if !firstPos.IsValid() {
+					firstPos = a.Pos()
+				}
+				return r.immType, r.root, firstPos
+			}
+		}
+	}
+	return immType, a, firstPos
+}
+
 func (st *state) traceImmAddr(v ssa.Value, seen map[ssa.Value]bool) (types.Type, ssa.Value, token.Pos) {
 	var immType types.Type
 	x := v
@@ -402,35 +468,34 @@ func (st *state) traceImmAddr(v ssa.Value, seen map[ssa.Value]bool) (types.Type,
 				firstPos = a.Pos()
 			}
 			x = a.X
-		case *ssa.Call:
-			if callee := a.Call.StaticCallee(); callee != nil && len(callee.Blocks) > 0 {
-				for _, r := range st.immReturns(callee) {
-					switch {
-					case r.isParam:
-						if r.param < 0 || r.param >= len(a.Call.Args) {
-							continue
-						}
-						if r.immType != nil {
-							if !firstPos.IsValid() {
-								firstPos = a.Pos()
-							}
-							return r.immType, a.Call.Args[r.param], firstPos
-						}
-						if argIt, argRoot, _ := st.traceImmAddr(a.Call.Args[r.param], seen); argIt != nil {
-							if !firstPos.IsValid() {
-								firstPos = a.Pos()
-							}
-							return argIt, argRoot, firstPos
-						}
-					case r.immType != nil:
-						if !firstPos.IsValid() {
-							firstPos = a.Pos()
-						}
-						return r.immType, r.root, firstPos
-					}
-				}
+		case *ssa.TypeAssert:
+			if !firstPos.IsValid() {
+				firstPos = a.Pos()
 			}
-			return immType, x, firstPos
+			x = a.X
+		case *ssa.ChangeInterface:
+			if !firstPos.IsValid() {
+				firstPos = a.Pos()
+			}
+			x = a.X
+		case *ssa.Extract:
+			if !firstPos.IsValid() {
+				firstPos = a.Pos()
+			}
+			switch tup := a.Tuple.(type) {
+			case *ssa.Call:
+				return st.traceImmCallResult(tup, a.Index, immType, firstPos, seen)
+			case *ssa.TypeAssert:
+				if a.Index == 0 {
+					x = tup
+					continue
+				}
+				return immType, x, firstPos
+			default:
+				return immType, x, firstPos
+			}
+		case *ssa.Call:
+			return st.traceImmCallResult(a, 0, immType, firstPos, seen)
 		case *ssa.Phi:
 			for _, e := range a.Edges {
 				if it, root, fp := st.traceImmAddr(e, seen); it != nil {
@@ -442,17 +507,24 @@ func (st *state) traceImmAddr(v ssa.Value, seen map[ssa.Value]bool) (types.Type,
 			}
 			return immType, x, firstPos
 		case *ssa.UnOp:
-			if a.Op == token.MUL && a.X != nil && a.X.Referrers() != nil {
-				for _, ref := range *a.X.Referrers() {
-					if store, ok := ref.(*ssa.Store); ok && store.Addr == a.X {
-						if it, root, fp := st.traceImmAddr(store.Val, seen); it != nil {
-							if !firstPos.IsValid() {
-								firstPos = fp
+			if a.Op == token.MUL && a.X != nil {
+				if a.X.Referrers() != nil {
+					for _, ref := range *a.X.Referrers() {
+						if store, ok := ref.(*ssa.Store); ok && store.Addr == a.X {
+							if it, root, fp := st.traceImmAddr(store.Val, seen); it != nil {
+								if !firstPos.IsValid() {
+									firstPos = fp
+								}
+								return it, root, firstPos
 							}
-							return it, root, firstPos
 						}
 					}
 				}
+				if !firstPos.IsValid() {
+					firstPos = a.Pos()
+				}
+				x = a.X
+				continue
 			}
 			return immType, x, firstPos
 		default:
@@ -488,10 +560,10 @@ func (st *state) checkImmFieldCall(fa *ssa.FieldAddr) {
 	if a, ok := fa.X.(*ssa.Alloc); ok && a.Comment == "complit" && st.inComplit(a, fa.Pos()) {
 		return
 	}
-	st.checkImmDerivedCalls(fa, immType, fa, map[ssa.Value]bool{})
+	st.checkImmDerivedCalls(fa.Pos(), immType, fa, false, map[ssa.Value]bool{})
 }
 
-func (st *state) checkImmDerivedCalls(fa *ssa.FieldAddr, immType types.Type, val ssa.Value, seen map[ssa.Value]bool) {
+func (st *state) checkImmDerivedCalls(originPos token.Pos, immType types.Type, val ssa.Value, directImm bool, seen map[ssa.Value]bool) {
 	// The walk follows the uses of val forward inside one function and visits each value once.
 	if val == nil || seen[val] || val.Referrers() == nil {
 		return
@@ -499,14 +571,28 @@ func (st *state) checkImmDerivedCalls(fa *ssa.FieldAddr, immType types.Type, val
 	seen[val] = true
 	for _, ref := range *val.Referrers() {
 		switch r := ref.(type) {
-		case *ssa.Phi, *ssa.UnOp:
-			st.checkImmDerivedCalls(fa, immType, r.(ssa.Value), seen)
+		case *ssa.Phi:
+			st.checkImmDerivedCalls(originPos, immType, r, directImm, seen)
+		case *ssa.UnOp:
+			if !directImm {
+				st.checkImmDerivedCalls(originPos, immType, r, directImm, seen)
+			}
 		case *ssa.Store:
 			if r.Val == val {
 				if ia, ok := r.Addr.(*ssa.IndexAddr); ok {
-					st.checkImmDerivedCalls(fa, immType, ia.X, seen)
+					st.checkImmDerivedCalls(originPos, immType, ia.X, directImm, seen)
 				} else if alloc, ok := r.Addr.(*ssa.Alloc); ok {
-					st.checkImmDerivedCalls(fa, immType, alloc, seen)
+					if directImm {
+						if alloc.Referrers() != nil {
+							for _, ar := range *alloc.Referrers() {
+								if load, ok := ar.(*ssa.UnOp); ok && load.Op == token.MUL {
+									st.checkImmDerivedCalls(originPos, immType, load, directImm, seen)
+								}
+							}
+						}
+					} else {
+						st.checkImmDerivedCalls(originPos, immType, alloc, directImm, seen)
+					}
 				}
 			}
 		case *ssa.Call:
@@ -522,21 +608,35 @@ func (st *state) checkImmDerivedCalls(fa *ssa.FieldAddr, immType types.Type, val
 				if arg != val {
 					continue
 				}
-				if callee != nil && i < len(callee.Params) {
-					if vr, ok := callee.Params[i].Object().(*types.Var); ok {
-						if st.ix.IsRob(vr) {
-							continue
-						}
-						if st.ix.IsMub(vr) {
-							continue // checkImmBorrows reports this
+				if callee != nil {
+					if i < len(callee.Params) {
+						if vr, ok := callee.Params[i].Object().(*types.Var); ok {
+							if st.ix.IsRob(vr) {
+								continue
+							}
+							if st.ix.IsMub(vr) {
+								continue // checkImmBorrows reports this
+							}
 						}
 					}
-					if sum := st.sums[callee]; sum != nil && !sum.pessimistic {
+					if directImm {
+						if callee.Pkg != nil && callee.Pkg.Pkg == st.pass.Pkg && i < len(callee.Params) && types.Identical(pointee(callee.Params[i].Type()), immType) {
+							continue
+						}
+						if obj, ok := callee.Object().(*types.Func); ok {
+							if c, has := capContracts[obj.Origin().FullName()]; has && slices.Contains(c.publishArgs, i) {
+								continue
+							}
+						}
+						if sum := st.summary(callee); sum != nil && !sum.pessimistic && !sum.writes(i) {
+							continue
+						}
+					} else if sum := st.sums[callee]; sum != nil && !sum.pessimistic {
 						if i < len(sum.writeParam) && !sum.writeParam[i] && i < len(sum.leakParam) && !sum.leakParam[i] {
 							nArgs := len(cc.Args)
 							for _, l := range sum.links {
 								if (l.A == i && l.B >= nArgs) || (l.B == i && l.A >= nArgs) {
-									st.checkImmDerivedCalls(fa, immType, r, seen)
+									st.checkImmDerivedCalls(originPos, immType, r, directImm, seen)
 									break
 								}
 							}
@@ -546,28 +646,37 @@ func (st *state) checkImmDerivedCalls(fa *ssa.FieldAddr, immType types.Type, val
 				}
 				pos := r.Pos()
 				if !pos.IsValid() {
-					pos = fa.Pos()
+					pos = originPos
 				}
 				prefix := annot.Prefix + "imm"
 				st.report(pos, Imm, fmt.Sprintf("write to a field of %s, which is %s; imm values are only written by their composite literal", typeName(immType), prefix))
 			}
 		default:
 			if v, ok := r.(ssa.Value); ok {
-				if _, ok := ssawalk.Step(v, ssawalk.AddrChain|ssawalk.Interfaces); ok {
-					st.checkImmDerivedCalls(fa, immType, v, seen)
+				mask := ssawalk.Conversions | ssawalk.Interfaces
+				if !directImm {
+					mask |= ssawalk.AddrProjections
+				}
+				if _, ok := ssawalk.Step(v, mask); ok {
+					st.checkImmDerivedCalls(originPos, immType, v, directImm, seen)
 				}
 			}
 		}
 	}
 }
 
-func (st *state) checkImmStore(s *ssa.Store) {
+func (st *state) checkImmStore(s *ssa.Store, final map[ssa.Value]bool) {
 	// Direct store into a variable of imm type (or a struct/array containing an imm value):
-	// reassigning a local variable is allowed; storing through any other pointer is a write to shared immutable memory.
+	// reassigning a local variable is allowed unless captured/escaped; storing through any other
+	// pointer is a write to shared immutable memory.
 	if pt := pointee(s.Addr.Type()); pt != nil {
 		if t := st.immInValueType(pt); t != nil {
 			if a, ok := s.Addr.(*ssa.Alloc); ok {
-				if a.Comment != "complit" || st.inComplit(a, s.Pos()) {
+				if a.Comment == "complit" {
+					if st.inComplit(a, s.Pos()) {
+						return
+					}
+				} else if !st.allocEscapedAtStore(a, s, final) {
 					return
 				}
 			}
@@ -576,7 +685,12 @@ func (st *state) checkImmStore(s *ssa.Store) {
 		}
 	}
 	// Field or element store: walk back to the root, noting whether any step goes through imm memory.
-	immType, x, firstPos := st.traceImmAddr(s.Addr, map[ssa.Value]bool{})
+	if st.immSeen == nil {
+		st.immSeen = map[ssa.Value]bool{}
+	} else {
+		clear(st.immSeen)
+	}
+	immType, x, firstPos := st.traceImmAddr(s.Addr, st.immSeen)
 	if immType == nil {
 		return
 	}
@@ -591,12 +705,59 @@ func (st *state) checkImmStore(s *ssa.Store) {
 	st.report(pos, Imm, fmt.Sprintf("write to a field of %s, which is %s; imm values are only written by their composite literal", typeName(immType), prefix))
 }
 
+func (st *state) allocEscapedAtStore(a *ssa.Alloc, s *ssa.Store, final map[ssa.Value]bool) bool {
+	if a.Referrers() == nil {
+		return false
+	}
+	for _, r := range *a.Referrers() {
+		switch r := r.(type) {
+		case *ssa.MakeClosure:
+			if !final[a] && reachableWithoutKill(r, s, a) {
+				return true
+			}
+		case *ssa.IndexAddr:
+			if !onlyReads(r) && reachableWithoutKill(r, s, a) {
+				return true
+			}
+		case *ssa.FieldAddr:
+			if !onlyReads(r) && reachableWithoutKill(r, s, a) {
+				return true
+			}
+		case *ssa.Slice:
+			if reachableWithoutKill(r, s, a) {
+				return true
+			}
+		case *ssa.Store:
+			if r.Addr != a && reachableWithoutKill(r, s, a) {
+				return true
+			}
+		case *ssa.UnOp:
+			if r.Op != token.MUL && reachableWithoutKill(r, s, a) {
+				return true
+			}
+		case *ssa.DebugRef:
+		default:
+			if reachableWithoutKill(r, s, a) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (st *state) checkImmAddr(a *ssa.Alloc) {
 	if a.Comment == "complit" {
 		return
 	}
 	t := pointee(a.Type())
-	if t == nil || !st.isImmNamed(t) {
+	if t == nil {
+		return
+	}
+	if st.immInValueType(t) == nil {
+		return
+	}
+	isDirect := st.isImmNamed(t)
+	if !isDirect && a.Comment == "new" {
 		return
 	}
 	for _, r := range *a.Referrers() {
@@ -615,21 +776,15 @@ func (st *state) checkImmAddr(a *ssa.Alloc) {
 			if onlyReads(r) {
 				continue
 			}
+		case *ssa.IndexAddr:
+			if !isDirect && onlyReads(r) {
+				continue
+			}
 		}
 		prefix := annot.Prefix + "imm"
 		st.report(posOf(r, r), Imm, fmt.Sprintf("taking the address of %s, a variable of %s type %s, exposes it to reassignment; construct shared imm values with &%s{...}",
 			describe(a), prefix, typeName(t), typeName(t)))
 		return
-	}
-}
-
-func unparen(e ast.Expr) ast.Expr {
-	for {
-		p, ok := e.(*ast.ParenExpr)
-		if !ok {
-			return e
-		}
-		e = p.X
 	}
 }
 
@@ -642,7 +797,7 @@ func (st *state) checkImmBorrows(fn *ssa.Function) {
 		switch stmt := n.(type) {
 		case *ast.AssignStmt:
 			for i, lhs := range stmt.Lhs {
-				id, ok := unparen(lhs).(*ast.Ident)
+				id, ok := ast.Unparen(lhs).(*ast.Ident)
 				if !ok {
 					continue
 				}
@@ -687,10 +842,10 @@ func (st *state) checkImmBorrows(fn *ssa.Function) {
 }
 
 func (st *state) checkMutBorrowExpr(pos token.Pos, expr ast.Expr) {
-	switch e := unparen(expr).(type) {
+	switch e := ast.Unparen(expr).(type) {
 	case *ast.UnaryExpr:
 		if e.Op == token.AND {
-			x := unparen(e.X)
+			x := ast.Unparen(e.X)
 			if sel, ok := x.(*ast.SelectorExpr); ok {
 				if imm := st.enclosingImmType(sel.X); imm != nil {
 					st.report(pos, Imm, fmt.Sprintf("cannot borrow field of immutable type %s as mutable", typeName(imm)))
@@ -743,7 +898,7 @@ func (st *state) checkMutBorrowExpr(pos token.Pos, expr ast.Expr) {
 func (st *state) enclosingImmType(expr ast.Expr) types.Type {
 	curr := expr
 	for curr != nil {
-		currExpr := unparen(curr)
+		currExpr := ast.Unparen(curr)
 		tv := st.pass.TypesInfo.TypeOf(currExpr)
 		if tv != nil {
 			elem := pointee(tv)
