@@ -98,7 +98,7 @@ func closureClosesEnclosingWrites(f *os.File) {
 
 // P3b2: deferred closure closes, enclosing writes.
 func deferredClosureCloses(f *os.File) {
-	defer func() { f.Close() }() // P3b2
+	defer func() { f.Close() }() // want "ERR005"
 	_, _ = f.Write(nil)
 }
 
@@ -130,7 +130,7 @@ func byValue(w io.WriteCloser) func() {
 func fieldLoad(h *holder) func() {
 	return func() {
 		_, _ = h.w.Write(nil)
-		defer h.w.Close() // P4b
+		defer h.w.Close() // want "ERR005"
 	}
 }
 
@@ -140,7 +140,7 @@ func fieldLoadByRef() func() {
 	h.w = open()
 	return func() {
 		_, _ = h.w.Write(nil)
-		defer h.w.Close() // P4b2
+		defer h.w.Close() // want "ERR005"
 		h.n++
 	}
 }
@@ -187,7 +187,7 @@ func nestedSplit(w io.WriteCloser) func() func() {
 	return func() func() {
 		_, _ = w.Write(nil)
 		return func() {
-			w.Close() // P4e2
+			w.Close() // want "ERR005"
 		}
 	}
 }
