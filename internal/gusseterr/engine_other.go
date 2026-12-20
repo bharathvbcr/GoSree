@@ -1,4 +1,4 @@
-//go:build !((unix && cgo && !gusset_cdylib) || (gusset_cdylib && (linux || darwin)))
+//go:build !(linux || darwin) || (!cgo && !gusset_cdylib)
 
 package gusseterr
 
@@ -20,7 +20,7 @@ func Crossings() int64 { return crossings.Load() }
 // Opens reports 0 when running on the pure-Go fallback.
 func Opens() int64 { return 0 }
 
-// SolveFrame runs the bit-exact pure-Go reference oracle when cgo or unix is unavailable.
+// SolveFrame runs the bit-exact pure-Go reference oracle when cgo or Linux/macOS is unavailable.
 func SolveFrame(ctx context.Context, frame []byte) ([]byte, error) {
 	crossings.Add(1)
 	return SolveFrameOracle(ctx, frame)

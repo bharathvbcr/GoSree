@@ -1,4 +1,4 @@
-//go:build (unix && cgo && !gusset_cdylib) || (gusset_cdylib && (linux || darwin))
+//go:build (linux || darwin) && (cgo || gusset_cdylib)
 
 package gusseterr
 
@@ -81,14 +81,17 @@ func defaultOpenHandle() (engineHandle, error) {
 	return gussetHandleAdapter{h}, nil
 }
 
-func checkInitResult(n int) error {
-	if n < 0 {
-		return fmt.Errorf("gusseterr: engine initialization panicked (code %d)", n)
+func registerError(rc int) error {
+	switch {
+	case rc == 0:
+		return nil
+	case rc == -1:
+		return fmt.Errorf("gusseterr: engine initialization panicked: %w", gusset.ErrPanic)
+	case rc < 0:
+		return fmt.Errorf("gusseterr: engine initialization failed with status %d", rc)
+	default:
+		return fmt.Errorf("gusseterr: %d engine opcodes failed to register", rc)
 	}
-	if n != 0 {
-		return fmt.Errorf("gusseterr: %d engine opcodes failed to register", n)
-	}
-	return nil
 }
 
 // NativeActive reports whether the in-process Rust Gusset engine is linked.

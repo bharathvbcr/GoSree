@@ -28,5 +28,5 @@ func register() error {
 		return fmt.Errorf("gusseterr: resolve gosree_gusset_init in %q: %w", path, err)
 	}
 	r1, _, _ := purego.SyscallN(sym)
-	return checkInitResult(int(int32(r1)))
+	return registerError(int(int32(r1)))
 }

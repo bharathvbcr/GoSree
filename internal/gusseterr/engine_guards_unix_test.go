@@ -1,4 +1,4 @@
-//go:build unix && cgo && !gusset_cdylib
+//go:build (linux || darwin) && cgo && !gusset_cdylib
 
 package gusseterr
 
