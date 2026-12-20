@@ -6,7 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
-	"math/rand"
+	"math/rand/v2"
 	"reflect"
 	"strings"
 	"testing"
@@ -28,7 +28,7 @@ func (g *shadowGen) w(indent int, s string) {
 	g.b.WriteString("\n")
 }
 
-func (g *shadowGen) pick(opts ...string) string { return opts[g.r.Intn(len(opts))] }
+func (g *shadowGen) pick(opts ...string) string { return opts[g.r.IntN(len(opts))] }
 
 func (g *shadowGen) stmts(ind, n int) {
 	for range n {
@@ -37,9 +37,9 @@ func (g *shadowGen) stmts(ind, n int) {
 }
 
 func (g *shadowGen) stmt(ind int) {
-	k := g.r.Intn(26)
+	k := g.r.IntN(26)
 	if g.depth > 3 && k >= 14 {
-		k = g.r.Intn(14)
+		k = g.r.IntN(14)
 	}
 	switch k {
 	case 0, 1:
@@ -78,52 +78,52 @@ func (g *shadowGen) stmt(ind int) {
 	case 14, 15:
 		g.depth++
 		g.w(ind, g.pick("if c {", "if err := fail(); err != nil {", "if err := fail(); c {", "if x, err := two(); x > 0 {", "if err = fail(); c {"))
-		g.stmts(ind+1, 1+g.r.Intn(3))
-		if g.r.Intn(3) == 0 {
+		g.stmts(ind+1, 1+g.r.IntN(3))
+		if g.r.IntN(3) == 0 {
 			g.w(ind, "} else if err := fail(); c {")
-			g.stmts(ind+1, 1+g.r.Intn(2))
+			g.stmts(ind+1, 1+g.r.IntN(2))
 			g.w(ind, "} else {")
-			g.stmts(ind+1, 1+g.r.Intn(2))
-		} else if g.r.Intn(3) == 0 {
+			g.stmts(ind+1, 1+g.r.IntN(2))
+		} else if g.r.IntN(3) == 0 {
 			g.w(ind, "} else {")
-			g.stmts(ind+1, 1+g.r.Intn(2))
+			g.stmts(ind+1, 1+g.r.IntN(2))
 		}
 		g.w(ind, "}")
 		g.depth--
 	case 16:
 		g.depth++
 		g.w(ind, g.pick("for c {", "for err := fail(); c; {", "for i := 0; i < 2; i++ {", "for range 2 {"))
-		g.stmts(ind+1, 1+g.r.Intn(3))
+		g.stmts(ind+1, 1+g.r.IntN(3))
 		g.w(ind, "}")
 		g.depth--
 	case 17:
 		g.depth++
 		g.w(ind, g.pick("switch {", "switch err := fail(); {", "switch err := fail(); err {"))
 		g.w(ind, "case c:")
-		g.stmts(ind+1, 1+g.r.Intn(3))
+		g.stmts(ind+1, 1+g.r.IntN(3))
 		g.w(ind, "default:")
-		g.stmts(ind+1, g.r.Intn(3))
+		g.stmts(ind+1, g.r.IntN(3))
 		g.w(ind, "}")
 		g.depth--
 	case 18:
 		g.depth++
 		g.w(ind, "select {")
 		g.w(ind, "case <-ch:")
-		g.stmts(ind+1, 1+g.r.Intn(3))
+		g.stmts(ind+1, 1+g.r.IntN(3))
 		g.w(ind, "default:")
-		g.stmts(ind+1, g.r.Intn(2))
+		g.stmts(ind+1, g.r.IntN(2))
 		g.w(ind, "}")
 		g.depth--
 	case 19:
 		g.depth++
 		g.w(ind, "func() {")
-		g.stmts(ind+1, 1+g.r.Intn(3))
+		g.stmts(ind+1, 1+g.r.IntN(3))
 		g.w(ind, "}()")
 		g.depth--
 	case 20:
 		g.depth++
 		g.w(ind, "{")
-		g.stmts(ind+1, 1+g.r.Intn(3))
+		g.stmts(ind+1, 1+g.r.IntN(3))
 		g.w(ind, "}")
 		g.depth--
 	case 21:
@@ -131,7 +131,7 @@ func (g *shadowGen) stmt(ind int) {
 		g.w(ind, "switch v := any(nil).(type) {")
 		g.w(ind, "case int:")
 		g.w(ind+1, "_ = v")
-		g.stmts(ind+1, 1+g.r.Intn(2))
+		g.stmts(ind+1, 1+g.r.IntN(2))
 		g.w(ind, "}")
 		g.depth--
 	case 22:
@@ -140,7 +140,7 @@ func (g *shadowGen) stmt(ind int) {
 		g.depth++
 		g.w(ind, l+":")
 		g.w(ind, "for c {")
-		g.stmts(ind+1, 1+g.r.Intn(2))
+		g.stmts(ind+1, 1+g.r.IntN(2))
 		g.w(ind+1, "break "+l)
 		g.w(ind, "}")
 		g.depth--
@@ -154,20 +154,20 @@ func (g *shadowGen) stmt(ind int) {
 }
 
 func genShadowSrc(seed int64) string {
-	g := &shadowGen{r: rand.New(rand.NewSource(seed))}
+	g := &shadowGen{r: rand.New(rand.NewPCG(uint64(seed), uint64(seed)^0x9e3779b97f4a7c15))}
 	g.b.WriteString("package p\n\nfunc fail() error { return nil }\nfunc two() (int, error) { return 0, nil }\nfunc wrap(e error) error { return e }\nfunc use(error) {}\n\n")
-	g.named = g.r.Intn(2) == 0
+	g.named = g.r.IntN(2) == 0
 	if g.named {
 		g.b.WriteString("func f(c bool, ch chan int) (err error) {\n")
 	} else {
 		g.b.WriteString("func f(c bool, ch chan int) error {\n")
-		if g.r.Intn(2) == 0 {
+		if g.r.IntN(2) == 0 {
 			g.b.WriteString("\terr := fail()\n")
 		} else {
 			g.b.WriteString("\tvar err error\n")
 		}
 	}
-	g.stmts(1, 2+g.r.Intn(8))
+	g.stmts(1, 2+g.r.IntN(8))
 	if g.named {
 		g.b.WriteString("\treturn\n")
 	} else {
