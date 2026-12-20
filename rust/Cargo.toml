@@ -7,6 +7,13 @@ panic = "unwind"
 
 [profile.release]
 panic = "unwind"
+overflow-checks = true
 # Do not enable lto = "fat": 10-round interleaved benchmarks show fat LTO adds
 # 54.9% to 138.1% release build time with zero FFI runtime gain above noise
 # (SNR 0.03-0.50, Mann-Whitney U p = 0.10-0.85). See docs/benchmarks/.
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
