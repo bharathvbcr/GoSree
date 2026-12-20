@@ -310,6 +310,8 @@ var walkBounds = map[string]string{
 	"sharedRootSeen: rootWalkBudget":       "the walk reports where it stopped (SAFE008-incomplete or SAFE005-incomplete, by the check that asked)",
 	"checkHandlerWrites: handlerStepLimit": "the handler is reported as not fully examined (SAFE008-incomplete)",
 	"immReturns: immMaxRounds":             "the result that has not settled is used as it stands and reported (SAFE005-incomplete)",
+	"canInlineClosure: maxInlineDepth":     "stops virtual inlining of deeper nested closures and falls back to summary-based transferFree propagation plus standalone closure checking",
+	"canInlineClosure: maxInlineBlocks":    "as maxInlineDepth, bounding total virtually inlined blocks per enclosing function graph",
 	"GobDecode: for range 4":               "not a walk: a function fact holds four lists of bits and each is decoded",
 }
 

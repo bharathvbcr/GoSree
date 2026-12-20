@@ -441,6 +441,7 @@ type summary struct {
 	spawnParam   []bool
 	crossesParam []bool
 	leakFree     []bool
+	transferFree []bool
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
 	writeParam     []bool
@@ -487,6 +488,10 @@ func (s *summary) freeLeaks(j int) bool {
 		return true
 	}
 	return s.leakFree[j]
+}
+
+func (s *summary) transfersFree(j int) bool {
+	return !s.pessimistic && j < len(s.transferFree) && s.transferFree[j]
 }
 
 // writes reports whether calling the function may write memory reachable from argument i.
@@ -581,6 +586,7 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		spawnParam:   make([]bool, len(fn.Params)),
 		crossesParam: make([]bool, len(fn.Params)),
 		leakFree:     make([]bool, len(fn.FreeVars)),
+		transferFree: make([]bool, len(fn.FreeVars)),
 
 		writeParam:   make([]bool, len(fn.Params)),
 		writeFree:    make([]bool, len(fn.FreeVars)),
@@ -996,6 +1002,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			s.readFree[j] = fwdHas(g, n, isRead)
 			s.reflectFree[j] = fwdHas(g, n, isReflect)
 			s.releaseFree[j] = s.releaseFree[j] || fwdHas(g, n, isRelease)
+			s.transferFree[j] = regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
 		}
 	}
 	if obj, ok := fn.Object().(*types.Func); ok {
@@ -1116,6 +1123,7 @@ func sameSummary(a, b *summary) bool {
 		slices.Equal(a.crossesParam, b.crossesParam) &&
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
+		slices.Equal(a.transferFree, b.transferFree) &&
 		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) &&
 		slices.Equal(a.readParam, b.readParam) && slices.Equal(a.readFree, b.readFree) &&
 		slices.Equal(a.reflectParam, b.reflectParam) && slices.Equal(a.reflectFree, b.reflectFree) &&
@@ -1273,6 +1281,7 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.spawnParam = orInto(prev.spawnParam, next.spawnParam)
 	out.crossesParam = orInto(prev.crossesParam, next.crossesParam)
 	out.leakFree = orInto(prev.leakFree, next.leakFree)
+	out.transferFree = orInto(prev.transferFree, next.transferFree)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)
 	out.readParam = orInto(prev.readParam, next.readParam)
