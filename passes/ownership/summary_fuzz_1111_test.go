@@ -26,12 +26,12 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"links count past the data": append([]byte{0, 0, 0, 0, 0, 0}, 0x80, 0x80, 0x40),
 		// A million acquires claimed by a payload with none.
 		"acquires count past the data": append(append([]byte{}, factPrefix...), 0x80, 0x80, 0x40),
-		// Flags claim ChanReleases (bit 2), but payload ends right after acquires count 0.
-		"truncated chanReleases": []byte{1 << 2, 0, 0, 0, 0, 0, 0, 0},
-		// Flags claim FutureInit (bit 3) with length 5 but only 2 bytes left.
-		"truncated futureInit": []byte{1 << 3, 0, 0, 0, 0, 0, 0, 0, 5, 'a', 'b'},
-		// Flags claim FutureWait (bit 4) with huge length.
-		"truncated futureWait": append([]byte{1 << 4, 0, 0, 0, 0, 0, 0, 0}, huge...),
+		// Flags claim ChanReleases (bit 4), but payload ends right after acquires count 0.
+		"truncated chanReleases": []byte{1 << 4, 0, 0, 0, 0, 0, 0, 0},
+		// Flags claim FutureInit (bit 5) with length 5 but only 2 bytes left.
+		"truncated futureInit": []byte{1 << 5, 0, 0, 0, 0, 0, 0, 0, 5, 'a', 'b'},
+		// Flags claim FutureWait (bit 6) with huge length.
+		"truncated futureWait": append([]byte{1 << 6, 0, 0, 0, 0, 0, 0, 0}, huge...),
 		"empty":                {},
 		"flags only":           {0},
 	}

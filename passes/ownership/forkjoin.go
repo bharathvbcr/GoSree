@@ -95,6 +95,13 @@ func (st *state) joins(g *graph, t transfer) joinSet {
 		return j
 	}
 	var j joinSet
+	if c, ok := t.instr.(*ssa.Call); ok && isExecCmdStart(c) && len(c.Call.Args) > 0 {
+		for _, w := range waitCalls(g.fn, c.Call.Args[0], "(*os/exec.Cmd).Wait") {
+			j.addInstr(w)
+		}
+		st.joinCache[key] = j
+		return j
+	}
 	if sp, ok := spawnOfWithState(st, t.instr, t.v); ok {
 		j = st.computeJoins(g, sp)
 	} else {
@@ -172,9 +179,18 @@ func (st *state) computeJoins(g *graph, sp spawnSite) joinSet {
 
 	var out joinSet
 	if recv := sp.receiver(); recv != nil {
-		// Every access of F happens before F returns, so no release check is needed.
-		for _, w := range waitCalls(g.fn, recv, sp.wait) {
-			out.addInstr(w)
+		if sp.via == "(*sync.WaitGroup).Go" {
+			// Validate counter balance and absence of stray Done/Add(-1)/escapes on the WaitGroup.
+			if so := syncObject(st, g.fn, recv); so != nil {
+				for _, w := range so.acquires {
+					out.addInstr(w)
+				}
+			}
+		} else {
+			// Every access of F happens before F returns, so no release check is needed.
+			for _, w := range waitCalls(g.fn, recv, sp.wait) {
+				out.addInstr(w)
+			}
 		}
 	}
 	start := soleSpawnWithState(st, mc, false)
@@ -431,11 +447,11 @@ func isChanCell(t types.Type) bool {
 }
 
 func isWaitGroupPtr(t types.Type) bool {
-	p, ok := t.(*types.Pointer)
+	p, ok := types.Unalias(t).(*types.Pointer)
 	if !ok {
 		return false
 	}
-	n, ok := p.Elem().(*types.Named)
+	n, ok := types.Unalias(p.Elem()).(*types.Named)
 	if !ok {
 		return false
 	}
@@ -651,9 +667,11 @@ func (so *syncObj) call(fn *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommo
 		if inParent && !deferred {
 			so.acquires = append(so.acquires, ins)
 		}
+	case "(*sync.WaitGroup).Go":
+		if !inParent || deferred {
+			return false
+		}
 	default:
-		// Includes (*sync.WaitGroup).Go: a WaitGroup that also starts callbacks is not a captured
-		// sync object here. Those callbacks join through their own Wait rule (computeJoins).
 		return false
 	}
 	return true
