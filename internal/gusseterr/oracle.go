@@ -59,11 +59,14 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 	if len(frame) > MaxFrameBytes {
 		return nil, limitErr("frame_bytes")
 	}
-	if len(frame) < 8 {
+	if len(frame) < 4 {
 		return nil, errors.New("truncated GSE1 frame")
 	}
 	if !bytes.Equal(frame[:4], reqMagic[:]) {
 		return nil, errors.New("invalid GSE1 frame magic")
+	}
+	if len(frame) < 8 {
+		return nil, errors.New("truncated GSE1 frame")
 	}
 	pos := 4
 	readU8 := func() (uint8, error) {
@@ -134,6 +137,9 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 		if err != nil {
 			return nil, err
 		}
+		if flags&^FuncFlagsMask != 0 {
+			return nil, fmt.Errorf("invalid func_flags tag: %d", flags)
+		}
 		numSlots, err := readU32()
 		if err != nil {
 			return nil, err
@@ -167,7 +173,13 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 		if pos+int(numSlots) > len(frame) {
 			return nil, errors.New("truncated GSE1 frame")
 		}
-		slotFlags := append([]uint8(nil), frame[pos:pos+int(numSlots)]...)
+		rawSlotFlags := frame[pos : pos+int(numSlots)]
+		for _, sf := range rawSlotFlags {
+			if sf&^SlotFlagsMask != 0 {
+				return nil, fmt.Errorf("invalid slot_flags tag: %d", sf)
+			}
+		}
+		slotFlags := append([]uint8(nil), rawSlotFlags...)
 		pos += int(numSlots)
 
 		if err := need(int(numTuples), tupleWireBytes); err != nil {
@@ -189,6 +201,9 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 			tf, err := readU8()
 			if err != nil {
 				return nil, err
+			}
+			if tf&^TupleFlagsMask != 0 {
+				return nil, fmt.Errorf("invalid tuple_flags tag: %d", tf)
 			}
 			tuples = append(tuples, TupleMeta{ErrSlot: errSlot, CallSiteID: callSite, Flags: tf})
 		}
@@ -265,6 +280,9 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 				rf, err := readU8()
 				if err != nil {
 					return nil, err
+				}
+				if rf&^RetFlagsMask != 0 {
+					return nil, fmt.Errorf("invalid ret_flags tag: %d", rf)
 				}
 				term.SiteID = sid
 				term.RetSlot = rs
@@ -362,7 +380,7 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 						return nil, err
 					}
 					if tid >= numTuples {
-						return nil, fmt.Errorf("tuple index %d out of bounds", tid)
+						return nil, fmt.Errorf("tuple index %d out of bounds (len %d)", tid, numTuples)
 					}
 					es, err := readU32()
 					if err != nil {
@@ -453,7 +471,7 @@ func decodePackage(frame []byte, maxDecodedBytes uint64) ([]FuncIR, error) {
 						return nil, err
 					}
 					if callee >= numFuncsU32 {
-						return nil, fmt.Errorf("callee_func index %d out of bounds", callee)
+						return nil, fmt.Errorf("callee_func index %d out of bounds (len %d)", callee, numFuncsU32)
 					}
 					op.SlotA = dst
 					op.SlotB = callee

@@ -6,6 +6,8 @@ import (
 	"slices"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // trace is one walk backwards from a value to what it may be. There is one walk (follow), with one
@@ -411,7 +413,7 @@ func (t *trace) returned(caller *ssa.Function, callIns *ssa.Call, resIdx int, a 
 	var out []leafValue
 	incomplete := false
 	sawRet := false
-	forEachInstr(bodyFn, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(bodyFn, func(ins ssa.Instruction) {
 		ret, ok := ins.(*ssa.Return)
 		if !ok || resIdx >= len(ret.Results) {
 			return

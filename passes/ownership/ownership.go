@@ -216,9 +216,8 @@ type state struct {
 	derefTypeKeys  map[types.Type]typeKeyEntry
 	structTypeKeys map[types.Type]typeKeyEntry
 
-	// globalSeen and immSeen are reusable scratch maps for globalRoot and checkImmWrite/checkImmStore.
-	globalSeen map[ssa.Value]bool
-	immSeen    map[ssa.Value]bool
+	// immSeen is a reusable scratch map for checkImmWrite/checkImmStore.
+	immSeen map[ssa.Value]bool
 }
 
 func (st *state) usesOfAddress(addr ssa.Value) cellUses {

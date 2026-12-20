@@ -5,16 +5,9 @@ import (
 	"go/types"
 
 	"golang.org/x/tools/go/ssa"
-)
 
-func indexIn(ins ssa.Instruction) int {
-	for i, x := range ins.Block().Instrs {
-		if x == ins {
-			return i
-		}
-	}
-	return -1
-}
+	"github.com/bharathvbcr/gosree/internal/ssautil"
+)
 
 // cfgReach stores precomputed per-block CFG reachability bitsets for one function.
 // Row i (rows[i*words : (i+1)*words]) has bit j set iff block j is reachable from block i
@@ -201,19 +194,14 @@ func blockInMask(seen []bool, b *ssa.BasicBlock) bool {
 // path (including later iterations of a loop that contains s).
 func reachableAfter(s ssa.Instruction) func(ssa.Instruction) bool {
 	start := s.Block()
-	sIdx := indexIn(s)
+	sIdx := ssautil.IndexIn(s)
 	seen := reachableBlockMask(start.Parent(), start.Succs)
 	return func(t ssa.Instruction) bool {
 		if blockInMask(seen, t.Block()) {
 			return true
 		}
-		return t.Block() == start && indexIn(t) > sIdx
+		return t.Block() == start && ssautil.IndexIn(t) > sIdx
 	}
-}
-
-func reachableAfterTransfer(t transfer) func(ssa.Instruction) bool {
-	tr := reachForTransfer(nil, t)
-	return tr.after
 }
 
 func usesValueWithBuf(ins ssa.Instruction, w ssa.Value, buf []*ssa.Value) bool {
@@ -535,7 +523,7 @@ func posOf(ins ssa.Instruction, fallback ssa.Instruction) token.Pos {
 // cell, so subsequent stores to kill do not mutate the earlier cell instance.
 func reachableWithoutKill(start, target, kill ssa.Instruction) bool {
 	sb := start.Block()
-	sIdx := indexIn(start)
+	sIdx := ssautil.IndexIn(start)
 	for i := sIdx + 1; i < len(sb.Instrs); i++ {
 		ins := sb.Instrs[i]
 		if ins == kill {
