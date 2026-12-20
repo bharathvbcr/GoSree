@@ -10,14 +10,14 @@
 
 ## 1. CLI Analysis Tool (`cmd/gosree`)
 
-[`cmd/gosree`](../cmd/gosree/main.go) is a composite analyzer built on `golang.org/x/tools/go/analysis/multichecker`, with a command-line preflight ([`preflight.go`](../cmd/gosree/preflight.go)) in front of the driver. It registers five analyzers, in this order (the `analyzers` variable in `cmd/gosree/main.go`):
+[`cmd/gosree`](../cmd/gosree/main.go) is a composite analyzer built on `golang.org/x/tools/go/analysis/multichecker`, with a command-line preflight ([`preflight.go`](../cmd/gosree/preflight.go)) in front of the driver. It registers seven analyzers, in this order (`Analyzers()` in [`internal/pipeline`](../internal/pipeline/pipeline.go), which `gosree-gate` uses too):
 - [`internal/annot`](../internal/annot/annot.go): directive parsing & index construction, and `SAFE007` for malformed directives (`safeannot`)
 - [`passes/unsafeban`](../passes/unsafeban/unsafeban.go): `SAFE001` unsafe operations ban (`safeunsafe`)
-- [`passes/ownership`](../passes/ownership/ownership.go): `SAFE002`-`SAFE006`, `SAFE008`, `SAFE009` and `CAP003` capability and concurrency checks (`safeownership`)
+- [`passes/ownership`](../passes/ownership/ownership.go): `SAFE002`-`SAFE006`, `SAFE008`-`SAFE010` and `CAP003` capability and concurrency checks (`safeownership`)
 - [`passes/borrow`](../passes/borrow/borrow.go): `BORROW001`-`BORROW004` second-class borrow & NLL checks (`borrow`)
 - [`passes/errcheck`](../passes/errcheck/errcheck.go): `ERR001`-`ERR005` error-discipline checks (`safeerr`), solved by the Rust engine described in 1.5
-
-The stale-escape-hatch analyzer in `internal/annot/stale` is not registered in the driver; only its own tests run it.
+- [`passes/syncproto`](../passes/syncproto/syncproto.go): `SYNC001`-`SYNC003` sync-primitive protocol checks (`syncproto`)
+- [`internal/annot/stale`](../internal/annot/stale/stale.go): `SAFE007` for escape hatches that mute nothing (`safestale`); it requires the six passes above
 
 `cmd/gosree-gate` (1.6) runs this driver once per compiled package from inside `go build`.
 
@@ -182,13 +182,13 @@ What the gate does with each step (`main` in `cmd/gosree-gate/main.go`):
 
 Rules match on package-path segment boundaries with longest-prefix precedence, and accept three modes: `enforce` (full diagnostics and facts), `facts-only` (`VetxOnly: true` so third-party findings do not halt the build while first-party callers keep cross-package `ownership` and `errcheck` facts), and `skip` (bypass analysis for explicitly trusted modules). Missing explicit policy files, unknown fields, duplicate prefixes, or invalid modes fail closed before any object file is emitted.
 
-**Which analyzer runs.** The gate looks for a `gosree` binary in this order: `$GOSREE_BIN` (when it names a file), `gosree` in the same directory as `gosree-gate`, then `gosree` on `PATH`. It runs that binary in `unitchecker` mode (`gosree <unit.cfg>`). With no binary found, `gosree-gate` runs its built-in `unitchecker` driver with the five analyzers (`annot`, `unsafeban`, `ownership`, `borrow`, `errcheck`) (`TestChallengerInProcessFallback`). Each compiled package is analyzed once, linearly, reusing cached `.vetx` facts from its imports.
+**Which analyzer runs.** The gate looks for a `gosree` binary in this order: `$GOSREE_BIN` (when it names a file), `gosree` in the same directory as `gosree-gate`, then `gosree` on `PATH`. It runs that binary in `unitchecker` mode (`gosree <unit.cfg>`). With no binary found, `gosree-gate` runs its built-in `unitchecker` driver with the seven analyzers of `pipeline.Analyzers()` (`annot`, `unsafeban`, `ownership`, `borrow`, `errcheck`, `syncproto`, `stale`) (`TestChallengerInProcessFallback`). Each compiled package is analyzed once, linearly, reusing cached `.vetx` facts from its imports.
 
 **Exit status.** The gate's own statuses are 2 when it is given no tool to wrap, 3 when a package has findings, a policy error, a missing sidecar `.vetx` cache entry, *or its analysis failed*, and 1 when the wrapped tool cannot be started; otherwise it exits with the wrapped tool's status. Any non-zero status from `unitchecker` becomes 3: the gate fails closed. The `go` command reports a failed compile step as a failed build, so `go build` itself exits 1 and prints the findings under the package's `# import/path` header. The exit codes are covered by `TestChallengerExitCodes_Comprehensive`.
 
 **Limits:**
 - **Local cache only.** The salted `GOCACHE` keys and sidecar `.vetx` cache apply to local builds; remote distributed build caches across machines are not coordinated by `gosree-gate`.
-- **Its strictness is the checker's.** In `enforce` mode the gate stops on whatever `gosree` reports. On code with unannotated goroutine transfers the ownership rules flag a large share of them ([the hatch ratio](ROADMAP.md) measured on the reference service), so expect to add `//gosree:` claims or `//gosree:unsafe <reason>` hatches for first-party code and configure `facts-only` or `skip` rules for third-party modules as needed.
+- **Its strictness is the checker's.** In `enforce` mode the gate stops on whatever `gosree` reports. On code with unannotated goroutine transfers the ownership rules flag a large share of them ([the hatch ratio](ROADMAP.md) measured on the reference service), so expect to add `//gosree:` claims or `//gosree:unsafe(RULE) <reason>` hatches (each naming its rules and covering the line where its finding is reported) for first-party code and configure `facts-only` or `skip` rules for third-party modules as needed.
 
 Tests: [`cmd/gosree-gate/gate_test.go`](../cmd/gosree-gate/gate_test.go) covers pass-through of non-compile tools, salted `compile -V=full` (release and `devel`), policy loading and validation, standard-library and mixed-file cgo evasion detection, sidecar `.vetx` cache miss fail-closed behavior, a halt on findings, and a clean package. [`tests/gates`](../tests/gates/) builds `gosree` and `gosree-gate` and runs real `go build -toolexec=...` builds (without `-a`) over clean packages, rule violations, concurrency witnesses, ungated-cache-bypass regression, incremental cache reuse and invalidation, linear multi-package analysis, sidecar `.vetx` eviction, third-party policy modes (`enforce`, `facts-only`, `skip`), evasion attempts, in-process fallback, exit codes, and `go vet -vettool`.
 
