@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main, master]
   workflow_dispatch:
+    inputs:
+      allow_no_base:
+        description: "Allow a manual benchmark run to pass when no base revision is available"
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -408,3 +413,175 @@ jobs:
           set -euo pipefail
           go vet ./...
           go test -timeout 30m -count=1 ./...
+
+  bench:
+    name: Benchmarks and allocation gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout GoSree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Checkout pinned Gusset sibling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: 0ab48cae95fe126b94cc02189b88f47f36da19f1
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Link Gusset where rust/gusset-engine resolves ../../../gusset
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/third_party/gusset"
+          test -f "$src/go.mod"
+          test -f "$src/crates/gusset/Cargo.toml"
+          for dest in "$(dirname "$GITHUB_WORKSPACE")/gusset" "$RUNNER_TEMP/gusset"; do
+            if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+              ln -s "$src" "$dest"
+            fi
+            test -f "$dest/go.mod"
+          done
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: llvm-tools
+
+      - name: Setup Go toolchain
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install benchstat
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          go install golang.org/x/perf/cmd/benchstat@v0.0.0-20260908200009-22c9c6c9d4da
+
+      - name: Build this revision and its base
+        shell: bash
+        env:
+          GOWORK: "off"
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          ALLOW_NO_BASE: ${{ inputs.allow_no_base }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]] || ! git cat-file -e "$BASE_SHA^{commit}"; then
+            BASE_SHA=$(git merge-base HEAD origin/main || true)
+            if [[ -n "$BASE_SHA" && "$BASE_SHA" == "$(git rev-parse HEAD)" ]]; then
+              BASE_SHA=
+            fi
+          fi
+          if [[ -z "$BASE_SHA" ]]; then
+            echo "::error title=Benchmark regression gate did not run::NOT COMPARED: no base revision (no PR base, no prior push commit, and HEAD is main's tip). Only the allocation gate ran."
+            {
+              echo "### Benchmarks: NOT COMPARED"
+              echo "No base revision was available, so no regression comparison was made. Only the allocation gate ran."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "BENCH_BASE=" >> "$GITHUB_ENV"
+            if [[ "${ALLOW_NO_BASE:-}" != "true" ]]; then
+              echo "BENCH_NOT_COMPARED=1" >> "$GITHUB_ENV"
+            fi
+            exit 0
+          fi
+          echo "BENCH_BASE=$BASE_SHA" >> "$GITHUB_ENV"
+
+          bash scripts/build-gusset.sh
+          GUSSETERR_WRITE_FRAME="$RUNNER_TEMP/bench.frame" go test -run '^TestWriteBenchFrame$' ./internal/gusseterr
+          go test -c -o "$RUNNER_TEMP/new-gusseterr.test" ./internal/gusseterr
+          go test -c -o "$RUNNER_TEMP/new-errcheck.test" ./passes/errcheck
+          go test -c -o "$RUNNER_TEMP/new-cap.test" ./cap
+
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          (
+            cd "$RUNNER_TEMP/base"
+            if [[ -f scripts/build-gusset.sh ]]; then
+              bash scripts/build-gusset.sh
+            else
+              cargo build --manifest-path rust/Cargo.toml --locked --release
+              bash scripts/stage-gusset.sh
+            fi
+            go test -c -o "$RUNNER_TEMP/old-gusseterr.test" ./internal/gusseterr
+            go test -c -o "$RUNNER_TEMP/old-errcheck.test" ./passes/errcheck
+            go test -c -o "$RUNNER_TEMP/old-cap.test" ./cap
+          )
+
+      - name: Benchmark both, interleaved
+        if: env.BENCH_BASE != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          bench_side() {
+            local tag=$1 dir=$2 out=$3
+            local common=(-test.run '^$' -test.benchtime=250ms -test.count=1 -test.benchmem)
+            {
+              (cd "$dir/internal/gusseterr" && GUSSETERR_BENCH_FRAME="$RUNNER_TEMP/bench.frame" "$RUNNER_TEMP/$tag-gusseterr.test" "${common[@]}" -test.bench '^(BenchmarkSolvePackageAB|BenchmarkSolveFrameFile)$')
+              (cd "$dir/passes/errcheck" && "$RUNNER_TEMP/$tag-errcheck.test" "${common[@]}" -test.bench '^BenchmarkShadowScan$')
+              (cd "$dir/cap" && "$RUNNER_TEMP/$tag-cap.test" "${common[@]}" -test.bench '^(BenchmarkBorrowMut|BenchmarkMove)$')
+            } >> "$out"
+          }
+          : > old.txt
+          : > new.txt
+          for _ in $(seq 8); do
+            bench_side old "$RUNNER_TEMP/base" old.txt
+            bench_side new "$PWD" new.txt
+          done
+
+      - name: Compare and enforce the 10% threshold
+        if: env.BENCH_BASE != ''
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          benchstat old.txt new.txt | tee delta.txt
+          benchstat -format csv old.txt new.txt > delta.csv
+          go run ./tools/ci/benchgate regress -threshold 10 -min-samples 8 delta.csv
+
+      - name: Benchmark this revision (no base)
+        if: env.BENCH_BASE == ''
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          bash scripts/build-gusset.sh
+          GUSSETERR_WRITE_FRAME="$RUNNER_TEMP/bench.frame" go test -run '^TestWriteBenchFrame$' ./internal/gusseterr
+          GUSSETERR_BENCH_FRAME="$RUNNER_TEMP/bench.frame" go test -run '^$' -bench '^(BenchmarkSolvePackageAB|BenchmarkSolveFrameFile)$' -benchtime=250ms -benchmem -count=8 ./internal/gusseterr > new.txt
+          go test -run '^$' -bench '^BenchmarkShadowScan$' -benchtime=250ms -benchmem -count=8 ./passes/errcheck >> new.txt
+          go test -run '^$' -bench '^(BenchmarkBorrowMut|BenchmarkMove)$' -benchtime=250ms -benchmem -count=8 ./cap >> new.txt
+
+      - name: Allocation gate
+        if: success() || failure()
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          go run ./tools/ci/benchgate allocs \
+            -max BorrowMut=0 \
+            -max Move=0 \
+            -max SolveFrameFile/SolveFrame/RustGusset=16 \
+            -max SolveFrameFile/EndToEndSolve/RustGusset=32 \
+            -max SolveFrameFile/ParallelSolveFrame/RustGusset=16 \
+            -max SolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset=8 \
+            -max SolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset=16 \
+            -max ShadowScan/N=100=400 \
+            new.txt
+
+      - name: Fail when nothing was compared
+        if: (success() || failure()) && env.BENCH_NOT_COMPARED == '1'
+        shell: bash
+        run: |
+          echo "::error title=Benchmark regression gate did not run::NOT COMPARED, failing the job; set allow_no_base on a manual run to accept this."
+          exit 1
