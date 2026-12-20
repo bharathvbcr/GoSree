@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/gosree/internal/pipeline"
 )
 
 var testAnalyzers = []string{"safeannot", "safeunsafe", "safeownership", "borrow", "safeerr"}
@@ -13,13 +15,13 @@ func TestParseCommandLine(t *testing.T) {
 		name     string
 		args     []string
 		want     []string // arguments left for the driver
-		goflags  string
+		tags     []string
 		json     bool
 		warnWith []string // a substring of each warning, in order
 	}{
 		{name: "plain", args: []string{"./..."}, want: []string{"./..."}},
-		{name: "tags equals", args: []string{"-tags=a,b", "./..."}, want: []string{"./..."}, goflags: " -tags=a,b"},
-		{name: "tags space", args: []string{"-tags", "a", "-c", "2", "./..."}, want: []string{"-c", "2", "./..."}, goflags: " -tags=a"},
+		{name: "tags equals", args: []string{"-tags=a,b", "./..."}, want: []string{"./..."}, tags: []string{"a", "b"}},
+		{name: "tags space", args: []string{"-tags", "a", "-c", "2", "./..."}, want: []string{"-c", "2", "./..."}, tags: []string{"a"}},
 		{name: "json", args: []string{"-json", "./..."}, want: []string{"-json", "./..."}, json: true},
 		{name: "json false", args: []string{"-json=false", "./..."}, want: []string{"-json=false", "./..."}},
 		{name: "tests off", args: []string{"-test=false", "./..."}, want: []string{"-test=false", "./..."}, warnWith: []string{"-test=false"}},
@@ -33,9 +35,9 @@ func TestParseCommandLine(t *testing.T) {
 		{name: "help", args: []string{"-h"}, want: []string{"-h"}},
 		{name: "help false is dropped", args: []string{"-h=false", "-json", "./..."}, want: []string{"-json", "./..."}, json: true},
 		{name: "long help false is dropped", args: []string{"--help=0", "./..."}, want: []string{"./..."}},
-		{name: "flags false keeps checking", args: []string{"-flags=false", "-json", "-tags=a", "./..."}, want: []string{"-flags=false", "-json", "./..."}, goflags: " -tags=a", json: true},
+		{name: "flags false keeps checking", args: []string{"-flags=false", "-json", "-tags=a", "./..."}, want: []string{"-flags=false", "-json", "./..."}, tags: []string{"a"}, json: true},
 		// The driver reads -flags after parsing the whole command line, so its last value decides.
-		{name: "flags then flags false keeps checking", args: []string{"-flags", "-flags=false", "-json", "-tags=foo", "./..."}, want: []string{"-flags", "-flags=false", "-json", "./..."}, goflags: " -tags=foo", json: true},
+		{name: "flags then flags false keeps checking", args: []string{"-flags", "-flags=false", "-json", "-tags=foo", "./..."}, want: []string{"-flags", "-flags=false", "-json", "./..."}, tags: []string{"foo"}, json: true},
 		{name: "flags then flags false still warns", args: []string{"-flags=1", "-flags=0", "-test=false", "./..."}, want: []string{"-flags=1", "-flags=0", "-test=false", "./..."}, warnWith: []string{"-test=false"}},
 		{name: "flags last true prints flags", args: []string{"-flags=false", "-json", "-flags"}, want: []string{"-flags=false", "-json", "-flags"}},
 	} {
@@ -44,8 +46,8 @@ func TestParseCommandLine(t *testing.T) {
 			t.Errorf("%s: %v", c.name, err)
 			continue
 		}
-		if !slices.Equal(p.args, c.want) || p.goflags != c.goflags || p.json != c.json {
-			t.Errorf("%s: args %q goflags %q json %v; want %q %q %v", c.name, p.args, p.goflags, p.json, c.want, c.goflags, c.json)
+		if !slices.Equal(p.args, c.want) || !slices.Equal(p.tags, c.tags) || p.json != c.json {
+			t.Errorf("%s: args %q tags %q json %v; want %q %q %v", c.name, p.args, p.tags, p.json, c.want, c.tags, c.json)
 		}
 		if len(p.warnings) != len(c.warnWith) {
 			t.Errorf("%s: warnings %q, want %d", c.name, p.warnings, len(c.warnWith))
@@ -78,13 +80,13 @@ func TestJSONExit(t *testing.T) {
 		out  string
 		want int
 	}{
-		{"empty", "", exitClean},
-		{"no packages", "{}", exitClean},
-		{"empty list", `{"p":{"safeunsafe":[]}}`, exitClean},
-		{"finding", `{"p":{"safeunsafe":[{"posn":"a:1:1","message":"SAFE001: x"}]}}`, exitFindings},
-		{"error", `{"p":{"safeunsafe":{"error":"boom"}}}`, exitFailed},
-		{"finding and error", `{"p":{"safeunsafe":[{"posn":"a:1:1","message":"m"}],"borrow":{"error":"boom"}}}`, exitFailed},
-		{"not json", "garbage", exitFailed},
+		{"empty", "", pipeline.ExitClean},
+		{"no packages", "{}", pipeline.ExitClean},
+		{"empty list", `{"p":{"safeunsafe":[]}}`, pipeline.ExitClean},
+		{"finding", `{"p":{"safeunsafe":[{"posn":"a:1:1","message":"SAFE001: x"}]}}`, pipeline.ExitFindings},
+		{"error", `{"p":{"safeunsafe":{"error":"boom"}}}`, pipeline.ExitFailed},
+		{"finding and error", `{"p":{"safeunsafe":[{"posn":"a:1:1","message":"m"}],"borrow":{"error":"boom"}}}`, pipeline.ExitFailed},
+		{"not json", "garbage", pipeline.ExitFailed},
 	} {
 		if got := jsonExit([]byte(c.out)); got != c.want {
 			t.Errorf("%s: exit %d, want %d", c.name, got, c.want)
@@ -117,7 +119,7 @@ func TestDedupJSONUnit(t *testing.T) {
 	if !strings.Contains(out, `"error": "boom"`) && !strings.Contains(out, `"error":"boom"`) {
 		t.Errorf("analyzer error object lost; out:\n%s", out)
 	}
-	if code := jsonExit([]byte(out)); code != exitFailed {
-		t.Errorf("jsonExit = %d, want %d", code, exitFailed)
+	if code := jsonExit([]byte(out)); code != pipeline.ExitFailed {
+		t.Errorf("jsonExit = %d, want %d", code, pipeline.ExitFailed)
 	}
 }
