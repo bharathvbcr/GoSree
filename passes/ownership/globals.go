@@ -9,6 +9,8 @@ import (
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // globalOrigin identifies the package variable (or imported getter returning one) that a value
@@ -188,7 +190,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		if initOnly[fn] {
 			continue
 		}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			if w, ok := writeOf(ins); ok {
 				addr := w.addr
 				orig, ok := st.globalRootOrigin(addr)
@@ -279,7 +281,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		}
 		for _, fn := range scanFns {
 			exportedFn := fn.Parent() == nil && token.IsExported(fn.Name())
-			forEachInstr(fn, func(ins ssa.Instruction) {
+			ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 				switch x := ins.(type) {
 				case *ssa.Return:
 					if !exportedFn {
@@ -703,7 +705,7 @@ func (st *state) initFuncs(fns []*ssa.Function) map[*ssa.Function]bool {
 	taken := map[*ssa.Function]bool{}
 	var opBuf [8]*ssa.Value
 	for _, fn := range scanFns {
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			var static *ssa.Function
 			switch c := ins.(type) {
 			case *ssa.Call, *ssa.Defer:
@@ -789,14 +791,6 @@ func isInit(fn *ssa.Function) bool {
 	return false
 }
 
-func forEachInstr(fn *ssa.Function, f func(ssa.Instruction)) {
-	for _, b := range fn.Blocks {
-		for _, ins := range b.Instrs {
-			f(ins)
-		}
-	}
-}
-
 func (st *state) globalMutArgOrigin(v ssa.Value) (globalOrigin, bool) {
 	if v == nil || st.cls.Shareable(v.Type()) {
 		return globalOrigin{}, false
@@ -872,7 +866,7 @@ func (st *state) globalRootOrigin(v ssa.Value) (globalOrigin, bool) {
 
 // globalWalkBudget is the number of values one walk back to a package variable may visit. It is a
 // variable so a test can lower it.
-var globalWalkBudget = 4096
+var globalWalkBudget = ssautil.DefaultGlobalWalkBudget
 
 // globalWalk is one walk back to a package variable: the values visited, and whether the walk ran
 // out of budget before it was done.
@@ -1043,28 +1037,7 @@ func (w *globalWalk) callResult(x *ssa.Call, resIdx int) (globalOrigin, bool) {
 }
 
 // paramRootIndex is the index of the parameter of callee that v is, or is memory reached from, or
-// -1. Each step goes to an operand, defined strictly earlier, so the walk runs to the end; it used
-// to give up after 16 steps.
+// -1.
 func paramRootIndex(v ssa.Value, callee *ssa.Function) int {
-	for {
-		for i, p := range callee.Params {
-			if v == p {
-				return i
-			}
-		}
-		switch x := v.(type) {
-		case *ssa.FieldAddr:
-			v = x.X
-		case *ssa.IndexAddr:
-			v = x.X
-		case *ssa.Slice:
-			v = x.X
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.Convert:
-			v = x.X
-		default:
-			return -1
-		}
-	}
+	return ssautil.ParamRootIndex(v, callee)
 }
