@@ -51,14 +51,24 @@ func unmatchedWildcards(args []string, matches func(patterns []string) (map[stri
 	return out
 }
 
-// goListMatches runs one `go list -e` over all patterns (as the go command resolves them, honouring
-// GOFLAGS, so -tags) and reads each package's Match field, the patterns that matched it, so every
-// result is attributed to its pattern by go itself. -e keeps a package with errors in the list:
-// only "no package at all" leaves a pattern unmatched.
+// goListMatches runs one `go list -e` over all patterns with no extra build tags.
 func goListMatches(patterns []string) (map[string]bool, error) {
+	return goListMatchesWithTags(nil, patterns)
+}
+
+// goListMatchesWithTags runs one `go list -e` over all patterns, passing any validated build tags
+// as an explicit -tags=<comma-joined> argument (never via GOFLAGS), and reads each package's Match
+// field so every result is attributed to its pattern by go itself. -e keeps a package with errors
+// in the list: only "no package at all" leaves a pattern unmatched.
+func goListMatchesWithTags(tags, patterns []string) (map[string]bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), goListTimeout)
 	defer cancel()
-	args := append([]string{"list", "-e", "-f", `{{join .Match "\n"}}`, "--"}, patterns...)
+	args := []string{"list", "-e"}
+	if len(tags) > 0 {
+		args = append(args, "-tags="+strings.Join(tags, ","))
+	}
+	args = append(args, "-f", `{{join .Match "\n"}}`, "--")
+	args = append(args, patterns...)
 	out, err := exec.CommandContext(ctx, "go", args...).Output()
 	if err != nil {
 		return nil, fmt.Errorf("go list: %w", err) // includes a timeout

@@ -27,14 +27,14 @@ func staticMethodIso() {
 func interfaceIso(s sub.Submitter) {
 	j := &sub.Job{}
 	s.Submit(j)
-	j.ID = 1 // MISS(SAFE003): an interface call has no summary (graph.call IsInvoke branch), so the owned parameter of Worker.Submit does not move j; the goroutine Submit starts writes it. Witness sp_w_isoiface
+	j.ID = 1 // HIT(SAFE003): InterfaceFact carries Worker.Submit's owned parameter across packages, so j moves. Witness sp_w_isoiface
 }
 
 // The same function through a package-level func variable: a dynamic call, no move.
 func funcVarIso() {
 	j := &sub.Job{}
 	sub.SubmitFn(j)
-	j.ID = 1 // MISS(SAFE003): Submit through a package-level func variable is a dynamic call: no owned parameter, no move
+	j.ID = 1 // HIT(SAFE003): GlobalFact carries init-only SubmitFn's owned parameter across packages, so j moves
 }
 
 // The same method as a method value: the wrapper has its method's summary, read from the other

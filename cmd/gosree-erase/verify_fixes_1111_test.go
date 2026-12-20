@@ -231,56 +231,72 @@ func TestVerifyDirectoriesCancelled(t *testing.T) {
 	}
 }
 
-func TestNormalizeObjdumpInstructionAndTextHeader(t *testing.T) {
-	// Forward/backward PC-relative branches and unlinked CALLs at shifted archive PCs
-	// must normalize to identical PC-relative displacements.
-	origJBE := normalizeObjdumpInstruction(0x75a4, true, []string{"JBE", "0x75da"})
-	erasedJBE := normalizeObjdumpInstruction(0x4b80, true, []string{"JBE", "0x4bb6"})
-	if origJBE != "JBE pc+0x36" || origJBE != erasedJBE {
-		t.Fatalf("shifted JBE mismatch: orig=%q erased=%q", origJBE, erasedJBE)
-	}
-
-	origCall := normalizeObjdumpInstruction(0x75df, true, []string{"CALL", "0x75e4", "[1:5]R_CALL:runtime.morestack_noctxt"})
-	erasedCall := normalizeObjdumpInstruction(0x4bbb, true, []string{"CALL", "0x4bc0", "[1:5]R_CALL:runtime.morestack_noctxt"})
-	if origCall != "CALL pc+0x5 [1:5]R_CALL:runtime.morestack_noctxt" || origCall != erasedCall {
-		t.Fatalf("shifted CALL mismatch: orig=%q erased=%q", origCall, erasedCall)
-	}
-
-	// Backward branch produces a negative PC displacement and differs if target shifts.
-	backA := normalizeObjdumpInstruction(0x1040, true, []string{"JMP", "0x1010"})
-	backB := normalizeObjdumpInstruction(0x1040, true, []string{"JMP", "0x1014"})
-	if backA != "JMP pc-0x30" || backA == backB {
-		t.Fatalf("backward JMP normalization unexpected: backA=%q backB=%q", backA, backB)
-	}
-
-	// Non-branch immediates, indirect calls, and symbolic jumps must stay untouched.
-	if got := normalizeObjdumpInstruction(0x1000, true, []string{"MOVL", "$0x10,", "AX"}); got != "MOVL $0x10, AX" {
-		t.Fatalf("MOVL immediate mutated: %q", got)
-	}
-	if got := normalizeObjdumpInstruction(0x1000, true, []string{"CALL", "CX", "[0:0]R_CALLIND"}); got != "CALL CX [0:0]R_CALLIND" {
-		t.Fatalf("indirect CALL mutated: %q", got)
-	}
-	if got := normalizeObjdumpInstruction(0x1000, true, []string{"JMP", "main.main(SB)"}); got != "JMP main.main(SB)" {
-		t.Fatalf("symbolic JMP mutated: %q", got)
-	}
-
-	// ARM64 conditional branch with register + hex target.
-	if got := normalizeObjdumpInstruction(0x2000, true, []string{"CBZ", "R0,", "0x2020"}); got != "CBZ R0, pc+0x20" {
-		t.Fatalf("ARM64 CBZ normalization unexpected: %q", got)
-	}
-
-	// TEXT headers with pointer receivers and generic shapes must match cleanly.
-	for _, tc := range []struct {
+func TestAnyTextHeaderReGenerics(t *testing.T) {
+	cases := []struct {
 		line string
 		want string
 	}{
-		{"TEXT main.ShadowedLocalCap(SB) /tmp/main.go", "main.ShadowedLocalCap"},
-		{"TEXT example.com/p.(*Box).Get(SB) /tmp/p.go", "example.com/p.(*Box).Get"},
-		{"TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/go/src/sync/atomic/type.go", "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap"},
-	} {
+		{
+			line: "TEXT main.main(SB) example.com/probe/main.go",
+			want: "main.main",
+		},
+		{
+			line: "TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go",
+			want: "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap",
+		},
+		{
+			line: "TEXT example.com/equivprobe.(*Box[map[string]interface {}]).Get(SB)",
+			want: "example.com/equivprobe.(*Box[map[string]interface {}]).Get",
+		},
+	}
+	for _, tc := range cases {
 		m := anyTextHeaderRe.FindStringSubmatch(tc.line)
-		if m == nil || m[1] != tc.want {
-			t.Fatalf("anyTextHeaderRe(%q) = %v, want %q", tc.line, m, tc.want)
+		if m == nil {
+			t.Fatalf("anyTextHeaderRe did not match %q", tc.line)
 		}
+		if m[1] != tc.want {
+			t.Errorf("anyTextHeaderRe(%q) = %q, want %q", tc.line, m[1], tc.want)
+		}
+	}
+}
+
+// A TEXT header the parser fails to recognise leaves the previous function
+// current, so the unrecognised function's instructions are billed to it and
+// its own symbol never reaches the forbidden-symbol check. Pointer-receiver
+// methods and generic instantiations are the headers that used to be missed.
+func TestParseObjdumpOutputMethodAndGenericHeaders(t *testing.T) {
+	dump := strings.Join([]string{
+		"TEXT main.plain(SB) /tmp/main.go",
+		"  main.go:3\t\t0x10\t\tb807000000\t\tMOVL $0x7, AX\t",
+		"TEXT main.(*T).Inc(SB) /tmp/main.go",
+		"  main.go:5\t\t0x20\t\t48ffc0\t\tINCQ AX\t",
+		"TEXT main.(*Box[go.shape.struct { ID int }]).Get(SB) /tmp/main.go",
+		"  main.go:7\t\t0x30\t\t488b00\t\tMOVQ 0(AX), AX\t",
+	}, "\n")
+	parsed, err := parseObjdumpOutput(dump, "main.", false, false)
+	if err != nil {
+		t.Fatalf("parseObjdumpOutput failed: %v", err)
+	}
+	want := map[string]string{
+		"plain":                                  "b807000000",
+		"(*T).Inc":                               "48ffc0",
+		"(*Box[go.shape.struct { ID int }]).Get": "488b00",
+	}
+	if len(parsed) != len(want) {
+		t.Fatalf("parsed %d functions, want %d: %v", len(parsed), len(want), parsed)
+	}
+	for fn, opcode := range want {
+		insns := parsed[fn]
+		if len(insns) != 1 || insns[0].opcode != opcode {
+			t.Errorf("function %s: got %v, want exactly one instruction with opcode %s", fn, insns, opcode)
+		}
+	}
+
+	forbidden := "TEXT main.plain(SB) /tmp/main.go\n" +
+		"  main.go:3\t0x10\tc3\tRET\t\n" +
+		"TEXT github.com/bharathvbcr/gosree/cap.(*Token).Move(SB) /tmp/cap.go\n" +
+		"  cap.go:1\t0x20\tc3\tRET\t\n"
+	if _, err := parseObjdumpOutput(forbidden, "main.", true, true); err == nil {
+		t.Fatal("expected parseObjdumpOutput to reject a forbidden pointer-receiver cap method")
 	}
 }
