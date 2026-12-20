@@ -1,26 +1,57 @@
-package pipeline
+package pipeline_test
 
-import "testing"
+import (
+	"testing"
 
-func TestAnalyzers(t *testing.T) {
-	got := Analyzers()
-	wantNames := []string{"safeannot", "safeunsafe", "safeownership", "borrow", "safeerr"}
-	if len(got) != len(wantNames) {
-		t.Fatalf("len(Analyzers()) = %d, want %d", len(got), len(wantNames))
+	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/annot/stale"
+	"github.com/bharathvbcr/gosree/internal/pipeline"
+	"github.com/bharathvbcr/gosree/passes/borrow"
+	"github.com/bharathvbcr/gosree/passes/errcheck"
+	"github.com/bharathvbcr/gosree/passes/ownership"
+	"github.com/bharathvbcr/gosree/passes/syncproto"
+	"github.com/bharathvbcr/gosree/passes/unsafeban"
+)
+
+func TestExitCodes(t *testing.T) {
+	if pipeline.ExitClean != 0 {
+		t.Errorf("ExitClean = %d, want 0", pipeline.ExitClean)
 	}
-	for i, want := range wantNames {
-		if got[i] == nil {
-			t.Fatalf("Analyzers()[%d] is nil", i)
-		}
-		if got[i].Name != want {
-			t.Errorf("Analyzers()[%d].Name = %q, want %q", i, got[i].Name, want)
-		}
+	if pipeline.ExitFailed != 1 {
+		t.Errorf("ExitFailed = %d, want 1", pipeline.ExitFailed)
+	}
+	if pipeline.ExitUsage != 2 {
+		t.Errorf("ExitUsage = %d, want 2", pipeline.ExitUsage)
+	}
+	if pipeline.ExitFindings != 3 {
+		t.Errorf("ExitFindings = %d, want 3", pipeline.ExitFindings)
 	}
 }
 
-func TestExitCodes(t *testing.T) {
-	if ExitClean != 0 || ExitFailed != 1 || ExitUsage != 2 || ExitFindings != 3 {
-		t.Fatalf("unexpected exit codes: clean=%d failed=%d usage=%d findings=%d",
-			ExitClean, ExitFailed, ExitUsage, ExitFindings)
+func TestAnalyzersOrderAndIsolation(t *testing.T) {
+	want := []string{
+		annot.Analyzer.Name,
+		unsafeban.Analyzer.Name,
+		ownership.Analyzer.Name,
+		borrow.Analyzer.Name,
+		errcheck.Analyzer.Name,
+		syncproto.Analyzer.Name,
+		stale.Analyzer.Name,
+	}
+	got := pipeline.Analyzers()
+	if len(got) != len(want) {
+		t.Fatalf("len(Analyzers()) = %d, want %d", len(got), len(want))
+	}
+	for i, a := range got {
+		if a.Name != want[i] {
+			t.Errorf("Analyzers()[%d].Name = %q, want %q", i, a.Name, want[i])
+		}
+	}
+
+	// Mutating the returned slice must not affect subsequent calls.
+	got[0] = nil
+	again := pipeline.Analyzers()
+	if again[0] != annot.Analyzer {
+		t.Errorf("mutating returned slice affected subsequent Analyzers() call")
 	}
 }

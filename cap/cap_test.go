@@ -1,7 +1,9 @@
 package cap_test
 
 import (
+	"reflect"
 	"testing"
+	"unsafe"
 
 	"github.com/bharathvbcr/gosree/cap"
 )
@@ -136,6 +138,58 @@ func TestDummyExpressions(t *testing.T) {
 	}
 }
 
+// TestExactTypeIdentityAndInterfaceEquivalence verifies that standardized
+// capability aliases (Ref, Mut, Imm, Iso, Rob, Mub) are identical to *T under
+// reflection, interface satisfaction, and memory layout.
+func TestExactTypeIdentityAndInterfaceEquivalence(t *testing.T) {
+	wantType := reflect.TypeOf((*Point)(nil))
+	aliasTypes := map[string]reflect.Type{
+		"Ref": reflect.TypeOf((cap.Ref[Point])(nil)),
+		"Mut": reflect.TypeOf((cap.Mut[Point])(nil)),
+		"Imm": reflect.TypeOf((cap.Imm[Point])(nil)),
+		"Iso": reflect.TypeOf((cap.Iso[Point])(nil)),
+		"Rob": reflect.TypeOf((cap.Rob[Point])(nil)),
+		"Mub": reflect.TypeOf((cap.Mub[Point])(nil)),
+	}
+	for name, got := range aliasTypes {
+		if got != wantType {
+			t.Fatalf("reflect.TypeOf(cap.%s[Point]) = %v, want %v", name, got, wantType)
+		}
+	}
+
+	var raw *Point
+	var ref cap.Ref[Point]
+	var mut cap.Mut[Point]
+	var imm cap.Imm[Point]
+	var iso cap.Iso[Point]
+	wantSize := unsafe.Sizeof(raw)
+	for name, sz := range map[string]uintptr{
+		"Ref": unsafe.Sizeof(ref),
+		"Mut": unsafe.Sizeof(mut),
+		"Imm": unsafe.Sizeof(imm),
+		"Iso": unsafe.Sizeof(iso),
+	} {
+		if sz != wantSize {
+			t.Fatalf("unsafe.Sizeof(cap.%s[Point]) = %d, want %d", name, sz, wantSize)
+		}
+	}
+
+	// Interface satisfaction equivalence: an implementation using cap aliases
+	// satisfies an interface declared with plain *Point without conversion.
+	type plainReader interface {
+		Read(*Point) int
+		Write(*Point, int)
+		Share(*Point) int
+	}
+	type capReader interface {
+		Read(cap.Ref[Point]) int
+		Write(cap.Mut[Point], int)
+		Share(cap.Imm[Point]) int
+	}
+	var _ plainReader = (capReader)(nil)
+	var _ capReader = (plainReader)(nil)
+}
+
 // TestZeroAllocs verifies zero memory allocations for all cap operations.
 func TestZeroAllocs(t *testing.T) {
 	val := 42
@@ -146,6 +200,9 @@ func TestZeroAllocs(t *testing.T) {
 		_ = cap.Move(m)
 		r := cap.Borrow(ptr)
 		_ = cap.Move(r)
+		var imm cap.Imm[int] = ptr
+		var iso cap.Iso[int] = ptr
+		_ = *imm + *iso
 	})
 
 	if allocs != 0 {

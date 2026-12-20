@@ -20,61 +20,59 @@ import (
 	"bytes"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
+	"flag"
 	"fmt"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/analysis/multichecker"
+	"golang.org/x/tools/go/analysis/unitchecker"
 
 	"github.com/bharathvbcr/gosree/internal/pipeline"
 )
 
-// childEnv marks the process that runs the driver for a -json parent.
-const childEnv = "GOSREE_JSON_CHILD"
+var analyzers = pipeline.Analyzers()
 
 func main() {
-	analyzers := pipeline.Analyzers()
-	if os.Getenv(childEnv) == "" {
-		var names []string
-		for _, a := range analyzers {
-			names = append(names, a.Name)
-		}
-		p, err := parseCommandLine(os.Args[1:], names)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, usage(err))
-			os.Exit(pipeline.ExitUsage)
-		}
-		if !vetxOnly(p.args) {
-			for _, w := range p.warnings {
-				fmt.Fprintln(os.Stderr, "gosree: WARNING: "+w)
-			}
-		}
-		os.Args = append(os.Args[:1:1], cfgDirAsPattern(p.args)...)
-		if !unitcheckerMode(p.args) && !isMetaCommand(p.args) && !hasUnknownFlag(p.args, analyzers) {
-			if len(packageArgs(p.args)) == 0 {
-				fmt.Fprintln(os.Stderr, "gosree: no package arguments provided")
-				fmt.Fprintln(os.Stderr, "Usage: gosree [flags] [packages...]")
-				fmt.Fprintln(os.Stderr, "Run 'gosree help' for more detail.")
-				os.Exit(pipeline.ExitUsage)
-			}
-		}
-		if !unitcheckerMode(p.args) && p.goflags != "" {
-			os.Setenv("GOFLAGS", strings.TrimSpace(os.Getenv("GOFLAGS")+p.goflags))
-		}
-		if !unitcheckerMode(p.args) {
-			// After GOFLAGS carries -tags, so go list resolves patterns as the driver will.
-			for _, pat := range unmatchedWildcards(p.args, goListMatches) {
-				fmt.Fprintf(os.Stderr, "gosree: WARNING: %s matched no packages, so nothing was checked for it\n", pat)
-			}
-		}
-		if p.json && !unitcheckerMode(p.args) {
-			os.Exit(runJSON(p.args))
+	var names []string
+	for _, a := range analyzers {
+		names = append(names, a.Name)
+	}
+	p, err := parseCommandLine(os.Args[1:], names)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, usage(err))
+		os.Exit(pipeline.ExitUsage)
+	}
+	if !vetxOnly(p.args) {
+		for _, w := range p.warnings {
+			fmt.Fprintln(os.Stderr, "gosree: WARNING: "+w)
 		}
 	}
-	multichecker.Main(analyzers...)
+	if unitcheckerMode(p.args) {
+		os.Args = append(os.Args[:1:1], p.args...)
+		if flag.CommandLine.Lookup("test") == nil {
+			_ = flag.Bool("test", true, "indicates whether test files should be analyzed, too")
+		}
+		unitchecker.Main(analyzers...)
+		return
+	}
+	driverArgs := cfgDirAsPattern(p.args)
+	if !isMetaCommand(p.args) && !hasUnknownFlag(p.args, analyzers) {
+		if len(packageArgs(p.args)) == 0 {
+			fmt.Fprintln(os.Stderr, "gosree: no package arguments provided")
+			fmt.Fprintln(os.Stderr, "Usage: gosree [flags] [packages...]")
+			fmt.Fprintln(os.Stderr, "Run 'gosree help' for more detail.")
+			os.Exit(pipeline.ExitUsage)
+		}
+	}
+	for _, pat := range unmatchedWildcards(p.args, func(pats []string) (map[string]bool, error) {
+		return goListMatchesWithTags(p.tags, pats)
+	}) {
+		fmt.Fprintf(os.Stderr, "gosree: WARNING: %s matched no packages, so nothing was checked for it\n", pat)
+	}
+	os.Exit(runStandalone(filepath.Base(os.Args[0]), driverArgs, p.tags, analyzers))
 }
 
 // unitcheckerMode reports whether go vet is driving: it runs the tool once per package with flags
@@ -175,37 +173,6 @@ func vetxOnly(args []string) bool {
 	}
 	var cfg struct{ VetxOnly bool }
 	return json.Unmarshal(data, &cfg) == nil && cfg.VetxOnly
-}
-
-// runJSON runs the driver in a child process and returns the exit status for its output. With -json
-// the driver prints the findings and exits 0, so a gate that trusts the status would pass code
-// with findings; here a findings object makes the status 3 and an error object makes it 1.
-func runJSON(args []string) int {
-	self, err := os.Executable()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "gosree: cannot locate itself to run -json:", err)
-		return pipeline.ExitFailed
-	}
-	cmd := exec.Command(self, args...)
-	cmd.Env = append(os.Environ(), childEnv+"=1")
-	cmd.Stderr = os.Stderr
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	code := 0
-	if err := cmd.Run(); err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			code = ee.ExitCode()
-		} else {
-			fmt.Fprintln(os.Stderr, "gosree: cannot run the driver for -json:", err)
-			return pipeline.ExitFailed
-		}
-	}
-	cleaned := dedupJSON(out.Bytes())
-	os.Stdout.Write(cleaned)
-	if code != pipeline.ExitClean {
-		return code
-	}
-	return jsonExit(cleaned)
 }
 
 type jsonDiagKey struct {

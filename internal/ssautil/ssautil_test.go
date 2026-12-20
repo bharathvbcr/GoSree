@@ -1,4 +1,4 @@
-package ssautil
+package ssautil_test
 
 import (
 	"go/ast"
@@ -6,61 +6,160 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/ssa"
-	"golang.org/x/tools/go/ssa/ssautil"
+	xssa "golang.org/x/tools/go/ssa/ssautil"
+
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
-func buildTestSSA(t *testing.T, src string) *ssa.Package {
+func buildSSA(t *testing.T, src string) *ssa.Package {
 	t.Helper()
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "p.go", src, 0)
+	file, err := parser.ParseFile(fset, "p.go", src, 0)
 	if err != nil {
-		t.Fatalf("parse: %v", err)
+		t.Fatal(err)
 	}
-	pkg := types.NewPackage("example.com/p", "p")
-	conf := &types.Config{Importer: importer.Default()}
-	ssaPkg, _, err := ssautil.BuildPackage(conf, fset, pkg, []*ast.File{f}, ssa.SanityCheckFunctions)
+	pkg, _, err := xssa.BuildPackage(
+		&types.Config{Importer: importer.Default()},
+		fset,
+		types.NewPackage("p", "p"),
+		[]*ast.File{file},
+		ssa.BuilderMode(0),
+	)
 	if err != nil {
-		t.Fatalf("BuildPackage: %v", err)
+		t.Fatal(err)
 	}
-	return ssaPkg
+	return pkg
 }
 
-func TestForEachInstrAndIndexIn(t *testing.T) {
-	// Nil safety
-	ForEachInstr(nil, func(ssa.Instruction) {
-		t.Fatal("callback invoked for nil function")
-	})
-	if got := IndexIn(nil); got != -1 {
-		t.Fatalf("IndexIn(nil) = %d, want -1", got)
+func singleReturn(t *testing.T, fn *ssa.Function) ssa.Value {
+	t.Helper()
+	for _, b := range fn.Blocks {
+		for _, ins := range b.Instrs {
+			if ret, ok := ins.(*ssa.Return); ok && len(ret.Results) == 1 {
+				return ret.Results[0]
+			}
+		}
 	}
-	var orphan ssa.DebugRef
-	if got := IndexIn(&orphan); got != -1 {
-		t.Fatalf("IndexIn(orphan) = %d, want -1", got)
+	t.Fatalf("%s has no single-result return", fn.Name())
+	return nil
+}
+
+func TestForEachInstr(t *testing.T) {
+	// Nil function must not panic.
+	called := 0
+	ssautil.ForEachInstr(nil, func(ssa.Instruction) { called++ })
+	if called != 0 {
+		t.Fatalf("ForEachInstr(nil) called callback %d times, want 0", called)
 	}
 
-	ssaPkg := buildTestSSA(t, `package p
+	pkg := buildSSA(t, `package p
 func add(a, b int) int {
-	c := a + b
-	return c
+	return a + b
 }
 `)
-	fn := ssaPkg.Func("add")
-	if fn == nil {
-		t.Fatal("missing SSA function add")
+	fn := pkg.Func("add")
+	var got []ssa.Instruction
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+		got = append(got, ins)
+	})
+	var want int
+	for _, b := range fn.Blocks {
+		want += len(b.Instrs)
+	}
+	if len(got) == 0 || len(got) != want {
+		t.Fatalf("ForEachInstr visited %d instructions, want %d", len(got), want)
+	}
+}
+
+func TestIndexIn(t *testing.T) {
+	if got := ssautil.IndexIn(nil); got != -1 {
+		t.Errorf("IndexIn(nil) = %d, want -1", got)
 	}
 
-	var visited int
-	ForEachInstr(fn, func(ins ssa.Instruction) {
-		visited++
-		idx := IndexIn(ins)
-		if idx < 0 || idx >= len(ins.Block().Instrs) || ins.Block().Instrs[idx] != ins {
-			t.Errorf("IndexIn(%v) = %d does not match block position", ins, idx)
+	// Instruction with a nil enclosing block must return -1 safely.
+	orphan := &ssa.Return{}
+	if orphan.Block() != nil {
+		t.Fatal("expected orphan instruction to have nil block")
+	}
+	if got := ssautil.IndexIn(orphan); got != -1 {
+		t.Errorf("IndexIn(orphan with nil block) = %d, want -1", got)
+	}
+
+	// Real instructions within a function block must report their exact indices.
+	pkg := buildSSA(t, `package p
+func f(x int) int {
+	y := x + 1
+	return y * 2
+}
+`)
+	fn := pkg.Func("f")
+	for _, b := range fn.Blocks {
+		for wantIdx, ins := range b.Instrs {
+			if got := ssautil.IndexIn(ins); got != wantIdx {
+				t.Errorf("IndexIn(%v) = %d, want %d", ins, got, wantIdx)
+			}
 		}
-	})
-	if visited == 0 {
-		t.Fatal("ForEachInstr visited 0 instructions")
+	}
+}
+
+func TestGlobalRoot(t *testing.T) {
+	if g, ok, cut := ssautil.GlobalRoot(nil, 0); g != nil || ok || cut {
+		t.Fatalf("GlobalRoot(nil, 0) = (%v, %v, %v), want (nil, false, false)", g, ok, cut)
+	}
+
+	pkg := buildSSA(t, `package p
+
+type node struct {
+	next *node
+	val  int
+}
+
+var root = &node{}
+
+func getRoot() *node {
+	return root
+}
+
+func viaGetter() *int {
+	return &getRoot().val
+}
+
+func localOnly() *int {
+	n := &node{}
+	return &n.val
+}
+
+func deep() *int {
+	return &root`+strings.Repeat(".next", 10)+`.val
+}
+`)
+
+	// Getter call leading to a package global should resolve with cut=false.
+	g, ok, cut := ssautil.GlobalRoot(singleReturn(t, pkg.Func("viaGetter")), 0)
+	if !ok || cut || g == nil || g.Name() != "root" {
+		t.Fatalf("GlobalRoot(viaGetter) = (%v, %v, %v), want (root, true, false)", g, ok, cut)
+	}
+
+	// Local-only allocation should not resolve and should not hit budget.
+	g, ok, cut = ssautil.GlobalRoot(singleReturn(t, pkg.Func("localOnly")), 0)
+	if ok || cut || g != nil {
+		t.Fatalf("GlobalRoot(localOnly) = (%v, %v, %v), want (nil, false, false)", g, ok, cut)
+	}
+
+	// Deep chain with generous default budget should resolve.
+	deepVal := singleReturn(t, pkg.Func("deep"))
+	g, ok, cut = ssautil.GlobalRoot(deepVal, ssautil.DefaultGlobalWalkBudget)
+	if !ok || cut || g == nil || g.Name() != "root" {
+		t.Fatalf("GlobalRoot(deep, default) = (%v, %v, %v), want (root, true, false)", g, ok, cut)
+	}
+
+	// Deep chain with tight budget should report budget exhaustion (cut=true, found=false).
+	g, ok, cut = ssautil.GlobalRoot(deepVal, 4)
+	if ok || !cut || g != nil {
+		t.Fatalf("GlobalRoot(deep, 4) = (%v, %v, %v), want (nil, false, true)", g, ok, cut)
 	}
 }
