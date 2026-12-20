@@ -127,6 +127,22 @@ type releaseMetrics struct {
 	work, stepCaps, countCaps int
 }
 
+type readerEntry struct {
+	idx int
+	fn  *ssa.Function
+}
+
+type readerList struct {
+	seen    map[*ssa.Function]bool
+	entries []readerEntry
+	sorted  bool
+}
+
+type typeKeyEntry struct {
+	key string
+	ok  bool
+}
+
 type state struct {
 	pass *analysis.Pass
 	ix   *annot.Index
@@ -134,11 +150,13 @@ type state struct {
 	cls  *kinds.Classifier
 	imm  map[*types.TypeName]bool
 	sums map[*ssa.Function]*summary
-	// sumFor is the function whose summary is being worked out, and sumReaders the functions
-	// that read each summary while theirs was (summaryRead). A summary that changes sends its
-	// readers round again (computeSummaries).
+	// sumFor is the function whose summary is being worked out, sumFnIdx maps each package
+	// function to its deterministic index in fns, and sumReaders records the indexed reverse
+	// dependencies that read each summary (summaryRead). A summary that changes sends its readers
+	// round again in fns index order (computeSummaries).
 	sumFor     *ssa.Function
-	sumReaders map[*ssa.Function]map[*ssa.Function]bool
+	sumFnIdx   map[*ssa.Function]int
+	sumReaders map[*ssa.Function]*readerList
 	stats      *Stats
 	reports    map[reportKey]bool
 	// suppressed holds the findings muted by //gosree:unsafe, so each counts once in Stats.
@@ -186,6 +204,69 @@ type state struct {
 	// enclosing function is walked once, not once per identifier.
 	litBindings map[ast.Node]map[*types.Var][]*ast.FuncLit
 	litBorrows  map[litKey][]capturedBorrow
+	varAssigns  map[ast.Node]map[*types.Var][]ast.Expr
+
+	// useScratch is reused across useAfterForGraph BFS walks to avoid per-call allocations.
+	useScratch useAfterScratch
+
+	// addrUses memoises pure usesOfAddress results across the package.
+	addrUses map[ssa.Value]cellUses
+
+	// derefTypeKeys and structTypeKeys memoise derefStructTypeKey / structValueTypeKey.
+	derefTypeKeys  map[types.Type]typeKeyEntry
+	structTypeKeys map[types.Type]typeKeyEntry
+
+	// immSeen is a reusable scratch map for checkImmWrite/checkImmStore.
+	immSeen map[ssa.Value]bool
+}
+
+func (st *state) usesOfAddress(addr ssa.Value) cellUses {
+	if st == nil {
+		return usesOfAddress(addr)
+	}
+	if st.addrUses == nil {
+		st.addrUses = map[ssa.Value]cellUses{}
+	}
+	if u, ok := st.addrUses[addr]; ok {
+		return u
+	}
+	u := usesOfAddress(addr)
+	st.addrUses[addr] = u
+	return u
+}
+
+func (st *state) usesOfCell(alloc *ssa.Alloc) cellUses {
+	return st.usesOfAddress(alloc)
+}
+
+func (st *state) derefStructTypeKey(ptrType types.Type) (string, bool) {
+	if st == nil {
+		return derefStructTypeKey(ptrType)
+	}
+	if st.derefTypeKeys == nil {
+		st.derefTypeKeys = map[types.Type]typeKeyEntry{}
+	}
+	if e, ok := st.derefTypeKeys[ptrType]; ok {
+		return e.key, e.ok
+	}
+	key, ok := derefStructTypeKey(ptrType)
+	st.derefTypeKeys[ptrType] = typeKeyEntry{key: key, ok: ok}
+	return key, ok
+}
+
+func (st *state) structValueTypeKey(valType types.Type) (string, bool) {
+	if st == nil {
+		return structValueTypeKey(valType)
+	}
+	if st.structTypeKeys == nil {
+		st.structTypeKeys = map[types.Type]typeKeyEntry{}
+	}
+	if e, ok := st.structTypeKeys[valType]; ok {
+		return e.key, e.ok
+	}
+	key, ok := structValueTypeKey(valType)
+	st.structTypeKeys[valType] = typeKeyEntry{key: key, ok: ok}
+	return key, ok
 }
 
 // graphOf returns fn's alias graph. Call it only after computeSummaries: graphs built during the
@@ -212,7 +293,7 @@ func run(pass *analysis.Pass) (any, error) {
 		ssa:  pass.ResultOf[buildssa.Analyzer].(*buildssa.SSA),
 		sums: map[*ssa.Function]*summary{},
 
-		sumReaders: map[*ssa.Function]map[*ssa.Function]bool{},
+		sumReaders: map[*ssa.Function]*readerList{},
 		stats:      &Stats{},
 		reports:    map[reportKey]bool{},
 
