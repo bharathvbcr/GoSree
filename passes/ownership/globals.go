@@ -120,10 +120,10 @@ func (st *state) globalResultsOf(fn *ssa.Function) []bool {
 					continue
 				}
 				if orig.global.Pkg == st.ssa.Pkg {
-					if st.ix.Suppressed(orig.global.Pos()) {
+					if st.ix.Suppressed(orig.global.Pos(), GlobalUse) {
 						continue
 					}
-					if gv, ok := orig.global.Object().(*types.Var); ok && (st.ix.Guarded[gv] != nil || st.ix.Suppressed(gv.Pos())) {
+					if gv, ok := orig.global.Object().(*types.Var); ok && (st.ix.Guarded[gv] != nil || st.ix.Suppressed(gv.Pos(), GlobalUse)) {
 						continue
 					}
 				} else {
@@ -269,7 +269,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 				continue
 			}
 			gv, ok := g.Object().(*types.Var)
-			if !ok || st.ix.Guarded[gv] != nil || st.ix.Suppressed(g.Pos()) || st.ix.Suppressed(gv.Pos()) {
+			if !ok || st.ix.Guarded[gv] != nil || st.ix.Suppressed(g.Pos(), GlobalUse) || st.ix.Suppressed(gv.Pos(), GlobalUse) {
 				continue
 			}
 			leaksMutable = true

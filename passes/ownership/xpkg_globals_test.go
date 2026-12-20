@@ -51,7 +51,7 @@ var GuardedCount int //gosree:guarded_by Mu
 var hiddenMu sync.Mutex
 var HiddenGuarded int //gosree:guarded_by hiddenMu
 
-//gosree:unsafe intentional test seam
+//gosree:unsafe(SAFE006) intentional test seam
 var UnsafeSeam int
 `,
 		"mid/mid.go": `package mid
