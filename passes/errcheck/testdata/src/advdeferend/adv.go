@@ -72,7 +72,7 @@ func generic[T io.WriteCloser](w T) {
 type T struct{ w io.WriteCloser }
 
 func (t *T) done() {
-	defer t.w.Close()
+	defer t.w.Close() // want "ERR005"
 	_, _ = t.w.Write([]byte("x"))
 }
 

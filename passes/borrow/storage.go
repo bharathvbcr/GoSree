@@ -13,6 +13,7 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // StorageViolation is the diagnostic code for second-class borrow storage violations.
@@ -168,7 +169,7 @@ func (sc *storageChecker) reportAt(pos token.Pos, cat, msg string, located bool)
 	if located {
 		sc.located = append(sc.located, locatedFinding{pos: pos, cat: cat})
 	}
-	if sc.ix.Mute(pos) {
+	if sc.ix.Mute(pos, cat) {
 		return
 	}
 	p := sc.pass.Fset.Position(pos)
@@ -228,39 +229,15 @@ func commentGroupHasBorrow(cg *ast.CommentGroup) (string, bool) {
 	return "", false
 }
 
-func isBorrowTypeExpr(expr ast.Expr) bool {
-	if expr == nil {
-		return false
+func ssaFuncObj(fn *ssa.Function) *types.Func {
+	if fn == nil {
+		return nil
 	}
-	switch e := expr.(type) {
-	case *ast.IndexExpr: // cap.Mut[T] or Mut[T]
-		return isBorrowTypeName(e.X)
-	case *ast.IndexListExpr:
-		return isBorrowTypeName(e.X)
-	case *ast.SelectorExpr:
-		return isBorrowIdent(e.Sel.Name)
-	case *ast.Ident:
-		return isBorrowIdent(e.Name)
+	if o := fn.Origin(); o != nil {
+		fn = o
 	}
-	return false
-}
-
-func isBorrowTypeName(expr ast.Expr) bool {
-	switch e := expr.(type) {
-	case *ast.Ident:
-		return isBorrowIdent(e.Name)
-	case *ast.SelectorExpr:
-		return isBorrowIdent(e.Sel.Name)
-	}
-	return false
-}
-
-func isBorrowIdent(name string) bool {
-	switch name {
-	case "Mut", "Mub", "Ref", "Rob":
-		return true
-	}
-	return false
+	obj, _ := fn.Object().(*types.Func)
+	return obj
 }
 
 func (sc *storageChecker) checkStructDeclarations() {
@@ -282,7 +259,7 @@ func (sc *storageChecker) checkStructDeclarations() {
 				for _, f := range st.Fields.List {
 					_, hasDocBorrow := commentGroupHasBorrow(f.Doc)
 					_, hasLineBorrow := commentGroupHasBorrow(f.Comment)
-					isMarker := isBorrowTypeExpr(f.Type)
+					isMarker := annot.IsBorrowTypeExpr(sc.pass.TypesInfo, f.Type)
 
 					if hasDocBorrow || hasLineBorrow || isMarker {
 						for _, id := range f.Names {
@@ -316,7 +293,7 @@ func (sc *storageChecker) checkGlobalDeclarations() {
 				}
 				_, hasDocBorrow := commentGroupHasBorrow(vs.Doc)
 				_, hasLineBorrow := commentGroupHasBorrow(vs.Comment)
-				isMarker := isBorrowTypeExpr(vs.Type)
+				isMarker := annot.IsBorrowTypeExpr(sc.pass.TypesInfo, vs.Type)
 
 				if hasDocBorrow || hasLineBorrow || gdHasBorrow || isMarker {
 					for _, id := range vs.Names {
@@ -377,7 +354,7 @@ func (sc *storageChecker) isBorrowExpr(expr ast.Expr, isBorrowVar map[*types.Var
 	if expr == nil {
 		return false
 	}
-	expr = unparen(expr)
+	expr = ast.Unparen(expr)
 	switch e := expr.(type) {
 	case *ast.Ident:
 		if v, ok := sc.pass.TypesInfo.Uses[e].(*types.Var); ok && isBorrowVar[v] {
@@ -391,7 +368,7 @@ func (sc *storageChecker) isBorrowExpr(expr ast.Expr, isBorrowVar map[*types.Var
 			if sc.ix.BorrowAt(e.Pos()) != annot.BorrowNone || sc.ix.BorrowAt(e.OpPos) != annot.BorrowNone {
 				return true
 			}
-			if id, ok := unparen(e.X).(*ast.Ident); ok {
+			if id, ok := ast.Unparen(e.X).(*ast.Ident); ok {
 				if v, ok := sc.pass.TypesInfo.Uses[id].(*types.Var); ok && isBorrowVar[v] {
 					return true
 				}
@@ -404,7 +381,7 @@ func (sc *storageChecker) isBorrowExpr(expr ast.Expr, isBorrowVar map[*types.Var
 		if sc.ix.BorrowAt(e.Pos()) != annot.BorrowNone {
 			return true
 		}
-		if funId, ok := unparen(e.Fun).(*ast.Ident); ok {
+		if funId, ok := ast.Unparen(e.Fun).(*ast.Ident); ok {
 			if fnObj, ok := sc.pass.TypesInfo.Uses[funId].(*types.Func); ok && sc.ssa != nil && sc.ssa.Pkg != nil && sc.ssa.Pkg.Prog != nil {
 				if callee := sc.ssa.Pkg.Prog.FuncValue(fnObj); callee != nil && len(callee.Blocks) > 0 {
 					for i, arg := range e.Args {
@@ -448,9 +425,9 @@ func (sc *storageChecker) findBorrowInExpr(
 	if expr == nil {
 		return ""
 	}
-	expr = unparen(expr)
+	expr = ast.Unparen(expr)
 	if ue, ok := expr.(*ast.UnaryExpr); ok && ue.Op == token.AND {
-		expr = unparen(ue.X)
+		expr = ast.Unparen(ue.X)
 	}
 	switch e := expr.(type) {
 	case *ast.Ident:
@@ -471,7 +448,7 @@ func (sc *storageChecker) findBorrowInExpr(
 			}
 		}
 	case *ast.SelectorExpr:
-		if id, ok := unparen(e.X).(*ast.Ident); ok {
+		if id, ok := ast.Unparen(e.X).(*ast.Ident); ok {
 			var v *types.Var
 			if tv, ok := sc.pass.TypesInfo.Uses[id].(*types.Var); ok {
 				v = tv
@@ -511,7 +488,7 @@ func (sc *storageChecker) findBorrowInExpr(
 			fldName := ""
 			if kve, ok := elt.(*ast.KeyValueExpr); ok {
 				valExpr = kve.Value
-				if fldId, ok := unparen(kve.Key).(*ast.Ident); ok {
+				if fldId, ok := ast.Unparen(kve.Key).(*ast.Ident); ok {
 					fldName = fldId.Name
 				}
 			}
@@ -582,7 +559,7 @@ func (sc *storageChecker) varEscapes(v *types.Var, syntax ast.Node) bool {
 			}
 		case *ast.AssignStmt:
 			for i, lhs := range stmt.Lhs {
-				if id, ok := unparen(lhs).(*ast.Ident); ok {
+				if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
 					if gv, ok := sc.pass.TypesInfo.Uses[id].(*types.Var); ok && sc.isPackageGlobal(gv) {
 						if i < len(stmt.Rhs) && sc.exprUsesVar(stmt.Rhs[i], v) {
 							escapes = true
@@ -635,8 +612,8 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 		switch s := n.(type) {
 		case *ast.AssignStmt:
 			for i, rhs := range s.Rhs {
-				if cl, ok := unparen(rhs).(*ast.CompositeLit); ok && i < len(s.Lhs) {
-					if id, ok := unparen(s.Lhs[i]).(*ast.Ident); ok {
+				if cl, ok := ast.Unparen(rhs).(*ast.CompositeLit); ok && i < len(s.Lhs) {
+					if id, ok := ast.Unparen(s.Lhs[i]).(*ast.Ident); ok {
 						if tv, ok := sc.pass.TypesInfo.Uses[id].(*types.Var); ok {
 							litAssignedVar[cl] = tv
 						} else if tv, ok := sc.pass.TypesInfo.Defs[id].(*types.Var); ok {
@@ -647,7 +624,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			}
 		case *ast.ValueSpec:
 			for i, val := range s.Values {
-				if cl, ok := unparen(val).(*ast.CompositeLit); ok && i < len(s.Names) {
+				if cl, ok := ast.Unparen(val).(*ast.CompositeLit); ok && i < len(s.Names) {
 					if tv, ok := sc.pass.TypesInfo.Defs[s.Names[i]].(*types.Var); ok {
 						litAssignedVar[cl] = tv
 					}
@@ -699,14 +676,14 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 		case *ast.AssignStmt:
 			for i, lhs := range stmt.Lhs {
 				// A. LHS is pointer indirection (*p = b, *h = b)
-				if star, ok := unparen(lhs).(*ast.StarExpr); ok {
+				if star, ok := ast.Unparen(lhs).(*ast.StarExpr); ok {
 					if i < len(stmt.Rhs) {
 						valExpr := stmt.Rhs[i]
 						isBorrow := sc.isBorrowExpr(valExpr, isBorrowVar)
 						fld := sc.findBorrowInExpr(valExpr, isBorrowVar, structVarHoldsBorrow)
 
 						if isBorrow || fld != "" {
-							baseId, _ := unparen(star.X).(*ast.Ident)
+							baseId, _ := ast.Unparen(star.X).(*ast.Ident)
 							var baseVar *types.Var
 							if baseId != nil {
 								baseVar, _ = sc.pass.TypesInfo.Uses[baseId].(*types.Var)
@@ -734,7 +711,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				}
 
 				// B. LHS is field selector (h.p = b, t.p = b)
-				if sel, ok := unparen(lhs).(*ast.SelectorExpr); ok {
+				if sel, ok := ast.Unparen(lhs).(*ast.SelectorExpr); ok {
 					if i < len(stmt.Rhs) {
 						valExpr := stmt.Rhs[i]
 						isBorrow := sc.isBorrowExpr(valExpr, isBorrowVar)
@@ -742,7 +719,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 						if isBorrow || fld != "" {
 							isLocalStackStruct := false
 							var localStructVar *types.Var
-							if id, ok := unparen(sel.X).(*ast.Ident); ok {
+							if id, ok := ast.Unparen(sel.X).(*ast.Ident); ok {
 								var v *types.Var
 								if tv, ok := sc.pass.TypesInfo.Uses[id].(*types.Var); ok {
 									v = tv
@@ -786,7 +763,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				}
 
 				// C. LHS is Map or Slice index: m[0] = b, s[0] = b, m[0] = t, s[0] = t
-				if idxExpr, ok := unparen(lhs).(*ast.IndexExpr); ok {
+				if idxExpr, ok := ast.Unparen(lhs).(*ast.IndexExpr); ok {
 					if t := sc.pass.TypesInfo.TypeOf(idxExpr.X); t != nil && i < len(stmt.Rhs) {
 						valExpr := stmt.Rhs[i]
 						isBorrow := sc.isBorrowExpr(valExpr, isBorrowVar)
@@ -844,7 +821,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 					}
 				}
 
-				lhsId, ok := unparen(lhs).(*ast.Ident)
+				lhsId, ok := ast.Unparen(lhs).(*ast.Ident)
 				if !ok {
 					continue
 				}
@@ -882,16 +859,16 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				// Track pointer-to-global: p := &globalTarget
 				if i < len(stmt.Rhs) {
 					rhs := stmt.Rhs[i]
-					if ue, ok := unparen(rhs).(*ast.UnaryExpr); ok && ue.Op == token.AND {
-						if baseId, ok := unparen(ue.X).(*ast.Ident); ok {
+					if ue, ok := ast.Unparen(rhs).(*ast.UnaryExpr); ok && ue.Op == token.AND {
+						if baseId, ok := ast.Unparen(ue.X).(*ast.Ident); ok {
 							if gv, ok := sc.pass.TypesInfo.Uses[baseId].(*types.Var); ok && sc.isPackageGlobal(gv) {
 								ptrToGlobal[v] = gv.Name()
 							}
 						}
 					}
 					// Track heap pointer: h := new(*int) or h := new(StackTuple)
-					if call, ok := unparen(rhs).(*ast.CallExpr); ok {
-						if funId, ok := unparen(call.Fun).(*ast.Ident); ok && funId.Name == "new" {
+					if call, ok := ast.Unparen(rhs).(*ast.CallExpr); ok {
+						if funId, ok := ast.Unparen(call.Fun).(*ast.Ident); ok && funId.Name == "new" {
 							heapPtrs[v] = true
 						}
 					}
@@ -934,15 +911,15 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 								if idx < len(vs.Names) {
 									declId := vs.Names[idx]
 									if dv, ok := sc.pass.TypesInfo.Defs[declId].(*types.Var); ok {
-										if ue, ok := unparen(valExpr).(*ast.UnaryExpr); ok && ue.Op == token.AND {
-											if baseId, ok := unparen(ue.X).(*ast.Ident); ok {
+										if ue, ok := ast.Unparen(valExpr).(*ast.UnaryExpr); ok && ue.Op == token.AND {
+											if baseId, ok := ast.Unparen(ue.X).(*ast.Ident); ok {
 												if gv, ok := sc.pass.TypesInfo.Uses[baseId].(*types.Var); ok && sc.isPackageGlobal(gv) {
 													ptrToGlobal[dv] = gv.Name()
 												}
 											}
 										}
-										if call, ok := unparen(valExpr).(*ast.CallExpr); ok {
-											if funId, ok := unparen(call.Fun).(*ast.Ident); ok && funId.Name == "new" {
+										if call, ok := ast.Unparen(valExpr).(*ast.CallExpr); ok {
+											if funId, ok := ast.Unparen(call.Fun).(*ast.Ident); ok && funId.Name == "new" {
 												heapPtrs[dv] = true
 											}
 										}
@@ -1011,7 +988,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 							var fieldType types.Type
 							if kve, ok := elt.(*ast.KeyValueExpr); ok {
 								valExpr = kve.Value
-								if id, ok := unparen(kve.Key).(*ast.Ident); ok {
+								if id, ok := ast.Unparen(kve.Key).(*ast.Ident); ok {
 									for fi := 0; fi < st.NumFields(); fi++ {
 										if st.Field(fi).Name() == id.Name {
 											fieldType = st.Field(fi).Type()
@@ -1082,7 +1059,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			}
 
 			// Built-in append(s, t)
-			if id, ok := unparen(stmt.Fun).(*ast.Ident); ok && id.Name == "append" {
+			if id, ok := ast.Unparen(stmt.Fun).(*ast.Ident); ok && id.Name == "append" {
 				for _, arg := range stmt.Args[1:] {
 					if sc.isBorrowExpr(arg, isBorrowVar) {
 						sc.report(arg.Pos(), StorageViolation, "slice append cannot store second-class borrow")
@@ -1096,8 +1073,8 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			var hasGlobalAddr string
 			var hasBorrowPos token.Pos
 			for _, arg := range stmt.Args {
-				if ue, ok := unparen(arg).(*ast.UnaryExpr); ok && ue.Op == token.AND {
-					if id, ok := unparen(ue.X).(*ast.Ident); ok {
+				if ue, ok := ast.Unparen(arg).(*ast.UnaryExpr); ok && ue.Op == token.AND {
+					if id, ok := ast.Unparen(ue.X).(*ast.Ident); ok {
 						if v, ok := sc.pass.TypesInfo.Uses[id].(*types.Var); ok && sc.isPackageGlobal(v) {
 							hasGlobalAddr = v.Name()
 						}
@@ -1150,10 +1127,10 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 					continue
 				}
 				resExpr := r
-				if ue, ok := unparen(resExpr).(*ast.UnaryExpr); ok && ue.Op == token.AND {
-					resExpr = unparen(ue.X)
+				if ue, ok := ast.Unparen(resExpr).(*ast.UnaryExpr); ok && ue.Op == token.AND {
+					resExpr = ast.Unparen(ue.X)
 				}
-				if id, ok := unparen(resExpr).(*ast.Ident); ok {
+				if id, ok := ast.Unparen(resExpr).(*ast.Ident); ok {
 					if v, ok := sc.pass.TypesInfo.Uses[id].(*types.Var); ok {
 						if fld, ok := structVarHoldsBorrow[v]; ok {
 							sc.report(stmt.Pos(), StorageViolation, fmt.Sprintf(
@@ -1218,12 +1195,12 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 							}
 							// Owner allocation in fn.Locals and fn.Blocks
 							ownerName := ""
-							rhs := unparen(node.Rhs[i])
+							rhs := ast.Unparen(node.Rhs[i])
 							if call, ok := rhs.(*ast.CallExpr); ok && len(call.Args) == 1 && sc.ix.BorrowAt(call.Pos()) != annot.BorrowNone {
-								rhs = unparen(call.Args[0])
+								rhs = ast.Unparen(call.Args[0])
 							}
 							if ue, ok := rhs.(*ast.UnaryExpr); ok && ue.Op == token.AND {
-								if baseId, ok := unparen(ue.X).(*ast.Ident); ok {
+								if baseId, ok := ast.Unparen(ue.X).(*ast.Ident); ok {
 									ownerName = baseId.Name
 								}
 							}
@@ -1303,7 +1280,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 		}
 	}
 
-	forEachInstr(fn, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		switch ins := ins.(type) {
 		case *ssa.Store:
 			pos := ins.Pos()
@@ -1324,7 +1301,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			}
 
 			// A. Store into package-level global
-			if g, ok := globalRoot(ins.Addr); ok && g.Pkg == sc.ssa.Pkg {
+			if g, ok, _ := ssautil.GlobalRoot(ins.Addr, ssautil.DefaultGlobalWalkBudget); ok && g.Pkg == sc.ssa.Pkg {
 				if valIsBorrow || valHoldsBorrow {
 					sc.report(pos, StorageViolation, fmt.Sprintf(
 						"package variable '%s' cannot store second-class borrow", g.Name()))
@@ -1430,24 +1407,10 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				pos = resolveInstructionPos(ins, fn)
 			}
 			if callee := ins.Common().StaticCallee(); callee != nil {
-				cName := callee.Name()
-				if idx := strings.IndexByte(cName, '['); idx >= 0 {
-					cName = cName[:idx]
-				}
-				switch cName {
-				case "BorrowMut", "BorrowMub", "Borrow", "BorrowRef", "BorrowRob":
-					var pkg *types.Package
-					if callee.Pkg != nil {
-						pkg = callee.Pkg.Pkg
-					} else if callee.Object() != nil {
-						pkg = callee.Object().Pkg()
-					}
-					if (pkg != nil && (pkg.Name() == "cap" || strings.HasSuffix(pkg.Path(), "/cap"))) ||
-						strings.Contains(callee.String(), "/cap.Borrow") || strings.HasPrefix(callee.String(), "cap.Borrow") {
-						isBorrowVal[ins] = true
-						for _, arg := range ins.Common().Args {
-							isBorrowVal[arg] = true
-						}
+				if _, ok := annot.IsCapBorrowFunc(ssaFuncObj(callee)); ok {
+					isBorrowVal[ins] = true
+					for _, arg := range ins.Common().Args {
+						isBorrowVal[arg] = true
 					}
 				}
 			}
@@ -1475,7 +1438,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				if isBorrowVal[arg] {
 					hasBorrowArg = true
 				}
-				if g, ok := globalRoot(arg); ok && g.Pkg == sc.ssa.Pkg {
+				if g, ok, _ := ssautil.GlobalRoot(arg, ssautil.DefaultGlobalWalkBudget); ok && g.Pkg == sc.ssa.Pkg {
 					globalTargetName = g.Name()
 				}
 			}
@@ -1739,7 +1702,7 @@ func calleeStoresParamInGlobal(callee *ssa.Function, paramIdx int) string {
 				continue
 			}
 			if st.Val == p || isDerivedFrom(st.Val, p) {
-				if g, ok := globalRoot(st.Addr); ok && g != nil {
+				if g, ok, _ := ssautil.GlobalRoot(st.Addr, ssautil.DefaultGlobalWalkBudget); ok && g != nil {
 					return g.Name()
 				}
 			}
@@ -1880,43 +1843,4 @@ func isDerivedFrom(v, root ssa.Value) bool {
 		}
 	}
 	return false
-}
-
-func forEachInstr(fn *ssa.Function, f func(ssa.Instruction)) {
-	for _, b := range fn.Blocks {
-		for _, ins := range b.Instrs {
-			f(ins)
-		}
-	}
-}
-
-func globalRoot(v ssa.Value) (*ssa.Global, bool) {
-	for range 64 {
-		switch x := v.(type) {
-		case *ssa.Global:
-			return x, true
-		case *ssa.FieldAddr:
-			v = x.X
-		case *ssa.IndexAddr:
-			v = x.X
-		case *ssa.Field:
-			v = x.X
-		case *ssa.Index:
-			v = x.X
-		case *ssa.Slice:
-			v = x.X
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.Convert:
-			v = x.X
-		case *ssa.UnOp:
-			if x.Op != token.MUL {
-				return nil, false
-			}
-			v = x.X
-		default:
-			return nil, false
-		}
-	}
-	return nil, false
 }
