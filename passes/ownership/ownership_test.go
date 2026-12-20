@@ -59,8 +59,9 @@ func TestGuardedLocals(t *testing.T) {
 	analysistest.Run(t, analysistest.TestData(), ownership.Analyzer, "guardedlocal")
 }
 
-// TestSuppression checks that //gosree:unsafe on a transfer mutes everything that transfer reports, and
-// that Stats counts transfers, suppressed transfers and suppressed findings once each.
+// TestSuppression checks that a //gosree:unsafe(RULE) mutes only the findings of that rule at its own
+// position (a hatch on a transfer does not mute what the transfer causes elsewhere), and that Stats
+// counts transfers, suppressed transfers and suppressed findings once each.
 func TestSuppression(t *testing.T) {
 	results := analysistest.Run(t, analysistest.TestData(), ownership.Analyzer, "supp")
 	if len(results) != 1 {
@@ -72,20 +73,20 @@ func TestSuppression(t *testing.T) {
 		// writeLineHatch 1, suppressedGo 1, suppressedSend 1, otherTransfer 2, useSite 1,
 		// cleanTransfer 1.
 		Transfers: 8,
-		// Every transfer with a finding, muted or not: all but cleanTransfer. useSite's only
-		// finding is muted at the use, so it is flagged but not a suppressed transfer.
+		// Every transfer with a finding, muted or not: all but cleanTransfer.
 		FlaggedTransfers: 7,
-		// suppressedHandler, suppressedGo, suppressedSend and the first transfer of otherTransfer.
-		// cleanTransfer is in a scope but had nothing to suppress; writeLineHatch's directive is on
-		// a write, not on the transfer.
-		SuppressedTransfers: 4,
-		// suppressedHandler: SAFE008; writeLineHatch: SAFE008 for a; suppressedGo: SAFE002 +
-		// SAFE003; suppressedSend: deferred SAFE003 + SAFE003; otherTransfer: SAFE002; useSite:
-		// SAFE003.
-		Suppressed: 8,
+		// A transfer counts when at least one finding it caused was muted, wherever the hatch sits:
+		// suppressedHandler and writeLineHatch (SAFE008 at a write inside the handler), suppressedGo
+		// (SAFE002 at the go), suppressedSend (two SAFE003 at uses), the first transfer of
+		// otherTransfer (SAFE002) and useSite (SAFE003 at the use). cleanTransfer is in a scope but
+		// had nothing to mute; otherTransfer's second transfer had nothing muted.
+		SuppressedTransfers: 6,
+		// suppressedHandler: SAFE008; writeLineHatch: SAFE008 for a; suppressedGo: SAFE002;
+		// suppressedSend: deferred SAFE003 + SAFE003; otherTransfer: SAFE002; useSite: SAFE003.
+		Suppressed: 7,
 		// Which scopes muted nothing is the stale analyzer's result (internal/annot/stale), not a Stats
 		// field: it is only known after every pass that mutes has run.
-		UnsafeScope: 8,
+		UnsafeScope: 9,
 	}
 	if got != want {
 		t.Errorf("Stats = %+v, want %+v", got, want)
@@ -112,11 +113,11 @@ func TestTransferRelated(t *testing.T) {
 		line := fset.Position(d.Pos).Line
 		switch d.Category {
 		case ownership.UseAfter:
-			// q.ID = 2 at line 52 follows go use(q) at line 51.
-			if line == 52 {
+			// q.ID = 2 at line 53 follows go use(q) at line 52.
+			if line == 53 {
 				checked++
-				if len(rel) != 1 || rel[0] != 51 {
-					t.Errorf("SAFE003 at line 52 points at transfer lines %v, want [51]", rel)
+				if len(rel) != 1 || rel[0] != 52 {
+					t.Errorf("SAFE003 at line 53 points at transfer lines %v, want [52]", rel)
 				}
 			}
 		default:
