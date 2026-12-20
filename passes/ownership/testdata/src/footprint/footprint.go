@@ -255,7 +255,7 @@ func atomicAndPlain() {
 		atomic.AddInt64(&n, 1)
 		done <- true
 	}()
-	sink(int(n)) // want "SAFE003"
+	sink(int(n)) // want "SAFE003" "SAFE010"
 	<-done
 }
 

@@ -9,6 +9,8 @@ import (
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // AutoSyncFact records the verified AutoSync capability and field-projected synchronization
@@ -203,7 +205,7 @@ func (st *state) inferAutoActorFields(
 		if len(fn.Blocks) == 0 {
 			continue
 		}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			switch x := ins.(type) {
 			case *ssa.Go:
 				if x.Call.IsInvoke() {
@@ -344,7 +346,7 @@ func (st *state) inferAutoActorFields(
 		// Ensure no function in ownerSet spawns a child goroutine that could race on receiver fields.
 		ownerSpawnsChild := false
 		for ofn := range ownerSet {
-			forEachInstr(ofn, func(ins ssa.Instruction) {
+			ssautil.ForEachInstr(ofn, func(ins ssa.Instruction) {
 				if _, isGo := ins.(*ssa.Go); isGo {
 					ownerSpawnsChild = true
 				} else if _, isSp := spawnOf(ins); isSp {
@@ -836,7 +838,7 @@ func childHasSyncSignal(fn *ssa.Function) bool {
 		return false
 	}
 	found := false
-	forEachInstr(fn, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		if found {
 			return
 		}
@@ -917,7 +919,7 @@ func (st *state) inferAutoGuardedAnonStructGlobals(gs *guardState, scanFns []*ss
 			continue
 		}
 		seenInFn := map[*ssa.Global]bool{}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			var opBuf [8]*ssa.Value
 			for _, op := range ins.Operands(opBuf[:0]) {
 				if op == nil {
@@ -953,7 +955,7 @@ func (st *state) inferAutoGuardedAnonStructGlobals(gs *guardState, scanFns []*ss
 				}
 				return at[muPath] >= want || (muEmbedded && at[rootPath] >= want)
 			}
-			forEachInstr(fn, func(ins ssa.Instruction) {
+			ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 				if !allSafe {
 					return
 				}

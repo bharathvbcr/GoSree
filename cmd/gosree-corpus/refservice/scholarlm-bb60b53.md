@@ -11,6 +11,8 @@ The B4 rows, the test-stratum sample and the SAFE006 sort came from a throwaway 
 in `build/ref/_tools/triage` (gitignored), next to the final reports in `build/ref/final`. Neither
 directory exists any more (checked 2026-11-11), so the counts recorded here are what survives of them.
 
+**2026-12-19 (analysis stack):** every figure below was measured with bare `//gosree:unsafe <reason>` hatches, each muting every finding of the transfer it sat on. Since #109 a bare hatch is SAFE007 and mutes nothing, a hatch mutes only the rules it names at its own position, and `SuppressedTransfers` counts a transfer when any finding it caused was muted (ruling r42), so the TSV cannot be replayed as it is and its figures are not comparable with new ones. Regenerate the annotation set before measuring the reference service again.
+
 The plan is the 2026-11-09 design ruling for README item 3: two strata (production, the headline,
 and `-tests`), hatches only on transfers or on non-transfer sites (a SAFE001 node, a SAFE006
 declaration), never on a use or write line, and every `//gosree:unsafe` must mute something.

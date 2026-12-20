@@ -45,6 +45,8 @@ var funcOverrides = []FuncOverride{
 		"documented: Client.Post is safe for concurrent use by multiple goroutines without mutating Client; returns a fresh Response"},
 	{"(*net/http.Client).CloseIdleConnections", []bool{false}, []bool{false}, false,
 		"documented: Client.CloseIdleConnections is safe for concurrent use without mutating Client"},
+	{"os/exec.Command", []bool{false, false}, []bool{false, false}, true,
+		"allocates and returns a fresh *exec.Cmd; its arguments are strings"},
 }
 
 // FuncOverrides returns the function override table, sorted by name.

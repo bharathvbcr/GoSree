@@ -12,6 +12,7 @@
 //	SAFE006  a package variable is written outside initialisation and not //gosree:guarded_by
 //	SAFE008  a handler writes memory it shares with its other invocations (handlerwrite.go)
 //	SAFE009  an access to //gosree:guarded_by memory without holding its mutex (lockset.go)
+//	SAFE010  a plain access to memory also written via sync/atomic (atomic.go)
 //	CAP003   a stack-scoped borrow (\mub or \rob) crosses a goroutine boundary
 //
 // A value crosses to another goroutine when it is an argument of a go statement, the closure a go
@@ -28,6 +29,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"sort"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -49,6 +51,8 @@ const (
 	HandlerWrite = "SAFE008"
 	// GuardViolation is an access to //gosree:guarded_by memory without its mutex (lockset.go).
 	GuardViolation = "SAFE009"
+	// AtomicDiscipline is a plain read or write to memory also written via sync/atomic (atomic.go).
+	AtomicDiscipline = "SAFE010"
 	// BorrowEscape is a stack-scoped borrow crossing a goroutine boundary.
 	BorrowEscape = "CAP003"
 	// UseAfterSynced is reported for SAFE003 uses that every path reaches only after a
@@ -79,10 +83,10 @@ const TransferRelated = "the transfer that causes this finding"
 // Analyzer is the ownership checker.
 var Analyzer = &analysis.Analyzer{
 	Name:      "safeownership",
-	Doc:       "check moves of memory between goroutines, package-variable mutation, //gosree:imm types, handler writes, and borrow escapes (SAFE002-SAFE006, SAFE008, SAFE009, CAP003)",
+	Doc:       "check moves of memory between goroutines, package-variable mutation, //gosree:imm types, handler writes, atomic discipline, and borrow escapes (SAFE002-SAFE006, SAFE008-SAFE010, CAP003)",
 	Run:       run,
 	Requires:  []*analysis.Analyzer{annot.Analyzer, buildssa.Analyzer},
-	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(AutoSyncFact)},
+	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(AutoSyncFact), new(InterfaceFact), new(GlobalFact)},
 	// Stats is returned so harnesses can count escape hatches without parsing output.
 	ResultType: reflect.TypeFor[*Stats](),
 }
@@ -93,19 +97,23 @@ type Stats struct {
 	// Transfers counts places a value crosses to another goroutine or to an owned parameter.
 	Transfers int `json:"transfers"`
 	// FlaggedTransfers counts transfers whose check produced at least one finding, muted or not, so
-	// SuppressedTransfers <= FlaggedTransfers and Transfers - FlaggedTransfers are clean. A transfer
-	// whose only findings were muted at their own line (a use after the move) is flagged but not
-	// suppressed: the hatch is not on the transfer.
+	// SuppressedTransfers <= FlaggedTransfers and Transfers - FlaggedTransfers are clean.
 	FlaggedTransfers int `json:"flagged_transfers"`
-	// SuppressedTransfers counts transfers inside a //gosree:unsafe scope that had a finding to mute.
+	// SuppressedTransfers counts transfers at least one of whose findings was muted, at any position:
+	// at the transfer itself, at a use after it, or at a write inside a handler it registered. Since
+	// a hatch mutes only the findings of its rules at its own position (#109), every finding a
+	// transfer causes needs its own hatch, and any one of them counts the transfer, once. This definition is
+	// new on the analysis stack (ruling r42): before #109 a hatch on the transfer muted everything it
+	// caused and a use-site hatch did not count; ratios measured under either earlier definition are
+	// not comparable with this one.
 	SuppressedTransfers int `json:"suppressed_transfers"`
 	// Suppressed counts distinct findings (position and rule) of this pass muted by //gosree:unsafe.
 	Suppressed int `json:"suppressed_findings"`
 	// UnsafeScope counts the //gosree:unsafe directives in the package. A finding is charged to the
-	// innermost scope around its own position, or, when the transfer that caused it is in a scope, to the
-	// transfer's scope. Which scopes muted nothing is not counted here: other passes mute through the
-	// same scopes, so only the stale analyzer (internal/annot/stale), which runs after every pass that
-	// mutes, has the final answer.
+	// innermost scope around its own position that names its rule; a scope around the transfer that
+	// caused it does not cover it. Which scopes muted nothing is not counted here: other passes mute
+	// through the same scopes, so only the stale analyzer (internal/annot/stale), which runs after
+	// every pass that mutes, has the final answer.
 	UnsafeScope int `json:"unsafe_directives"`
 	// Guarded counts fields and package variables annotated //gosree:guarded_by, and Holds the
 	// //gosree:holds directives. Like imm and iso they are checked claims, not escape hatches: neither
@@ -130,6 +138,22 @@ type releaseMetrics struct {
 	work, stepCaps, countCaps int
 }
 
+type readerEntry struct {
+	idx int
+	fn  *ssa.Function
+}
+
+type readerList struct {
+	seen    map[*ssa.Function]bool
+	entries []readerEntry
+	sorted  bool
+}
+
+type typeKeyEntry struct {
+	key string
+	ok  bool
+}
+
 type state struct {
 	pass *analysis.Pass
 	ix   *annot.Index
@@ -137,19 +161,22 @@ type state struct {
 	cls  *kinds.Classifier
 	imm  map[*types.TypeName]bool
 	sums map[*ssa.Function]*summary
-	// sumFor is the function whose summary is being worked out, and sumReaders the functions
-	// that read each summary while theirs was (summaryRead). A summary that changes sends its
-	// readers round again (computeSummaries).
+	// sumFor is the function whose summary is being worked out, sumFnIdx maps each package
+	// function to its deterministic index in fns, and sumReaders records the indexed reverse
+	// dependencies that read each summary (summaryRead). A summary that changes sends its readers
+	// round again in fns index order (computeSummaries).
 	sumFor     *ssa.Function
-	sumReaders map[*ssa.Function]map[*ssa.Function]bool
+	sumFnIdx   map[*ssa.Function]int
+	sumReaders map[*ssa.Function]*readerList
 	stats      *Stats
 	reports    map[reportKey]bool
 	// suppressed holds the findings muted by //gosree:unsafe, so each counts once in Stats.
 	suppressed map[reportKey]bool
-	// muted is set while checking a transfer that lies in a //gosree:unsafe scope: every finding it
-	// produces is muted, wherever it is. mutedFindings counts findings muted that way.
-	muted         bool
-	mutedFindings int
+	// transferMuted is set while checking a transfer when any finding that transfer caused was muted,
+	// wherever it was reported, solely to update Stats.SuppressedTransfers. Only checkTransfers reads
+	// it; the fieldSpawns loop and checkSharedLoadWrites also set transferAt, but they are not counted
+	// as transfers, so they never add to SuppressedTransfers.
+	transferMuted bool
 	// findings counts every finding the pass produced, muted or not, before de-duplication; a
 	// transfer whose check raised it is flagged.
 	findings int
@@ -189,6 +216,27 @@ type state struct {
 	// enclosing function is walked once, not once per identifier.
 	litBindings map[ast.Node]map[*types.Var][]*ast.FuncLit
 	litBorrows  map[litKey][]capturedBorrow
+	varAssigns map[ast.Node]map[*types.Var][]ast.Expr
+
+	// useScratch is reused across useAfterForGraph BFS walks to avoid per-call allocations.
+	useScratch useAfterScratch
+
+	// addrUses memoises pure usesOfAddress results across the package.
+	addrUses map[ssa.Value]cellUses
+
+	// derefTypeKeys and structTypeKeys memoise derefStructTypeKey / structValueTypeKey.
+	derefTypeKeys  map[types.Type]typeKeyEntry
+	structTypeKeys map[types.Type]typeKeyEntry
+
+	// immSeen is a reusable scratch map for checkImmWrite/checkImmStore.
+	immSeen map[ssa.Value]bool
+
+	// ifaceContracts caches InterfaceFact for local and imported named interfaces.
+	ifaceContracts map[*types.TypeName]*InterfaceFact
+	// globalFacts caches imported GlobalFact for package-level function variables.
+	globalFacts map[*types.Var]*GlobalFact
+	// ifaceCallCache memoizes interfaceCallTargets per CallCommon.
+	ifaceCallCache map[*ssa.CallCommon]ifaceCallRes
 
 	// allFns are the functions of the package the pass checks (sourceFuncs); the access footprints
 	// of moves (footprint.go) read their lock summaries.
@@ -225,6 +273,55 @@ type importedSyncKey struct {
 	wantPtr bool
 }
 
+func (st *state) usesOfAddress(addr ssa.Value) cellUses {
+	if st == nil {
+		return usesOfAddress(addr)
+	}
+	if st.addrUses == nil {
+		st.addrUses = map[ssa.Value]cellUses{}
+	}
+	if u, ok := st.addrUses[addr]; ok {
+		return u
+	}
+	u := usesOfAddress(addr)
+	st.addrUses[addr] = u
+	return u
+}
+
+func (st *state) usesOfCell(alloc *ssa.Alloc) cellUses {
+	return st.usesOfAddress(alloc)
+}
+
+func (st *state) derefStructTypeKey(ptrType types.Type) (string, bool) {
+	if st == nil {
+		return derefStructTypeKey(ptrType)
+	}
+	if st.derefTypeKeys == nil {
+		st.derefTypeKeys = map[types.Type]typeKeyEntry{}
+	}
+	if e, ok := st.derefTypeKeys[ptrType]; ok {
+		return e.key, e.ok
+	}
+	key, ok := derefStructTypeKey(ptrType)
+	st.derefTypeKeys[ptrType] = typeKeyEntry{key: key, ok: ok}
+	return key, ok
+}
+
+func (st *state) structValueTypeKey(valType types.Type) (string, bool) {
+	if st == nil {
+		return structValueTypeKey(valType)
+	}
+	if st.structTypeKeys == nil {
+		st.structTypeKeys = map[types.Type]typeKeyEntry{}
+	}
+	if e, ok := st.structTypeKeys[valType]; ok {
+		return e.key, e.ok
+	}
+	key, ok := structValueTypeKey(valType)
+	st.structTypeKeys[valType] = typeKeyEntry{key: key, ok: ok}
+	return key, ok
+}
+
 // graphOf returns fn's alias graph. Call it only after computeSummaries: graphs built during the
 // summary fixpoint see provisional summaries.
 func (st *state) graphOf(fn *ssa.Function) *graph {
@@ -249,7 +346,7 @@ func run(pass *analysis.Pass) (any, error) {
 		ssa:  pass.ResultOf[buildssa.Analyzer].(*buildssa.SSA),
 		sums: map[*ssa.Function]*summary{},
 
-		sumReaders: map[*ssa.Function]map[*ssa.Function]bool{},
+		sumReaders: map[*ssa.Function]*readerList{},
 		stats:      &Stats{},
 		reports:    map[reportKey]bool{},
 
@@ -310,6 +407,7 @@ func run(pass *analysis.Pass) (any, error) {
 	st.autoSyncFinalized = true
 	st.autoSyncMemo = map[types.Type]bool{}
 	clear(st.graphs)
+	st.buildLocalInterfaceContracts()
 	st.computeLocalFieldSyncFacts(fns)
 	st.collectGlobalMutations(fns)
 	st.inferSharedReadSummaries(fns)
@@ -324,6 +422,7 @@ func run(pass *analysis.Pass) (any, error) {
 		st.checkSharedReadCalls(g)
 		st.checkAutoSyncInterfaceConversions(fn)
 		st.checkImmStores(fn)
+		st.checkInterfaceConformance(fn)
 	}
 	if pkgInit := st.ssa.Pkg.Func("init"); pkgInit != nil && len(pkgInit.Blocks) > 0 && !slices.Contains(fns, pkgInit) {
 		st.checkAutoSyncInterfaceConversions(pkgInit)
@@ -333,6 +432,7 @@ func run(pass *analysis.Pass) (any, error) {
 	st.checkSharedLoadWrites(fns)
 	st.checkGlobals()
 	st.checkGuarded(fns)
+	st.checkAtomicDiscipline(fns)
 	return st.stats, nil
 }
 
@@ -436,14 +536,23 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.Unknown = true
 			f.Leaks = make([]bool, len(fn.Params))
 			f.Writes = make([]bool, len(fn.Params))
+			f.Reads = make([]bool, len(fn.Params))
+			f.Releases = make([]bool, len(fn.Params))
 			for i := range f.Leaks {
 				f.Leaks[i] = true
 				f.Writes[i] = true
+				f.Reads[i] = true
+				f.Releases[i] = true
 			}
 		} else {
 			f.Leaks = append([]bool(nil), s.leakParam...)
 			f.Spawns = append([]bool(nil), s.spawnParam...)
+			f.Crosses = append([]bool(nil), s.crossesParam...)
 			f.Writes = append([]bool(nil), s.writeParam...)
+			f.Reads = append([]bool(nil), s.readParam...)
+			f.ReflectsStruct = append([]bool(nil), s.reflectParam...)
+			f.Releases = append([]bool(nil), s.releaseParam...)
+			f.ReleasesGlobal = s.releasesGlobal
 			f.Links = append([]Link(nil), s.links...)
 			f.Fresh = s.fresh
 			f.FreshResult = append([]bool(nil), s.freshResult...)
@@ -515,6 +624,239 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		}
 	}
 	st.exportAutoSyncFacts()
+	st.exportInterfaceFacts()
+	st.exportGlobalFacts()
+}
+
+func (st *state) buildLocalInterfaceContracts() {
+	st.ifaceContracts = map[*types.TypeName]*InterfaceFact{}
+	if st.pass == nil || st.pass.Pkg == nil || st.ssa == nil || st.ssa.Pkg == nil || st.ssa.Pkg.Prog == nil {
+		return
+	}
+	scope := st.pass.Pkg.Scope()
+	names := scope.Names()
+	sort.Strings(names)
+	var concreteTypes []types.Type
+	if st.contracts != nil {
+		for _, named := range st.contracts.localNamedTypes {
+			concreteTypes = append(concreteTypes, named, types.NewPointer(named))
+		}
+	}
+	for _, name := range names {
+		tn, ok := scope.Lookup(name).(*types.TypeName)
+		if !ok || tn.IsAlias() {
+			continue
+		}
+		iface, ok := tn.Type().Underlying().(*types.Interface)
+		if !ok || iface.NumMethods() == 0 {
+			continue
+		}
+		methods := make([]InterfaceMethodFact, 0, iface.NumMethods())
+		hasAny := false
+		for i := range iface.NumMethods() {
+			m := iface.Method(i)
+			sig, ok := m.Type().(*types.Signature)
+			if !ok {
+				continue
+			}
+			nParams := sig.Params().Len()
+			iso := make([]bool, nParams)
+			spawns := make([]bool, nParams)
+			var holds []string
+			addHold := func(mu string) {
+				if mu != "" && !slices.Contains(holds, mu) {
+					holds = append(holds, mu)
+				}
+			}
+			for p := range nParams {
+				if st.ix.IsIso(sig.Params().At(p)) {
+					iso[p] = true
+				}
+			}
+			for _, h := range st.ix.IfaceHolds[m.Origin()] {
+				addHold(h)
+			}
+			for _, ct := range concreteTypes {
+				if !types.Implements(ct, iface) {
+					continue
+				}
+				sel := st.ssa.Pkg.Prog.MethodSets.MethodSet(ct).Lookup(m.Pkg(), m.Name())
+				if sel == nil {
+					continue
+				}
+				mObj, ok := sel.Obj().(*types.Func)
+				if !ok {
+					continue
+				}
+				origObj := mObj.Origin()
+				if sp, _, ok := spawnerForObj(origObj); ok {
+					if idx := sp.arg - 1; idx >= 0 && idx < nParams {
+						spawns[idx] = true
+					}
+				}
+				if mFn := st.ssa.Pkg.Prog.FuncValue(origObj); mFn != nil {
+					sum := st.summary(mFn)
+					for p := range nParams {
+						if sum.isIso(p + 1) {
+							iso[p] = true
+						}
+						if sum.spawns(p + 1) {
+							spawns[p] = true
+						}
+					}
+					for _, mu := range st.holdsOf(mFn) {
+						addHold(mu.Name())
+					}
+				}
+			}
+			sort.Strings(holds)
+			methodHas := slices.Contains(iso, true) || slices.Contains(spawns, true) || len(holds) > 0
+			if methodHas {
+				hasAny = true
+				methods = append(methods, InterfaceMethodFact{
+					Name:   m.Name(),
+					Iso:    iso,
+					Spawns: spawns,
+					Holds:  holds,
+				})
+			}
+		}
+		if hasAny {
+			sort.Slice(methods, func(i, j int) bool { return methods[i].Name < methods[j].Name })
+			st.ifaceContracts[tn] = &InterfaceFact{Methods: methods}
+		}
+	}
+}
+
+func (st *state) exportInterfaceFacts() {
+	if st.pass == nil || st.pass.Pkg == nil {
+		return
+	}
+	scope := st.pass.Pkg.Scope()
+	names := scope.Names()
+	sort.Strings(names)
+	for _, name := range names {
+		tn, ok := scope.Lookup(name).(*types.TypeName)
+		if !ok || !tn.Exported() {
+			continue
+		}
+		if f, ok := st.ifaceContracts[tn]; ok && len(f.Methods) > 0 {
+			st.pass.ExportObjectFact(tn, f)
+		}
+	}
+}
+
+func (st *state) exportGlobalFacts() {
+	if st.pass == nil || st.pass.Pkg == nil || st.ssa == nil || st.ssa.Pkg == nil || st.contracts == nil {
+		return
+	}
+	scope := st.pass.Pkg.Scope()
+	names := scope.Names()
+	sort.Strings(names)
+	for _, name := range names {
+		v, ok := scope.Lookup(name).(*types.Var)
+		if !ok || !v.Exported() {
+			continue
+		}
+		sig, ok := v.Type().Underlying().(*types.Signature)
+		if !ok {
+			continue
+		}
+		g, ok := st.ssa.Pkg.Members[name].(*ssa.Global)
+		if !ok || st.mutatedGlobals[g] || st.contracts.globalAddrTaken[g] {
+			continue
+		}
+		vals := st.contracts.globalStores[g]
+		if len(vals) == 0 {
+			continue
+		}
+		var targets []*ssa.Function
+		complete := true
+		for _, sv := range vals {
+			q := st.ask()
+			leaves, inc := q.origins(parentOf(sv), sv)
+			if q.cut || inc || len(leaves) == 0 {
+				complete = false
+				break
+			}
+			for _, lf := range leaves {
+				var fn *ssa.Function
+				switch x := lf.v.(type) {
+				case *ssa.Function:
+					fn = x
+				case *ssa.MakeClosure:
+					fn, _ = x.Fn.(*ssa.Function)
+				}
+				if fn == nil {
+					complete = false
+					break
+				}
+				if !slices.Contains(targets, fn) {
+					targets = append(targets, fn)
+				}
+			}
+			if !complete {
+				break
+			}
+		}
+		if !complete || len(targets) == 0 {
+			continue
+		}
+		nParams := sig.Params().Len()
+		nRes := 0
+		if sig.Results() != nil {
+			nRes = sig.Results().Len()
+		}
+		gf := &GlobalFact{
+			InitOnly: true,
+			Summary: FuncFact{
+				Leaks:       make([]bool, nParams),
+				Iso:         make([]bool, nParams),
+				Spawns:      make([]bool, nParams),
+				Crosses:     make([]bool, nParams),
+				Writes:      make([]bool, nParams),
+				Fresh:       true,
+				FreshResult: make([]bool, nRes),
+			},
+		}
+		for k := range gf.Summary.FreshResult {
+			gf.Summary.FreshResult[k] = true
+		}
+		for _, fn := range targets {
+			if obj, ok := fn.Object().(*types.Func); ok {
+				if _, fullName, isSp := spawnerForObj(obj); isSp && !slices.Contains(gf.SpawnerNames, fullName) {
+					gf.SpawnerNames = append(gf.SpawnerNames, fullName)
+				}
+			}
+			sum := st.summary(fn)
+			if sum.pessimistic {
+				gf.Summary.Unknown = true
+				gf.Summary.Fresh = false
+				for i := range nParams {
+					gf.Summary.Leaks[i] = true
+					gf.Summary.Writes[i] = true
+				}
+				for k := range nRes {
+					gf.Summary.FreshResult[k] = false
+				}
+				continue
+			}
+			for i := range nParams {
+				gf.Summary.Leaks[i] = gf.Summary.Leaks[i] || sum.leaks(i)
+				gf.Summary.Iso[i] = gf.Summary.Iso[i] || sum.isIso(i)
+				gf.Summary.Spawns[i] = gf.Summary.Spawns[i] || sum.spawns(i)
+				gf.Summary.Crosses[i] = gf.Summary.Crosses[i] || sum.crosses(i)
+				gf.Summary.Writes[i] = gf.Summary.Writes[i] || sum.writes(i)
+			}
+			gf.Summary.Fresh = gf.Summary.Fresh && sum.fresh
+			for k := range nRes {
+				gf.Summary.FreshResult[k] = gf.Summary.FreshResult[k] && sum.isFreshResult(k)
+			}
+			gf.Summary.Links = mergeLinks(gf.Summary.Links, sum.links)
+		}
+		sort.Strings(gf.SpawnerNames)
+		st.pass.ExportObjectFact(v, gf)
+	}
 }
 
 func (st *state) report(pos token.Pos, cat, msg string) {
@@ -560,11 +902,10 @@ func (st *state) reportRelated(pos token.Pos, cat, msg string, related []analysi
 	if st.transferAt.IsValid() && pos != st.transferAt && related == nil {
 		related = []analysis.RelatedInformation{{Pos: st.transferAt, Message: TransferRelated}}
 	}
-	// A finding muted by the transfer's scope is recorded against that scope (checkTransfers);
-	// otherwise the scope around the finding's own position mutes it.
-	if st.muted || st.ix.Mute(pos) {
-		if st.muted {
-			st.mutedFindings++
+	// Only a hatch covering the finding's own position with a matching rule mutes it.
+	if st.ix.Mute(pos, cat) {
+		if st.transferAt.IsValid() {
+			st.transferMuted = true
 		}
 		sk := reportKey{pos, cat, ""}
 		if !located {

@@ -8,6 +8,8 @@ import (
 	"strconv"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // autoHoldInfo records an unexported, closed-call-site method proven to be entered with one of
@@ -248,7 +250,7 @@ func (st *state) inferAutoHolds(gs *guardState, fns, scanFns []*ssa.Function) {
 	ci := st.contracts
 	invokedNames := map[string]bool{}
 	for _, fn := range scanFns {
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			if c, ok := ins.(ssa.CallInstruction); ok && c.Common().IsInvoke() && c.Common().Method != nil {
 				invokedNames[c.Common().Method.Name()] = true
 			}
@@ -1034,7 +1036,7 @@ func (st *state) inferAutoGuardedFields(gs *guardState, scanFns []*ssa.Function)
 		if len(fn.Blocks) == 0 {
 			continue
 		}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			switch x := ins.(type) {
 			case *ssa.UnOp:
 				if x.Op == token.MUL {
@@ -1070,7 +1072,7 @@ func (st *state) inferAutoGuardedFields(gs *guardState, scanFns []*ssa.Function)
 		if len(fn.Blocks) == 0 {
 			continue
 		}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			fa, ok := ins.(*ssa.FieldAddr)
 			if !ok {
 				return
@@ -1239,7 +1241,7 @@ func (st *state) inferAutoGuardedGlobals(gs *guardState, scanFns []*ssa.Function
 			continue
 		}
 		seenInFn := map[*ssa.Global]bool{}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			var opBuf [8]*ssa.Value
 			for _, op := range ins.Operands(opBuf[:0]) {
 				if op == nil {
@@ -1357,7 +1359,7 @@ func (st *state) verifyGlobalUsesInFn(
 	usedCancelEscape *bool,
 ) bool {
 	valid := true
-	forEachInstr(fn, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		if !valid {
 			return
 		}
@@ -2217,7 +2219,7 @@ func (st *state) inferAutoSyncTypes(fns []*ssa.Function) {
 		if len(fn.Blocks) == 0 {
 			continue
 		}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			switch x := ins.(type) {
 			case *ssa.UnOp:
 				if x.Op == token.MUL {
@@ -2249,6 +2251,35 @@ func (st *state) inferAutoSyncTypes(fns []*ssa.Function) {
 				if named != nil && named.Origin().Obj().Pkg() == st.pass.Pkg && x.Field < s.NumFields() {
 					f := s.Field(x.Field).Origin()
 					faByField[f] = append(faByField[f], faSite{fn: fn, fa: x})
+				}
+			case ssa.CallInstruction:
+				cc := x.Common()
+				if cc.IsInvoke() {
+					return
+				}
+				callee := cc.StaticCallee()
+				if callee == nil || callee.Pkg == nil || callee.Pkg.Pkg == nil || callee.Pkg.Pkg == st.pass.Pkg {
+					return
+				}
+				switch callee.Pkg.Pkg.Path() {
+				case "fmt", "log", "log/slog", "testing":
+					return
+				}
+				sum := st.summary(callee)
+				for i, arg := range cc.Args {
+					if !sum.writes(i) {
+						continue
+					}
+					u := unwrapTransferVal(arg)
+					if u == nil || u == arg {
+						continue
+					}
+					if named, _ := derefNamedStruct(u.Type()); named != nil && named.Origin().Obj() != nil &&
+						named.Origin().Obj().Pkg() == st.pass.Pkg &&
+						hasExportedOrPromotedField(named, map[types.Type]bool{}) &&
+						!st.autoPrePub(fn, ins, u) {
+						overwrittenTypes[named.Origin().Obj()] = true
+					}
 				}
 			}
 		})
@@ -3484,7 +3515,7 @@ func (st *state) nonShareableInterfaceTypesInSlot(selfField *types.Var, selfGlob
 		if failed || len(fn.Blocks) == 0 {
 			continue
 		}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			if failed {
 				return
 			}
@@ -3579,7 +3610,7 @@ func (st *state) computeLocalFieldSyncFacts(fns []*ssa.Function) {
 		if len(fn.Blocks) == 0 {
 			continue
 		}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			switch x := ins.(type) {
 			case *ssa.UnOp:
 				if x.Op == token.MUL {
@@ -3836,7 +3867,7 @@ func (st *state) inferAutoSyncInterfaces(scanFns []*ssa.Function) {
 		if len(fn.Blocks) == 0 {
 			continue
 		}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			switch x := ins.(type) {
 			case *ssa.MakeInterface:
 				tn := targetTypeName(x.Type())

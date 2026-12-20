@@ -100,7 +100,7 @@ func (d desig) key() string {
 	return b.String()
 }
 
-type access struct {
+type fpAccess struct {
 	root   ssa.Value
 	path   []step
 	write  bool
@@ -146,7 +146,7 @@ type fpWalker struct {
 	spawnSite   ssa.Instruction
 	joins       map[ssa.Instruction]bool
 	loopHdrs    map[int64]*ssa.BasicBlock
-	acc         []access
+	acc         []fpAccess
 	// covered holds the values of the outermost frame the walk followed.
 	covered map[ssa.Value]bool
 	seen    map[fpSeenKey]bool
@@ -249,7 +249,7 @@ func (w *fpWalker) record(f *fpFrame, at ssa.Instruction, d desig, write, atomic
 	if !w.isLive(at) {
 		return
 	}
-	a := access{root: d.root, path: d.path, write: write, atomic: atomic}
+	a := fpAccess{root: d.root, path: d.path, write: write, atomic: atomic}
 	_, deferred := at.(*ssa.Defer)
 	if f.parent == nil {
 		a.site, a.exit = at, deferred
@@ -619,7 +619,7 @@ func (w *fpWalker) use(f *fpFrame, v ssa.Value, d desig, r ssa.Instruction) {
 	case *ssa.Return:
 		if w.allowReturn && f.parent == nil {
 			if w.isLive(r) {
-				w.acc = append(w.acc, access{
+				w.acc = append(w.acc, fpAccess{
 					root:  d.root,
 					path:  d.with(step{k: stAll}).path,
 					write: true,
@@ -1900,11 +1900,18 @@ func excluded(a, b lockset) bool {
 	return false
 }
 
-func conflicts(a, b access) bool {
+func indexIn(ins ssa.Instruction) int {
+	if ins == nil || ins.Block() == nil {
+		return -1
+	}
+	return slices.Index(ins.Block().Instrs, ins)
+}
+
+func conflicts(a, b fpAccess) bool {
 	return conflictsWithLoop(a, b, nil)
 }
 
-func conflictsWithLoop(a, b access, loopDisjoint func(int64) bool) bool {
+func conflictsWithLoop(a, b fpAccess, loopDisjoint func(int64) bool) bool {
 	if a.root != b.root || (!a.write && !b.write) || (a.atomic && b.atomic) {
 		return false
 	}
@@ -2194,7 +2201,7 @@ func (st *state) refineMove(g *graph, t transfer, joins map[ssa.Instruction]bool
 // (afterByRoot, keyed by each access's root; an access at exit always counts) conflicts with an
 // access of the goroutine. A loop-index place is disjoint from the goroutine's only when the
 // access cannot reach the spawn again without passing the loop header or a join.
-func (st *state) aliasAccessesBenign(g *graph, t transfer, senderAcc, childAcc []access, afterByRoot map[ssa.Value]map[ssa.Instruction]bool, selfConcurrent bool, loopEnclosed bool, childSignaled bool, loopHdrs map[int64]*ssa.BasicBlock, joins map[ssa.Instruction]bool) bool {
+func (st *state) aliasAccessesBenign(g *graph, t transfer, senderAcc, childAcc []fpAccess, afterByRoot map[ssa.Value]map[ssa.Instruction]bool, selfConcurrent bool, loopEnclosed bool, childSignaled bool, loopHdrs map[int64]*ssa.BasicBlock, joins map[ssa.Instruction]bool) bool {
 	for _, a := range senderAcc {
 		if !a.exit && !afterByRoot[a.root][a.site] {
 			continue

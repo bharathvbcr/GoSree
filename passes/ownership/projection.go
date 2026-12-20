@@ -478,8 +478,8 @@ func (st *state) paramQualifiesSharedReadDirectional(g *graph, fn *ssa.Function,
 				continue
 			}
 		}
-		reachMask := reachableBlocksForTransfer(tr)
-		after := reachableAfterTransferWithMask(g, tr, reachMask)
+		reach := reachForTransfer(g, tr)
+		after := reach.after
 		if sp, ok := spawnOf(tr.instr); ok && sp.repeated && tr.v == sp.fn {
 			if !st.noSlicePostSiteOrConcurrentWrites(g, slice, tr.instr, after) {
 				return false
@@ -496,7 +496,7 @@ func (st *state) paramQualifiesSharedReadDirectional(g *graph, fn *ssa.Function,
 			sawSharedSink = true
 			continue
 		}
-		if st.isVerifiedScopedForkJoin(g, tr, after, reachMask) {
+		if st.isVerifiedScopedForkJoin(g, tr, after, reach) {
 			continue
 		}
 		return false
@@ -588,8 +588,8 @@ func (st *state) paramQualifiesSharedRead(g *graph, fn *ssa.Function, pIdx int, 
 		if tn == nil || !pointsToIntersects(g, tn, pPts) {
 			continue
 		}
-		reachMask := reachableBlocksForTransfer(tr)
-		after := reachableAfterTransferWithMask(g, tr, reachMask)
+		reach := reachForTransfer(g, tr)
+		after := reach.after
 		if sp, ok := spawnOf(tr.instr); ok && sp.repeated && tr.v == sp.fn {
 			if !st.noPostSiteOrConcurrentWrites(g, pReg, pPts, tr.instr, after) {
 				return false
@@ -606,7 +606,7 @@ func (st *state) paramQualifiesSharedRead(g *graph, fn *ssa.Function, pIdx int, 
 			sawSharedSink = true
 			continue
 		}
-		if st.isVerifiedScopedForkJoin(g, tr, after, reachMask) {
+		if st.isVerifiedScopedForkJoin(g, tr, after, reach) {
 			continue
 		}
 		return false
@@ -1621,8 +1621,8 @@ func (st *state) samePkgCalleeSafeForSharedSlice(callee *ssa.Function, paramIdx 
 		if tn == nil || !pointsToIntersects(cg, tn, pPts) {
 			continue
 		}
-		rm := reachableBlocksForTransfer(tr)
-		af := reachableAfterTransferWithMask(cg, tr, rm)
+		trReach := reachForTransfer(cg, tr)
+		af := trReach.after
 		if sp, isSp := spawnOf(tr.instr); isSp && sp.repeated && tr.v == sp.fn {
 			if !st.noPostSiteOrConcurrentWrites(cg, pReg, pPts, tr.instr, af) {
 				return false
@@ -1632,7 +1632,7 @@ func (st *state) samePkgCalleeSafeForSharedSlice(callee *ssa.Function, paramIdx 
 		if st.isSpawnTransfer(tr) && st.isProjectedSyncTransfer(cg, tr, af) {
 			continue
 		}
-		if st.isVerifiedScopedForkJoin(cg, tr, af, rm) {
+		if st.isVerifiedScopedForkJoin(cg, tr, af, trReach) {
 			continue
 		}
 		return false
