@@ -9,6 +9,8 @@ import (
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // checkGlobals reports SAFE006 at the declaration of every package variable of this package that is
@@ -28,7 +30,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		if initOnly[fn] {
 			continue
 		}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			if w, ok := writeOf(ins); ok {
 				addr := w.addr
 				g, ok := st.globalRoot(addr)
@@ -115,7 +117,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		}
 		for _, fn := range scanFns {
 			exportedFn := fn.Parent() == nil && token.IsExported(fn.Name())
-			forEachInstr(fn, func(ins ssa.Instruction) {
+			ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 				switch x := ins.(type) {
 				case *ssa.Return:
 					if !exportedFn {
@@ -551,7 +553,7 @@ func (st *state) initFuncs(fns []*ssa.Function) map[*ssa.Function]bool {
 	taken := map[*ssa.Function]bool{}
 	var opBuf [8]*ssa.Value
 	for _, fn := range scanFns {
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			var static *ssa.Function
 			switch c := ins.(type) {
 			case *ssa.Call, *ssa.Defer:
@@ -637,14 +639,6 @@ func isInit(fn *ssa.Function) bool {
 	return false
 }
 
-func forEachInstr(fn *ssa.Function, f func(ssa.Instruction)) {
-	for _, b := range fn.Blocks {
-		for _, ins := range b.Instrs {
-			f(ins)
-		}
-	}
-}
-
 func (st *state) globalMutArg(v ssa.Value) (*ssa.Global, bool) {
 	if v == nil || st.cls.Shareable(v.Type()) {
 		return nil, false
@@ -668,9 +662,8 @@ func (st *state) globalMutArg(v ssa.Value) (*ssa.Global, bool) {
 // is reported (GlobalCut) where v is computed: with the budget of 64 values this had, it stopped
 // thousands of times on one service and each time read as "not a package variable".
 func (st *state) globalRoot(v ssa.Value) (*ssa.Global, bool) {
-	w := globalWalk{seen: map[ssa.Value]bool{}}
-	g, ok := w.root(v)
-	if !ok && w.cut {
+	g, ok, cut := ssautil.GlobalRoot(v, globalWalkBudget)
+	if !ok && cut {
 		pos := v.Pos()
 		if ins, isIns := v.(ssa.Instruction); isIns {
 			pos = posOf(ins, ins)
@@ -684,143 +677,10 @@ func (st *state) globalRoot(v ssa.Value) (*ssa.Global, bool) {
 
 // globalWalkBudget is the number of values one walk back to a package variable may visit. It is a
 // variable so a test can lower it.
-var globalWalkBudget = 4096
-
-// globalWalk is one walk back to a package variable: the values visited, and whether the walk ran
-// out of budget before it was done.
-type globalWalk struct {
-	seen map[ssa.Value]bool
-	cut  bool
-}
-
-func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
-	seen := w.seen
-	for {
-		if v == nil || seen[v] {
-			return nil, false
-		}
-		if len(seen) >= globalWalkBudget {
-			w.cut = true
-			return nil, false
-		}
-		seen[v] = true
-		switch x := v.(type) {
-		case *ssa.Global:
-			return x, true
-		case *ssa.FieldAddr:
-			v = x.X
-		case *ssa.IndexAddr:
-			v = x.X
-		case *ssa.Field:
-			v = x.X
-		case *ssa.Index:
-			v = x.X
-		case *ssa.Slice:
-			v = x.X
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.Convert:
-			v = x.X
-		case *ssa.MakeInterface:
-			v = x.X
-		case *ssa.ChangeInterface:
-			v = x.X
-		case *ssa.TypeAssert:
-			v = x.X
-		case *ssa.Phi:
-			for _, e := range x.Edges {
-				if g, ok := w.root(e); ok {
-					return g, true
-				}
-			}
-			return nil, false
-		case *ssa.UnOp:
-			if x.Op != token.MUL {
-				return nil, false
-			}
-			var alloc *ssa.Alloc
-			if a, ok := x.X.(*ssa.Alloc); ok {
-				alloc = a
-			} else if fa, ok := x.X.(*ssa.FieldAddr); ok {
-				alloc, _ = fa.X.(*ssa.Alloc)
-			}
-			if alloc != nil && alloc.Referrers() != nil {
-				for _, ref := range *alloc.Referrers() {
-					if st, ok := ref.(*ssa.Store); ok && st.Addr == alloc {
-						if g, ok := w.root(st.Val); ok {
-							return g, true
-						}
-					}
-					if fa, ok := ref.(*ssa.FieldAddr); ok && fa.Referrers() != nil {
-						for _, r2 := range *fa.Referrers() {
-							if st, ok := r2.(*ssa.Store); ok && st.Addr == fa {
-								if g, ok := w.root(st.Val); ok {
-									return g, true
-								}
-							}
-						}
-					}
-					if ia, ok := ref.(*ssa.IndexAddr); ok && ia.Referrers() != nil {
-						for _, r2 := range *ia.Referrers() {
-							if st, ok := r2.(*ssa.Store); ok && st.Addr == ia {
-								if g, ok := w.root(st.Val); ok {
-									return g, true
-								}
-							}
-						}
-					}
-				}
-			}
-			v = x.X
-		case *ssa.Call:
-			callee := x.Call.StaticCallee()
-			if callee == nil || len(callee.Blocks) == 0 {
-				return nil, false
-			}
-			for _, b := range callee.Blocks {
-				for _, ins := range b.Instrs {
-					if ret, ok := ins.(*ssa.Return); ok && len(ret.Results) == 1 {
-						if g, ok := w.root(ret.Results[0]); ok {
-							return g, true
-						}
-						if pi := paramRootIndex(ret.Results[0], callee); pi >= 0 && pi < len(x.Call.Args) {
-							if g, ok := w.root(x.Call.Args[pi]); ok {
-								return g, true
-							}
-						}
-					}
-				}
-			}
-			return nil, false
-		default:
-			return nil, false
-		}
-	}
-}
+var globalWalkBudget = ssautil.DefaultGlobalWalkBudget
 
 // paramRootIndex is the index of the parameter of callee that v is, or is memory reached from, or
-// -1. Each step goes to an operand, defined strictly earlier, so the walk runs to the end; it used
-// to give up after 16 steps.
+// -1.
 func paramRootIndex(v ssa.Value, callee *ssa.Function) int {
-	for {
-		for i, p := range callee.Params {
-			if v == p {
-				return i
-			}
-		}
-		switch x := v.(type) {
-		case *ssa.FieldAddr:
-			v = x.X
-		case *ssa.IndexAddr:
-			v = x.X
-		case *ssa.Slice:
-			v = x.X
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.Convert:
-			v = x.X
-		default:
-			return -1
-		}
-	}
+	return ssautil.ParamRootIndex(v, callee)
 }

@@ -545,12 +545,23 @@ func (st *state) summaryRead(fn *ssa.Function) *summary {
 		return nil
 	}
 	if st.sumFor != nil && st.sumFor != fn {
-		readers := st.sumReaders[fn]
-		if readers == nil {
-			readers = map[*ssa.Function]bool{}
-			st.sumReaders[fn] = readers
+		if idx, hasIdx := st.sumFnIdx[st.sumFor]; hasIdx {
+			if st.sumReaders == nil {
+				st.sumReaders = map[*ssa.Function]*readerList{}
+			}
+			rl := st.sumReaders[fn]
+			if rl == nil {
+				rl = &readerList{seen: map[*ssa.Function]bool{}, sorted: true}
+				st.sumReaders[fn] = rl
+			}
+			if !rl.seen[st.sumFor] {
+				rl.seen[st.sumFor] = true
+				if len(rl.entries) > 0 && rl.entries[len(rl.entries)-1].idx > idx {
+					rl.sorted = false
+				}
+				rl.entries = append(rl.entries, readerEntry{idx: idx, fn: st.sumFor})
+			}
 		}
-		readers[st.sumFor] = true
 	}
 	return s
 }
@@ -809,8 +820,10 @@ func andInto(prev, next []bool) []bool {
 // function that read the summary while its own was worked out (summaryRead).
 func (st *state) computeSummaries(fns []*ssa.Function) {
 	inPkg := make(map[*ssa.Function]bool, len(fns))
-	for _, fn := range fns {
+	st.sumFnIdx = make(map[*ssa.Function]int, len(fns))
+	for i, fn := range fns {
 		inPkg[fn] = true
+		st.sumFnIdx[fn] = i
 		if len(fn.Blocks) == 0 {
 			st.sums[fn] = pessimistic
 		} else {
@@ -901,9 +914,15 @@ func (st *state) computeSummaries(fns []*ssa.Function) {
 				}
 				// In the order they come in fns: the order of a map differs from run to run, and
 				// so would the order the summaries are worked out in.
-				for _, reader := range fns {
-					if st.sumReaders[fn][reader] {
-						again(reader)
+				if rl := st.sumReaders[fn]; rl != nil {
+					if !rl.sorted {
+						slices.SortFunc(rl.entries, func(a, b readerEntry) int {
+							return a.idx - b.idx
+						})
+						rl.sorted = true
+					}
+					for _, e := range rl.entries {
+						again(e.fn)
 					}
 				}
 			} else {
