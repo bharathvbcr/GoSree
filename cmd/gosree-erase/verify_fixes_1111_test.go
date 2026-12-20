@@ -231,44 +231,72 @@ func TestVerifyDirectoriesCancelled(t *testing.T) {
 	}
 }
 
-func TestNormalizeBranchTargetPC(t *testing.T) {
+func TestAnyTextHeaderReGenerics(t *testing.T) {
 	cases := []struct {
-		name   string
-		fields []string
-		fnBase uint64
-		want   string
+		line string
+		want string
 	}{
 		{
-			name:   "x86_jbe_shifted_archive_offset",
-			fields: []string{"JBE", "0x3c9d"},
-			fnBase: 0x3c40,
-			want:   "JBE 0x5d",
+			line: "TEXT main.main(SB) example.com/probe/main.go",
+			want: "main.main",
 		},
 		{
-			name:   "x86_call_with_relocation",
-			fields: []string{"CALL", "0x3c59", "[1:5]R_CALL:runtime.convT64<1>"},
-			fnBase: 0x3c40,
-			want:   "CALL 0x19 [1:5]R_CALL:runtime.convT64<1>",
+			line: "TEXT sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap(SB) /usr/local/go/src/sync/atomic/type.go",
+			want: "sync/atomic.(*Pointer[go.shape.struct { ID int }]).CompareAndSwap",
 		},
 		{
-			name:   "arm64_cbz_target",
-			fields: []string{"CBZ", "R0,", "0x1234"},
-			fnBase: 0x1200,
-			want:   "CBZ R0, 0x34",
-		},
-		{
-			name:   "non_branch_immediate_and_displacement_unchanged",
-			fields: []string{"MOVQ", "$0x3c9d,", "0x3c50(SP)"},
-			fnBase: 0x3c40,
-			want:   "MOVQ $0x3c9d, 0x3c50(SP)",
+			line: "TEXT example.com/equivprobe.(*Box[map[string]interface {}]).Get(SB)",
+			want: "example.com/equivprobe.(*Box[map[string]interface {}]).Get",
 		},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := strings.Join(normalizeBranchTargetPC(tc.fields, tc.fnBase), " ")
-			if got != tc.want {
-				t.Errorf("normalizeBranchTargetPC(%v, 0x%x) = %q, want %q", tc.fields, tc.fnBase, got, tc.want)
-			}
-		})
+		m := anyTextHeaderRe.FindStringSubmatch(tc.line)
+		if m == nil {
+			t.Fatalf("anyTextHeaderRe did not match %q", tc.line)
+		}
+		if m[1] != tc.want {
+			t.Errorf("anyTextHeaderRe(%q) = %q, want %q", tc.line, m[1], tc.want)
+		}
+	}
+}
+
+// A TEXT header the parser fails to recognise leaves the previous function
+// current, so the unrecognised function's instructions are billed to it and
+// its own symbol never reaches the forbidden-symbol check. Pointer-receiver
+// methods and generic instantiations are the headers that used to be missed.
+func TestParseObjdumpOutputMethodAndGenericHeaders(t *testing.T) {
+	dump := strings.Join([]string{
+		"TEXT main.plain(SB) /tmp/main.go",
+		"  main.go:3\t\t0x10\t\tb807000000\t\tMOVL $0x7, AX\t",
+		"TEXT main.(*T).Inc(SB) /tmp/main.go",
+		"  main.go:5\t\t0x20\t\t48ffc0\t\tINCQ AX\t",
+		"TEXT main.(*Box[go.shape.struct { ID int }]).Get(SB) /tmp/main.go",
+		"  main.go:7\t\t0x30\t\t488b00\t\tMOVQ 0(AX), AX\t",
+	}, "\n")
+	parsed, err := parseObjdumpOutput(dump, "main.", false, false)
+	if err != nil {
+		t.Fatalf("parseObjdumpOutput failed: %v", err)
+	}
+	want := map[string]string{
+		"plain":                                  "b807000000",
+		"(*T).Inc":                               "48ffc0",
+		"(*Box[go.shape.struct { ID int }]).Get": "488b00",
+	}
+	if len(parsed) != len(want) {
+		t.Fatalf("parsed %d functions, want %d: %v", len(parsed), len(want), parsed)
+	}
+	for fn, opcode := range want {
+		insns := parsed[fn]
+		if len(insns) != 1 || insns[0].opcode != opcode {
+			t.Errorf("function %s: got %v, want exactly one instruction with opcode %s", fn, insns, opcode)
+		}
+	}
+
+	forbidden := "TEXT main.plain(SB) /tmp/main.go\n" +
+		"  main.go:3\t0x10\tc3\tRET\t\n" +
+		"TEXT github.com/bharathvbcr/gosree/cap.(*Token).Move(SB) /tmp/cap.go\n" +
+		"  cap.go:1\t0x20\tc3\tRET\t\n"
+	if _, err := parseObjdumpOutput(forbidden, "main.", true, true); err == nil {
+		t.Fatal("expected parseObjdumpOutput to reject a forbidden pointer-receiver cap method")
 	}
 }
