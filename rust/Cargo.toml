@@ -10,3 +10,10 @@ panic = "unwind"
 # zero FFI runtime gain above the IQR noise floor. See docs/benchmarks/README.md.
 [profile.release]
 panic = "unwind"
+overflow-checks = true
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"

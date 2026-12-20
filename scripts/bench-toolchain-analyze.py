@@ -20,12 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-BENCH_RE = re.compile(
-    r"^(Benchmark\S+)\s+(\d+)\s+([0-9.eE+-]+)\s+ns/op"
-    r"(?:\s+([0-9.eE+-]+)\s+MB/s)?"
-    r"(?:\s+([0-9.eE+-]+)\s+B/op)?"
-    r"(?:\s+([0-9.eE+-]+)\s+allocs/op)?"
-)
+BENCH_LINE_RE = re.compile(r"^(Benchmark\S+)\s+(\d+)\s+(.+)$")
+METRIC_PAIR_RE = re.compile(r"([0-9.eE+-]+)\s+(\S+)")
 GOMAXPROCS_SUFFIX_RE = re.compile(r"-\d+$")
 
 
@@ -210,20 +206,19 @@ def parse_bench_lines(lines: Iterable[str]) -> Dict[str, List[Sample]]:
     parsed: Dict[str, List[Sample]] = defaultdict(list)
     for raw in lines:
         line = raw.strip()
-        m = BENCH_RE.match(line)
+        m = BENCH_LINE_RE.match(line)
         if not m:
             continue
         bench_name = strip_gomaxprocs(m.group(1))
-        ns_val = float(m.group(3))
-        mb_val = float(m.group(4)) if m.group(4) is not None else None
-        b_val = float(m.group(5)) if m.group(5) is not None else None
-        a_val = float(m.group(6)) if m.group(6) is not None else None
+        metrics = {unit: float(val) for val, unit in METRIC_PAIR_RE.findall(m.group(3))}
+        if "ns/op" not in metrics:
+            continue
         parsed[bench_name].append(
             Sample(
-                ns_per_op=ns_val,
-                mb_per_sec=mb_val,
-                bytes_per_op=b_val,
-                allocs_per_op=a_val,
+                ns_per_op=metrics["ns/op"],
+                mb_per_sec=metrics.get("MB/s"),
+                bytes_per_op=metrics.get("B/op"),
+                allocs_per_op=metrics.get("allocs/op"),
             )
         )
     return parsed

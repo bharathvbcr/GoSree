@@ -13,6 +13,9 @@ The sweep covers both sides of `maxInlineFrame = 4096` bytes (`internal/gusseter
 | `TinyPkg_1Func` | `(1, 4)` | 271 B | Inline (`h.Call`, `<= 4096 B`) |
 | `SmallPkg_5Funcs` | `(5, 8)` | 2,045 B (~2.0 KB) | Inline (`h.Call`, `<= 4096 B`) |
 | `InlinePkg_12Funcs` | `(12, 10)` | 3,701 B (~3.7 KB) | Inline (`h.Call`, `<= 4096 B`) |
+| `SmallPkg_4Funcs` | `(4, 12)` | 2,461 B (~2.5 KB) | Inline (`h.Call`, `<= 4096 B`) |
+| `SmallPkg_8Funcs` | `(8, 12)` | 3,868 B (~3.9 KB) | Inline (`h.Call`, `<= 4096 B`) |
+| `SmallPkg_10Funcs` | `(10, 12)` | 4,812 B (~4.8 KB) | Buffer (`h.CallBuffer`, `> 4096 B`) |
 | `Crossover8K_18Funcs` | `(18, 12)` | 8,460 B (~8.5 KB) | Buffer (`h.CallBuffer`, `> 4096 B`) |
 | `Crossover16K_28Funcs` | `(28, 16)` | 16,207 B (~16.2 KB) | Buffer (`h.CallBuffer`, `> 4096 B`) |
 | `MediumPkg_50Funcs` | `(50, 16)` | 28,904 B (~28.9 KB) | Buffer (`h.CallBuffer`, `> 4096 B`) |
