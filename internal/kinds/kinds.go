@@ -48,7 +48,6 @@ var overrides = []Override{
 	{"log/slog.Handler", false, "documented: a Handler may be called concurrently from multiple goroutines"},
 	{"log/slog.TextHandler", true, "documented: a Handler may be called concurrently from multiple goroutines"},
 	{"log/slog.JSONHandler", true, "documented: a Handler may be called concurrently from multiple goroutines"},
-	{"net.Listener", false, "documented: multiple goroutines may invoke methods on a Listener simultaneously"},
 }
 
 // Overrides returns the override table, sorted by name.
