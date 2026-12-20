@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/bharathvbcr/gosree/internal/ssautil"
+
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
 )
@@ -163,7 +165,7 @@ func (st *state) atomicCallOp(fn *ssa.Function, cc *ssa.CallCommon) (atomicOpKin
 func buildFreeOrigins(fns []*ssa.Function) map[*ssa.FreeVar]ssa.Value {
 	origins := map[*ssa.FreeVar]ssa.Value{}
 	for _, fn := range fns {
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			mc, ok := ins.(*ssa.MakeClosure)
 			if !ok {
 				return
@@ -302,7 +304,7 @@ func (st *state) checkAtomicDiscipline(fns []*ssa.Function) {
 		if len(fn.Blocks) == 0 || initOnly[fn] {
 			continue
 		}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			ci, ok := ins.(ssa.CallInstruction)
 			if !ok {
 				return
@@ -382,7 +384,7 @@ func (st *state) checkAtomicDiscipline(fns []*ssa.Function) {
 		if len(fn.Blocks) == 0 || initOnly[fn] {
 			continue
 		}
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			// Plain writes (Store, MapUpdate, delete/clear/copy/append).
 			if w, ok := writeOf(ins); ok {
 				if loc, ok := resolveAtomicLoc(w.addr, freeOrigins); ok {

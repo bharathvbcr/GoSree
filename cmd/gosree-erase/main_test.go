@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -418,4 +420,148 @@ func Process(item cap.Iso[Config], count cap.Mut[int]) *Config {
 			t.Errorf("erased output still contains %q:\n%s", forbidden, out)
 		}
 	}
+}
+
+func TestProcessStreamStdinCap(t *testing.T) {
+	orig := maxStdinBytes
+	t.Cleanup(func() { maxStdinBytes = orig })
+	maxStdinBytes = 64
+
+	t.Run("within cap succeeds", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		in := "package p\nfunc F() {}\n"
+		code := run([]string{"-"}, strings.NewReader(in), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, stderr = %q; want 0", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "func F()") {
+			t.Errorf("unexpected stdout: %q", stdout.String())
+		}
+	})
+
+	t.Run("over cap fails", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		in := "package p\n// " + strings.Repeat("a", 80) + "\n"
+		code := run([]string{"-"}, strings.NewReader(in), &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, stderr = %q; want 1", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "limit") {
+			t.Errorf("stderr = %q, want limit error", stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("stdout = %q, want empty", stdout.String())
+		}
+	})
+}
+
+func TestEmitOutPathAtomicAndDeviceFallback(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "in.go")
+	validSrc := "package p\n\n//gosree:iso x\nfunc F(x *int) int { return *x }\n"
+	if err := os.WriteFile(srcPath, []byte(validSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("atomic write leaves no temp files", func(t *testing.T) {
+		outDir := t.TempDir()
+		outPath := filepath.Join(outDir, "out.go")
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"-o", outPath, srcPath}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, stderr = %q; want 0", code, stderr.String())
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(got), "//gosree:") {
+			t.Errorf("output still contains directive:\n%s", got)
+		}
+		entries, err := os.ReadDir(outDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "out.go" {
+			t.Errorf("unexpected files in %s: %v", outDir, entries)
+		}
+	})
+
+	t.Run("preserves existing output on failure", func(t *testing.T) {
+		outPath := filepath.Join(dir, "existing.go")
+		const origContent = "// existing output\n"
+		if err := os.WriteFile(outPath, []byte(origContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		badSrc := filepath.Join(dir, "bad.go")
+		if err := os.WriteFile(badSrc, []byte("package p\nfunc (\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"-o", outPath, badSrc}, strings.NewReader(""), &stdout, &stderr); code != 1 {
+			t.Fatalf("bad source exit code = %d, want 1", code)
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != origContent {
+			t.Errorf("existing output modified on erase failure: got %q, want %q", got, origContent)
+		}
+
+		origCap := maxStdinBytes
+		t.Cleanup(func() { maxStdinBytes = origCap })
+		maxStdinBytes = 32
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"-o", outPath, "-"}, strings.NewReader("package p\n// "+strings.Repeat("z", 64)+"\n"), &stdout, &stderr); code != 1 {
+			t.Fatalf("oversized stdin exit code = %d, want 1", code)
+		}
+		got, err = os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != origContent {
+			t.Errorf("existing output modified on oversized stdin: got %q, want %q", got, origContent)
+		}
+	})
+
+	t.Run("rename failure cleans up temp file", func(t *testing.T) {
+		parent := t.TempDir()
+		targetDir := filepath.Join(parent, "dir-target")
+		if err := os.MkdirAll(targetDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"-o", targetDir, srcPath}, strings.NewReader(""), &stdout, &stderr); code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		entries, err := os.ReadDir(parent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".gosree-erase-") {
+				t.Errorf("leftover temp file after failed -o write: %s", e.Name())
+			}
+		}
+	})
+
+	t.Run("non-regular /dev/null fallback", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("no /dev/null on Windows")
+		}
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"-o", "/dev/null", srcPath}, strings.NewReader(""), &stdout, &stderr); code != 0 {
+			t.Fatalf("exit code = %d, stderr = %q; want 0", code, stderr.String())
+		}
+		fi, err := os.Stat("/dev/null")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode()&os.ModeCharDevice == 0 {
+			t.Errorf("/dev/null mode = %v, expected character device", fi.Mode())
+		}
+	})
 }

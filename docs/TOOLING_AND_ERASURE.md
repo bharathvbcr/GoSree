@@ -10,14 +10,14 @@
 
 ## 1. CLI Analysis Tool (`cmd/gosree`)
 
-[`cmd/gosree`](../cmd/gosree/main.go) is a composite analyzer built on `golang.org/x/tools/go/analysis/multichecker`, with a command-line preflight ([`preflight.go`](../cmd/gosree/preflight.go)) in front of the driver. It registers five analyzers, in this order (the `analyzers` variable in `cmd/gosree/main.go`):
+[`cmd/gosree`](../cmd/gosree/main.go) is a composite analyzer built on `golang.org/x/tools/go/analysis/multichecker`, with a command-line preflight ([`preflight.go`](../cmd/gosree/preflight.go)) in front of the driver. It registers seven analyzers, in this order (`Analyzers()` in [`internal/pipeline`](../internal/pipeline/pipeline.go), which `gosree-gate` uses too):
 - [`internal/annot`](../internal/annot/annot.go): directive parsing & index construction, and `SAFE007` for malformed directives (`safeannot`)
 - [`passes/unsafeban`](../passes/unsafeban/unsafeban.go): `SAFE001` unsafe operations ban (`safeunsafe`)
-- [`passes/ownership`](../passes/ownership/ownership.go): `SAFE002`-`SAFE006`, `SAFE008`, `SAFE009` and `CAP003` capability and concurrency checks (`safeownership`)
+- [`passes/ownership`](../passes/ownership/ownership.go): `SAFE002`-`SAFE006`, `SAFE008`-`SAFE010` and `CAP003` capability and concurrency checks (`safeownership`)
 - [`passes/borrow`](../passes/borrow/borrow.go): `BORROW001`-`BORROW004` second-class borrow & NLL checks (`borrow`)
 - [`passes/errcheck`](../passes/errcheck/errcheck.go): `ERR001`-`ERR005` error-discipline checks (`safeerr`), solved by the Rust engine described in 1.5
-
-The stale-escape-hatch analyzer in `internal/annot/stale` is not registered in the driver; only its own tests run it.
+- [`passes/syncproto`](../passes/syncproto/syncproto.go): `SYNC001`-`SYNC003` sync-primitive protocol checks (`syncproto`)
+- [`internal/annot/stale`](../internal/annot/stale/stale.go): `SAFE007` for escape hatches that mute nothing (`safestale`); it requires the six passes above
 
 `cmd/gosree-gate` (1.6) runs this driver once per compiled package from inside `go build`.
 
@@ -112,7 +112,7 @@ jobs:
       # drop this step and build with CGO_ENABLED=0 to use the pure-Go oracle instead.
       - name: Build Rust engine
         working-directory: gosree
-        run: cd rust && cargo build --release
+        run: bash scripts/build-gusset.sh
       - name: Build gosree
         working-directory: gosree
         run: go build -o build/gosree ./cmd/gosree
@@ -133,48 +133,63 @@ Rules for a trustworthy gate, all derived from the behaviour above:
 ### 1.5 Build Prerequisites (Rust Engine and the Pure-Go Fallback)
 The `safeerr` pass solves its dataflow in an in-process Rust engine hosted through [gusset](https://github.com/bharathvbcr/gusset). To link it you need:
 - a **sibling `../gusset` checkout, at the commit `go.mod` pins**: `rust/gusset-engine` has a Cargo path dependency on `../../../gusset/crates/gusset`. The Go half of gusset comes from the module version in `go.mod` (`v0.0.4-0.20261110083725-0ab48cae95fe`, commit `0ab48ca`), not from the sibling. So the sibling's commit must match it, or the Rust and Go halves can disagree. CI checks the match, but nothing checks it locally. To build against uncommitted Go changes in the sibling, add a temporary `go mod edit -replace github.com/bharathvbcr/gusset=../gusset` and do not commit it. A `replace` in `go.mod` breaks `go install`, and a root `go.work` breaks `cmd/gosree-corpus` on its nested test modules (`.gitignore` excludes it);
-- the Rust library built first: `cd rust && cargo build --release`. This produces `rust/target/release/libgusset.a` (the `gusset-engine` staticlib is named `gusset`), which the cgo directive finds with `-L${SRCDIR}/../../rust/target/release` (`internal/gusseterr/engine_unix.go`). Gusset's own `-lgusset` link line (`internal/ffi/ffi.go` in the gusset module) then resolves to this archive. That file also adds two search paths inside the module cache, which has no `target/` directory, so every cgo link prints `ld: warning: search path '.../target/release' not found` and the same for `target/debug`. Both warnings are harmless. `rust/target/` is gitignored;
+- the Rust library built and staged first: `bash scripts/build-gusset.sh`. This runs `cargo build --manifest-path rust/Cargo.toml --locked --release` to produce `rust/target/release/libgusset.a` (the `gusset-engine` staticlib is named `gusset`) and then runs `bash scripts/stage-gusset.sh` to strip LTO bitcode sections and write `rust/target/gusset/libgusset.a`, which the cgo directive finds with `-L${SRCDIR}/../../rust/target/gusset` (`internal/gusseterr/engine_unix.go`). Callers with a prebuilt release archive can run `bash scripts/stage-gusset.sh` on its own. Gusset's own `-lgusset` link line (`internal/ffi/ffi.go` in the gusset module) then resolves to this staged archive. That file also adds two search paths inside the module cache, which has no `target/` directory, so every cgo link prints `ld: warning: search path '.../target/release' not found` and the same for `target/debug`. Both warnings are harmless. `rust/target/` is gitignored;
 - cgo enabled, on a unix platform.
 
 ```bash
-(cd rust && cargo build --release)
+bash scripts/build-gusset.sh
 go build -o build/gosree ./cmd/gosree
 ```
 
 Observed failures when a prerequisite is missing, in a scratch copy of the checkout:
-- no `../gusset`: `cargo build --release` stops with ``failed to read `.../gusset/crates/gusset/Cargo.toml` `` (`No such file or directory`). `go build` itself no longer needs the sibling, so with an archive already built the cgo build still links.
-- cgo build, no `rust/target/release/libgusset.a`: the link fails with `ld: library 'gusset' not found`.
+- no `../gusset`: `cargo build --release` stops with ``failed to read `.../gusset/crates/gusset/Cargo.toml` `` (`No such file or directory`). `go build` itself no longer needs the sibling, so with an archive already staged the cgo build still links.
+- cgo build, no `rust/target/gusset/libgusset.a`: the link fails with `ld: library 'gusset' not found`.
 
 On `!unix || !cgo` the build selects `internal/gusseterr/engine_other.go` instead (`//go:build !unix || !cgo`): `NativeActive()` is false and `SolveFrame` runs the pure-Go reference oracle, documented in that file as bit-exact. No Rust toolchain or `../gusset` checkout is needed for that path: `CGO_ENABLED=0 go build ./cmd/gosree` exits 0 in a scratch copy of the checkout with no `../gusset` beside it. The error-discipline summary reports which engine ran (`UsedRustGusset` in the `Summary` of `passes/errcheck`), and `TestDifferentialParityRandomizedCFGs` in `internal/gusseterr/parity_test.go` compares the native engine with the oracle on randomized control-flow graphs when the native engine is active. The same diagnostics come out of the native build and the `CGO_ENABLED=0` build for every example in [Borrow & NLL](BORROW_CHECKING_AND_NLL.md).
 
 ### 1.6 Build Gate (`cmd/gosree-gate`)
-[`cmd/gosree-gate`](../cmd/gosree-gate/main.go) makes `go build` itself fail on a GoSree finding. It is a `-toolexec` wrapper: the `go` command runs every toolchain step through it, and it runs GoSree on each package before the compiler writes that package's object file.
+[`cmd/gosree-gate`](../cmd/gosree-gate/main.go) makes `go build` itself fail on a GoSree finding. It is a `-toolexec` wrapper: the `go` command runs every toolchain step through it, and it runs GoSree via `go/analysis/unitchecker` on each package before the compiler writes that package's object file.
 
 ```bash
 go build -o build/gosree ./cmd/gosree
 go build -o build/gosree-gate ./cmd/gosree-gate
-go build -toolexec=$(pwd)/build/gosree-gate -a ./...
+go build -toolexec=$(pwd)/build/gosree-gate ./...
 ```
-`-toolexec` needs a program the `go` command can run: an absolute path, or a name on `PATH`. `go test`, `go run` and `go install` take the same flag; under `go test` each package's test files are compiled, and so analysed, too. Pass `-a` (see the limits below).
+`-toolexec` needs a program the `go` command can run: an absolute path, or a name on `PATH`. `go test`, `go run` and `go install` take the same flag; under `go test` each package's test files are compiled, and so analysed, too. `-a` is no longer required after a plain `go build`.
 
 What the gate does with each step (`main` in `cmd/gosree-gate/main.go`):
-1. A version query (`-V`, `-V=full`) is forwarded unchanged, so the `go` command's tool IDs, and with them its build cache keys, are the same as for a build without the gate.
-2. Every tool other than `compile` (`asm`, `link`, `cgo`, `buildid`, ...) runs unchanged.
+1. Every tool other than `compile` (`asm`, `link`, `cgo`, `buildid`, ...) and its version queries run unchanged.
+2. For `compile -V` / `compile -V=full`, the gate salts the compiler version line with a deterministic gate fingerprint hashing the `gosree-gate` binary, the resolved `gosree` binary (or `"in-process"`), and the active policy configuration. On release toolchains the salt is appended (`gosree-gate=<fingerprint>`); on `devel` toolchains it is folded into the trailing `buildID=` content ID. Because `cmd/go` derives `GOCACHE` `ActionID` keys from `compile -V=full`, gated builds never reuse ungated `GOCACHE` entries, unchanged gated builds hit `GOCACHE` incrementally, and rebuilding `gosree` or changing the policy invalidates stale gated cache entries automatically.
 3. A `compile` step with no `.go` files runs unchanged.
-4. A standard-library package is compiled without analysis. It counts as standard library only when `-std` is on its command line **and** every source file lies under `GOROOT` with symlinks resolved, or, for a cgo package of the standard library, its import path is a standard one with a directory under `$GOROOT/src` and its generated `.cgo1.go` file carries a `//line` directive pointing into `GOROOT`. So `-gcflags=-std` does not exempt your own code, and neither does a symlink into `GOROOT` (`TestGateEvasionStdFlagRejectedOnUserCode`, `TestGateSymlinkMixedFileStdlibEvasionHalt`, `TestGoBuildGateEvasionResistance`).
-5. Every other package is analysed. If the analysis reports a finding, or cannot finish, the gate exits 3 without running the compiler: no object file is written and the build stops. The diagnostics are printed on the way.
-6. A clean package is compiled as usual, and the gate exits with the compiler's own status.
+4. A standard-library package is compiled without analysis. It counts as standard library only when `-std` is on its command line **and** every source file lies under `GOROOT` with symlinks resolved; or, for a cgo package of the standard library, its import path (`-p`) resolves to a directory under `$GOROOT/src`, every regular `.go` file originates in `GOROOT`, every `.cgo1.go` file has at least one non-synthetic `//line` directive and every non-synthetic `//line` directive resolves inside `GOROOT`, and any generated cgo glue files (`_cgo_gotypes.go`, `_cgo_import.go`, `_cgo_export.go`) sit in the same build directory alongside verified `.cgo1.go` files. `-gcflags=-std`, symlinks into `GOROOT`, and mixed user/cgo files do not exempt user code (`TestGateEvasionStdFlagRejectedOnUserCode`, `TestGateSymlinkMixedFileStdlibEvasionHalt`, `TestGateCgoMixedFileStdlibEvasionHalt`, `TestGoBuildGateEvasionResistance`).
+5. Every other package is matched against the active policy (default: `enforce`). `skip` compiles without analysis. `enforce` and `facts-only` build a `unitchecker.Config` from `-p`, `-lang`, `-o`, and `-importcfg`, populate `PackageVetx` from the sidecar `.vetx` cache, and run GoSree once for that package without re-analyzing transitive dependencies. In `enforce` mode, any finding or analysis error exits 3 before the compiler runs so no object file is written. In `facts-only` mode (`VetxOnly: true`), diagnostics are suppressed while exported facts (`ownership.FuncFact`, `ownership.ImmFact`, `errcheck.FuncFact`) are still produced for downstream callers.
+6. A clean package (or a `facts-only` package whose analysis succeeded) is compiled as usual, and its exported `.vetx` facts are written atomically (temp file + rename) to the sidecar cache.
 
-**Which analyzer runs.** The gate looks for a `gosree` binary in this order: `$GOSREE_BIN` (when it names a file), `gosree` in the same directory as `gosree-gate`, then `gosree` on `PATH`. It runs that binary on the package's source files, with any `-toolexec` entry removed from `GOFLAGS` so that the analysis's own package loading does not re-enter the gate. The binary is the driver of 1.3, so its preflight applies and it runs every pass with its defaults; no `gosree` flag can be passed through the gate. With no binary found, the gate runs the five analyzers in-process (`annot`, `unsafeban`, `ownership`, `borrow`, `errcheck`), prints each finding as `file:line:col: message`, and treats any finding, load error or analyzer error as a failure (`TestChallengerInProcessFallback`). The gate starts `gosree` once per compiled package, so for a large build it pays to build `gosree` with the Rust engine (1.5).
+**Sidecar `.vetx` cache.** Exported facts and type data are stored in a content-addressed sidecar directory keyed by the gate fingerprint, package import path, and each compiled archive's build ID (`actionID`) or content hash. By default the cache lives at `$GOSREE_GATE_CACHE`, else `$GOCACHE/gosree-vetx` (when `GOCACHE` is set and not `off`), else `<UserCacheDir>/gosree-gate/vetx`. If `GOCACHE` holds a compiled non-stdlib, non-`skip` `.a` file whose sidecar `.vetx` entry was evicted, the gate fails closed with a diagnostic instructing a rebuild (`go build -a` or clearing `GOCACHE`) rather than silently analyzing with missing facts.
 
-**Exit status.** The gate's own statuses are 2 when it is given no tool to wrap, 3 when a package has findings *or its analysis failed*, and 1 when the wrapped tool cannot be started; otherwise it exits with the wrapped tool's status. Any non-zero status from `gosree`, including 1 (no verdict), becomes 3: the gate fails closed. The `go` command reports a failed compile step as a failed build, so `go build` itself exits 1 and prints the findings under the package's `# import/path` header (checked with a stand-in wrapper that exits 3 the same way). The exit codes are covered by `TestChallengerExitCodes_Comprehensive`.
+**Third-party module policy.** By default every non-stdlib package runs in strict `enforce` mode. Teams can configure per-prefix rules via `$GOSREE_GATE_POLICY` (path to a JSON file) or a workspace `.gosree-gate.json` file (searched upward to the enclosing `go.mod` / `go.work` root):
+
+```json
+{
+  "default": "enforce",
+  "rules": [
+    { "prefix": "github.com/example/thirdparty", "mode": "facts-only" },
+    { "prefix": "golang.org/x/sys", "mode": "skip" }
+  ]
+}
+```
+
+Rules match on package-path segment boundaries with longest-prefix precedence, and accept three modes: `enforce` (full diagnostics and facts), `facts-only` (`VetxOnly: true` so third-party findings do not halt the build while first-party callers keep cross-package `ownership` and `errcheck` facts), and `skip` (bypass analysis for explicitly trusted modules). Missing explicit policy files, unknown fields, duplicate prefixes, or invalid modes fail closed before any object file is emitted.
+
+**Which analyzer runs.** The gate looks for a `gosree` binary in this order: `$GOSREE_BIN` (when it names a file), `gosree` in the same directory as `gosree-gate`, then `gosree` on `PATH`. It runs that binary in `unitchecker` mode (`gosree <unit.cfg>`). With no binary found, `gosree-gate` runs its built-in `unitchecker` driver with the seven analyzers of `pipeline.Analyzers()` (`annot`, `unsafeban`, `ownership`, `borrow`, `errcheck`, `syncproto`, `stale`) (`TestChallengerInProcessFallback`). Each compiled package is analyzed once, linearly, reusing cached `.vetx` facts from its imports.
+
+**Exit status.** The gate's own statuses are 2 when it is given no tool to wrap, 3 when a package has findings, a policy error, a missing sidecar `.vetx` cache entry, *or its analysis failed*, and 1 when the wrapped tool cannot be started; otherwise it exits with the wrapped tool's status. Any non-zero status from `unitchecker` becomes 3: the gate fails closed. The `go` command reports a failed compile step as a failed build, so `go build` itself exits 1 and prints the findings under the package's `# import/path` header. The exit codes are covered by `TestChallengerExitCodes_Comprehensive`.
 
 **Limits:**
-- **The build cache can skip it.** The gate runs only when the `go` command actually compiles a package. Because version queries pass through unchanged, a package compiled earlier by a build without the gate has the same cache key and is reused, and the gate never sees it. Checked with a stand-in wrapper that forwards `-V=full` the same way: after a plain `go build`, a `-toolexec` build of the unchanged package never ran the wrapper's `compile` step; with `-a`, or after an edit, it did. Pass `-a`, or give gated builds their own `GOCACHE`, so that every package is compiled under the gate. A package that fails the gate produces no cache entry, so it is analysed again on the next build. The integration tests in `tests/gates` always pass `-a`.
-- **Dependencies are analysed too.** Every package the build compiles that is not standard library goes through the gate, including third-party modules from the module cache, and there is no allowlist. A finding in a dependency stops the build, and a `//gosree:unsafe` hatch cannot be added to code you do not own.
-- **Its strictness is the checker's.** The gate stops on whatever `gosree` reports. On code with unannotated goroutine transfers the ownership rules flag a large share of them ([the hatch ratio](ROADMAP.md) measured on the reference service), so expect to add `//gosree:` claims or `//gosree:unsafe <reason>` hatches before a large existing module builds under the gate.
+- **Local cache only.** The salted `GOCACHE` keys and sidecar `.vetx` cache apply to local builds; remote distributed build caches across machines are not coordinated by `gosree-gate`.
+- **Its strictness is the checker's.** In `enforce` mode the gate stops on whatever `gosree` reports. On code with unannotated goroutine transfers the ownership rules flag a large share of them ([the hatch ratio](ROADMAP.md) measured on the reference service), so expect to add `//gosree:` claims or `//gosree:unsafe(RULE) <reason>` hatches (each naming its rules and covering the line where its finding is reported) for first-party code and configure `facts-only` or `skip` rules for third-party modules as needed.
 
-Tests: [`cmd/gosree-gate/gate_test.go`](../cmd/gosree-gate/gate_test.go) covers pass-through of other tools and version queries, standard-library detection, `-std` and symlink evasion, a halt on findings and a clean package. [`tests/gates`](../tests/gates/) builds `gosree` and `gosree-gate` and runs real `go build -toolexec=... -a` builds over clean packages, rule violations, the stress suite's concurrency witnesses and evasion attempts, plus the in-process fallback, the exit codes, and `go vet -vettool` on the same packages.
+Tests: [`cmd/gosree-gate/gate_test.go`](../cmd/gosree-gate/gate_test.go) covers pass-through of non-compile tools, salted `compile -V=full` (release and `devel`), policy loading and validation, standard-library and mixed-file cgo evasion detection, sidecar `.vetx` cache miss fail-closed behavior, a halt on findings, and a clean package. [`tests/gates`](../tests/gates/) builds `gosree` and `gosree-gate` and runs real `go build -toolexec=...` builds (without `-a`) over clean packages, rule violations, concurrency witnesses, ungated-cache-bypass regression, incremental cache reuse and invalidation, linear multi-package analysis, sidecar `.vetx` eviction, third-party policy modes (`enforce`, `facts-only`, `skip`), evasion attempts, in-process fallback, exit codes, and `go vet -vettool`.
 
 ---
 
