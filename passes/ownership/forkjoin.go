@@ -6,6 +6,8 @@ import (
 	"slices"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // Fork-join: a goroutine can hand the memory it was given back to its parent.
@@ -103,7 +105,7 @@ func (st *state) computeJoins(g *graph, sp spawnSite) map[ssa.Instruction]bool {
 	}
 	var accesses []ssa.Instruction
 	var defers []*ssa.Defer
-	forEachInstr(f, func(ins ssa.Instruction) {
+	ssautil.ForEachInstr(f, func(ins ssa.Instruction) {
 		if _, dbg := ins.(*ssa.DebugRef); dbg {
 			return
 		}
@@ -530,7 +532,7 @@ func (so *syncObj) waitGroupOK() bool {
 // dominates reports whether a runs before b on every path to b.
 func dominates(a, b ssa.Instruction) bool {
 	if a.Block() == b.Block() {
-		return indexIn(a) < indexIn(b)
+		return ssautil.IndexIn(a) < ssautil.IndexIn(b)
 	}
 	return a.Block().Dominates(b.Block())
 }
