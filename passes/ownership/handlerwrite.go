@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // SAFE008: a callback that may run concurrently with itself (a repeated spawner such as an HTTP
@@ -127,7 +129,7 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 		fn, r := cur.fn, shared[cur]
 		at := func(ins ssa.Instruction) token.Pos { return cur.at(ins, regPos) }
 		into := func(callee *ssa.Function, ins ssa.Instruction) frame { return cur.into(callee, ins, regPos) }
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			// A walk back from a value this instruction uses that ran out of budget did not find
 			// shared memory and did not rule it out: say so here, where it gave up.
 			walk.cut = false
