@@ -91,15 +91,16 @@ func constNonNegInt(v ssa.Value) (int64, bool) {
 	return n, true
 }
 
-// isPointerOrRefElem reports whether dereferencing an address of type *T yields a reference-bearing
-// value whose own dereference/indexing reaches a separate heap object (e.g., *T, []T, map[K]V).
+// isIndirectElem reports whether dereferencing an address of type *T yields a reference-bearing
+// value whose own dereference/indexing/invocation reaches a separate heap object (e.g., *T, []T,
+// map[K]V, interface, or closure/func).
 func isIndirectElem(t types.Type) bool {
 	p, ok := t.Underlying().(*types.Pointer)
 	if !ok {
 		return false
 	}
 	switch p.Elem().Underlying().(type) {
-	case *types.Pointer, *types.Slice, *types.Map, *types.Interface:
+	case *types.Pointer, *types.Slice, *types.Map, *types.Interface, *types.Signature:
 		return true
 	}
 	return false
@@ -130,7 +131,7 @@ func placeOfDepth(v ssa.Value, depth int) (place, bool) {
 		}
 		p := base.appendStep(placeStep{kind: stepField, field: x.Field})
 		switch x.Type().Underlying().(type) {
-		case *types.Pointer, *types.Slice, *types.Map:
+		case *types.Pointer, *types.Slice, *types.Map, *types.Interface, *types.Signature:
 			p = p.appendStep(placeStep{kind: stepDeref})
 		}
 		return p, true

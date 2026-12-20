@@ -1208,8 +1208,9 @@ func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins 
 		}
 		callee := cc.StaticCallee()
 		if callee == nil {
-			// Dynamic call: conservatively mark non-shareable mapped args as Write.
-			for _, a := range cc.Args {
+			// Dynamic call: conservatively mark the callee value itself (which may be a closure
+			// capturing mutable state) and any non-shareable mapped args as Write.
+			for _, a := range append([]ssa.Value{cc.Value}, cc.Args...) {
 				if p, ok := placeOf(a); ok {
 					if _, mapped := mapPlaceToParent(p, rootMap); mapped && !st.cls.Shareable(a.Type()) {
 						addAcc(a, placeAccessWrite)
