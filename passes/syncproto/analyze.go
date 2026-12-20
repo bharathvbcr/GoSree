@@ -406,8 +406,12 @@ func (st *state) directCallEffect(fn *ssa.Function, call *ssa.CallCommon, addEff
 	if m, recv := waitGroupMethod(call); m != "" {
 		switch m {
 		case "Add":
-			if len(call.Args) >= 2 && !isNegativeConst(call.Args[1]) {
-				addEff(fn, recv, EffWGAdd)
+			if len(call.Args) >= 2 {
+				if isNegativeConst(call.Args[1]) {
+					addEff(fn, recv, EffWGDone)
+				} else {
+					addEff(fn, recv, EffWGAdd)
+				}
 			}
 		case "Done":
 			addEff(fn, recv, EffWGDone)
@@ -486,7 +490,13 @@ func (st *state) checkAll() {
 }
 
 func (st *state) checkFunction(parent *ssa.Function) {
-	// Quick scan: does parent spawn any goroutines (or pass a non-copyable sync value by value)?
+	// Always run single-function checks even when no goroutine is spawned:
+	// 1. SYNC004: mutex lock/unlock protocol checks.
+	st.checkMutexes(parent)
+	// 2. SYNC002: value receivers and value parameters copying non-copyable sync/atomic types.
+	st.checkValueParams(parent)
+
+	// Scan for goroutine spawns.
 	var spawns []*ssa.Go
 	for _, blk := range parent.Blocks {
 		for _, ins := range blk.Instrs {
@@ -496,6 +506,13 @@ func (st *state) checkFunction(parent *ssa.Function) {
 		}
 	}
 	if len(spawns) == 0 {
+		// Still run local SYNC003 WaitGroup Done-without-Add checks in spawnless functions.
+		var chanOps []chanOp
+		var syncWrites []syncWriteOp
+		var wgOps []wgOp
+		noopShared := func(objKey, int) {}
+		st.collectOps(parent, 0, nil, nil, map[*ssa.Function]bool{}, &chanOps, &syncWrites, &wgOps, nil, nil, noopShared)
+		st.checkWaitGroups(parent, nil, wgOps, nil)
 		return
 	}
 
@@ -543,6 +560,7 @@ func (st *state) checkFunction(parent *ssa.Function) {
 
 	// Mark objects captured or passed to each spawned goroutine, and check by-value sync copies at go site.
 	for _, gi := range gors[1:] {
+		isInlineAnon := gi.fn != nil && gi.fn.Parent() != nil
 		if mc, ok := gi.goIns.Call.Value.(*ssa.MakeClosure); ok {
 			for _, b := range mc.Bindings {
 				markShared(resolveKey(b, nil), gi.id)
@@ -551,9 +569,13 @@ func (st *state) checkFunction(parent *ssa.Function) {
 		for _, arg := range gi.goIns.Call.Args {
 			markShared(resolveKey(arg, nil), gi.id)
 			// Check if a non-copyable sync/atomic value is passed by value directly to `go f(mu)`.
-			if name := nonCopyableTypeName(arg.Type()); name != "" {
-				st.report(gi.goIns.Pos(), CategoryCopy,
-					fmt.Sprintf("non-copyable %s passed by value to goroutine", name))
+			// Inline anonymous functions (go func(m sync.Mutex) { ... }(mu)) are already reported
+			// on the parameter by checkValueParams on the same line.
+			if !isInlineAnon {
+				if name := nonCopyableTypeName(arg.Type()); name != "" {
+					st.report(gi.goIns.Pos(), CategoryCopy,
+						fmt.Sprintf("non-copyable %s passed by value to goroutine", name))
+				}
 			}
 		}
 	}
@@ -800,8 +822,12 @@ func (st *state) collectCallOps(
 			markShared(k, gorID)
 			switch m {
 			case "Add":
-				if len(call.Args) >= 2 && !isNegativeConst(call.Args[1]) {
-					*wgOps = append(*wgOps, wgOp{key: k, kind: wgOpAdd, gorID: gorID, pos: ins.Pos(), ins: ins})
+				if len(call.Args) >= 2 {
+					if isNegativeConst(call.Args[1]) {
+						*wgOps = append(*wgOps, wgOp{key: k, kind: wgOpDone, gorID: gorID, pos: ins.Pos(), ins: ins})
+					} else {
+						*wgOps = append(*wgOps, wgOp{key: k, kind: wgOpAdd, gorID: gorID, pos: ins.Pos(), ins: ins})
+					}
 				}
 			case "Done":
 				*wgOps = append(*wgOps, wgOp{key: k, kind: wgOpDone, gorID: gorID, pos: ins.Pos(), ins: ins})
@@ -1106,7 +1132,33 @@ func (st *state) checkSyncWrites(parent *ssa.Function, gors []*goroutineInfo, wr
 	}
 }
 
-// --- Checker 3: WaitGroup Add vs Wait ordering (SYNC003) ---
+// checkValueParams reports SYNC002 when a function or method receives a non-copyable
+// sync or sync/atomic primitive by value (value receiver or value parameter).
+func (st *state) checkValueParams(fn *ssa.Function) {
+	if fn == nil || fn.Synthetic != "" {
+		return
+	}
+	hasRecv := fn.Signature.Recv() != nil
+	for i, p := range fn.Params {
+		name := nonCopyableTypeName(p.Type())
+		if name == "" {
+			continue
+		}
+		pos := p.Pos()
+		if !pos.IsValid() {
+			pos = fn.Pos()
+		}
+		if i == 0 && hasRecv {
+			st.report(pos, CategoryCopy,
+				fmt.Sprintf("value receiver %s copies non-copyable %s", p.Name(), name))
+		} else {
+			st.report(pos, CategoryCopy,
+				fmt.Sprintf("parameter %s passes non-copyable %s by value", p.Name(), name))
+		}
+	}
+}
+
+// --- Checker 3: WaitGroup Add vs Wait ordering and Done-without-Add (SYNC003) ---
 
 func (st *state) checkWaitGroups(parent *ssa.Function, gors []*goroutineInfo, ops []wgOp, parentRecvs map[objKey][]ssa.Instruction) {
 	if len(ops) == 0 {
@@ -1120,25 +1172,38 @@ func (st *state) checkWaitGroups(parent *ssa.Function, gors []*goroutineInfo, op
 		}
 		byWG[op.key] = append(byWG[op.key], op)
 	}
-	sort.SliceStable(keys, func(i, j int) bool {
-		return keys[i].root.Pos() < keys[j].root.Pos()
-	})
+	sortedObjKeys(keys)
 
 	for _, k := range keys {
 		wops := byWG[k]
+		var adds []wgOp
 		var childAdds []wgOp
+		var dones []wgOp
 		var waits []wgOp
 		for _, op := range wops {
 			switch op.kind {
 			case wgOpAdd:
+				adds = append(adds, op)
 				if op.gorID > 0 {
 					childAdds = append(childAdds, op)
 				}
+			case wgOpDone:
+				dones = append(dones, op)
 			case wgOpWait:
 				waits = append(waits, op)
 			}
 		}
-		if len(childAdds) == 0 || len(waits) == 0 {
+
+		// Local non-escaping WaitGroup with Done (or negative constant Add) and zero Add:
+		// guaranteed negative WaitGroup counter panic.
+		if len(dones) > 0 && len(adds) == 0 && st.isLocalNonEscapingWG(parent, k) {
+			for _, doneOp := range dones {
+				st.report(doneOp.pos, CategoryWaitGroup,
+					"sync.WaitGroup.Done (or negative Add) called without any Add (negative WaitGroup counter)")
+			}
+		}
+
+		if len(childAdds) == 0 || len(waits) == 0 || len(gors) == 0 {
 			continue
 		}
 
@@ -1169,6 +1234,129 @@ func (st *state) checkWaitGroups(parent *ssa.Function, gors []*goroutineInfo, op
 			}
 		}
 	}
+}
+
+// isLocalNonEscapingWG reports whether k is a WaitGroup locally allocated in parent
+// that does not escape parent (and its directly spawned/called in-package closures/helpers).
+func (st *state) isLocalNonEscapingWG(parent *ssa.Function, k objKey) bool {
+	if !k.valid() || k.path != "" {
+		return false
+	}
+	alloc, ok := k.root.(*ssa.Alloc)
+	if !ok || alloc.Parent() != parent {
+		return false
+	}
+	if !isWaitGroupPtr(alloc.Type()) {
+		return false
+	}
+	return st.wgValueDoesNotEscape(alloc, 0)
+}
+
+func (st *state) wgValueDoesNotEscape(v ssa.Value, depth int) bool {
+	if v == nil || depth > 8 {
+		return false
+	}
+	refs := v.Referrers()
+	if refs == nil {
+		return true
+	}
+	for _, r := range *refs {
+		switch x := r.(type) {
+		case *ssa.DebugRef:
+			continue
+		case *ssa.MakeClosure:
+			// Closure capturing wg does not escape if the closure itself is only invoked
+			// directly via Call, Defer, or Go in the same function.
+			if !st.closureOnlyDirectInvoked(x) {
+				return false
+			}
+			// Also verify the closure's corresponding FreeVar does not escape inside the closure.
+			cfn, ok := x.Fn.(*ssa.Function)
+			if !ok || len(cfn.Blocks) == 0 {
+				return false
+			}
+			for i, b := range x.Bindings {
+				if b == v {
+					if i >= len(cfn.FreeVars) || !st.wgValueDoesNotEscape(cfn.FreeVars[i], depth+1) {
+						return false
+					}
+				}
+			}
+		case *ssa.Call:
+			if !st.wgCallArgDoesNotEscape(&x.Call, v, depth) {
+				return false
+			}
+		case *ssa.Defer:
+			if !st.wgCallArgDoesNotEscape(&x.Call, v, depth) {
+				return false
+			}
+		case *ssa.Go:
+			if !st.wgCallArgDoesNotEscape(&x.Call, v, depth) {
+				return false
+			}
+		default:
+			// Store (storing &wg into memory), Return, Send, MakeInterface, etc. escape.
+			return false
+		}
+	}
+	return true
+}
+
+func (st *state) closureOnlyDirectInvoked(mc *ssa.MakeClosure) bool {
+	refs := mc.Referrers()
+	if refs == nil {
+		return true
+	}
+	for _, r := range *refs {
+		switch x := r.(type) {
+		case *ssa.DebugRef:
+			continue
+		case *ssa.Call:
+			if x.Call.Value != mc {
+				return false
+			}
+		case *ssa.Defer:
+			if x.Call.Value != mc {
+				return false
+			}
+		case *ssa.Go:
+			if x.Call.Value != mc {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (st *state) wgCallArgDoesNotEscape(call *ssa.CallCommon, v ssa.Value, depth int) bool {
+	if m, recv := waitGroupMethod(call); m != "" && recv == v {
+		return true
+	}
+	if call.IsInvoke() {
+		return false
+	}
+	var callee *ssa.Function
+	if mc, ok := call.Value.(*ssa.MakeClosure); ok {
+		callee, _ = mc.Fn.(*ssa.Function)
+	} else {
+		callee = call.StaticCallee()
+	}
+	if callee == nil || len(callee.Blocks) == 0 {
+		return false
+	}
+	if _, inPkg := st.paramEff[callee]; !inPkg {
+		return false
+	}
+	for i, arg := range call.Args {
+		if arg == v {
+			if i >= len(callee.Params) || !st.wgValueDoesNotEscape(callee.Params[i], depth+1) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // --- CFG & Synchronization Ordering Helpers ---

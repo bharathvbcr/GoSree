@@ -1,16 +1,20 @@
 // Package syncproto implements a static synchronization primitive protocol analyzer.
 //
-// It checks three classes of concurrency protocol violations with zero runtime overhead:
+// It checks four classes of concurrency protocol violations with zero runtime overhead:
 //
 //   - SYNC001: Channel lifecycle violations (concurrent send-vs-close or concurrent
 //     close-vs-close across goroutines and helper callees, including select send cases).
 //     Concurrent close with receive, len, or cap is permitted.
 //   - SYNC002: Non-copyable sync and sync/atomic primitive overwrites or by-value copies
-//     after sharing across goroutines (covering all pointer-override sync and sync/atomic
-//     types in internal/kinds). Initial setup before goroutine spawn is permitted.
+//     (including value receivers, value parameters, and shared-primitive overwrites/copies
+//     covering all pointer-override sync and sync/atomic types in internal/kinds).
+//     Initial setup before goroutine spawn is permitted.
 //   - SYNC003: sync.WaitGroup protocol violations where a child goroutine (or helper)
 //     calls Add concurrently with Wait without a synchronization barrier (such as a
-//     channel handshake) ordering Add before Wait.
+//     channel handshake) ordering Add before Wait, or where a local non-escaping WaitGroup
+//     calls Done (or negative constant Add) without any Add.
+//   - SYNC004: Mutex protocol violations for sync.Mutex and sync.RWMutex: double Lock
+//     (or RLock while write-locked) self-deadlocks and unheld Unlock/RUnlock calls.
 package syncproto
 
 import (
@@ -32,21 +36,28 @@ const (
 	CategoryChan = "SYNC001"
 	// CategoryCopy flags overwrites or by-value copies of shared non-copyable sync/atomic primitives.
 	CategoryCopy = "SYNC002"
-	// CategoryWaitGroup flags sync.WaitGroup.Add calls that can race with Wait.
+	// CategoryWaitGroup flags sync.WaitGroup.Add calls that can race with Wait
+	// and local WaitGroup.Done/negative-Add calls without any Add.
 	CategoryWaitGroup = "SYNC003"
+	// CategoryMutex flags mutex self-deadlocks (double Lock) and unheld Unlock/RUnlock calls.
+	CategoryMutex = "SYNC004"
 )
 
 // ParamEffect is a bitmask of protocol effects a function may perform on one parameter.
-type ParamEffect uint8
+type ParamEffect uint16
 
 const (
-	EffChanSend    ParamEffect = 1 << iota // sends on channel parameter (Send or SendOnly Select)
-	EffChanClose                           // closes channel parameter via builtin close
-	EffSyncWrite                           // overwrites (Store) or copies by value a sync/atomic parameter
-	EffWGAdd                               // calls (*sync.WaitGroup).Add (non-negative or unknown delta)
-	EffWGDone                              // calls (*sync.WaitGroup).Done
-	EffWGWait                              // calls (*sync.WaitGroup).Wait
-	EffSpawnsParam                         // spawns a goroutine that receives or captures this parameter
+	EffChanSend     ParamEffect = 1 << iota // sends on channel parameter (Send or SendOnly Select)
+	EffChanClose                            // closes channel parameter via builtin close
+	EffSyncWrite                            // overwrites (Store) or copies by value a sync/atomic parameter
+	EffWGAdd                                // calls (*sync.WaitGroup).Add (non-negative or unknown delta)
+	EffWGDone                               // calls (*sync.WaitGroup).Done or negative constant Add
+	EffWGWait                               // calls (*sync.WaitGroup).Wait
+	EffSpawnsParam                          // spawns a goroutine that receives or captures this parameter
+	EffMutexLock                            // returns holding write lock on *sync.Mutex / *sync.RWMutex parameter
+	EffMutexRLock                           // returns holding read lock on *sync.RWMutex parameter
+	EffMutexUnlock                          // releases write lock on *sync.Mutex / *sync.RWMutex parameter
+	EffMutexRUnlock                         // releases read lock on *sync.RWMutex parameter
 )
 
 // FuncFact is the exported cross-package summary for a function's sync primitive effects.
@@ -75,14 +86,15 @@ type Summary struct {
 	ChanViolations      int
 	SyncCopyViolations  int
 	WaitGroupViolations int
+	MutexViolations     int
 	Suppressed          int
 }
 
 // Analyzer checks channel lifecycle, non-copyable sync/atomic primitive overwrite/copy,
-// and sync.WaitGroup Add/Wait ordering protocols.
+// sync.WaitGroup protocols, and sync.Mutex/sync.RWMutex lock/unlock discipline.
 var Analyzer = &analysis.Analyzer{
 	Name:       "syncproto",
-	Doc:        "check sync primitive protocols: channel send/close, non-copyable sync/atomic overwrites, WaitGroup Add/Wait ordering (SYNC001-SYNC003)",
+	Doc:        "check sync primitive protocols: channel send/close, non-copyable sync/atomic copies/overwrites, WaitGroup protocols, mutex lock/unlock discipline (SYNC001-SYNC004)",
 	Run:        run,
 	Requires:   []*analysis.Analyzer{annot.Analyzer, buildssa.Analyzer},
 	FactTypes:  []analysis.Fact{(*FuncFact)(nil)},
@@ -101,6 +113,7 @@ func run(pass *analysis.Pass) (any, error) {
 
 	st := newState(pass, ix, ssaProg)
 	st.computeSummaries()
+	st.computeMutexSummaries()
 	st.exportFacts()
 	st.checkAll()
 
@@ -125,19 +138,27 @@ type state struct {
 	// freeEff maps each in-package closure to its free-variable effects.
 	freeEff map[*ssa.Function][]ParamEffect
 
+	// mutexSumm maps each in-package SSA function to its interprocedural lock summary.
+	mutexSumm map[*ssa.Function]*mutexFuncSummary
+	// callerMayHold maps each in-package SSA function to lockTargets that at least one
+	// in-package caller may hold when invoking it (exempting unlock helpers).
+	callerMayHold map[*ssa.Function]map[lockTarget]lockMode
+
 	// reported deduplicates diagnostics by (pos, category).
 	reported map[diagKey]bool
 }
 
 func newState(pass *analysis.Pass, ix *annot.Index, ssaProg *buildssa.SSA) *state {
 	st := &state{
-		pass:     pass,
-		ix:       ix,
-		ssaProg:  ssaProg,
-		summary:  &Summary{},
-		paramEff: map[*ssa.Function][]ParamEffect{},
-		freeEff:  map[*ssa.Function][]ParamEffect{},
-		reported: map[diagKey]bool{},
+		pass:          pass,
+		ix:            ix,
+		ssaProg:       ssaProg,
+		summary:       &Summary{},
+		paramEff:      map[*ssa.Function][]ParamEffect{},
+		freeEff:       map[*ssa.Function][]ParamEffect{},
+		mutexSumm:     map[*ssa.Function]*mutexFuncSummary{},
+		callerMayHold: map[*ssa.Function]map[lockTarget]lockMode{},
+		reported:      map[diagKey]bool{},
 	}
 	seen := map[*ssa.Function]bool{}
 	var collect func(fn *ssa.Function)
@@ -189,6 +210,8 @@ func (st *state) report(pos token.Pos, cat, msg string, related ...analysis.Rela
 		st.summary.SyncCopyViolations++
 	case CategoryWaitGroup:
 		st.summary.WaitGroupViolations++
+	case CategoryMutex:
+		st.summary.MutexViolations++
 	}
 	st.pass.Report(analysis.Diagnostic{
 		Pos:      pos,

@@ -49,8 +49,11 @@ The counts below were re-counted from the fixture markers on the analysis integr
 | ERR003 shadowed, overwritten or inverted error | 8 | 0 | 0 |
 | ERR004 typed nil boxed into error | 12 | 0 | 0 |
 | ERR005 writable resource Close error discarded | 35 | 0 | 1 |
-| NORULE (no rule claims it) | 0 | 58 | 0 |
-| **Total** | **762** | **92** | **47** |
+| SYNC002 sync primitive copy/overwrite | 2 | 0 | 0 |
+| SYNC003 WaitGroup protocol | 1 | 0 | 0 |
+| SYNC004 mutex lock/unlock protocol | 3 | 0 | 0 |
+| NORULE (no rule claims it) | 0 | 53 | 0 |
+| **Total** | **768** | **87** | **47** |
 
 The ERR005 row changed again on 2026-11-13 by 4 hits and -4 misses, all in `er_closureclose` (card ft-fe6e): a closure writes and its creator defers the Close; the creator writes and a closure closes; a closure defers the Close and its creator runs it after writing; a range-over-func body writes and a closure in it closes. A closure called once, on every path to a return, whose value is not stored, passed, deferred, started or returned, is replayed at its call: its writes mark the captured variable written and its discarded Closes, deferred or not, close it there. A captured variable the closure stores to or leaks is not replayed, and a Close of a variable the closure itself writes stays with the closure's own flow, so no Close is reported twice. The ten markers left are a closure that is deferred, escapes or is a range-over-func body, and a resource reached through a field or a pointer.
 

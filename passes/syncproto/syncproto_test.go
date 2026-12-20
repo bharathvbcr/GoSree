@@ -45,3 +45,17 @@ func TestSyncProtoStaleSuppression(t *testing.T) {
 	// Verify internal/annot/stale recognizes active //gosree:unsafe suppressions from syncproto.
 	analysistest.Run(t, analysistest.TestData(), stale.Analyzer, "staleok")
 }
+
+func TestSyncProtoMutexWaitGroupAndSingleGoroutine(t *testing.T) {
+	results := analysistest.Run(t, analysistest.TestData(), syncproto.Analyzer, "mutexwg")
+	if len(results) != 1 {
+		t.Fatalf("expected 1 result, got %d", len(results))
+	}
+	sum, ok := results[0].Result.(*syncproto.Summary)
+	if !ok || sum == nil {
+		t.Fatalf("expected *syncproto.Summary result, got %T", results[0].Result)
+	}
+	if sum.MutexViolations < 9 || sum.WaitGroupViolations < 3 || sum.SyncCopyViolations < 2 || sum.Suppressed < 1 {
+		t.Fatalf("unexpected mutexwg summary counts: %+v", *sum)
+	}
+}
