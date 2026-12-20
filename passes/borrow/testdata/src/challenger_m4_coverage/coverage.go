@@ -1,7 +1,9 @@
 package challenger_m4_coverage
 
-type Mut[T any] *T
-type Rob[T any] *T
+import "github.com/bharathvbcr/gosree/cap"
+
+type Mut[T any] = cap.Mut[T]
+type Rob[T any] = cap.Rob[T]
 
 var (
 	GlobalInt    int

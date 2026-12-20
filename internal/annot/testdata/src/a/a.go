@@ -10,7 +10,7 @@ func misnamed(p *int) { _ = p }
 func named(p *int) { _ = p }
 
 func missingReason() {
-	//gosree:unsafe // want `SAFE007: //gosree:unsafe needs a reason`
+	//gosree:unsafe(SAFE001) // want `SAFE007: //gosree:unsafe needs a reason`
 	_ = 1
 }
 
@@ -22,5 +22,5 @@ type T struct{ n int }
 
 func dangling() {
 	_ = 1
-	//gosree:unsafe nothing follows // want `SAFE007: //gosree:unsafe is not attached to a statement or declaration`
+	//gosree:unsafe(SAFE001) nothing follows // want `SAFE007: //gosree:unsafe is not attached to a statement or declaration`
 }
