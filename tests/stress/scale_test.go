@@ -32,6 +32,7 @@ import (
 
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/annot/stale"
+	"github.com/bharathvbcr/gosree/passes/errcheck"
 	"github.com/bharathvbcr/gosree/passes/ownership"
 )
 
@@ -449,6 +450,56 @@ func scaleShapes() []scaleShape {
 			}
 			return scaleOne(b.String())
 		}},
+		{name: "error-discipline ERR001-ERR003 and ERR005 in N functions", sizes: []int{50, 100, 200}, maxRatio: 10, gen: func(n int) map[string]string {
+			var b strings.Builder
+			b.WriteString("import \"io\"\n\n")
+			b.WriteString("type scaleWriter struct{ n int }\n\n")
+			b.WriteString("func (w *scaleWriter) Write(p []byte) (int, error) { w.n += len(p); return len(p), nil }\n")
+			b.WriteString("func (w *scaleWriter) Close() error { return nil }\n")
+			b.WriteString("var _ io.Closer = (*scaleWriter)(nil)\n\n")
+			b.WriteString("func mayFail(k int) (int, error) { return k, nil }\n")
+			b.WriteString("func doErr() error { return nil }\n\n")
+			for i := range n {
+				fmt.Fprintf(&b, "func E%d(cond bool) error {\n", i)
+				// ERR001: discarded error return.
+				b.WriteString("\tdoErr()\n")
+				// ERR002: companion value used after blanking error.
+				fmt.Fprintf(&b, "\tv, _ := mayFail(%d)\n\t_ = v + 1\n", i)
+				// ERR003: shadowed err and overwritten unchecked err.
+				b.WriteString("\terr := doErr()\n\tif cond {\n\t\terr := doErr()\n\t\t_ = err\n\t}\n\terr = doErr()\n")
+				// ERR005: writable io.Closer with dropped Close().
+				b.WriteString("\tw := &scaleWriter{}\n\t_, werr := w.Write([]byte(\"x\"))\n\tif werr != nil {\n\t\treturn werr\n\t}\n\tdefer w.Close()\n")
+				// ERR003 nilerr: return nil after checking err != nil.
+				b.WriteString("\tif err != nil {\n\t\treturn nil\n\t}\n\treturn err\n}\n\n")
+			}
+			return map[string]string{"p/p.go": "package p\n\n" + b.String()}
+		}},
+		{name: "concrete error pointer call chain (ERR004)", sizes: []int{100, 200, 400}, maxRatio: 10, gen: func(n int) map[string]string {
+			var b strings.Builder
+			b.WriteString("type myErr struct{ code int }\n\nfunc (e *myErr) Error() string { return \"err\" }\n\n")
+			for i := range n {
+				if i == n-1 {
+					fmt.Fprintf(&b, "func C%d(flag bool) *myErr {\n\tif flag {\n\t\treturn nil\n\t}\n\treturn &myErr{code: %d}\n}\n", i, i)
+				} else {
+					fmt.Fprintf(&b, "func C%d(flag bool) *myErr { return C%d(flag) }\n", i, i+1)
+				}
+			}
+			b.WriteString("\nfunc BoxTop(flag bool) error {\n\tvar err error = C0(flag)\n\treturn err\n}\n")
+			return scaleOne(b.String())
+		}},
+		{name: "concrete error pointer SCC cycle (ERR004)", sizes: []int{100, 200, 400}, maxRatio: 10, gen: func(n int) map[string]string {
+			var b strings.Builder
+			b.WriteString("type cycErr struct{ code int }\n\nfunc (e *cycErr) Error() string { return \"cyc\" }\n\n")
+			for i := range n {
+				if i == n-1 {
+					fmt.Fprintf(&b, "func S%d(k int) *cycErr {\n\tif k <= 0 {\n\t\treturn nil\n\t}\n\treturn S0(k - 1)\n}\n", i)
+				} else {
+					fmt.Fprintf(&b, "func S%d(k int) *cycErr {\n\tif k <= 0 {\n\t\treturn &cycErr{code: %d}\n\t}\n\treturn S%d(k - 1)\n}\n", i, i, i+1)
+				}
+			}
+			b.WriteString("\nfunc BoxCycle(k int) error {\n\tvar err error = S0(k)\n\treturn err\n}\n")
+			return scaleOne(b.String())
+		}},
 	}
 }
 
@@ -630,6 +681,35 @@ func TestScaleOddShapes(t *testing.T) {
 			b.WriteString("\tch <- j\n\tj.ID = n\n}\n")
 			return scaleOne(b.String())
 		},
+		"deep concrete error chain and wide error returns": func() map[string]string {
+			var b strings.Builder
+			b.WriteString("import \"io\"\n\n")
+			b.WriteString("type oddErr struct{ code int }\n\nfunc (e *oddErr) Error() string { return \"odd\" }\n\n")
+			b.WriteString("type oddCloser struct{ n int }\n\n")
+			b.WriteString("func (c *oddCloser) Write(p []byte) (int, error) { c.n += len(p); return len(p), nil }\n")
+			b.WriteString("func (c *oddCloser) Close() error { return nil }\n")
+			b.WriteString("var _ io.Closer = (*oddCloser)(nil)\n\n")
+			const depth = 400
+			for i := range depth {
+				if i == depth-1 {
+					fmt.Fprintf(&b, "func E%d(flag bool) *oddErr {\n\tif flag {\n\t\treturn nil\n\t}\n\treturn &oddErr{code: %d}\n}\n", i, i)
+				} else {
+					fmt.Fprintf(&b, "func E%d(flag bool) *oddErr { return E%d(flag) }\n", i, i+1)
+				}
+			}
+			var ps, rs, rets []string
+			for i := range 64 {
+				ps = append(ps, fmt.Sprintf("e%d *oddErr", i))
+				rs = append(rs, "*oddErr")
+				rets = append(rets, fmt.Sprintf("e%d", i))
+			}
+			fmt.Fprintf(&b, "\nfunc WideErr(%s) (%s) {\n\treturn %s\n}\n",
+				strings.Join(ps, ", "), strings.Join(rs, ", "), strings.Join(rets, ", "))
+			b.WriteString("\nfunc UseOddErr(flag bool) error {\n")
+			b.WriteString("\tw := &oddCloser{}\n\t_, err := w.Write([]byte(\"odd\"))\n\tif err != nil {\n\t\treturn err\n\t}\n\tw.Close()\n")
+			b.WriteString("\tvar out error = E0(flag)\n\treturn out\n}\n")
+			return map[string]string{"p/p.go": "package p\n\n" + b.String()}
+		},
 	}
 	for _, name := range slices.Sorted(maps.Keys(shapes)) {
 		t.Run(name, func(t *testing.T) {
@@ -646,8 +726,11 @@ func TestScaleOddShapes(t *testing.T) {
 	}
 }
 
-// scaleRichLib is a dependency whose facts the rich program uses: links, leaks, fresh results.
+// scaleRichLib is a dependency whose facts the rich program uses: links, leaks, fresh results,
+// exported concrete error-pointer functions (errcheck.FuncFact), and an io.Closer resource.
 const scaleRichLib = `package lib
+
+import "io"
 
 type Node struct {
 	Next, Prev *Node
@@ -665,12 +748,52 @@ func First(n *Node) *Node   { return n.Next }
 func Fresh() *Node          { return &Node{} }
 func Pair() (*Node, *Node)  { return &Node{}, &Node{} }
 func Tagged(n *Node, k string, v *Node) { if n.Tag == nil { n.Tag = map[string]*Node{} }; n.Tag[k] = v }
+
+type CustomErr struct {
+	Code int
+}
+
+func (e *CustomErr) Error() string { return "custom error" }
+
+func MayNilErr(b bool) *CustomErr {
+	if b {
+		return nil
+	}
+	return &CustomErr{Code: 1}
+}
+
+func NonNilErr() *CustomErr {
+	return &CustomErr{Code: 2}
+}
+
+func Fallible(n int) (*Node, error) {
+	if n == 0 {
+		return nil, NonNilErr()
+	}
+	return &Node{ID: n}, nil
+}
+
+type BufCloser struct {
+	N int
+}
+
+func NewBufCloser() *BufCloser { return &BufCloser{} }
+
+func (b *BufCloser) Write(p []byte) (int, error) {
+	b.N += len(p)
+	return len(p), nil
+}
+
+func (b *BufCloser) Close() error { return nil }
+
+var _ io.Closer = (*BufCloser)(nil)
 `
 
 // scaleRichFunc is one function of the rich program, instantiated n times: many transfers per
-// function, several links and aliases per value, and several findings sharing positions.
+// function, several links and aliases per value, error-discipline hazards (ERR001-ERR005 +
+// cross-package FuncFact concrete error pointers + io.Closer), and several findings sharing positions.
 const scaleRichFunc = `
-func R%[1]d(ch chan *lib.Node, cs chan []*lib.Node, a, b *lib.Node, f func() *lib.Node, g func() *lib.Node) {
+func R%[1]d(ch chan *lib.Node, cs chan []*lib.Node, a, b *lib.Node, f func() *lib.Node, g func() *lib.Node) error {
 	x, y := lib.Pair()
 	z := lib.Fresh()
 	lib.Join(x, y)
@@ -696,6 +819,21 @@ func R%[1]d(ch chan *lib.Node, cs chan []*lib.Node, a, b *lib.Node, f func() *li
 	x.ID, y.ID, z.ID, w.ID, u.ID, v.ID, pair.ID = 1, 2, 3, 4, 5, 6, 7
 	lib.Keep(w)
 	defer lib.Keep(z)
+	// Error-discipline hazards exercising ERR001-ERR005 and cross-package FuncFact.
+	lib.Fallible(%[1]d)
+	fnNode, _ := lib.Fallible(%[1]d + 1)
+	_ = fnNode.ID
+	var err error = lib.NonNilErr()
+	if err != nil {
+		err := lib.Fallible
+		_ = err
+	}
+	bc := lib.NewBufCloser()
+	if _, werr := bc.Write([]byte("r")); werr != nil {
+		return werr
+	}
+	defer bc.Close()
+	return lib.MayNilErr(%[1]d%%2 == 0)
 }
 
 func seq%[1]d(yield func(*lib.Node) bool) {
@@ -794,6 +932,25 @@ func TestScaleDeterminism(t *testing.T) {
 	sane := scaleAnalyze(t, cliAnalyzers(), pkgs, &checker.Options{SanityCheck: true})
 	if s, _ := scaleRender(sane.graph); s != sets[0] {
 		t.Errorf("with SanityCheck (facts gob round-tripped) the finding set differs:\n%s", scaleLineDiff(sets[0], s))
+	}
+	var errcheckDiags, errcheckFuncFacts int
+	for act := range sane.graph.All() {
+		if act.Analyzer != errcheck.Analyzer {
+			continue
+		}
+		errcheckDiags += len(act.Diagnostics)
+		for _, of := range act.AllObjectFacts() {
+			if _, ok := of.Fact.(*errcheck.FuncFact); ok {
+				errcheckFuncFacts++
+			}
+		}
+	}
+	t.Logf("errcheck SanityCheck: %d findings, %d exported FuncFacts", errcheckDiags, errcheckFuncFacts)
+	if errcheckDiags == 0 {
+		t.Errorf("expected non-zero errcheck findings in TestScaleDeterminism, got 0")
+	}
+	if errcheckFuncFacts == 0 {
+		t.Errorf("expected non-zero exported errcheck FuncFact entries in TestScaleDeterminism, got 0")
 	}
 }
 
