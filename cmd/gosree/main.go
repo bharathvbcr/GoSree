@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
+	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -34,12 +35,16 @@ import (
 	"github.com/bharathvbcr/gosree/passes/errcheck"
 	"github.com/bharathvbcr/gosree/passes/ownership"
 	"github.com/bharathvbcr/gosree/passes/unsafeban"
+	gussetanalyzers "github.com/bharathvbcr/gusset/tools/gussetvet/analyzers"
 )
 
 // childEnv marks the process that runs the driver for a -json parent.
 const childEnv = "GOSREE_JSON_CHILD"
 
-var analyzers = []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, borrow.Analyzer, errcheck.Analyzer}
+var analyzers = append(
+	[]*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, borrow.Analyzer, errcheck.Analyzer},
+	gussetanalyzers.GateAnalyzers()...,
+)
 
 func main() {
 	if os.Getenv(childEnv) == "" {
@@ -158,6 +163,9 @@ func hasUnknownFlag(args []string, analyzers []*analysis.Analyzer) bool {
 	}
 	for _, a := range analyzers {
 		known[a.Name] = true
+		a.Flags.VisitAll(func(f *flag.Flag) {
+			known[a.Name+"."+f.Name] = true
+		})
 	}
 	flags, _ := scanFlags(args)
 	for _, f := range flags {

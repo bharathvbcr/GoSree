@@ -28,6 +28,7 @@ import (
 	"github.com/bharathvbcr/gosree/passes/errcheck"
 	"github.com/bharathvbcr/gosree/passes/ownership"
 	"github.com/bharathvbcr/gosree/passes/unsafeban"
+	gussetanalyzers "github.com/bharathvbcr/gusset/tools/gussetvet/analyzers"
 )
 
 const (
@@ -262,10 +263,50 @@ func cleanEnv() []string {
 	return env
 }
 
+// resolveCgoPackageDir inspects cgo-generated compiler inputs (e.g. $WORK/bXXX/*.cgo1.go)
+// and recovers the original source package directory from //line directives so that
+// go/packages can load the real package (including its import "C" preamble and sibling .c files).
+func resolveCgoPackageDir(goFiles []string) string {
+	for _, f := range goFiles {
+		if !strings.HasSuffix(f, ".cgo1.go") {
+			continue
+		}
+		data, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		for _, l := range strings.Split(string(data), "\n") {
+			l = strings.TrimSpace(l)
+			if !strings.HasPrefix(l, "//line ") {
+				continue
+			}
+			target := strings.TrimPrefix(l, "//line ")
+			if colon := strings.IndexByte(target, ':'); colon != -1 {
+				target = target[:colon]
+			}
+			target = strings.TrimSpace(target)
+			if target == "" || !strings.HasSuffix(target, ".go") {
+				continue
+			}
+			if fi, err := os.Stat(target); err == nil && !fi.IsDir() {
+				return filepath.Dir(target)
+			}
+		}
+	}
+	return ""
+}
+
 func runGoSreeAnalysis(goFiles []string) error {
+	cgoOrigDir := resolveCgoPackageDir(goFiles)
 	gosreeBin := findGosreeBin()
 	if gosreeBin != "" {
-		cmd := exec.Command(gosreeBin, goFiles...)
+		var cmd *exec.Cmd
+		if cgoOrigDir != "" {
+			cmd = exec.Command(gosreeBin, ".")
+			cmd.Dir = cgoOrigDir
+		} else {
+			cmd = exec.Command(gosreeBin, goFiles...)
+		}
 		cmd.Env = cleanEnv()
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
@@ -276,36 +317,47 @@ func runGoSreeAnalysis(goFiles []string) error {
 	}
 
 	// Fallback to in-process analysis using the registered analysis passes.
-	return runInProcessAnalysis(goFiles)
+	return runInProcessAnalysis(goFiles, cgoOrigDir)
 }
 
-func runInProcessAnalysis(goFiles []string) error {
-	var absFiles []string
-	for _, f := range goFiles {
-		abs, err := filepath.Abs(f)
-		if err == nil {
-			absFiles = append(absFiles, abs)
-		} else {
-			absFiles = append(absFiles, f)
+func runInProcessAnalysis(goFiles []string, cgoOrigDir string) error {
+	var (
+		dir      string
+		patterns []string
+	)
+	if cgoOrigDir != "" {
+		dir = cgoOrigDir
+		patterns = []string{"."}
+	} else {
+		var absFiles []string
+		for _, f := range goFiles {
+			abs, err := filepath.Abs(f)
+			if err == nil {
+				absFiles = append(absFiles, abs)
+			} else {
+				absFiles = append(absFiles, f)
+			}
 		}
+		dir = filepath.Dir(absFiles[0])
+		patterns = absFiles
 	}
-	dir := filepath.Dir(absFiles[0])
 	cfg := &packages.Config{
 		Mode: packages.LoadAllSyntax,
 		Dir:  dir,
+		Env:  cleanEnv(),
 	}
-	pkgs, err := packages.Load(cfg, absFiles...)
+	pkgs, err := packages.Load(cfg, patterns...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gosree-gate: failed to load package: %v\n", err)
 		return err
 	}
-	analyzers := []*analysis.Analyzer{
+	analyzers := append([]*analysis.Analyzer{
 		annot.Analyzer,
 		unsafeban.Analyzer,
 		ownership.Analyzer,
 		borrow.Analyzer,
 		errcheck.Analyzer,
-	}
+	}, gussetanalyzers.GateAnalyzers()...)
 	graph, err := checker.Analyze(analyzers, pkgs, nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gosree-gate: analysis failed: %v\n", err)

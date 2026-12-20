@@ -58,6 +58,9 @@ func TestGosreeFlags(t *testing.T) {
 
 	expected := map[string]bool{
 		"borrow":        false,
+		"gussetr4":      false,
+		"gussetr5":      false,
+		"gussetr6":      false,
 		"safeannot":     false,
 		"safeerr":       false,
 		"safeownership": false,

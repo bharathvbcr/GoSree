@@ -404,3 +404,101 @@ func main() {
 		t.Errorf("gate breached: object file %s was created despite SAFE001 violation with symlink stdlib evasion!", outObj)
 	}
 }
+
+// TestGateToolexecRejectsPlantedR4Violation verifies that `go build -toolexec=gosree-gate`
+// rejects a cgo package containing a Gusset R4 allocator-symmetry violation (macro-aliased
+// free in the C preamble) before emitting a binary.
+func TestGateToolexecRejectsPlantedR4Violation(t *testing.T) {
+	gateBin, gosreeBin := getGateAndGosreeBins(t)
+
+	tmpDir := t.TempDir()
+	goMod := "module example.com/r4bad\n\ngo 1.24\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte(goMod), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := `package main
+
+/*
+#include <stdlib.h>
+#define MY_FREE(p) free(p)
+static void bad_release(void *p) {
+	MY_FREE(p);
+}
+*/
+import "C"
+
+func main() {
+	C.bad_release(nil)
+}
+`
+	if err := os.WriteFile(filepath.Join(tmpDir, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outBin := filepath.Join(tmpDir, "r4bad")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "go", "build", "-toolexec="+gateBin, "-o", outBin, ".")
+	cmd.Dir = tmpDir
+	cmd.Env = append(os.Environ(), "GOSREE_BIN="+gosreeBin)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("gate breached: go build -toolexec succeeded despite planted R4 violation!\noutput:\n%s", string(out))
+	}
+	if !strings.Contains(string(out), "R4:") {
+		t.Errorf("expected R4 diagnostic in go build -toolexec output, got:\n%s", string(out))
+	}
+	if _, statErr := os.Stat(outBin); !os.IsNotExist(statErr) {
+		t.Errorf("gate breached: output binary %s was created despite R4 violation", outBin)
+	}
+}
+
+// TestGateToolexecRejectsPlantedR5Violation verifies that `go build -toolexec=gosree-gate`
+// rejects a cgo package containing a Gusset R5 violation (C preamble trampoline calling an
+// exported Rust symbol without #cgo noescape/nocallback) before emitting a binary.
+func TestGateToolexecRejectsPlantedR5Violation(t *testing.T) {
+	gateBin, gosreeBin := getGateAndGosreeBins(t)
+
+	tmpDir := t.TempDir()
+	goMod := "module example.com/r5bad\n\ngo 1.24\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte(goMod), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := `package main
+
+/*
+#include <stdint.h>
+static int32_t gusset_submit(void) { return 0; }
+static int32_t sneak_trampoline(void) {
+	return gusset_submit();
+}
+*/
+import "C"
+
+func main() {
+	_ = C.sneak_trampoline()
+}
+`
+	if err := os.WriteFile(filepath.Join(tmpDir, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outBin := filepath.Join(tmpDir, "r5bad")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "go", "build", "-toolexec="+gateBin, "-o", outBin, ".")
+	cmd.Dir = tmpDir
+	cmd.Env = append(os.Environ(), "GOSREE_BIN="+gosreeBin)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("gate breached: go build -toolexec succeeded despite planted R5 violation!\noutput:\n%s", string(out))
+	}
+	if !strings.Contains(string(out), "R5:") {
+		t.Errorf("expected R5 diagnostic in go build -toolexec output, got:\n%s", string(out))
+	}
+	if _, statErr := os.Stat(outBin); !os.IsNotExist(statErr) {
+		t.Errorf("gate breached: output binary %s was created despite R5 violation", outBin)
+	}
+}
