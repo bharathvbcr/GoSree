@@ -108,8 +108,8 @@ func embeddedGroup() {
 	j.ID = 1 // FP(SAFE003): Go and Wait reach the embedded WaitGroup through two FieldAddr values, so waitCalls (Args[0] != recv) finds no Wait
 }
 
-// FP: an idiomatic select-based join, with an exit on cancellation. The receive in a select is not
-// a recognised acquire.
+// control: an idiomatic select-based join, with an exit on cancellation that still receives from
+// done. Both select arms join done before reaching j.ID = 1.
 func selectJoin(ctx context.Context) {
 	j := &Job{}
 	done := make(chan struct{})
@@ -122,7 +122,7 @@ func selectJoin(ctx context.Context) {
 	case <-ctx.Done():
 		<-done
 	}
-	j.ID = 1 // FP(SAFE003): both select arms receive from done before reaching here; a receive inside a select is never an acquire (syncObj.walk, Select case)
+	j.ID = 1
 }
 
 // control: plain channel join.

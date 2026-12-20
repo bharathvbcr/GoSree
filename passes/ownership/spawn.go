@@ -119,12 +119,16 @@ func (sp spawnSite) closure() (*ssa.Function, *ssa.MakeClosure) {
 // soleSpawn returns the spawn site that starts mc when that is mc's only use. With once set it also
 // requires the site to be outside any loop, so each run of the parent starts exactly one instance.
 func soleSpawn(mc *ssa.MakeClosure, once bool) ssa.Instruction {
+	return soleSpawnWithState(nil, mc, once)
+}
+
+func soleSpawnWithState(st *state, mc *ssa.MakeClosure, once bool) ssa.Instruction {
 	var start ssa.Instruction
 	for _, r := range *mc.Referrers() {
 		if _, dbg := r.(*ssa.DebugRef); dbg {
 			continue
 		}
-		sp, ok := spawnOf(r)
+		sp, ok := spawnOfWithState(st, r, mc)
 		if !ok || start != nil || sp.fn != mc || usedAsArg(r, mc, sp.arg) {
 			return nil
 		}
@@ -134,6 +138,36 @@ func soleSpawn(mc *ssa.MakeClosure, once bool) ssa.Instruction {
 		return nil
 	}
 	return start
+}
+
+// spawnOfWithState extends spawnOf to also recognise static calls to functions whose summary marks
+// the callback parameter as spawned (FuncFact.Spawns), such as (*raftState).goFunc.
+func spawnOfWithState(st *state, ins ssa.Instruction, target ssa.Value) (spawnSite, bool) {
+	if sp, ok := spawnOf(ins); ok {
+		return sp, true
+	}
+	if st == nil {
+		return spawnSite{}, false
+	}
+	c, ok := ins.(*ssa.Call)
+	if !ok {
+		return spawnSite{}, false
+	}
+	cc := c.Common()
+	if cc.IsInvoke() {
+		return spawnSite{}, false
+	}
+	callee := cc.StaticCallee()
+	if callee == nil {
+		return spawnSite{}, false
+	}
+	sum := st.summary(callee)
+	for i, a := range cc.Args {
+		if (target == nil || a == target) && sum.spawns(i) {
+			return spawnSite{ins: ins, fn: a, arg: i, via: calleeName(callee)}, true
+		}
+	}
+	return spawnSite{}, false
 }
 
 // usedAsArg reports whether v is passed to ins in any argument position other than skip.
