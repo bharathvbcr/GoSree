@@ -9,5 +9,5 @@ description = "GoSree abstract-interpretation CFG/SSA solver for error-disciplin
 name = "gosree_errsolve"
 path = "src/lib.rs"
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+[lints]
+workspace = true
