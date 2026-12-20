@@ -151,6 +151,25 @@ jobs:
           fi
           go test -timeout 30m -count=1 ./...
 
+      - name: Cross-target pure-Go fallback verification
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          for target in freebsd:amd64 openbsd:amd64 netbsd:amd64 illumos:amd64 solaris:amd64 aix:ppc64; do
+            os="${target%%:*}"
+            arch="${target##*:}"
+            files="$(GOOS="$os" GOARCH="$arch" CGO_ENABLED=1 go list -f '{{.GoFiles}} {{.CgoFiles}}' ./internal/gusseterr)"
+            echo "$os/$arch CGO_ENABLED=1: $files"
+            echo "$files" | grep -q "engine_other.go"
+            # A `!`-negated command never trips `set -e`, so fail explicitly.
+            if echo "$files" | grep -q "engine_unix.go"; then
+              echo "::error::$os/$arch selected engine_unix.go"
+              exit 1
+            fi
+          done
+
       - name: Bounded Go differential smoke fuzzing
         shell: bash
         env:
