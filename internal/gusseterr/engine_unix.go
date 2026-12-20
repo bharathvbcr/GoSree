@@ -29,20 +29,75 @@ const (
 	poolSize                   = 4
 )
 
+type engineBuffer interface {
+	Bytes() []byte
+	Free() error
+}
+
+type engineHandle interface {
+	Call(ctx context.Context, payload []byte) ([]byte, error)
+	NewBuffer(size int) (engineBuffer, error)
+	CallBuffer(ctx context.Context, in engineBuffer) (engineBuffer, error)
+	Close() error
+}
+
+type gussetHandleAdapter struct {
+	*gusset.Handle
+}
+
+func (a gussetHandleAdapter) NewBuffer(size int) (engineBuffer, error) {
+	b, err := a.Handle.NewBuffer(size)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func (a gussetHandleAdapter) CallBuffer(ctx context.Context, in engineBuffer) (engineBuffer, error) {
+	b, err := a.Handle.CallBuffer(ctx, in.(*gusset.Buffer))
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+type managedHandle struct {
+	engineHandle
+}
+
 var (
 	registerOnce sync.Once
 	registerErr  error
 
 	engineMu  sync.Mutex
-	current   atomic.Pointer[gusset.Handle]
+	current   atomic.Pointer[managedHandle]
 	closed    atomic.Bool
 	opens     atomic.Int64
 	crossings atomic.Int64
+
+	openHandle     = defaultOpenHandle
+	shutdownGusset = gusset.Shutdown
 )
 
+var cGosreeGussetInit = func() int {
+	return int(C.gosree_gusset_init())
+}
+
+func defaultOpenHandle() (engineHandle, error) {
+	h, err := gusset.Open(gusset.WithPoolSize(poolSize))
+	if err != nil {
+		return nil, err
+	}
+	return gussetHandleAdapter{h}, nil
+}
+
 func register() error {
-	if n := C.gosree_gusset_init(); n != 0 {
-		return fmt.Errorf("gusseterr: %d engine opcodes failed to register", int(n))
+	n := cGosreeGussetInit()
+	if n < 0 {
+		return fmt.Errorf("gusseterr: engine initialization panicked (code %d)", n)
+	}
+	if n != 0 {
+		return fmt.Errorf("gusseterr: %d engine opcodes failed to register", n)
 	}
 	return nil
 }
@@ -56,7 +111,7 @@ func Crossings() int64 { return crossings.Load() }
 // Opens reports the total number of shared handles opened in this process.
 func Opens() int64 { return opens.Load() }
 
-func sharedHandle() (*gusset.Handle, error) {
+func sharedHandle() (*managedHandle, error) {
 	if h := current.Load(); h != nil {
 		return h, nil
 	}
@@ -72,16 +127,17 @@ func sharedHandle() (*gusset.Handle, error) {
 	if registerErr != nil {
 		return nil, registerErr
 	}
-	h, err := gusset.Open(gusset.WithPoolSize(poolSize))
+	raw, err := openHandle()
 	if err != nil {
 		return nil, err
 	}
+	h := &managedHandle{engineHandle: raw}
 	opens.Add(1)
 	current.Store(h)
 	return h, nil
 }
 
-func retire(h *gusset.Handle) {
+func retire(h *managedHandle) {
 	if current.CompareAndSwap(h, nil) {
 		go func() { _ = h.Close() }()
 	}
@@ -91,7 +147,7 @@ func poisoned(err error) bool {
 	return errors.Is(err, gusset.ErrPanic) || errors.Is(err, gusset.ErrPoisoned)
 }
 
-func roundTrip(ctx context.Context, h *gusset.Handle, frame []byte) ([]byte, error) {
+func roundTrip(ctx context.Context, h *managedHandle, frame []byte) ([]byte, error) {
 	if len(frame) <= maxInlineFrame {
 		return h.Call(ctx, frame)
 	}
@@ -224,14 +280,19 @@ func SelfTest(ctx context.Context) error {
 	return Check(ctx)
 }
 
+var drainGussetLogs = gusset.DrainLogs
+
 // DrainLogs drains Gusset's internal Rust log ring into w.
 func DrainLogs(w io.Writer) (int, error) {
 	buf := make([]byte, 64<<10)
 	total := 0
 	for {
-		n := gusset.DrainLogs(buf)
-		if n == 0 {
+		n := drainGussetLogs(buf)
+		if n <= 0 {
 			return total, nil
+		}
+		if n > len(buf) {
+			n = len(buf)
 		}
 		wrote, err := w.Write(buf[:n])
 		total += wrote
@@ -264,9 +325,7 @@ func Shutdown(drain time.Duration) error {
 	engineMu.Lock()
 	closed.Store(true)
 	engineMu.Unlock()
-	if err := gusset.Shutdown(drain); err != nil {
-		current.Store(nil)
-		return err
-	}
-	return Close()
+	shutdownErr := shutdownGusset(drain)
+	closeErr := Close()
+	return errors.Join(shutdownErr, closeErr)
 }

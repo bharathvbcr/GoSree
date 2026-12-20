@@ -110,7 +110,7 @@ func goClosure(w io.WriteCloser, done chan struct{}) {
 
 func closureClosesDeferred(w io.WriteCloser) {
 	_, _ = w.Write(nil)
-	defer func() { w.Close() }() // MISS
+	defer func() { w.Close() }() // want "ERR005"
 }
 
 func closureClosesStored(w io.WriteCloser, h *holder) {
@@ -121,7 +121,7 @@ func closureClosesStored(w io.WriteCloser, h *holder) {
 
 func returned(w io.WriteCloser) func() {
 	_, _ = w.Write(nil)
-	return func() { w.Close() } // MISS
+	return func() { w.Close() } // want "ERR005"
 }
 
 // The address of the captured variable is taken in the closure.

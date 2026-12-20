@@ -291,7 +291,7 @@ The random package generator also produces bodyless (zero-block) functions, `Fun
 
 `TestSelfTestAndPanicFirewall` skips when `NativeActive()` is false. The differential and concurrency tests still run on a non-native build, but there both sides are the oracle, so they do not compare anything; treat a pass there as exercising the encoder and oracle only. On the Rust side, `gosree-errsolve` and `gusset-engine` carry their own `#[cfg(test)]` unit tests (for example an empty-package round trip and init idempotence in `rust/gusset-engine/src/lib.rs`), as well as formal integration tests ([`rust/gosree-errsolve/tests/formal_lattice.rs`](../rust/gosree-errsolve/tests/formal_lattice.rs)) proving monotonic fixpoint convergence without oscillation on cyclic CFGs, exact framing verification, and diamond phi predecessor propagation.
 
-[`bench_test.go`](../internal/gusseterr/bench_test.go) defines `BenchmarkSolvePackageAB`: for a 50-function and a 200-function random package it measures the oracle (`GoOracle`) and the native engine (`RustGusset`) on the same encoded frame, reporting allocations and bytes processed. It is a measurement harness; this document makes no claim about its results.
+[`bench_test.go`](../internal/gusseterr/bench_test.go) defines `BenchmarkSolvePackageAB`: across a deterministic sweep from 1-function (~271 B) through 200-function (~132 KB) random packages spanning both sides of `maxInlineFrame` (`4096` bytes), it measures the oracle (`GoOracle`) and the native engine (`RustGusset`) on the same encoded frame, reporting allocations and bytes processed. It is a measurement harness; this document makes no claim about its results.
 
 ### 5.2 Cross-package facts
 
@@ -303,7 +303,7 @@ The analyzer's result is a `*Summary` with `FunctionsAnalyzed`, `FindingsReporte
 
 ### 5.4 Stress families
 
-The stress harness (`tests/stress`) runs all five analyzers, including `errcheck.Analyzer` (`cliAnalyzers` in `harness_test.go`), over `tests/stress/testdata/src`. Its marker convention is `HIT(CODE)` (must fire; a regression lock), `MISS(CODE): reason` (a known hole; the suite goes red if it starts firing so it can be promoted), and `FP(CODE)`. The error-discipline fixtures are:
+The stress harness (`tests/stress`) runs all seven analyzers, including `errcheck.Analyzer` (`cliAnalyzers` in `harness_test.go`), over `tests/stress/testdata/src`. Its marker convention is `HIT(CODE)` (must fire; a regression lock), `MISS(CODE): reason` (a known hole; the suite goes red if it starts firing so it can be promoted), and `FP(CODE)`. The error-discipline fixtures are:
 
 | Package | Targets |
 |---------|---------|
@@ -332,18 +332,18 @@ With the Rust library built (Section 6), both packages pass (`go test -count=1`,
 The native engine needs three things to be true at link time.
 
 1. **A sibling Gusset checkout at the pinned commit.** The umbrella crate has a Cargo path dependency on `../../../gusset/crates/gusset` (`rust/gusset-engine/Cargo.toml`), which resolves to a checkout next to this repository's root. The Go half of Gusset comes from the module version in `go.mod` (commit `0ab48ca`), so the sibling must be at that commit. CI asserts that the two match.
-2. **The Rust static library.** From `rust/`, run:
+2. **The Rust static library (built and staged).** From the repository root, run:
 
    ```bash
-   cargo build --release
+   bash scripts/build-gusset.sh
    ```
 
-   The workspace (`rust/Cargo.toml`) has two members: `gosree-errsolve` (the solver, an ordinary library) and `gusset-engine`. The latter's `[lib]` is named `gusset` with `crate-type = ["staticlib", "rlib"]`, so it produces `libgusset.a`. That name is required because the Go package `gusset` links with `-lgusset`; Gusset's own `AGENTS.md` records that the umbrella crate's `[lib] name`, not its package name, controls the archive name. The package name is `gosree-gusset-engine`. The output lands in `rust/target/release/`, which is git-ignored.
-3. **The linker path.** `engine_unix.go` adds `-L${SRCDIR}/../../rust/target/release` to `LDFLAGS`. Gusset's own cgo file, `internal/ffi/ffi.go` in the Gusset module, links `-lgusset` and adds its own `target/release` and `target/debug` to the search path. In the module cache those directories do not exist, so the linker warns `search path ... not found` and finds the archive through `engine_unix.go`'s path. The comment in `gusset-engine/Cargo.toml` says the umbrella archive is meant to replace Gusset's placeholder archive on the linker search path.
+   This runs `cargo build --manifest-path rust/Cargo.toml --locked --release` and then `bash scripts/stage-gusset.sh`. The workspace (`rust/Cargo.toml`) has two members: `gosree-errsolve` (the solver, an ordinary library) and `gusset-engine`. The latter's `[lib]` is named `gusset` with `crate-type = ["staticlib", "rlib"]`, so Cargo produces `rust/target/release/libgusset.a`. That name is required because the Go package `gusset` links with `-lgusset`; Gusset's own `AGENTS.md` records that the umbrella crate's `[lib] name`, not its package name, controls the archive name. The package name is `gosree-gusset-engine`. `scripts/stage-gusset.sh` (which can also be run on its own against an already-built release archive) strips LTO bitcode sections and writes the staged archive to `rust/target/gusset/libgusset.a` (`rust/target/` is git-ignored).
+3. **The linker path.** `engine_unix.go` adds `-L${SRCDIR}/../../rust/target/gusset` to `LDFLAGS`. Gusset's own cgo file, `internal/ffi/ffi.go` in the Gusset module, links `-lgusset` and adds its own `target/release` and `target/debug` to the search path. In the module cache those directories do not exist, so the linker warns `search path ... not found` and finds the staged archive through `engine_unix.go`'s path. The comment in `gusset-engine/Cargo.toml` says the umbrella archive is meant to replace Gusset's placeholder archive on the linker search path.
 
 The umbrella is the single Rust staticlib in the Go binary. It owns the `Counting<System>` global allocator, installs the solver on opcode 0, and registers the self-test panic opcode (the crate comment of `rust/gusset-engine/src/lib.rs`).
 
-**Without cgo, or off unix.** `engine_unix.go` is excluded and `engine_other.go` is used: no Rust toolchain is needed and no Gusset code is linked into this package, the build needs no `rust/target`, and `Summary.UsedRustGusset` is false. The analyzer's results are the oracle's, which parity testing holds equal to the native engine's on the tested inputs. With cgo enabled on unix but no `rust/target/release/libgusset.a` built, a build of `./cmd/gosree` fails at link time with `ld: library 'gusset' not found` (observed 2026-11-11 in a clean clone, with Gusset coming from the module cache). Under the old `replace => ../gusset` the error was an undefined `_gosree_gusset_init` instead, because the linker fell back to the placeholder archive in the sibling's `target/release`. There is no fallback at link time, since the choice is made by build tags, not by probing for the library. `CGO_ENABLED=0` builds and uses the pure-Go oracle.
+**Without cgo, or off unix.** `engine_unix.go` is excluded and `engine_other.go` is used: no Rust toolchain is needed and no Gusset code is linked into this package, the build needs no `rust/target`, and `Summary.UsedRustGusset` is false. The analyzer's results are the oracle's, which parity testing holds equal to the native engine's on the tested inputs. With cgo enabled on unix but no `rust/target/gusset/libgusset.a` staged, a build of `./cmd/gosree` fails at link time with `ld: library 'gusset' not found` (observed 2026-11-11 in a clean clone, with Gusset coming from the module cache). Under the old `replace => ../gusset` the error was an undefined `_gosree_gusset_init` instead, because the linker fell back to the placeholder archive in the sibling's `target/release`. There is no fallback at link time, since the choice is made by build tags, not by probing for the library. `CGO_ENABLED=0` builds and uses the pure-Go oracle.
 
 ---
 
