@@ -477,19 +477,14 @@ func (st *state) checkInitClosures(fns []*ssa.Function) {
 		}
 		regPos := posOf(s.ins, s.ins)
 		sp := spawnSite{
-			ins:      s.ins,
-			fn:       s.val,
-			via:      "package variable " + s.g.Name(),
-			repeated: true,
+			ins:     s.ins,
+			fn:      s.val,
+			via:     "package variable " + s.g.Name(),
+			spawner: spawner{repeated: true},
 		}
-		muted := st.ix.Suppressed(regPos)
-		before := st.mutedFindings
-		st.muted, st.transferAt = muted, regPos
+		st.transferMuted, st.transferAt = false, regPos
 		st.checkHandlerWrites(sp, regPos)
-		st.muted, st.transferAt = false, token.NoPos
-		if muted && st.mutedFindings > before {
-			st.ix.Mute(regPos)
-		}
+		st.transferMuted, st.transferAt = false, token.NoPos
 	}
 }
 
@@ -568,8 +563,8 @@ func (st *state) concurrentGlobals(fns []*ssa.Function) map[*ssa.Global]bool {
 					}
 				}
 			}
-			if sp, ok := spawnOf(ins); ok {
-				if sf := spawnedFunc(st.ssa.Pkg.Prog, sp.fn, sp.repeated); sf != nil {
+			if sp, ok := st.spawnOf(fn, ins); ok {
+				if sf := spawnedFunc(st.ssa.Pkg.Prog, sp.fn, sp.handlerMethod); sf != nil {
 					enqueue(sf)
 				}
 				enqueueVal(fn, sp.fn)

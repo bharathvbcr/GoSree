@@ -28,7 +28,7 @@ func main() {
 		_ = s
 	}()
 	for i := 0; i < 1000; i++ {
-		*a = [2]Config{} // MISS(SAFE005): rewrites a[0], the imm value the reader holds
+		*a = [2]Config{} // HIT(SAFE005): rewrites a[0], the imm value the reader holds
 	}
 	wg.Wait()
 }
