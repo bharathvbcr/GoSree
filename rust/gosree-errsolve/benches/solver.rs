@@ -111,11 +111,14 @@ fn hub_chain(n: usize, hub_first: bool, callers_first: bool, closed: bool) -> Ve
         src_slot: NONE_U32,
         nil_hint: ASSIGN_NIL_NON_NIL,
         writable_hint: 0,
+        synthetic_copy: 0,
     });
     funcs[hub] = Some(FuncIR {
         flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
         slot_flags: vec![0, 0],
         tuples: vec![],
+        paths: vec![],
+        closure_effects: vec![],
         blocks: vec![BlockIR {
             phis: vec![],
             ops: hub_ops,
@@ -141,6 +144,8 @@ fn hub_chain(n: usize, hub_first: bool, callers_first: bool, closed: bool) -> Ve
                 flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
                 slot_flags: vec![0],
                 tuples: vec![],
+                paths: vec![],
+                closure_effects: vec![],
                 blocks: vec![BlockIR {
                     phis: vec![],
                     ops,
@@ -156,6 +161,8 @@ fn hub_chain(n: usize, hub_first: bool, callers_first: bool, closed: bool) -> Ve
                 flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
                 slot_flags: vec![0],
                 tuples: vec![],
+                paths: vec![],
+                closure_effects: vec![],
                 blocks: vec![BlockIR {
                     phis: vec![],
                     ops: vec![OpIR::CallConcretePtr {
@@ -199,11 +206,14 @@ fn hub_ladder(n: usize) -> Vec<FuncIR> {
         src_slot: NONE_U32,
         nil_hint: ASSIGN_NIL_NON_NIL,
         writable_hint: 0,
+        synthetic_copy: 0,
     });
     funcs.push(FuncIR {
         flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
         slot_flags: vec![0, 0],
         tuples: vec![],
+        paths: vec![],
+        closure_effects: vec![],
         blocks: vec![BlockIR {
             phis: vec![],
             ops: hub_ops,
@@ -250,6 +260,8 @@ fn hub_ladder(n: usize) -> Vec<FuncIR> {
             flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
             slot_flags: vec![0, 0, 0],
             tuples: vec![],
+            paths: vec![],
+            closure_effects: vec![],
             blocks: vec![BlockIR {
                 phis: vec![],
                 ops,
@@ -274,6 +286,8 @@ fn scattered_two_chain_package(n: usize) -> Vec<FuncIR> {
                 flags: FUNC_RETURNS_CONCRETE_ERR_PTR | FUNC_EXTERNAL_MAY_NIL,
                 slot_flags: vec![],
                 tuples: vec![],
+                paths: vec![],
+                closure_effects: vec![],
                 blocks: vec![],
             }
         } else if k == end {
@@ -281,6 +295,8 @@ fn scattered_two_chain_package(n: usize) -> Vec<FuncIR> {
                 flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
                 slot_flags: vec![0],
                 tuples: vec![],
+                paths: vec![],
+                closure_effects: vec![],
                 blocks: vec![BlockIR {
                     phis: vec![],
                     ops: vec![OpIR::AssignSlot {
@@ -289,6 +305,7 @@ fn scattered_two_chain_package(n: usize) -> Vec<FuncIR> {
                         src_slot: NONE_U32,
                         nil_hint: ASSIGN_NIL_NON_NIL,
                         writable_hint: 0,
+                        synthetic_copy: 0,
                     }],
                     term: Terminator::Return {
                         site_id: 2,
@@ -302,6 +319,8 @@ fn scattered_two_chain_package(n: usize) -> Vec<FuncIR> {
                 flags: FUNC_RETURNS_CONCRETE_ERR_PTR,
                 slot_flags: vec![0],
                 tuples: vec![],
+                paths: vec![],
+                closure_effects: vec![],
                 blocks: vec![BlockIR {
                     phis: vec![],
                     ops: vec![
@@ -422,6 +441,7 @@ fn synthetic_mixed_cfg(n_funcs: usize, n_blocks: usize) -> Vec<FuncIR> {
                         },
                         nil_hint: (rng.next_usize(4)) as u8,
                         writable_hint: 0,
+                        synthetic_copy: 0,
                     },
                     4 => OpIR::CallConcretePtr {
                         site_id: site_seq,
@@ -448,11 +468,15 @@ fn synthetic_mixed_cfg(n_funcs: usize, n_blocks: usize) -> Vec<FuncIR> {
                     9 => OpIR::MarkWritable {
                         site_id: site_seq,
                         res_slot: 3,
+                        path_id: NONE_U32,
                     },
                     _ => OpIR::UnhandledClose {
                         site_id: site_seq,
                         res_slot: 3,
                         is_defer: rng.next_usize(2) == 0,
+                        path_id: NONE_U32,
+                        defer_scope_func_idx: NONE_U32,
+                        defer_scope_slot: NONE_U32,
                     },
                 };
                 ops.push(op);
@@ -499,6 +523,8 @@ fn synthetic_mixed_cfg(n_funcs: usize, n_blocks: usize) -> Vec<FuncIR> {
             flags,
             slot_flags,
             tuples,
+            paths: vec![],
+            closure_effects: vec![],
             blocks,
         });
     }
