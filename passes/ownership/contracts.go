@@ -1950,7 +1950,7 @@ func (st *question) forwardTargetEffect(caller *ssa.Function, target ssa.Value, 
 					targetName = methodName
 				}
 			}
-			if st.ssa != nil && st.ssa.Pkg != nil && st.ssa.Pkg.Prog != nil {
+			if st.ssa != nil && st.ssa.Pkg != nil && st.ssa.Pkg.Prog != nil && st.interfaceMethodMayTransfer(target.Type(), methodName) {
 				concretes, _ := st.resolveInterfaceTypes(caller, target)
 				for _, ct := range concretes {
 					sel := st.ssa.Pkg.Prog.MethodSets.MethodSet(ct).Lookup(st.pass.Pkg, methodName)

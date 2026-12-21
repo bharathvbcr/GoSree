@@ -2401,7 +2401,20 @@ func (st *state) interfaceMethodMayTransfer(recvType types.Type, methodName stri
 		}
 	}
 	if st.contracts != nil {
+		var want *types.Signature
+		if recvType != nil {
+			if iface, ok := recvType.Underlying().(*types.Interface); ok {
+				for i := range iface.NumMethods() {
+					if im := iface.Method(i); im.Name() == methodName {
+						want, _ = im.Type().(*types.Signature)
+					}
+				}
+			}
+		}
 		for _, mFn := range st.contracts.methodsNamed[methodName] {
+			if want != nil && !sameSignature(mFn.Signature, want, mFn.TypeParams().Len() > 0 || mFn.Signature.RecvTypeParams().Len() > 0) {
+				continue
+			}
 			sum := st.summary(mFn)
 			if sum.hasAnyTransfer() {
 				return true

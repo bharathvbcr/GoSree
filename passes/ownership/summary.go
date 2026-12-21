@@ -619,7 +619,7 @@ func (s *summary) hasAnyTransfer() bool {
 		return false
 	}
 	for _, tk := range s.transferParam {
-		if tk != transferNone {
+		if tk.emitsTransfer() {
 			return true
 		}
 	}
