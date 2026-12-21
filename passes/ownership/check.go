@@ -381,6 +381,15 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 		}
 	}
 
+	// 3b. Passing a borrow to an unannotated spawning helper (transferSpawn).
+	if strings.HasPrefix(t.what, "transferred to a goroutine by ") {
+		if vr, name, kindStr := st.identifyBorrow(g, t); vr != nil {
+			msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: %s", name, kindStr, t.what)
+			st.report(t.pos, BorrowEscape, msg)
+			return true
+		}
+	}
+
 	// 4. Moving a local borrow via cap.Move, passing to an owned (iso) parameter, or publishing via a capability contract
 	if _, isParam := t.v.(*ssa.Parameter); !isParam || isCapContractTransferWhat(t.what) {
 		if t.what == "moved by cap.Move" || strings.HasPrefix(t.what, "passed to owned parameter ") || isCapContractTransferWhat(t.what) {
@@ -1201,13 +1210,21 @@ func (st *state) borrowsInClosureValue(g *graph, v ssa.Value) []capturedBorrow {
 
 // checkBorrowCalls reports CAP003 when a stack-scoped borrow is passed to a callee parameter
 // whose summary indicates the callee transfers that parameter across a goroutine boundary
-// (FuncFact.Crosses), such as unannotated spawning helpers and generic spawning helpers.
+// (transferSpawn or transferCrosses), such as unannotated spawning helpers and generic spawning helpers.
 func (st *state) checkBorrowCalls(g *graph) {
 	if g == nil || g.fn == nil {
 		return
 	}
+	type callTransferKey struct {
+		ins ssa.Instruction
+		v   ssa.Value
+	}
+	transferred := make(map[callTransferKey]bool, len(g.transfers))
+	for _, t := range g.transfers {
+		transferred[callTransferKey{t.instr, t.v}] = true
+	}
 	checkArg := func(callIns *ssa.Call, sum *summary, paramIdx int, arg ssa.Value, calleeDesc string) {
-		if sum == nil || sum.pessimistic || !sum.crosses(paramIdx) || sum.isIso(paramIdx) || sum.spawns(paramIdx) {
+		if sum.transferKind(paramIdx) != transferCrosses {
 			return
 		}
 		if vr, name, kindStr := st.borrowFromVal(arg); vr != nil {
@@ -1215,7 +1232,7 @@ func (st *state) checkBorrowCalls(g *graph) {
 			st.report(posOf(callIns, callIns), BorrowEscape, msg)
 			return
 		}
-		if len(closureCandidates(arg)) > 0 {
+		if !transferred[callTransferKey{callIns, arg}] && len(closureCandidates(arg)) > 0 {
 			for _, b := range st.borrowsInClosureValue(g, arg) {
 				msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: passed to %s, which starts a goroutine with it", b.name, b.kindStr, calleeDesc)
 				st.report(posOf(callIns, callIns), BorrowEscape, msg)
@@ -1258,10 +1275,8 @@ func (st *state) checkBorrowCalls(g *graph) {
 				}
 			} else if gf, gv := st.globalFuncFact(cc.Value); gf != nil {
 				sum := &summary{
-					isoParam:     gf.Summary.Iso,
-					spawnParam:   gf.Summary.Spawns,
-					crossesParam: gf.Summary.Crosses,
-					pessimistic:  gf.Summary.Unknown,
+					transferParam: transferKindsFromFact(gf.Summary),
+					pessimistic:   gf.Summary.Unknown,
 				}
 				for i, a := range cc.Args {
 					checkArg(callIns, sum, i, a, gv.Name())

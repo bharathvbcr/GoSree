@@ -449,8 +449,12 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			}
 		} else {
 			f.Leaks = append([]bool(nil), s.leakParam...)
-			f.Spawns = append([]bool(nil), s.spawnParam...)
-			f.Crosses = append([]bool(nil), s.crossesParam...)
+			f.Spawns = make([]bool, len(fn.Params))
+			f.Crosses = make([]bool, len(fn.Params))
+			for i := range fn.Params {
+				f.Spawns[i] = s.spawns(i)
+				f.Crosses[i] = s.crosses(i)
+			}
 			f.Writes = append([]bool(nil), s.writeParam...)
 			f.Reads = append([]bool(nil), s.readParam...)
 			f.ReflectsStruct = append([]bool(nil), s.reflectParam...)
@@ -461,6 +465,9 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.FreshResult = append([]bool(nil), s.freshResult...)
 			if acq != nil {
 				f.Acquires = append([]acquire(nil), acq[fn]...)
+			}
+			if rules := st.callForwardsOf(fn); len(rules) > 0 {
+				f.CallForwards = append([]CallForwardRule(nil), rules...)
 			}
 		}
 		st.pass.ExportObjectFact(obj, f)
@@ -699,6 +706,11 @@ func (st *state) exportGlobalFacts() {
 				gf.Summary.FreshResult[k] = gf.Summary.FreshResult[k] && sum.isFreshResult(k)
 			}
 			gf.Summary.Links = mergeLinks(gf.Summary.Links, sum.links)
+			for _, cf := range st.callForwardsOf(fn) {
+				if !slices.Contains(gf.Summary.CallForwards, cf) {
+					gf.Summary.CallForwards = append(gf.Summary.CallForwards, cf)
+				}
+			}
 		}
 		sort.Strings(gf.SpawnerNames)
 		st.pass.ExportObjectFact(v, gf)
