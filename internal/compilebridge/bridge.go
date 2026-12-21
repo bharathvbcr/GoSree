@@ -83,43 +83,64 @@ func FlagsForCap(k CapKind) CapFlags {
 }
 
 // BridgeConfig controls which capability package paths are recognized by the
-// compiler bridge. Aliases from any other package are treated as plain *T.
+// compiler bridge and supplies cross-package verified export data.
+// Aliases from any unrecognized package are treated as plain *T.
 type BridgeConfig struct {
 	RecognizedCapPackages map[string]bool
+	ImportedExports       *ExportTable
+	ExtraImports          map[string]*types.Package
 }
 
-// DefaultConfig returns a BridgeConfig recognizing only DefaultCapPkgPath.
+// DefaultConfig returns a BridgeConfig recognizing DefaultCapPkgPath and
+// DefaultABIPkgPath (internal/abi).
 func DefaultConfig() BridgeConfig {
 	return BridgeConfig{
 		RecognizedCapPackages: map[string]bool{
 			DefaultCapPkgPath: true,
+			DefaultABIPkgPath: true,
 		},
 	}
 }
 
 // CompileError reports a contract violation detected before optimization.
 type CompileError struct {
-	Pos     token.Position
-	Func    string
-	Param   string
-	Cap     CapKind
-	Message string
+	Pos       token.Position
+	Func      string
+	Param     string
+	Cap       CapKind
+	Directive string
+	Message   string
 }
 
 func (e CompileError) Error() string {
-	return fmt.Sprintf("%s: %s: param %s (%s): %s", e.Pos, e.Func, e.Param, e.Cap, e.Message)
+	if e.Cap != CapNone {
+		return fmt.Sprintf("%s: %s: param %s (%s): %s", e.Pos, e.Func, e.Param, e.Cap, e.Message)
+	}
+	if e.Directive != "" {
+		if e.Param != "" {
+			return fmt.Sprintf("%s: %s: param %s (%s): %s", e.Pos, e.Func, e.Param, e.Directive, e.Message)
+		}
+		return fmt.Sprintf("%s: %s (%s): %s", e.Pos, e.Func, e.Directive, e.Message)
+	}
+	if e.Param != "" {
+		return fmt.Sprintf("%s: %s: param %s: %s", e.Pos, e.Func, e.Param, e.Message)
+	}
+	return fmt.Sprintf("%s: %s: %s", e.Pos, e.Func, e.Message)
 }
 
-// CompileResult captures the full output of all four prototype compiler stages.
+// CompileResult captures the full output of all prototype compiler stages.
 type CompileResult struct {
-	Fset       *token.FileSet
-	Pkg        *types.Package
-	TypesInfo  *types.Info
-	AliasTable map[*types.Var]ParamAliasInfo
-	IR         *IRPackage
-	Errors     []CompileError
-	Escape     EscapeStats
-	SSA        SSAStats
+	Fset        *token.FileSet
+	Pkg         *types.Package
+	TypesInfo   *types.Info
+	AliasTable  map[*types.Var]ParamAliasInfo
+	IR          *IRPackage
+	Errors      []CompileError
+	Escape      EscapeStats
+	SSA         SSAStats
+	Prove       ProveStats
+	Race        RaceStats
+	ExportBytes []byte
 }
 
 // HasErrors reports whether any contract verification errors were emitted.
@@ -127,14 +148,23 @@ func (r *CompileResult) HasErrors() bool {
 	return len(r.Errors) > 0
 }
 
-// CompilePackage runs the full prototype pipeline:
+// CompilePackage runs the full prototype pipeline for a package whose import
+// path equals pkgName:
 //  1. go/types type-checking with *types.Alias metadata preserved
-//  2. noder IR lowering with parameter capability flags
-//  3. contract verification (fail-closed)
-//  4. escape and ssa optimization passes on verified parameters only
+//  2. noder IR lowering with parameter capability flags and //go: directives
+//  3. contract verification (fail-closed, consulting ImportedExports)
+//  4. escape, ssa/cse, ssa/prove, and -race optimization passes (verified params only)
+//  5. compact binary export-data serialization (GSVD format)
 func CompilePackage(pkgName string, files map[string]string, cfg BridgeConfig) (*CompileResult, error) {
+	return CompilePackageWithPath(pkgName, files, cfg)
+}
+
+// CompilePackageWithPath runs the full prototype pipeline using pkgPath as the
+// package's canonical import path for export data and cross-package resolution.
+func CompilePackageWithPath(pkgPath string, files map[string]string, cfg BridgeConfig) (*CompileResult, error) {
 	if len(cfg.RecognizedCapPackages) == 0 {
-		cfg = DefaultConfig()
+		def := DefaultConfig()
+		cfg.RecognizedCapPackages = def.RecognizedCapPackages
 	}
 
 	fset := token.NewFileSet()
@@ -148,29 +178,40 @@ func CompilePackage(pkgName string, files map[string]string, cfg BridgeConfig) (
 	}
 
 	// Stage 1: go/types with alias preservation.
-	pkg, info, aliasTable, err := TypeCheckWithAliases(pkgName, fset, parsed, cfg)
+	pkg, info, aliasTable, err := TypeCheckWithAliases(pkgPath, fset, parsed, cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	// Stage 2: noder lowering into IR with parameter capability flags.
+	// Stage 2: noder lowering into IR with parameter capability flags & directives.
 	irPkg := LowerToIR(fset, parsed, info, aliasTable)
 
 	// Stage 3: contract verification (fail-closed before optimization).
-	errs := VerifyContracts(fset, irPkg, info)
+	errs := VerifyContractsWithExports(fset, irPkg, info, cfg.ImportedExports)
 
-	// Stage 4: escape and ssa optimization passes (verified params only).
-	escStats := RunEscapePass(irPkg)
+	// Stage 4: escape, ssa/cse, ssa/prove, and -race optimization passes.
+	escStats := RunEscapePassWithExports(irPkg, cfg.ImportedExports)
 	ssaStats := RunSSAPass(irPkg)
+	proveStats := RunProvePass(irPkg)
+	raceStats := RunRacePass(irPkg)
+
+	// Stage 5: compact export-data serialization (verified bits only).
+	exportBytes, err := EncodeExportData(irPkg, pkgPath)
+	if err != nil {
+		return nil, err
+	}
 
 	return &CompileResult{
-		Fset:       fset,
-		Pkg:        pkg,
-		TypesInfo:  info,
-		AliasTable: aliasTable,
-		IR:         irPkg,
-		Errors:     errs,
-		Escape:     escStats,
-		SSA:        ssaStats,
+		Fset:        fset,
+		Pkg:         pkg,
+		TypesInfo:   info,
+		AliasTable:  aliasTable,
+		IR:          irPkg,
+		Errors:      errs,
+		Escape:      escStats,
+		SSA:         ssaStats,
+		Prove:       proveStats,
+		Race:        raceStats,
+		ExportBytes: exportBytes,
 	}, nil
 }

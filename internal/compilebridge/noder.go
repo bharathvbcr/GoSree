@@ -1,6 +1,7 @@
 package compilebridge
 
 import (
+	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
@@ -14,41 +15,79 @@ type IRPackage struct {
 }
 
 // IRFunc represents a lowered function declaration with parameter capability
-// metadata preserved from go/types.
+// and directive metadata preserved from go/types and AST doc comments.
 type IRFunc struct {
-	Name      string
-	Obj       *types.Func
-	Decl      *ast.FuncDecl
-	Params    []*IRParam
-	ParamByV  map[*types.Var]*IRParam
-	Loads     []IRLoad
-	CallSites []IRCallSite
+	Name       string
+	Obj        *types.Func
+	Decl       *ast.FuncDecl
+	Recv       *IRParam
+	Params     []*IRParam
+	ParamByV   map[*types.Var]*IRParam
+	Directives FuncDirectives
+	ExternStub bool // true for bodyless //go:noescape assembly stubs
+	Loads      []IRLoad
+	Checks     []IRCheck
+	RaceOps    []IRRaceOp
+	CallSites  []IRCallSite
 }
 
 // IRParam mirrors cmd/compile/internal/ir.Name for a function parameter with
-// capability metadata threaded from go/types through noder.
+// capability/directive metadata threaded from go/types through noder.
 type IRParam struct {
 	Name       string
 	Var        *types.Var
 	AliasInfo  ParamAliasInfo
 	Kind       CapKind
 	Flags      CapFlags
+	Source     DirectiveSource
+	IsRecv     bool
 	Verified   bool // set to true ONLY by VerifyContracts when the body respects the contract
 	Escapes    bool // computed by RunEscapePass (true by default until proven non-escaping)
-	Optimized  bool // true if escape or ssa consumed Verified capability flags
+	Optimized  bool // true if escape, ssa, prove, or race consumed Verified flags
+	Type       types.Type
 	Underlying types.Type
 }
 
-// IRLoad records a memory load rooted at a parameter (e.g. `*p` or `p.X`),
+// IRLoad records a memory load rooted at a parameter (e.g. `*p`, `p.X`, `s[i]`),
 // used by RunSSAPass for read-only redundant load elimination and loop hoisting.
 type IRLoad struct {
 	Pos        token.Pos
 	Param      *IRParam
-	FieldPath  string // "" for *p, "X" for p.X, "A.B" for p.A.B
+	FieldPath  string // "" for *p, "X" for p.X, "A.B" for p.A.B, "[i]" for s[i]
 	LoopDepth  int
 	AfterWrite bool // true if an intervening call or write occurred since a prior load
 	Eliminated bool
 	Hoisted    bool
+}
+
+// CheckKind distinguishes nil-pointer checks from slice bounds checks in ssa/prove.
+type CheckKind uint8
+
+const (
+	CheckNil CheckKind = iota
+	CheckBounds
+)
+
+// IRCheck records a runtime nil or bounds check rooted at a parameter, used by
+// RunProvePass to model ssa/prove check elimination on verified read-only params.
+type IRCheck struct {
+	Pos        token.Pos
+	Kind       CheckKind
+	Param      *IRParam
+	Key        string // e.g. "" for nil check on p, index ident for s[i]
+	AfterWrite bool
+	Eliminated bool
+}
+
+// IRRaceOp records a memory read or write rooted at a parameter that would be
+// instrumented with runtime.raceread / runtime.racewrite under -race.
+type IRRaceOp struct {
+	Pos        token.Pos
+	Param      *IRParam
+	Key        string
+	IsWrite    bool
+	AfterWrite bool
+	Elided     bool
 }
 
 // IRCallSite records a call passing a local stack address (`&local`) to a
@@ -63,7 +102,7 @@ type IRCallSite struct {
 }
 
 // LowerToIR implements Stage 2 (noder): lowers AST + go/types into IR while
-// preserving recognized capability alias metadata on IRParam nodes.
+// preserving recognized capability alias and //go: directive metadata on IRParam nodes.
 func LowerToIR(
 	fset *token.FileSet,
 	files []*ast.File,
@@ -75,6 +114,31 @@ func LowerToIR(
 		FuncBySym: make(map[string]*IRFunc),
 	}
 
+	makeParam := func(name string, v *types.Var, isRecv bool) *IRParam {
+		ai := aliasTable[v]
+		var typ, underlying types.Type
+		if v != nil {
+			typ = v.Type()
+			underlying = types.Unalias(v.Type())
+		}
+		if ai.UnderlyingType != nil {
+			underlying = ai.UnderlyingType
+		}
+		return &IRParam{
+			Name:       name,
+			Var:        v,
+			AliasInfo:  ai,
+			Kind:       ai.Kind,
+			Flags:      ai.Flags,
+			Source:     ai.Source,
+			IsRecv:     isRecv,
+			Verified:   false, // fail-closed until Stage 3 verifies the body
+			Escapes:    true,  // conservative default until Stage 4 escape analysis
+			Type:       typ,
+			Underlying: underlying,
+		}
+	}
+
 	for _, file := range files {
 		for _, decl := range file.Decls {
 			fnDecl, ok := decl.(*ast.FuncDecl)
@@ -83,36 +147,70 @@ func LowerToIR(
 			}
 
 			fnObj, _ := info.Defs[fnDecl.Name].(*types.Func)
+			dirs := ParseFuncDirectives(fset, fnDecl)
 			irFn := &IRFunc{
-				Name:     fnDecl.Name.Name,
-				Obj:      fnObj,
-				Decl:     fnDecl,
-				ParamByV: make(map[*types.Var]*IRParam),
+				Name:       fnDecl.Name.Name,
+				Obj:        fnObj,
+				Decl:       fnDecl,
+				ParamByV:   make(map[*types.Var]*IRParam),
+				Directives: dirs,
 			}
 
-			if fnDecl.Type != nil && fnDecl.Type.Params != nil {
-				for _, field := range fnDecl.Type.Params.List {
+			// Lower method receiver if present.
+			if fnDecl.Recv != nil {
+				for _, field := range fnDecl.Recv.List {
+					if len(field.Names) == 0 {
+						if tv, ok := info.Types[field.Type]; ok && tv.Type != nil {
+							irFn.Recv = &IRParam{
+								Name:       "_",
+								IsRecv:     true,
+								Escapes:    true,
+								Type:       tv.Type,
+								Underlying: types.Unalias(tv.Type),
+							}
+						}
+						continue
+					}
 					for _, id := range field.Names {
 						v, ok := info.Defs[id].(*types.Var)
 						if !ok || v == nil {
 							continue
 						}
-						ai := aliasTable[v]
-						p := &IRParam{
-							Name:       id.Name,
-							Var:        v,
-							AliasInfo:  ai,
-							Kind:       ai.Kind,
-							Flags:      ai.Flags,
-							Verified:   false, // fail-closed until Stage 3 verifies the body
-							Escapes:    true,  // conservative default until Stage 4 escape analysis
-							Underlying: ai.UnderlyingType,
+						p := makeParam(id.Name, v, true)
+						irFn.Recv = p
+						irFn.ParamByV[v] = p
+					}
+				}
+			}
+
+			// Lower regular parameters.
+			if fnDecl.Type != nil && fnDecl.Type.Params != nil {
+				for _, field := range fnDecl.Type.Params.List {
+					if len(field.Names) == 0 {
+						if tv, ok := info.Types[field.Type]; ok && tv.Type != nil {
+							p := &IRParam{
+								Name:       "_",
+								Escapes:    true,
+								Type:       tv.Type,
+								Underlying: types.Unalias(tv.Type),
+							}
+							irFn.Params = append(irFn.Params, p)
 						}
+						continue
+					}
+					for _, id := range field.Names {
+						v, ok := info.Defs[id].(*types.Var)
+						if !ok || v == nil {
+							continue
+						}
+						p := makeParam(id.Name, v, false)
 						irFn.Params = append(irFn.Params, p)
 						irFn.ParamByV[v] = p
 					}
 				}
 			}
+
+			applyFuncDirectives(fset, irFn)
 
 			if fnDecl.Body != nil {
 				lowerBodyOps(irFn, fnDecl.Body, info)
@@ -127,6 +225,99 @@ func LowerToIR(
 	}
 
 	return pkg
+}
+
+func applyFuncDirectives(fset *token.FileSet, irFn *IRFunc) {
+	dirs := &irFn.Directives
+	hasBody := irFn.Decl != nil && irFn.Decl.Body != nil
+
+	allParams := make([]*IRParam, 0, len(irFn.Params)+1)
+	if irFn.Recv != nil {
+		allParams = append(allParams, irFn.Recv)
+	}
+	allParams = append(allParams, irFn.Params...)
+
+	if dirs.HasNoEscape {
+		if !hasBody {
+			// Preserve existing Go //go:noescape semantics on bodyless assembly stubs.
+			irFn.ExternStub = true
+			for _, p := range allParams {
+				if isPointerBearingType(p.Type) {
+					p.Flags |= FlagNoEscape
+					if p.Source == SourceNone {
+						p.Source = SourceAssemblyStub
+					}
+				}
+			}
+		} else {
+			for _, p := range allParams {
+				if isPointerBearingType(p.Type) {
+					p.Flags |= FlagNoEscape
+					if p.Source == SourceNone {
+						p.Source = SourceDirective
+					}
+				}
+			}
+		}
+	}
+
+	if dirs.HasReadOnly {
+		if !hasBody {
+			// Fail-closed: //go:readonly requires a pure-Go function body so
+			// cmd/compile can prove the contract without trusting unchecked stubs.
+			dirs.DirectiveErrors = append(dirs.DirectiveErrors, CompileError{
+				Pos:       fset.Position(dirs.ReadOnlyPos),
+				Func:      irFn.Name,
+				Directive: "//go:readonly",
+				Message:   "//go:readonly is only permitted on pure-Go functions with bodies",
+			})
+			return
+		}
+		if dirs.ReadOnlyAll {
+			for _, p := range allParams {
+				if isPointerBearingType(p.Type) {
+					p.Flags |= FlagReadOnly
+					if p.Source == SourceNone {
+						p.Source = SourceDirective
+					}
+				}
+			}
+		} else {
+			byName := make(map[string]*IRParam, len(allParams))
+			for _, p := range allParams {
+				if p.Name != "" && p.Name != "_" {
+					byName[p.Name] = p
+				}
+			}
+			for _, name := range dirs.ReadOnlyParams {
+				p, ok := byName[name]
+				if !ok {
+					dirs.DirectiveErrors = append(dirs.DirectiveErrors, CompileError{
+						Pos:       fset.Position(dirs.ReadOnlyPos),
+						Func:      irFn.Name,
+						Param:     name,
+						Directive: "//go:readonly",
+						Message:   fmt.Sprintf("unknown parameter %q in //go:readonly directive", name),
+					})
+					continue
+				}
+				if !isPointerBearingType(p.Type) {
+					dirs.DirectiveErrors = append(dirs.DirectiveErrors, CompileError{
+						Pos:       fset.Position(dirs.ReadOnlyPos),
+						Func:      irFn.Name,
+						Param:     name,
+						Directive: "//go:readonly",
+						Message:   fmt.Sprintf("parameter %q has non-pointer-bearing type %v", name, p.Type),
+					})
+					continue
+				}
+				p.Flags |= FlagReadOnly
+				if p.Source == SourceNone {
+					p.Source = SourceDirective
+				}
+			}
+		}
+	}
 }
 
 func lowerBodyOps(irFn *IRFunc, body *ast.BlockStmt, info *types.Info) {
@@ -152,14 +343,32 @@ func lowerBodyOps(irFn *IRFunc, body *ast.BlockStmt, info *types.Info) {
 			for _, rhs := range node.Rhs {
 				walk(rhs, loopDepth)
 			}
-			// Do not record LHS targets as loads, but note any write effect.
+			// Record write race ops on LHS targets if rooted at a param.
 			for _, lhs := range node.Lhs {
 				if isMemWriteTarget(lhs) {
+					if p, key, ok := resolveParamAccess(lhs, irFn, info); ok {
+						irFn.RaceOps = append(irFn.RaceOps, IRRaceOp{
+							Pos:        lhs.Pos(),
+							Param:      p,
+							Key:        key,
+							IsWrite:    true,
+							AfterWrite: seenInterveningEffect,
+						})
+					}
 					seenInterveningEffect = true
 				}
 			}
 			return
 		case *ast.IncDecStmt:
+			if p, key, ok := resolveParamAccess(node.X, irFn, info); ok {
+				irFn.RaceOps = append(irFn.RaceOps, IRRaceOp{
+					Pos:        node.Pos(),
+					Param:      p,
+					Key:        key,
+					IsWrite:    true,
+					AfterWrite: seenInterveningEffect,
+				})
+			}
 			seenInterveningEffect = true
 			return
 		case *ast.CallExpr:
@@ -187,6 +396,20 @@ func lowerBodyOps(irFn *IRFunc, body *ast.BlockStmt, info *types.Info) {
 					LoopDepth:  loopDepth,
 					AfterWrite: seenInterveningEffect,
 				})
+				irFn.Checks = append(irFn.Checks, IRCheck{
+					Pos:        node.Pos(),
+					Kind:       CheckNil,
+					Param:      p,
+					Key:        "",
+					AfterWrite: seenInterveningEffect,
+				})
+				irFn.RaceOps = append(irFn.RaceOps, IRRaceOp{
+					Pos:        node.Pos(),
+					Param:      p,
+					Key:        "*",
+					IsWrite:    false,
+					AfterWrite: seenInterveningEffect,
+				})
 				return
 			}
 		case *ast.SelectorExpr:
@@ -198,6 +421,49 @@ func lowerBodyOps(irFn *IRFunc, body *ast.BlockStmt, info *types.Info) {
 					LoopDepth:  loopDepth,
 					AfterWrite: seenInterveningEffect,
 				})
+				if isPointerType(p.Type) {
+					irFn.Checks = append(irFn.Checks, IRCheck{
+						Pos:        node.Pos(),
+						Kind:       CheckNil,
+						Param:      p,
+						Key:        "",
+						AfterWrite: seenInterveningEffect,
+					})
+				}
+				irFn.RaceOps = append(irFn.RaceOps, IRRaceOp{
+					Pos:        node.Pos(),
+					Param:      p,
+					Key:        path,
+					IsWrite:    false,
+					AfterWrite: seenInterveningEffect,
+				})
+				return
+			}
+		case *ast.IndexExpr:
+			if p, ok := resolveParamRoot(node.X, irFn, info); ok {
+				idxKey := indexKeyString(node.Index)
+				irFn.Loads = append(irFn.Loads, IRLoad{
+					Pos:        node.Pos(),
+					Param:      p,
+					FieldPath:  "[" + idxKey + "]",
+					LoopDepth:  loopDepth,
+					AfterWrite: seenInterveningEffect,
+				})
+				irFn.Checks = append(irFn.Checks, IRCheck{
+					Pos:        node.Pos(),
+					Kind:       CheckBounds,
+					Param:      p,
+					Key:        idxKey,
+					AfterWrite: seenInterveningEffect,
+				})
+				irFn.RaceOps = append(irFn.RaceOps, IRRaceOp{
+					Pos:        node.Pos(),
+					Param:      p,
+					Key:        "[" + idxKey + "]",
+					IsWrite:    false,
+					AfterWrite: seenInterveningEffect,
+				})
+				walk(node.Index, loopDepth)
 				return
 			}
 		}
@@ -213,6 +479,42 @@ func lowerBodyOps(irFn *IRFunc, body *ast.BlockStmt, info *types.Info) {
 	for _, stmt := range body.List {
 		walk(stmt, 0)
 	}
+}
+
+func resolveParamAccess(expr ast.Expr, irFn *IRFunc, info *types.Info) (*IRParam, string, bool) {
+	expr = unparenExpr(expr)
+	switch e := expr.(type) {
+	case *ast.StarExpr:
+		if p, ok := resolveParamRoot(e.X, irFn, info); ok {
+			return p, "*", true
+		}
+	case *ast.SelectorExpr:
+		return resolveParamFieldPath(e, irFn, info)
+	case *ast.IndexExpr:
+		if p, ok := resolveParamRoot(e.X, irFn, info); ok {
+			return p, "[" + indexKeyString(e.Index) + "]", true
+		}
+	}
+	return nil, "", false
+}
+
+func indexKeyString(e ast.Expr) string {
+	switch x := unparenExpr(e).(type) {
+	case *ast.Ident:
+		return x.Name
+	case *ast.BasicLit:
+		return x.Value
+	default:
+		return "?"
+	}
+}
+
+func isPointerType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	_, ok := types.Unalias(t).Underlying().(*types.Pointer)
+	return ok
 }
 
 func isMemWriteTarget(expr ast.Expr) bool {

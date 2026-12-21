@@ -16,9 +16,10 @@ type ParamAliasInfo struct {
 	Var            *types.Var
 	Kind           CapKind
 	Flags          CapFlags
+	Source         DirectiveSource
 	AliasPkgPath   string
 	AliasName      string
-	ElemType       types.Type // T in cap.Ref[T]
+	ElemType       types.Type // T in cap.Ref[T] or abi.ReadOnly[T]
 	UnderlyingType types.Type // *T (identical to Alias)
 	Recognized     bool       // false for third-party/unverified aliases
 }
@@ -40,10 +41,29 @@ func BorrowMub[T any](x *T) Mub[T] { return x }
 func BorrowRob[T any](x *T) Rob[T] { return x }
 `
 
+const embeddedABIPkgSource = `package abi
+
+// ReadOnly marks a pointer parameter as compiler-verified read-only.
+// Zero-cost generic alias expanding identically to *T.
+type ReadOnly[T any] = *T
+
+// NoEscape marks a pointer parameter as compiler-verified non-escaping.
+// Zero-cost generic alias expanding identically to *T.
+type NoEscape[T any] = *T
+
+// ReadOnlyNoEscape marks a pointer parameter as both compiler-verified
+// read-only and non-escaping. Zero-cost generic alias expanding to *T.
+type ReadOnlyNoEscape[T any] = *T
+`
+
 var (
 	capPkgOnce sync.Once
 	capPkgInst *types.Package
 	capPkgErr  error
+
+	abiPkgOnce sync.Once
+	abiPkgInst *types.Package
+	abiPkgErr  error
 )
 
 func loadCanonicalCapPackage() (*types.Package, error) {
@@ -60,19 +80,42 @@ func loadCanonicalCapPackage() (*types.Package, error) {
 	return capPkgInst, capPkgErr
 }
 
+func loadCanonicalABIPackage() (*types.Package, error) {
+	abiPkgOnce.Do(func() {
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "abi.go", embeddedABIPkgSource, 0)
+		if err != nil {
+			abiPkgErr = err
+			return
+		}
+		conf := types.Config{Importer: importer.Default()}
+		abiPkgInst, abiPkgErr = conf.Check(DefaultABIPkgPath, fset, []*ast.File{f}, nil)
+	})
+	return abiPkgInst, abiPkgErr
+}
+
 type bridgeImporter struct {
-	base types.Importer
+	base  types.Importer
+	extra map[string]*types.Package
 }
 
 func (b bridgeImporter) Import(path string) (*types.Package, error) {
+	if b.extra != nil {
+		if pkg, ok := b.extra[path]; ok {
+			return pkg, nil
+		}
+	}
 	if path == DefaultCapPkgPath {
 		return loadCanonicalCapPackage()
+	}
+	if path == DefaultABIPkgPath {
+		return loadCanonicalABIPackage()
 	}
 	return b.base.Import(path)
 }
 
 // TypeCheckWithAliases runs go/types on parsed files and preserves *types.Alias
-// metadata for every parameter of every function declaration.
+// metadata for every parameter (and method receiver) of every function declaration.
 //
 // Exact Go type identity is preserved: for every recognized capability alias,
 // types.Identical(alias, types.Unalias(alias)) is true. Unverified or
@@ -93,7 +136,10 @@ func TypeCheckWithAliases(
 	}
 
 	conf := types.Config{
-		Importer: bridgeImporter{base: importer.Default()},
+		Importer: bridgeImporter{
+			base:  importer.Default(),
+			extra: cfg.ExtraImports,
+		},
 	}
 	pkg, err := conf.Check(pkgName, fset, files, info)
 	if err != nil {
@@ -101,21 +147,29 @@ func TypeCheckWithAliases(
 	}
 
 	aliasTable := make(map[*types.Var]ParamAliasInfo)
+	recordFields := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			for _, id := range field.Names {
+				v, ok := info.Defs[id].(*types.Var)
+				if !ok || v == nil {
+					continue
+				}
+				aliasTable[v] = extractParamAliasInfo(v, cfg)
+			}
+		}
+	}
+
 	for _, f := range files {
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Type == nil || fn.Type.Params == nil {
+			if !ok || fn.Type == nil {
 				continue
 			}
-			for _, field := range fn.Type.Params.List {
-				for _, id := range field.Names {
-					v, ok := info.Defs[id].(*types.Var)
-					if !ok || v == nil {
-						continue
-					}
-					aliasTable[v] = extractParamAliasInfo(v, cfg)
-				}
-			}
+			recordFields(fn.Recv)
+			recordFields(fn.Type.Params)
 		}
 	}
 
@@ -126,6 +180,7 @@ func extractParamAliasInfo(v *types.Var, cfg BridgeConfig) ParamAliasInfo {
 	out := ParamAliasInfo{
 		Var:            v,
 		Kind:           CapNone,
+		Source:         SourceNone,
 		UnderlyingType: types.Unalias(v.Type()),
 	}
 
@@ -155,6 +210,18 @@ func extractParamAliasInfo(v *types.Var, cfg BridgeConfig) ParamAliasInfo {
 		return out
 	}
 
+	if out.AliasPkgPath == DefaultABIPkgPath {
+		flags := abiFlagsFromAliasName(out.AliasName)
+		if flags == 0 {
+			return out
+		}
+		out.Flags = flags
+		out.Source = SourceABI
+		out.ElemType = ptr.Elem()
+		out.Recognized = true
+		return out
+	}
+
 	kind := capKindFromAliasName(out.AliasName)
 	if kind == CapNone {
 		return out
@@ -162,9 +229,23 @@ func extractParamAliasInfo(v *types.Var, cfg BridgeConfig) ParamAliasInfo {
 
 	out.Kind = kind
 	out.Flags = FlagsForCap(kind)
+	out.Source = SourceAlias
 	out.ElemType = ptr.Elem()
 	out.Recognized = true
 	return out
+}
+
+func abiFlagsFromAliasName(name string) CapFlags {
+	switch name {
+	case "ReadOnly":
+		return FlagReadOnly
+	case "NoEscape":
+		return FlagNoEscape
+	case "ReadOnlyNoEscape":
+		return FlagReadOnly | FlagNoEscape
+	default:
+		return 0
+	}
 }
 
 func capKindFromAliasName(name string) CapKind {
