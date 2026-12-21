@@ -505,6 +505,18 @@ func (st *state) ensureGuardSummaries(fns []*ssa.Function) *guardState {
 	return gs
 }
 
+// refreshGuardLocksets clears cached per-instruction locksets and recomputes
+// acquire summaries when guardSums was populated before (or during)
+// computeSummaries. gs.releases and gs.initOnly do not depend on local
+// function summaries and are preserved.
+func (st *state) refreshGuardLocksets(fns []*ssa.Function) {
+	if st.guardSums == nil {
+		return
+	}
+	clear(st.guardSums.before)
+	st.acquireSummaries(st.guardSums, fns)
+}
+
 func (st *state) exportFacts(fns []*ssa.Function) {
 	if len(st.pass.Analyzer.FactTypes) == 0 {
 		return

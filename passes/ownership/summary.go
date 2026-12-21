@@ -1496,6 +1496,7 @@ func (st *state) computeSummaries(fns []*ssa.Function) {
 			}
 		}
 	}
+	st.refreshGuardLocksets(fns)
 }
 
 // mergePessimistic keeps the iteration monotone: a fact once lost is never regained.
