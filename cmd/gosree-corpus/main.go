@@ -49,6 +49,7 @@ import (
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/annot/stale"
 	"github.com/bharathvbcr/gosree/passes/ownership"
+	"github.com/bharathvbcr/gosree/passes/syncproto"
 	"github.com/bharathvbcr/gosree/passes/unsafeban"
 )
 
@@ -235,7 +236,7 @@ func printAnnotated(plain, annotated Report) {
 // that mutes findings through //gosree:unsafe, so borrow and errcheck also run (as its dependencies,
 // not as roots), and its result is the final list of scopes that muted nothing.
 func analyze(pkgs []*packages.Package) []*checker.Action {
-	analyzers := []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, stale.Analyzer}
+	analyzers := []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, syncproto.Analyzer, stale.Analyzer}
 	graph, err := checker.Analyze(analyzers, pkgs, nil)
 	if err != nil {
 		log.Fatalf("analyze: %v", err)

@@ -350,7 +350,7 @@ func TestEscapeOracleNoFreshOrWritesOracle(t *testing.T) {
 
 // reviewedLeaks are compiler leaks gosree's summaries do not account for, each read by hand (item 4,
 // go1.27.3): the compiler's -m=2 explanation and the source of the callee it names (pathAddrs,
-// isRequestExempt, findHandler and matchOrRedirect, serveFile, genericReplacer.lookup,
+// isRequestExempt, findHandler and matchOrRedirect, genericReplacer.lookup,
 // url.EscapedPath, Cookie.String). What escapes is string data reached through the callee, or the
 // leak comes from an atomic or a lock inside it. excusedLeak cannot see through
 // the callee from the text. A new disagreement fails the test until it is read the same way, and an
@@ -359,7 +359,6 @@ var reviewedLeaks = map[string]string{
 	"(*net/http.CrossOriginProtection).Check#0": "isRequestExempt loads c.bypass atomically",
 	"(*net/http.CrossOriginProtection).Check#1": "isRequestExempt matches req's URL and host strings",
 	"(*net/http.ServeMux).Handler#1":            "findHandler matches r's host and path strings",
-	"(*net/http.fileHandler).ServeHTTP#2":       "serveFile reads r's header and URL strings",
 	"(*net/http.redirectHandler).ServeHTTP#2":   "Redirect reads r.URL's path strings",
 	"(*net/http.socksDialer).Dial#0":            "pathAddrs reads d's proxy address strings",
 	"(*net/http.socksDialer).DialContext#0":     "pathAddrs reads d's proxy address strings",
@@ -368,8 +367,6 @@ var reviewedLeaks = map[string]string{
 	"(*strings.genericReplacer).WriteString#0":  "lookup's replacement strings go to the writer",
 	"(net/http.Header).Clone#0":                 "copy copies the header's value strings",
 	"net/http.Redirect#1":                       "(*url.URL).EscapedPath reads r.URL's path strings",
-	"net/http.ServeFile#1":                      "serveFile reads r's header and URL strings",
-	"net/http.ServeFileFS#1":                    "serveFile reads r's header and URL strings",
 	"net/http.SetCookie#1":                      "(*Cookie).String formats the cookie's strings",
 }
 
