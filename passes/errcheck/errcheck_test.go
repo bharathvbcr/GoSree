@@ -22,7 +22,7 @@ func TestSafeErrBasic(t *testing.T) {
 		t.Fatal("expected FunctionsAnalyzed > 0")
 	}
 	// NativeActive is fixed by build constraints: true exactly when the Rust engine is linked
-	// (unix && cgo). The summary must say which engine solved the package.
+	// ((linux || darwin) && cgo). The summary must say which engine solved the package.
 	if want := gusseterr.NativeActive(); sum.UsedRustGusset != want {
 		t.Fatalf("UsedRustGusset = %v, want %v (native engine linked: %v)", sum.UsedRustGusset, want, want)
 	}
