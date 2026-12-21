@@ -225,12 +225,12 @@ func isMemWriteTarget(expr ast.Expr) bool {
 }
 
 func isLocalAddrExpr(expr ast.Expr, info *types.Info) bool {
-	expr = unparenExpr(expr)
+	expr = ast.Unparen(expr)
 	// Also unwrap cap.Borrow(&x), cap.BorrowMut(&x), etc.
 	if call, ok := expr.(*ast.CallExpr); ok && len(call.Args) == 1 {
-		if sel, ok := unparenExpr(call.Fun).(*ast.SelectorExpr); ok {
+		if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
 			if obj, ok := info.Uses[sel.Sel]; ok && obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == DefaultCapPkgPath {
-				expr = unparenExpr(call.Args[0])
+				expr = ast.Unparen(call.Args[0])
 			}
 		}
 	}
@@ -238,7 +238,7 @@ func isLocalAddrExpr(expr ast.Expr, info *types.Info) bool {
 	if !ok || unary.Op != token.AND {
 		return false
 	}
-	switch x := unparenExpr(unary.X).(type) {
+	switch x := ast.Unparen(unary.X).(type) {
 	case *ast.CompositeLit:
 		return true
 	case *ast.Ident:
@@ -250,7 +250,7 @@ func isLocalAddrExpr(expr ast.Expr, info *types.Info) bool {
 }
 
 func resolveCallTarget(fun ast.Expr, info *types.Info) (*types.Func, string) {
-	fun = unparenExpr(fun)
+	fun = ast.Unparen(fun)
 	switch f := fun.(type) {
 	case *ast.Ident:
 		if fn, ok := info.Uses[f].(*types.Func); ok {
@@ -267,7 +267,7 @@ func resolveCallTarget(fun ast.Expr, info *types.Info) (*types.Func, string) {
 }
 
 func resolveParamRoot(expr ast.Expr, irFn *IRFunc, info *types.Info) (*IRParam, bool) {
-	id, ok := unparenExpr(expr).(*ast.Ident)
+	id, ok := ast.Unparen(expr).(*ast.Ident)
 	if !ok {
 		return nil, false
 	}
@@ -283,20 +283,10 @@ func resolveParamFieldPath(sel *ast.SelectorExpr, irFn *IRFunc, info *types.Info
 	if p, ok := resolveParamRoot(sel.X, irFn, info); ok {
 		return p, sel.Sel.Name, true
 	}
-	if inner, ok := unparenExpr(sel.X).(*ast.SelectorExpr); ok {
+	if inner, ok := ast.Unparen(sel.X).(*ast.SelectorExpr); ok {
 		if p, prefix, ok := resolveParamFieldPath(inner, irFn, info); ok {
 			return p, prefix + "." + sel.Sel.Name, true
 		}
 	}
 	return nil, "", false
-}
-
-func unparenExpr(e ast.Expr) ast.Expr {
-	for {
-		p, ok := e.(*ast.ParenExpr)
-		if !ok {
-			return e
-		}
-		e = p.X
-	}
 }

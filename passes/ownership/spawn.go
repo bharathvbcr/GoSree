@@ -7,6 +7,7 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // A spawn site is where a function value starts running on another goroutine: a go statement, or a
@@ -530,7 +531,7 @@ func soleSpawn(mc *ssa.MakeClosure, once bool) ssa.Instruction {
 		}
 		start = r
 	}
-	if start == nil || (once && reachableAfter(start)(start)) {
+	if start == nil || (once && ssautil.ReachableAfter(start)(start)) {
 		return nil
 	}
 	return start

@@ -190,20 +190,6 @@ func blockInMask(seen []bool, b *ssa.BasicBlock) bool {
 	return b != nil && b.Index >= 0 && b.Index < len(seen) && seen[b.Index]
 }
 
-// reachableAfter returns a predicate reporting whether an instruction can execute after s on some
-// path (including later iterations of a loop that contains s).
-func reachableAfter(s ssa.Instruction) func(ssa.Instruction) bool {
-	start := s.Block()
-	sIdx := ssautil.IndexIn(s)
-	seen := reachableBlockMask(start.Parent(), start.Succs)
-	return func(t ssa.Instruction) bool {
-		if blockInMask(seen, t.Block()) {
-			return true
-		}
-		return t.Block() == start && ssautil.IndexIn(t) > sIdx
-	}
-}
-
 func usesValueWithBuf(ins ssa.Instruction, w ssa.Value, buf []*ssa.Value) bool {
 	for _, op := range ins.Operands(buf[:0]) {
 		if op != nil && *op == w {
@@ -737,7 +723,7 @@ func cellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bool) bo
 				}
 			} else {
 				if after == nil {
-					after = reachableAfter(mc)
+					after = ssautil.ReachableAfter(mc)
 				}
 				if after(s) {
 					return false

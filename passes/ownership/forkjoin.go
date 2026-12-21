@@ -255,7 +255,7 @@ func releasedClean(rels, accesses []ssa.Instruction, defers []*ssa.Defer) bool {
 	for _, r := range rels {
 		if d, ok := r.(*ssa.Defer); ok {
 			for _, d2 := range defers {
-				if d2 == d || reachableAfter(d2)(d) {
+				if d2 == d || ssautil.ReachableAfter(d2)(d) {
 					return false
 				}
 			}
@@ -264,7 +264,7 @@ func releasedClean(rels, accesses []ssa.Instruction, defers []*ssa.Defer) bool {
 		if len(defers) > 0 {
 			return false
 		}
-		after := reachableAfter(r)
+		after := ssautil.ReachableAfter(r)
 		for _, a := range accesses {
 			if after(a) {
 				return false
@@ -500,7 +500,7 @@ func (so *syncObj) waitGroupOK() bool {
 			return false
 		}
 		for _, a := range rels {
-			after := reachableAfter(a)
+			after := ssautil.ReachableAfter(a)
 			for _, b := range rels {
 				if after(b) {
 					return false
@@ -516,23 +516,15 @@ func (so *syncObj) waitGroupOK() bool {
 			return false
 		}
 		k := c.Int64()
-		if k <= 0 || reachableAfter(a)(a) {
+		if k <= 0 || ssautil.ReachableAfter(a)(a) {
 			return false
 		}
 		for _, s := range starts {
-			if !dominates(a, s) {
+			if !ssautil.Dominates(a, s) {
 				return false
 			}
 		}
 		sum += k
 	}
 	return sum == int64(len(starts))
-}
-
-// dominates reports whether a runs before b on every path to b.
-func dominates(a, b ssa.Instruction) bool {
-	if a.Block() == b.Block() {
-		return ssautil.IndexIn(a) < ssautil.IndexIn(b)
-	}
-	return a.Block().Dominates(b.Block())
 }
