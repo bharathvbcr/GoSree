@@ -1480,16 +1480,19 @@ func (fl *funcLowerer) build(flags uint8) gusseterr.FuncIR {
 		for instrIdx, ins := range b.Instrs {
 			switch x := ins.(type) {
 			case *ssa.Phi:
+				// Go SSA guarantees len(x.Edges) == len(b.Preds) on non-entry blocks (b.Index > 0).
+				// Iterating b.Preds ensures every CFG predecessor is lowered in predecessor order.
 				dst := fl.slot(x)
-				inc := make([]gusseterr.PhiEdge, 0, len(x.Edges))
-				for ei, edgeVal := range x.Edges {
-					if ei < len(b.Preds) {
-						predIdx := uint32(b.Preds[ei].Index)
-						inc = append(inc, gusseterr.PhiEdge{
-							PredBB:  predIdx,
-							SrcSlot: fl.slot(edgeVal),
-						})
+				inc := make([]gusseterr.PhiEdge, 0, len(b.Preds))
+				for ei, pred := range b.Preds {
+					if ei >= len(x.Edges) {
+						break
 					}
+					edgeVal := x.Edges[ei]
+					inc = append(inc, gusseterr.PhiEdge{
+						PredBB:  uint32(pred.Index),
+						SrcSlot: fl.slot(edgeVal),
+					})
 					fl.propagateBlankedMeta(x, edgeVal)
 				}
 				phis = append(phis, gusseterr.PhiIR{DstSlot: dst, Incoming: inc})
