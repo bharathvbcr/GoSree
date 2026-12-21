@@ -490,6 +490,27 @@ func (st *state) borrowFromExprInSyntax(expr ast.Expr, syntax ast.Node, resolved
 				}
 			}
 		}
+		if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
+			if fnObj, ok := st.pass.TypesInfo.Uses[sel.Sel].(*types.Func); ok {
+				switch fnObj.Origin().FullName() {
+				case "context.WithValue":
+					if len(call.Args) == 3 {
+						if bVr, bName, kStr := st.borrowFromExprInSyntax(call.Args[2], syntax, resolved); bVr != nil {
+							return bVr, bName, kStr
+						}
+						if bVr, bName, kStr := st.borrowFromExprInSyntax(call.Args[0], syntax, resolved); bVr != nil {
+							return bVr, bName, kStr
+						}
+					}
+				case "(*net/http.Request).WithContext":
+					if len(call.Args) == 1 {
+						if bVr, bName, kStr := st.borrowFromExprInSyntax(call.Args[0], syntax, resolved); bVr != nil {
+							return bVr, bName, kStr
+						}
+					}
+				}
+			}
+		}
 		if funId, ok := ast.Unparen(call.Fun).(*ast.Ident); ok {
 			if fnObj, ok := st.pass.TypesInfo.Uses[funId].(*types.Func); ok && st.ssa != nil && st.ssa.Pkg != nil && st.ssa.Pkg.Prog != nil {
 				if callee := st.ssa.Pkg.Prog.FuncValue(fnObj); callee != nil && len(callee.Blocks) > 0 {
@@ -1025,6 +1046,12 @@ func (st *state) findBorrowsInLitInSyntax(fl *ast.FuncLit, outerSyntax ast.Node,
 					res = append(res, capturedBorrow{vr: vr, name: vr.Name(), kindStr: kStr})
 				}
 			} else if outerSyntax != nil {
+				if bVr, bName, bKind := st.resolveBorrowVarInSyntax(vr, outerSyntax, map[*types.Var]bool{}); bVr != nil {
+					if !seen[bVr] {
+						seen[bVr] = true
+						res = append(res, capturedBorrow{vr: bVr, name: bName, kindStr: bKind})
+					}
+				}
 				// vr is bound to a FuncLit in outerSyntax (nested closure capture)
 				for _, innerFl := range st.closureBindings(outerSyntax)[vr] {
 					if innerFl == fl {

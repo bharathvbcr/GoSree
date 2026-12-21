@@ -168,12 +168,6 @@ var capContracts = map[string]capContract{
 		shareableResults: []int{0},
 		displayName:      "context.WithoutCancel",
 	},
-	"context.WithValue": {
-		publishArgs:      []int{1, 2},
-		what:             "stored in shared context.Context via context.WithValue",
-		shareableResults: []int{0},
-		displayName:      "context.WithValue",
-	},
 	"net.Listen": {
 		shareableResults: []int{0},
 		displayName:      "net.Listen",
@@ -221,6 +215,9 @@ func isProvenShareableSeen(st *state, v ssa.Value, seen map[ssa.Value]bool) bool
 		cc := x.Common()
 		if !cc.IsInvoke() && cc.Signature().Results().Len() == 1 {
 			if callee := cc.StaticCallee(); callee != nil {
+				if isContextWithValue(callee) && len(cc.Args) == 3 {
+					return isProvenShareableSeen(st, cc.Args[2], seen) && !contextCarriesNonShareableValue(st, cc.Args[0], seen, nil)
+				}
 				if c, ok := capContractFor(callee); ok && c.isShareableResult(0) {
 					return true
 				}
@@ -259,6 +256,53 @@ func isProvenShareableSeen(st *state, v ssa.Value, seen map[ssa.Value]bool) bool
 		}
 	}
 	return st != nil && st.cls != nil && st.cls.Shareable(v.Type())
+}
+
+func isContextWithValue(fn *ssa.Function) bool {
+	if fn == nil {
+		return false
+	}
+	if o := fn.Origin(); o != nil {
+		fn = o
+	}
+	obj, ok := fn.Object().(*types.Func)
+	return ok && obj.Origin().FullName() == "context.WithValue"
+}
+
+// contextCarriesNonShareableValue reports whether v originates from a context.WithValue call
+// carrying a non-shareable value, so chaining another context.WithValue with a shareable value
+// on top of v does not erase the alias link to the earlier mutable value.
+func contextCarriesNonShareableValue(st *state, v ssa.Value, shareSeen, phiSeen map[ssa.Value]bool) bool {
+	if v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case *ssa.ChangeInterface:
+		return contextCarriesNonShareableValue(st, x.X, shareSeen, phiSeen)
+	case *ssa.ChangeType:
+		return contextCarriesNonShareableValue(st, x.X, shareSeen, phiSeen)
+	case *ssa.Call:
+		cc := x.Common()
+		if !cc.IsInvoke() && len(cc.Args) == 3 {
+			if callee := cc.StaticCallee(); isContextWithValue(callee) {
+				return !isProvenShareableSeen(st, x, shareSeen)
+			}
+		}
+	case *ssa.Phi:
+		if phiSeen == nil {
+			phiSeen = map[ssa.Value]bool{}
+		}
+		if phiSeen[x] {
+			return false
+		}
+		phiSeen[x] = true
+		for _, e := range x.Edges {
+			if contextCarriesNonShareableValue(st, e, shareSeen, phiSeen) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // capMethod says what a call of an interface method could do: under capContracts, or by what a

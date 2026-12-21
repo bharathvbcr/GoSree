@@ -651,6 +651,19 @@ func (st *state) summary(fn *ssa.Function) *summary {
 	if obj.Pkg() == st.pass.Pkg {
 		return pessimistic
 	}
+	if obj.FullName() == "context.WithValue" {
+		// context.WithValue only compares key (arg 1) for equality and stores val (arg 2) in the
+		// returned context. Exempt key and link val to result 0 so ownership transfers are checked
+		// only if the derived context crosses a goroutine boundary.
+		return &summary{
+			leakParam:   []bool{false, false, false},
+			writeParam:  []bool{false, false, false},
+			readParam:   []bool{false, true, false},
+			fresh:       true,
+			freshResult: []bool{true},
+			links:       []Link{newLink(2, 0, 3, 0)},
+		}
+	}
 	if o, ok := kinds.FuncOverrideFor(obj.FullName()); ok {
 		// An assumption replaces the computed summary (internal/kinds/funcs.go).
 		reads := make([]bool, len(o.Leaks))
@@ -683,6 +696,16 @@ func (st *state) summary(fn *ssa.Function) *summary {
 				reads[i] = true
 			}
 			return &summary{leakParam: leaks, writeParam: writes, readParam: reads, fresh: true}
+		}
+		if obj.FullName() == "(*net/http.Request).WithContext" {
+			return &summary{
+				leakParam:   []bool{false, false},
+				writeParam:  []bool{false, false},
+				readParam:   []bool{true, false},
+				fresh:       true,
+				freshResult: []bool{true},
+				links:       []Link{newLink(0, 1, 2, 1), newLink(1, 0, 2, 1), newLink(0, 1, 1, 0)},
+			}
 		}
 		if obj.Pkg().Path() == atomicPkg {
 			return atomicSummary(kinds.Params(obj))

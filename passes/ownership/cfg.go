@@ -810,6 +810,191 @@ func storeReachesCapture(st *state, s *ssa.Store, mc *ssa.MakeClosure, inComp ma
 	return false
 }
 
+// overwrittenCellAccesses identifies stores to non-address-taken closure heap cells (such as
+// parameter cells initialized at function entry and then reassigned before a closure captures them)
+// that are overwritten on every CFG path before any capture and are not reachable after a capture.
+// Loads reached exclusively by such dead stores are returned in preLoads so the alias graph joins
+// each pre-overwrite load directly with the reaching store's value instead of polluting the cell's
+// pointee class.
+func overwrittenCellAccesses(fn *ssa.Function) (deadStores map[*ssa.Store]bool, preLoads map[*ssa.UnOp][]*ssa.Store) {
+	for _, b := range fn.Blocks {
+		for _, ins := range b.Instrs {
+			alloc, ok := ins.(*ssa.Alloc)
+			if !ok || !alloc.Heap {
+				continue
+			}
+			refs := alloc.Referrers()
+			if refs == nil {
+				continue
+			}
+			var stores []*ssa.Store
+			var loads []*ssa.UnOp
+			var captures []*ssa.MakeClosure
+			simple := true
+			for _, r := range *refs {
+				switch r := r.(type) {
+				case *ssa.Store:
+					if r.Addr != alloc {
+						simple = false
+					} else {
+						stores = append(stores, r)
+					}
+				case *ssa.UnOp:
+					if r.Op != token.MUL {
+						simple = false
+					} else {
+						loads = append(loads, r)
+					}
+				case *ssa.MakeClosure:
+					captures = append(captures, r)
+				case *ssa.DebugRef:
+				default:
+					simple = false
+				}
+				if !simple {
+					break
+				}
+			}
+			if !simple || len(captures) == 0 || len(stores) < 2 {
+				continue
+			}
+
+			candDead := map[*ssa.Store]bool{}
+			for _, s := range stores {
+				dead := true
+				for _, mc := range captures {
+					if storeReachesInstr(s, mc, alloc) || reachableWithoutKill(mc, s, alloc) {
+						dead = false
+						break
+					}
+				}
+				if dead {
+					candDead[s] = true
+				}
+			}
+			if len(candDead) == 0 {
+				continue
+			}
+
+			loadReaching := map[*ssa.UnOp][]*ssa.Store{}
+			for _, ld := range loads {
+				afterCapture := false
+				for _, mc := range captures {
+					if reachableWithoutKill(mc, ld, alloc) {
+						afterCapture = true
+						break
+					}
+				}
+				var reaching []*ssa.Store
+				allDead := !afterCapture
+				for _, s := range stores {
+					if storeReachesInstr(s, ld, alloc) {
+						reaching = append(reaching, s)
+						if !candDead[s] {
+							allDead = false
+						}
+					}
+				}
+				if allDead && len(reaching) > 0 {
+					loadReaching[ld] = reaching
+				} else {
+					for _, s := range reaching {
+						delete(candDead, s)
+					}
+				}
+			}
+			if len(candDead) == 0 {
+				continue
+			}
+			if deadStores == nil {
+				deadStores = map[*ssa.Store]bool{}
+			}
+			for s := range candDead {
+				deadStores[s] = true
+			}
+			if len(loadReaching) > 0 {
+				if preLoads == nil {
+					preLoads = map[*ssa.UnOp][]*ssa.Store{}
+				}
+				for ld, rs := range loadReaching {
+					allStillDead := true
+					for _, s := range rs {
+						if !candDead[s] {
+							allStillDead = false
+							break
+						}
+					}
+					if allStillDead {
+						preLoads[ld] = rs
+					}
+				}
+			}
+		}
+	}
+	return deadStores, preLoads
+}
+
+// storeReachesInstr reports whether there is a CFG path from store s to target without passing
+// through another store to alloc or re-executing alloc.
+func storeReachesInstr(s *ssa.Store, target ssa.Instruction, alloc *ssa.Alloc) bool {
+	sb := s.Block()
+	if sb == nil || sb.Parent() == nil {
+		return true
+	}
+	startIdx := ssautil.IndexIn(s)
+	if startIdx < 0 {
+		return true
+	}
+	for i := startIdx + 1; i < len(sb.Instrs); i++ {
+		ins := sb.Instrs[i]
+		if ins == target {
+			return true
+		}
+		if ins == ssa.Instruction(alloc) {
+			return false
+		}
+		if st2, ok := ins.(*ssa.Store); ok && st2.Addr == alloc {
+			return false
+		}
+	}
+	visited := make([]bool, len(sb.Parent().Blocks))
+	stack := make([]*ssa.BasicBlock, 0, len(sb.Succs))
+	for _, succ := range sb.Succs {
+		if succ.Index >= 0 && succ.Index < len(visited) && !visited[succ.Index] {
+			visited[succ.Index] = true
+			stack = append(stack, succ)
+		}
+	}
+	for len(stack) > 0 {
+		b := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		killed := false
+		for _, ins := range b.Instrs {
+			if ins == target {
+				return true
+			}
+			if ins == ssa.Instruction(alloc) {
+				killed = true
+				break
+			}
+			if st2, ok := ins.(*ssa.Store); ok && st2.Addr == alloc {
+				killed = true
+				break
+			}
+		}
+		if killed {
+			continue
+		}
+		for _, succ := range b.Succs {
+			if succ.Index >= 0 && succ.Index < len(visited) && !visited[succ.Index] {
+				visited[succ.Index] = true
+				stack = append(stack, succ)
+			}
+		}
+	}
+	return false
+}
+
 func freeVarWritten(fv *ssa.FreeVar) bool {
 	for _, r := range *fv.Referrers() {
 		switch r := r.(type) {

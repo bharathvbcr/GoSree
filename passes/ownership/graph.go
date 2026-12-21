@@ -100,8 +100,10 @@ type graph struct {
 	fn         *ssa.Function
 	nodes      map[ssa.Value]*node
 	transfers  []transfer
-	final      map[ssa.Value]bool
-	ownedFree  bool
+	final             map[ssa.Value]bool
+	deadCellStores    map[*ssa.Store]bool
+	preOverwriteLoads map[*ssa.UnOp][]*ssa.Store
+	ownedFree         bool
 	rev        map[*node][]*node
 	defers     []*ssa.Defer
 	idx        map[ssa.Instruction]int
@@ -144,6 +146,7 @@ func (st *state) buildGraph(fn *ssa.Function) *graph {
 		}
 	}
 	g.final = finalCells(st, fn)
+	g.deadCellStores, g.preOverwriteLoads = overwrittenCellAccesses(fn)
 	g.ownedFree = closureIsGoroutineBody(fn)
 	for i, p := range fn.Params {
 		n := g.val(p)
@@ -491,6 +494,14 @@ func (g *graph) instr(ins ssa.Instruction) {
 			if vn == nil {
 				return
 			}
+			if rs, ok := g.preOverwriteLoads[ins]; ok {
+				for _, s := range rs {
+					if sn := g.val(s.Val); sn != nil {
+						g.union(vn, sn)
+					}
+				}
+				return
+			}
 			if xn := g.val(ins.X); xn != nil {
 				g.union(vn, g.pointee(xn))
 			} else {
@@ -515,6 +526,9 @@ func (g *graph) instr(ins ssa.Instruction) {
 	case *ssa.Store:
 		if sp, ok := fieldSpawnOf(ins); ok {
 			g.fieldSpawns = append(g.fieldSpawns, sp)
+		}
+		if g.deadCellStores[ins] {
+			return
 		}
 		vn := g.val(ins.Val)
 		if vn == nil {
@@ -1625,6 +1639,9 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		g.releasesGlobal = true
 	}
 	g.link(cc, sum, result, spawned, published, rc)
+	if isContextWithValue(fn) && len(cc.Args) == 3 && result != nil && contextCarriesNonShareableValue(g.st, cc.Args[0], nil, nil) {
+		g.join(result, cc.Args[0])
+	}
 	for i, a := range cc.Args {
 		if i != spawned && sum.releases(i) {
 			g.released(ins, a, "passed to "+name+", which may unlock it")
