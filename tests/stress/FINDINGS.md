@@ -1383,9 +1383,9 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   - A write through memory loaded from a shared container, made in a closure that captures the
     loaded value, is not reported, also when the closure is called on the next line
     (`TestWriteOfLoadedMemoryThroughACaptureIsAKnownMiss`).
-  - The handler write check has the same gap as the shared-load check above: a handler's
-    closure that captures the shared value and writes it is not followed
-    (`TestHandlerWriteThroughACaptureIsAKnownMiss`).
+  - The handler write check previously had the same gap as the shared-load check above; alias-graph
+    reachability in `checkHandlerWrites` now follows a handler's closure that captures the shared
+    value and writes it (`TestHandlerWriteThroughACaptureIsReported`).
   - The goroutine check transfers one of the closures a started variable may hold. Both
     closures' captures are reported all the same, because the values a variable may hold share
     one class (`TestGoOfVariableThatMayBeTwoClosures`); that is the only thing it leans on.
