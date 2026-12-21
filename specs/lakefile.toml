@@ -1,7 +1,11 @@
 name = "FeatherweightGoSree"
 version = "0.1.0"
-defaultTargets = ["FeatherweightGoSree"]
+defaultTargets = ["FeatherweightGoSree", "ErrSolveSoundness"]
 
 [[lean_lib]]
 name = "FeatherweightGoSree"
+srcDir = "."
+
+[[lean_lib]]
+name = "ErrSolveSoundness"
 srcDir = "."
