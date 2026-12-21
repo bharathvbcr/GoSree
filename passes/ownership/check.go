@@ -48,7 +48,10 @@ func (st *state) checkTransfers(g *graph) {
 }
 
 func (st *state) checkTransfer(g *graph, t transfer) {
-	borrowEscaped := st.checkBorrowEscape(g, t)
+	borrowEscaped := false
+	if !t.held {
+		borrowEscaped = st.checkBorrowEscape(g, t)
+	}
 	if sp, ok := st.spawnOf(g.fn, t.instr); ok && sp.repeated && t.v == sp.fn && !borrowEscaped {
 		st.checkHandlerWrites(sp, t.pos)
 	}
@@ -82,6 +85,9 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 			case evEscape:
 				// An escape after the move is itself a use after the move; SAFE003 reports it.
 				if e.instr != nil && reach.after(e.instr) {
+					continue
+				}
+				if t.held && t.fromClosure != nil && e.instr == t.fromClosure {
 					continue
 				}
 				escape = append(escape, e)

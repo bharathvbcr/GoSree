@@ -69,17 +69,17 @@ func recoverUse(ch chan *Job) {
 // move inside a closure invoked later.
 func closureMove(ch chan *Job) {
 	j := &Job{}
-	send := func() { ch <- j } // HIT(SAFE002): a closure that is not a goroutine body does not own its captures
+	send := func() { ch <- j }
 	send()
-	j.ID = 1
+	j.ID = 1 // HIT(SAFE003)
 }
 
 // closure that moves, invoked twice.
 func closureTwice(ch chan *Job) {
 	j := &Job{}
-	send := func() { ch <- j } // HIT(SAFE002): a closure that is not a goroutine body does not own its captures
+	send := func() { ch <- j }
 	send()
-	send()
+	send() // HIT(SAFE003)
 }
 
 // select with default: the send may not happen, but on the path where it does, the use races.

@@ -44,9 +44,10 @@ const (
 )
 
 type event struct {
-	kind   eventKind
-	instr  ssa.Instruction // nil for parameters and free variables
-	pos    token.Pos
+	kind      eventKind
+	instr     ssa.Instruction // nil for parameters and free variables
+	caseBlock *ssa.BasicBlock // optional post-instruction branch block for evTransfer
+	pos       token.Pos
 	desc   string
 	param  int         // index of the parameter (or -1); the parameter's own foreign event is not a leak of itself
 	free   int         // index of the free variable (or -1)
@@ -93,6 +94,9 @@ type transfer struct {
 	// closure that captured the variable publishes it (transferHeld). The variable and its
 	// value are one region, so the checks read v's as for any transfer.
 	held bool
+	// fromClosure: when held is true via a local closure call (callOfKnown), records the
+	// MakeClosure so checkTransfer does not double-count closureRetains's escape on that same mc.
+	fromClosure *ssa.MakeClosure
 }
 
 type graph struct {
@@ -145,6 +149,7 @@ func (st *state) buildGraph(fn *ssa.Function) *graph {
 	}
 	g.final = finalCells(st, fn)
 	g.ownedFree = closureIsGoroutineBody(fn)
+	sameGoroutine := !g.ownedFree && closureIsSameGoroutine(fn)
 	for i, p := range fn.Params {
 		n := g.val(p)
 		if n == nil || st.isIsoParam(p) {
@@ -154,7 +159,7 @@ func (st *state) buildGraph(fn *ssa.Function) *graph {
 	}
 	for i, fv := range fn.FreeVars {
 		n := g.val(fv)
-		if n == nil || g.ownedFree {
+		if n == nil || g.ownedFree || (sameGoroutine && freeVarOwnedInParent(fn, i)) {
 			continue
 		}
 		n.events = append(n.events, event{kind: evForeign, pos: fv.Pos(), desc: "captured variable " + fv.Name(), param: -1, free: i})
@@ -438,9 +443,11 @@ func (g *graph) instr(ins ssa.Instruction) {
 		g.val(ins.(ssa.Value))
 	case *ssa.MakeClosure:
 		c := g.val(ins)
-		for _, b := range ins.Bindings {
-			if bn := g.val(b); bn != nil && c != nil {
-				g.union(g.pointee(c), bn)
+		if fn, ok := ins.Fn.(*ssa.Function); !ok || !strings.HasPrefix(fn.Synthetic, "range-over-func") {
+			for _, b := range ins.Bindings {
+				if bn := g.val(b); bn != nil && c != nil {
+					g.union(g.pointee(c), bn)
+				}
 			}
 		}
 		g.closureRetains(ins)
@@ -682,24 +689,31 @@ func (g *graph) transferFull(ins ssa.Instruction, cb *ssa.BasicBlock, v ssa.Valu
 	g.add(g.val(v), e)
 }
 
-// transferHeld records that ins publishes the value of the variable at cell: a closure called at
-// ins captured the variable and publishes it. cell is the variable's address as this function
-// has it, its own or one it captured itself.
+// transferHeld records that ins publishes or moves the value of the variable at cell: a closure
+// called at ins captured the variable and transfers it. cell is the variable's address as this
+// function has it, its own or one it captured itself.
 func (g *graph) transferHeld(ins ssa.Instruction, cell ssa.Value, what string, freezesToImm bool) {
+	g.transferHeldFull(ins, nil, cell, what, freezesToImm, nil)
+}
+
+func (g *graph) transferHeldFull(ins ssa.Instruction, cb *ssa.BasicBlock, cell ssa.Value, what string, freezesToImm bool, fromClosure *ssa.MakeClosure) {
 	cn := g.val(cell)
 	if cn == nil {
 		return
 	}
 	g.transfers = append(g.transfers, transfer{
 		instr:        ins,
+		caseBlock:    cb,
 		v:            cell,
 		pos:          ins.Pos(),
 		what:         what,
 		index:        -1,
 		freezesToImm: freezesToImm,
 		held:         true,
+		fromClosure:  fromClosure,
 	})
 	e := ev(evTransfer, ins, what)
+	e.caseBlock = cb
 	e.byContract = g.publishedHeld(cell)
 	g.add(g.pointee(cn), e)
 }
@@ -1280,6 +1294,9 @@ func (g *graph) closureUsedOnlyAtCallSites(mc *ssa.MakeClosure, v ssa.Value) boo
 			if cc.Value == v && v == mc {
 				continue
 			}
+			if v == mc && rangeOverFuncClosure(g.fn, r, cc) == mc {
+				continue
+			}
 			if sp, ok := g.st.spawnOf(g.fn, r); ok && sp.fn == v {
 				continue
 			}
@@ -1532,32 +1549,75 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		return
 	}
 	fn := cc.StaticCallee()
-	if fn == nil {
-		if mc := rangeOverFuncClosure(g.fn, ins, cc); mc != nil {
-			yieldSum := g.st.summary(mc.Fn.(*ssa.Function))
-			for j, b := range mc.Bindings {
-				if yieldSum.freeLeaks(j) {
-					g.add(g.val(b), ev(evEscape, ins, "captured by a range-over-func loop body that may retain or share it"))
-				}
-				if yieldSum.writesFree(j) {
-					g.written(ins, b, "captured by a range-over-func loop body that may write it")
-				}
-				if yieldSum.readsFree(j) {
-					g.read(ins, b, "captured by a range-over-func loop body that may read it")
-				}
-				if yieldSum.reflectsStructFree(j) {
-					g.reflectStruct(ins, b, "captured by a range-over-func loop body that may reflect on it")
-				}
-				if yieldSum.releasesFree(j) {
-					g.released(ins, b, "captured by a range-over-func loop body that may unlock it")
-				}
-			}
-			if yieldSum.releasesGlobal {
-				g.releasesGlobal = true
-			}
-			g.written(ins, cc.Value, "called dynamically; its captures may be written")
-			return
+	if mc := rangeOverFuncClosure(g.fn, ins, cc); mc != nil {
+		yieldFn := mc.Fn.(*ssa.Function)
+		yieldSum := g.st.summary(yieldFn)
+		var publishes []pubArgSpec
+		if g.st.contracts != nil {
+			publishes = g.st.contracts.freePublish[canonicalBodyFn(yieldFn)]
 		}
+		var jumpBlocks map[int]*ssa.BasicBlock
+		jumpBlocksLoaded := false
+		for j, b := range mc.Bindings {
+			transferred := false
+			for _, spec := range publishes {
+				if spec.argIdx == j {
+					g.transferHeld(ins, b, spec.what, spec.freezesToImm)
+					transferred = true
+				}
+			}
+			if !transferred && yieldSum.transfersFree(j) {
+				codes := yieldSum.transferFreeJumpCodes(j)
+				usedJumpBlocks := false
+				if len(codes) > 0 {
+					if !jumpBlocksLoaded {
+						jumpBlocks = rangeOverFuncJumpBlocks(ins, mc)
+						jumpBlocksLoaded = true
+					}
+					allResolved := true
+					for _, code := range codes {
+						if jumpBlocks[code] == nil {
+							allResolved = false
+							break
+						}
+					}
+					if allResolved {
+						for _, code := range codes {
+							g.transferHeldFull(ins, jumpBlocks[code], b, yieldSum.transferFreeDesc(j), false, nil)
+						}
+						usedJumpBlocks = true
+					}
+				}
+				if !usedJumpBlocks {
+					g.transferHeld(ins, b, yieldSum.transferFreeDesc(j), false)
+				}
+				transferred = true
+			}
+			if yieldSum.freeLeaks(j) && !transferred {
+				g.add(g.val(b), ev(evEscape, ins, "captured by a range-over-func loop body that may retain or share it"))
+			}
+			if yieldSum.writesFree(j) {
+				g.written(ins, b, "captured by a range-over-func loop body that may write it")
+			}
+			if yieldSum.readsFree(j) {
+				g.read(ins, b, "captured by a range-over-func loop body that may read it")
+			}
+			if yieldSum.reflectsStructFree(j) {
+				g.reflectStruct(ins, b, "captured by a range-over-func loop body that may reflect on it")
+			}
+			if yieldSum.releasesFree(j) {
+				g.released(ins, b, "captured by a range-over-func loop body that may unlock it")
+			}
+		}
+		if yieldSum.releasesGlobal {
+			g.releasesGlobal = true
+		}
+		if fn == nil {
+			g.written(ins, cc.Value, "called dynamically; its captures may be written")
+		}
+		return
+	}
+	if fn == nil {
 		published, rc, hasContract := g.applyCallContract(ins, cc)
 		if targets, all := g.st.calledFunctions(g.fn, cc.Value); all {
 			g.callOfKnown(ins, cc, result, targets, published, rc, hasContract)
@@ -1686,6 +1746,10 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 					g.transferHeld(ins, b, spec.what, spec.freezesToImm)
 					published = true
 				}
+			}
+			if !published && !deferred && sum.transfersFree(j) {
+				g.transferHeld(ins, b, sum.transferFreeDesc(j), false)
+				published = true
 			}
 			if sum.freeLeaks(j) && !published {
 				e := ev(evEscape, ins, "captured by a closure that may retain or share it")
@@ -1870,6 +1934,30 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 			break
 		}
 	}
+	// When a call through a local variable resolves to a single MakeClosure created in this
+	// function (such as mutually recursive local closures), propagate its captured-variable
+	// transfers back to the enclosing function at the call site.
+	_, deferred := ins.(*ssa.Defer)
+	if !deferred && len(targets) == 1 && targets[0].mc != nil && targets[0].mc.Parent() == g.fn {
+		t := targets[0]
+		sum := sums[0]
+		var publishes []pubArgSpec
+		if g.st.contracts != nil {
+			publishes = g.st.contracts.freePublish[canonicalBodyFn(t.fn)]
+		}
+		for j, b := range t.mc.Bindings {
+			published := false
+			for _, spec := range publishes {
+				if spec.argIdx == j {
+					g.transferHeldFull(ins, nil, b, spec.what, spec.freezesToImm, t.mc)
+					published = true
+				}
+			}
+			if !published && sum.transfersFree(j) {
+				g.transferHeldFull(ins, nil, b, sum.transferFreeDesc(j), false, t.mc)
+			}
+		}
+	}
 	// The result is fresh when every target's is: a fresh allocation, or memory of the arguments
 	// it is linked to, which the links above have joined to it.
 	if result == nil {
@@ -1907,7 +1995,7 @@ func rangeOverFuncClosure(parent *ssa.Function, ins ssa.Instruction, cc *ssa.Cal
 	if yieldFn.Signature.Params().Len() > 2 {
 		return nil
 	}
-	if yieldFn.Synthetic == "range-over-func" || strings.Contains(yieldFn.Name(), "$range") {
+	if strings.HasPrefix(yieldFn.Synthetic, "range-over-func") || strings.Contains(yieldFn.Name(), "$range") {
 		return mc
 	}
 	if _, isRange := yieldFn.Syntax().(*ast.RangeStmt); isRange {
@@ -1932,6 +2020,65 @@ func rangeOverFuncClosure(parent *ssa.Function, ins ssa.Instruction, cc *ssa.Cal
 		}
 	}
 	return nil
+}
+
+// rangeOverFuncJumpBlocks maps positive jump$ exit codes checked in the parent's rangefunc.resume
+// dispatch immediately after ins to their target blocks.
+func rangeOverFuncJumpBlocks(ins ssa.Instruction, mc *ssa.MakeClosure) map[int]*ssa.BasicBlock {
+	if ins == nil || ins.Block() == nil || mc == nil || len(mc.Bindings) == 0 {
+		return nil
+	}
+	jumpAlloc := mc.Bindings[0]
+	var jumpVal ssa.Value
+	b := ins.Block()
+	for i := ssautil.IndexIn(ins) + 1; i < len(b.Instrs); i++ {
+		if u, ok := b.Instrs[i].(*ssa.UnOp); ok && u.Op == token.MUL && u.X == jumpAlloc {
+			jumpVal = u
+			break
+		}
+	}
+	if jumpVal == nil {
+		return nil
+	}
+	out := map[int]*ssa.BasicBlock{}
+	visited := map[*ssa.BasicBlock]bool{}
+	cur := b
+	for cur != nil && !visited[cur] {
+		visited[cur] = true
+		var next *ssa.BasicBlock
+		var matchedCode int
+		hasMatch := false
+		for _, x := range cur.Instrs {
+			bin, ok := x.(*ssa.BinOp)
+			if !ok || bin.Op != token.EQL {
+				continue
+			}
+			if bin.X == jumpVal {
+				if k, ok := constInt(bin.Y); ok {
+					matchedCode, hasMatch = k, true
+				}
+			} else if bin.Y == jumpVal {
+				if k, ok := constInt(bin.X); ok {
+					matchedCode, hasMatch = k, true
+				}
+			}
+		}
+		if hasMatch && len(cur.Instrs) > 0 {
+			switch cur.Instrs[len(cur.Instrs)-1].(type) {
+			case *ssa.If:
+				if len(cur.Succs) == 2 {
+					out[matchedCode] = cur.Succs[0]
+					next = cur.Succs[1]
+				}
+			case *ssa.Jump:
+				if len(cur.Succs) == 1 {
+					out[matchedCode] = cur.Succs[0]
+				}
+			}
+		}
+		cur = next
+	}
+	return out
 }
 
 func extractOfResult(result ssa.Value, idx int) ssa.Value {
