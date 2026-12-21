@@ -8,9 +8,26 @@ import (
 	"github.com/bharathvbcr/gosree/internal/pipeline"
 )
 
-var testAnalyzers = []string{"safeannot", "safeunsafe", "safeownership", "borrow", "safeerr", "syncproto"}
+func pipelineAnalyzerNames() []string {
+	var names []string
+	for _, a := range pipeline.Analyzers() {
+		names = append(names, a.Name)
+	}
+	return names
+}
+
+var testAnalyzers = pipelineAnalyzerNames()
+
+func allPassesOnArgs(names []string) []string {
+	args := make([]string, 0, len(names)+1)
+	for _, n := range names {
+		args = append(args, "-"+n+"=true")
+	}
+	return append(args, "./...")
+}
 
 func TestParseCommandLine(t *testing.T) {
+	allOn := allPassesOnArgs(testAnalyzers)
 	for _, c := range []struct {
 		name     string
 		args     []string
@@ -26,8 +43,9 @@ func TestParseCommandLine(t *testing.T) {
 		{name: "json false", args: []string{"-json=false", "./..."}, want: []string{"-json=false", "./..."}},
 		{name: "tests off", args: []string{"-test=false", "./..."}, want: []string{"-test=false", "./..."}, warnWith: []string{"-test=false"}},
 		{name: "one pass off", args: []string{"-safeunsafe=false", "./..."}, want: []string{"-safeunsafe=false", "./..."}, warnWith: []string{"-safeunsafe (SAFE001"}},
+		{name: "ownership pass off mentions SAFE010", args: []string{"-safeownership=false", "./..."}, want: []string{"-safeownership=false", "./..."}, warnWith: []string{"SAFE010"}},
 		{name: "one pass named", args: []string{"-borrow", "./..."}, want: []string{"-borrow", "./..."}, warnWith: []string{"-safeannot"}},
-		{name: "pass on", args: []string{"-borrow=true", "-safeannot=true", "-safeunsafe=true", "-safeownership=true", "-safeerr=true", "-syncproto=true", "./..."}, want: []string{"-borrow=true", "-safeannot=true", "-safeunsafe=true", "-safeownership=true", "-safeerr=true", "-syncproto=true", "./..."}},
+		{name: "pass on", args: allOn, want: allOn},
 		{name: "fix off", args: []string{"-fix=false", "./..."}, want: []string{"-fix=false", "./..."}},
 		{name: "flags after the pattern are packages", args: []string{"./...", "-fix"}, want: []string{"./...", "-fix"}},
 		{name: "version", args: []string{"-V=full"}, want: []string{"-V=full"}},
@@ -62,6 +80,7 @@ func TestParseCommandLine(t *testing.T) {
 }
 
 func TestParseCommandLineRefusals(t *testing.T) {
+	testAnalyzers := pipelineAnalyzerNames()
 	for _, args := range [][]string{
 		{"-fix", "./..."}, {"--fix", "./..."}, {"-fix=true", "./..."}, {"-diff", "./..."}, {"-fix", "-diff", "./..."},
 		{"-tags", "a b", "./..."},
@@ -121,5 +140,27 @@ func TestDedupJSONUnit(t *testing.T) {
 	}
 	if code := jsonExit([]byte(out)); code != pipeline.ExitFailed {
 		t.Errorf("jsonExit = %d, want %d", code, pipeline.ExitFailed)
+	}
+}
+
+func TestCoversAllRegisteredAnalyzers(t *testing.T) {
+	names := pipelineAnalyzerNames()
+	if len(names) == 0 {
+		t.Fatal("pipeline.Analyzers() returned no analyzers")
+	}
+	for _, name := range names {
+		desc := strings.TrimSpace(covers[name])
+		if desc == "" {
+			t.Errorf("covers[%q] is missing or empty", name)
+			continue
+		}
+		p, err := parseCommandLine([]string{"-" + name + "=false", "./..."}, names)
+		if err != nil {
+			t.Errorf("-%s=false: %v", name, err)
+			continue
+		}
+		if len(p.warnings) != 1 || !strings.Contains(p.warnings[0], desc) {
+			t.Errorf("-%s=false: warnings %q, want warning containing %q", name, p.warnings, desc)
+		}
 	}
 }

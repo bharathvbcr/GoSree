@@ -273,9 +273,10 @@ in `lk_wit_closureunlock`.
   an unrelated use-after-move on the same line, in a goroutine the function starts, or a write on
   an earlier line when the hatched statement is a send in a loop; and a conflicting borrow on a
   later line: `dx_hatch`
-- **A stale hatch is never printed by `gosree`.** A hatch that mutes nothing is reported by
-  `safestale` (`internal/annot/stale`), which `cmd/gosree` does not register, and counted by
-  `gosree-corpus` (`unsafe_stale`); `gosree ./...` does not print it (`dx_hatch`, `MISS(SAFE007)`).
+- **Stale hatches are reported by default.** A hatch that mutes nothing is reported as `SAFE007` by
+  `safestale` (`internal/annot/stale`), which `cmd/gosree` and `cmd/gosree-gate` register and run
+  by default (after the six preceding analyzers), and is also counted by `gosree-corpus`
+  (`unsafe_stale`; `dx_hatch`, `HIT(SAFE007)`).
 
 - **`unsafe` spelled through another package.** Reported now: a package that never imports `unsafe`
   converting memory through names another package exports (an alias of `unsafe.Pointer`, a defined
