@@ -1614,7 +1614,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			}
 		}
 	}
-	if k, recv := lockOp(cc); k == opUnlock {
+	if k, recv := lockOp(cc); isUnlockOp(k) {
 		g.released(ins, recv, "unlocked here")
 	}
 	published, rc, hasContract := g.applyCallContract(ins, cc)

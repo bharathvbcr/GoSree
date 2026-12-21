@@ -45,3 +45,7 @@ func TestSyncProtoStaleSuppression(t *testing.T) {
 	// Verify internal/annot/stale recognizes active //gosree:unsafe suppressions from syncproto.
 	analysistest.Run(t, analysistest.TestData(), stale.Analyzer, "staleok")
 }
+
+func TestSyncProtoMisuse(t *testing.T) {
+	analysistest.Run(t, analysistest.TestData(), syncproto.Analyzer, "misuse")
+}

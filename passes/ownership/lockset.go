@@ -531,9 +531,14 @@ const (
 	opLock lockOpKind = 1 + iota
 	opRLock
 	opUnlock
+	opRUnlock
 	opTryLock
 	opTryRLock
 )
+
+func isUnlockOp(k lockOpKind) bool {
+	return k == opUnlock || k == opRUnlock
+}
 
 var lockOps = map[string]lockOpKind{
 	"(*sync.Mutex).Lock":       opLock,
@@ -543,7 +548,7 @@ var lockOps = map[string]lockOpKind{
 	"(*sync.RWMutex).Unlock":   opUnlock,
 	"(*sync.RWMutex).TryLock":  opTryLock,
 	"(*sync.RWMutex).RLock":    opRLock,
-	"(*sync.RWMutex).RUnlock":  opUnlock,
+	"(*sync.RWMutex).RUnlock":  opRUnlock,
 	"(*sync.RWMutex).TryRLock": opTryRLock,
 }
 
@@ -607,18 +612,27 @@ type release struct {
 	prefix bool
 }
 
+type callSite struct {
+	caller *ssa.Function
+	ins    ssa.Instruction
+	cc     *ssa.CallCommon
+}
+
 // guardState holds the per-package results the lock analysis shares between functions.
 type guardState struct {
-	releases map[*ssa.Function][]release
-	acquires map[*ssa.Function][]acquire
-	before   map[*ssa.Function]map[ssa.Instruction]lockset
-	initOnly map[*ssa.Function]bool
-	visiting map[*ssa.Function]bool
+	releases       map[*ssa.Function][]release
+	acquires       map[*ssa.Function][]acquire
+	mayAcquires    map[*ssa.Function][]mayAcquire
+	mayAcqVisiting map[*ssa.Function]bool
+	callSites      map[*ssa.Function][]callSite
+	before         map[*ssa.Function]map[ssa.Instruction]lockset
+	initOnly       map[*ssa.Function]bool
+	visiting       map[*ssa.Function]bool
 }
 
 // checkGuarded runs SAFE009 over the package's functions.
 func (st *state) checkGuarded(fns []*ssa.Function) {
-	if len(st.ix.Guarded) == 0 && len(st.ix.Holds) == 0 && len(st.ix.IfaceHolds) == 0 && !st.hasInterfaceHoldsInvoke(fns) {
+	if len(st.ix.Guarded) == 0 && len(st.ix.Holds) == 0 && len(st.ix.IfaceHolds) == 0 && !st.hasInterfaceHoldsInvoke(fns) && !st.hasMutexOps(fns) {
 		return
 	}
 	gs := st.ensureGuardSummaries(fns)
@@ -629,9 +643,36 @@ func (st *state) checkGuarded(fns []*ssa.Function) {
 	}
 	for _, fn := range fns {
 		if len(fn.Blocks) > 0 {
-			st.checkGuardedFunc(gs, fn)
+			st.checkGuardedFunc(gs, fns, fn)
 		}
 	}
+}
+
+// hasMutexOps reports whether the package contains any sync.Mutex or sync.RWMutex
+// lock or unlock operations (or calls to external lock-acquiring helpers).
+func (st *state) hasMutexOps(fns []*ssa.Function) bool {
+	if st.hasLockOps(fns) {
+		return true
+	}
+	found := false
+	for _, fn := range fns {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			if found {
+				return
+			}
+			c, ok := ins.(ssa.CallInstruction)
+			if !ok {
+				return
+			}
+			if k, _ := lockOp(c.Common()); isUnlockOp(k) {
+				found = true
+			}
+		})
+		if found {
+			return true
+		}
+	}
+	return false
 }
 
 func (st *state) hasInterfaceHoldsInvoke(fns []*ssa.Function) bool {
@@ -879,7 +920,7 @@ func (st *state) releaseSummaries(fns []*ssa.Function) map[*ssa.Function][]relea
 			// Every function the call may run: a release by any one of them is a release.
 			for _, t := range lockCallTargets(cc) {
 				if k, recv := lockTargetOp(t); k != 0 {
-					if p, ok := pathOf(recv); ok && k == opUnlock {
+					if p, ok := pathOf(recv); ok && isUnlockOp(k) {
 						if rel, ok := toRelease(fn, p, false); ok {
 							add(fn, rel)
 						}
@@ -1205,7 +1246,7 @@ func (st *state) acquireSummaries(gs *guardState, fns []*ssa.Function) map[*ssa.
 			// call is callStep's to say; here it only makes fn worth evaluating.
 			for _, t := range lockCallTargets(cc) {
 				if k, _ := lockTargetOp(t); k != 0 {
-					if k != opUnlock {
+					if !isUnlockOp(k) {
 						directSeed[fn] = true
 					}
 					continue
@@ -1489,7 +1530,7 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 			s[p] = lockWrite
 		case k == opRLock && take:
 			s[p] = max(s[p], lockRead)
-		case k == opUnlock:
+		case isUnlockOp(k):
 			delete(s, p)
 		}
 		return
@@ -1572,7 +1613,7 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 		switch {
 		case k != 0:
 			// A mutex method bound to its mutex.
-			if k == opUnlock {
+			if isUnlockOp(k) {
 				releaseAt(t, recv, "", false)
 			} else if p, ok := pathOf(recv); ok {
 				switch k {
@@ -2009,8 +2050,15 @@ func argValues(v ssa.Value) []ssa.Value {
 }
 
 // checkGuardedFunc reports the SAFE009 findings of fn, one per line and guarded variable.
-func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
+func (st *state) checkGuardedFunc(gs *guardState, fns []*ssa.Function, fn *ssa.Function) {
 	before := st.locksOf(gs, fn)
+	var mayBefore map[ssa.Instruction]mayLockset
+	getMayBefore := func() map[ssa.Instruction]mayLockset {
+		if mayBefore == nil {
+			mayBefore = st.mayFlow(gs, fn, st.entryLocks(gs, fn))
+		}
+		return mayBefore
+	}
 	type key struct {
 		line int
 		file string
@@ -2051,7 +2099,7 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 			// Any function the call may run that unlocks it. One report for the call.
 			unlocks := func(t lockTarget) (guardPath, bool) {
 				if k, recv := lockTargetOp(t); k != 0 {
-					if p, ok := pathOf(recv); ok && k == opUnlock && slices.Contains(holdsOwn, p) {
+					if p, ok := pathOf(recv); ok && isUnlockOp(k) && slices.Contains(holdsOwn, p) {
 						return p, true
 					}
 					return guardPath{}, false
@@ -2091,6 +2139,47 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 						st.report(ci.Pos(), annot.CategoryMalformed, fmt.Sprintf(
 							"%s is //gosree:holds %s but unlocks it here", fn.Name(), muName(st.holdsOf(fn), holdsOwn, matched)))
 						break
+					}
+				}
+			}
+			// Check direct mutex state transitions (double lock, unheld unlock, mode mismatch).
+			if callIns, isDirectCall := ins.(*ssa.Call); isDirectCall {
+				if k, recv := lockOp(cc); k != 0 {
+					if p, ok := pathOf(recv); ok {
+						heldMode := before[ins][p]
+						switch k {
+						case opLock:
+							if heldMode > 0 {
+								st.report(posOf(callIns, callIns), GuardViolation, fmt.Sprintf(
+									"mutex %s is already held here (double Lock deadlocks)", guardPathLabel(p)))
+							}
+						case opRLock:
+							if heldMode == lockWrite {
+								st.report(posOf(callIns, callIns), GuardViolation, fmt.Sprintf(
+									"mutex %s is already write-locked here (RLock deadlocks)", guardPathLabel(p)))
+							}
+						case opUnlock, opRUnlock:
+							if !slices.Contains(holdsOwn, p) {
+								mbMap := getMayBefore()
+								mb := mbMap[ins][p]
+								if heldMode == 0 && mb == 0 {
+									if !st.isCallerHeldUnlock(gs, fns, fn, p, mbMap) {
+										opName := "Unlock"
+										if k == opRUnlock {
+											opName = "RUnlock"
+										}
+										st.report(posOf(callIns, callIns), GuardViolation, fmt.Sprintf(
+											"%s called on mutex %s which is not held here", opName, guardPathLabel(p)))
+									}
+								} else if k == opUnlock && heldMode == lockRead && mb&mayWrite == 0 {
+									st.report(posOf(callIns, callIns), GuardViolation, fmt.Sprintf(
+										"Unlock called on read-locked mutex %s (use RUnlock)", guardPathLabel(p)))
+								} else if k == opRUnlock && heldMode == lockWrite && mb&mayRead == 0 {
+									st.report(posOf(callIns, callIns), GuardViolation, fmt.Sprintf(
+										"RUnlock called on write-locked mutex %s (use Unlock)", guardPathLabel(p)))
+								}
+							}
+						}
 					}
 				}
 			}
@@ -2352,8 +2441,13 @@ func guardPathLabel(p guardPath) string {
 		return "mutex"
 	}
 	name := p.root.Name()
-	if g, ok := p.root.(*ssa.Global); ok {
-		name = g.Name()
+	switch r := p.root.(type) {
+	case *ssa.Global:
+		name = r.Name()
+	case *ssa.Alloc:
+		if r.Comment != "" {
+			name = r.Comment
+		}
 	}
 	if p.steps == "" {
 		return name
@@ -2694,3 +2788,456 @@ func (st *state) checkInterfaceHolds(gs *guardState, fn *ssa.Function, ci ssa.Ca
 		}
 	}
 }
+
+const (
+	mayRead  uint8 = 1 << iota
+	mayWrite
+)
+
+type mayLockset map[guardPath]uint8
+
+func (m mayLockset) clone() mayLockset {
+	c := make(mayLockset, len(m))
+	for k, v := range m {
+		c[k] = v
+	}
+	return c
+}
+
+func joinMayLockset(a, b mayLockset) mayLockset {
+	if a == nil {
+		return b.clone()
+	}
+	out := a.clone()
+	for k, v := range b {
+		out[k] |= v
+	}
+	return out
+}
+
+func sameMayLockset(a, b mayLockset) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func mayModeOf(m lockMode) uint8 {
+	switch m {
+	case lockWrite:
+		return mayWrite
+	case lockRead:
+		return mayRead
+	default:
+		return 0
+	}
+}
+
+// mayFlow runs a forward may-hold analysis over fn (joining with union at CFG merges) so that
+// correlated-branch lock/unlock pairs (e.g. if cond { mu.Lock() } ... if cond { mu.Unlock() })
+// are recognized as possibly held and not falsely reported as unheld unlocks.
+func (st *state) mayFlow(gs *guardState, fn *ssa.Function, entry lockset) map[ssa.Instruction]mayLockset {
+	in := make([]mayLockset, len(fn.Blocks))
+	initSet := mayLockset{}
+	for p, m := range entry {
+		if mm := mayModeOf(m); mm != 0 {
+			initSet[p] = mm
+		}
+	}
+	in[0] = initSet
+	for changed := true; changed; {
+		changed = false
+		for _, b := range fn.Blocks {
+			if in[b.Index] == nil {
+				continue
+			}
+			out := in[b.Index].clone()
+			for _, ins := range b.Instrs {
+				st.mayLockStep(gs, out, ins)
+			}
+			for si, succ := range b.Succs {
+				edge := mayTryEdge(out, b, si)
+				next := joinMayLockset(in[succ.Index], edge)
+				if !sameMayLockset(next, in[succ.Index]) {
+					in[succ.Index] = next
+					changed = true
+				}
+			}
+		}
+	}
+	before := map[ssa.Instruction]mayLockset{}
+	for _, b := range fn.Blocks {
+		if in[b.Index] == nil {
+			continue
+		}
+		cur := in[b.Index].clone()
+		for _, ins := range b.Instrs {
+			before[ins] = cur.clone()
+			st.mayLockStep(gs, cur, ins)
+		}
+	}
+	return before
+}
+
+func mayTryEdge(out mayLockset, b *ssa.BasicBlock, succ int) mayLockset {
+	if len(b.Instrs) == 0 {
+		return out
+	}
+	iff, ok := b.Instrs[len(b.Instrs)-1].(*ssa.If)
+	if !ok {
+		return out
+	}
+	cond, negated := unwrapBoolCond(iff.Cond)
+	c, ok := cond.(*ssa.Call)
+	if !ok {
+		return out
+	}
+	k, recv := lockOp(c.Common())
+	if k != opTryLock && k != opTryRLock {
+		return out
+	}
+	if (succ == 0) == negated {
+		return out
+	}
+	p, ok := pathOf(recv)
+	if !ok {
+		return out
+	}
+	edge := out.clone()
+	if k == opTryLock {
+		edge[p] |= mayWrite
+	} else {
+		edge[p] |= mayRead
+	}
+	return edge
+}
+
+func (st *state) mayLockStep(gs *guardState, s mayLockset, ins ssa.Instruction) {
+	c, ok := ins.(ssa.CallInstruction)
+	if !ok {
+		return
+	}
+	if _, deferred := ins.(*ssa.Defer); deferred {
+		return
+	}
+	cc := c.Common()
+	if k, recv := lockOp(cc); k != 0 {
+		p, ok := pathOf(recv)
+		if !ok {
+			return
+		}
+		switch {
+		case k == opLock:
+			s[p] = mayWrite
+		case k == opRLock:
+			s[p] = mayRead
+		case k == opTryLock:
+			s[p] |= mayWrite
+		case k == opTryRLock:
+			s[p] |= mayRead
+		case isUnlockOp(k):
+			delete(s, p)
+		}
+		return
+	}
+	if _, isGo := ins.(*ssa.Go); isGo {
+		return
+	}
+	callee := cc.StaticCallee()
+	if callee == nil {
+		return
+	}
+	if o := callee.Origin(); o != nil {
+		callee = o
+	}
+	if callee.Pkg != st.ssa.Pkg {
+		for _, a := range st.summary(callee).acquires {
+			if a.Param >= 0 && a.Param < len(cc.Args) {
+				if p, ok := pathOf(cc.Args[a.Param]); ok {
+					k := guardPath{p.root, p.steps + a.Steps}
+					s[k] |= mayModeOf(a.Mode)
+				}
+			}
+		}
+		return
+	}
+	mc, _ := cc.Value.(*ssa.MakeClosure)
+	for _, r := range gs.releases[callee] {
+		if r.global != nil {
+			delete(s, guardPath{r.global, r.steps})
+			continue
+		}
+		var base ssa.Value
+		switch {
+		case r.param >= 0 && r.param < len(cc.Args):
+			base = cc.Args[r.param]
+		case r.free >= 0 && mc != nil && r.free < len(mc.Bindings):
+			base = mc.Bindings[r.free]
+		default:
+			continue
+		}
+		if bp, ok := pathOf(base); ok {
+			target := guardPath{bp.root, bp.steps + r.steps}
+			if !r.prefix {
+				delete(s, target)
+			} else {
+				for k := range s {
+					if k.root == target.root && hasStepPrefix(k.steps, target.steps) {
+						delete(s, k)
+					}
+				}
+			}
+		}
+	}
+	for _, a := range st.mayAcquiresOf(gs, callee) {
+		if a.global != nil {
+			s[guardPath{a.global, a.steps}] |= a.mode
+			continue
+		}
+		var base ssa.Value
+		switch {
+		case a.param >= 0 && a.param < len(cc.Args):
+			base = cc.Args[a.param]
+		case a.free >= 0 && mc != nil && a.free < len(mc.Bindings):
+			base = mc.Bindings[a.free]
+		default:
+			continue
+		}
+		if bp, ok := pathOf(base); ok {
+			k := guardPath{bp.root, bp.steps + a.steps}
+			s[k] |= a.mode
+		}
+	}
+}
+
+type mayAcquire struct {
+	param  int
+	free   int
+	global *ssa.Global
+	steps  string
+	mode   uint8
+}
+
+// mayAcquiresOf computes the mutexes that fn may hold on at least one reachable return path
+// after its deferred calls run (e.g. conditional lock helpers like lockIf / tryLock).
+func (st *state) mayAcquiresOf(gs *guardState, fn *ssa.Function) []mayAcquire {
+	if fn == nil || len(fn.Blocks) == 0 {
+		return nil
+	}
+	if gs.mayAcquires == nil {
+		gs.mayAcquires = map[*ssa.Function][]mayAcquire{}
+		gs.mayAcqVisiting = map[*ssa.Function]bool{}
+	}
+	if cached, ok := gs.mayAcquires[fn]; ok {
+		return cached
+	}
+	if gs.mayAcqVisiting[fn] {
+		return nil
+	}
+	gs.mayAcqVisiting[fn] = true
+	defer delete(gs.mayAcqVisiting, fn)
+
+	before := st.mayFlow(gs, fn, lockset{})
+	var defers []*ssa.Defer
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+		if d, ok := ins.(*ssa.Defer); ok {
+			defers = append(defers, d)
+		}
+	})
+	held := mayLockset{}
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+		ret, ok := ins.(*ssa.Return)
+		if !ok {
+			return
+		}
+		at, reached := before[ret]
+		if !reached {
+			return
+		}
+		at = at.clone()
+		for i := len(defers) - 1; i >= 0; i-- {
+			if dominates(defers[i], ret) {
+				if k, recv := lockOp(defers[i].Common()); isUnlockOp(k) {
+					if p, ok := pathOf(recv); ok {
+						delete(at, p)
+					}
+				}
+			}
+		}
+		for p, m := range at {
+			held[p] |= m
+		}
+	})
+	var out []mayAcquire
+	for p, m := range held {
+		if m == 0 {
+			continue
+		}
+		a := mayAcquire{param: -1, free: -1, steps: p.steps, mode: m}
+		switch r := p.root.(type) {
+		case *ssa.Parameter:
+			a.param = slices.Index(fn.Params, r)
+		case *ssa.FreeVar:
+			a.free = slices.Index(fn.FreeVars, r)
+		case *ssa.Global:
+			a.global = r
+		}
+		if a.param >= 0 || a.free >= 0 || a.global != nil {
+			out = append(out, a)
+		}
+	}
+	gs.mayAcquires[fn] = out
+	return out
+}
+
+// isCallerHeldUnlock reports whether fn is an intentional unlock wrapper or closure whose
+// enclosing function or an in-package caller holds the mutex path p.
+func (st *state) isCallerHeldUnlock(gs *guardState, fns []*ssa.Function, fn *ssa.Function, p guardPath, mayBefore map[ssa.Instruction]mayLockset) bool {
+	// If p was held at some earlier point in fn (e.g. Lock(); Unlock(); Unlock()), this is a
+	// double unlock inside fn, never a caller-held unlock helper.
+	for _, mset := range mayBefore {
+		if mset[p] > 0 {
+			return false
+		}
+	}
+
+	// 0. Exported cross-package unlock wrappers (e.g. sync.Locker.Unlock(), UnlockGlobal()):
+	//    external callers may hold the mutex across the package boundary.
+	//    Unexported helpers/closures unlocking a parameter mutex (never locked in fn) are also
+	//    exempted as private unlock helpers to keep false positives near zero.
+	isExported := false
+	if obj, ok := fn.Object().(*types.Func); ok && obj.Exported() {
+		isExported = true
+		name := obj.Name()
+		if strings.HasPrefix(name, "Unlock") || strings.HasPrefix(name, "RUnlock") {
+			if _, isParam := p.root.(*ssa.Parameter); isParam {
+				return true
+			}
+			if _, isGlobal := p.root.(*ssa.Global); isGlobal {
+				return true
+			}
+		}
+	}
+	if !isExported {
+		if _, isParam := p.root.(*ssa.Parameter); isParam {
+			return true
+		}
+		if _, isFree := p.root.(*ssa.FreeVar); isFree {
+			return true
+		}
+	}
+
+	// 1. Closure: check if enclosing function holds the captured/global mutex (covers
+	//    defer func() { mu.Unlock() }(), go func() { mu.Unlock() }() handoffs, and returned unlockers).
+	if parent := fn.Parent(); parent != nil && len(parent.Blocks) > 0 {
+		parentBefore := st.locksOf(gs, parent)
+		freeIdx := -1
+		if fv, ok := p.root.(*ssa.FreeVar); ok {
+			freeIdx = slices.Index(fn.FreeVars, fv)
+		}
+		_, isGlobal := p.root.(*ssa.Global)
+		if freeIdx >= 0 || isGlobal {
+			for _, b := range parent.Blocks {
+				for _, ins := range b.Instrs {
+					mc, ok := ins.(*ssa.MakeClosure)
+					if !ok || mc.Fn != fn {
+						continue
+					}
+					var pp guardPath
+					var ppOK bool
+					if isGlobal {
+						pp, ppOK = p, true
+					} else if freeIdx < len(mc.Bindings) {
+						if bp, ok := pathOf(mc.Bindings[freeIdx]); ok {
+							pp, ppOK = guardPath{bp.root, bp.steps + p.steps}, true
+						}
+					}
+					if !ppOK {
+						continue
+					}
+					if parentBefore[mc][pp] > 0 {
+						return true
+					}
+					if refs := mc.Referrers(); refs != nil {
+						for _, r := range *refs {
+							if rIns, ok := r.(ssa.Instruction); ok && parentBefore[rIns][pp] > 0 {
+								return true
+							}
+						}
+					}
+					// Also exempt if parent holds pp at any reachable point (e.g. defer func() { mu.Unlock() }()
+					// or lock-and-return-unlocker).
+					for _, lset := range parentBefore {
+						if lset[pp] > 0 {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 2. In-package callers: check if any caller invokes fn with the corresponding mutex held.
+	paramIdx := -1
+	if param, ok := p.root.(*ssa.Parameter); ok {
+		paramIdx = slices.Index(fn.Params, param)
+	}
+	_, isGlobal := p.root.(*ssa.Global)
+	if paramIdx < 0 && !isGlobal {
+		return false
+	}
+	targetFn := fn
+	if o := targetFn.Origin(); o != nil {
+		targetFn = o
+	}
+	if gs.callSites == nil {
+		gs.callSites = map[*ssa.Function][]callSite{}
+		for _, caller := range fns {
+			if len(caller.Blocks) == 0 {
+				continue
+			}
+			ssautil.ForEachInstr(caller, func(ins ssa.Instruction) {
+				ci, ok := ins.(ssa.CallInstruction)
+				if !ok {
+					return
+				}
+				cc := ci.Common()
+				if cc.IsInvoke() {
+					return
+				}
+				callee := cc.StaticCallee()
+				if callee == nil {
+					return
+				}
+				if o := callee.Origin(); o != nil {
+					callee = o
+				}
+				gs.callSites[callee] = append(gs.callSites[callee], callSite{caller: caller, ins: ins, cc: cc})
+			})
+		}
+	}
+	for _, cs := range gs.callSites[targetFn] {
+		if cs.caller == fn {
+			continue
+		}
+		var cp guardPath
+		var cpOK bool
+		if isGlobal {
+			cp, cpOK = p, true
+		} else if paramIdx < len(cs.cc.Args) {
+			if bp, ok := pathOf(cs.cc.Args[paramIdx]); ok {
+				cp, cpOK = guardPath{bp.root, bp.steps + p.steps}, true
+			}
+		}
+		if cpOK && st.locksOf(gs, cs.caller)[cs.ins][cp] > 0 {
+			return true
+		}
+	}
+	return false
+}
+
