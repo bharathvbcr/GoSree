@@ -13,5 +13,9 @@ path = "src/lib.rs"
 name = "constants_match"
 path = "tests/constants_match.rs"
 
+[[bench]]
+name = "solver"
+harness = false
+
 [lints]
 workspace = true
