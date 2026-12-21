@@ -38,6 +38,15 @@ type spawner struct {
 	// wait is the receiver method that returns only after every callback started on the same
 	// receiver has returned, or "".
 	wait string
+	// minGo is the Go release that introduced this standard-library symbol (e.g. "go1.25"), or ""
+	// for symbols present in all supported Go versions or third-party packages. Future
+	// standard-library additions must set minGo so analysis on older local Go toolchains skips
+	// unavailable symbols cleanly.
+	minGo string
+	// optional marks a third-party symbol added in a newer module version (such as
+	// (*golang.org/x/sync/errgroup.Group).TryGo) that may legitimately be absent when analyzing an
+	// older version of that module. Standard-library entries must never set optional.
+	optional bool
 }
 
 // spawners lists the functions known to run a callback on another goroutine, by types.Func
@@ -46,18 +55,18 @@ type spawner struct {
 // the callee, like the type overrides in internal/kinds.
 var spawners = map[string]spawner{
 	"time.AfterFunc":                            {arg: 1},
-	"context.AfterFunc":                         {arg: 1},
-	"runtime.AddCleanup":                        {arg: 1},
-	"(*sync.WaitGroup).Go":                      {arg: 1, wait: "(*sync.WaitGroup).Wait"},
+	"context.AfterFunc":                         {arg: 1, minGo: "go1.21"},
+	"runtime.AddCleanup":                        {arg: 1, minGo: "go1.24"},
+	"(*sync.WaitGroup).Go":                      {arg: 1, wait: "(*sync.WaitGroup).Wait", minGo: "go1.25"},
 	"(*golang.org/x/sync/errgroup.Group).Go":    {arg: 1, wait: "(*golang.org/x/sync/errgroup.Group).Wait"},
-	"(*golang.org/x/sync/errgroup.Group).TryGo": {arg: 1, wait: "(*golang.org/x/sync/errgroup.Group).Wait"},
+	"(*golang.org/x/sync/errgroup.Group).TryGo": {arg: 1, wait: "(*golang.org/x/sync/errgroup.Group).Wait", optional: true},
 	"(*testing.B).RunParallel":                  {arg: 1, repeated: true},
 	"net/http.HandleFunc":                       {arg: 1, repeated: true},
 	"(*net/http.ServeMux).HandleFunc":           {arg: 2, repeated: true},
 	"net/http.Handle":                           {arg: 1, repeated: true, handlerMethod: "ServeHTTP"},
 	"(*net/http.ServeMux).Handle":               {arg: 2, repeated: true, handlerMethod: "ServeHTTP"},
 	"expvar.Publish":                            {arg: 1, repeated: true, handlerMethod: "String"},
-	"log/slog.New":                              {arg: 0, repeated: true, handlerMethod: "Handle"},
+	"log/slog.New":                              {arg: 0, repeated: true, handlerMethod: "Handle", minGo: "go1.21"},
 }
 
 // spawnerForObj returns the spawners table entry for obj, if any.
