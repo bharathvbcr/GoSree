@@ -6,14 +6,15 @@ Generic type aliases in [`cap/cap.go`](../cap/cap.go) (`cap.Ref[T] = *T`, `cap.M
 
 Because standard `cmd/compile` erases `*types.Alias` metadata when lowering from `go/types` (`types2`) into `cmd/compile/internal/noder`, downstream `escape` and `ssa` passes lose the capability contracts written in function signatures.
 
-`internal/compilebridge` implements an end-to-end prototype of the 4-stage compiler bridge:
+`internal/compilebridge` implements an end-to-end prototype of the compiler bridge (see the formal Go proposal in [`docs/PROPOSAL_CAP_EXPORT_BRIDGE.md`](PROPOSAL_CAP_EXPORT_BRIDGE.md)):
 
 ```
-go/types (*types.Alias preserved)
+go/types (*types.Alias preserved, gated by GOEXPERIMENT=capbridge)
   -> noder (IRParam capability flags, Verified=false)
-    -> verify (fail-closed function-body contract check)
-      -> escape (FlagNoEscape -> stack retention)
-      -> ssa    (FlagReadOnly -> redundant load elimination & loop hoisting)
+    -> verify (fail-closed function-body contract check, incl. imported summaries)
+      -> export data (versioned binary serialization of Verified summaries only)
+        -> escape (FlagNoEscape -> intra- & cross-package stack retention)
+        -> ssa    (FlagReadOnly -> redundant load elimination & loop hoisting)
 ```
 
 ## Stages and Upstream `cmd/compile` Mapping
@@ -22,8 +23,9 @@ go/types (*types.Alias preserved)
 |---|---|---|---|
 | `internal/compilebridge/types_alias.go` | `go/types` | `cmd/compile/internal/types2` | Preserve `*types.Alias` origin (`Pkg().Path()`, `Name()`) for recognized standard capability packages while maintaining `types.Identical(alias, *T) == true`. |
 | `internal/compilebridge/noder.go` | `noder` | `cmd/compile/internal/noder` + `ir.Name` | Propagate `CapFlags` (`FlagReadOnly`, `FlagNoEscape`, `FlagExclusive`, `FlagDeepImm`) onto IR parameter nodes with `Verified: false` initially. |
-| `internal/compilebridge/verify.go` | `verify` | Pre-escape IR verification pass | Enforce function-body contracts (`Ref` read-only + non-escaping, `Imm` deeply read-only, `Mut` non-escaping) including intra-procedural derived aliases (`q := &p.X`). Any violation emits a compile-time error and keeps `Verified = false`. |
-| `internal/compilebridge/escape_ssa.go` | `escape` & `ssa` | `cmd/compile/internal/escape` & `cmd/compile/internal/ssa` | Consume `Verified && FlagNoEscape` to retain caller stack allocations, and `Verified && FlagReadOnly` to eliminate redundant loads and hoist loop-invariant loads. |
+| `internal/compilebridge/verify.go` | `verify` | Pre-escape IR verification pass (`gc/main.go`) | Enforce function-body contracts (`Ref` read-only + non-escaping, `Imm` deeply read-only, `Mut` non-escaping) including intra-procedural derived aliases (`q := &p.X`), bodyless/assembly fail-closed handling, and cross-package callee checks. Any violation emits a compile-time error and keeps `Verified = false`. |
+| `internal/compilebridge/exportdata.go` | `export data` | `internal/pkgbits` + `noder/writer.go` & `reader.go` | Deterministically serialize **only** `Verified` capability summaries for cross-package callers without source erasure; fail closed on unknown versions, invalid flags, or malformed payloads. |
+| `internal/compilebridge/escape_ssa.go` | `escape` & `ssa` | `cmd/compile/internal/escape` & `cmd/compile/internal/ssa` | Consume `Verified && FlagNoEscape` (local and imported via export data) to retain caller stack allocations, and `Verified && FlagReadOnly` to eliminate redundant loads and hoist loop-invariant loads. |
 
 ## Soundness Guardrails
 
