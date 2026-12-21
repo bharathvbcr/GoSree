@@ -653,7 +653,10 @@ jobs:
           echo "BENCH_BASE=$BASE_SHA" >> "$GITHUB_ENV"
 
           bash scripts/build-gusset.sh
-          GUSSETERR_WRITE_FRAME="$RUNNER_TEMP/bench.frame" go test -run '^TestWriteBenchFrame$' ./internal/gusseterr
+          # -count=1: a cached pass of this test writes no file. Self-hosted runners keep the
+          # Go test cache between jobs but empty RUNNER_TEMP, so a cache hit leaves no frame.
+          GUSSETERR_WRITE_FRAME="$RUNNER_TEMP/bench.frame" go test -count=1 -run '^TestWriteBenchFrame$' ./internal/gusseterr
+          test -s "$RUNNER_TEMP/bench.frame" || { echo "::error title=Benchmark frame missing::TestWriteBenchFrame wrote no frame to $RUNNER_TEMP/bench.frame"; exit 1; }
           go test -c -o "$RUNNER_TEMP/new-gusseterr.test" ./internal/gusseterr
           go test -c -o "$RUNNER_TEMP/new-errcheck.test" ./passes/errcheck
           go test -c -o "$RUNNER_TEMP/new-cap.test" ./cap
@@ -715,7 +718,10 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/build-gusset.sh
-          GUSSETERR_WRITE_FRAME="$RUNNER_TEMP/bench.frame" go test -run '^TestWriteBenchFrame$' ./internal/gusseterr
+          # -count=1: a cached pass of this test writes no file. Self-hosted runners keep the
+          # Go test cache between jobs but empty RUNNER_TEMP, so a cache hit leaves no frame.
+          GUSSETERR_WRITE_FRAME="$RUNNER_TEMP/bench.frame" go test -count=1 -run '^TestWriteBenchFrame$' ./internal/gusseterr
+          test -s "$RUNNER_TEMP/bench.frame" || { echo "::error title=Benchmark frame missing::TestWriteBenchFrame wrote no frame to $RUNNER_TEMP/bench.frame"; exit 1; }
           GUSSETERR_BENCH_FRAME="$RUNNER_TEMP/bench.frame" go test -run '^$' -bench '^(BenchmarkSolvePackageAB|BenchmarkSolveFrameFile)$' -benchtime=250ms -benchmem -count=8 ./internal/gusseterr > new.txt
           go test -run '^$' -bench '^BenchmarkShadowScan$' -benchtime=250ms -benchmem -count=8 ./passes/errcheck >> new.txt
           go test -run '^$' -bench '^(BenchmarkBorrowMut|BenchmarkMove)$' -benchtime=250ms -benchmem -count=8 ./cap >> new.txt
