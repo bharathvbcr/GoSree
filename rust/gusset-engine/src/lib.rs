@@ -97,24 +97,26 @@ mod fault {
         PanickingDrop,
     }
 
-    static ARMED: Mutex<Option<(ThreadId, Kind)>> = Mutex::new(None);
+    static ARMED: Mutex<Vec<(ThreadId, Kind)>> = Mutex::new(Vec::new());
 
     pub(super) fn arm(kind: Kind) {
-        let mut slot = ARMED.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = Some((thread::current().id(), kind));
+        let me = thread::current().id();
+        let mut slots = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = slots.iter_mut().find(|(id, _)| *id == me) {
+            entry.1 = kind;
+        } else {
+            slots.push((me, kind));
+        }
     }
 
     pub(super) fn trip() {
         let me = thread::current().id();
         let kind = {
-            let mut slot = ARMED.lock().unwrap_or_else(|e| e.into_inner());
-            match *slot {
-                Some((id, k)) if id == me => {
-                    *slot = None;
-                    Some(k)
-                }
-                _ => None,
-            }
+            let mut slots = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+            slots
+                .iter()
+                .position(|(id, _)| *id == me)
+                .map(|idx| slots.swap_remove(idx).1)
         };
         match kind {
             Some(Kind::Message) => panic!("injected gosree_gusset_init panic"),
