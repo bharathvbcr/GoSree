@@ -2124,18 +2124,21 @@ where
     };
 
     let mut steps: usize = 0;
-    while !worklist.is_empty() {
-        let bb = match order {
-            WorklistOrder::Fifo => worklist.pop_front().unwrap(),
-            WorklistOrder::Lifo => worklist.pop_back().unwrap(),
-            WorklistOrder::Shuffled(_) => {
+    while let Some(bb) = match order {
+        WorklistOrder::Fifo => worklist.pop_front(),
+        WorklistOrder::Lifo => worklist.pop_back(),
+        WorklistOrder::Shuffled(_) => {
+            if worklist.is_empty() {
+                None
+            } else {
                 prng ^= prng << 13;
                 prng ^= prng >> 7;
                 prng ^= prng << 17;
                 let idx = (prng as usize) % worklist.len();
-                worklist.swap_remove_back(idx).unwrap()
+                worklist.swap_remove_back(idx)
             }
-        };
+        }
+    } {
         let bb_usize = bb as usize;
         in_queue[bb_usize] = false;
         steps += 1;
@@ -3220,12 +3223,24 @@ mod tests {
                             };
                             assert!(state_le(&s1, &s2));
                             let mut e1 = [
-                                (0u32, State::try_bottom(2).unwrap()),
-                                (0u32, State::try_bottom(2).unwrap()),
+                                (
+                                    0u32,
+                                    State::try_bottom(2).unwrap_or_else(|e| panic!("bottom: {e}")),
+                                ),
+                                (
+                                    0u32,
+                                    State::try_bottom(2).unwrap_or_else(|e| panic!("bottom: {e}")),
+                                ),
                             ];
                             let mut e2 = [
-                                (0u32, State::try_bottom(2).unwrap()),
-                                (0u32, State::try_bottom(2).unwrap()),
+                                (
+                                    0u32,
+                                    State::try_bottom(2).unwrap_or_else(|e| panic!("bottom: {e}")),
+                                ),
+                                (
+                                    0u32,
+                                    State::try_bottom(2).unwrap_or_else(|e| panic!("bottom: {e}")),
+                                ),
                             ];
                             write_outgoing_edges(&mut e1[..arity], &block, &s1, &dummy_fn);
                             write_outgoing_edges(&mut e2[..arity], &block, &s2, &dummy_fn);
@@ -3340,8 +3355,10 @@ mod tests {
                     if o1.join(o2) != o2 {
                         continue;
                     }
-                    let mut s1 = State::try_entry(&dummy_fn.slot_flags).unwrap();
-                    let mut s2 = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                    let mut s1 = State::try_entry(&dummy_fn.slot_flags)
+                        .unwrap_or_else(|e| panic!("entry: {e}"));
+                    let mut s2 = State::try_entry(&dummy_fn.slot_flags)
+                        .unwrap_or_else(|e| panic!("entry: {e}"));
                     s1.cells[0].origin = o1;
                     s1.cells[1].origin = o1;
                     s2.cells[0].origin = o2;
@@ -3359,8 +3376,10 @@ mod tests {
                     if n1.join(n2) != n2 {
                         continue;
                     }
-                    let mut s1 = State::try_entry(&dummy_fn.slot_flags).unwrap();
-                    let mut s2 = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                    let mut s1 = State::try_entry(&dummy_fn.slot_flags)
+                        .unwrap_or_else(|e| panic!("entry: {e}"));
+                    let mut s2 = State::try_entry(&dummy_fn.slot_flags)
+                        .unwrap_or_else(|e| panic!("entry: {e}"));
                     s1.cells[0].nil = n1;
                     s1.cells[1].nil = n1;
                     s2.cells[0].nil = n2;
@@ -3378,8 +3397,10 @@ mod tests {
                     if e1.join(e2) != e2 {
                         continue;
                     }
-                    let mut s1 = State::try_entry(&dummy_fn.slot_flags).unwrap();
-                    let mut s2 = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                    let mut s1 = State::try_entry(&dummy_fn.slot_flags)
+                        .unwrap_or_else(|e| panic!("entry: {e}"));
+                    let mut s2 = State::try_entry(&dummy_fn.slot_flags)
+                        .unwrap_or_else(|e| panic!("entry: {e}"));
                     s1.cells[0].err_var = e1;
                     s1.cells[1].err_var = e1;
                     s2.cells[0].err_var = e2;
@@ -3397,8 +3418,10 @@ mod tests {
                     if w1.join(w2) != w2 {
                         continue;
                     }
-                    let mut s1 = State::try_entry(&dummy_fn.slot_flags).unwrap();
-                    let mut s2 = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                    let mut s1 = State::try_entry(&dummy_fn.slot_flags)
+                        .unwrap_or_else(|e| panic!("entry: {e}"));
+                    let mut s2 = State::try_entry(&dummy_fn.slot_flags)
+                        .unwrap_or_else(|e| panic!("entry: {e}"));
                     s1.cells[0].writable = w1;
                     s1.cells[1].writable = w1;
                     s2.cells[0].writable = w2;
@@ -3416,8 +3439,10 @@ mod tests {
                     if l1.join(l2) != l2 {
                         continue;
                     }
-                    let mut s1 = State::try_entry(&dummy_fn.slot_flags).unwrap();
-                    let mut s2 = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                    let mut s1 = State::try_entry(&dummy_fn.slot_flags)
+                        .unwrap_or_else(|e| panic!("entry: {e}"));
+                    let mut s2 = State::try_entry(&dummy_fn.slot_flags)
+                        .unwrap_or_else(|e| panic!("entry: {e}"));
                     s1.cells[0].err_link = l1;
                     s1.cells[1].err_link = l1;
                     s2.cells[0].err_link = l2;
@@ -3441,8 +3466,8 @@ mod tests {
             ops: vec![],
             term: Terminator::Stop,
         };
-        let mut dst1 = State::try_bottom(2).unwrap();
-        let mut dst2 = State::try_bottom(2).unwrap();
+        let mut dst1 = State::try_bottom(2).unwrap_or_else(|e| panic!("bottom: {e}"));
+        let mut dst2 = State::try_bottom(2).unwrap_or_else(|e| panic!("bottom: {e}"));
         for &o1 in &origins {
             if o1 == Origin::Bot {
                 continue;
@@ -3459,14 +3484,18 @@ mod tests {
                         if l1.join(l2) != l2 {
                             continue;
                         }
-                        let mut p0_a = State::try_entry(&dummy_fn.slot_flags).unwrap();
-                        let mut p0_b = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                        let mut p0_a = State::try_entry(&dummy_fn.slot_flags)
+                            .unwrap_or_else(|e| panic!("entry: {e}"));
+                        let mut p0_b = State::try_entry(&dummy_fn.slot_flags)
+                            .unwrap_or_else(|e| panic!("entry: {e}"));
                         p0_a.cells[0].origin = o1;
                         p0_a.cells[0].err_link = l1;
                         p0_b.cells[0].origin = o2;
                         p0_b.cells[0].err_link = l2;
-                        let p1_unreach = State::try_bottom(2).unwrap();
-                        let mut p1_reach = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                        let p1_unreach =
+                            State::try_bottom(2).unwrap_or_else(|e| panic!("bottom: {e}"));
+                        let mut p1_reach = State::try_entry(&dummy_fn.slot_flags)
+                            .unwrap_or_else(|e| panic!("entry: {e}"));
                         p1_reach.cells[0].origin = o2;
                         p1_reach.cells[0].err_link = l2;
 

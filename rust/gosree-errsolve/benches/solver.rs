@@ -176,7 +176,7 @@ fn hub_chain(n: usize, hub_first: bool, callers_first: bool, closed: bool) -> Ve
 
     funcs
         .into_iter()
-        .map(|f| f.expect("every hub_chain index placed"))
+        .map(|f| f.unwrap_or_else(|| panic!("every hub_chain index placed")))
         .collect()
 }
 
@@ -326,7 +326,7 @@ fn scattered_two_chain_package(n: usize) -> Vec<FuncIR> {
     }
     funcs
         .into_iter()
-        .map(|f| f.expect("every scattered index placed"))
+        .map(|f| f.unwrap_or_else(|| panic!("every scattered index placed")))
         .collect()
 }
 
