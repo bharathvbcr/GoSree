@@ -625,6 +625,7 @@ type guardState struct {
 	mayAcquires    map[*ssa.Function][]mayAcquire
 	mayAcqVisiting map[*ssa.Function]bool
 	callSites      map[*ssa.Function][]callSite
+	invokeSites    map[string][]callSite
 	before         map[*ssa.Function]map[ssa.Instruction]lockset
 	initOnly       map[*ssa.Function]bool
 	visiting       map[*ssa.Function]bool
@@ -2163,7 +2164,7 @@ func (st *state) checkGuardedFunc(gs *guardState, fns []*ssa.Function, fn *ssa.F
 								mbMap := getMayBefore()
 								mb := mbMap[ins][p]
 								if heldMode == 0 && mb == 0 {
-									if !st.isCallerHeldUnlock(gs, fns, fn, p, mbMap) {
+									if isStableLockRoot(p.root) && !st.isCallerHeldUnlock(gs, fns, fn, p, mbMap) {
 										opName := "Unlock"
 										if k == opRUnlock {
 											opName = "RUnlock"
@@ -3095,6 +3096,20 @@ func (st *state) mayAcquiresOf(gs *guardState, fn *ssa.Function) []mayAcquire {
 	return out
 }
 
+// isStableLockRoot reports whether v is a stable SSA root (local variable, parameter,
+// package global, or closure free variable) whose identity does not change across repeated
+// evaluations. Re-evaluated roots such as *ssa.IndexAddr (c.shards[i].mu), *ssa.Lookup
+// (m[k].mu), or *ssa.Call (getMu()) produce distinct SSA values at Lock and Unlock sites
+// for the same runtime mutex, so unheld-unlock checks skip them to avoid false positives.
+func isStableLockRoot(v ssa.Value) bool {
+	switch v.(type) {
+	case *ssa.Alloc, *ssa.Parameter, *ssa.Global, *ssa.FreeVar:
+		return true
+	default:
+		return false
+	}
+}
+
 // isCallerHeldUnlock reports whether fn is an intentional unlock wrapper or closure whose
 // enclosing function or an in-package caller holds the mutex path p.
 func (st *state) isCallerHeldUnlock(gs *guardState, fns []*ssa.Function, fn *ssa.Function, p guardPath, mayBefore map[ssa.Instruction]mayLockset) bool {
@@ -3197,6 +3212,7 @@ func (st *state) isCallerHeldUnlock(gs *guardState, fns []*ssa.Function, fn *ssa
 	}
 	if gs.callSites == nil {
 		gs.callSites = map[*ssa.Function][]callSite{}
+		gs.invokeSites = map[string][]callSite{}
 		for _, caller := range fns {
 			if len(caller.Blocks) == 0 {
 				continue
@@ -3208,6 +3224,9 @@ func (st *state) isCallerHeldUnlock(gs *guardState, fns []*ssa.Function, fn *ssa
 				}
 				cc := ci.Common()
 				if cc.IsInvoke() {
+					if cc.Method != nil {
+						gs.invokeSites[cc.Method.Name()] = append(gs.invokeSites[cc.Method.Name()], callSite{caller: caller, ins: ins, cc: cc})
+					}
 					return
 				}
 				callee := cc.StaticCallee()
@@ -3236,6 +3255,24 @@ func (st *state) isCallerHeldUnlock(gs *guardState, fns []*ssa.Function, fn *ssa
 		}
 		if cpOK && st.locksOf(gs, cs.caller)[cs.ins][cp] > 0 {
 			return true
+		}
+	}
+	if isGlobal && fn.Signature.Recv() != nil {
+		recvType := fn.Signature.Recv().Type()
+		for _, cs := range gs.invokeSites[fn.Name()] {
+			if cs.caller == fn {
+				continue
+			}
+			iface, ok := cs.cc.Value.Type().Underlying().(*types.Interface)
+			if !ok {
+				continue
+			}
+			if !types.Implements(recvType, iface) && !types.Implements(types.NewPointer(recvType), iface) {
+				continue
+			}
+			if st.locksOf(gs, cs.caller)[cs.ins][p] > 0 {
+				return true
+			}
 		}
 	}
 	return false

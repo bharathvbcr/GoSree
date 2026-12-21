@@ -150,3 +150,37 @@ func suppressedUnheldUnlock() {
 	//gosree:unsafe(SAFE009) intentional test of suppression
 	mu.Unlock()
 }
+
+// Re-evaluated indexed shard lock/unlock (IndexAddr root) must not be falsely flagged.
+type shard struct {
+	mu sync.Mutex
+	v  int
+}
+
+type sharded struct {
+	shards [4]shard
+}
+
+func (s *sharded) put(k string, v int) {
+	i := len(k) % len(s.shards)
+	s.shards[i].mu.Lock()
+	s.shards[i].v = v
+	s.shards[i].mu.Unlock()
+}
+
+// Interface method unlocking a package-level mutex whose caller holds it must not be flagged.
+var globalIfaceMu sync.Mutex
+
+type globalReleaser interface{ releaseGlobal() }
+
+type globalRelImpl struct{}
+
+func (globalRelImpl) releaseGlobal() { globalIfaceMu.Unlock() }
+
+func callGlobalIfaceRelease(r globalReleaser) {
+	globalIfaceMu.Lock()
+	r.releaseGlobal()
+}
+
+var _ globalReleaser = globalRelImpl{}
+
