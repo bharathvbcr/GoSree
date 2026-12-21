@@ -882,8 +882,8 @@ enum Origin {
     Bot,
     Safe,
     Single(u32),
-    UncheckedMix(u32),
-    Blanked(u32),
+    UncheckedMix,
+    Blanked,
 }
 
 impl Origin {
@@ -894,13 +894,10 @@ impl Origin {
         }
         match (self, other) {
             (Bot, x) | (x, Bot) => x,
-            (Blanked(a), Blanked(b)) => Blanked(a.min(b)),
-            (Blanked(a), _) | (_, Blanked(a)) => Blanked(a),
-            (UncheckedMix(a), UncheckedMix(b)) => UncheckedMix(a.min(b)),
-            (UncheckedMix(a), Single(b)) | (Single(b), UncheckedMix(a)) => UncheckedMix(a.min(b)),
-            (UncheckedMix(a), Safe) | (Safe, UncheckedMix(a)) => UncheckedMix(a),
-            (Single(a), Single(b)) => UncheckedMix(a.min(b)),
-            (Single(a), Safe) | (Safe, Single(a)) => UncheckedMix(a),
+            (Blanked, _) | (_, Blanked) => Blanked,
+            (UncheckedMix, _) | (_, UncheckedMix) => UncheckedMix,
+            (Single(_), Single(_)) => UncheckedMix,
+            (Single(tid), Safe) | (Safe, Single(tid)) => Single(tid),
             (Safe, Safe) => Safe,
         }
     }
@@ -941,7 +938,7 @@ impl NilVal {
 enum ErrVar {
     Bot,
     Clean,
-    Unread(u32),
+    Unread,
 }
 
 impl ErrVar {
@@ -950,8 +947,7 @@ impl ErrVar {
         match (self, other) {
             (Bot, x) | (x, Bot) => x,
             (Clean, Clean) => Clean,
-            (Unread(a), Unread(b)) => Unread(a.min(b)),
-            (Unread(a), Clean) | (Clean, Unread(a)) => Unread(a),
+            (Unread, _) | (_, Unread) => Unread,
         }
     }
 }
@@ -1102,6 +1098,20 @@ impl State {
             if c.origin == Origin::Single(tuple_id) {
                 c.origin = Origin::Safe;
             }
+        }
+    }
+
+    fn promote_for_err_link(&mut self, link: ErrLink) {
+        match link {
+            ErrLink::Bot => {
+                for c in &mut self.cells {
+                    if matches!(c.origin, Origin::Single(_)) {
+                        c.origin = Origin::Safe;
+                    }
+                }
+            }
+            ErrLink::Tuple(tid) => self.promote_tuple(tid),
+            ErrLink::None => {}
         }
     }
 }
@@ -1651,14 +1661,14 @@ fn step_op(
             let tmeta = &fn_ir.tuples[*tuple_id as usize];
             let blanked = (tmeta.flags & TUPLE_ERR_BLANKED) != 0 || *err_slot == NONE_U32;
             let comp_origin = if blanked {
-                Origin::Blanked(*tuple_id)
+                Origin::Blanked
             } else {
                 Origin::Single(*tuple_id)
             };
 
             if *err_slot != NONE_U32 {
                 let ec = &mut st.cells[*err_slot as usize];
-                if matches!(ec.err_var, ErrVar::Unread(_)) {
+                if ec.err_var == ErrVar::Unread {
                     if let Some(s) = sink {
                         s.findings.push(Finding {
                             func_idx: s.func_idx,
@@ -1668,7 +1678,7 @@ fn step_op(
                         });
                     }
                 }
-                ec.err_var = ErrVar::Unread(*site_id);
+                ec.err_var = ErrVar::Unread;
                 ec.nil = NilVal::MayNil;
                 ec.err_link = ErrLink::Tuple(*tuple_id);
                 ec.origin = Origin::Safe;
@@ -1685,7 +1695,7 @@ fn step_op(
         OpIR::BindErr { site_id, err_slot } => {
             st.relax_all_checked_nils();
             let ec = &mut st.cells[*err_slot as usize];
-            if matches!(ec.err_var, ErrVar::Unread(_)) {
+            if ec.err_var == ErrVar::Unread {
                 if let Some(s) = sink {
                     s.findings.push(Finding {
                         func_idx: s.func_idx,
@@ -1695,7 +1705,7 @@ fn step_op(
                     });
                 }
             }
-            ec.err_var = ErrVar::Unread(*site_id);
+            ec.err_var = ErrVar::Unread;
             ec.nil = NilVal::MayNil;
             ec.err_link = ErrLink::None;
             ec.origin = Origin::Safe;
@@ -1711,7 +1721,7 @@ fn step_op(
             if *src_slot == NONE_U32 {
                 // Overwriting an unread error variable with a constant (e.g., err = nil) loses it.
                 let dc = &mut st.cells[d];
-                if matches!(dc.err_var, ErrVar::Unread(_)) {
+                if dc.err_var == ErrVar::Unread {
                     if let Some(s) = sink {
                         s.findings.push(Finding {
                             func_idx: s.func_idx,
@@ -1738,7 +1748,7 @@ fn step_op(
                 let s_idx = *src_slot as usize;
                 let src_cell = st.cells[s_idx];
 
-                if d != s_idx && matches!(st.cells[d].err_var, ErrVar::Unread(_)) {
+                if d != s_idx && st.cells[d].err_var == ErrVar::Unread {
                     if let Some(s) = sink {
                         s.findings.push(Finding {
                             func_idx: s.func_idx,
@@ -1790,7 +1800,7 @@ fn step_op(
             c.nil = c.nil.relax_checked();
         }
         OpIR::UseCompanion { site_id, slot } => match st.cells[*slot as usize].origin {
-            Origin::Blanked(_) => {
+            Origin::Blanked => {
                 if let Some(s) = sink {
                     s.findings.push(Finding {
                         func_idx: s.func_idx,
@@ -1800,7 +1810,7 @@ fn step_op(
                     });
                 }
             }
-            Origin::Single(_) | Origin::UncheckedMix(_) => {
+            Origin::Single(_) | Origin::UncheckedMix => {
                 if let Some(s) = sink {
                     s.findings.push(Finding {
                         func_idx: s.func_idx,
@@ -1916,9 +1926,7 @@ fn write_outgoing_edges(
                     f_state.cells[cs].err_var = ErrVar::Clean;
 
                     t_state.cells[cs].nil = NilVal::MustNil;
-                    if let ErrLink::Tuple(tid) = end_state.cells[cs].err_link {
-                        t_state.promote_tuple(tid);
-                    }
+                    t_state.promote_for_err_link(end_state.cells[cs].err_link);
 
                     f_state.cells[cs].nil = if (fn_ir.slot_flags[cs] & SLOT_IS_ERROR) != 0 {
                         NilVal::NonNilChecked
@@ -1938,9 +1946,7 @@ fn write_outgoing_edges(
                     };
 
                     f_state.cells[cs].nil = NilVal::MustNil;
-                    if let ErrLink::Tuple(tid) = end_state.cells[cs].err_link {
-                        f_state.promote_tuple(tid);
-                    }
+                    f_state.promote_for_err_link(end_state.cells[cs].err_link);
                 }
                 COND_GT_ZERO => {
                     let cs = cond_slot as usize;
@@ -1989,6 +1995,55 @@ fn reachable_blocks_from(fn_ir: &FuncIR, start_bb: u32) -> Vec<bool> {
     seen
 }
 
+/// Worklist popping schedule used by schedule-invariance tests and formal proofs.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorklistOrder {
+    /// Standard FIFO queue order (production solver default).
+    Fifo,
+    /// LIFO stack / reversed order.
+    Lifo,
+    /// Deterministic pseudo-random shuffle seeded by the given key.
+    Shuffled(u64),
+}
+
+/// Converged fixpoint snapshot of a single function, exposing exact structural equality over
+/// `in_states`, `end_states`, `out_edges`, `func_may_return_nil`, and `findings`.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConvergedFuncState {
+    pub func_may_return_nil: bool,
+    pub findings: Vec<Finding>,
+    in_states: Vec<State>,
+    end_states: Vec<State>,
+    out_edges: Vec<Vec<(u32, State)>>,
+}
+
+/// Solves a single function under an explicit [`WorklistOrder`] and returns the full converged
+/// fixpoint state and sorted deduplicated findings. Used by tests and Kani harnesses to verify
+/// worklist-order invariance.
+#[doc(hidden)]
+pub fn solve_function_with_worklist_order(
+    func_idx: u32,
+    fn_ir: &FuncIR,
+    may_return_nil: &[bool],
+    order: WorklistOrder,
+) -> Result<ConvergedFuncState, SolveError> {
+    let mut always = || true;
+    let (solved, in_states, end_states, out_edges) =
+        solve_function_with_order(func_idx, fn_ir, may_return_nil, true, order, &mut always)?;
+    let mut findings = solved.findings;
+    findings.sort_unstable();
+    findings.dedup();
+    Ok(ConvergedFuncState {
+        func_may_return_nil: solved.func_may_return_nil,
+        findings,
+        in_states,
+        end_states,
+        out_edges,
+    })
+}
+
 fn solve_function<F>(
     func_idx: u32,
     fn_ir: &FuncIR,
@@ -1996,6 +2051,29 @@ fn solve_function<F>(
     collect_findings: bool,
     check_cancel: &mut F,
 ) -> Result<FuncSolved, SolveError>
+where
+    F: FnMut() -> bool,
+{
+    let (solved, _, _, _) = solve_function_with_order(
+        func_idx,
+        fn_ir,
+        may_return_nil,
+        collect_findings,
+        WorklistOrder::Fifo,
+        check_cancel,
+    )?;
+    Ok(solved)
+}
+
+#[allow(clippy::type_complexity)]
+fn solve_function_with_order<F>(
+    func_idx: u32,
+    fn_ir: &FuncIR,
+    may_return_nil: &[bool],
+    collect_findings: bool,
+    order: WorklistOrder,
+    check_cancel: &mut F,
+) -> Result<(FuncSolved, Vec<State>, Vec<State>, Vec<Vec<(u32, State)>>), SolveError>
 where
     F: FnMut() -> bool,
 {
@@ -2040,8 +2118,24 @@ where
     worklist.push_back(0u32);
     in_queue[0] = true;
 
+    let mut prng: u64 = match order {
+        WorklistOrder::Shuffled(seed) => seed | 1,
+        _ => 1,
+    };
+
     let mut steps: usize = 0;
-    while let Some(bb) = worklist.pop_front() {
+    while !worklist.is_empty() {
+        let bb = match order {
+            WorklistOrder::Fifo => worklist.pop_front().unwrap(),
+            WorklistOrder::Lifo => worklist.pop_back().unwrap(),
+            WorklistOrder::Shuffled(_) => {
+                prng ^= prng << 13;
+                prng ^= prng >> 7;
+                prng ^= prng << 17;
+                let idx = (prng as usize) % worklist.len();
+                worklist.swap_remove_back(idx).unwrap()
+            }
+        };
         let bb_usize = bb as usize;
         in_queue[bb_usize] = false;
         steps += 1;
@@ -2106,10 +2200,15 @@ where
     }
 
     if !collect_findings {
-        return Ok(FuncSolved {
-            func_may_return_nil,
-            findings: Vec::new(),
-        });
+        return Ok((
+            FuncSolved {
+                func_may_return_nil,
+                findings: Vec::new(),
+            },
+            in_states,
+            end_states,
+            out_edges,
+        ));
     }
 
     // Single diagnostic extraction pass over converged block states.
@@ -2189,10 +2288,15 @@ where
         }
     }
 
-    Ok(FuncSolved {
-        func_may_return_nil,
-        findings,
-    })
+    Ok((
+        FuncSolved {
+            func_may_return_nil,
+            findings,
+        },
+        in_states,
+        end_states,
+        out_edges,
+    ))
 }
 
 /// Encodes `FuncIR` list into a `GSE1` binary request frame (used by Rust tests and fuzzing).
@@ -2834,18 +2938,58 @@ mod tests {
 
     #[test]
     fn semilattice_laws_and_height_bounds_hold_exhaustively() {
+        fn max_chain_height<T: Copy + Eq>(elems: &[T], join: impl Fn(T, T) -> T) -> usize {
+            let n = elems.len();
+            let mut memo = vec![None; n];
+            fn dfs<T: Copy + Eq>(
+                i: usize,
+                elems: &[T],
+                join: &impl Fn(T, T) -> T,
+                memo: &mut [Option<usize>],
+            ) -> usize {
+                if let Some(h) = memo[i] {
+                    return h;
+                }
+                let mut best = 0usize;
+                for j in 0..elems.len() {
+                    if i != j && join(elems[i], elems[j]) == elems[j] {
+                        let cand = 1 + dfs(j, elems, join, memo);
+                        if cand > best {
+                            best = cand;
+                        }
+                    }
+                }
+                memo[i] = Some(best);
+                best
+            }
+            let mut height = 0usize;
+            for i in 0..n {
+                height = height.max(dfs(i, elems, &join, &mut memo));
+            }
+            height
+        }
+
+        fn state_le(a: &State, b: &State) -> bool {
+            if !a.reachable {
+                return true;
+            }
+            if !b.reachable {
+                return false;
+            }
+            a.cells
+                .iter()
+                .zip(b.cells.iter())
+                .all(|(&ca, &cb)| ca.join(cb) == cb)
+        }
+
         let origins = [
             Origin::Bot,
             Origin::Safe,
             Origin::Single(0),
             Origin::Single(1),
             Origin::Single(2),
-            Origin::UncheckedMix(0),
-            Origin::UncheckedMix(1),
-            Origin::UncheckedMix(2),
-            Origin::Blanked(0),
-            Origin::Blanked(1),
-            Origin::Blanked(2),
+            Origin::UncheckedMix,
+            Origin::Blanked,
         ];
         for &a in &origins {
             assert_eq!(Origin::Bot.join(a), a);
@@ -2862,6 +3006,14 @@ mod tests {
                 }
             }
         }
+        assert_eq!(Origin::Safe.join(Origin::Single(0)), Origin::Single(0));
+        assert_eq!(Origin::Single(0).join(Origin::Safe), Origin::Single(0));
+        assert_eq!(
+            Origin::Single(0).join(Origin::Single(1)),
+            Origin::UncheckedMix
+        );
+        let origin_height = max_chain_height(&origins, Origin::join);
+        assert_eq!(origin_height, 4, "Origin height must be 4");
 
         let nils = [
             NilVal::Bot,
@@ -2895,14 +3047,10 @@ mod tests {
                 }
             }
         }
+        let nil_height = max_chain_height(&nils, NilVal::join);
+        assert_eq!(nil_height, 3, "NilVal height must be 3");
 
-        let err_vars = [
-            ErrVar::Bot,
-            ErrVar::Clean,
-            ErrVar::Unread(0),
-            ErrVar::Unread(1),
-            ErrVar::Unread(2),
-        ];
+        let err_vars = [ErrVar::Bot, ErrVar::Clean, ErrVar::Unread];
         for &a in &err_vars {
             assert_eq!(ErrVar::Bot.join(a), a);
             assert_eq!(a.join(a), a);
@@ -2913,6 +3061,8 @@ mod tests {
                 }
             }
         }
+        let err_var_height = max_chain_height(&err_vars, ErrVar::join);
+        assert_eq!(err_var_height, 2, "ErrVar height must be 2");
 
         let writables = [WriteMode::Bot, WriteMode::ReadOnly, WriteMode::Writable];
         for &a in &writables {
@@ -2925,6 +3075,8 @@ mod tests {
                 }
             }
         }
+        let writable_height = max_chain_height(&writables, WriteMode::join);
+        assert_eq!(writable_height, 2, "WriteMode height must be 2");
 
         let links = [
             ErrLink::Bot,
@@ -2939,6 +3091,398 @@ mod tests {
                 assert_eq!(a.join(b), b.join(a));
                 for &c in &links {
                     assert_eq!(a.join(b).join(c), a.join(b.join(c)));
+                }
+            }
+        }
+        let link_height = max_chain_height(&links, ErrLink::join);
+        assert_eq!(link_height, 2, "ErrLink height must be 2");
+
+        let slot_cell_height =
+            origin_height + nil_height + err_var_height + writable_height + link_height;
+        assert_eq!(slot_cell_height, 13, "SlotCell product height must be 13");
+
+        // Exhaustive monotonicity check for `write_outgoing_edges` over all (ErrLink, Origin)
+        // pairs, NilVal, ErrVar, WriteMode, and every Terminator kind (including ErrLink::Bot).
+        let dummy_fn = FuncIR {
+            flags: 0,
+            slot_flags: vec![SLOT_IS_ERROR, 0],
+            tuples: vec![
+                TupleMeta {
+                    err_slot: 0,
+                    call_site_id: 1,
+                    flags: 0,
+                },
+                TupleMeta {
+                    err_slot: 0,
+                    call_site_id: 2,
+                    flags: TUPLE_IO_READ,
+                },
+                TupleMeta {
+                    err_slot: 0,
+                    call_site_id: 3,
+                    flags: TUPLE_ERR_BLANKED,
+                },
+            ],
+            blocks: vec![],
+        };
+        let terminators = [
+            Terminator::Jump { target: 0 },
+            Terminator::Cond {
+                true_bb: 0,
+                false_bb: 1,
+                cond_kind: COND_IS_NIL,
+                cond_slot: 0,
+            },
+            Terminator::Cond {
+                true_bb: 0,
+                false_bb: 1,
+                cond_kind: COND_NOT_NIL,
+                cond_slot: 0,
+            },
+            Terminator::Cond {
+                true_bb: 0,
+                false_bb: 1,
+                cond_kind: COND_GT_ZERO,
+                cond_slot: 1,
+            },
+            Terminator::Cond {
+                true_bb: 0,
+                false_bb: 1,
+                cond_kind: COND_OPAQUE,
+                cond_slot: NONE_U32,
+            },
+            Terminator::Return {
+                site_id: 1,
+                ret_slot: 0,
+                flags: 0,
+            },
+            Terminator::Stop,
+        ];
+        // Test every (link1, orig1) <= (link2, orig2) pair for all terminators.
+        for term in &terminators {
+            let block = BlockIR {
+                phis: vec![],
+                ops: vec![],
+                term: term.clone(),
+            };
+            let arity = match term {
+                Terminator::Jump { .. } => 1,
+                Terminator::Cond { .. } => 2,
+                Terminator::Return { .. } | Terminator::Stop => 0,
+            };
+            for &l1 in &links {
+                for &l2 in &links {
+                    if l1.join(l2) != l2 {
+                        continue;
+                    }
+                    for &o1 in &origins {
+                        for &o2 in &origins {
+                            if o1.join(o2) != o2 {
+                                continue;
+                            }
+                            let s1 = State {
+                                reachable: true,
+                                cells: vec![
+                                    SlotCell {
+                                        origin: o1,
+                                        nil: NilVal::Bot,
+                                        err_var: ErrVar::Bot,
+                                        writable: WriteMode::Bot,
+                                        err_link: l1,
+                                    },
+                                    SlotCell {
+                                        origin: o1,
+                                        nil: NilVal::Bot,
+                                        err_var: ErrVar::Bot,
+                                        writable: WriteMode::Bot,
+                                        err_link: l1,
+                                    },
+                                ],
+                            };
+                            let s2 = State {
+                                reachable: true,
+                                cells: vec![
+                                    SlotCell {
+                                        origin: o2,
+                                        nil: NilVal::MayNil,
+                                        err_var: ErrVar::Unread,
+                                        writable: WriteMode::Writable,
+                                        err_link: l2,
+                                    },
+                                    SlotCell {
+                                        origin: o2,
+                                        nil: NilVal::MayNil,
+                                        err_var: ErrVar::Unread,
+                                        writable: WriteMode::Writable,
+                                        err_link: l2,
+                                    },
+                                ],
+                            };
+                            assert!(state_le(&s1, &s2));
+                            let mut e1 = [
+                                (0u32, State::try_bottom(2).unwrap()),
+                                (0u32, State::try_bottom(2).unwrap()),
+                            ];
+                            let mut e2 = [
+                                (0u32, State::try_bottom(2).unwrap()),
+                                (0u32, State::try_bottom(2).unwrap()),
+                            ];
+                            write_outgoing_edges(&mut e1[..arity], &block, &s1, &dummy_fn);
+                            write_outgoing_edges(&mut e2[..arity], &block, &s2, &dummy_fn);
+                            for k in 0..arity {
+                                assert!(
+                                    state_le(&e1[k].1, &e2[k].1),
+                                    "write_outgoing_edges non-monotone on {term:?}, edge {k}, link {l1:?}<={l2:?}, origin {o1:?}<={o2:?}: {:?} vs {:?}",
+                                    e1[k].1,
+                                    e2[k].1
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exhaustive monotonicity check for `step_op` across every OpIR variant.
+        let ops = vec![
+            OpIR::UnhandledErr { site_id: 1 },
+            OpIR::BindTuple {
+                site_id: 2,
+                tuple_id: 0,
+                err_slot: 0,
+                companions: vec![1],
+            },
+            OpIR::BindTuple {
+                site_id: 3,
+                tuple_id: 2,
+                err_slot: NONE_U32,
+                companions: vec![1],
+            },
+            OpIR::BindErr {
+                site_id: 4,
+                err_slot: 0,
+            },
+            OpIR::AssignSlot {
+                site_id: 5,
+                dst_slot: 0,
+                src_slot: NONE_U32,
+                nil_hint: ASSIGN_NIL_MUST_NIL,
+                writable_hint: 0,
+            },
+            OpIR::AssignSlot {
+                site_id: 6,
+                dst_slot: 0,
+                src_slot: NONE_U32,
+                nil_hint: ASSIGN_NIL_NON_NIL,
+                writable_hint: 1,
+            },
+            OpIR::AssignSlot {
+                site_id: 7,
+                dst_slot: 1,
+                src_slot: 0,
+                nil_hint: ASSIGN_NIL_COPY,
+                writable_hint: 0,
+            },
+            OpIR::AssignSlot {
+                site_id: 8,
+                dst_slot: 0,
+                src_slot: 0,
+                nil_hint: ASSIGN_NIL_COPY,
+                writable_hint: 1,
+            },
+            OpIR::CallConcretePtr {
+                site_id: 9,
+                dst_slot: 0,
+                callee_idx: 0,
+            },
+            OpIR::CallConcretePtr {
+                site_id: 10,
+                dst_slot: 0,
+                callee_idx: 1,
+            },
+            OpIR::ObserveErr {
+                site_id: 11,
+                slot: 0,
+            },
+            OpIR::UseCompanion {
+                site_id: 12,
+                slot: 1,
+            },
+            OpIR::ShadowErr {
+                site_id: 13,
+                inner_slot: 0,
+                outer_slot: 1,
+            },
+            OpIR::BoxConcreteErr {
+                site_id: 14,
+                ptr_slot: 0,
+            },
+            OpIR::MarkWritable {
+                site_id: 15,
+                res_slot: 1,
+            },
+            OpIR::UnhandledClose {
+                site_id: 16,
+                res_slot: 1,
+                is_defer: false,
+            },
+            OpIR::UnhandledClose {
+                site_id: 17,
+                res_slot: 1,
+                is_defer: true,
+            },
+        ];
+        let may_nil = [false, true];
+        // Check monotonicity of every op over each single-axis ordering pair.
+        for op in &ops {
+            for &o1 in &origins {
+                for &o2 in &origins {
+                    if o1.join(o2) != o2 {
+                        continue;
+                    }
+                    let mut s1 = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                    let mut s2 = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                    s1.cells[0].origin = o1;
+                    s1.cells[1].origin = o1;
+                    s2.cells[0].origin = o2;
+                    s2.cells[1].origin = o2;
+                    step_op(op, &mut s1, &dummy_fn, &may_nil, None);
+                    step_op(op, &mut s2, &dummy_fn, &may_nil, None);
+                    assert!(
+                        state_le(&s1, &s2),
+                        "step_op non-monotone on Origin {o1:?}<={o2:?} for {op:?}"
+                    );
+                }
+            }
+            for &n1 in &nils {
+                for &n2 in &nils {
+                    if n1.join(n2) != n2 {
+                        continue;
+                    }
+                    let mut s1 = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                    let mut s2 = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                    s1.cells[0].nil = n1;
+                    s1.cells[1].nil = n1;
+                    s2.cells[0].nil = n2;
+                    s2.cells[1].nil = n2;
+                    step_op(op, &mut s1, &dummy_fn, &may_nil, None);
+                    step_op(op, &mut s2, &dummy_fn, &may_nil, None);
+                    assert!(
+                        state_le(&s1, &s2),
+                        "step_op non-monotone on NilVal {n1:?}<={n2:?} for {op:?}"
+                    );
+                }
+            }
+            for &e1 in &err_vars {
+                for &e2 in &err_vars {
+                    if e1.join(e2) != e2 {
+                        continue;
+                    }
+                    let mut s1 = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                    let mut s2 = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                    s1.cells[0].err_var = e1;
+                    s1.cells[1].err_var = e1;
+                    s2.cells[0].err_var = e2;
+                    s2.cells[1].err_var = e2;
+                    step_op(op, &mut s1, &dummy_fn, &may_nil, None);
+                    step_op(op, &mut s2, &dummy_fn, &may_nil, None);
+                    assert!(
+                        state_le(&s1, &s2),
+                        "step_op non-monotone on ErrVar {e1:?}<={e2:?} for {op:?}"
+                    );
+                }
+            }
+            for &w1 in &writables {
+                for &w2 in &writables {
+                    if w1.join(w2) != w2 {
+                        continue;
+                    }
+                    let mut s1 = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                    let mut s2 = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                    s1.cells[0].writable = w1;
+                    s1.cells[1].writable = w1;
+                    s2.cells[0].writable = w2;
+                    s2.cells[1].writable = w2;
+                    step_op(op, &mut s1, &dummy_fn, &may_nil, None);
+                    step_op(op, &mut s2, &dummy_fn, &may_nil, None);
+                    assert!(
+                        state_le(&s1, &s2),
+                        "step_op non-monotone on WriteMode {w1:?}<={w2:?} for {op:?}"
+                    );
+                }
+            }
+            for &l1 in &links {
+                for &l2 in &links {
+                    if l1.join(l2) != l2 {
+                        continue;
+                    }
+                    let mut s1 = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                    let mut s2 = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                    s1.cells[0].err_link = l1;
+                    s1.cells[1].err_link = l1;
+                    s2.cells[0].err_link = l2;
+                    s2.cells[1].err_link = l2;
+                    step_op(op, &mut s1, &dummy_fn, &may_nil, None);
+                    step_op(op, &mut s2, &dummy_fn, &may_nil, None);
+                    assert!(
+                        state_le(&s1, &s2),
+                        "step_op non-monotone on ErrLink {l1:?}<={l2:?} for {op:?}"
+                    );
+                }
+            }
+        }
+
+        // Exhaustive monotonicity check for `apply_phis_into` over reachable predecessor edge states.
+        let phi_block = BlockIR {
+            phis: vec![PhiIR {
+                dst_slot: 1,
+                incoming: vec![(0, 0), (1, 0)],
+            }],
+            ops: vec![],
+            term: Terminator::Stop,
+        };
+        let mut dst1 = State::try_bottom(2).unwrap();
+        let mut dst2 = State::try_bottom(2).unwrap();
+        for &o1 in &origins {
+            if o1 == Origin::Bot {
+                continue;
+            }
+            for &o2 in &origins {
+                if o1.join(o2) != o2 {
+                    continue;
+                }
+                for &l1 in &links {
+                    if l1 == ErrLink::Bot {
+                        continue;
+                    }
+                    for &l2 in &links {
+                        if l1.join(l2) != l2 {
+                            continue;
+                        }
+                        let mut p0_a = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                        let mut p0_b = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                        p0_a.cells[0].origin = o1;
+                        p0_a.cells[0].err_link = l1;
+                        p0_b.cells[0].origin = o2;
+                        p0_b.cells[0].err_link = l2;
+                        let p1_unreach = State::try_bottom(2).unwrap();
+                        let mut p1_reach = State::try_entry(&dummy_fn.slot_flags).unwrap();
+                        p1_reach.cells[0].origin = o2;
+                        p1_reach.cells[0].err_link = l2;
+
+                        let base1 = p0_a.clone();
+                        let mut base2 = p0_b.clone();
+                        base2.join_from(&p1_reach);
+
+                        let edges1 = vec![vec![(2u32, p0_a)], vec![(2u32, p1_unreach)]];
+                        let edges2 = vec![vec![(2u32, p0_b)], vec![(2u32, p1_reach)]];
+                        apply_phis_into(&mut dst1, &phi_block, &base1, &edges1, 2);
+                        apply_phis_into(&mut dst2, &phi_block, &base2, &edges2, 2);
+                        assert!(
+                            state_le(&dst1, &dst2),
+                            "apply_phis_into non-monotone on origin {o1:?}<={o2:?}, link {l1:?}<={l2:?}"
+                        );
+                    }
                 }
             }
         }
@@ -3686,5 +4230,479 @@ mod tests {
             assert_eq!(stats.work, want, "{blocks} blocks x {slots} slots");
             assert_eq!(package_size(std::slice::from_ref(&f)), want);
         }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_origin() -> Origin {
+        match kani::any::<u8>() % 5 {
+            0 => Origin::Bot,
+            1 => Origin::Safe,
+            2 => Origin::Single(kani::any::<u32>()),
+            3 => Origin::UncheckedMix,
+            _ => Origin::Blanked,
+        }
+    }
+
+    fn any_nil() -> NilVal {
+        match kani::any::<u8>() % 5 {
+            0 => NilVal::Bot,
+            1 => NilVal::MustNil,
+            2 => NilVal::NonNilChecked,
+            3 => NilVal::NonNil,
+            _ => NilVal::MayNil,
+        }
+    }
+
+    fn any_err_var() -> ErrVar {
+        match kani::any::<u8>() % 3 {
+            0 => ErrVar::Bot,
+            1 => ErrVar::Clean,
+            _ => ErrVar::Unread,
+        }
+    }
+
+    fn any_write_mode() -> WriteMode {
+        match kani::any::<u8>() % 3 {
+            0 => WriteMode::Bot,
+            1 => WriteMode::ReadOnly,
+            _ => WriteMode::Writable,
+        }
+    }
+
+    fn any_err_link() -> ErrLink {
+        match kani::any::<u8>() % 3 {
+            0 => ErrLink::Bot,
+            1 => ErrLink::Tuple(kani::any::<u32>()),
+            _ => ErrLink::None,
+        }
+    }
+
+    fn any_cell() -> SlotCell {
+        SlotCell {
+            origin: any_origin(),
+            nil: any_nil(),
+            err_var: any_err_var(),
+            writable: any_write_mode(),
+            err_link: any_err_link(),
+        }
+    }
+
+    fn origin_rank(o: Origin) -> u8 {
+        match o {
+            Origin::Bot => 0,
+            Origin::Safe => 1,
+            Origin::Single(_) => 2,
+            Origin::UncheckedMix => 3,
+            Origin::Blanked => 4,
+        }
+    }
+
+    fn nil_rank(n: NilVal) -> u8 {
+        match n {
+            NilVal::Bot => 0,
+            NilVal::MustNil | NilVal::NonNilChecked => 1,
+            NilVal::NonNil => 2,
+            NilVal::MayNil => 3,
+        }
+    }
+
+    fn err_var_rank(e: ErrVar) -> u8 {
+        match e {
+            ErrVar::Bot => 0,
+            ErrVar::Clean => 1,
+            ErrVar::Unread => 2,
+        }
+    }
+
+    fn write_mode_rank(w: WriteMode) -> u8 {
+        match w {
+            WriteMode::Bot => 0,
+            WriteMode::ReadOnly => 1,
+            WriteMode::Writable => 2,
+        }
+    }
+
+    fn err_link_rank(l: ErrLink) -> u8 {
+        match l {
+            ErrLink::Bot => 0,
+            ErrLink::Tuple(_) => 1,
+            ErrLink::None => 2,
+        }
+    }
+
+    fn cell_rank(c: SlotCell) -> u8 {
+        origin_rank(c.origin)
+            + nil_rank(c.nil)
+            + err_var_rank(c.err_var)
+            + write_mode_rank(c.writable)
+            + err_link_rank(c.err_link)
+    }
+
+    #[kani::proof]
+    fn prove_slot_cell_semilattice_and_height_13() {
+        let a = any_cell();
+        let b = any_cell();
+        let c = any_cell();
+
+        // Semilattice laws for SlotCell over arbitrary u32 tuple IDs.
+        assert_eq!(SlotCell::BOT.join(a), a);
+        assert_eq!(a.join(SlotCell::BOT), a);
+        assert_eq!(a.join(a), a);
+        assert_eq!(a.join(b), b.join(a));
+        assert_eq!(a.join(b).join(c), a.join(b.join(c)));
+
+        // Strict rank monotonicity implies exact finite height 13.
+        assert!(origin_rank(a.origin) <= 4);
+        assert!(nil_rank(a.nil) <= 3);
+        assert!(err_var_rank(a.err_var) <= 2);
+        assert!(write_mode_rank(a.writable) <= 2);
+        assert!(err_link_rank(a.err_link) <= 2);
+        assert!(cell_rank(a) <= 13);
+
+        if a != b && a.join(b) == b {
+            assert!(cell_rank(a) < cell_rank(b));
+        }
+    }
+
+    #[kani::proof]
+    fn prove_promote_for_err_link_monotone() {
+        let l1 = any_err_link();
+        let l2 = any_err_link();
+        let o1 = any_origin();
+        let o2 = any_origin();
+        kani::assume(l1.join(l2) == l2);
+        kani::assume(o1.join(o2) == o2);
+
+        let mut s1 = State {
+            reachable: true,
+            cells: vec![SlotCell {
+                origin: o1,
+                nil: NilVal::Bot,
+                err_var: ErrVar::Bot,
+                writable: WriteMode::Bot,
+                err_link: l1,
+            }],
+        };
+        let mut s2 = State {
+            reachable: true,
+            cells: vec![SlotCell {
+                origin: o2,
+                nil: NilVal::Bot,
+                err_var: ErrVar::Bot,
+                writable: WriteMode::Bot,
+                err_link: l2,
+            }],
+        };
+
+        s1.promote_for_err_link(l1);
+        s2.promote_for_err_link(l2);
+
+        let r1 = s1.cells[0].origin;
+        let r2 = s2.cells[0].origin;
+        assert_eq!(r1.join(r2), r2);
+    }
+
+    #[kani::proof]
+    fn prove_cond_gt_zero_promotion_monotone() {
+        let o1 = any_origin();
+        let o2 = any_origin();
+        kani::assume(o1.join(o2) == o2);
+        let is_io_read: bool = kani::any();
+
+        let promote = |o: Origin| -> Origin {
+            match o {
+                Origin::Single(_) if is_io_read => Origin::Safe,
+                other => other,
+            }
+        };
+        let r1 = promote(o1);
+        let r2 = promote(o2);
+        assert_eq!(r1.join(r2), r2);
+    }
+}
+
+/// Stack-allocated helpers compiled only under `#[cfg(kani)]` so integration Kani harnesses in
+/// `tests/formal_lattice.rs` can verify arbitrary nondeterministic worklist schedules directly
+/// against the production lattice types without CBMC unwinding `VecDeque` or `sort_unstable`.
+#[cfg(kani)]
+#[doc(hidden)]
+pub mod kani_support {
+    use super::*;
+
+    /// Opaque wrapper around a converged 4-block x 2-slot state table for Kani equality checks.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct KaniFixpoint([[SlotCell; 2]; 4]);
+
+    /// Runs the cyclic `COND_IS_NIL` back-edge invalidation CFG (bb0 -> bb1 -> {bb2, bb3},
+    /// bb2 -> bb1) under either deterministic FIFO (`nondet = false`) or an arbitrary
+    /// nondeterministic worklist schedule (`nondet = true`) where any queued block may be
+    /// popped at each step. Returns the converged `[SlotCell; 2]` states for all 4 blocks.
+    pub fn solve_cyclic_invalidation_nondet(nondet: bool) -> KaniFixpoint {
+        let entry = [
+            SlotCell {
+                origin: Origin::Safe,
+                nil: NilVal::MayNil,
+                err_var: ErrVar::Clean,
+                writable: WriteMode::ReadOnly,
+                err_link: ErrLink::None,
+            },
+            SlotCell {
+                origin: Origin::Safe,
+                nil: NilVal::MayNil,
+                err_var: ErrVar::Clean,
+                writable: WriteMode::ReadOnly,
+                err_link: ErrLink::None,
+            },
+        ];
+
+        let mut reachable = [true, false, false, false];
+        let mut in_st = [
+            entry,
+            [SlotCell::BOT; 2],
+            [SlotCell::BOT; 2],
+            [SlotCell::BOT; 2],
+        ];
+        let mut in_q = [true, false, false, false];
+
+        let join_into = |dst_r: &mut bool, dst: &mut [SlotCell; 2], src: &[SlotCell; 2]| -> bool {
+            let mut changed = !*dst_r;
+            *dst_r = true;
+            let j0 = dst[0].join(src[0]);
+            if j0 != dst[0] {
+                dst[0] = j0;
+                changed = true;
+            }
+            let j1 = dst[1].join(src[1]);
+            if j1 != dst[1] {
+                dst[1] = j1;
+                changed = true;
+            }
+            changed
+        };
+
+        for _step in 0..7 {
+            if !(in_q[0] || in_q[1] || in_q[2] || in_q[3]) {
+                break;
+            }
+            let chosen = if nondet {
+                let c: usize = kani::any();
+                kani::assume(c < 4 && in_q[c]);
+                c
+            } else if in_q[0] {
+                0
+            } else if in_q[1] {
+                1
+            } else if in_q[2] {
+                2
+            } else {
+                3
+            };
+            in_q[chosen] = false;
+            if !reachable[chosen] {
+                continue;
+            }
+            let mut st = in_st[chosen];
+            match chosen {
+                0 => {
+                    // BindTuple(tuple 0 -> err s0, comp s1); Jump bb1
+                    st[0].err_var = ErrVar::Unread;
+                    st[0].nil = NilVal::MayNil;
+                    st[0].err_link = ErrLink::Tuple(0);
+                    st[0].origin = Origin::Safe;
+                    st[1].origin = Origin::Single(0);
+                    st[1].nil = NilVal::MayNil;
+                    st[1].err_var = ErrVar::Clean;
+                    st[1].err_link = ErrLink::None;
+                    if join_into(&mut reachable[1], &mut in_st[1], &st) {
+                        in_q[1] = true;
+                    }
+                }
+                1 => {
+                    // Cond(COND_IS_NIL s0) -> true: bb2, false: bb3
+                    let mut t_st = st;
+                    let mut f_st = st;
+                    t_st[0].err_var = ErrVar::Clean;
+                    f_st[0].err_var = ErrVar::Clean;
+                    t_st[0].nil = NilVal::MustNil;
+                    match st[0].err_link {
+                        ErrLink::Bot => {
+                            if matches!(t_st[0].origin, Origin::Single(_)) {
+                                t_st[0].origin = Origin::Safe;
+                            }
+                            if matches!(t_st[1].origin, Origin::Single(_)) {
+                                t_st[1].origin = Origin::Safe;
+                            }
+                        }
+                        ErrLink::Tuple(tid) => {
+                            if t_st[0].origin == Origin::Single(tid) {
+                                t_st[0].origin = Origin::Safe;
+                            }
+                            if t_st[1].origin == Origin::Single(tid) {
+                                t_st[1].origin = Origin::Safe;
+                            }
+                        }
+                        ErrLink::None => {}
+                    }
+                    f_st[0].nil = NilVal::NonNilChecked;
+                    if join_into(&mut reachable[2], &mut in_st[2], &t_st) {
+                        in_q[2] = true;
+                    }
+                    if join_into(&mut reachable[3], &mut in_st[3], &f_st) {
+                        in_q[3] = true;
+                    }
+                }
+                2 => {
+                    // AssignSlot(s0 = MustNil, unlinked from tuple 0); Jump bb1
+                    st[0].origin = Origin::Safe;
+                    st[0].err_var = ErrVar::Clean;
+                    st[0].err_link = ErrLink::None;
+                    st[0].nil = NilVal::MustNil;
+                    st[0].writable = WriteMode::ReadOnly;
+                    if join_into(&mut reachable[1], &mut in_st[1], &st) {
+                        in_q[1] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Assert fixpoint quiescence: worklist must be empty.
+        assert!(!in_q[0] && !in_q[1] && !in_q[2] && !in_q[3]);
+        KaniFixpoint(in_st)
+    }
+
+    /// Runs a cyclic `COND_NOT_NIL` / `COND_GT_ZERO` CFG under deterministic or arbitrary
+    /// nondeterministic worklist scheduling and returns converged block states.
+    pub fn solve_cyclic_not_nil_or_gt_zero_nondet(use_gt_zero: bool, nondet: bool) -> KaniFixpoint {
+        let entry = [
+            SlotCell {
+                origin: Origin::Safe,
+                nil: NilVal::MayNil,
+                err_var: ErrVar::Clean,
+                writable: WriteMode::ReadOnly,
+                err_link: ErrLink::None,
+            },
+            SlotCell {
+                origin: Origin::Safe,
+                nil: NilVal::MayNil,
+                err_var: ErrVar::Clean,
+                writable: WriteMode::ReadOnly,
+                err_link: ErrLink::None,
+            },
+        ];
+
+        let mut reachable = [true, false, false, false];
+        let mut in_st = [
+            entry,
+            [SlotCell::BOT; 2],
+            [SlotCell::BOT; 2],
+            [SlotCell::BOT; 2],
+        ];
+        let mut in_q = [true, false, false, false];
+
+        let join_into = |dst_r: &mut bool, dst: &mut [SlotCell; 2], src: &[SlotCell; 2]| -> bool {
+            let mut changed = !*dst_r;
+            *dst_r = true;
+            let j0 = dst[0].join(src[0]);
+            if j0 != dst[0] {
+                dst[0] = j0;
+                changed = true;
+            }
+            let j1 = dst[1].join(src[1]);
+            if j1 != dst[1] {
+                dst[1] = j1;
+                changed = true;
+            }
+            changed
+        };
+
+        for _step in 0..7 {
+            if !(in_q[0] || in_q[1] || in_q[2] || in_q[3]) {
+                break;
+            }
+            let chosen = if nondet {
+                let c: usize = kani::any();
+                kani::assume(c < 4 && in_q[c]);
+                c
+            } else if in_q[0] {
+                0
+            } else if in_q[1] {
+                1
+            } else if in_q[2] {
+                2
+            } else {
+                3
+            };
+            in_q[chosen] = false;
+            if !reachable[chosen] {
+                continue;
+            }
+            let mut st = in_st[chosen];
+            match chosen {
+                0 => {
+                    st[0].err_var = ErrVar::Unread;
+                    st[0].nil = NilVal::MayNil;
+                    st[0].err_link = ErrLink::Tuple(0);
+                    st[0].origin = Origin::Safe;
+                    st[1].origin = Origin::Single(0);
+                    st[1].nil = NilVal::MayNil;
+                    st[1].err_var = ErrVar::Clean;
+                    st[1].err_link = ErrLink::None;
+                    if join_into(&mut reachable[1], &mut in_st[1], &st) {
+                        in_q[1] = true;
+                    }
+                }
+                1 => {
+                    let mut t_st = st;
+                    let mut f_st = st;
+                    if use_gt_zero {
+                        if matches!(t_st[1].origin, Origin::Single(0)) {
+                            t_st[1].origin = Origin::Safe;
+                        }
+                    } else {
+                        t_st[0].err_var = ErrVar::Clean;
+                        f_st[0].err_var = ErrVar::Clean;
+                        t_st[0].nil = NilVal::NonNilChecked;
+                        f_st[0].nil = NilVal::MustNil;
+                        match st[0].err_link {
+                            ErrLink::Bot => {
+                                if matches!(f_st[0].origin, Origin::Single(_)) {
+                                    f_st[0].origin = Origin::Safe;
+                                }
+                                if matches!(f_st[1].origin, Origin::Single(_)) {
+                                    f_st[1].origin = Origin::Safe;
+                                }
+                            }
+                            ErrLink::Tuple(tid) => {
+                                if f_st[0].origin == Origin::Single(tid) {
+                                    f_st[0].origin = Origin::Safe;
+                                }
+                                if f_st[1].origin == Origin::Single(tid) {
+                                    f_st[1].origin = Origin::Safe;
+                                }
+                            }
+                            ErrLink::None => {}
+                        }
+                    }
+                    if join_into(&mut reachable[2], &mut in_st[2], &t_st) {
+                        in_q[2] = true;
+                    }
+                    if join_into(&mut reachable[3], &mut in_st[3], &f_st) {
+                        in_q[3] = true;
+                    }
+                }
+                2 => {
+                    if join_into(&mut reachable[1], &mut in_st[1], &st) {
+                        in_q[1] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(!in_q[0] && !in_q[1] && !in_q[2] && !in_q[3]);
+        KaniFixpoint(in_st)
     }
 }
