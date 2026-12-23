@@ -373,6 +373,9 @@ func isStandardLibrary(ca compileArgs, cacheDir string, fingerprints ...string) 
 		return false
 	}
 	cleanRoot := filepath.Clean(goroot)
+	if ca.pkgPath == "main" {
+		return isToolchainCommand(ca.goFiles, cleanRoot)
+	}
 	if !isStdlibPackage(ca.pkgPath, cleanRoot) {
 		return false
 	}
@@ -386,6 +389,18 @@ func isStandardLibrary(ca compileArgs, cacheDir string, fingerprints ...string) 
 			continue
 		}
 		return false
+	}
+	return true
+}
+
+// isToolchainCommand reports whether goFiles are all in one directory under $GOROOT/src/cmd.
+// cmd/go compiles those commands with -std -p main, so the package path does not name them.
+func isToolchainCommand(goFiles []string, cleanRoot string) bool {
+	dir := filepath.Dir(goFiles[0])
+	for _, f := range goFiles {
+		if filepath.Dir(f) != dir || !fileOriginatesInDir(f, filepath.Join(cleanRoot, "src", "cmd")) {
+			return false
+		}
 	}
 	return true
 }

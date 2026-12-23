@@ -61,8 +61,8 @@ func run(rawArgs []string) int {
 		ca := parseCgoArgs(args)
 		code := runTool(tool, args)
 		if code == pipeline.ExitClean && ca.isAttestationCandidate() {
-			if fps := resolveAttestFingerprints(); len(fps) > 0 {
-				attestCgoOutputs(ca, resolveCacheDir(), fps...)
+			if fp := attestFingerprint(); fp != "" {
+				attestCgoOutputs(ca, resolveAttestDir(), fp)
 			}
 		}
 		return code
@@ -102,13 +102,7 @@ func run(rawArgs []string) int {
 
 	// 5. Skip genuine standard library compilation units.
 	cacheDir := resolveCacheDir()
-	attestFPs := []string{fingerprint}
-	if strings.TrimSpace(os.Getenv(policyEnvVar)) == "" {
-		if defFP, err := computeGateFingerprint(selfBin, gosreeBin, defaultPolicy()); err == nil && defFP != fingerprint {
-			attestFPs = append(attestFPs, defFP)
-		}
-	}
-	if isStandardLibrary(ca, cacheDir, attestFPs...) {
+	if isStandardLibrary(ca, resolveAttestDir(), attestFingerprint()) {
 		return runTool(tool, args)
 	}
 
@@ -175,24 +169,20 @@ func run(rawArgs []string) int {
 	return pipeline.ExitClean
 }
 
-func resolveAttestFingerprints() []string {
-	pol, err := loadPolicy("")
+// attestFingerprint keys cgo attestations. It covers the gate binary only: cmd/go runs cgo in
+// $GOROOT/src/<pkg> but compile in the user's directory, so a relative GOSREE_GATE_POLICY or
+// GOSREE_BIN would give the two steps different keys. Neither setting affects what an attestation
+// states, which is that this gate saw cgo generate the file from GOROOT sources.
+func attestFingerprint() string {
+	selfBin, err := os.Executable()
 	if err != nil {
-		return nil
+		return ""
 	}
-	selfBin, _ := os.Executable()
-	gosreeBin := findGosreeBin()
-	fp, err := computeGateFingerprint(selfBin, gosreeBin, pol)
+	fp, err := computeGateFingerprint(selfBin, "", defaultPolicy())
 	if err != nil {
-		return nil
+		return ""
 	}
-	fps := []string{fp}
-	if strings.TrimSpace(os.Getenv(policyEnvVar)) == "" {
-		if defFP, err := computeGateFingerprint(selfBin, gosreeBin, defaultPolicy()); err == nil && defFP != fp {
-			fps = append(fps, defFP)
-		}
-	}
-	return fps
+	return fp
 }
 
 func findGosreeBin() string {

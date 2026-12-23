@@ -887,3 +887,68 @@ func main() {
 		t.Fatalf("compiled binary failed: code=%d, stdout=%q, stderr=%q", runRes.code, runRes.stdout, runRes.stderr)
 	}
 }
+
+// TestGoBuildGateRelativeSettings verifies that relative GOSREE_GATE_POLICY and GOSREE_GATE_CACHE
+// values work in a build that compiles stdlib cgo packages, and that nothing is written to GOROOT.
+// cmd/go runs cgo in $GOROOT/src/<pkg>, so a relative path means something else in that step.
+func TestGoBuildGateRelativeSettings(t *testing.T) {
+	if _, err := exec.LookPath("cc"); err != nil {
+		if _, err := exec.LookPath("gcc"); err != nil {
+			t.Skip("no C compiler available for CGO_ENABLED=1 stdlib test")
+		}
+	}
+	gateBin, gosreeBin := getGateAndGosree(t)
+	gorootOut, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatalf("failed to get GOROOT: %v", err)
+	}
+	src := filepath.Join(strings.TrimSpace(string(gorootOut)), "src")
+
+	for _, tc := range []struct{ name, env string }{
+		{"policy", "GOSREE_GATE_POLICY=pol.json"},
+		{"cache", "GOSREE_GATE_CACHE=gosree-relcache-test"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			modDir := t.TempDir()
+			for name, body := range map[string]string{
+				"go.mod":   "module example.com/relsettings\n\ngo 1.27\n",
+				"pol.json": `{"default":"enforce"}`,
+				"main.go":  "package main\n\nimport \"net\"\n\nfunc main() { _, _ = net.LookupHost(\"localhost\") }\n",
+			} {
+				if err := os.WriteFile(filepath.Join(modDir, name), []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			env := []string{"CGO_ENABLED=1", "GOCACHE=" + t.TempDir(), "GOSREE_BIN=" + gosreeBin}
+			if tc.name == "policy" {
+				env = append(env, "GOSREE_GATE_CACHE="+t.TempDir())
+			}
+			res := runCommand(t, modDir, append(env, tc.env), "go", "build", "-toolexec="+gateBin, "-o", filepath.Join(modDir, "app"), ".")
+			for _, pkg := range []string{"net", "runtime/cgo", "os/user"} {
+				stray := filepath.Join(src, filepath.FromSlash(pkg), "gosree-relcache-test")
+				if _, err := os.Stat(stray); err == nil {
+					_ = os.RemoveAll(stray)
+					t.Errorf("gate wrote its cache into GOROOT: %s", stray)
+				}
+			}
+			if res.code != 0 {
+				t.Fatalf("build with %s failed: exit %d\nstdout: %s\nstderr: %s", tc.env, res.code, res.stdout, res.stderr)
+			}
+		})
+	}
+}
+
+// TestGoBuildGateToolchainCommand verifies that Go's own commands, compiled with -std -p main, are
+// treated as standard library.
+func TestGoBuildGateToolchainCommand(t *testing.T) {
+	gateBin, gosreeBin := getGateAndGosree(t)
+	res := runCommand(t, t.TempDir(), []string{
+		"CGO_ENABLED=0",
+		"GOCACHE=" + t.TempDir(),
+		"GOSREE_GATE_CACHE=" + t.TempDir(),
+		"GOSREE_BIN=" + gosreeBin,
+	}, "go", "build", "-toolexec="+gateBin, "-o", filepath.Join(t.TempDir(), "objdump"), "cmd/objdump")
+	if res.code != 0 {
+		t.Fatalf("building cmd/objdump failed: exit %d\nstdout: %s\nstderr: %s", res.code, res.stdout, res.stderr)
+	}
+}
