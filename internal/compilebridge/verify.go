@@ -73,7 +73,7 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 		if expr == nil {
 			return nil
 		}
-		expr = unparenExpr(expr)
+		expr = ast.Unparen(expr)
 		switch e := expr.(type) {
 		case *ast.Ident:
 			if v, ok := info.Uses[e].(*types.Var); ok && v != nil {
@@ -98,7 +98,7 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 				if tv, ok := info.Types[e.Fun]; ok && tv.IsType() {
 					return rootParam(e.Args[0])
 				}
-				if sel, ok := unparenExpr(e.Fun).(*ast.SelectorExpr); ok {
+				if sel, ok := ast.Unparen(e.Fun).(*ast.SelectorExpr); ok {
 					if obj, ok := info.Uses[sel.Sel]; ok && obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == DefaultCapPkgPath {
 						return rootParam(e.Args[0])
 					}
@@ -115,7 +115,7 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 		case *ast.AssignStmt:
 			for i := 0; i < len(stmt.Lhs) && i < len(stmt.Rhs); i++ {
 				if p := rootParam(stmt.Rhs[i]); p != nil {
-					if id, ok := unparenExpr(stmt.Lhs[i]).(*ast.Ident); ok {
+					if id, ok := ast.Unparen(stmt.Lhs[i]).(*ast.Ident); ok {
 						if v, ok := info.Defs[id].(*types.Var); ok && v != nil {
 							derived[v] = p
 						} else if v, ok := info.Uses[id].(*types.Var); ok && v != nil && !isPackageGlobal(v) {
@@ -149,7 +149,7 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 				}
 				// 2. Check storing a non-escaping parameter (`Ref`, `Mut`) into a
 				// package global or through a pointer/field/index/map.
-				if id, ok := unparenExpr(lhs).(*ast.Ident); ok {
+				if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
 					if v, ok := info.Uses[id].(*types.Var); ok && isPackageGlobal(v) {
 						for _, rhs := range node.Rhs {
 							if p := rootParam(rhs); p != nil && p.Flags.Has(FlagNoEscape) {
@@ -195,7 +195,7 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 					report(arg.Pos(), p, fmt.Sprintf("non-escaping %s parameter cannot cross goroutine boundary", p.Kind))
 				}
 			}
-			if lit, ok := unparenExpr(node.Call.Fun).(*ast.FuncLit); ok {
+			if lit, ok := ast.Unparen(node.Call.Fun).(*ast.FuncLit); ok {
 				ast.Inspect(lit.Body, func(inner ast.Node) bool {
 					if id, ok := inner.(*ast.Ident); ok {
 						if v, ok := info.Uses[id].(*types.Var); ok {
@@ -213,7 +213,7 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 			if tv, ok := info.Types[node.Fun]; ok && tv.IsType() {
 				break
 			}
-			if sel, ok := unparenExpr(node.Fun).(*ast.SelectorExpr); ok {
+			if sel, ok := ast.Unparen(node.Fun).(*ast.SelectorExpr); ok {
 				if obj, ok := info.Uses[sel.Sel]; ok && obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == DefaultCapPkgPath {
 					break
 				}
@@ -261,7 +261,7 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 }
 
 func isIndirectWrite(expr ast.Expr) bool {
-	expr = unparenExpr(expr)
+	expr = ast.Unparen(expr)
 	switch expr.(type) {
 	case *ast.StarExpr, *ast.SelectorExpr, *ast.IndexExpr:
 		return true
