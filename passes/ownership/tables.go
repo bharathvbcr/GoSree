@@ -13,6 +13,7 @@ import (
 	"golang.org/x/tools/go/analysis"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/spawners"
 )
 
 // The call tables name functions of other packages by types.Func.FullName: spawners (spawn.go), the
@@ -29,18 +30,21 @@ type callTableEntry struct {
 	optional bool
 }
 
-// callTableEntries returns every FullName the spawner, lock, and container-contract tables refer
-// to, sorted, along with its version-gating metadata.
+// callTableEntries returns every FullName the spawner, lock, iterator, and container-contract
+// tables refer to, sorted, along with its version-gating metadata.
 func callTableEntries() []callTableEntry {
 	var out []callTableEntry
-	for name, sp := range spawners {
-		out = append(out, callTableEntry{name: name, minGo: sp.minGo, optional: sp.optional})
-		if sp.wait != "" {
-			out = append(out, callTableEntry{name: sp.wait, minGo: sp.minGo, optional: sp.optional})
+	for _, e := range spawners.Entries() {
+		out = append(out, callTableEntry{name: e.Name, minGo: e.Spec.MinGo, optional: e.Spec.Optional})
+		if e.Spec.Wait != "" {
+			out = append(out, callTableEntry{name: e.Spec.Wait, minGo: e.Spec.MinGo, optional: e.Spec.Optional})
 		}
 	}
 	for name, op := range lockOps {
 		out = append(out, callTableEntry{name: name, minGo: op.minGo})
+	}
+	for _, it := range kinds.SyncIteratorEntries() {
+		out = append(out, callTableEntry{name: it.Name, minGo: it.MinGo})
 	}
 	for name, c := range capContracts {
 		out = append(out, callTableEntry{name: name, minGo: c.minGo})
@@ -178,8 +182,9 @@ const atomicPkg = "sync/atomic"
 const overrideBudget = 100
 
 // assumptions counts the entries that assert something about a type or function instead of
-// checking it: type overrides, function overrides and spawners. lockOps are not counted: they define
-// what SAFE009 understands as locking, rather than vouch that a callee is safe.
+// checking it: type overrides, function overrides, spawners, and synchronous stdlib iterators.
+// lockOps are not counted: they define what SAFE009 understands as locking, rather than vouch
+// that a callee is safe.
 func assumptions() int {
-	return len(kinds.Overrides()) + len(kinds.FuncOverrides()) + len(spawners)
+	return len(kinds.Overrides()) + len(kinds.FuncOverrides()) + spawners.Count() + len(kinds.SyncIterators())
 }

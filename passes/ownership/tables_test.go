@@ -15,13 +15,14 @@ import (
 	"golang.org/x/tools/go/packages"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/spawners"
 )
 
 // TestOverrideBudget turns the abandon criterion's cap on assumptions into a failing build.
 func TestOverrideBudget(t *testing.T) {
 	n := assumptions()
-	t.Logf("assumptions: %d of %d (types %d, functions %d, spawners %d)",
-		n, overrideBudget, len(kinds.Overrides()), len(kinds.FuncOverrides()), len(spawners))
+	t.Logf("assumptions: %d of %d (types %d, functions %d, spawners %d, iterators %d)",
+		n, overrideBudget, len(kinds.Overrides()), len(kinds.FuncOverrides()), spawners.Count(), len(kinds.SyncIterators()))
 	if n > overrideBudget {
 		t.Fatalf("%d assumptions exceed the budget of %d", n, overrideBudget)
 	}
@@ -218,13 +219,33 @@ func (*Pool) Get() interface{} { return nil }
 	})
 
 	t.Run("go1.23_runtime_skips_AddCleanup", func(t *testing.T) {
-		pkg := syntheticPackage(t, "runtime", "go1.23", "package runtime\n")
+		runtimeGo123Src := "package runtime\nfunc SetFinalizer(any, any) {}\n"
+		pkg := syntheticPackage(t, "runtime", "go1.23", runtimeGo123Src)
 		if err := checkCallTables(pkg); err != nil {
 			t.Fatalf("go1.23 runtime should skip runtime.AddCleanup: %v", err)
 		}
-		pkg124 := syntheticPackage(t, "runtime", "go1.24", "package runtime\n")
+		pkg124 := syntheticPackage(t, "runtime", "go1.24", runtimeGo123Src)
 		if err := checkCallTables(pkg124); err == nil || !strings.Contains(err.Error(), "runtime.AddCleanup") {
 			t.Fatalf("go1.24 runtime missing AddCleanup: got %v, want error", err)
+		}
+	})
+
+	t.Run("syncIterators_version_gating", func(t *testing.T) {
+		pkgStrings123 := syntheticPackage(t, "strings", "go1.23", "package strings\n")
+		if err := checkCallTables(pkgStrings123); err != nil {
+			t.Fatalf("go1.23 strings should skip go1.24 iterator constructors: %v", err)
+		}
+		pkgStrings124 := syntheticPackage(t, "strings", "go1.24", "package strings\n")
+		if err := checkCallTables(pkgStrings124); err == nil || !strings.Contains(err.Error(), "strings.") {
+			t.Fatalf("go1.24 strings missing iterator constructors: got %v, want error", err)
+		}
+		pkgSlices122 := syntheticPackage(t, "slices", "go1.22", "package slices\n")
+		if err := checkCallTables(pkgSlices122); err != nil {
+			t.Fatalf("go1.22 slices should skip go1.23 iterator constructors: %v", err)
+		}
+		pkgSlices123 := syntheticPackage(t, "slices", "go1.23", "package slices\n")
+		if err := checkCallTables(pkgSlices123); err == nil || !strings.Contains(err.Error(), "slices.") {
+			t.Fatalf("go1.23 slices missing iterator constructors: got %v, want error", err)
 		}
 	})
 

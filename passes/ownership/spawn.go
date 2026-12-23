@@ -7,112 +7,112 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/spawners"
 )
 
 // A spawn site is where a function value starts running on another goroutine: a go statement, or a
 // call to a function that runs its callback on another goroutine (time.AfterFunc, WaitGroup.Go, an
-// HTTP handler registration). Every rule that cares where goroutines start reads spawn sites, so a
-// callback is a goroutine boundary everywhere a go statement is.
+// HTTP handler registration, runtime.AddCleanup, runtime.SetFinalizer). Every rule that cares where
+// goroutines start reads spawn sites, so a callback is a goroutine boundary everywhere a go
+// statement is.
 type spawnSite struct {
 	ins ssa.Instruction // *ssa.Go or *ssa.Call
-	fn  ssa.Value       // the function (or, for a handler, the value) that runs on the other goroutine
+	// fn is the function (or, for a handler, the value) that runs on the other goroutine. For boxed
+	// spawners such as runtime.SetFinalizer, fn is unwrapped past *ssa.MakeInterface/*ssa.ChangeType.
+	fn ssa.Value
+	// rawFn is the un-unwrapped callback argument at arg (same as fn for non-boxed spawners and go).
+	rawFn ssa.Value
 	// arg is the index of fn in the call's arguments, or -1 for a go statement.
 	arg int
-	// args are the arguments the parent itself passes to fn (go statements only).
+	// args are the arguments the parent itself passes to fn (go statements and multi-arg spawners).
 	args []ssa.Value
+	// argIndices are the SSA argument indices in the call corresponding to args (empty for go).
+	argIndices []int
 	// via names the spawning function, or is "" for a go statement.
 	via string
-	spawner
-}
-
-// spawner describes a function that runs one of its arguments on another goroutine.
-type spawner struct {
-	// arg indexes the call's arguments; a static method call's receiver is argument 0.
-	arg int
-	// repeated: the callback may run many times, concurrently with itself (an HTTP handler). It
-	// never owns what it captured and never hands anything back.
-	repeated bool
-	// handlerMethod: when non-empty, the argument is a handler interface value (e.g. http.Handler,
-	// slog.Handler, expvar.Var) whose named method runs on other goroutines.
-	handlerMethod string
-	// wait is the receiver method that returns only after every callback started on the same
-	// receiver has returned, or "".
-	wait string
-	// minGo is the Go release that introduced this standard-library symbol (e.g. "go1.25"), or ""
-	// for symbols present in all supported Go versions or third-party packages. Future
-	// standard-library additions must set minGo so analysis on older local Go toolchains skips
-	// unavailable symbols cleanly.
-	minGo string
-	// optional marks a third-party symbol added in a newer module version (such as
-	// (*golang.org/x/sync/errgroup.Group).TryGo) that may legitimately be absent when analyzing an
-	// older version of that module. Standard-library entries must never set optional.
-	optional bool
-}
-
-// spawners lists the functions known to run a callback on another goroutine, by types.Func
-// FullName. A function that runs its callback before returning (sync.Once.Do, testing.T.Run without
-// Parallel, slices.SortFunc) is not listed: it is an ordinary call. Listing is an assumption about
-// the callee, like the type overrides in internal/kinds.
-var spawners = map[string]spawner{
-	"time.AfterFunc":                            {arg: 1},
-	"context.AfterFunc":                         {arg: 1, minGo: "go1.21"},
-	"runtime.AddCleanup":                        {arg: 1, minGo: "go1.24"},
-	"(*sync.WaitGroup).Go":                      {arg: 1, wait: "(*sync.WaitGroup).Wait", minGo: "go1.25"},
-	"(*golang.org/x/sync/errgroup.Group).Go":    {arg: 1, wait: "(*golang.org/x/sync/errgroup.Group).Wait"},
-	"(*golang.org/x/sync/errgroup.Group).TryGo": {arg: 1, wait: "(*golang.org/x/sync/errgroup.Group).Wait", optional: true},
-	"(*testing.B).RunParallel":                  {arg: 1, repeated: true},
-	"net/http.HandleFunc":                       {arg: 1, repeated: true},
-	"(*net/http.ServeMux).HandleFunc":           {arg: 2, repeated: true},
-	"net/http.Handle":                           {arg: 1, repeated: true, handlerMethod: "ServeHTTP"},
-	"(*net/http.ServeMux).Handle":               {arg: 2, repeated: true, handlerMethod: "ServeHTTP"},
-	"expvar.Publish":                            {arg: 1, repeated: true, handlerMethod: "String"},
-	"log/slog.New":                              {arg: 0, repeated: true, handlerMethod: "Handle", minGo: "go1.21"},
-}
-
-// spawnerForObj returns the spawners table entry for obj, if any.
-func spawnerForObj(obj *types.Func) (spawner, string, bool) {
-	if obj == nil {
-		return spawner{}, "", false
-	}
-	name := obj.Origin().FullName()
-	sp, ok := spawners[name]
-	if !ok {
-		return spawner{}, "", false
-	}
-	return sp, name, true
+	spawners.Spec
 }
 
 // spawnOf returns the spawn site ins is, if any.
 func spawnOf(ins ssa.Instruction) (spawnSite, bool) {
 	switch ins := ins.(type) {
 	case *ssa.Go:
-		return spawnSite{ins: ins, fn: ins.Call.Value, arg: -1, args: ins.Call.Args}, true
+		return spawnSite{ins: ins, fn: ins.Call.Value, rawFn: ins.Call.Value, arg: -1, args: ins.Call.Args}, true
 	case *ssa.Call:
-		cc := ins.Common()
-		if cc.IsInvoke() {
-			return spawnSite{}, false
-		}
-		callee := cc.StaticCallee()
-		if callee == nil {
-			return spawnSite{}, false
-		}
-		if orig := callee.Origin(); orig != nil {
-			callee = orig
-		}
-		obj, ok := callee.Object().(*types.Func)
+		m, ok := spawners.MatchCall(ins.Common())
 		if !ok {
 			return spawnSite{}, false
 		}
-		sp, name, ok := spawnerForObj(obj)
-		if !ok || sp.arg >= len(cc.Args) {
-			return spawnSite{}, false
+		if m.Name == "time.AfterFunc" && timerCanRestart(ins) {
+			m.Spec.Repeated = true
 		}
-		if name == "time.AfterFunc" && timerCanRestart(ins) {
-			sp.repeated = true
-		}
-		return spawnSite{ins: ins, fn: cc.Args[sp.arg], arg: sp.arg, via: name, spawner: sp}, true
+		return spawnSite{
+			ins:        ins,
+			fn:         m.Callback,
+			rawFn:      m.RawCallback,
+			arg:        m.Spec.CallbackArg,
+			args:       m.Payloads,
+			argIndices: m.PayloadIndices,
+			via:        m.Name,
+			Spec:       m.Spec,
+		}, true
 	}
 	return spawnSite{}, false
+}
+
+// isSpawnedArg reports whether SSA argument index idx is transferred by this spawn site (either the
+// callback argument or one of its payload arguments).
+func (sp spawnSite) isSpawnedArg(idx int) bool {
+	if idx == sp.arg {
+		return true
+	}
+	for _, p := range sp.argIndices {
+		if p == idx {
+			return true
+		}
+	}
+	return false
+}
+
+// isCallbackValue reports whether v is this spawn site's callback value (either raw or unwrapped).
+func (sp spawnSite) isCallbackValue(v ssa.Value) bool {
+	return v == sp.fn || (sp.rawFn != nil && v == sp.rawFn)
+}
+
+func spawnSiteFromSpec(callIns *ssa.Call, name string, spec spawners.Spec, argOffset int) (spawnSite, bool) {
+	cc := callIns.Common()
+	argIdx := spec.CallbackArg - argOffset
+	if argIdx < 0 || argIdx >= len(cc.Args) {
+		return spawnSite{}, false
+	}
+	rawCB := cc.Args[argIdx]
+	if spec.SkipNil && spawners.IsNil(rawCB) {
+		return spawnSite{}, false
+	}
+	cb := rawCB
+	if spec.Boxed {
+		cb = spawners.UnwrapBoxed(rawCB)
+	}
+	spec.CallbackArg = argIdx
+	var payloads []ssa.Value
+	var payloadIndices []int
+	for _, p := range spec.PayloadArgs {
+		pIdx := p - argOffset
+		if pIdx >= 0 && pIdx < len(cc.Args) {
+			payloads = append(payloads, cc.Args[pIdx])
+			payloadIndices = append(payloadIndices, pIdx)
+		}
+	}
+	return spawnSite{
+		ins:        callIns,
+		fn:         cb,
+		rawFn:      rawCB,
+		arg:        argIdx,
+		args:       payloads,
+		argIndices: payloadIndices,
+		via:        name,
+		Spec:       spec,
+	}, true
 }
 
 // spawnOf returns the spawn site ins is in fn, including interface invokes and dynamic function
@@ -130,11 +130,8 @@ func (st *state) spawnOf(fn *ssa.Function, ins ssa.Instruction) (spawnSite, bool
 		_, spHits, _, _ := st.interfaceCallTargets(fn, cc)
 		if len(spHits) > 0 {
 			h := spHits[0]
-			argIdx := h.sp.arg - 1
-			if argIdx >= 0 && argIdx < len(cc.Args) {
-				sp := h.sp
-				sp.arg = argIdx
-				return spawnSite{ins: callIns, fn: cc.Args[argIdx], arg: argIdx, via: h.name, spawner: sp}, true
+			if site, ok := spawnSiteFromSpec(callIns, h.name, h.sp, 1); ok {
+				return site, true
 			}
 		}
 		return spawnSite{}, false
@@ -143,16 +140,20 @@ func (st *state) spawnOf(fn *ssa.Function, ins ssa.Instruction) (spawnSite, bool
 		if targets, all := st.calledFunctions(fn, cc.Value); all {
 			for _, t := range targets {
 				if obj, ok := t.fn.Object().(*types.Func); ok {
-					if sp, name, ok := spawnerForObj(obj); ok && sp.arg < len(cc.Args) {
-						return spawnSite{ins: callIns, fn: cc.Args[sp.arg], arg: sp.arg, via: name, spawner: sp}, true
+					if name, spec, ok := spawners.LookupFunc(obj); ok {
+						if site, ok := spawnSiteFromSpec(callIns, name, spec, 0); ok {
+							return site, true
+						}
 					}
 				}
 			}
 		}
 		if gf, _ := st.globalFuncFact(cc.Value); gf != nil {
 			for _, name := range gf.SpawnerNames {
-				if sp, ok := spawners[name]; ok && sp.arg < len(cc.Args) {
-					return spawnSite{ins: callIns, fn: cc.Args[sp.arg], arg: sp.arg, via: name, spawner: sp}, true
+				if spec, ok := spawners.Lookup(name); ok {
+					if site, ok := spawnSiteFromSpec(callIns, name, spec, 0); ok {
+						return site, true
+					}
 				}
 			}
 		}
@@ -356,39 +357,43 @@ func fieldSpawnOf(ins ssa.Instruction) (spawnSite, bool) {
 		switch fname {
 		case "Handler":
 			return spawnSite{
-				ins:     st,
-				fn:      st.Val,
-				arg:     -1,
-				via:     "net/http.Server.Handler",
-				spawner: spawner{repeated: true, handlerMethod: "ServeHTTP"},
+				ins:   st,
+				fn:    st.Val,
+				rawFn: st.Val,
+				arg:   -1,
+				via:   "net/http.Server.Handler",
+				Spec:  spawners.Spec{Repeated: true, HandlerMethod: "ServeHTTP"},
 			}, true
 		case "ConnState":
 			return spawnSite{
-				ins:     st,
-				fn:      st.Val,
-				arg:     -1,
-				via:     "net/http.Server.ConnState",
-				spawner: spawner{repeated: true},
+				ins:   st,
+				fn:    st.Val,
+				rawFn: st.Val,
+				arg:   -1,
+				via:   "net/http.Server.ConnState",
+				Spec:  spawners.Spec{Repeated: true},
 			}, true
 		}
 	case "sync.Pool":
 		if fname == "New" {
 			return spawnSite{
-				ins:     st,
-				fn:      st.Val,
-				arg:     -1,
-				via:     "sync.Pool.New",
-				spawner: spawner{repeated: true},
+				ins:   st,
+				fn:    st.Val,
+				rawFn: st.Val,
+				arg:   -1,
+				via:   "sync.Pool.New",
+				Spec:  spawners.Spec{Repeated: true},
 			}, true
 		}
 	case "net/http/httptrace.ClientTrace":
 		if _, isSig := field.Type().Underlying().(*types.Signature); isSig {
 			return spawnSite{
-				ins:     st,
-				fn:      st.Val,
-				arg:     -1,
-				via:     "net/http/httptrace.ClientTrace." + fname,
-				spawner: spawner{repeated: true},
+				ins:   st,
+				fn:    st.Val,
+				rawFn: st.Val,
+				arg:   -1,
+				via:   "net/http/httptrace.ClientTrace." + fname,
+				Spec:  spawners.Spec{Repeated: true},
 			}, true
 		}
 	}
@@ -491,7 +496,7 @@ func isOSFilePtr(t types.Type) bool {
 
 // receiver returns the value a method spawner was called on.
 func (sp spawnSite) receiver() ssa.Value {
-	if c, ok := sp.ins.(*ssa.Call); ok && sp.wait != "" && len(c.Call.Args) > 0 {
+	if c, ok := sp.ins.(*ssa.Call); ok && sp.Wait != "" && len(c.Call.Args) > 0 {
 		return c.Call.Args[0]
 	}
 	return nil
@@ -499,20 +504,25 @@ func (sp spawnSite) receiver() ssa.Value {
 
 // what describes the move of v at this spawn site, for diagnostics.
 func (sp spawnSite) what(v ssa.Value) string {
-	_, closure := v.(*ssa.MakeClosure)
+	_, closure := spawners.UnwrapBoxed(v).(*ssa.MakeClosure)
 	switch {
 	case sp.via == "":
 		return "" // go statements keep their own wording (graph.goStmt)
-	case sp.handlerMethod != "":
+	case sp.HandlerMethod != "":
 		return "registered as a handler with " + sp.via
-	case sp.repeated && closure:
+	case sp.Repeated && closure:
 		return "captured by a handler registered with " + sp.via
-	case sp.repeated:
+	case sp.Repeated:
 		return "registered as a handler with " + sp.via
 	case closure:
 		return "captured by a goroutine started by " + sp.via
 	}
 	return "started on a goroutine by " + sp.via
+}
+
+// whatArg describes the move of a payload argument at this spawn site, for diagnostics.
+func (sp spawnSite) whatArg() string {
+	return "passed to a goroutine started by " + sp.via
 }
 
 // closure returns the function literal this site starts and its closure value, when the closure is
@@ -528,12 +538,16 @@ func (sp spawnSite) closure() (*ssa.Function, *ssa.MakeClosure) {
 // soleSpawn returns the spawn site that starts mc when that is mc's only use. With once set it also
 // requires the site to be outside any loop, so each run of the parent starts exactly one instance.
 func soleSpawn(mc *ssa.MakeClosure, once bool) ssa.Instruction {
+	return soleSpawnWithState(nil, mc, once)
+}
+
+func soleSpawnWithState(st *state, mc *ssa.MakeClosure, once bool) ssa.Instruction {
 	var start ssa.Instruction
 	for _, r := range *mc.Referrers() {
 		if _, dbg := r.(*ssa.DebugRef); dbg {
 			continue
 		}
-		sp, ok := spawnOf(r)
+		sp, ok := spawnOfWithState(st, r, mc)
 		if !ok || start != nil || sp.fn != mc || usedAsArg(r, mc, sp.arg) {
 			return nil
 		}
@@ -543,6 +557,36 @@ func soleSpawn(mc *ssa.MakeClosure, once bool) ssa.Instruction {
 		return nil
 	}
 	return start
+}
+
+// spawnOfWithState extends spawnOf to also recognise static calls to functions whose summary marks
+// the callback parameter as spawned (FuncFact.Spawns), such as (*raftState).goFunc.
+func spawnOfWithState(st *state, ins ssa.Instruction, target ssa.Value) (spawnSite, bool) {
+	if sp, ok := spawnOf(ins); ok {
+		return sp, true
+	}
+	if st == nil {
+		return spawnSite{}, false
+	}
+	c, ok := ins.(*ssa.Call)
+	if !ok {
+		return spawnSite{}, false
+	}
+	cc := c.Common()
+	if cc.IsInvoke() {
+		return spawnSite{}, false
+	}
+	callee := cc.StaticCallee()
+	if callee == nil {
+		return spawnSite{}, false
+	}
+	sum := st.summary(callee)
+	for i, a := range cc.Args {
+		if (target == nil || a == target) && sum.spawns(i) {
+			return spawnSite{ins: ins, fn: a, arg: i, via: calleeName(callee)}, true
+		}
+	}
+	return spawnSite{}, false
 }
 
 // usedAsArg reports whether v is passed to ins in any argument position other than skip.
