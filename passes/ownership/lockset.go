@@ -1071,7 +1071,8 @@ func (st *state) holdsEntry(fn *ssa.Function) lockset {
 }
 
 // entryLocks is what fn may assume held on entry: its //gosree:holds mutexes, and for a closure called
-// in place, what its caller holds at every such call.
+// in place or passed only to SyncCall parameters, what its caller (and any same-package SyncCall
+// callee) holds at every such call, minus any mutexes the callee may unlock.
 func (st *state) entryLocks(gs *guardState, fn *ssa.Function) lockset {
 	entry := st.holdsEntry(fn)
 	parent := fn.Parent()
@@ -1086,17 +1087,48 @@ func (st *state) entryLocks(gs *guardState, fn *ssa.Function) lockset {
 			if !ok || mc.Fn != fn {
 				continue
 			}
-			for _, r := range *mc.Referrers() {
-				if _, dbg := r.(*ssa.DebugRef); dbg {
-					continue
+			seen := map[ssa.Value]bool{}
+			var visit func(v ssa.Value) bool
+			visit = func(v ssa.Value) bool {
+				if seen[v] {
+					return true
 				}
-				c, ok := r.(*ssa.Call)
-				if !ok || c.Call.Value != mc || usedAsArg(c, mc, -1) {
-					return entry // not called in place
+				seen[v] = true
+				refs := v.Referrers()
+				if refs == nil {
+					return false
 				}
-				calls++
-				at := st.locksOf(gs, parent)[c]
-				inherited = meet(inherited, translate(at, mc))
+				for _, r := range *refs {
+					if _, dbg := r.(*ssa.DebugRef); dbg {
+						continue
+					}
+					if ct, ok := r.(*ssa.ChangeType); ok {
+						if !visit(ct) {
+							return false
+						}
+						continue
+					}
+					c, ok := r.(*ssa.Call)
+					if !ok {
+						return false // defer, go, store, return, etc.
+					}
+					if c.Call.Value == v && v == mc && !usedAsArg(c, v, -1) {
+						calls++
+						at := st.locksOf(gs, parent)[c]
+						inherited = meet(inherited, translate(at, mc))
+						continue
+					}
+					at, ok := st.syncCallEntryLocks(gs, parent, c, v)
+					if !ok {
+						return false
+					}
+					calls++
+					inherited = meet(inherited, translate(at, mc))
+				}
+				return true
+			}
+			if !visit(mc) {
+				return entry
 			}
 		}
 	}
@@ -1107,6 +1139,177 @@ func (st *state) entryLocks(gs *guardState, fn *ssa.Function) lockset {
 		entry[k] = max(entry[k], m)
 	}
 	return entry
+}
+
+// syncCallEntryLocks computes the locks held at the invocation of closure argument v passed to a
+// SyncCall parameter of c in parent, or returns false if c is not a synchronous SyncCall of v.
+func (st *state) syncCallEntryLocks(gs *guardState, parent *ssa.Function, c *ssa.Call, v ssa.Value) (lockset, bool) {
+	cc := c.Common()
+	if cc.IsInvoke() || cc.Value == v {
+		return nil, false
+	}
+	if _, isSpawn := st.spawnOf(parent, c); isSpawn {
+		return nil, false
+	}
+	var argIdxs []int
+	for i, a := range cc.Args {
+		if a == v {
+			argIdxs = append(argIdxs, i)
+		}
+	}
+	if len(argIdxs) == 0 {
+		return nil, false
+	}
+	var targets []calledFunc
+	if callee := cc.StaticCallee(); callee != nil {
+		targets = []calledFunc{{fn: callee}}
+	} else {
+		var all bool
+		targets, all = st.calledFunctions(parent, cc.Value)
+		if !all || len(targets) == 0 {
+			return nil, false
+		}
+	}
+	for _, t := range targets {
+		sum := st.summary(t.fn)
+		for _, i := range argIdxs {
+			if !sum.syncCalls(i) {
+				return nil, false
+			}
+		}
+	}
+	at := st.locksOf(gs, parent)[c].clone()
+	if at == nil {
+		at = lockset{}
+	}
+	dropRelease := func(target guardPath, prefix bool) {
+		if !prefix {
+			delete(at, target)
+			return
+		}
+		for k := range at {
+			if k.root == target.root && hasStepPrefix(k.steps, target.steps) {
+				delete(at, k)
+			}
+		}
+	}
+	var calleeHeld lockset
+	haveCalleeHeld := false
+	for _, t := range targets {
+		if t.fn.Pkg == st.ssa.Pkg {
+			for _, r := range gs.releases[t.fn] {
+				if r.global != nil {
+					dropRelease(guardPath{r.global, r.steps}, r.prefix)
+					continue
+				}
+				var base ssa.Value
+				switch {
+				case r.param >= 0 && r.param < len(cc.Args):
+					base = cc.Args[r.param]
+				case r.free >= 0 && t.mc != nil && r.free < len(t.mc.Bindings):
+					base = t.mc.Bindings[r.free]
+				default:
+					continue
+				}
+				if p, ok := pathOf(base); ok {
+					dropRelease(guardPath{p.root, p.steps + r.steps}, r.prefix)
+				} else {
+					killFor(at, base)
+				}
+			}
+			for _, i := range argIdxs {
+				ch := st.calleeHeldAtSyncParam(gs, t.fn, i, cc.Args)
+				if !haveCalleeHeld {
+					calleeHeld = ch
+					haveCalleeHeld = true
+				} else {
+					calleeHeld = meet(calleeHeld, ch)
+				}
+			}
+		} else {
+			for j, a := range cc.Args {
+				if a != v && !slices.Contains(argIdxs, j) {
+					killFor(at, a)
+				}
+			}
+			calleeHeld = lockset{}
+			haveCalleeHeld = true
+		}
+	}
+	for k, m := range calleeHeld {
+		at[k] = max(at[k], m)
+	}
+	return at, true
+}
+
+// calleeHeldAtSyncParam returns the locks that same-package callee provably holds at every
+// invocation of its SyncCall parameter paramIdx, translated to the caller's argument paths.
+func (st *state) calleeHeldAtSyncParam(gs *guardState, callee *ssa.Function, paramIdx int, args []ssa.Value) lockset {
+	if callee == nil || callee.Pkg != st.ssa.Pkg || len(callee.Blocks) == 0 || paramIdx < 0 || paramIdx >= len(callee.Params) {
+		return lockset{}
+	}
+	p := callee.Params[paramIdx]
+	before := st.locksOf(gs, callee)
+	var held lockset
+	calls := 0
+	seen := map[ssa.Value]bool{}
+	var visit func(v ssa.Value) bool
+	visit = func(v ssa.Value) bool {
+		if seen[v] {
+			return true
+		}
+		seen[v] = true
+		refs := v.Referrers()
+		if refs == nil {
+			return true
+		}
+		for _, r := range *refs {
+			switch ins := r.(type) {
+			case *ssa.DebugRef:
+				continue
+			case *ssa.BinOp:
+				if isNilCheck(ins, v) {
+					continue
+				}
+				return false
+			case *ssa.ChangeType:
+				if !visit(ins) {
+					return false
+				}
+			case *ssa.Call:
+				if ins.Call.IsInvoke() || ins.Call.Value != v || usedAsArg(ins, v, -1) {
+					return false
+				}
+				at, reached := before[ins]
+				if !reached {
+					continue
+				}
+				calls++
+				mapped := lockset{}
+				for gp, m := range at {
+					switch root := gp.root.(type) {
+					case *ssa.Global:
+						mapped[gp] = max(mapped[gp], m)
+					case *ssa.Parameter:
+						if k := slices.Index(callee.Params, root); k >= 0 && k < len(args) {
+							if ap, ok := pathOf(args[k]); ok {
+								k2 := guardPath{ap.root, ap.steps + gp.steps}
+								mapped[k2] = max(mapped[k2], m)
+							}
+						}
+					}
+				}
+				held = meet(held, mapped)
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	if !visit(p) || calls == 0 {
+		return lockset{}
+	}
+	return held
 }
 
 // translate maps a caller's held guards into the closure mc builds: a guard rooted at a captured
@@ -1626,12 +1829,39 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 			}
 		case t.fn.Pkg != st.ssa.Pkg:
 			// A function of another package: anything it receives or captures may be unlocked,
-			// and it takes what its summary says.
+			// and it takes what its summary says. If it invokes a same-package closure via a
+			// SyncCall parameter, apply any releases performed by that closure too.
 			sum := st.summary(t.fn)
 			for i, a := range t.args {
 				handedOver(t, a)
 				if sum.releases(i) {
 					st.killForRegion(here, s, a)
+				}
+				if sum.syncCalls(i) {
+					if mc := unwrapClosureArg(a); mc != nil {
+						if mcFn, ok := mc.Fn.(*ssa.Function); ok && mcFn.Pkg == st.ssa.Pkg {
+							freeHandled := map[int]bool{}
+							for _, r := range gs.releases[mcFn] {
+								if r.global != nil {
+									dropRelease(guardPath{r.global, r.steps}, r.prefix)
+									continue
+								}
+								if r.free >= 0 && r.free < len(mc.Bindings) {
+									freeHandled[r.free] = true
+									releaseAt(t, mc.Bindings[r.free], r.steps, r.prefix)
+								}
+							}
+							mcSum := st.summary(mcFn)
+							for j, b := range mc.Bindings {
+								if !freeHandled[j] && mcSum.releasesFree(j) {
+									st.killForRegion(here, s, b)
+								}
+							}
+							if mcSum.releasesGlobal {
+								killGlobals(s)
+							}
+						}
+					}
 				}
 			}
 			if t.mc != nil {
@@ -2623,6 +2853,9 @@ func (st *state) checkLeaves(ins ssa.Instruction) {
 	case *ssa.Call:
 		if sp, ok := spawnOf(x); ok && sp.via != "" {
 			leaves(sp.fn, "passed to "+sp.via+", which runs it on another goroutine")
+			for _, a := range sp.args {
+				leaves(a, "passed to "+sp.via+", which runs it on another goroutine")
+			}
 		}
 		callee := x.Call.StaticCallee()
 		if callee == nil || x.Call.IsInvoke() {
