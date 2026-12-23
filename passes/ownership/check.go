@@ -70,7 +70,7 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 		return
 	}
 	borrowEscaped := st.checkBorrowEscape(g, t)
-	if sp, ok := st.spawnOf(g.fn, t.instr); ok && sp.repeated && t.v == sp.fn && !borrowEscaped {
+	if sp, ok := st.spawnOf(g.fn, t.instr); ok && sp.Repeated && t.v == sp.fn && !borrowEscaped {
 		st.checkHandlerWrites(sp, t.pos)
 	}
 	if borrowEscaped && t.what != "captured by a goroutine" {
@@ -167,7 +167,8 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		gs := st.ensureGuardSummaries(st.globalFns)
 		locksBefore = st.locksOf(gs, g.fn)
 	}
-	var joins map[ssa.Instruction]bool
+	var joins joinSet
+	var skipUse func(ssa.Instruction, ssa.Value) bool
 	joinsReady := false
 	for _, w := range vals {
 		if t.freezesToImm && st.directInitOnlyGlobal(w) {
@@ -180,6 +181,13 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		// Tier 2: location-sensitive BFS with reusable walkgen scratchpad.
 		if !joinsReady {
 			joins = st.joins(g, t)
+			if mc, ok := t.v.(*ssa.MakeClosure); ok && g.closureProj != nil && len(g.closureProj[mc]) > 0 {
+				if disjoint := g.disjointProjectedInstrs(mc); len(disjoint) > 0 {
+					skipUse = func(ins ssa.Instruction, _ ssa.Value) bool {
+						return disjoint[ins]
+					}
+				}
+			}
 			joinsReady = true
 		}
 		var ignoreUse func(ssa.Instruction) bool
@@ -226,7 +234,7 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 				return held >= lockRead
 			}
 		}
-		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, nil, &st.useScratch, ignoreUse)
+		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, nil, &st.useScratch, skipUse, ignoreUse)
 		if !ok {
 			continue
 		}
@@ -429,7 +437,8 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 
 	// 2. Goroutine closure capture (go statement or spawner callback)
 	if sp, ok := st.spawnOf(g.fn, t.instr); ok {
-		if t.what == "captured by a goroutine" || t.what == "started as a goroutine" || sp.via != "" {
+		isCallback := t.index == sp.arg || t.v == sp.fn
+		if isCallback && (t.what == "captured by a goroutine" || t.what == "started as a goroutine" || sp.via != "") {
 			borrows := st.identifyCapturedBorrowsSpawn(g, sp)
 			if len(borrows) > 0 {
 				for _, b := range borrows {
@@ -452,8 +461,8 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 		}
 	}
 
-	// 3. Goroutine argument or method receiver
-	if t.what == "passed to a goroutine" || t.what == "receiver of a method started as a goroutine" || t.what == "started as a goroutine" {
+	// 3. Goroutine argument, spawner payload argument, or method receiver
+	if t.what == "passed to a goroutine" || t.what == "receiver of a method started as a goroutine" || t.what == "started as a goroutine" || strings.HasPrefix(t.what, "passed to a goroutine started by ") {
 		if vr, name, kindStr := st.identifyBorrow(g, t); vr != nil {
 			msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: cannot be passed as argument to go statement", name, kindStr)
 			st.report(t.pos, BorrowEscape, msg)
