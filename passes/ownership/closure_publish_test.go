@@ -74,6 +74,7 @@ func TestUseAfterAClosurePublishesWhatItCaptures(t *testing.T) {
 		"a function whose closure publishes its parameter":                          "pubVia(x)\n\treturn x.n",
 		"a function whose deferred closure publishes its parameter":                 "pubDeferred(x)\n\treturn x.n",
 		"a function whose closure publishes a variable that may hold its parameter": "pubEither(x, c)\n\treturn x.n",
+		"handed to a function that only calls it":                                   "f := func() { p.Store(x) }\n\trun(f)\n\treturn x.n",
 		"control: published where it is used":                                       "p.Store(x)\n\treturn x.n",
 	} {
 		if got := closurePublishDiags(t, body, after); len(got) == 0 {
@@ -104,6 +105,11 @@ func TestUseAfterAClosurePublishesWhatItCaptures(t *testing.T) {
 			t.Errorf("%s: the publish was reported as an escape as well: %s", name, strings.Join(got, "; "))
 		}
 	}
+	// A closure handed to a function that only calls it is still told that x is not its own to
+	// publish, as it was while the use after the call was a known miss.
+	if got := closurePublishDiags(t, "f := func() { p.Store(x) }\n\trun(f)\n\treturn x.n", "captured variable x is published"); len(got) == 0 {
+		t.Errorf("handed to a function that only calls it: the closure is no longer told that x is not its own to publish")
+	}
 	// Whether the variable was the closure's to publish is said once, in the closure.
 	all := advDiagLines(t, closurePublishHead, "is not owned here")
 	if len(all) != 3 {
@@ -111,13 +117,13 @@ func TestUseAfterAClosurePublishesWhatItCaptures(t *testing.T) {
 	}
 }
 
-// Pinned, not wanted: the closure is not called by name where the variable's owner can see it. A
-// function it is handed to calls it, or it is one of several a variable may hold. The owner is
-// then told nothing about a use after the call, as before; the closure is still told (SAFE002).
+// Pinned, not wanted: the closure is not called by name where the variable's owner can see it,
+// because it is one of several a variable may hold. The owner is then told nothing about a use
+// after the call, as before; the closure is still told (SAFE002). A closure handed to a function
+// that only calls it is reported now (SyncCall summaries) and is in the test above.
 func TestUseAfterAClosureCalledOutOfSightIsAKnownMiss(t *testing.T) {
 	for name, body := range map[string]string{
-		"handed to a function that calls it": "f := func() { p.Store(x) }\n\trun(f)\n\treturn x.n",
-		"one of two a variable may hold":     "f := func() {}\n\tif c {\n\t\tf = func() { p.Store(x) }\n\t}\n\tf()\n\treturn x.n",
+		"one of two a variable may hold": "f := func() {}\n\tif c {\n\t\tf = func() { p.Store(x) }\n\t}\n\tf()\n\treturn x.n",
 	} {
 		if got := closurePublishDiags(t, body, "is used after it was published"); len(got) != 0 {
 			t.Errorf("%s: this is reported now (%s): move the case to the test above", name, strings.Join(got, "; "))
