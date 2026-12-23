@@ -109,7 +109,7 @@ func cleanup() {
 	j := &Job{}
 	k := &Job{}
 	runtime.SetFinalizer(k, func(*Job) { j.ID = 2 })
-	j.ID = 1 // MISS(SAFE003): the finalizer runs on the finalizer goroutine and writes j, which this goroutine also writes
+	j.ID = 1 // HIT(SAFE003): the finalizer runs on the finalizer goroutine and writes j, which this goroutine also writes
 }
 
 // 13. atomic.Pointer publication.

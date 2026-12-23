@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/tools/go/ssa"
 
+	"github.com/bharathvbcr/gosree/internal/spawners"
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
@@ -1909,11 +1910,19 @@ func (st *question) forwardEffect(caller *ssa.Function, target ssa.Value, slot i
 			shift = 1
 		}
 		if obj, ok := fn.Object().(*types.Func); ok {
-			if sp, spName, ok := spawnerForObj(obj); ok && sp.arg == slot+shift {
-				if transferWhat == "" {
-					transferWhat = "started on a goroutine by " + spName
+			if spName, sp, ok := spawners.LookupFunc(obj); ok {
+				if sp.CallbackArg == slot+shift {
+					if transferWhat == "" {
+						transferWhat = "started on a goroutine by " + spName
+					}
+					continue
 				}
-				continue
+				if slices.Contains(sp.PayloadArgs, slot+shift) {
+					if transferWhat == "" {
+						transferWhat = "passed to a goroutine started by " + spName
+					}
+					continue
+				}
 			}
 		}
 		targetFn := fn
