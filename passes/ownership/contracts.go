@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/tools/go/ssa"
 
+	"github.com/bharathvbcr/gosree/internal/spawners"
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
@@ -1961,7 +1962,7 @@ func (st *question) forwardTargetEffect(caller *ssa.Function, target ssa.Value, 
 					if !ok {
 						continue
 					}
-					if sp, fullName, isSp := spawnerForObj(mObj); isSp && sp.arg-1 == slot {
+					if fullName, sp, isSp := spawners.LookupFunc(mObj); isSp && (sp.CallbackArg-1 == slot || slices.Contains(sp.PayloadArgs, slot+1)) {
 						if transferRank(transferSpawn) > transferRank(kind) {
 							kind = transferSpawn
 							targetName = fullName
@@ -2000,7 +2001,7 @@ func (st *question) forwardTargetEffect(caller *ssa.Function, target ssa.Value, 
 			if isBoundMethodWrapper(fn) {
 				spArg = slot + 1
 			}
-			if sp, fullName, isSp := spawnerForObj(obj); isSp && sp.arg == spArg {
+			if fullName, sp, isSp := spawners.LookupFunc(obj); isSp && (sp.CallbackArg == spArg || slices.Contains(sp.PayloadArgs, spArg)) {
 				if transferRank(transferSpawn) > transferRank(kind) {
 					kind = transferSpawn
 					targetName = fullName

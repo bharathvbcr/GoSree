@@ -33,8 +33,8 @@ func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GobEncode: %v", err)
 		}
-		if raw[0]&(1<<4) == 0 {
-			t.Fatalf("expected v3 flag bit (1<<4) to be set in header byte %#x", raw[0])
+		if raw[0]&(1<<7) == 0 {
+			t.Fatalf("expected v3 flag bit (1<<7) to be set in header byte %#x", raw[0])
 		}
 		var got FuncFact
 		if err := got.GobDecode(raw); err != nil {
@@ -62,7 +62,7 @@ func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GobEncode v2: %v", err)
 		}
-		if rawV2[0]&(1<<4) != 0 {
+		if rawV2[0]&(1<<7) != 0 {
 			t.Fatalf("expected v3 flag bit unset for empty CallForwards, got %#x", rawV2[0])
 		}
 		var decV2 FuncFact
@@ -89,7 +89,7 @@ func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GobEncode v1: %v", err)
 		}
-		if rawV1[0]&((1<<3)|(1<<4)) != 0 {
+		if rawV1[0]&((1<<3)|(1<<7)) != 0 {
 			t.Fatalf("expected v2 and v3 bits unset for v1 payload, got %#x", rawV1[0])
 		}
 		var decV1 FuncFact
@@ -106,7 +106,7 @@ func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
 
 	t.Run("corrupt v3 CallForwards payloads never panic", func(t *testing.T) {
 		// Header with v3 bit set, 5 empty bool slices, 0 links, 0 acquires.
-		base := []byte{1 << 4, 0, 0, 0, 0, 0, 0, 0}
+		base := []byte{1 << 7, 0, 0, 0, 0, 0, 0, 0}
 		corruptCases := map[string][]byte{
 			"empty v3 tail":           base,
 			"huge count":              binary.AppendUvarint(slices.Clone(base), 1<<30),
