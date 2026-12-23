@@ -343,7 +343,7 @@ type handlerBody struct {
 // Each value is looked at once, so the walk ends without a count: a constructor that leads back
 // to a value already visited (one that only ever returns its own result) builds no handler.
 func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
-	if !sp.repeated {
+	if !sp.Repeated {
 		return nil
 	}
 	var out []handlerBody
@@ -448,13 +448,13 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 				}
 			}
 			for _, a := range x.Call.Args {
-				if spawnedFunc(prog, a, sp.handlerMethod) != nil {
+				if spawnedFunc(prog, a, sp.HandlerMethod) != nil {
 					resolve(a)
 					return
 				}
 			}
 		case *ssa.MakeInterface:
-			if fn := spawnedFunc(prog, x, sp.handlerMethod); fn != nil {
+			if fn := spawnedFunc(prog, x, sp.HandlerMethod); fn != nil {
 				if _, isClosure := unwrapToClosure(x); !isClosure {
 					// A handler value: ServeHTTP/Handle/String shares its receiver.
 					if len(fn.Params) > 0 {
