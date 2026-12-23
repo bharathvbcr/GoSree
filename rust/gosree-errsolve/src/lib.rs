@@ -853,6 +853,9 @@ pub fn encode_result(res: &PackageResult) -> Vec<u8> {
 }
 
 /// Solves a `GSE1` binary request frame and returns the `GSR1` binary response frame.
+///
+/// `check_cancel` is polled periodically during solving: returning `true` continues solving,
+/// and returning `false` aborts with [`SolveError::Cancelled`].
 pub fn solve_frame<F>(frame: &[u8], check_cancel: F) -> Result<Vec<u8>, SolveError>
 where
     F: FnMut() -> bool,
@@ -1125,6 +1128,9 @@ impl State {
 
 /// Solves Phase 1 (interprocedural concrete-nil summary fixpoint) +
 /// Phase 2 (intraprocedural product-lattice CFG dataflow fixpoint) across all functions.
+///
+/// `check_cancel` is polled periodically during solving: returning `true` continues solving,
+/// and returning `false` aborts with [`SolveError::Cancelled`].
 pub fn solve_package<F>(funcs: &[FuncIR], check_cancel: &mut F) -> Result<PackageResult, SolveError>
 where
     F: FnMut() -> bool,
