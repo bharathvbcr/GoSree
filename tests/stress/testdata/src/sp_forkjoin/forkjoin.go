@@ -108,8 +108,8 @@ func embeddedGroup() {
 	j.ID = 1 // FP(SAFE003): Go and Wait reach the embedded WaitGroup through two FieldAddr values, so waitCalls (Args[0] != recv) finds no Wait
 }
 
-// FP: an idiomatic select-based join, with an exit on cancellation. The receive in a select is not
-// a recognised acquire.
+// control: an idiomatic select-based join, with an exit on cancellation that still receives from
+// done. Both select arms join done before reaching j.ID = 1.
 func selectJoin(ctx context.Context) {
 	j := &Job{}
 	done := make(chan struct{})
@@ -122,7 +122,7 @@ func selectJoin(ctx context.Context) {
 	case <-ctx.Done():
 		<-done
 	}
-	j.ID = 1 // FP(SAFE003): both select arms receive from done before reaching here; a receive inside a select is never an acquire (syncObj.walk, Select case)
+	j.ID = 1
 }
 
 // control: plain channel join.
@@ -241,4 +241,20 @@ func grandchildPlain() {
 	})
 	wg.Wait()
 	j.ID = 1 // HIT(SAFE003)
+}
+
+// twin of the selectJoin control above: the cancellation arm leaves the select without receiving
+// from done, so the goroutine may still be writing j when the parent writes it.
+func selectJoinTwin(ctx context.Context) {
+	j := &Job{}
+	done := make(chan struct{})
+	go func() {
+		j.ID = 2
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+	j.ID = 1 // HIT(SAFE003): the ctx.Done() arm reaches this write without joining done
 }
