@@ -252,6 +252,10 @@ func isLocalAddrExpr(expr ast.Expr, info *types.Info) bool {
 func resolveCallTarget(fun ast.Expr, info *types.Info) (*types.Func, string) {
 	fun = unparenExpr(fun)
 	switch f := fun.(type) {
+	case *ast.IndexExpr:
+		return resolveCallTarget(f.X, info)
+	case *ast.IndexListExpr:
+		return resolveCallTarget(f.X, info)
 	case *ast.Ident:
 		if fn, ok := info.Uses[f].(*types.Func); ok {
 			return fn, fn.Name()

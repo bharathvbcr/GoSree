@@ -19,6 +19,12 @@ import (
 //   - Unverified or third-party aliases (`p.Kind == CapNone`) produce no
 //     errors and never set `p.Verified = true`.
 func VerifyContracts(fset *token.FileSet, irPkg *IRPackage, info *types.Info) []CompileError {
+	return VerifyContractsWithExports(fset, irPkg, info, nil)
+}
+
+// VerifyContractsWithExports runs Stage 3 contract verification using both
+// intra-package IR and verified capability summaries imported via export data.
+func VerifyContractsWithExports(fset *token.FileSet, irPkg *IRPackage, info *types.Info, imports *ExportIndex) []CompileError {
 	var allErrs []CompileError
 
 	for _, fn := range irPkg.Funcs {
@@ -27,14 +33,14 @@ func VerifyContracts(fset *token.FileSet, irPkg *IRPackage, info *types.Info) []
 			// leave Verified = false (fail-closed).
 			continue
 		}
-		fnErrs := verifyFunc(fset, irPkg, fn, info)
+		fnErrs := verifyFunc(fset, irPkg, fn, info, imports)
 		allErrs = append(allErrs, fnErrs...)
 	}
 
 	return allErrs
 }
 
-func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.Info) []CompileError {
+func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.Info, imports *ExportIndex) []CompileError {
 	// Map local variables derived from a capability parameter back to that param
 	// (e.g. `q := p`, `q := &p.X`, `r = p`) so indirect writes or escapes are caught.
 	derived := make(map[*types.Var]*IRParam)
@@ -219,17 +225,23 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 				if p == nil || !isPointerTyped(arg, info) {
 					continue
 				}
+				var calleeFlags CapFlags
+				if calleeIR != nil && i < len(calleeIR.Params) {
+					calleeFlags = calleeIR.Params[i].Flags
+				} else if summary, ok := imports.LookupFuncParam(calleeObj, i); ok && summary.Verified {
+					calleeFlags = summary.Flags
+				}
 				if p.Flags.Has(FlagReadOnly) {
 					// Passing a read-only pointer to a callee is only sound if the
 					// callee's corresponding parameter is also a recognized read-only capability.
-					if calleeIR == nil || i >= len(calleeIR.Params) || !calleeIR.Params[i].Flags.Has(FlagReadOnly) {
+					if !calleeFlags.Has(FlagReadOnly) {
 						report(arg.Pos(), p, fmt.Sprintf("cannot pass read-only %s parameter to non-read-only callee %s", p.Kind, calleeName))
 					}
 				}
 				if p.Flags.Has(FlagNoEscape) {
 					// Passing a non-escaping pointer to a callee is only sound if
 					// the callee's corresponding parameter is also non-escaping.
-					if calleeIR == nil || i >= len(calleeIR.Params) || !calleeIR.Params[i].Flags.Has(FlagNoEscape) {
+					if !calleeFlags.Has(FlagNoEscape) {
 						report(arg.Pos(), p, fmt.Sprintf("non-escaping %s parameter passed to potentially escaping callee %s", p.Kind, calleeName))
 					}
 				}
