@@ -26,8 +26,14 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"links count past the data": append([]byte{0, 0, 0, 0, 0, 0}, 0x80, 0x80, 0x40),
 		// A million acquires claimed by a payload with none.
 		"acquires count past the data": append(append([]byte{}, factPrefix...), 0x80, 0x80, 0x40),
-		"empty":                        {},
-		"flags only":                   {0},
+		// Flags claim ChanReleases (bit 4), but payload ends right after acquires count 0.
+		"truncated chanReleases": []byte{1 << 4, 0, 0, 0, 0, 0, 0, 0},
+		// Flags claim FutureInit (bit 5) with length 5 but only 2 bytes left.
+		"truncated futureInit": []byte{1 << 5, 0, 0, 0, 0, 0, 0, 0, 5, 'a', 'b'},
+		// Flags claim FutureWait (bit 6) with huge length.
+		"truncated futureWait": append([]byte{1 << 6, 0, 0, 0, 0, 0, 0, 0}, huge...),
+		"empty":                {},
+		"flags only":           {0},
 	}
 	for name, data := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -47,8 +53,11 @@ func FuzzFuncFactDecode(f *testing.F) {
 		{
 			Leaks: []bool{true, false, false, true, false, false, false, false, true}, Iso: []bool{false, true},
 			Spawns: []bool{false, false, true}, FreshResult: []bool{true, false}, Writes: []bool{true, false, true},
-			Links:    []Link{{A: 0, DepthA: 1, B: 2, DepthB: 0}, {A: -1, DepthA: 3, B: 4, DepthB: 5}},
-			Acquires: []acquire{{Param: 0, Free: -1, Steps: ".mu", Mode: lockWrite}, {Param: -1, Free: 2, Mode: lockRead}},
+			Links:        []Link{{A: 0, DepthA: 1, B: 2, DepthB: 0}, {A: -1, DepthA: 3, B: 4, DepthB: 5}},
+			Acquires:     []acquire{{Param: 0, Free: -1, Steps: ".mu", Mode: lockWrite}, {Param: -1, Free: 2, Mode: lockRead}},
+			ChanReleases: []bool{false, true, false},
+			FutureInit:   "errCh",
+			FutureWait:   "ShutdownCh,errCh",
 		},
 	}
 	for _, s := range seeds {
