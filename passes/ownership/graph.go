@@ -1594,12 +1594,12 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 					}
 				}
 			}
-			isCrosses := false
-			crossesName := cc.Method.Name()
+			isMoves := false
+			movesName := cc.Method.Name()
 			for k, s := range sums {
-				if s.crosses(i+1) && !isStdlibFunc(targets[k]) {
-					isCrosses = true
-					crossesName = calleeName(targets[k])
+				if s.moves(i+1) && !isStdlibFunc(targets[k]) {
+					isMoves = true
+					movesName = calleeName(targets[k])
 					break
 				}
 			}
@@ -1618,9 +1618,9 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				}
 				g.transferWithOp(ins, a, token.NoPos, i, what)
 				g.writtenCaptures(ins, a, "captured by a callback started by "+spawnName+", which may write it")
-			case isCrosses:
-				g.transferWithOp(ins, a, token.NoPos, i, "passed to "+crossesName+", which passes it to a goroutine")
-				g.writtenCaptures(ins, a, "captured by a closure passed to "+crossesName+", which may write it")
+			case isMoves:
+				g.transferWithOp(ins, a, token.NoPos, i, "passed to "+movesName+", which passes it to a goroutine")
+				g.writtenCaptures(ins, a, "captured by a closure passed to "+movesName+", which may write it")
 			default:
 				argLeaks := !complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.leaks(i + 1) })
 				if argLeaks {
@@ -1773,7 +1773,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			}
 			g.transferWithOp(ins, a, token.NoPos, i, what)
 			g.writtenCaptures(ins, a, "captured by a callback started by "+name+", which may write it")
-		case skipSpawned == nil && sum.crosses(i) && !isStdlibFunc(fn) && !(i == 0 && cc.Signature().Recv() != nil && slices.Contains(sum.spawnParam, true)):
+		case skipSpawned == nil && sum.moves(i) && !isStdlibFunc(fn) && !(i == 0 && cc.Signature().Recv() != nil && slices.Contains(sum.spawnParam, true)):
 			g.transferWithOp(ins, a, token.NoPos, i, "passed to "+name+", which passes it to a goroutine")
 			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
 		case sum.leaks(i):
@@ -1973,7 +1973,7 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 			g.transferWithOp(ins, a, token.NoPos, i, what)
 			g.writtenCaptures(ins, a, "captured by a callback started by "+name+", which may write it")
 		} else if name, ok := which(func(s *summary) bool {
-			return s.crosses(i) && !(i == 0 && cc.Signature().Recv() != nil && slices.Contains(s.spawnParam, true))
+			return s.moves(i) && !(i == 0 && cc.Signature().Recv() != nil && slices.Contains(s.spawnParam, true))
 		}); ok && !allTargetsStdlib(targets) {
 			g.transferWithOp(ins, a, token.NoPos, i, "passed to "+name+", which passes it to a goroutine")
 			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
@@ -2631,6 +2631,7 @@ func (g *graph) callOfGlobalFact(ins ssa.Instruction, cc *ssa.CallCommon, result
 		isoParam:     gf.Summary.Iso,
 		spawnParam:   gf.Summary.Spawns,
 		crossesParam: gf.Summary.Crosses,
+		movesParam:   gf.Summary.Moves,
 		writeParam:   gf.Summary.Writes,
 		fresh:        gf.Summary.Fresh,
 		freshResult:  gf.Summary.FreshResult,
@@ -2676,7 +2677,7 @@ func (g *graph) callOfGlobalFact(ins ssa.Instruction, cc *ssa.CallCommon, result
 			}
 			g.transferWithOp(ins, a, token.NoPos, i, what)
 			g.writtenCaptures(ins, a, "captured by a callback started by "+name+", which may write it")
-		case sum.crosses(i) && !(gv.Pkg != nil && gv.Pkg.Pkg != nil && isStdlibPkgPath(gv.Pkg.Pkg.Path())):
+		case sum.moves(i) && !(gv.Pkg != nil && gv.Pkg.Pkg != nil && isStdlibPkgPath(gv.Pkg.Pkg.Path())):
 			g.transferWithOp(ins, a, token.NoPos, i, "passed to "+name+", which passes it to a goroutine")
 			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
 		case sum.leaks(i):

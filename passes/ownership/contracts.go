@@ -1948,7 +1948,7 @@ func (st *question) forwardEffect(caller *ssa.Function, target ssa.Value, slot i
 			if transferWhat == "" {
 				transferWhat = "started on a goroutine by " + name
 			}
-		case s.crosses(slot) && !isStdlibFunc(fn):
+		case s.moves(slot) && !isStdlibFunc(fn):
 			if transferWhat == "" {
 				transferWhat = "passed to " + name + ", which passes it to a goroutine"
 			}
