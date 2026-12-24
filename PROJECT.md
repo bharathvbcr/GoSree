@@ -35,12 +35,12 @@ flowchart TD
         B1 --> B2 --> B3 & B4 & B5
     end
 
-    subgraph Ownership ["3. Reference Capabilities & Concurrency (passes/ownership/)"]
+    subgraph Ownership ["3. Reference Capabilities & Concurrency (passes/ownership/, safeownership)"]
         O1["\\iso (unique owned): affine move on channel send / go spawn (SAFE003)"]
         O2["Fork-join synchronization recovery (sync.WaitGroup, channel join)"]
         O3["\\imm (deeply immutable): transitive verification & lock-free sharing (SAFE005)"]
         O4["\\mub / \\rob: thread-confinement & escape ban (CAP003)"]
-        O5["Mutex lockset must-analysis (SAFE009) & handler writes (SAFE008)"]
+        O5["Mutex lockset must-analysis (SAFE009), handler writes (SAFE008) & atomic discipline (SAFE010)"]
         O1 --> O2
         O3 --> O4 --> O5
     end
@@ -61,12 +61,29 @@ flowchart TD
         E1 --> E2 --> E3 & E4
     end
 
+    subgraph SyncProto ["6. Sync Primitive Protocols (passes/syncproto/, syncproto)"]
+        S1["SYNC001 concurrent channel send/close, SYNC002 non-copyable sync/atomic overwrite or copy"]
+        S2["SYNC003 WaitGroup.Add racing with Wait without a synchronization barrier"]
+        S1 --> S2
+    end
+
+    subgraph Stale ["7. Stale Escape-Hatch Check (internal/annot/stale/, safestale)"]
+        ST1["Runs after all six muting passes; reports unused //gosree:unsafe hatches (SAFE007)"]
+    end
+
     D3 --> B1
     D3 --> O1
     D3 --> E1
+    D3 --> S1
+    B5 --> ST1
+    O5 --> ST1
+    E4 --> ST1
+    S2 --> ST1
     B5 --> T3
     O5 --> T3
     E4 --> T3
+    S2 --> T3
+    ST1 --> T3
 ```
 
 ---
@@ -154,7 +171,7 @@ A milestone is complete when its check command exits 0. The stress suite takes m
 ├── passes/
 │   ├── unsafeban/          # SAFE001 ban on unsafe operations
 │   ├── borrow/             # Second-class borrow checker pass (BORROW001-004)
-│   ├── ownership/          # Reference capabilities & concurrency pass (SAFE002-009, CAP003)
+│   ├── ownership/          # Reference capabilities & concurrency pass (SAFE002-010, CAP003)
 │   ├── errcheck/           # Error-discipline pass safeerr (ERR001-005)
 │   └── syncproto/          # Sync primitive protocol pass (SYNC001-003)
 ├── rust/                   # Cargo workspace: gosree-errsolve (solver), gusset-engine (libgusset.a for Gusset)
