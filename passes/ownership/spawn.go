@@ -7,6 +7,8 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/spawners"
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // A spawn site is where a function value starts running on another goroutine: a go statement, a
@@ -15,24 +17,23 @@ import (
 // goroutine boundary everywhere a go statement is.
 type spawnSite struct {
 	ins ssa.Instruction // *ssa.Go, *ssa.Call, or *ssa.Store (struct-field sink)
-	fn  ssa.Value       // the function (or, for an interface/handler, the value) that runs on the other goroutine
+	// fn is the function (or, for a handler, the value) that runs on the other goroutine. For boxed
+	// spawners such as runtime.SetFinalizer, fn is unwrapped past *ssa.MakeInterface/*ssa.ChangeType.
+	fn ssa.Value
+	// rawFn is the un-unwrapped callback argument at arg (same as fn for non-boxed spawners and go).
+	rawFn ssa.Value
 	// arg is the index of fn in the call's arguments, or -1 for a go statement, field sink, or
 	// field-activating call.
 	arg int
-	// args are the arguments the parent itself passes to fn (go statements only).
+	// args are the arguments the parent itself passes to fn (go statements and multi-arg spawners).
 	args []ssa.Value
+	// argIndices are the SSA argument indices in the call corresponding to args (empty for go).
+	argIndices []int
 	// via names the spawning function or struct field, or is "" for a go statement.
 	via string
-	// repeated: the callback may run many times, concurrently with itself (an HTTP handler,
-	// sync.Pool.New, slog.Handler.Handle, etc.). It never owns captures and never hands anything back.
-	repeated bool
-	// ifaceMethod is the concurrent interface entry point method name (e.g. "ServeHTTP", "Handle",
-	// "String"), or "" when fn is a plain function value.
-	ifaceMethod string
+	spawners.Spec
 	// join is the fork-join policy for this spawn site.
 	join joinPolicy
-	// waitMethod is the receiver method FullName that joins callbacks started on the same receiver.
-	waitMethod string
 	// stopMethod is the handle method FullName that stops the callback before it starts, or "".
 	stopMethod string
 	// invalidators are handle method FullNames (e.g. "(*time.Timer).Reset") that invalidate one-shot
@@ -46,10 +47,10 @@ type spawnSite struct {
 	handlerOnly bool
 }
 
-// spawnSiteFromContract builds a spawnSite for ins/cc using the declarative callSpawnContract c at
-// argument index argIdx (which may differ from c.arg for interface invokes where the receiver is
-// not in cc.Args).
-func spawnSiteFromContract(ins ssa.Instruction, cc *ssa.CallCommon, name string, c callSpawnContract, argIdx int) (spawnSite, bool) {
+// spawnSiteFromContract builds a spawnSite for ins/cc using the declarative callSpawnContract c with
+// argument offset argOffset (0 for static/dynamic calls, 1 for interface invokes where the receiver
+// is not in cc.Args).
+func spawnSiteFromContract(ins ssa.Instruction, cc *ssa.CallCommon, name string, c callSpawnContract, argOffset int) (spawnSite, bool) {
 	if c.activatesFields != "" {
 		if len(cc.Args) == 0 {
 			return spawnSite{}, false
@@ -58,18 +59,26 @@ func spawnSiteFromContract(ins ssa.Instruction, cc *ssa.CallCommon, name string,
 			ins:             ins,
 			arg:             -1,
 			via:             name,
+			Spec:            spawners.Spec{Wait: c.waitMethod},
 			join:            c.join,
-			waitMethod:      c.waitMethod,
 			activatesFields: c.activatesFields,
 		}, true
 	}
+	argIdx := c.arg - argOffset
 	if argIdx < 0 || argIdx >= len(cc.Args) {
 		return spawnSite{}, false
 	}
-	fnVal := cc.Args[argIdx]
+	rawCB := cc.Args[argIdx]
+	if c.skipNil && spawners.IsNil(rawCB) {
+		return spawnSite{}, false
+	}
+	cb := rawCB
+	if c.boxed {
+		cb = spawners.UnwrapBoxed(rawCB)
+	}
 	repeated := c.mult == multRepeated
 	if c.mult == multConditional {
-		if !callbackCallsMethod(fnVal, c.triggerMethod) {
+		if !callbackCallsMethod(cb, c.triggerMethod) {
 			return spawnSite{}, false
 		}
 		repeated = true
@@ -79,15 +88,33 @@ func spawnSiteFromContract(ins ssa.Instruction, cc *ssa.CallCommon, name string,
 			repeated = true
 		}
 	}
+	var payloads []ssa.Value
+	var payloadIndices []int
+	for _, p := range c.payloadArgs {
+		pIdx := p - argOffset
+		if pIdx >= 0 && pIdx < len(cc.Args) {
+			payloads = append(payloads, cc.Args[pIdx])
+			payloadIndices = append(payloadIndices, pIdx)
+		}
+	}
 	return spawnSite{
-		ins:          ins,
-		fn:           fnVal,
-		arg:          argIdx,
-		via:          name,
-		repeated:     repeated,
-		ifaceMethod:  ifaceMethodFor(c.ifaceEntry),
+		ins:        ins,
+		fn:         cb,
+		rawFn:      rawCB,
+		arg:        argIdx,
+		args:       payloads,
+		argIndices: payloadIndices,
+		via:        name,
+		Spec: spawners.Spec{
+			CallbackArg:   argIdx,
+			PayloadArgs:   c.payloadArgs,
+			Repeated:      repeated,
+			HandlerMethod: ifaceMethodFor(c.ifaceEntry),
+			Boxed:         c.boxed,
+			SkipNil:       c.skipNil,
+			Wait:          c.waitMethod,
+		},
 		join:         c.join,
-		waitMethod:   c.waitMethod,
 		stopMethod:   c.stopMethod,
 		invalidators: c.invalidators,
 		handlerOnly:  c.handlerOnly,
@@ -98,7 +125,7 @@ func spawnSiteFromContract(ins ssa.Instruction, cc *ssa.CallCommon, name string,
 func spawnOf(ins ssa.Instruction) (spawnSite, bool) {
 	switch ins := ins.(type) {
 	case *ssa.Go:
-		return spawnSite{ins: ins, fn: ins.Call.Value, arg: -1, args: ins.Call.Args}, true
+		return spawnSite{ins: ins, fn: ins.Call.Value, rawFn: ins.Call.Value, arg: -1, args: ins.Call.Args}, true
 	case *ssa.Call:
 		cc := ins.Common()
 		if cc.IsInvoke() {
@@ -119,9 +146,28 @@ func spawnOf(ins ssa.Instruction) (spawnSite, bool) {
 		if !ok {
 			return spawnSite{}, false
 		}
-		return spawnSiteFromContract(ins, cc, name, c, c.arg)
+		return spawnSiteFromContract(ins, cc, name, c, 0)
 	}
 	return spawnSite{}, false
+}
+
+// isSpawnedArg reports whether SSA argument index idx is transferred by this spawn site (either the
+// callback argument or one of its payload arguments).
+func (sp spawnSite) isSpawnedArg(idx int) bool {
+	if idx == sp.arg {
+		return true
+	}
+	for _, p := range sp.argIndices {
+		if p == idx {
+			return true
+		}
+	}
+	return false
+}
+
+// isCallbackValue reports whether v is this spawn site's callback value (either raw or unwrapped).
+func (sp spawnSite) isCallbackValue(v ssa.Value) bool {
+	return v == sp.fn || (sp.rawFn != nil && v == sp.rawFn)
 }
 
 // spawnOf returns the spawn site ins is in fn, including interface invokes and dynamic function
@@ -139,7 +185,7 @@ func (st *state) spawnOf(fn *ssa.Function, ins ssa.Instruction) (spawnSite, bool
 		_, spHits, _, _ := st.interfaceCallTargets(fn, cc)
 		if len(spHits) > 0 {
 			h := spHits[0]
-			if sp, ok := spawnSiteFromContract(callIns, cc, h.name, h.contract, h.contract.arg-1); ok {
+			if sp, ok := spawnSiteFromContract(callIns, cc, h.name, h.contract, 1); ok {
 				return sp, true
 			}
 		}
@@ -150,7 +196,7 @@ func (st *state) spawnOf(fn *ssa.Function, ins ssa.Instruction) (spawnSite, bool
 			for _, t := range targets {
 				if obj, ok := t.fn.Object().(*types.Func); ok {
 					if c, name, ok := callSpawnContractForObj(obj); ok {
-						if sp, ok := spawnSiteFromContract(callIns, cc, name, c, c.arg); ok {
+						if sp, ok := spawnSiteFromContract(callIns, cc, name, c, 0); ok {
 							return sp, true
 						}
 					}
@@ -160,7 +206,7 @@ func (st *state) spawnOf(fn *ssa.Function, ins ssa.Instruction) (spawnSite, bool
 		if gf, _ := st.globalFuncFact(cc.Value); gf != nil {
 			for _, name := range gf.SpawnerNames {
 				if c, ok := callSpawnContracts[name]; ok {
-					if sp, ok := spawnSiteFromContract(callIns, cc, name, c, c.arg); ok {
+					if sp, ok := spawnSiteFromContract(callIns, cc, name, c, 0); ok {
 						return sp, true
 					}
 				}
@@ -408,7 +454,7 @@ func timerCanRestart(call *ssa.Call) bool {
 
 // receiver returns the value a method spawner was called on.
 func (sp spawnSite) receiver() ssa.Value {
-	if c, ok := sp.ins.(*ssa.Call); ok && (sp.waitMethod != "" || sp.activatesFields != "") && len(c.Call.Args) > 0 {
+	if c, ok := sp.ins.(*ssa.Call); ok && (sp.Wait != "" || sp.activatesFields != "") && len(c.Call.Args) > 0 {
 		return c.Call.Args[0]
 	}
 	return nil
@@ -416,22 +462,27 @@ func (sp spawnSite) receiver() ssa.Value {
 
 // what describes the move of v at this spawn site, for diagnostics.
 func (sp spawnSite) what(v ssa.Value) string {
-	_, closure := v.(*ssa.MakeClosure)
+	_, closure := spawners.UnwrapBoxed(v).(*ssa.MakeClosure)
 	switch {
 	case sp.via == "":
 		return "" // go statements keep their own wording (graph.goStmt)
 	case sp.activatesFields != "":
 		return "handed to a goroutine started by " + sp.via
-	case sp.ifaceMethod != "":
+	case sp.HandlerMethod != "":
 		return "registered as a handler with " + sp.via
-	case sp.repeated && closure:
+	case sp.Repeated && closure:
 		return "captured by a handler registered with " + sp.via
-	case sp.repeated:
+	case sp.Repeated:
 		return "registered as a handler with " + sp.via
 	case closure:
 		return "captured by a goroutine started by " + sp.via
 	}
 	return "started on a goroutine by " + sp.via
+}
+
+// whatArg describes the move of a payload argument at this spawn site, for diagnostics.
+func (sp spawnSite) whatArg() string {
+	return "passed to a goroutine started by " + sp.via
 }
 
 // closure returns the function literal this site starts and its closure value, when the closure is
@@ -447,21 +498,55 @@ func (sp spawnSite) closure() (*ssa.Function, *ssa.MakeClosure) {
 // soleSpawn returns the spawn site that starts mc when that is mc's only use. With once set it also
 // requires the site to be outside any loop, so each run of the parent starts exactly one instance.
 func soleSpawn(mc *ssa.MakeClosure, once bool) ssa.Instruction {
+	return soleSpawnWithState(nil, mc, once)
+}
+
+func soleSpawnWithState(st *state, mc *ssa.MakeClosure, once bool) ssa.Instruction {
 	var start ssa.Instruction
 	for _, r := range *mc.Referrers() {
 		if _, dbg := r.(*ssa.DebugRef); dbg {
 			continue
 		}
-		sp, ok := spawnOf(r)
+		sp, ok := spawnOfWithState(st, r, mc)
 		if !ok || start != nil || sp.fn != mc || usedAsArg(r, mc, sp.arg) {
 			return nil
 		}
 		start = r
 	}
-	if start == nil || (once && reachableAfter(start)(start)) {
+	if start == nil || (once && ssautil.ReachableAfter(start)(start)) {
 		return nil
 	}
 	return start
+}
+
+// spawnOfWithState extends spawnOf to also recognise static calls to functions whose summary marks
+// the callback parameter as spawned (FuncFact.Spawns), such as (*raftState).goFunc.
+func spawnOfWithState(st *state, ins ssa.Instruction, target ssa.Value) (spawnSite, bool) {
+	if sp, ok := spawnOf(ins); ok {
+		return sp, true
+	}
+	if st == nil {
+		return spawnSite{}, false
+	}
+	c, ok := ins.(*ssa.Call)
+	if !ok {
+		return spawnSite{}, false
+	}
+	cc := c.Common()
+	if cc.IsInvoke() {
+		return spawnSite{}, false
+	}
+	callee := cc.StaticCallee()
+	if callee == nil {
+		return spawnSite{}, false
+	}
+	sum := st.summary(callee)
+	for i, a := range cc.Args {
+		if (target == nil || a == target) && sum.spawns(i) {
+			return spawnSite{ins: ins, fn: a, arg: i, via: calleeName(callee)}, true
+		}
+	}
+	return spawnSite{}, false
 }
 
 // usedAsArg reports whether v is passed to ins in any argument position other than skip.

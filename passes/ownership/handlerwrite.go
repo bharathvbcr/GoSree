@@ -350,10 +350,10 @@ type handlerBody struct {
 // a result that is not a function (nil, an error) adds nothing. Container-backed handlers (map
 // iterations/lookups, slice literals, local cells, phis) are resolved within rootWalkBudget.
 func handlerRoots(prog *ssa.Program, sp spawnSite) ([]handlerBody, bool) {
-	if !sp.repeated {
+	if !sp.Repeated {
 		return nil, false
 	}
-	ifaceMethod := sp.ifaceMethod
+	ifaceMethod := sp.HandlerMethod
 	var out []handlerBody
 	index := map[*ssa.Function]int{}
 	add := func(fn *ssa.Function, roots map[ssa.Value]string) {

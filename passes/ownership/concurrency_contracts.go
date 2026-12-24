@@ -46,8 +46,16 @@ type callSpawnContract struct {
 	// arg indexes the call's SSA arguments (a static method's receiver is 0), or -1 when the call
 	// activates struct-field sinks on its receiver instead of taking a callback argument.
 	arg int
+	// payloadArgs indexes additional SSA arguments handed to the callback on the other goroutine.
+	payloadArgs []int
 	// mult is the callback's concurrency multiplicity.
 	mult multiplicity
+	// boxed says the callback argument has an interface type (such as any in runtime.SetFinalizer)
+	// and should be unwrapped through *ssa.MakeInterface / *ssa.ChangeType.
+	boxed bool
+	// skipNil says a nil callback argument (such as runtime.SetFinalizer(obj, nil)) clears rather
+	// than spawns a callback and is therefore not a spawn site.
+	skipNil bool
 	// ifaceEntry names the interface entry point (key in ifaceEntryContracts) when arg is an
 	// interface value rather than a plain function.
 	ifaceEntry string
@@ -156,8 +164,15 @@ var callSpawnContracts = map[string]callSpawnContract{
 		ifaceEntry: "net/http.Handler",
 	},
 	"runtime.AddCleanup": {
-		arg:  1,
-		mult: multOneShot,
+		arg:         1,
+		payloadArgs: []int{2},
+		mult:        multOneShot,
+	},
+	"runtime.SetFinalizer": {
+		arg:     1,
+		mult:    multOneShot,
+		boxed:   true,
+		skipNil: true,
 	},
 	"(*testing.B).RunParallel": {
 		arg:  1,

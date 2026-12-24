@@ -16,6 +16,7 @@ import (
 	"golang.org/x/tools/go/ssa/ssautil"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/spawners"
 )
 
 // The tests in this file lower the two bounds of the handler write check and the shared-load check,
@@ -249,7 +250,7 @@ func reg() func() { return f1() }
 	if callVal == nil {
 		t.Fatal("reg does not call f1")
 	}
-	sp := spawnSite{fn: callVal, repeated: true, via: "test"}
+	sp := spawnSite{fn: callVal, via: "test", Spec: spawners.Spec{Repeated: true}}
 	bodies, cut := handlerRoots(pkg.Prog, sp)
 	if cut || len(bodies) != 1 {
 		t.Fatalf("with default rootWalkBudget: got %d bodies, cut=%v; want 1, false", len(bodies), cut)

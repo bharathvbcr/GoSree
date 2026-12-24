@@ -21,6 +21,7 @@ func callTableNames() []string {
 	for name := range lockOps {
 		out = append(out, name)
 	}
+	out = append(out, kinds.SyncIterators()...)
 	out = append(out, capContractNames()...)
 	sort.Strings(out)
 	return out
@@ -53,8 +54,9 @@ const atomicPkg = "sync/atomic"
 const overrideBudget = 100
 
 // assumptions counts the entries that assert something about a type or function instead of
-// checking it: type overrides, function overrides and concurrency contracts. lockOps are not
-// counted: they define what SAFE009 understands as locking, rather than vouch that a callee is safe.
+// checking it: type overrides, function overrides, concurrency contracts, and synchronous stdlib
+// iterators. lockOps are not counted: they define what SAFE009 understands as locking, rather than
+// vouch that a callee is safe.
 func assumptions() int {
-	return len(kinds.Overrides()) + len(kinds.FuncOverrides()) + concurrencyContractAssumptions()
+	return len(kinds.Overrides()) + len(kinds.FuncOverrides()) + concurrencyContractAssumptions() + len(kinds.SyncIterators())
 }
