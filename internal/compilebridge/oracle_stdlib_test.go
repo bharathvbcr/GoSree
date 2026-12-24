@@ -99,7 +99,7 @@ func verifyOraclePackage(p *packages.Package) (oraclePkgSummary, []byte, error) 
 			param.Flags = FlagNoEscape
 			param.Source = SourceDirective
 			param.Verified = false
-			errs := verifyFunc(p.Fset, irPkg, fn, p.TypesInfo, nil)
+			errs := verifyFunc(p.Fset, irPkg, fn, p.TypesInfo, nil, nil)
 			if len(errs) == 0 && param.Verified {
 				verifiedNoEscape[param] = true
 			}
@@ -110,7 +110,7 @@ func verifyOraclePackage(p *packages.Package) (oraclePkgSummary, []byte, error) 
 			param.Flags = FlagReadOnly
 			param.Source = SourceDirective
 			param.Verified = false
-			errs = verifyFunc(p.Fset, irPkg, fn, p.TypesInfo, nil)
+			errs = verifyFunc(p.Fset, irPkg, fn, p.TypesInfo, nil, nil)
 			if len(errs) == 0 && param.Verified {
 				verifiedReadOnly[param] = true
 			}
@@ -146,7 +146,7 @@ func verifyOraclePackage(p *packages.Package) (oraclePkgSummary, []byte, error) 
 	proveStats := RunProvePass(irPkg)
 	raceStats := RunRacePass(irPkg)
 
-	exportBytes, err := EncodeExportData(irPkg, p.PkgPath)
+	exportBytes, err := EncodeDirectiveExportData(irPkg, p.PkgPath)
 	if err != nil {
 		return sum, nil, err
 	}
@@ -173,9 +173,9 @@ func TestOracleStdlibEightPackagesVerification(t *testing.T) {
 		}
 
 		// Round-trip decode export data and verify integrity.
-		tbl, err := DecodeExportData(exportBytes)
+		tbl, err := DecodeDirectiveExportData(exportBytes)
 		if err != nil {
-			t.Fatalf("%s: DecodeExportData failed: %v", p.PkgPath, err)
+			t.Fatalf("%s: DecodeDirectiveExportData failed: %v", p.PkgPath, err)
 		}
 		if len(tbl.BySymbol) == 0 {
 			t.Errorf("%s: expected at least one verified exported function summary", p.PkgPath)

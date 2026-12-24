@@ -8,29 +8,30 @@ Generic type aliases in [`cap/cap.go`](../cap/cap.go) (`cap.Ref[T] = *T`, `cap.M
 
 Because standard `cmd/compile` erases `*types.Alias` metadata when lowering from `go/types` (`types2`) into `cmd/compile/internal/noder` and restricts `//go:noescape` to bodyless assembly stubs, downstream `escape`, `ssa`, and `-race` passes lose the verified contracts written on pure-Go functions.
 
-`internal/compilebridge` implements an end-to-end prototype of the 5-stage compiler bridge:
+`internal/compilebridge` implements an end-to-end prototype of the compiler bridge (see the formal Go proposals in [`docs/PROPOSAL_VERIFIED_DIRECTIVES.md`](PROPOSAL_VERIFIED_DIRECTIVES.md) and [`docs/PROPOSAL_CAP_EXPORT_BRIDGE.md`](PROPOSAL_CAP_EXPORT_BRIDGE.md)):
 
 ```
-go/types (*types.Alias preserved for cap.* and internal/abi.*)
+go/types (*types.Alias preserved for cap.* and internal/abi.*, gated by GOEXPERIMENT=capbridge)
   -> noder (IRParam capability & //go:noescape / //go:readonly flags, Verified=false)
-    -> verify (fail-closed pure-Go body check; preserves legacy assembly //go:noescape stubs)
-      -> escape    (FlagNoEscape -> intra- & cross-package stack retention)
-      -> ssa/cse   (FlagReadOnly -> redundant load elimination & loop hoisting)
-      -> ssa/prove (FlagReadOnly -> redundant bounds-check & nil-check elimination)
-      -> -race     (FlagReadOnly -> write-check & redundant read-check elision)
-        -> export  (compact GSVD binary export data, 2 bits/param, for downstream packages)
+    -> verify (fail-closed pure-Go body check, incl. imported summaries; preserves legacy assembly //go:noescape stubs)
+      -> export data (versioned binary serialization of Verified summaries only: GCAP & compact 2-bit/param GSVD)
+        -> escape    (FlagNoEscape -> intra- & cross-package stack retention)
+        -> ssa/cse   (FlagReadOnly -> redundant load elimination & loop hoisting)
+        -> ssa/prove (FlagReadOnly -> redundant bounds-check & nil-check elimination)
+        -> -race     (FlagReadOnly -> write-check & redundant read-check elision)
 ```
 
 ## Stages and Upstream `cmd/compile` Mapping
 
 | Prototype File | Stage | Upstream `cmd/compile` Touchpoint | Responsibility |
 |---|---|---|---|
-| `internal/compilebridge/types_alias.go` | `go/types` | `cmd/compile/internal/types2` | Preserve `*types.Alias` origin (`Pkg().Path()`, `Name()`) for recognized packages (`cap`, `internal/abi`) while maintaining `types.Identical(alias, *T) == true`. |
+| `internal/compilebridge/types_alias.go` | `go/types` | `cmd/compile/internal/types2` | Preserve `*types.Alias` origin (`Pkg().Path()`, `Name()`) for recognized packages (`cap`, `internal/abi`, gated by `GOEXPERIMENT=capbridge`) while maintaining `types.Identical(alias, *T) == true`. |
 | `internal/compilebridge/directives.go` | `directives` | `cmd/compile/internal/noder` pragmas | Parse and validate `//go:noescape` and `//go:readonly [params...]` on pure-Go functions; preserve legacy `//go:noescape` on bodyless assembly stubs and reject `//go:readonly` on stubs. |
 | `internal/compilebridge/noder.go` | `noder` | `cmd/compile/internal/noder` + `ir.Name` | Propagate `CapFlags` (`FlagReadOnly`, `FlagNoEscape`, `FlagExclusive`, `FlagDeepImm`) onto IR parameter & receiver nodes with `Verified: false` initially; record loads, prove checks, race ops, and call sites. |
-| `internal/compilebridge/verify.go` | `verify` | `cmd/compile/internal/escape` (pre-opt) | Enforce pure-Go function-body contracts (pointers, slices, maps, builtins, multi-hop derived aliases, cross-package verified exports, fail-closed opaque interface/dynamic call rejection). Any violation emits a compile-time error and keeps `Verified = false`. |
+| `internal/compilebridge/verify.go` | `verify` | `cmd/compile/internal/escape` (pre-opt) | Enforce pure-Go function-body contracts (pointers, slices, maps, builtins, multi-hop derived aliases, cross-package verified exports, fail-closed bodyless/opaque interface/dynamic call handling). Any violation emits a compile-time error and keeps `Verified = false`. |
+| `internal/compilebridge/exportdata.go` | `export data` | `internal/pkgbits` + `noder/writer.go` & `reader.go` | Deterministically serialize **only** `Verified` capability summaries (`GCAP`) for cross-package callers without source erasure; fail closed on unknown versions, invalid flags, or malformed payloads. |
+| `internal/compilebridge/export.go` | `export` | `internal/pkgbits` (unified IR) | Serialize verified directive parameter bits (2 bits/param) into compact binary `GSVD` export data for zero-syntax-change cross-package consumption. |
 | `internal/compilebridge/escape_ssa.go` | `escape`, `ssa`, `prove`, `-race` | `cmd/compile/internal/{escape,ssa,walk}` | Consume verified bits in `escape` (intra- & cross-package stack retention), `ssa/cse` (redundant load elimination & hoisting), `ssa/prove` (bounds/nil check elimination), and `-race` (write/read check elision). |
-| `internal/compilebridge/export.go` | `export` | `internal/pkgbits` (unified IR) | Serialize verified parameter bits (2 bits/param) into compact binary `GSVD` export data for zero-syntax-change cross-package consumption. |
 
 ## Soundness Guardrails
 

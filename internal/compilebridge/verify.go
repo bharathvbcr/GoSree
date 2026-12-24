@@ -24,9 +24,13 @@ func VerifyContracts(fset *token.FileSet, irPkg *IRPackage, info *types.Info) []
 	return VerifyContractsWithExports(fset, irPkg, info, nil)
 }
 
-// VerifyContractsWithExports runs contract verification while consulting
-// deserialized cross-package verified export summaries for imported callees.
-func VerifyContractsWithExports(fset *token.FileSet, irPkg *IRPackage, info *types.Info, imports *ExportTable) []CompileError {
+// VerifyContractsWithExports runs Stage 3 contract verification using both
+// intra-package IR and verified capability summaries imported via export data.
+func VerifyContractsWithExports(fset *token.FileSet, irPkg *IRPackage, info *types.Info, imports *ExportIndex) []CompileError {
+	return verifyContractsWithAllExports(fset, irPkg, info, imports, nil)
+}
+
+func verifyContractsWithAllExports(fset *token.FileSet, irPkg *IRPackage, info *types.Info, imports *ExportIndex, dirExports *ExportTable) []CompileError {
 	var allErrs []CompileError
 
 	for _, fn := range irPkg.Funcs {
@@ -40,7 +44,7 @@ func VerifyContractsWithExports(fset *token.FileSet, irPkg *IRPackage, info *typ
 			// are preserved without emitting verification errors.
 			continue
 		}
-		fnErrs := verifyFunc(fset, irPkg, fn, info, imports)
+		fnErrs := verifyFunc(fset, irPkg, fn, info, imports, dirExports)
 		allErrs = append(allErrs, fnErrs...)
 	}
 
@@ -63,7 +67,7 @@ func paramContractLabel(p *IRParam, flag CapFlags) (capKind CapKind, directive s
 	return CapNone, "//go:noescape", "//go:noescape"
 }
 
-func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.Info, imports *ExportTable) []CompileError {
+func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.Info, imports *ExportIndex, dirExports *ExportTable) []CompileError {
 	// Map local variables derived from an annotated parameter back to that param
 	// (e.g. `q := p`, `q := &p.X`, `sub := s[1:]`, `r = q`) so indirect writes
 	// or escapes are caught across arbitrary local alias chains.
@@ -105,7 +109,7 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 		if expr == nil {
 			return nil
 		}
-		expr = unparenExpr(expr)
+		expr = ast.Unparen(expr)
 		switch e := expr.(type) {
 		case *ast.Ident:
 			if v, ok := info.Uses[e].(*types.Var); ok && v != nil {
@@ -132,13 +136,13 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 				if tv, ok := info.Types[e.Fun]; ok && tv.IsType() {
 					return rootParam(e.Args[0])
 				}
-				if sel, ok := unparenExpr(e.Fun).(*ast.SelectorExpr); ok {
+				if sel, ok := ast.Unparen(e.Fun).(*ast.SelectorExpr); ok {
 					if obj, ok := info.Uses[sel.Sel]; ok && obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == DefaultCapPkgPath {
 						return rootParam(e.Args[0])
 					}
 				}
 			}
-			if id, ok := unparenExpr(e.Fun).(*ast.Ident); ok {
+			if id, ok := ast.Unparen(e.Fun).(*ast.Ident); ok {
 				if b, ok := info.Uses[id].(*types.Builtin); ok && b.Name() == "append" && len(e.Args) >= 1 {
 					return rootParam(e.Args[0])
 				}
@@ -156,7 +160,7 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 			case *ast.AssignStmt:
 				for i := 0; i < len(stmt.Lhs) && i < len(stmt.Rhs); i++ {
 					if p := rootParam(stmt.Rhs[i]); p != nil {
-						if id, ok := unparenExpr(stmt.Lhs[i]).(*ast.Ident); ok {
+						if id, ok := ast.Unparen(stmt.Lhs[i]).(*ast.Ident); ok {
 							if v, ok := info.Defs[id].(*types.Var); ok && v != nil {
 								if derived[v] == nil {
 									derived[v] = p
@@ -184,7 +188,7 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 				}
 			case *ast.RangeStmt:
 				if p := rootParam(stmt.X); p != nil && stmt.Value != nil {
-					if id, ok := unparenExpr(stmt.Value).(*ast.Ident); ok {
+					if id, ok := ast.Unparen(stmt.Value).(*ast.Ident); ok {
 						if v, ok := info.Defs[id].(*types.Var); ok && v != nil && isPointerBearingType(v.Type()) {
 							if derived[v] == nil {
 								derived[v] = p
@@ -233,10 +237,10 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 				}
 				// 2. Check storing a non-escaping parameter into a package global
 				// or through a pointer/field/index/map.
-				if id, ok := unparenExpr(lhs).(*ast.Ident); ok {
+				if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
 					if v, ok := info.Uses[id].(*types.Var); ok && isPackageGlobal(v) {
 						for _, rhs := range node.Rhs {
-							if lit, ok := unparenExpr(rhs).(*ast.FuncLit); ok {
+							if lit, ok := ast.Unparen(rhs).(*ast.FuncLit); ok {
 								checkClosureCapture(lit, fmt.Sprintf("escapes via closure stored in global %s", v.Name()))
 							}
 							if p := rootParam(rhs); p != nil && p.Flags.Has(FlagNoEscape) && isPointerBearingExpr(rhs, info) {
@@ -247,7 +251,7 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 					}
 				} else if isIndirectWrite(lhs) {
 					for _, rhs := range node.Rhs {
-						if lit, ok := unparenExpr(rhs).(*ast.FuncLit); ok {
+						if lit, ok := ast.Unparen(rhs).(*ast.FuncLit); ok {
 							checkClosureCapture(lit, "escapes via closure stored in heap/memory")
 						}
 						if p := rootParam(rhs); p != nil && p.Flags.Has(FlagNoEscape) {
@@ -270,7 +274,7 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 
 		case *ast.ReturnStmt:
 			for _, res := range node.Results {
-				if lit, ok := unparenExpr(res).(*ast.FuncLit); ok {
+				if lit, ok := ast.Unparen(res).(*ast.FuncLit); ok {
 					checkClosureCapture(lit, "cannot escape via returned closure")
 				}
 				if p := rootParam(res); p != nil && p.Flags.Has(FlagNoEscape) && isPointerBearingExpr(res, info) {
@@ -280,7 +284,7 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 			}
 
 		case *ast.SendStmt:
-			if lit, ok := unparenExpr(node.Value).(*ast.FuncLit); ok {
+			if lit, ok := ast.Unparen(node.Value).(*ast.FuncLit); ok {
 				checkClosureCapture(lit, "cannot escape via closure sent on channel")
 			}
 			if p := rootParam(node.Value); p != nil && p.Flags.Has(FlagNoEscape) && isPointerBearingExpr(node.Value, info) {
@@ -296,7 +300,7 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 					report(arg.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter cannot cross goroutine boundary", lbl))
 				}
 			}
-			if lit, ok := unparenExpr(node.Call.Fun).(*ast.FuncLit); ok {
+			if lit, ok := ast.Unparen(node.Call.Fun).(*ast.FuncLit); ok {
 				checkClosureCapture(lit, "cannot be captured by goroutine closure")
 			}
 
@@ -306,7 +310,7 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 				break
 			}
 			// Skip identity cap helpers (`cap.Borrow(p)`, etc.).
-			if sel, ok := unparenExpr(node.Fun).(*ast.SelectorExpr); ok {
+			if sel, ok := ast.Unparen(node.Fun).(*ast.SelectorExpr); ok {
 				if obj, ok := info.Uses[sel.Sel]; ok && obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == DefaultCapPkgPath {
 					break
 				}
@@ -316,7 +320,7 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 			//   - copy(dst, src): mutates dst; does not mutate or escape src.
 			//   - clear(x), delete(m, k): mutates x/m; does not escape.
 			//   - append(s, elems...): may mutate s's backing array; elems may escape into s.
-			if id, ok := unparenExpr(node.Fun).(*ast.Ident); ok {
+			if id, ok := ast.Unparen(node.Fun).(*ast.Ident); ok {
 				if b, ok := info.Uses[id].(*types.Builtin); ok {
 					switch b.Name() {
 					case "len", "cap", "min", "max", "complex", "real", "imag":
@@ -370,12 +374,12 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 			calleeIR := irPkg.FuncByObj[calleeObj]
 			var exportedSum ExportedFuncSummary
 			hasExported := false
-			if calleeIR == nil && imports != nil && calleeObj != nil {
-				exportedSum, hasExported = imports.LookupFunc(calleeObj)
+			if calleeIR == nil && dirExports != nil && calleeObj != nil {
+				exportedSum, hasExported = dirExports.LookupFunc(calleeObj)
 			}
 
 			// If this is a method call `recv.Method(...)`, also check the receiver!
-			if sel, ok := unparenExpr(node.Fun).(*ast.SelectorExpr); ok {
+			if sel, ok := ast.Unparen(node.Fun).(*ast.SelectorExpr); ok {
 				if selection, ok := info.Selections[sel]; ok && selection.Kind() == types.MethodVal {
 					if p := rootParam(sel.X); p != nil && isPointerBearingExpr(sel.X, info) {
 						recvRO, recvNE := calleeRecvGuarantees(calleeIR, exportedSum, hasExported, isOpaque)
@@ -400,9 +404,9 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 			}
 
 			for i, arg := range node.Args {
-				if lit, ok := unparenExpr(arg).(*ast.FuncLit); ok {
+				if lit, ok := ast.Unparen(arg).(*ast.FuncLit); ok {
 					// Passing a closure capturing a non-escaping param to an unverified/opaque callee escapes it.
-					_, argNE := calleeArgGuarantees(calleeIR, exportedSum, hasExported, isOpaque, i)
+					_, argNE := calleeArgGuarantees(calleeIR, exportedSum, hasExported, imports, calleeObj, isOpaque, i)
 					if !argNE {
 						checkClosureCapture(lit, fmt.Sprintf("escapes via closure passed to %s", calleeName))
 					}
@@ -411,7 +415,7 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 				if p == nil || !isPointerBearingExpr(arg, info) {
 					continue
 				}
-				argRO, argNE := calleeArgGuarantees(calleeIR, exportedSum, hasExported, isOpaque, i)
+				argRO, argNE := calleeArgGuarantees(calleeIR, exportedSum, hasExported, imports, calleeObj, isOpaque, i)
 				if p.Flags.Has(FlagReadOnly) && !argRO {
 					_, _, lbl := paramContractLabel(p, FlagReadOnly)
 					if isOpaque {
@@ -457,7 +461,7 @@ func isOpaqueCall(fun ast.Expr, calleeObj *types.Func, info *types.Info) bool {
 	return false
 }
 
-func calleeArgGuarantees(calleeIR *IRFunc, exp ExportedFuncSummary, hasExp bool, isOpaque bool, idx int) (readOnly, noEscape bool) {
+func calleeArgGuarantees(calleeIR *IRFunc, exp ExportedFuncSummary, hasExp bool, imports *ExportIndex, calleeObj *types.Func, isOpaque bool, idx int) (readOnly, noEscape bool) {
 	if isOpaque {
 		// Guardrail: exclude opaque interface dispatch and dynamic calls (fail-closed).
 		return false, false
@@ -478,6 +482,11 @@ func calleeArgGuarantees(calleeIR *IRFunc, exp ExportedFuncSummary, hasExp bool,
 			return false, f.Has(FlagNoEscape)
 		}
 		return f.Has(FlagReadOnly), f.Has(FlagNoEscape)
+	}
+	if imports != nil && calleeObj != nil {
+		if summary, ok := imports.LookupFuncParam(calleeObj, idx); ok && summary.Verified {
+			return summary.Flags.Has(FlagReadOnly), summary.Flags.Has(FlagNoEscape)
+		}
 	}
 	return false, false
 }
@@ -503,7 +512,7 @@ func calleeRecvGuarantees(calleeIR *IRFunc, exp ExportedFuncSummary, hasExp bool
 }
 
 func isIndirectWrite(expr ast.Expr) bool {
-	expr = unparenExpr(expr)
+	expr = ast.Unparen(expr)
 	switch expr.(type) {
 	case *ast.StarExpr, *ast.SelectorExpr, *ast.IndexExpr:
 		return true

@@ -39,14 +39,23 @@ func RunEscapePass(irPkg *IRPackage) EscapeStats {
 }
 
 // RunEscapePassWithExports models cmd/compile/internal/escape consuming both
-// intra-package verified FlagNoEscape flags and cross-package verified export
-// summaries (as well as legacy bodyless //go:noescape assembly stubs).
+// intra-package verified FlagNoEscape flags and cross-package verified
+// summaries decoded from unified export data (as well as legacy bodyless
+// //go:noescape assembly stubs).
+func RunEscapePassWithExports(irPkg *IRPackage, imports *ExportIndex) EscapeStats {
+	return runEscapePassWithAllExports(irPkg, imports, nil)
+}
+
+// runEscapePassWithAllExports models cmd/compile/internal/escape consuming
+// intra-package verified FlagNoEscape flags, legacy assembly //go:noescape
+// stubs, and cross-package verified summaries from both GCAP ExportIndex and
+// GSVD ExportTable.
 //
 // Only parameters with `(p.Verified && p.Flags.Has(FlagNoEscape))` or legacy
 // assembly stub `//go:noescape` are marked non-escaping; unverified parameters,
 // third-party aliases, and parameters with contract violations remain
 // conservatively escaping (`p.Escapes = true`).
-func RunEscapePassWithExports(irPkg *IRPackage, imports *ExportTable) EscapeStats {
+func runEscapePassWithAllExports(irPkg *IRPackage, imports *ExportIndex, dirExports *ExportTable) EscapeStats {
 	var stats EscapeStats
 
 	markParam := func(fn *IRFunc, p *IRParam) {
@@ -94,8 +103,19 @@ func RunEscapePassWithExports(irPkg *IRPackage, imports *ExportTable) EscapeStat
 				}
 				continue
 			}
+			// Cross-package call: consult verified GCAP ExportIndex or GSVD ExportTable.
 			if imports != nil {
-				if sum, ok := imports.LookupFunc(cs.CalleeObj); ok {
+				if summary, ok := imports.LookupFuncParam(cs.CalleeObj, cs.ArgIndex); ok {
+					if summary.Verified && summary.Flags.Has(FlagNoEscape) {
+						cs.ArgRetainedOnStack = true
+						stats.StackAllocsRetained++
+						stats.CrossPkgAllocsRetained++
+						continue
+					}
+				}
+			}
+			if dirExports != nil {
+				if sum, ok := dirExports.LookupFunc(cs.CalleeObj); ok {
 					if cs.ArgIndex < len(sum.ParamFlags) && sum.ParamFlags[cs.ArgIndex].Has(FlagNoEscape) {
 						cs.ArgRetainedOnStack = true
 						stats.StackAllocsRetained++

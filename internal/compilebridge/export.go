@@ -103,12 +103,12 @@ func canonicalFuncSymbol(pkgPath string, fn *IRFunc) string {
 	return fn.Name
 }
 
-// EncodeExportData serializes all verified parameter bits (and legacy assembly
+// EncodeDirectiveExportData serializes all verified parameter bits (and legacy assembly
 // //go:noescape stubs) in irPkg into the compact binary GSVD format.
 //
 // Only parameters with Verified==true (or legacy assembly stub FlagNoEscape)
 // are serialized, preserving the fail-closed invariant across package boundaries.
-func EncodeExportData(irPkg *IRPackage, pkgPath string) ([]byte, error) {
+func EncodeDirectiveExportData(irPkg *IRPackage, pkgPath string) ([]byte, error) {
 	if irPkg == nil {
 		return nil, fmt.Errorf("encode export data: nil IRPackage")
 	}
@@ -207,10 +207,10 @@ func exportableParamFlags(p *IRParam, isStub bool) CapFlags {
 	return p.Flags & (FlagNoEscape | FlagReadOnly)
 }
 
-// DecodeExportData parses compact GSVD binary export data into an ExportTable.
+// DecodeDirectiveExportData parses compact GSVD binary export data into an ExportTable.
 // Fails closed on invalid magic, unsupported version, truncated payload, or
 // trailing garbage.
-func DecodeExportData(data []byte) (*ExportTable, error) {
+func DecodeDirectiveExportData(data []byte) (*ExportTable, error) {
 	if len(data) < len(ExportMagic)+1 {
 		return nil, fmt.Errorf("decode export data: truncated header (%d bytes)", len(data))
 	}

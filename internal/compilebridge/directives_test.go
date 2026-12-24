@@ -398,14 +398,14 @@ func Plain(x int) int { return x + 1 }
 	}
 
 	// Verify compact encoding size and deterministic round-trip.
-	decoded, err := DecodeExportData(upRes.ExportBytes)
+	decoded, err := DecodeDirectiveExportData(upRes.ExportBytes)
 	if err != nil {
-		t.Fatalf("DecodeExportData failed: %v", err)
+		t.Fatalf("DecodeDirectiveExportData failed: %v", err)
 	}
 	if len(decoded.BySymbol) != 2 {
 		t.Fatalf("decoded %d functions, want 2 (Plain must be omitted)", len(decoded.BySymbol))
 	}
-	reEncoded, err := EncodeExportData(upRes.IR, "example.com/hotlib")
+	reEncoded, err := EncodeDirectiveExportData(upRes.IR, "example.com/hotlib")
 	if err != nil || !bytes.Equal(upRes.ExportBytes, reEncoded) {
 		t.Fatalf("export encoding is not deterministic")
 	}
@@ -429,8 +429,8 @@ func HandleRequest() int {
 }
 `
 	downCfg := DefaultConfig()
-	downCfg.ImportedExports = decoded
-	downCfg.ExtraImports = map[string]*types.Package{
+	downCfg.DirectiveExports = decoded
+	downCfg.ImportedPackages = map[string]*types.Package{
 		"example.com/hotlib": upRes.Pkg,
 	}
 
@@ -466,8 +466,8 @@ func TestExportDataFailClosedOnCorruption(t *testing.T) {
 		[]byte("GSVD\x01\x00\x00!"), // trailing garbage byte
 	}
 	for i, data := range badInputs {
-		if _, err := DecodeExportData(data); err == nil {
-			t.Errorf("case %d (%q): expected DecodeExportData error, got nil", i, string(data))
+		if _, err := DecodeDirectiveExportData(data); err == nil {
+			t.Errorf("case %d (%q): expected DecodeDirectiveExportData error, got nil", i, string(data))
 		}
 	}
 }

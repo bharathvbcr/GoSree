@@ -95,15 +95,13 @@ func loadCanonicalABIPackage() (*types.Package, error) {
 }
 
 type bridgeImporter struct {
-	base  types.Importer
-	extra map[string]*types.Package
+	base     types.Importer
+	imported map[string]*types.Package
 }
 
 func (b bridgeImporter) Import(path string) (*types.Package, error) {
-	if b.extra != nil {
-		if pkg, ok := b.extra[path]; ok {
-			return pkg, nil
-		}
+	if pkg, ok := b.imported[path]; ok && pkg != nil {
+		return pkg, nil
 	}
 	if path == DefaultCapPkgPath {
 		return loadCanonicalCapPackage()
@@ -137,8 +135,8 @@ func TypeCheckWithAliases(
 
 	conf := types.Config{
 		Importer: bridgeImporter{
-			base:  importer.Default(),
-			extra: cfg.ExtraImports,
+			base:     importer.Default(),
+			imported: cfg.ImportedPackages,
 		},
 	}
 	pkg, err := conf.Check(pkgName, fset, files, info)
@@ -182,6 +180,12 @@ func extractParamAliasInfo(v *types.Var, cfg BridgeConfig) ParamAliasInfo {
 		Kind:           CapNone,
 		Source:         SourceNone,
 		UnderlyingType: types.Unalias(v.Type()),
+	}
+
+	// Guardrail: when GOEXPERIMENT=capbridge is disabled, treat every alias
+	// as a plain *T with zero capability metadata.
+	if !cfg.experimentEnabled() {
+		return out
 	}
 
 	alias, ok := v.Type().(*types.Alias)

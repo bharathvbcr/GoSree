@@ -83,22 +83,54 @@ func FlagsForCap(k CapKind) CapFlags {
 }
 
 // BridgeConfig controls which capability package paths are recognized by the
-// compiler bridge and supplies cross-package verified export data.
-// Aliases from any unrecognized package are treated as plain *T.
+// compiler bridge, whether the GOEXPERIMENT=capbridge gate is active, and any
+// pre-compiled dependency packages/export blobs available to cross-package
+// callers. Aliases from any package outside RecognizedCapPackages are treated
+// as plain *T.
 type BridgeConfig struct {
 	RecognizedCapPackages map[string]bool
-	ImportedExports       *ExportTable
-	ExtraImports          map[string]*types.Package
+	// ExperimentEnabled models GOEXPERIMENT=capbridge. A nil pointer defaults to
+	// enabled so existing callers of DefaultConfig() keep working; an explicit
+	// false disables capability recognition, verification, export emission, and
+	// capability-driven escape/SSA optimizations.
+	ExperimentEnabled *bool
+	// ImportedPackages maps import paths to already type-checked dependency
+	// packages for multi-package compilation without filesystem I/O.
+	ImportedPackages map[string]*types.Package
+	// ImportedExports maps import paths to serialized PackageExportData (GCAP)
+	// blobs produced by EncodeExportData during dependency compilation.
+	ImportedExports map[string][]byte
+	// DirectiveExports supplies decoded compact GSVD verified directive summaries
+	// produced by DecodeDirectiveExportData for cross-package callers.
+	DirectiveExports *ExportTable
+}
+
+func (c BridgeConfig) experimentEnabled() bool {
+	return c.ExperimentEnabled == nil || *c.ExperimentEnabled
 }
 
 // DefaultConfig returns a BridgeConfig recognizing DefaultCapPkgPath and
-// DefaultABIPkgPath (internal/abi).
+// DefaultABIPkgPath (internal/abi) with the capability bridge experiment enabled.
 func DefaultConfig() BridgeConfig {
+	enabled := true
 	return BridgeConfig{
 		RecognizedCapPackages: map[string]bool{
 			DefaultCapPkgPath: true,
 			DefaultABIPkgPath: true,
 		},
+		ExperimentEnabled: &enabled,
+	}
+}
+
+// DisabledConfig returns a BridgeConfig with GOEXPERIMENT=capbridge disabled,
+// causing all capability aliases to compile identically to plain *T.
+func DisabledConfig() BridgeConfig {
+	disabled := false
+	return BridgeConfig{
+		RecognizedCapPackages: map[string]bool{
+			DefaultCapPkgPath: true,
+		},
+		ExperimentEnabled: &disabled,
 	}
 }
 
@@ -128,19 +160,23 @@ func (e CompileError) Error() string {
 	return fmt.Sprintf("%s: %s: %s", e.Pos, e.Func, e.Message)
 }
 
-// CompileResult captures the full output of all prototype compiler stages.
+// CompileResult captures the full output of all prototype compiler stages,
+// including serialized verified capability and directive export data for
+// downstream importers.
 type CompileResult struct {
-	Fset        *token.FileSet
-	Pkg         *types.Package
-	TypesInfo   *types.Info
-	AliasTable  map[*types.Var]ParamAliasInfo
-	IR          *IRPackage
-	Errors      []CompileError
-	Escape      EscapeStats
-	SSA         SSAStats
-	Prove       ProveStats
-	Race        RaceStats
-	ExportBytes []byte
+	Fset          *token.FileSet
+	Pkg           *types.Package
+	TypesInfo     *types.Info
+	AliasTable    map[*types.Var]ParamAliasInfo
+	IR            *IRPackage
+	Errors        []CompileError
+	ExportSummary *PackageExportData
+	ExportData    []byte
+	ExportBytes   []byte
+	Escape        EscapeStats
+	SSA           SSAStats
+	Prove         ProveStats
+	Race          RaceStats
 }
 
 // HasErrors reports whether any contract verification errors were emitted.
@@ -152,9 +188,9 @@ func (r *CompileResult) HasErrors() bool {
 // path equals pkgName:
 //  1. go/types type-checking with *types.Alias metadata preserved
 //  2. noder IR lowering with parameter capability flags and //go: directives
-//  3. contract verification (fail-closed, consulting ImportedExports)
+//  3. contract verification (fail-closed, consulting imported export data)
+//     3.5. unified export-data serialization of verified summaries (GCAP & GSVD)
 //  4. escape, ssa/cse, ssa/prove, and -race optimization passes (verified params only)
-//  5. compact binary export-data serialization (GSVD format)
 func CompilePackage(pkgName string, files map[string]string, cfg BridgeConfig) (*CompileResult, error) {
 	return CompilePackageWithPath(pkgName, files, cfg)
 }
@@ -165,6 +201,15 @@ func CompilePackageWithPath(pkgPath string, files map[string]string, cfg BridgeC
 	if len(cfg.RecognizedCapPackages) == 0 {
 		def := DefaultConfig()
 		cfg.RecognizedCapPackages = def.RecognizedCapPackages
+	}
+
+	var importIdx *ExportIndex
+	if cfg.experimentEnabled() && len(cfg.ImportedExports) > 0 {
+		var err error
+		importIdx, err = NewExportIndex(cfg.ImportedExports)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	fset := token.NewFileSet()
@@ -187,31 +232,43 @@ func CompilePackageWithPath(pkgPath string, files map[string]string, cfg BridgeC
 	irPkg := LowerToIR(fset, parsed, info, aliasTable)
 
 	// Stage 3: contract verification (fail-closed before optimization).
-	errs := VerifyContractsWithExports(fset, irPkg, info, cfg.ImportedExports)
+	var errs []CompileError
+	if cfg.experimentEnabled() {
+		errs = verifyContractsWithAllExports(fset, irPkg, info, importIdx, cfg.DirectiveExports)
+	}
 
-	// Stage 4: escape, ssa/cse, ssa/prove, and -race optimization passes.
-	escStats := RunEscapePassWithExports(irPkg, cfg.ImportedExports)
+	// Stage 3.5: serialize verified capability and directive summaries into export data.
+	var exportSummary *PackageExportData
+	var exportData []byte
+	var exportBytes []byte
+	if cfg.experimentEnabled() {
+		exportSummary = BuildPackageExportData(pkg.Path(), irPkg)
+		exportData = encodePackageExportData(exportSummary)
+		exportBytes, err = EncodeDirectiveExportData(irPkg, pkgPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Stage 4: escape, ssa/cse, ssa/prove, and -race optimization passes (verified params only).
+	escStats := runEscapePassWithAllExports(irPkg, importIdx, cfg.DirectiveExports)
 	ssaStats := RunSSAPass(irPkg)
 	proveStats := RunProvePass(irPkg)
 	raceStats := RunRacePass(irPkg)
 
-	// Stage 5: compact export-data serialization (verified bits only).
-	exportBytes, err := EncodeExportData(irPkg, pkgPath)
-	if err != nil {
-		return nil, err
-	}
-
 	return &CompileResult{
-		Fset:        fset,
-		Pkg:         pkg,
-		TypesInfo:   info,
-		AliasTable:  aliasTable,
-		IR:          irPkg,
-		Errors:      errs,
-		Escape:      escStats,
-		SSA:         ssaStats,
-		Prove:       proveStats,
-		Race:        raceStats,
-		ExportBytes: exportBytes,
+		Fset:          fset,
+		Pkg:           pkg,
+		TypesInfo:     info,
+		AliasTable:    aliasTable,
+		IR:            irPkg,
+		Errors:        errs,
+		ExportSummary: exportSummary,
+		ExportData:    exportData,
+		ExportBytes:   exportBytes,
+		Escape:        escStats,
+		SSA:           ssaStats,
+		Prove:         proveStats,
+		Race:          raceStats,
 	}, nil
 }
