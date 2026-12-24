@@ -16,7 +16,7 @@ func annotatedNoEscapeAllowsMove(l contract.Logger) {
 	e := &contract.Entry{Msg: "hello"}
 	l.Info(e)
 	go func() {
-		_ = e.Msg
+		e.Msg = "moved"
 	}()
 }
 
@@ -26,7 +26,7 @@ func annotatedParamScopedAllowsMove(l contract.Logger) {
 	resp := &contract.Entry{}
 	l.Request(req, resp)
 	go func() {
-		_ = req.Msg
+		req.Msg = "moved"
 	}()
 }
 
@@ -50,7 +50,7 @@ func unannotatedRemainsPessimistic(l contract.OpaqueLogger) {
 	e := &contract.Entry{Msg: "opaque"}
 	l.Log(e)
 	go func() { // want "SAFE004"
-		_ = e.Msg
+		e.Msg = "moved"
 	}()
 }
 

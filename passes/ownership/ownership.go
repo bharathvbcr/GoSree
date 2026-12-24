@@ -37,6 +37,7 @@ import (
 
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/spawners"
 )
 
 // Rule categories.
@@ -187,7 +188,7 @@ type state struct {
 	// graphs caches the alias graph of each function once summaries are final; the fork-join rule
 	// reads a goroutine body's graph while checking its parent.
 	graphs    map[*ssa.Function]*graph
-	joinCache map[ssa.Instruction]map[ssa.Instruction]bool
+	joinCache map[joinKey]joinSet
 	// localGuards maps the cells of guarded local variables (their Alloc, and the free variables of
 	// closures that capture them) to their guard.
 	localGuards    map[ssa.Value]localGuard
@@ -321,7 +322,7 @@ func run(pass *analysis.Pass) (any, error) {
 		suppressed: map[reportKey]bool{},
 
 		graphs:    map[*ssa.Function]*graph{},
-		joinCache: map[ssa.Instruction]map[ssa.Instruction]bool{},
+		joinCache: map[joinKey]joinSet{},
 	}
 	if err := checkCallTables(pass.Pkg); err != nil {
 		return nil, err
@@ -358,6 +359,7 @@ func run(pass *analysis.Pass) (any, error) {
 	}
 	st.checkSharedLoadWrites(fns)
 	st.checkGlobals()
+	st.checkInitClosures(fns)
 	st.checkGuarded(fns)
 	st.checkAtomicDiscipline(fns)
 	return st.stats, nil
@@ -455,6 +457,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		} else {
 			f.Leaks = append([]bool(nil), s.leakParam...)
 			f.Spawns = append([]bool(nil), s.spawnParam...)
+			f.SyncCall = append([]bool(nil), s.syncCallParam...)
 			f.Crosses = append([]bool(nil), s.crossesParam...)
 			f.Writes = append([]bool(nil), s.writeParam...)
 			f.Reads = append([]bool(nil), s.readParam...)
@@ -464,6 +467,9 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.Links = append([]Link(nil), s.links...)
 			f.Fresh = s.fresh
 			f.FreshResult = append([]bool(nil), s.freshResult...)
+			f.ChanReleases = append([]bool(nil), s.chanReleaseParam...)
+			f.FutureInit = s.futureInit
+			f.FutureWait = s.futureWait
 			if acq != nil {
 				f.Acquires = append([]acquire(nil), acq[fn]...)
 			}
@@ -540,8 +546,8 @@ func (st *state) buildLocalInterfaceContracts() {
 					continue
 				}
 				origObj := mObj.Origin()
-				if sp, _, ok := spawnerForObj(origObj); ok {
-					if idx := sp.arg - 1; idx >= 0 && idx < nParams {
+				if _, sp, ok := spawners.LookupFunc(origObj); ok {
+					if idx := sp.CallbackArg - 1; idx >= 0 && idx < nParams {
 						spawns[idx] = true
 					}
 				}
@@ -675,7 +681,7 @@ func (st *state) exportGlobalFacts() {
 		}
 		for _, fn := range targets {
 			if obj, ok := fn.Object().(*types.Func); ok {
-				if _, fullName, isSp := spawnerForObj(obj); isSp && !slices.Contains(gf.SpawnerNames, fullName) {
+				if fullName, _, isSp := spawners.LookupFunc(obj); isSp && !slices.Contains(gf.SpawnerNames, fullName) {
 					gf.SpawnerNames = append(gf.SpawnerNames, fullName)
 				}
 			}

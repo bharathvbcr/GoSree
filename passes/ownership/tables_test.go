@@ -6,6 +6,7 @@ import (
 	"golang.org/x/tools/go/packages"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/spawners"
 )
 
 // TestOverrideBudget turns the curated registry ceilings into a failing build and verifies
@@ -13,8 +14,8 @@ import (
 func TestOverrideBudget(t *testing.T) {
 	n := assumptions()
 	tp := len(kinds.ThirdPartyFuncOverrides())
-	t.Logf("assumptions: %d of %d (types %d, functions %d [third-party %d of %d], spawners %d, registry v%s)",
-		n, overrideBudget, len(kinds.Overrides()), len(kinds.FuncOverrides()), tp, thirdPartyOverrideBudget, len(spawners), kinds.FuncRegistryVersion)
+	t.Logf("assumptions: %d of %d (types %d, functions %d [third-party %d of %d], spawners %d, iterators %d, registry v%s)",
+		n, overrideBudget, len(kinds.Overrides()), len(kinds.FuncOverrides()), tp, thirdPartyOverrideBudget, spawners.Count(), len(kinds.SyncIterators()), kinds.FuncRegistryVersion)
 	if n > overrideBudget {
 		t.Fatalf("%d assumptions exceed the budget of %d", n, overrideBudget)
 	}

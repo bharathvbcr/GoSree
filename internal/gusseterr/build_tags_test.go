@@ -1,6 +1,7 @@
 package gusseterr_test
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"slices"
@@ -23,13 +24,17 @@ func goListFiles(t *testing.T, goos, goarch, cgoEnabled string) (goFiles, cgoFil
 		"GOARCH="+goarch,
 		"CGO_ENABLED="+cgoEnabled,
 	)
-	out, err := cmd.CombinedOutput()
+	// Parse stdout only. go writes progress such as "go: downloading <module>" to stderr
+	// whenever the module cache is cold, which is the normal state of a fresh runner.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("go list (GOOS=%s GOARCH=%s CGO_ENABLED=%s) failed: %v\n%s", goos, goarch, cgoEnabled, err, out)
+		t.Fatalf("go list (GOOS=%s GOARCH=%s CGO_ENABLED=%s) failed: %v\nstdout:\n%s\nstderr:\n%s", goos, goarch, cgoEnabled, err, out, stderr.Bytes())
 	}
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	if len(lines) != 2 {
-		t.Fatalf("unexpected go list output for %s/%s: %q", goos, goarch, string(out))
+		t.Fatalf("unexpected go list output for %s/%s: stdout %q, stderr %q", goos, goarch, string(out), stderr.String())
 	}
 	parseList := func(s string) []string {
 		s = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(s), "["), "]"))

@@ -206,3 +206,13 @@ func rangeFunc() {
 	}
 	j.ID = 1
 }
+
+// twin of timerGoroutine above: the goroutine still reads only t.C, and t is never reassigned, but
+// the parent writes t.C while the goroutine may be reading it, so the timer is shared and written.
+func timerGoroutineTwin() {
+	t := time.NewTimer(time.Millisecond)
+	go func() {
+		<-t.C
+	}()
+	t.C = nil // HIT(SAFE003): the goroutine reads t.C, the one field it captured, while this write replaces it
+}
