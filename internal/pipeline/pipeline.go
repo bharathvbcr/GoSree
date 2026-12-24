@@ -27,7 +27,7 @@ const (
 
 // Analyzers returns the canonical ordered list of GoSree analysis passes.
 func Analyzers() []*analysis.Analyzer {
-	return append([]*analysis.Analyzer{
+	return []*analysis.Analyzer{
 		annot.Analyzer,
 		unsafeban.Analyzer,
 		ownership.Analyzer,
@@ -35,5 +35,8 @@ func Analyzers() []*analysis.Analyzer {
 		errcheck.Analyzer,
 		syncproto.Analyzer,
 		stale.Analyzer,
-	}, gussetanalyzers.GateAnalyzers()...)
+		gussetanalyzers.R4Analyzer,
+		gussetanalyzers.R5Analyzer,
+		gussetanalyzers.R6Analyzer,
+	}
 }
