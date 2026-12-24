@@ -1138,14 +1138,14 @@ func (bc *borrowChecker) checkConflictingBorrows() {
 
 		// Check if both borrows target the same owner
 		sameOwner := false
-		if b1.OwnerVar != nil && b2.OwnerVar != nil && b1.OwnerVar == b2.OwnerVar {
-			sameOwner = true
-		} else if !isDistinctBorrowRoot(b1, b2) &&
-			b1.OwnerNode != nil && b2.OwnerNode != nil && b1.OwnerNode.Find() == b2.OwnerNode.Find() {
+		if b1.OwnerVar != nil && b2.OwnerVar != nil {
+			// Two variables can hold one pointer. Sharing an alias class does not prove it (target.go).
+			sameOwner = b1.OwnerVar == b2.OwnerVar || sameTarget(b1.OwnerVal, b2.OwnerVal)
+		} else if b1.OwnerNode != nil && b2.OwnerNode != nil && b1.OwnerNode.Find() == b2.OwnerNode.Find() {
 			sameOwner = true
 		} else if b1.OwnerVal != nil && b2.OwnerVal != nil && b1.OwnerVal == b2.OwnerVal {
 			sameOwner = true
-		} else if (b1.OwnerVar == nil || b2.OwnerVar == nil) && b1.OwnerName != "" && b1.OwnerName == b2.OwnerName {
+		} else if b1.OwnerName != "" && b1.OwnerName == b2.OwnerName {
 			sameOwner = true
 		}
 
@@ -2250,30 +2250,6 @@ func (bc *borrowChecker) checkLoopEscapes() {
 		})
 		return true
 	})
-}
-
-func isDistinctBorrowRoot(b1, b2 *Borrow) bool {
-	if b1.OwnerVar == nil || b2.OwnerVar == nil || b1.OwnerVar == b2.OwnerVar {
-		return false
-	}
-	if isDistinctValueVar(b1.OwnerVar) && isDistinctValueVar(b2.OwnerVar) {
-		return true
-	}
-	_, p1 := b1.OwnerVal.(*ssa.Parameter)
-	_, p2 := b2.OwnerVal.(*ssa.Parameter)
-	return p1 && p2
-}
-
-func isDistinctValueVar(v *types.Var) bool {
-	if v == nil || v.Type() == nil {
-		return false
-	}
-	switch v.Type().Underlying().(type) {
-	case *types.Pointer, *types.Slice, *types.Map, *types.Interface, *types.Chan, *types.Signature:
-		return false
-	default:
-		return true
-	}
 }
 
 func baseIdent(expr ast.Expr) *ast.Ident {

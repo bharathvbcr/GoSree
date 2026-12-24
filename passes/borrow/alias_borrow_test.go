@@ -104,7 +104,7 @@ func conflictMapRangeNextExtract() {
 	}
 }
 
-func conflictMakeClosure(p *int) {
+func cleanCapturedTogether(p *int) {
 	val := 42
 	cl := func() {
 		_ = val
@@ -124,6 +124,65 @@ func conflictSliceToArrayPointer() {
 	b1 := cap.BorrowMut(&val)
 	b2 := cap.BorrowMut(p)
 	_, _ = *b1, *b2
+}
+
+func conflictTwoNamesOnePointer() {
+	val := 42
+	p, q := &val, &val
+	b1 := cap.BorrowMut(p)
+	b2 := cap.BorrowMut(q)
+	_, _ = *b1, *b2
+}
+
+type pair struct{ l, r *int }
+
+func show(...any) {}
+
+func cleanTwoFields(s *pair) {
+	l, r := s.l, s.r
+	b1 := cap.BorrowMut(l)
+	b2 := cap.BorrowMut(r)
+	*b1, *b2 = 1, 2
+}
+
+func cleanTwoInOneSlice() {
+	l, r := new(int), new(int)
+	_ = []*int{l, r}
+	b1 := cap.BorrowMut(l)
+	b2 := cap.BorrowMut(r)
+	*b1, *b2 = 1, 2
+}
+
+func cleanTwoPassedTogether() {
+	l, r := new(int), new(int)
+	show(l, r)
+	b1 := cap.BorrowMut(l)
+	b2 := cap.BorrowMut(r)
+	*b1, *b2 = 1, 2
+}
+
+func cleanTwoMapKeys(m map[string]*int) {
+	l, r := m["l"], m["r"]
+	b1 := cap.BorrowMut(l)
+	b2 := cap.BorrowMut(r)
+	*b1, *b2 = 1, 2
+}
+
+func cleanTwoLocalMapKeys() {
+	x, y := 1, 2
+	m := map[string]*int{"l": &x, "r": &y}
+	l, r := m["l"], m["r"]
+	b1 := cap.BorrowMut(l)
+	b2 := cap.BorrowMut(r)
+	*b1, *b2 = 1, 2
+}
+
+func cleanTwoCaptured() {
+	l, r := new(int), new(int)
+	func() { *l = *r }()
+	b1 := cap.BorrowMut(l)
+	b2 := cap.BorrowMut(r)
+	*b1, *b2 = 1, 2
 }
 
 func cleanDisjointMapAndLocal() {
@@ -155,8 +214,8 @@ func cleanSequentialInterfaceBorrows() {
 		"conflictChangeInterfaceTypeAssert",
 		"conflictMapUpdateLookup",
 		"conflictMapRangeNextExtract",
-		"conflictMakeClosure",
 		"conflictSliceToArrayPointer",
+		"conflictTwoNamesOnePointer",
 	}
 	for _, fn := range wantConflict {
 		if counts[fn] == 0 {
@@ -165,6 +224,13 @@ func cleanSequentialInterfaceBorrows() {
 	}
 
 	wantClean := []string{
+		"cleanCapturedTogether",
+		"cleanTwoFields",
+		"cleanTwoInOneSlice",
+		"cleanTwoPassedTogether",
+		"cleanTwoMapKeys",
+		"cleanTwoLocalMapKeys",
+		"cleanTwoCaptured",
 		"cleanDisjointMapAndLocal",
 		"cleanSequentialInterfaceBorrows",
 	}
