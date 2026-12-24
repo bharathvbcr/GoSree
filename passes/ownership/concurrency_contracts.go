@@ -3,6 +3,7 @@ package ownership
 import (
 	"fmt"
 	"go/types"
+	"go/version"
 	"sort"
 
 	"golang.org/x/tools/go/ssa"
@@ -79,6 +80,13 @@ type callSpawnContract struct {
 	// concurrent handler without immediately starting a goroutine or demanding exclusive ownership
 	// of the handler's embedded dependencies: checked for SAFE008, not SAFE002/SAFE004.
 	handlerOnly bool
+	// minGo is the Go release that introduced this standard-library symbol (e.g. "go1.25"), or ""
+	// for symbols present in all supported Go versions or third-party packages.
+	minGo string
+	// optional marks a third-party symbol added in a newer module version (such as
+	// (*golang.org/x/sync/errgroup.Group).TryGo) that may legitimately be absent when analyzing an
+	// older version of that module. Standard-library entries must never set optional.
+	optional bool
 }
 
 // fieldSink declares one struct field whose stored closure, interface, or value crosses to a
@@ -95,6 +103,7 @@ type fieldSinkContract struct {
 	pkg         string
 	typeName    string
 	activatedBy string // "" for immediate callback sinks; method FullName for deferred activation
+	minGo       string
 	fields      []fieldSink
 }
 
@@ -108,6 +117,7 @@ type ifaceEntryContract struct {
 	pkg        string
 	ifaceName  string
 	methodName string
+	minGo      string
 }
 
 // callSpawnContracts is the single source of truth for functions and methods that start callbacks
@@ -123,15 +133,17 @@ var callSpawnContracts = map[string]callSpawnContract{
 		stopMethod:   "(*time.Timer).Stop",
 	},
 	"context.AfterFunc": {
-		arg:  1,
-		mult: multOneShot,
-		join: joinStopIf,
+		arg:   1,
+		mult:  multOneShot,
+		join:  joinStopIf,
+		minGo: "go1.21",
 	},
 	"(*sync.WaitGroup).Go": {
 		arg:        1,
 		mult:       multOneShot,
 		join:       joinBalancedWaitGroup,
 		waitMethod: "(*sync.WaitGroup).Wait",
+		minGo:      "go1.25",
 	},
 	"(*golang.org/x/sync/errgroup.Group).Go": {
 		arg:        1,
@@ -144,6 +156,7 @@ var callSpawnContracts = map[string]callSpawnContract{
 		mult:       multOneShot,
 		join:       joinReceiverWait,
 		waitMethod: "(*golang.org/x/sync/errgroup.Group).Wait",
+		optional:   true,
 	},
 	"net/http.HandleFunc": {
 		arg:  1,
@@ -167,6 +180,7 @@ var callSpawnContracts = map[string]callSpawnContract{
 		arg:         1,
 		payloadArgs: []int{2},
 		mult:        multOneShot,
+		minGo:       "go1.24",
 	},
 	"runtime.SetFinalizer": {
 		arg:     1,
@@ -187,6 +201,7 @@ var callSpawnContracts = map[string]callSpawnContract{
 		arg:        0,
 		mult:       multRepeated,
 		ifaceEntry: "log/slog.Handler",
+		minGo:      "go1.21",
 	},
 	"expvar.Publish": {
 		arg:        1,
@@ -256,7 +271,7 @@ var fieldSinkContracts = []fieldSinkContract{
 // ifaceEntryContracts declares the concurrent entry-point method for each registered interface.
 var ifaceEntryContracts = map[string]ifaceEntryContract{
 	"net/http.Handler": {pkg: "net/http", ifaceName: "Handler", methodName: "ServeHTTP"},
-	"log/slog.Handler": {pkg: "log/slog", ifaceName: "Handler", methodName: "Handle"},
+	"log/slog.Handler": {pkg: "log/slog", ifaceName: "Handler", methodName: "Handle", minGo: "go1.21"},
 	"expvar.Var":       {pkg: "expvar", ifaceName: "Var", methodName: "String"},
 }
 
@@ -395,32 +410,48 @@ func lookupFieldSink(addr ssa.Value) (fieldSinkMatch, bool) {
 	}, true
 }
 
-// concurrencyContractCallNames returns every function/method FullName referenced by the concurrency
-// contract registry, sorted and deduplicated.
-func concurrencyContractCallNames() []string {
-	seen := map[string]bool{}
-	add := func(name string) {
-		if name != "" {
-			seen[name] = true
+// concurrencyContractCallEntries returns every function/method FullName referenced by the
+// concurrency contract registry along with its version-gating metadata, sorted and deduplicated.
+func concurrencyContractCallEntries() []callTableEntry {
+	seen := map[string]callTableEntry{}
+	add := func(name, minGo string, optional bool) {
+		if name == "" {
+			return
 		}
+		cur, ok := seen[name]
+		if !ok {
+			seen[name] = callTableEntry{name: name, minGo: minGo, optional: optional}
+			return
+		}
+		// Keep the stricter requirement when a symbol is referenced by multiple contracts
+		// (e.g. errgroup.Group.Wait referenced by both required Go and optional TryGo).
+		if cur.optional && !optional {
+			cur.optional = false
+		}
+		if cur.minGo != "" {
+			if minGo == "" || (version.IsValid(cur.minGo) && version.IsValid(minGo) && version.Compare(minGo, cur.minGo) < 0) {
+				cur.minGo = minGo
+			}
+		}
+		seen[name] = cur
 	}
 	for name, c := range callSpawnContracts {
-		add(name)
-		add(c.waitMethod)
-		add(c.stopMethod)
-		add(c.triggerMethod)
+		add(name, c.minGo, c.optional)
+		add(c.waitMethod, c.minGo, c.optional)
+		add(c.stopMethod, c.minGo, c.optional)
+		add(c.triggerMethod, c.minGo, c.optional)
 		for _, inv := range c.invalidators {
-			add(inv)
+			add(inv, c.minGo, c.optional)
 		}
 	}
 	for _, c := range fieldSinkContracts {
-		add(c.activatedBy)
+		add(c.activatedBy, c.minGo, false)
 	}
-	out := make([]string, 0, len(seen))
-	for name := range seen {
-		out = append(out, name)
+	out := make([]callTableEntry, 0, len(seen))
+	for _, e := range seen {
+		out = append(out, e)
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
 	return out
 }
 
@@ -445,8 +476,21 @@ func concurrencyContractPackages() []string {
 // checkConcurrencyContracts validates all struct-field sinks and interface entry points belonging
 // to pkg against go/types so upstream field or method renames fail TestCallTablesResolve.
 func checkConcurrencyContracts(pkg *types.Package) error {
+	return checkConcurrencyContractsAt(pkg, pkg.GoVersion())
+}
+
+// checkConcurrencyContractsAt is like checkConcurrencyContracts but uses goVer as the package's
+// Go version when deciding whether to skip entries introduced in newer Go releases.
+func checkConcurrencyContractsAt(pkg *types.Package, goVer string) error {
 	for _, c := range fieldSinkContracts {
 		if c.pkg != pkg.Path() {
+			continue
+		}
+		skip, err := kinds.SkipForGoVersion(goVer, c.minGo)
+		if err != nil {
+			return fmt.Errorf("concurrency contract %s.%s: %w", c.pkg, c.typeName, err)
+		}
+		if skip {
 			continue
 		}
 		tn, ok := pkg.Scope().Lookup(c.typeName).(*types.TypeName)
@@ -474,6 +518,13 @@ func checkConcurrencyContracts(pkg *types.Package) error {
 	}
 	for key, ic := range ifaceEntryContracts {
 		if ic.pkg != pkg.Path() {
+			continue
+		}
+		skip, err := kinds.SkipForGoVersion(goVer, ic.minGo)
+		if err != nil {
+			return fmt.Errorf("concurrency contract %s: %w", key, err)
+		}
+		if skip {
 			continue
 		}
 		tn, ok := pkg.Scope().Lookup(ic.ifaceName).(*types.TypeName)

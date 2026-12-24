@@ -319,7 +319,7 @@ func run(pass *analysis.Pass) (any, error) {
 		graphs:    map[*ssa.Function]*graph{},
 		joinCache: map[joinKey]joinSet{},
 	}
-	if err := checkCallTables(pass.Pkg); err != nil {
+	if err := checkCallTablesAt(pass.Pkg, passGoVersion(pass)); err != nil {
 		return nil, err
 	}
 	st.stats.UnsafeScope = st.ix.UnsafeScopes()

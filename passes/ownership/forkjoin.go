@@ -169,7 +169,7 @@ func (st *state) computeJoins(g *graph, sp spawnSite) joinSet {
 		}
 	}
 	for c := range region {
-		for _, e := range c.events {
+		for _, e := range c.Data {
 			if e.kind == evEscape || e.kind == evTransfer {
 				// Moved on or kept elsewhere: someone still holds it after F's release.
 				return joinSet{}
@@ -186,7 +186,7 @@ func (st *state) computeJoins(g *graph, sp spawnSite) joinSet {
 			if op == nil || *op == nil {
 				continue
 			}
-			if n := fg.nodes[*op]; n != nil && region[n.find()] {
+			if n := fg.alias.Lookup(*op); n != nil && region[n] {
 				accesses = append(accesses, ins)
 				if d, ok := ins.(*ssa.Defer); ok {
 					defers = append(defers, d)
