@@ -165,7 +165,7 @@ func TestAdv8462DriverAgreement(t *testing.T) {
 // Defended: the repeat warning names one flag once however often it flips, and the covers-less
 // warning is printed once per condition, never twice for the same thing.
 func TestAdv8462WarningCounts(t *testing.T) {
-	names := []string{"safeannot", "safeunsafe", "safeownership", "borrow", "safeerr", "syncproto"}
+	names := pipelineAnalyzerNames()
 	count := func(args []string) (repeat, less, off int, all []string) {
 		p, err := parseCommandLine(args, names)
 		if err != nil {

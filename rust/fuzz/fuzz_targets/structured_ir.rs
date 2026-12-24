@@ -3,7 +3,7 @@
 use arbitrary::{Arbitrary, Unstructured};
 use gosree_errsolve::{
     decode_package, encode_package, encode_result, solve_frame, solve_package, BlockIR, FuncIR,
-    OpIR, PhiIR, Terminator, TupleMeta, COND_OPAQUE, FUNC_EXTERNAL_MAY_NIL,
+    OpIR, PhiIR, SolveError, Terminator, TupleMeta, COND_OPAQUE, FUNC_EXTERNAL_MAY_NIL,
     FUNC_RETURNS_CONCRETE_ERR_PTR, FUNC_RETURNS_ERROR, MAX_BLOCKS, MAX_FUNCS, MAX_SLOTS,
     MAX_STATE_CELLS_PER_FUNC, NONE_U32, RET_CONCRETE_LITERAL_NIL, RET_LITERAL_NIL_ERR,
     SLOT_INIT_MAY_NIL_PARAM, SLOT_INIT_WRITABLE, SLOT_IS_ERROR, TUPLE_ERR_BLANKED, TUPLE_IO_READ,
@@ -22,7 +22,12 @@ const FUZZ_MAX_OPS: usize = 10;
 const FUZZ_MAX_COMPANIONS: usize = 4;
 
 #[derive(Debug)]
-struct StructuredPackage(Vec<FuncIR>);
+struct StructuredPackage {
+    funcs: Vec<FuncIR>,
+    /// Optional bounded countdown of `check_cancel` polls returning `true` before returning `false`,
+    /// used to exercise mid-solve cancellation paths alongside the full uncancelled solve.
+    cancel_budget: Option<u16>,
+}
 
 impl<'a> Arbitrary<'a> for StructuredPackage {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
@@ -32,6 +37,11 @@ impl<'a> Arbitrary<'a> for StructuredPackage {
 
         let n_funcs = u.int_in_range(1..=max_funcs)?;
         let scc_mode: u8 = u.int_in_range(0..=3)?;
+        let cancel_budget = if u.ratio(1, 4)? {
+            Some(u.int_in_range(0..=64)?)
+        } else {
+            None
+        };
         let mut funcs = Vec::with_capacity(n_funcs);
 
         for fi in 0..n_funcs {
@@ -237,12 +247,15 @@ impl<'a> Arbitrary<'a> for StructuredPackage {
             });
         }
 
-        Ok(StructuredPackage(funcs))
+        Ok(StructuredPackage {
+            funcs,
+            cancel_budget,
+        })
     }
 }
 
 fuzz_target!(|pkg: StructuredPackage| {
-    let funcs = pkg.0;
+    let funcs = pkg.funcs;
     assert!(funcs.len() <= MAX_FUNCS);
     for func in &funcs {
         assert!(func.blocks.len() <= MAX_BLOCKS);
@@ -255,8 +268,8 @@ fuzz_target!(|pkg: StructuredPackage| {
     let decoded = decode_package(&frame).expect("encode_package output must decode cleanly");
     assert_eq!(decoded.len(), funcs.len());
 
-    let direct = solve_package(&funcs, &mut || false);
-    let framed = solve_frame(&frame, || false);
+    let direct = solve_package(&funcs, &mut || true);
+    let framed = solve_frame(&frame, || true);
 
     match (direct, framed) {
         (Ok(res), Ok(resp_bytes)) => {
@@ -267,6 +280,11 @@ fuzz_target!(|pkg: StructuredPackage| {
             );
         }
         (Err(e1), Err(e2)) => {
+            assert_ne!(
+                e1,
+                SolveError::Cancelled,
+                "uncancelled solve_package must not return SolveError::Cancelled"
+            );
             assert_eq!(
                 e1, e2,
                 "solve_package and solve_frame returned different errors"
@@ -274,6 +292,56 @@ fuzz_target!(|pkg: StructuredPackage| {
         }
         (d, f) => {
             panic!("solve_package ({d:?}) and solve_frame ({f:?}) disagreed on validity");
+        }
+    }
+
+    if let Some(budget) = pkg.cancel_budget {
+        let mut rem_direct = budget;
+        let cancelled_direct = solve_package(&funcs, &mut || {
+            if rem_direct == 0 {
+                false
+            } else {
+                rem_direct -= 1;
+                true
+            }
+        });
+        let mut rem_framed = budget;
+        let cancelled_framed = solve_frame(&frame, || {
+            if rem_framed == 0 {
+                false
+            } else {
+                rem_framed -= 1;
+                true
+            }
+        });
+
+        match (&cancelled_direct, &cancelled_framed) {
+            (Ok(res), Ok(resp_bytes)) => {
+                assert_eq!(
+                    encode_result(res),
+                    *resp_bytes,
+                    "countdown-cancelled solve_package and solve_frame diverged"
+                );
+            }
+            (Err(e1), Err(e2)) => {
+                assert_eq!(
+                    e1, e2,
+                    "countdown-cancelled solve_package and solve_frame returned different errors"
+                );
+            }
+            (d, f) => {
+                panic!(
+                    "countdown-cancelled solve_package ({d:?}) and solve_frame ({f:?}) disagreed on validity"
+                );
+            }
+        }
+
+        if budget == 0 {
+            assert_eq!(
+                cancelled_direct.err(),
+                Some(SolveError::Cancelled),
+                "zero cancellation budget must cancel a non-empty package"
+            );
         }
     }
 });
