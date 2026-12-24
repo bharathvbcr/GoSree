@@ -97,24 +97,26 @@ mod fault {
         PanickingDrop,
     }
 
-    static ARMED: Mutex<Option<(ThreadId, Kind)>> = Mutex::new(None);
+    static ARMED: Mutex<Vec<(ThreadId, Kind)>> = Mutex::new(Vec::new());
 
     pub(super) fn arm(kind: Kind) {
-        let mut slot = ARMED.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = Some((thread::current().id(), kind));
+        let me = thread::current().id();
+        let mut slots = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, existing)) = slots.iter_mut().find(|(id, _)| *id == me) {
+            *existing = kind;
+        } else {
+            slots.push((me, kind));
+        }
     }
 
     pub(super) fn trip() {
         let me = thread::current().id();
         let kind = {
-            let mut slot = ARMED.lock().unwrap_or_else(|e| e.into_inner());
-            match *slot {
-                Some((id, k)) if id == me => {
-                    *slot = None;
-                    Some(k)
-                }
-                _ => None,
-            }
+            let mut slots = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+            slots
+                .iter()
+                .position(|(id, _)| *id == me)
+                .map(|idx| slots.swap_remove(idx).1)
         };
         match kind {
             Some(Kind::Message) => panic!("injected gosree_gusset_init panic"),
@@ -205,6 +207,33 @@ mod tests {
         // SAFETY: `gosree_gusset_init` takes no pointers and disposes panicking payloads safely.
         let rc = unsafe { gosree_gusset_init() };
         assert_eq!(rc, -1);
+    }
+
+    #[test]
+    fn init_fault_injection_is_isolated_per_thread() {
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            fault::arm(fault::Kind::Message);
+            b1.wait();
+            // SAFETY: `gosree_gusset_init` takes no pointers and guards unwinding via `catch_unwind`.
+            unsafe { gosree_gusset_init() }
+        });
+        let b2 = Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            fault::arm(fault::Kind::PanickingDrop);
+            b2.wait();
+            // SAFETY: `gosree_gusset_init` takes no pointers and disposes panicking payloads safely.
+            unsafe { gosree_gusset_init() }
+        });
+        assert_eq!(
+            t1.join().unwrap_or_else(|e| panic!("t1 panicked: {e:?}")),
+            -1
+        );
+        assert_eq!(
+            t2.join().unwrap_or_else(|e| panic!("t2 panicked: {e:?}")),
+            -1
+        );
     }
 
     #[test]
