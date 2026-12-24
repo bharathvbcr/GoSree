@@ -3523,7 +3523,7 @@ func allocNotPublishedBefore(a *ssa.Alloc, ins ssa.Instruction) bool {
 		case *ssa.MakeInterface, *ssa.ChangeInterface, *ssa.ChangeType:
 			pub = r
 		}
-		if pub != nil && (pub == ins || reachableAfter(pub)(ins)) {
+		if pub != nil && (pub == ins || ssautil.ReachableAfter(pub)(ins)) {
 			return false
 		}
 	}
@@ -3537,13 +3537,13 @@ func hasSpawnBefore(fn *ssa.Function, ins ssa.Instruction) bool {
 			return
 		}
 		if _, isGo := cur.(*ssa.Go); isGo {
-			if cur == ins || reachableAfter(cur)(ins) {
+			if cur == ins || ssautil.ReachableAfter(cur)(ins) {
 				found = true
 			}
 			return
 		}
 		if _, ok := spawnOf(cur); ok {
-			if cur == ins || reachableAfter(cur)(ins) {
+			if cur == ins || ssautil.ReachableAfter(cur)(ins) {
 				found = true
 			}
 		}
