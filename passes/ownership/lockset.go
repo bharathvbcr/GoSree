@@ -157,25 +157,25 @@ func cellModifiedBefore(cell *ssa.Alloc, initStore *ssa.Store, load *ssa.UnOp) b
 				if r == initStore {
 					continue
 				}
-				if reachableAfter(r)(load) {
+				if ssautil.ReachableAfter(r)(load) {
 					return true
 				}
 				continue
 			}
 			// Address of cell stored elsewhere (e.g. pp := &p).
-			if hasOtherWrite() && reachableAfter(r)(load) {
+			if hasOtherWrite() && ssautil.ReachableAfter(r)(load) {
 				return true
 			}
 		case *ssa.MakeClosure:
 			for j, b := range r.Bindings {
 				if b == cell && freeVarWritten(r.Fn.(*ssa.Function).FreeVars[j]) {
-					if reachableAfter(r)(load) {
+					if ssautil.ReachableAfter(r)(load) {
 						return true
 					}
 				}
 			}
 		case ssa.CallInstruction:
-			if hasOtherWrite() && reachableAfter(r)(load) {
+			if hasOtherWrite() && ssautil.ReachableAfter(r)(load) {
 				return true
 			}
 		default:
@@ -206,7 +206,7 @@ func uncapturedSingleStore(load *ssa.UnOp) ssa.Value {
 			}
 		}
 	}
-	if store != nil && store.Block() != nil && dominates(store, load) && !cellModifiedBefore(cell, store, load) {
+	if store != nil && store.Block() != nil && ssautil.Dominates(store, load) && !cellModifiedBefore(cell, store, load) {
 		return store.Val
 	}
 	return nil
@@ -241,7 +241,7 @@ func stableLoad(load *ssa.UnOp) bool {
 				}
 			}
 		}
-		if store != nil && (store.Block() == nil || !dominates(store, load)) {
+		if store != nil && (store.Block() == nil || !ssautil.Dominates(store, load)) {
 			return false
 		}
 		return !cellModifiedBefore(cell, store, load)
@@ -2536,7 +2536,7 @@ func (st *state) checkExitLockBalance(gs *guardState, fn *ssa.Function, before m
 	for i, ret := range rets {
 		at := before[ret].clone()
 		for j := len(defers) - 1; j >= 0; j-- {
-			if dominates(defers[j], ret) {
+			if ssautil.Dominates(defers[j], ret) {
 				prev := at.clone()
 				st.callStep(gs, at, defers[j], defers[j].Common(), false)
 				for p := range prev {
@@ -2706,7 +2706,7 @@ func (st *state) guardExempt(gs *guardState, fn *ssa.Function, ins ssa.Instructi
 		for _, e := range c.events {
 			switch e.kind {
 			case evEscape, evTransfer, evReturn:
-				if e.instr == nil || e.instr == ins || reachableAfter(e.instr)(ins) {
+				if e.instr == nil || e.instr == ins || ssautil.ReachableAfter(e.instr)(ins) {
 					return false
 				}
 			}
