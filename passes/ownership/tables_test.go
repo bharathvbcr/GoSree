@@ -6,13 +6,14 @@ import (
 	"golang.org/x/tools/go/packages"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/spawners"
 )
 
 // TestOverrideBudget turns the abandon criterion's cap on assumptions into a failing build.
 func TestOverrideBudget(t *testing.T) {
 	n := assumptions()
 	t.Logf("assumptions: %d of %d (types %d, functions %d, spawners %d, iterators %d)",
-		n, overrideBudget, len(kinds.Overrides()), len(kinds.FuncOverrides()), len(spawners), len(kinds.SyncIterators()))
+		n, overrideBudget, len(kinds.Overrides()), len(kinds.FuncOverrides()), spawners.Count(), len(kinds.SyncIterators()))
 	if n > overrideBudget {
 		t.Fatalf("%d assumptions exceed the budget of %d", n, overrideBudget)
 	}

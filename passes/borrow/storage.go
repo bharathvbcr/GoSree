@@ -14,6 +14,7 @@ import (
 
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/spawners"
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
@@ -567,6 +568,27 @@ func (sc *storageChecker) varEscapes(v *types.Var, syntax ast.Node) bool {
 					return false
 				}
 			}
+		case *ast.CallExpr:
+			if sp, argOffset, ok := sc.matchASTSpawner(stmt); ok {
+				cbIdx := sp.CallbackArg - argOffset
+				if cbIdx >= 0 && cbIdx < len(stmt.Args) {
+					cbArg := stmt.Args[cbIdx]
+					if sp.SkipNil && sc.isNilExpr(cbArg) {
+						return true
+					}
+					if sc.exprUsesVar(cbArg, v) {
+						escapes = true
+						return false
+					}
+				}
+				for _, pIdx := range sp.PayloadArgs {
+					idx := pIdx - argOffset
+					if idx >= 0 && idx < len(stmt.Args) && sc.exprUsesVar(stmt.Args[idx], v) {
+						escapes = true
+						return false
+					}
+				}
+			}
 		case *ast.AssignStmt:
 			for i, lhs := range stmt.Lhs {
 				if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
@@ -582,6 +604,45 @@ func (sc *storageChecker) varEscapes(v *types.Var, syntax ast.Node) bool {
 		return true
 	})
 	return escapes
+}
+
+func (sc *storageChecker) matchASTSpawner(call *ast.CallExpr) (spawners.Spec, int, bool) {
+	fun := ast.Unparen(call.Fun)
+	switch idx := fun.(type) {
+	case *ast.IndexExpr:
+		fun = ast.Unparen(idx.X)
+	case *ast.IndexListExpr:
+		fun = ast.Unparen(idx.X)
+	}
+	var fn *types.Func
+	argOffset := 0
+	switch f := fun.(type) {
+	case *ast.SelectorExpr:
+		if sel, ok := sc.pass.TypesInfo.Selections[f]; ok {
+			fn, _ = sel.Obj().(*types.Func)
+			if sel.Kind() != types.MethodExpr {
+				argOffset = 1
+			}
+		} else if obj, ok := sc.pass.TypesInfo.Uses[f.Sel].(*types.Func); ok {
+			fn = obj
+		}
+	case *ast.Ident:
+		fn, _ = sc.pass.TypesInfo.Uses[f].(*types.Func)
+	}
+	if fn == nil {
+		return spawners.Spec{}, 0, false
+	}
+	_, spec, ok := spawners.LookupFunc(fn)
+	return spec, argOffset, ok
+}
+
+func (sc *storageChecker) isNilExpr(expr ast.Expr) bool {
+	id, ok := ast.Unparen(expr).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	_, isNil := sc.pass.TypesInfo.Uses[id].(*types.Nil)
+	return isNil
 }
 
 func (sc *storageChecker) exprUsesVar(expr ast.Expr, target *types.Var) bool {
@@ -1422,6 +1483,31 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 					for _, arg := range ins.Common().Args {
 						isBorrowVal[arg] = true
 					}
+				}
+			}
+			// Check registered concurrent callback spawners (runtime.AddCleanup, runtime.SetFinalizer,
+			// time.AfterFunc, WaitGroup.Go, etc.) for captured or payload borrows.
+			if m, ok := spawners.MatchCall(ins.Common()); ok {
+				checkSpawnVal := func(v ssa.Value) {
+					if v == nil {
+						return
+					}
+					if isBorrowVal[v] {
+						sc.report(pos, StorageViolation,
+							"goroutine cannot capture second-class borrow")
+					}
+					if fld, ok := structHoldsBorrow[v]; ok {
+						sc.report(pos, StorageViolation, fmt.Sprintf(
+							"borrow stored in struct field '%s' escapes stack frame", fld))
+					}
+					if fld, ok := derivedHolderField(structHoldsBorrow, v); ok {
+						sc.report(pos, StorageViolation, fmt.Sprintf(
+							"borrow stored in struct field '%s' escapes stack frame", fld))
+					}
+				}
+				checkSpawnVal(m.Callback)
+				for _, arg := range m.Payloads {
+					checkSpawnVal(arg)
 				}
 			}
 			// Check built-in append(s, t)

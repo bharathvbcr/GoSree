@@ -82,7 +82,7 @@ func viaIsoSpawner(b *int) {
 //gosree:mub b
 func viaWaitGroupGo(b *int) {
 	var wg sync.WaitGroup
-	wg.Go(func() { *b = 1 }) // HIT(CAP003)
+	wg.Go(func() { *b = 1 }) // HIT(CAP003) HIT(BORROW001)
 	wg.Wait()
 }
 
@@ -90,7 +90,7 @@ func viaWaitGroupGo(b *int) {
 //
 //gosree:mub b
 func viaAfterFunc(b *int) {
-	time.AfterFunc(time.Millisecond, func() { *b = 1 }) // HIT(CAP003)
+	time.AfterFunc(time.Millisecond, func() { *b = 1 }) // HIT(CAP003) HIT(BORROW001)
 }
 
 // 9. a generic helper that starts the goroutine.
