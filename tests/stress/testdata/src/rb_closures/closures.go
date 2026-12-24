@@ -134,7 +134,7 @@ func funcField(ch chan *Job) {
 	h := FuncHolder{F: func(j *Job) { ch <- j }} // HIT(SAFE002)
 	j := &Job{}
 	h.F(j)
-	j.ID = 1
+	j.ID = 1 // HIT(SAFE003)
 }
 
 func variadicSend(ch chan *Job, js ...*Job) {
@@ -146,10 +146,10 @@ func variadicSend(ch chan *Job, js ...*Job) {
 func variadicCaller(ch chan *Job) {
 	a, b := &Job{}, &Job{}
 	variadicSend(ch, a, b)
-	a.ID = 1
+	a.ID = 1 // HIT(SAFE003)
 	s := []*Job{{}, {}}
 	variadicSend(ch, s...)
-	s[0].ID = 1
+	s[0].ID = 1 // HIT(SAFE003)
 }
 
 // returnsClosure returns a closure that sends what it captured.

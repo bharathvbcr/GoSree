@@ -72,7 +72,7 @@ func sendViaGenericMethod(ch chan *Job) {
 	j := &Job{}
 	b := &Box[*Job]{V: j}
 	b.SendTo(ch)
-	j.ID = 1
+	j.ID = 1 // HIT(SAFE003)
 }
 
 // baselineGenericPtr: a plain send of a value built by a generic constructor.
