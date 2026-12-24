@@ -2684,18 +2684,19 @@ func (st *state) guardExempt(gs *guardState, fn *ssa.Function, ins ssa.Instructi
 		if s.base.steps[i] != '*' {
 			continue
 		}
-		if cur.pointee == nil {
+		p := cur.PointeeRoot()
+		if p == nil {
 			return false
 		}
-		cur = cur.pointee.find()
-		for _, e := range cur.events {
+		cur = p
+		for _, e := range cur.Data {
 			if e.kind == evForeign {
 				return false
 			}
 		}
 	}
 	for c := range g.region(cur) {
-		for _, e := range c.events {
+		for _, e := range c.Data {
 			switch e.kind {
 			case evEscape, evTransfer, evReturn:
 				if e.instr == nil || e.instr == ins || ssautil.ReachableAfter(e.instr)(ins) {
