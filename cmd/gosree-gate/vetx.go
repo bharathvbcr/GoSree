@@ -33,19 +33,19 @@ const (
 )
 
 type compileArgs struct {
-	versionQuery bool
-	std          bool
 	pkgPath      string
 	lang         string
 	outFile      string
 	importCfg    string
 	buildID      string
+	std          bool
+	versionQuery bool
 	positional   []string
 	goFiles      []string
 }
 
 func (ca compileArgs) isVersionQuery() bool {
-	return ca.versionQuery && len(ca.goFiles) == 0
+	return ca.versionQuery && len(ca.goFiles) == 0 && ca.outFile == ""
 }
 
 // compileValueFlags lists cmd/compile flags (without leading dashes) that consume
@@ -81,6 +81,13 @@ var compileValueFlags = map[string]bool{
 	"symabis":        true,
 	"traceprofile":   true,
 	"trimpath":       true,
+}
+
+func normalizeFlag(a string) string {
+	if strings.HasPrefix(a, "--") && len(a) > 2 {
+		return a[1:]
+	}
+	return a
 }
 
 func parseCompileArgs(args []string) compileArgs {
@@ -196,6 +203,19 @@ func resolveCacheDir() string {
 	if dir := strings.TrimSpace(os.Getenv(gateCacheEnvVar)); dir != "" {
 		return dir
 	}
+	return defaultCacheDir()
+}
+
+// resolveAttestDir returns the directory for cgo attestations. A relative GOSREE_GATE_CACHE is not
+// used for them: the cgo step would resolve it inside GOROOT, where compile never looks.
+func resolveAttestDir() string {
+	if dir := resolveCacheDir(); filepath.IsAbs(dir) {
+		return dir
+	}
+	return defaultCacheDir()
+}
+
+func defaultCacheDir() string {
 	if gocache := strings.TrimSpace(os.Getenv("GOCACHE")); gocache != "" && gocache != "off" {
 		return filepath.Join(gocache, "gosree-vetx")
 	}

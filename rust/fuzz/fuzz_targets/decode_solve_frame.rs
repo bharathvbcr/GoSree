@@ -1,8 +1,8 @@
 #![no_main]
 
 use gosree_errsolve::{
-    decode_package, solve_frame, MAX_BLOCKS, MAX_FUNCS, MAX_SLOTS, MAX_STATE_CELLS_PER_FUNC,
-    RESP_MAGIC,
+    decode_package, solve_frame, SolveError, MAX_BLOCKS, MAX_FUNCS, MAX_SLOTS,
+    MAX_STATE_CELLS_PER_FUNC, RESP_MAGIC,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -16,10 +16,13 @@ fuzz_target!(|data: &[u8]| {
     match decode_package(data) {
         Err(_) => {
             // Any frame rejected by decode_package must also be rejected by solve_frame
-            // without panicking.
-            assert!(
-                solve_frame(data, || false).is_err(),
-                "solve_frame accepted a frame rejected by decode_package"
+            // without panicking, and must fail with a decode error rather than Cancelled.
+            let err = solve_frame(data, || true)
+                .expect_err("solve_frame accepted a frame rejected by decode_package");
+            assert_ne!(
+                err,
+                SolveError::Cancelled,
+                "uncancelled solve_frame must not return SolveError::Cancelled"
             );
         }
         Ok(funcs) => {
@@ -37,9 +40,18 @@ fuzz_target!(|data: &[u8]| {
             if !within_fuzz_budget {
                 return;
             }
-            if let Ok(resp) = solve_frame(data, || false) {
-                assert!(resp.len() >= 12, "GSR1 response shorter than header");
-                assert_eq!(&resp[..4], &RESP_MAGIC, "GSR1 response magic mismatch");
+            match solve_frame(data, || true) {
+                Ok(resp) => {
+                    assert!(resp.len() >= 12, "GSR1 response shorter than header");
+                    assert_eq!(&resp[..4], &RESP_MAGIC, "GSR1 response magic mismatch");
+                }
+                Err(err) => {
+                    assert_ne!(
+                        err,
+                        SolveError::Cancelled,
+                        "uncancelled solve_frame must not return SolveError::Cancelled"
+                    );
+                }
             }
         }
     }
