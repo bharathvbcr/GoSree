@@ -45,7 +45,7 @@ type heldLock struct {
 	exclusive bool
 }
 
-type placeAccess struct {
+type oxideAccess struct {
 	place place
 	kind  placeAccessKind
 	instr ssa.Instruction
@@ -538,7 +538,7 @@ func isLoopSpawn(g *graph, ins ssa.Instruction, mc *ssa.MakeClosure) bool {
 		return true
 	}
 	// Check CFG self-reachability (loop / back-edge).
-	if reachableAfter(ins)(ins) {
+	if ssautil.ReachableAfter(ins)(ins) {
 		return true
 	}
 	if mc != nil && soleSpawn(mc, true) == nil {
@@ -588,7 +588,7 @@ func (st *state) refineUseAfter(g *graph, t transfer, uses []foundUse, joins map
 
 	// 3. Spawned goroutine footprint refinement with Oxide place projections (Requirements 3, 5, 6).
 	sp, isSpawn := spawnOf(t.instr)
-	if !isSpawn || sp.repeated {
+	if !isSpawn || sp.Repeated {
 		return cleared, false
 	}
 	f, mc := sp.closure()
@@ -769,7 +769,7 @@ func (st *state) useDisjointFromPlace(fu foundUse, tp place) bool {
 	return false
 }
 
-func stepsExplicitlyDisjoint(a, b []placeStep) bool {
+func stepsExplicitlyDisjoint(a, b []oxideStep) bool {
 	n := len(a)
 	if len(b) < n {
 		n = len(b)
@@ -868,7 +868,7 @@ func (st *state) hasParentNonSpawnTransferOrEscape(g *graph, t transfer, joins m
 			// inspecting parent uses; any other transfer (channel send, iso call, container publish,
 			// loop spawn, or unknown spawn) or any escape rejects clearance (prevents C2!).
 			if e.kind == evTransfer && e.instr != nil {
-				if sp2, ok := spawnOf(e.instr); ok && !sp2.repeated {
+				if sp2, ok := spawnOf(e.instr); ok && !sp2.Repeated {
 					if f2, mc2 := sp2.closure(); f2 != nil && !isLoopSpawn(g, e.instr, mc2) {
 						continue
 					}
@@ -908,7 +908,7 @@ func (st *state) packageHasLocks() bool {
 
 // collectSpawnFootprint extracts all Oxide place accesses performed by closure f (mapped back to
 // parent places). Returns ok=false if f performs an unanalyzable operation (fail closed).
-func (st *state) collectSpawnFootprint(g *graph, sp spawnSite, f *ssa.Function, mc *ssa.MakeClosure) ([]placeAccess, bool) {
+func (st *state) collectSpawnFootprint(g *graph, sp spawnSite, f *ssa.Function, mc *ssa.MakeClosure) ([]oxideAccess, bool) {
 	rootMap := map[ssa.Value]place{}
 	for j, b := range mc.Bindings {
 		if j < len(f.FreeVars) {
@@ -930,7 +930,7 @@ func (st *state) collectSpawnFootprint(g *graph, sp spawnSite, f *ssa.Function, 
 		gs := st.ensureGuardSummaries(st.allFns)
 		lockBefore = st.locksOf(gs, f)
 	}
-	var out []placeAccess
+	var out []oxideAccess
 	seenFns := map[*ssa.Function]bool{f: true}
 	if !st.collectFuncFootprint(g, f, rootMap, lockBefore, seenFns, 0, &out) {
 		return nil, false
@@ -938,7 +938,7 @@ func (st *state) collectSpawnFootprint(g *graph, sp spawnSite, f *ssa.Function, 
 	return out, true
 }
 
-func (st *state) collectFuncFootprint(parentG *graph, fn *ssa.Function, rootMap map[ssa.Value]place, lockBefore map[ssa.Instruction]lockset, seenFns map[*ssa.Function]bool, depth int, out *[]placeAccess) bool {
+func (st *state) collectFuncFootprint(parentG *graph, fn *ssa.Function, rootMap map[ssa.Value]place, lockBefore map[ssa.Instruction]lockset, seenFns map[*ssa.Function]bool, depth int, out *[]oxideAccess) bool {
 	if depth > tier2MaxAccessDepth || len(fn.Blocks) == 0 {
 		return false
 	}
@@ -1037,7 +1037,7 @@ func isScalarAtomicEvent(e event) bool {
 	return true
 }
 
-func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins ssa.Instruction, rootMap map[ssa.Value]place, lockBefore map[ssa.Instruction]lockset, seenFns map[*ssa.Function]bool, depth int, out *[]placeAccess) bool {
+func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins ssa.Instruction, rootMap map[ssa.Value]place, lockBefore map[ssa.Instruction]lockset, seenFns map[*ssa.Function]bool, depth int, out *[]oxideAccess) bool {
 	addAcc := func(v ssa.Value, kind placeAccessKind) {
 		p, ok := placeOf(v)
 		if !ok {
@@ -1051,7 +1051,7 @@ func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins 
 			return
 		}
 		locks := st.locksHeldAt(ins, lockBefore, rootMap)
-		*out = append(*out, placeAccess{place: mp, kind: kind, instr: ins, fn: fn, locks: locks})
+		*out = append(*out, oxideAccess{place: mp, kind: kind, instr: ins, fn: fn, locks: locks})
 	}
 	addHeaderRead := func(v ssa.Value) {
 		p, ok := placeOf(v)
@@ -1066,7 +1066,7 @@ func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins 
 			return
 		}
 		locks := st.locksHeldAt(ins, lockBefore, rootMap)
-		*out = append(*out, placeAccess{place: mp.appendStep(placeStep{kind: stepHeader}), kind: placeAccessRead, instr: ins, fn: fn, locks: locks})
+		*out = append(*out, oxideAccess{place: mp.appendStep(oxideStep{kind: stepHeader}), kind: placeAccessRead, instr: ins, fn: fn, locks: locks})
 	}
 
 	switch x := ins.(type) {
@@ -1142,8 +1142,8 @@ func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins 
 						if mp, ok := mapPlaceToParent(p, rootMap); ok {
 							if parentG == nil || parentG.val(mp.root) != nil {
 								locks := st.locksHeldAt(ins, lockBefore, rootMap)
-								*out = append(*out, placeAccess{
-									place: mp.appendStep(placeStep{kind: stepWildcard}),
+								*out = append(*out, oxideAccess{
+									place: mp.appendStep(oxideStep{kind: stepWildcard}),
 									kind:  placeAccessWrite,
 									instr: ins,
 									fn:    fn,
@@ -1287,9 +1287,9 @@ func (st *state) collectOneInstrFootprint(parentG *graph, fn *ssa.Function, ins 
 
 // collectInstrAccesses extracts the parent's place accesses for a single instruction ins (including
 // following a sibling non-loop spawn closure if ins is a spawn!).
-func (st *state) collectInstrAccesses(g *graph, ins ssa.Instruction, lockBefore map[ssa.Instruction]lockset, depth int) ([]placeAccess, bool) {
+func (st *state) collectInstrAccesses(g *graph, ins ssa.Instruction, lockBefore map[ssa.Instruction]lockset, depth int) ([]oxideAccess, bool) {
 	if sp, ok := spawnOf(ins); ok {
-		if sp.repeated {
+		if sp.Repeated {
 			return nil, false
 		}
 		f, mc := sp.closure()
@@ -1303,7 +1303,7 @@ func (st *state) collectInstrAccesses(g *graph, ins ssa.Instruction, lockBefore 
 	}
 	// If ins is a pure address/derivation instruction (FieldAddr, IndexAddr, Slice, MakeClosure,
 	// etc.), trace forward to the actual memory operations that use it!
-	var out []placeAccess
+	var out []oxideAccess
 	seen := map[ssa.Instruction]bool{}
 	if !st.collectParentUseAccesses(g, ins, lockBefore, seen, depth, &out) {
 		return nil, false
@@ -1311,7 +1311,7 @@ func (st *state) collectInstrAccesses(g *graph, ins ssa.Instruction, lockBefore 
 	return out, true
 }
 
-func (st *state) collectParentUseAccesses(g *graph, ins ssa.Instruction, lockBefore map[ssa.Instruction]lockset, seen map[ssa.Instruction]bool, depth int, out *[]placeAccess) bool {
+func (st *state) collectParentUseAccesses(g *graph, ins ssa.Instruction, lockBefore map[ssa.Instruction]lockset, seen map[ssa.Instruction]bool, depth int, out *[]oxideAccess) bool {
 	if ins == nil || seen[ins] || depth > 8 {
 		return depth <= 8
 	}
@@ -1341,7 +1341,7 @@ func (st *state) collectParentUseAccesses(g *graph, ins ssa.Instruction, lockBef
 				continue
 			}
 			if sp, ok := spawnOf(ref); ok {
-				if sp.repeated {
+				if sp.Repeated {
 					return false
 				}
 				f, mc := sp.closure()
@@ -1403,7 +1403,7 @@ func (st *state) collectParentUseAccesses(g *graph, ins ssa.Instruction, lockBef
 	}
 }
 
-func (st *state) parentUseSafeAgainstChild(g *graph, t transfer, fu foundUse, childAccesses []placeAccess, hasJoin bool, joins map[ssa.Instruction]bool) bool {
+func (st *state) parentUseSafeAgainstChild(g *graph, t transfer, fu foundUse, childAccesses []oxideAccess, hasJoin bool, joins map[ssa.Instruction]bool) bool {
 	// Check synchronous immediately-invoked closure that joins the spawned goroutine via <-c
 	// before accessing any moved memory (e.g., func() { defer func() { v = 2 }(); <-c }()).
 	if st.syncClosureJoinsSpawn(g, t, fu.u.at) {
@@ -1465,7 +1465,7 @@ func rootsMayAlias(g *graph, a, b ssa.Value) bool {
 	return regA[nb.find()]
 }
 
-func commonLockProtects(ca, pa placeAccess) bool {
+func commonLockProtects(ca, pa oxideAccess) bool {
 	if len(ca.locks) == 0 || len(pa.locks) == 0 {
 		return false
 	}
@@ -1549,7 +1549,7 @@ func hasPostElemDeref(p place) bool {
 }
 
 // accessesConflict checks whether any access in child conflicts with any access in parent.
-func accessesConflict(g *graph, child, parent []placeAccess, hasJoin bool) bool {
+func accessesConflict(g *graph, child, parent []oxideAccess, hasJoin bool) bool {
 	for _, ca := range child {
 		for _, pa := range parent {
 			overlap := false
@@ -1666,7 +1666,7 @@ func (st *state) syncClosureJoinsSpawn(g *graph, t transfer, useIns ssa.Instruct
 		return false
 	}
 	sp, ok := spawnOf(t.instr)
-	if !ok || sp.repeated {
+	if !ok || sp.Repeated {
 		return false
 	}
 	f, mc := sp.closure()
@@ -1719,7 +1719,7 @@ func (st *state) syncClosureJoinsSpawn(g *graph, t transfer, useIns ssa.Instruct
 		if j >= len(cfn.FreeVars) {
 			continue
 		}
-		so := syncObject(g.fn, b)
+		so := syncObject(st, g.fn, b)
 		if so == nil || !so.isChan || len(so.releases) != 1 {
 			continue
 		}
@@ -1925,7 +1925,7 @@ func validChanMutex(mc *ssa.MakeChan) (chanMutexInfo, bool) {
 
 // attachChanMutexLocks computes which 1-slot buffered channel mutexes are definitely held at each
 // access's instruction in its containing function and appends them as exclusive heldLocks.
-func attachChanMutexLocks(g *graph, accs []placeAccess, chLocks []chanMutexInfo) []placeAccess {
+func attachChanMutexLocks(g *graph, accs []oxideAccess, chLocks []chanMutexInfo) []oxideAccess {
 	if len(accs) == 0 || len(chLocks) == 0 {
 		return accs
 	}
@@ -1946,7 +1946,7 @@ func attachChanMutexLocks(g *graph, accs []placeAccess, chLocks []chanMutexInfo)
 		}
 		return m[ins]
 	}
-	out := make([]placeAccess, len(accs))
+	out := make([]oxideAccess, len(accs))
 	for i, a := range accs {
 		out[i] = a
 		for _, info := range chLocks {
@@ -2058,9 +2058,9 @@ func computeChanMutexHeld(parentFn, fn *ssa.Function, info chanMutexInfo) map[ss
 // goroutine `f2` that synchronizes-after `f` (spawned at `t.instr`) via a local single-sender
 // channel `ch` (f releases ch after all its accesses, and f2 receives <-ch dominating all of f2's
 // accesses).
-func (st *state) siblingGoroutineChanHandoff(g *graph, t transfer, useIns ssa.Instruction, childAccs, siblingAccs []placeAccess) bool {
+func (st *state) siblingGoroutineChanHandoff(g *graph, t transfer, useIns ssa.Instruction, childAccs, siblingAccs []oxideAccess) bool {
 	sp1, ok := spawnOf(t.instr)
-	if !ok || sp1.repeated {
+	if !ok || sp1.Repeated {
 		return false
 	}
 	f1, mc1 := sp1.closure()
@@ -2087,7 +2087,7 @@ func (st *state) siblingGoroutineChanHandoff(g *graph, t transfer, useIns ssa.In
 		return false
 	}
 	sp2, ok := spawnOf(goIns2)
-	if !ok || sp2.repeated {
+	if !ok || sp2.Repeated {
 		return false
 	}
 	f2, mc2 := sp2.closure()
@@ -2121,7 +2121,7 @@ func (st *state) siblingGoroutineChanHandoff(g *graph, t transfer, useIns ssa.In
 	f2Graph := st.graphOf(f2)
 	// Look for a local channel (or channel cell) captured by both f1 and f2 where f1 is the sole sender/closer.
 	for _, b1 := range mc1.Bindings {
-		so := syncObject(g.fn, b1)
+		so := syncObject(st, g.fn, b1)
 		if so == nil || !so.isChan || len(so.releases) != 1 {
 			continue
 		}

@@ -153,16 +153,14 @@ func TestPoloniusBudgetFallback(t *testing.T) {
 	runOwnershipTestSrc(t, map[string]string{
 		"a.go": `package p
 
-type Point struct{ X, Y int }
-
 func fallbackOnBudgetOverflow() {
-	var pt Point
+	a := make([]int, 4)
 	done := make(chan struct{}, 1)
 	go func() {
-		pt.X = 1
+		a[0] = 1
 		done <- struct{}{}
 	}()
-	pt.Y = 2 // want "SAFE003:"
+	_ = a[1] // want "SAFE003:"
 	<-done
 }
 `,

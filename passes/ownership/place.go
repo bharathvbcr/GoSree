@@ -31,7 +31,7 @@ const (
 	stepHeader
 )
 
-type placeStep struct {
+type oxideStep struct {
 	kind  placeStepKind
 	field int
 	index int64
@@ -42,28 +42,28 @@ const maxPlaceDepth = 8
 
 type place struct {
 	root  ssa.Value
-	steps []placeStep
+	steps []oxideStep
 }
 
 func (p place) valid() bool { return p.root != nil }
 
-func (p place) appendStep(s placeStep) place {
+func (p place) appendStep(s oxideStep) place {
 	if len(p.steps) >= maxPlaceDepth {
 		// Truncating to prefix is strictly conservative because a prefix overlaps all extensions.
 		return p
 	}
-	steps := make([]placeStep, len(p.steps)+1)
+	steps := make([]oxideStep, len(p.steps)+1)
 	copy(steps, p.steps)
 	steps[len(p.steps)] = s
 	return place{root: p.root, steps: steps}
 }
 
-func (p place) withRoot(newRoot ssa.Value, prefix []placeStep) place {
+func (p place) withRoot(newRoot ssa.Value, prefix []oxideStep) place {
 	total := len(prefix) + len(p.steps)
 	if total > maxPlaceDepth {
 		total = maxPlaceDepth
 	}
-	steps := make([]placeStep, 0, total)
+	steps := make([]oxideStep, 0, total)
 	for _, s := range prefix {
 		if len(steps) >= maxPlaceDepth {
 			break
@@ -123,16 +123,16 @@ func placeOfDepth(v ssa.Value, depth int) (place, bool) {
 		if !ok {
 			return place{}, false
 		}
-		return base.appendStep(placeStep{kind: stepField, field: x.Field}), true
+		return base.appendStep(oxideStep{kind: stepField, field: x.Field}), true
 	case *ssa.Field:
 		base, ok := placeOfDepth(x.X, depth+1)
 		if !ok {
 			return place{}, false
 		}
-		p := base.appendStep(placeStep{kind: stepField, field: x.Field})
+		p := base.appendStep(oxideStep{kind: stepField, field: x.Field})
 		switch x.Type().Underlying().(type) {
 		case *types.Pointer, *types.Slice, *types.Map, *types.Interface, *types.Signature:
-			p = p.appendStep(placeStep{kind: stepDeref})
+			p = p.appendStep(oxideStep{kind: stepDeref})
 		}
 		return p, true
 	case *ssa.IndexAddr:
@@ -141,18 +141,18 @@ func placeOfDepth(v ssa.Value, depth int) (place, bool) {
 			return place{}, false
 		}
 		if idx, isConst := constNonNegInt(x.Index); isConst {
-			return base.appendStep(placeStep{kind: stepConstIndex, index: idx}), true
+			return base.appendStep(oxideStep{kind: stepConstIndex, index: idx}), true
 		}
-		return base.appendStep(placeStep{kind: stepWildcard}), true
+		return base.appendStep(oxideStep{kind: stepWildcard}), true
 	case *ssa.Index:
 		base, ok := placeOfDepth(x.X, depth+1)
 		if !ok {
 			return place{}, false
 		}
 		if idx, isConst := constNonNegInt(x.Index); isConst {
-			return base.appendStep(placeStep{kind: stepConstIndex, index: idx}), true
+			return base.appendStep(oxideStep{kind: stepConstIndex, index: idx}), true
 		}
-		return base.appendStep(placeStep{kind: stepWildcard}), true
+		return base.appendStep(oxideStep{kind: stepWildcard}), true
 	case *ssa.Slice:
 		base, ok := placeOfDepth(x.X, depth+1)
 		if !ok {
@@ -167,22 +167,22 @@ func placeOfDepth(v ssa.Value, depth int) (place, bool) {
 		}
 		if lowOK && x.High != nil {
 			if high, highOK := constNonNegInt(x.High); highOK && high >= low {
-				return base.appendStep(placeStep{kind: stepConstRange, index: low, high: high}), true
+				return base.appendStep(oxideStep{kind: stepConstRange, index: low, high: high}), true
 			}
 		}
-		return base.appendStep(placeStep{kind: stepWildcard}), true
+		return base.appendStep(oxideStep{kind: stepWildcard}), true
 	case *ssa.Lookup:
 		base, ok := placeOfDepth(x.X, depth+1)
 		if !ok {
 			return place{}, false
 		}
-		return base.appendStep(placeStep{kind: stepWildcard}), true
+		return base.appendStep(oxideStep{kind: stepWildcard}), true
 	case *ssa.Next:
 		base, ok := placeOfDepth(x.Iter, depth+1)
 		if !ok {
 			return place{}, false
 		}
-		return base.appendStep(placeStep{kind: stepWildcard}), true
+		return base.appendStep(oxideStep{kind: stepWildcard}), true
 	case *ssa.Range:
 		return placeOfDepth(x.X, depth+1)
 	case *ssa.UnOp:
@@ -195,7 +195,7 @@ func placeOfDepth(v ssa.Value, depth int) (place, bool) {
 			// pointer/slice/map from a cell produces a value whose further projections go through
 			// a dereference step.
 			if isIndirectElem(x.X.Type()) {
-				return base.appendStep(placeStep{kind: stepDeref}), true
+				return base.appendStep(oxideStep{kind: stepDeref}), true
 			}
 			return base, true
 		}
@@ -251,10 +251,19 @@ func placesOverlap(a, b place) bool {
 	return stepsOverlap(a.steps, b.steps)
 }
 
+func hasStepDeref(steps []oxideStep) bool {
+	for _, s := range steps {
+		if s.kind == stepDeref {
+			return true
+		}
+	}
+	return false
+}
+
 // stepsOverlap compares two projection paths from the same root.
 // A prefix always overlaps an extension (e.g. s overlaps s.x), except that a slice header
 // (stepHeader) does not overlap backing-array element accesses (stepDeref / stepConstIndex / stepWildcard).
-func stepsOverlap(a, b []placeStep) bool {
+func stepsOverlap(a, b []oxideStep) bool {
 	n := len(a)
 	if len(b) < n {
 		n = len(b)
@@ -264,24 +273,34 @@ func stepsOverlap(a, b []placeStep) bool {
 		if sa == sb {
 			continue
 		}
-		// Distinct struct fields are disjoint.
+		// Distinct struct fields are disjoint unless both paths subsequently dereference
+		// pointers/slices/maps stored in those fields (which may alias the same target).
 		if sa.kind == stepField && sb.kind == stepField {
-			return false
+			return hasStepDeref(a[i+1:]) && hasStepDeref(b[i+1:])
 		}
-		// Distinct constant indices are disjoint.
+		// Distinct constant indices are disjoint unless both paths subsequently dereference.
 		if sa.kind == stepConstIndex && sb.kind == stepConstIndex {
-			return false
+			return hasStepDeref(a[i+1:]) && hasStepDeref(b[i+1:])
 		}
 		// Constant index vs constant slice range [low, high).
 		if sa.kind == stepConstIndex && sb.kind == stepConstRange {
-			return sa.index >= sb.index && sa.index < sb.high
+			if sa.index >= sb.index && sa.index < sb.high {
+				return true
+			}
+			return hasStepDeref(a[i+1:]) && hasStepDeref(b[i+1:])
 		}
 		if sb.kind == stepConstIndex && sa.kind == stepConstRange {
-			return sb.index >= sa.index && sb.index < sa.high
+			if sb.index >= sa.index && sb.index < sa.high {
+				return true
+			}
+			return hasStepDeref(a[i+1:]) && hasStepDeref(b[i+1:])
 		}
 		// Constant slice range vs constant slice range.
 		if sa.kind == stepConstRange && sb.kind == stepConstRange {
-			return sa.index < sb.high && sb.index < sa.high
+			if sa.index < sb.high && sb.index < sa.high {
+				return true
+			}
+			return hasStepDeref(a[i+1:]) && hasStepDeref(b[i+1:])
 		}
 		// Slice header vs backing-array deref/element indexing are disjoint.
 		if sa.kind == stepHeader && (sb.kind == stepDeref || sb.kind == stepConstIndex || sb.kind == stepConstRange || sb.kind == stepWildcard) {
