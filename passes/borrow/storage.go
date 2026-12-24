@@ -13,6 +13,8 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/spawners"
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
@@ -576,6 +578,15 @@ func resolveInstructionPos(ins ssa.Instruction, fn *ssa.Function) token.Pos {
 	if pos.IsValid() {
 		return pos
 	}
+	if call, ok := ins.(*ssa.Call); ok {
+		for _, arg := range call.Common().Args {
+			if mc, ok := arg.(*ssa.MakeClosure); ok {
+				if yieldFn, ok := mc.Fn.(*ssa.Function); ok && yieldFn != nil && yieldFn.Syntax() != nil && yieldFn.Syntax().Pos().IsValid() {
+					return yieldFn.Syntax().Pos()
+				}
+			}
+		}
+	}
 	if val, ok := ins.(ssa.Value); ok {
 		if refs := val.Referrers(); refs != nil {
 			for _, ref := range *refs {
@@ -620,6 +631,27 @@ func (sc *storageChecker) varEscapes(v *types.Var, syntax ast.Node) bool {
 					return false
 				}
 			}
+		case *ast.CallExpr:
+			if sp, argOffset, ok := sc.matchASTSpawner(stmt); ok {
+				cbIdx := sp.CallbackArg - argOffset
+				if cbIdx >= 0 && cbIdx < len(stmt.Args) {
+					cbArg := stmt.Args[cbIdx]
+					if sp.SkipNil && sc.isNilExpr(cbArg) {
+						return true
+					}
+					if sc.exprUsesVar(cbArg, v) {
+						escapes = true
+						return false
+					}
+				}
+				for _, pIdx := range sp.PayloadArgs {
+					idx := pIdx - argOffset
+					if idx >= 0 && idx < len(stmt.Args) && sc.exprUsesVar(stmt.Args[idx], v) {
+						escapes = true
+						return false
+					}
+				}
+			}
 		case *ast.AssignStmt:
 			for i, lhs := range stmt.Lhs {
 				if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
@@ -635,6 +667,45 @@ func (sc *storageChecker) varEscapes(v *types.Var, syntax ast.Node) bool {
 		return true
 	})
 	return escapes
+}
+
+func (sc *storageChecker) matchASTSpawner(call *ast.CallExpr) (spawners.Spec, int, bool) {
+	fun := ast.Unparen(call.Fun)
+	switch idx := fun.(type) {
+	case *ast.IndexExpr:
+		fun = ast.Unparen(idx.X)
+	case *ast.IndexListExpr:
+		fun = ast.Unparen(idx.X)
+	}
+	var fn *types.Func
+	argOffset := 0
+	switch f := fun.(type) {
+	case *ast.SelectorExpr:
+		if sel, ok := sc.pass.TypesInfo.Selections[f]; ok {
+			fn, _ = sel.Obj().(*types.Func)
+			if sel.Kind() != types.MethodExpr {
+				argOffset = 1
+			}
+		} else if obj, ok := sc.pass.TypesInfo.Uses[f.Sel].(*types.Func); ok {
+			fn = obj
+		}
+	case *ast.Ident:
+		fn, _ = sc.pass.TypesInfo.Uses[f].(*types.Func)
+	}
+	if fn == nil {
+		return spawners.Spec{}, 0, false
+	}
+	_, spec, ok := spawners.LookupFunc(fn)
+	return spec, argOffset, ok
+}
+
+func (sc *storageChecker) isNilExpr(expr ast.Expr) bool {
+	id, ok := ast.Unparen(expr).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	_, isNil := sc.pass.TypesInfo.Uses[id].(*types.Nil)
+	return isNil
 }
 
 func (sc *storageChecker) exprUsesVar(expr ast.Expr, target *types.Var) bool {
@@ -1470,6 +1541,31 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 					}
 				}
 			}
+			// Check registered concurrent callback spawners (runtime.AddCleanup, runtime.SetFinalizer,
+			// time.AfterFunc, WaitGroup.Go, etc.) for captured or payload borrows.
+			if m, ok := spawners.MatchCall(ins.Common()); ok {
+				checkSpawnVal := func(v ssa.Value) {
+					if v == nil {
+						return
+					}
+					if isBorrowVal[v] {
+						sc.report(pos, StorageViolation,
+							"goroutine cannot capture second-class borrow")
+					}
+					if fld, ok := structHoldsBorrow[v]; ok {
+						sc.report(pos, StorageViolation, fmt.Sprintf(
+							"borrow stored in struct field '%s' escapes stack frame", fld))
+					}
+					if fld, ok := derivedHolderField(structHoldsBorrow, v); ok {
+						sc.report(pos, StorageViolation, fmt.Sprintf(
+							"borrow stored in struct field '%s' escapes stack frame", fld))
+					}
+				}
+				checkSpawnVal(m.Callback)
+				for _, arg := range m.Payloads {
+					checkSpawnVal(arg)
+				}
+			}
 			// Check built-in append(s, t)
 			if b, ok := ins.Common().Value.(*ssa.Builtin); ok && b.Name() == "append" {
 				for _, arg := range ins.Common().Args[1:] {
@@ -1536,6 +1632,15 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 									"package variable '%s' cannot store second-class borrow", gName))
 							}
 						}
+						if calleeSpawnsParam(bodyFn, i) {
+							if fld != "" {
+								sc.report(pos, StorageViolation, fmt.Sprintf(
+									"borrow stored in struct field '%s' escapes stack frame", fld))
+							} else {
+								sc.report(pos, StorageViolation,
+									"goroutine cannot capture second-class borrow")
+							}
+						}
 						if calleeReturnsParam(bodyFn, i) && canHoldBorrow(ins.Type()) {
 							if valIsBorrow {
 								isBorrowVal[ins] = true
@@ -1544,6 +1649,26 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 								structHoldsBorrow[ins] = fld
 							}
 						}
+					}
+				}
+			} else if _, isBuiltin := ins.Common().Value.(*ssa.Builtin); !isBuiltin && ins.Common().StaticCallee() == nil {
+				for i, arg := range ins.Common().Args {
+					if !isBorrowCapturingClosure(arg, isBorrowVal, structHoldsBorrow) {
+						continue
+					}
+					if isVerifiedSyncDynamicCallee(ins.Common(), i) {
+						continue
+					}
+					fld := structHoldsBorrow[arg]
+					if fld == "" {
+						fld, _ = derivedHolderField(structHoldsBorrow, arg)
+					}
+					if fld != "" {
+						sc.report(pos, StorageViolation, fmt.Sprintf(
+							"borrow stored in struct field '%s' escapes stack frame", fld))
+					} else {
+						sc.report(pos, StorageViolation,
+							"closure capturing second-class borrow cannot escape to dynamic callee")
 					}
 				}
 			}
@@ -1765,6 +1890,156 @@ func calleeStoresParamInGlobal(callee *ssa.Function, paramIdx int) string {
 		}
 	}
 	return ""
+}
+
+func calleeSpawnsParam(callee *ssa.Function, paramIdx int) bool {
+	if callee == nil || paramIdx < 0 || paramIdx >= len(callee.Params) || len(callee.Blocks) == 0 {
+		return false
+	}
+	p := callee.Params[paramIdx]
+	pCells := map[*ssa.Alloc]bool{}
+	for _, b := range callee.Blocks {
+		for _, ins := range b.Instrs {
+			if st, ok := ins.(*ssa.Store); ok {
+				if st.Val == p || isDerivedFrom(st.Val, p) {
+					if alloc, ok := st.Addr.(*ssa.Alloc); ok {
+						pCells[alloc] = true
+					}
+				}
+			}
+		}
+	}
+	usesParam := func(v ssa.Value) bool {
+		if v == p || isDerivedFrom(v, p) {
+			return true
+		}
+		if alloc, ok := v.(*ssa.Alloc); ok && pCells[alloc] {
+			return true
+		}
+		if unop, ok := v.(*ssa.UnOp); ok && unop.Op == token.MUL {
+			if alloc, ok := unop.X.(*ssa.Alloc); ok && pCells[alloc] {
+				return true
+			}
+		}
+		return false
+	}
+	for _, b := range callee.Blocks {
+		for _, ins := range b.Instrs {
+			goIns, ok := ins.(*ssa.Go)
+			if !ok {
+				continue
+			}
+			cc := goIns.Common()
+			if usesParam(cc.Value) {
+				return true
+			}
+			if mc, ok := cc.Value.(*ssa.MakeClosure); ok {
+				for _, bind := range mc.Bindings {
+					if usesParam(bind) {
+						return true
+					}
+				}
+			}
+			for _, arg := range cc.Args {
+				if usesParam(arg) {
+					return true
+				}
+				if mc, ok := arg.(*ssa.MakeClosure); ok {
+					for _, bind := range mc.Bindings {
+						if usesParam(bind) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isBorrowCapturingClosure(arg ssa.Value, isBorrowVal map[ssa.Value]bool, structHoldsBorrow map[ssa.Value]string) bool {
+	if arg == nil || arg.Type() == nil {
+		return false
+	}
+	if _, isSig := arg.Type().Underlying().(*types.Signature); !isSig {
+		return false
+	}
+	if isBorrowVal[arg] || structHoldsBorrow[arg] != "" {
+		return true
+	}
+	_, ok := derivedHolderField(structHoldsBorrow, arg)
+	return ok
+}
+
+func isVerifiedSyncDynamicCallee(cc *ssa.CallCommon, paramIdx int) bool {
+	if cc == nil || cc.IsInvoke() {
+		return false
+	}
+	seen := map[ssa.Value]bool{}
+	found := false
+	var walk func(ssa.Value) bool
+	walk = func(v ssa.Value) bool {
+		if v == nil {
+			return false
+		}
+		if seen[v] {
+			return true
+		}
+		seen[v] = true
+		switch x := v.(type) {
+		case *ssa.Call:
+			xc := x.Common()
+			if xc.IsInvoke() {
+				return false
+			}
+			callee := xc.StaticCallee()
+			if callee == nil {
+				return false
+			}
+			if o := callee.Origin(); o != nil {
+				callee = o
+			}
+			if obj, ok := callee.Object().(*types.Func); ok && obj != nil && kinds.IsSyncIterator(obj.Origin().FullName()) {
+				found = true
+				return true
+			}
+			return false
+		case *ssa.Function:
+			bodyFn := x
+			if o := bodyFn.Origin(); o != nil && len(o.Blocks) > 0 {
+				bodyFn = o
+			}
+			if len(bodyFn.Blocks) == 0 {
+				return false
+			}
+			if calleeStoresParamInGlobal(bodyFn, paramIdx) != "" || calleeSpawnsParam(bodyFn, paramIdx) {
+				return false
+			}
+			found = true
+			return true
+		case *ssa.MakeClosure:
+			fn, ok := x.Fn.(*ssa.Function)
+			if !ok || fn == nil {
+				return false
+			}
+			return walk(fn)
+		case *ssa.ChangeType:
+			return walk(x.X)
+		case *ssa.Phi:
+			if len(x.Edges) == 0 {
+				return false
+			}
+			for _, e := range x.Edges {
+				if !walk(e) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	return walk(cc.Value) && found
 }
 
 func calleeReturnsParam(callee *ssa.Function, paramIdx int) bool {
