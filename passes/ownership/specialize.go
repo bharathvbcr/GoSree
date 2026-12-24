@@ -228,7 +228,7 @@ func (st *state) analyzeWrapperDepth(callee *ssa.Function, cbParam int, depth in
 		if !slices.Contains(cbVals, u.Call.Value) || usedAsArgAny(u, cbVals, -1) {
 			return wrapperInfo{}
 		}
-		if reachableAfter(u)(u) {
+		if ssautil.ReachableAfter(u)(u) {
 			return wrapperInfo{}
 		}
 		return wrapperInfo{kind: wrapperOneShot}
@@ -238,7 +238,7 @@ func (st *state) analyzeWrapperDepth(callee *ssa.Function, cbParam int, depth in
 		return st.analyzeWrapperInnerClosure(callee, cbParam, u, depth, visiting)
 
 	case *ssa.Call:
-		if reachableAfter(u)(u) {
+		if ssautil.ReachableAfter(u)(u) {
 			return wrapperInfo{}
 		}
 		cc := u.Common()
@@ -246,13 +246,13 @@ func (st *state) analyzeWrapperDepth(callee *ssa.Function, cbParam int, depth in
 			return wrapperInfo{}
 		}
 		// Check hardcoded one-shot spawner (e.g. wg.Go(fn), eg.Go(fn)).
-		if sp, ok := spawnOf(u); ok && !sp.repeated && slices.Contains(cbVals, sp.fn) && !usedAsArgAny(u, cbVals, sp.arg) {
-			if sp.wait != "" {
+		if sp, ok := spawnOf(u); ok && !sp.Repeated && slices.Contains(cbVals, sp.fn) && !usedAsArgAny(u, cbVals, sp.arg) {
+			if sp.Wait != "" {
 				if recv := sp.receiver(); recv != nil {
 					if pIdx, fPath, ok := traceParamFieldPath(callee, recv); ok {
 						return wrapperInfo{
 							kind:   wrapperBarrier,
-							target: waitTarget{paramIdx: pIdx, fieldPath: fPath, waitMethod: sp.wait},
+							target: waitTarget{paramIdx: pIdx, fieldPath: fPath, waitMethod: sp.Wait},
 						}
 					}
 				}
@@ -300,7 +300,7 @@ func (st *state) analyzeWrapperInnerClosure(callee *ssa.Function, cbParam int, i
 			spawnIns = r
 		}
 	}
-	if spawnIns == nil || reachableAfter(spawnIns)(spawnIns) {
+	if spawnIns == nil || ssautil.ReachableAfter(spawnIns)(spawnIns) {
 		return wrapperInfo{}
 	}
 
@@ -340,13 +340,13 @@ func (st *state) analyzeWrapperInnerClosure(callee *ssa.Function, cbParam int, i
 		if cc.IsInvoke() {
 			return wrapperInfo{}
 		}
-		if sp, ok := spawnOf(s); ok && !sp.repeated && sp.fn == innerMC && !usedAsArg(s, innerMC, sp.arg) {
-			if sp.wait != "" {
+		if sp, ok := spawnOf(s); ok && !sp.Repeated && sp.fn == innerMC && !usedAsArg(s, innerMC, sp.arg) {
+			if sp.Wait != "" {
 				if recv := sp.receiver(); recv != nil {
 					if pIdx, fPath, ok := traceParamFieldPath(callee, recv); ok {
 						return wrapperInfo{
 							kind:   wrapperBarrier,
-							target: waitTarget{paramIdx: pIdx, fieldPath: fPath, waitMethod: sp.wait},
+							target: waitTarget{paramIdx: pIdx, fieldPath: fPath, waitMethod: sp.Wait},
 						}
 					}
 				}
@@ -418,7 +418,7 @@ func verifyCallbackCallsInInner(fv *ssa.FreeVar) (calls []ssa.Instruction, defer
 				if x.Common().Value != fv || usedAsArg(x, fv, -1) {
 					return nil, nil, false
 				}
-				if reachableAfter(x)(x) {
+				if ssautil.ReachableAfter(x)(x) {
 					return nil, nil, false
 				}
 				calls = append(calls, x)
@@ -426,7 +426,7 @@ func verifyCallbackCallsInInner(fv *ssa.FreeVar) (calls []ssa.Instruction, defer
 				if x.Common().Value != fv || usedAsArg(x, fv, -1) {
 					return nil, nil, false
 				}
-				if reachableAfter(x)(x) {
+				if ssautil.ReachableAfter(x)(x) {
 					return nil, nil, false
 				}
 				calls = append(calls, x)
@@ -449,7 +449,7 @@ func verifyCallbackCallsInInner(fv *ssa.FreeVar) (calls []ssa.Instruction, defer
 					if x.Common().Value != v || usedAsArg(x, v, -1) {
 						return nil, nil, false
 					}
-					if reachableAfter(x)(x) {
+					if ssautil.ReachableAfter(x)(x) {
 						return nil, nil, false
 					}
 					calls = append(calls, x)
@@ -457,7 +457,7 @@ func verifyCallbackCallsInInner(fv *ssa.FreeVar) (calls []ssa.Instruction, defer
 					if x.Common().Value != v || usedAsArg(x, v, -1) {
 						return nil, nil, false
 					}
-					if reachableAfter(x)(x) {
+					if ssautil.ReachableAfter(x)(x) {
 						return nil, nil, false
 					}
 					calls = append(calls, x)
@@ -557,7 +557,7 @@ func findWaitGroupBarrier(callee *ssa.Function, innerMC *ssa.MakeClosure, innerF
 					badOp = true
 					return
 				}
-				if reachableAfter(c)(c) || !dominates(c, spawnIns) {
+				if ssautil.ReachableAfter(c)(c) || !ssautil.Dominates(c, spawnIns) {
 					badOp = true
 					return
 				}
@@ -855,7 +855,7 @@ func (st *state) computeSpecializedJoins(g *graph, callIns *ssa.Call, t transfer
 	}
 
 	// 2. Captured sync object (local channel / local WaitGroup) when wrapper call is outside a loop.
-	if !reachableAfter(callIns)(callIns) {
+	if !ssautil.ReachableAfter(callIns)(callIns) {
 		var accesses []ssa.Instruction
 		var defers []*ssa.Defer
 		ssautil.ForEachInstr(f, func(ins ssa.Instruction) {
@@ -876,7 +876,7 @@ func (st *state) computeSpecializedJoins(g *graph, callIns *ssa.Call, t transfer
 			}
 		})
 		for _, b := range mc.Bindings {
-			so := syncObjectWithSpawn(g.fn, b, callIns)
+			so := syncObjectWithSpawn(st, g.fn, b, callIns)
 			if so == nil {
 				continue
 			}
@@ -996,7 +996,7 @@ func (st *state) closureIsOneShotWrapperBody(fn *ssa.Function) bool {
 				if _, dbg := r.(*ssa.DebugRef); dbg {
 					continue
 				}
-				if sp, ok := spawnOf(r); ok && sp.fn == mc && !sp.repeated && !usedAsArg(r, mc, sp.arg) {
+				if sp, ok := spawnOf(r); ok && sp.fn == mc && !sp.Repeated && !usedAsArg(r, mc, sp.arg) {
 					continue
 				}
 				callIns, ok := r.(*ssa.Call)
@@ -1695,7 +1695,7 @@ func (sg *specGraph) applySpecTargets(ins ssa.Instruction, cc *ssa.CallCommon, r
 			freshResult: sp.freshResult,
 			links:       sp.links,
 		}
-		sg.link(cc, synth, result, -1, published, rc)
+		sg.link(cc, synth, result, nil, published, rc)
 	}
 	for i, a := range cc.Args {
 		an := sg.val(a)
@@ -1760,7 +1760,7 @@ func (sg *specGraph) applySpecResult(ins ssa.Instruction, cc *ssa.CallCommon, ca
 		links:       spec.links,
 	}
 	name := calleeName(callee)
-	sg.link(cc, synth, result, -1, published, rc)
+	sg.link(cc, synth, result, nil, published, rc)
 	for i, a := range cc.Args {
 		an := sg.val(a)
 		if an == nil {

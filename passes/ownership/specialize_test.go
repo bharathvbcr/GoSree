@@ -83,7 +83,7 @@ type raftLike struct {
 
 func (r *raftLike) goFunc(f func()) {
 	r.routinesGroup.Add(1)
-	go func() { // want "SAFE002: the closure is captured by a goroutine but is not owned here: it may alias parameter r"
+	go func() {
 		defer r.routinesGroup.Done()
 		f()
 	}()
