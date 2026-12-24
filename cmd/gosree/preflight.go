@@ -85,12 +85,45 @@ func parseTags(s string) ([]string, error) {
 	return tags, nil
 }
 
+// knownDriverFlags are the non-analyzer flags accepted by the driver.
+var knownDriverFlags = map[string]bool{
+	"V": true, "all": true, "c": true, "cpuprofile": true, "debug": true,
+	"diff": true, "fix": true, "flags": true, "json": true, "memprofile": true,
+	"source": true, "tags": true, "test": true, "trace": true, "v": true,
+	"help": true, "h": true,
+}
+
 // plan is what gosree does with its command line before the driver sees it.
 type plan struct {
-	args     []string // the arguments the driver gets (without argv[0])
-	tags     []string // validated build tags passed explicitly to go list and packages.Load
-	json     bool     // -json: the driver exits 0 even with findings, so gosree re-derives the exit code
-	warnings []string // printed to stderr before the run
+	args        []string // the arguments the driver gets (without argv[0])
+	tags        []string // validated build tags passed explicitly to go list and packages.Load
+	flagEnd     int      // index in args of the first positional argument or "--"
+	meta        bool     // -V, truthy -help/-h, last truthy -flags, or leading "help" positional argument
+	unknownFlag bool     // a flag not in knownDriverFlags or analyzers
+	warnings    []string // printed to stderr before the run
+}
+
+// positional returns the non-flag arguments (starting at flagEnd), including any leading "--".
+func (p plan) positional() []string {
+	return p.args[p.flagEnd:]
+}
+
+// packageArgs returns the non-flag arguments representing packages, stripping any leading "--".
+func (p plan) packageArgs() []string {
+	rest := p.positional()
+	if len(rest) > 0 && rest[0] == "--" {
+		rest = rest[1:]
+	}
+	return rest
+}
+
+// hasHelpSubcommand reports whether positional starts with the "help" subcommand
+// (allowing a leading "--" separator, matching flag.FlagSet.Parse).
+func hasHelpSubcommand(positional []string) bool {
+	if len(positional) > 0 && positional[0] == "--" {
+		positional = positional[1:]
+	}
+	return len(positional) > 0 && positional[0] == "help"
 }
 
 // parseCommandLine reads the flags that decide what a run covers or what its exit status means.
@@ -124,12 +157,15 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 	for _, f := range flags {
 		name := f.name
 		truthy := f.truthy
+		if !knownDriverFlags[name] && !known[name] {
+			p.unknownFlag = true
+		}
 		switch {
 		case name == "V":
-			return plan{args: args}, nil // the driver answers this without analysing anything
+			return plan{args: args, flagEnd: end, meta: true, unknownFlag: p.unknownFlag}, nil // the driver answers this without analysing anything
 		case name == "help" || name == "h":
 			if truthy() {
-				return plan{args: args}, nil
+				return plan{args: args, flagEnd: end, meta: true, unknownFlag: p.unknownFlag}, nil
 			}
 			// The driver does not define -help or -h: the flag package prints usage and exits 0 for
 			// any value, so -h=false would pass code it never analysed. Drop it and keep checking.
@@ -149,8 +185,6 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 			}
 			rawTags = append(rawTags, f.value)
 			continue // consumed here: passed explicitly to go list and packages.Load
-		case name == "json":
-			p.json = truthy()
 		case name == "test":
 			testsOff = !truthy() // like every flag, the last -test decides
 			record("test", !testsOff)
@@ -163,9 +197,8 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 		}
 		kept = append(kept, args[f.start:f.end]...)
 	}
-	p.args = append(kept, args[end:]...)
 	if printFlags {
-		return plan{args: args}, nil // the driver prints its flags and exits without analysing
+		return plan{args: args, flagEnd: end, meta: true, unknownFlag: p.unknownFlag}, nil // the driver prints its flags and exits without analysing
 	}
 	for _, raw := range rawTags {
 		tags, err := parseTags(raw)
@@ -178,6 +211,9 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 			}
 		}
 	}
+	p.flagEnd = len(kept)
+	p.args = append(kept, args[end:]...)
+	p.meta = hasHelpSubcommand(args[end:])
 
 	for _, name := range changed {
 		p.warnings = append(p.warnings, fmt.Sprintf("-%s was given more than once with different values: the last, -%s=%t, decides", name, name, given[name]))
@@ -222,7 +258,7 @@ func hasFalse(enabled map[string]bool, name string) bool {
 var covers = map[string]string{
 	"safeannot":     "directive parsing, SAFE007",
 	"safeunsafe":    "SAFE001, the unsafe ban",
-	"safeownership": "the ownership and sharing rules SAFE002 to SAFE009 and CAP003",
+	"safeownership": "the ownership and sharing rules SAFE002 to SAFE010 and CAP003",
 	"borrow":        "the borrow rules",
 	"safeerr":       "the error-discipline rules ERR001 to ERR005",
 	"safestale":     "stale escape hatches, SAFE007",

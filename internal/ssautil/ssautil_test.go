@@ -163,3 +163,206 @@ func deep() *int {
 		t.Fatalf("GlobalRoot(deep, 4) = (%v, %v, %v), want (nil, false, true)", g, ok, cut)
 	}
 }
+
+func findCall(t *testing.T, fn *ssa.Function, calleeName string) ssa.Instruction {
+	t.Helper()
+	for _, b := range fn.Blocks {
+		for _, ins := range b.Instrs {
+			if c, ok := ins.(*ssa.Call); ok {
+				if callee := c.Call.StaticCallee(); callee != nil && callee.Name() == calleeName {
+					return c
+				}
+			}
+		}
+	}
+	t.Fatalf("call to %s not found in %s", calleeName, fn.Name())
+	return nil
+}
+
+func TestDominates(t *testing.T) {
+	pkg := buildSSA(t, `package p
+
+func mark1() {}
+func mark2() {}
+func mark3() {}
+func mark4() {}
+
+func seq() {
+	mark1()
+	mark2()
+}
+
+func branch(cond bool) {
+	mark1()
+	if cond {
+		mark2()
+	} else {
+		mark3()
+	}
+	mark4()
+}
+
+func other() {
+	mark1()
+}
+`)
+	seqFn := pkg.Func("seq")
+	s1 := findCall(t, seqFn, "mark1")
+	s2 := findCall(t, seqFn, "mark2")
+	orphan := &ssa.Return{}
+	other1 := findCall(t, pkg.Func("other"), "mark1")
+
+	// Nil and orphan guards.
+	if ssautil.Dominates(nil, s1) {
+		t.Error("Dominates(nil, s1) = true, want false")
+	}
+	if ssautil.Dominates(s1, nil) {
+		t.Error("Dominates(s1, nil) = true, want false")
+	}
+	if ssautil.Dominates(nil, nil) {
+		t.Error("Dominates(nil, nil) = true, want false")
+	}
+	if ssautil.Dominates(orphan, s1) {
+		t.Error("Dominates(orphan, s1) = true, want false")
+	}
+	if ssautil.Dominates(s1, orphan) {
+		t.Error("Dominates(s1, orphan) = true, want false")
+	}
+	if ssautil.Dominates(orphan, orphan) {
+		t.Error("Dominates(orphan, orphan) = true, want false")
+	}
+
+	// Cross-function pairs must return false.
+	if ssautil.Dominates(s1, other1) {
+		t.Error("Dominates(s1, other1) = true, want false")
+	}
+
+	// Same-block ordering is strict.
+	if !ssautil.Dominates(s1, s2) {
+		t.Error("Dominates(s1, s2) = false, want true")
+	}
+	if ssautil.Dominates(s2, s1) {
+		t.Error("Dominates(s2, s1) = true, want false")
+	}
+	if ssautil.Dominates(s1, s1) {
+		t.Error("Dominates(s1, s1) = true, want false")
+	}
+
+	// Cross-block dominance in diamond CFG.
+	brFn := pkg.Func("branch")
+	b1 := findCall(t, brFn, "mark1")
+	b2 := findCall(t, brFn, "mark2")
+	b3 := findCall(t, brFn, "mark3")
+	b4 := findCall(t, brFn, "mark4")
+
+	if !ssautil.Dominates(b1, b2) || !ssautil.Dominates(b1, b3) || !ssautil.Dominates(b1, b4) {
+		t.Error("entry mark1 should dominate all subsequent calls in branch")
+	}
+	if ssautil.Dominates(b2, b4) {
+		t.Error("Dominates(then-branch, join) = true, want false")
+	}
+	if ssautil.Dominates(b3, b4) {
+		t.Error("Dominates(else-branch, join) = true, want false")
+	}
+	if ssautil.Dominates(b2, b3) {
+		t.Error("Dominates(then-branch, else-branch) = true, want false")
+	}
+}
+
+func TestReachableAfter(t *testing.T) {
+	pkg := buildSSA(t, `package p
+
+func mark1() {}
+func mark2() {}
+func mark3() {}
+func mark4() {}
+
+func seq() {
+	mark1()
+	mark2()
+}
+
+func loop(n int) {
+	mark1()
+	for i := 0; i < n; i++ {
+		mark2()
+		mark3()
+	}
+	mark4()
+}
+
+func other() {
+	mark1()
+}
+`)
+	seqFn := pkg.Func("seq")
+	s1 := findCall(t, seqFn, "mark1")
+	s2 := findCall(t, seqFn, "mark2")
+	orphan := &ssa.Return{}
+	other1 := findCall(t, pkg.Func("other"), "mark1")
+
+	// Nil and orphan guards.
+	if ssautil.ReachableAfter(nil)(s1) {
+		t.Error("ReachableAfter(nil)(s1) = true, want false")
+	}
+	if ssautil.ReachableAfter(orphan)(s1) {
+		t.Error("ReachableAfter(orphan)(s1) = true, want false")
+	}
+	afterS1 := ssautil.ReachableAfter(s1)
+	if afterS1(nil) {
+		t.Error("ReachableAfter(s1)(nil) = true, want false")
+	}
+	if afterS1(orphan) {
+		t.Error("ReachableAfter(s1)(orphan) = true, want false")
+	}
+
+	// Cross-function pair must return false.
+	if afterS1(other1) {
+		t.Error("ReachableAfter(s1)(other1) = true, want false")
+	}
+
+	// Same-block ordering without a loop.
+	if !afterS1(s2) {
+		t.Error("ReachableAfter(s1)(s2) = false, want true")
+	}
+	if afterS1(s1) {
+		t.Error("ReachableAfter(s1)(s1) = true, want false in acyclic block")
+	}
+	if ssautil.ReachableAfter(s2)(s1) {
+		t.Error("ReachableAfter(s2)(s1) = true, want false in acyclic block")
+	}
+
+	// Loop back-edges: instructions in the loop body can reach themselves and earlier loop body instructions.
+	loopFn := pkg.Func("loop")
+	l1 := findCall(t, loopFn, "mark1")
+	l2 := findCall(t, loopFn, "mark2")
+	l3 := findCall(t, loopFn, "mark3")
+	l4 := findCall(t, loopFn, "mark4")
+
+	afterL1 := ssautil.ReachableAfter(l1)
+	if afterL1(l1) {
+		t.Error("ReachableAfter(pre-loop)(pre-loop) = true, want false")
+	}
+	if !afterL1(l2) || !afterL1(l3) || !afterL1(l4) {
+		t.Error("pre-loop mark1 should reach loop body and post-loop")
+	}
+
+	afterL3 := ssautil.ReachableAfter(l3)
+	if !afterL3(l3) {
+		t.Error("ReachableAfter(loop-body)(self) = false, want true via back-edge")
+	}
+	if !afterL3(l2) {
+		t.Error("ReachableAfter(l3)(earlier l2 in same loop) = false, want true via back-edge")
+	}
+	if !afterL3(l4) {
+		t.Error("ReachableAfter(l3)(post-loop l4) = false, want true")
+	}
+	if afterL3(l1) {
+		t.Error("ReachableAfter(l3)(pre-loop l1) = true, want false")
+	}
+
+	afterL4 := ssautil.ReachableAfter(l4)
+	if afterL4(l2) || afterL4(l3) || afterL4(l4) {
+		t.Error("post-loop mark4 should not reach loop body or itself")
+	}
+}

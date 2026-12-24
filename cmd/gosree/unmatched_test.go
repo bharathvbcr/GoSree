@@ -29,6 +29,15 @@ func TestUnmatchedWildcards(t *testing.T) {
 		{[]string{"./a", "./broken/..."}, nil}, // could not ask: no claim
 		{[]string{"./a", "./plain"}, nil},      // not a wildcard
 		{[]string{"-V=full", "./a", "./empty/..."}, nil},
+		{[]string{"-flags=false", "./a", "./empty/..."}, []string{"./empty/..."}},
+		{[]string{"-flags", "-flags=false", "./a", "./empty/..."}, []string{"./empty/..."}},
+		{[]string{"-flags=false", "-flags", "./a", "./empty/..."}, nil},
+		{[]string{"-h=false", "./a", "./empty/..."}, []string{"./empty/..."}},
+		{[]string{"-help=false", "./a", "./empty/..."}, []string{"./empty/..."}},
+		{[]string{"help", "./empty/..."}, nil},
+		{[]string{"help", "./a", "./empty/..."}, nil},
+		{[]string{"--", "help", "./empty/..."}, nil},
+		{[]string{"--", "./a", "./empty/..."}, []string{"./empty/..."}},
 		{[]string{"-tags", "x", "./a", "./empty/..."}, []string{"./empty/..."}},
 	} {
 		if got := unmatchedWildcards(tc.args, list); !slices.Equal(got, tc.want) {
