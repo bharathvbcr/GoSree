@@ -11,7 +11,10 @@ import (
 
 	"golang.org/x/tools/go/ssa"
 
+	"github.com/bharathvbcr/gosree/internal/alias"
 	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/spawners"
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
@@ -63,22 +66,7 @@ type event struct {
 
 func (e event) accountedTo(param int) bool { return e.byContract == param+1 }
 
-type node struct {
-	parent  *node
-	pointee *node
-	events  []event
-	size    uint32
-}
-
-func (n *node) find() *node {
-	for n.parent != nil {
-		if n.parent.parent != nil {
-			n.parent = n.parent.parent
-		}
-		n = n.parent
-	}
-	return n
-}
+type node = alias.Node[[]event]
 
 type transfer struct {
 	instr        ssa.Instruction
@@ -93,12 +81,17 @@ type transfer struct {
 	// closure that captured the variable publishes it (transferHeld). The variable and its
 	// value are one region, so the checks read v's as for any transfer.
 	held bool
+	// guardedStore: v is a non-shareable value stored into //gosree:guarded_by memory
+	// (guardedSlot). checkTransfer checks post-store uses (SAFE003) that execute without
+	// holding guardedSlot's mutex, skipping exempt stores (guardExempt) and SAFE002/SAFE004.
+	guardedStore bool
+	guardedSlot  slot
 }
 
 type graph struct {
 	st         *state
 	fn         *ssa.Function
-	nodes      map[ssa.Value]*node
+	alias      *alias.Graph[[]event]
 	transfers  []transfer
 	final      map[ssa.Value]bool
 	ownedFree  bool
@@ -114,6 +107,12 @@ type graph struct {
 	// cutCalls are the calls whose callees could not all be found while they pass an argument one
 	// of them could publish (applyCallContract). checkTransfers reports them (TransferCut).
 	cutCalls []ssa.Instruction
+	// closureSkip records closure bindings that access only read-only Shareable fields (and have
+	// no conflicting post-capture parent write) and are therefore omitted from the closure region.
+	closureSkip map[*ssa.MakeClosure]map[int]bool
+	// closureProj records non-escaping field-path projections for closure bindings so checkUseAfter
+	// and computeJoins can operate at projected place granularity.
+	closureProj map[*ssa.MakeClosure]map[int]freeVarProjection
 	// releaseParams / releaseFree / releasesGlobal track mutex unlocks reachable from parameters,
 	// free variables, or package globals even when the mutex or struct type is shareable.
 	releaseParams  []bool
@@ -128,13 +127,73 @@ func (st *state) buildGraph(fn *ssa.Function) *graph {
 	g := &graph{
 		st:            st,
 		fn:            fn,
-		nodes:         map[ssa.Value]*node{},
 		idx:           map[ssa.Instruction]int{},
 		regions:       map[*node]map[*node]bool{},
 		regionVals:    map[*node][]ssa.Value{},
 		releaseParams: make([]bool, len(fn.Params)),
 		releaseFree:   make([]bool, len(fn.FreeVars)),
 	}
+	g.alias = alias.New[[]event](alias.Hooks[[]event]{
+		Filter: func(v ssa.Value) bool {
+			if _, guarded := g.st.localGuards[v]; guarded {
+				// A guarded local's cell is shared by design; SAFE009 checks its accesses.
+				return false
+			}
+			if g.final[v] {
+				return false
+			}
+			switch v := v.(type) {
+			case *ssa.Const, *ssa.Function, *ssa.Builtin:
+				return false
+			case *ssa.Global:
+				return true
+			case *ssa.Alloc:
+				return !g.st.cls.Shareable(v.Type())
+			case *ssa.UnOp:
+				if v.Op == token.MUL && g.final[v.X] {
+					// Loading from a final shareable cell yields a proven-shareable value.
+					return false
+				}
+				return !isProvenShareable(g.st, v)
+			default:
+				return !isProvenShareable(g.st, v)
+			}
+		},
+		OnNewNode: func(v ssa.Value, n *node) {
+			if gv, ok := v.(*ssa.Global); ok {
+				d := "package variable " + gv.Name()
+				n.Data = append(n.Data,
+					event{kind: evForeign, pos: gv.Pos(), desc: d, param: -1, free: -1, global: gv},
+					event{kind: evEscape, pos: gv.Pos(), desc: "stored in " + d, param: -1, free: -1, global: gv})
+			}
+		},
+		OnUnion: func(dst, src *node) {
+			dst.Data = append(dst.Data, src.Data...)
+			src.Data = nil
+		},
+		OnNilSource: func(ins ssa.Instruction, dst *node, src ssa.Value) {
+			switch ins.(type) {
+			case *ssa.FieldAddr, *ssa.Field:
+				g.add(dst, ev(evForeign, ins, "a field of shared value "+src.Type().String()))
+			case *ssa.IndexAddr, *ssa.Index:
+				g.add(dst, ev(evForeign, ins, "an element of shared value "+src.Type().String()))
+			case *ssa.ChangeInterface:
+				g.add(dst, ev(evForeign, ins, "conversion of a shared interface value"))
+			case *ssa.TypeAssert:
+				g.add(dst, ev(evForeign, ins, "type assertion on a value of shared type "+src.Type().String()))
+			case *ssa.UnOp:
+				g.add(dst, ev(evForeign, ins, "load through a shared pointer of type "+src.Type().String()))
+			}
+		},
+		OnNilDest: func(ins ssa.Instruction, val *node, _ ssa.Value) {
+			switch ins.(type) {
+			case *ssa.Store:
+				g.add(val, ev(evEscape, ins, "stored through a shared pointer"))
+			case *ssa.MapUpdate:
+				g.add(val, ev(evEscape, ins, "stored in a shared map"))
+			}
+		},
+	})
 	for _, b := range fn.Blocks {
 		for i, ins := range b.Instrs {
 			g.idx[ins] = i
@@ -150,14 +209,14 @@ func (st *state) buildGraph(fn *ssa.Function) *graph {
 		if n == nil || st.isIsoParam(p) {
 			continue
 		}
-		n.events = append(n.events, event{kind: evForeign, pos: p.Pos(), desc: "parameter " + p.Name(), param: i, free: -1})
+		n.Data = append(n.Data, event{kind: evForeign, pos: p.Pos(), desc: "parameter " + p.Name(), param: i, free: -1})
 	}
 	for i, fv := range fn.FreeVars {
 		n := g.val(fv)
 		if n == nil || g.ownedFree {
 			continue
 		}
-		n.events = append(n.events, event{kind: evForeign, pos: fv.Pos(), desc: "captured variable " + fv.Name(), param: -1, free: i})
+		n.Data = append(n.Data, event{kind: evForeign, pos: fv.Pos(), desc: "captured variable " + fv.Name(), param: -1, free: i})
 	}
 	for _, b := range fn.Blocks {
 		for _, ins := range b.Instrs {
@@ -181,8 +240,9 @@ func (g *graph) ensureClassVals() map[*node][]ssa.Value {
 	if g.classVals != nil {
 		return g.classVals
 	}
-	cv := make(map[*node][]ssa.Value, len(g.nodes)/2+1)
-	for v, n := range g.nodes {
+	nodes := g.alias.Nodes()
+	cv := make(map[*node][]ssa.Value, len(nodes)/2+1)
+	for v, n := range nodes {
 		if n == nil {
 			continue
 		}
@@ -190,7 +250,7 @@ func (g *graph) ensureClassVals() map[*node][]ssa.Value {
 		case *ssa.Global, *ssa.Const, *ssa.Function:
 			continue
 		}
-		r := n.find()
+		r := n.Find()
 		cv[r] = append(cv[r], v)
 	}
 	g.classVals = cv
@@ -213,101 +273,20 @@ func (g *graph) dominates(a, b ssa.Instruction) bool {
 	return a.Block().Dominates(b.Block())
 }
 
-func (g *graph) newNode() *node { return &node{size: 1} }
+func (g *graph) val(v ssa.Value) *node { return g.alias.Val(v) }
 
-// val returns v's class, or nil when values of v's type cannot carry unchecked shared memory.
-func (g *graph) val(v ssa.Value) *node {
-	if n, ok := g.nodes[v]; ok {
-		if n == nil {
-			return nil
-		}
-		return n.find()
-	}
-	var n *node
-	if _, guarded := g.st.localGuards[v]; guarded {
-		// A guarded local's cell is shared by design; SAFE009 checks its accesses.
-		g.nodes[v] = nil
-		return nil
-	}
-	if g.final[v] {
-		g.nodes[v] = nil
-		return nil
-	}
-	switch v := v.(type) {
-	case *ssa.Const, *ssa.Function, *ssa.Builtin:
-	case *ssa.Global:
-		n = g.newNode()
-		d := "package variable " + v.Name()
-		n.events = append(n.events,
-			event{kind: evForeign, pos: v.Pos(), desc: d, param: -1, free: -1, global: v},
-			event{kind: evEscape, pos: v.Pos(), desc: "stored in " + d, param: -1, free: -1, global: v})
-	case *ssa.Alloc:
-		if !g.st.cls.Shareable(v.Type()) {
-			n = g.newNode()
-		}
-	case *ssa.UnOp:
-		if v.Op == token.MUL && g.final[v.X] {
-			// Loading from a final shareable cell yields a proven-shareable value.
-		} else if !isProvenShareable(g.st, v) {
-			n = g.newNode()
-		}
-	default:
-		if !isProvenShareable(g.st, v) {
-			n = g.newNode()
-		}
-	}
-	g.nodes[v] = n
-	return n
-}
+func (g *graph) union(a, b *node) { g.alias.Union(a, b) }
 
-func (g *graph) union(a, b *node) {
-	a, b = a.find(), b.find()
-	if a == b {
-		return
-	}
-	if a.size < b.size {
-		a, b = b, a
-	}
-	b.parent = a
-	a.size += b.size
-	a.events = append(a.events, b.events...)
-	b.events = nil
-	pa, pb := a.pointee, b.pointee
-	b.pointee = nil
-	switch {
-	case pa == nil:
-		a.pointee = pb
-	case pb != nil:
-		g.union(pa, pb)
-		a.pointee = pa.find()
-	}
-}
+func (g *graph) pointee(n *node) *node { return g.alias.Pointee(n) }
 
-func (g *graph) pointee(n *node) *node {
-	n = n.find()
-	if n.pointee == nil {
-		n.pointee = g.newNode()
-	}
-	n.pointee = n.pointee.find()
-	return n.pointee
-}
-
-func (g *graph) join(v, x ssa.Value) {
-	vn := g.val(v)
-	if vn == nil {
-		return
-	}
-	if xn := g.val(x); xn != nil {
-		g.union(vn, xn)
-	}
-}
+func (g *graph) join(v, x ssa.Value) { g.alias.Join(v, x) }
 
 func (g *graph) add(n *node, e event) {
 	if n == nil {
 		return
 	}
-	n = n.find()
-	n.events = append(n.events, e)
+	n = n.Find()
+	n.Data = append(n.Data, e)
 }
 
 func ev(kind eventKind, ins ssa.Instruction, desc string) event {
@@ -417,10 +396,58 @@ func (g *graph) released(ins ssa.Instruction, v ssa.Value, desc string) {
 // writtenCaptures records a write through every value closure v captured: a function value whose
 // body runs where gosree cannot see it may write all of them.
 func (g *graph) writtenCaptures(ins ssa.Instruction, v ssa.Value, desc string) {
-	if mc, ok := v.(*ssa.MakeClosure); ok {
-		for _, b := range mc.Bindings {
+	if mc, ok := spawners.UnwrapBoxed(v).(*ssa.MakeClosure); ok {
+		for j, b := range mc.Bindings {
+			if g.closureBindingSkipped(mc, j) {
+				continue
+			}
 			g.written(ins, b, desc)
 		}
+	}
+}
+
+func (g *graph) closureBindingSkipped(mc *ssa.MakeClosure, idx int) bool {
+	return g.closureSkip != nil && g.closureSkip[mc][idx]
+}
+
+func (g *graph) closureBindingProj(mc *ssa.MakeClosure, idx int) (freeVarProjection, bool) {
+	if g.closureProj == nil {
+		return freeVarProjection{}, false
+	}
+	p, ok := g.closureProj[mc][idx]
+	return p, ok
+}
+
+func (g *graph) bindClosureCaptures(mc *ssa.MakeClosure, c *node) {
+	fn, _ := mc.Fn.(*ssa.Function)
+	for j, b := range mc.Bindings {
+		bn := g.val(b)
+		if bn == nil || c == nil {
+			continue
+		}
+		if fn != nil && j < len(fn.FreeVars) {
+			proj := extractFreeVarPlaces(g.st.cls, fn.FreeVars[j])
+			if g.canSkipShareableCapture(mc, b, proj) {
+				if g.closureSkip == nil {
+					g.closureSkip = map[*ssa.MakeClosure]map[int]bool{}
+				}
+				if g.closureSkip[mc] == nil {
+					g.closureSkip[mc] = map[int]bool{}
+				}
+				g.closureSkip[mc][j] = true
+				continue
+			}
+			if proj.isFieldProjected() {
+				if g.closureProj == nil {
+					g.closureProj = map[*ssa.MakeClosure]map[int]freeVarProjection{}
+				}
+				if g.closureProj[mc] == nil {
+					g.closureProj[mc] = map[int]freeVarProjection{}
+				}
+				g.closureProj[mc][j] = proj
+			}
+		}
+		g.union(g.pointee(c), bn)
 	}
 }
 
@@ -433,109 +460,27 @@ func (g *graph) instr(ins ssa.Instruction) {
 			g.read(ins, acc.addr, "read here")
 		}
 	}
+	if _, isMC := ins.(*ssa.MakeClosure); !isMC {
+		g.alias.Instr(ins)
+	}
 	switch ins := ins.(type) {
-	case *ssa.Alloc, *ssa.MakeSlice, *ssa.MakeMap:
-		g.val(ins.(ssa.Value))
 	case *ssa.MakeClosure:
 		c := g.val(ins)
-		for _, b := range ins.Bindings {
-			if bn := g.val(b); bn != nil && c != nil {
-				g.union(g.pointee(c), bn)
-			}
-		}
+		g.bindClosureCaptures(ins, c)
 		g.closureRetains(ins)
-	case *ssa.Phi:
-		for _, e := range ins.Edges {
-			g.join(ins, e)
-		}
-	// A field or element of a shared value (one with no class: an imm or shared-by-design type) is
-	// shared memory too, not a fresh value; a load through a shared pointer is treated the same way.
-	case *ssa.FieldAddr:
-		g.deriveOrForeign(ins, ins.X, "a field of shared value "+ins.X.Type().String())
-	case *ssa.Field:
-		g.deriveOrForeign(ins, ins.X, "a field of shared value "+ins.X.Type().String())
-	case *ssa.IndexAddr:
-		g.deriveOrForeign(ins, ins.X, "an element of shared value "+ins.X.Type().String())
-	case *ssa.Index:
-		g.deriveOrForeign(ins, ins.X, "an element of shared value "+ins.X.Type().String())
-	case *ssa.Slice:
-		g.join(ins, ins.X)
-	case *ssa.ChangeType:
-		g.join(ins, ins.X)
-	case *ssa.SliceToArrayPointer:
-		g.join(ins, ins.X)
-	case *ssa.Range:
-		g.join(ins, ins.X)
-	case *ssa.Extract:
-		if c, ok := ins.Tuple.(*ssa.Call); ok && !c.Common().IsInvoke() && c.Common().StaticCallee() != nil {
-			g.val(ins)
-		} else {
-			g.join(ins, ins.Tuple)
-		}
-	case *ssa.MakeInterface:
-		// Boxing a shareable value copies it, so the interface is fresh.
-		g.join(ins, ins.X)
-	case *ssa.Convert:
-		// string <-> []byte/[]rune conversions copy; pointer conversions keep the class.
-		g.join(ins, ins.X)
-	case *ssa.MultiConvert:
-		g.join(ins, ins.X)
-	case *ssa.ChangeInterface:
-		g.deriveOrForeign(ins, ins.X, "conversion of a shared interface value")
-	case *ssa.TypeAssert:
-		g.deriveOrForeign(ins, ins.X, "type assertion on a value of shared type "+ins.X.Type().String())
 	case *ssa.UnOp:
-		switch ins.Op {
-		case token.MUL:
-			vn := g.val(ins)
-			if vn == nil {
-				return
-			}
-			if xn := g.val(ins.X); xn != nil {
-				g.union(vn, g.pointee(xn))
-			} else {
-				g.add(vn, ev(evForeign, ins, "load through a shared pointer of type "+ins.X.Type().String()))
-			}
-		case token.ARROW:
+		if ins.Op == token.ARROW {
 			// A received value was moved to this goroutine by its sender: it is owned here.
 			g.val(ins)
-		}
-	case *ssa.Lookup:
-		if vn := g.val(ins); vn != nil {
-			if xn := g.val(ins.X); xn != nil {
-				g.union(vn, g.pointee(xn))
-			}
-		}
-	case *ssa.Next:
-		if vn := g.val(ins); vn != nil {
-			if in := g.val(ins.Iter); in != nil {
-				g.union(vn, g.pointee(in))
-			}
 		}
 	case *ssa.Store:
 		if sp, ok := fieldSpawnOf(ins); ok {
 			g.fieldSpawns = append(g.fieldSpawns, sp)
 		}
-		vn := g.val(ins.Val)
-		if vn == nil {
-			return
-		}
-		if an := g.val(ins.Addr); an != nil {
-			g.union(g.pointee(an), vn)
-		} else {
-			g.add(vn, ev(evEscape, ins, "stored through a shared pointer"))
-		}
+		g.guardedStoreTransfer(ins, ins.Addr, ins.Val)
 	case *ssa.MapUpdate:
-		mn := g.val(ins.Map)
-		for _, x := range []ssa.Value{ins.Key, ins.Value} {
-			if xn := g.val(x); xn != nil {
-				if mn != nil {
-					g.union(g.pointee(mn), xn)
-				} else {
-					g.add(xn, ev(evEscape, ins, "stored in a shared map"))
-				}
-			}
-		}
+		g.guardedStoreTransfer(ins, ins.Map, ins.Key)
+		g.guardedStoreTransfer(ins, ins.Map, ins.Value)
 	case *ssa.Send:
 		g.transferWithOp(ins, ins.X, ins.Pos(), 0, "sent on a channel")
 	case *ssa.Select:
@@ -561,16 +506,36 @@ func (g *graph) instr(ins ssa.Instruction) {
 	}
 }
 
-func (g *graph) deriveOrForeign(v, x ssa.Value, desc string) {
-	vn := g.val(v)
-	if vn == nil {
+// guardedStoreTransfer records a guarded-publication transfer when val (a non-shareable,
+// non-constant value) is stored into a //gosree:guarded_by destination slot. Same-mutex moves
+// (src.muPath == dst.muPath) are skipped. Exemption checks (guardExempt) run in checkTransfers
+// once the function graph and guard summaries are available.
+func (g *graph) guardedStoreTransfer(ins ssa.Instruction, dstAddr, val ssa.Value) {
+	if val == nil {
 		return
 	}
-	if xn := g.val(x); xn != nil {
-		g.union(vn, xn)
+	if _, isConst := val.(*ssa.Const); isConst || g.st.cls.Shareable(val.Type()) {
 		return
 	}
-	g.add(vn, ev(evForeign, v.(ssa.Instruction), desc))
+	if g.val(val) == nil {
+		return
+	}
+	dst, ok := g.st.slotOf(dstAddr)
+	if !ok {
+		return
+	}
+	if src, ok := g.st.slotOf(val); ok && src.known && dst.known && src.muPath == dst.muPath {
+		return
+	}
+	g.transfers = append(g.transfers, transfer{
+		instr:        ins,
+		v:            val,
+		pos:          posOf(ins, ins),
+		what:         fmt.Sprintf("stored into %s (guarded by %s)", dst.name(), dst.mu.Name()),
+		index:        -1,
+		guardedStore: true,
+		guardedSlot:  dst,
+	})
 }
 
 func (g *graph) transferWithCase(ins ssa.Instruction, cb *ssa.BasicBlock, v ssa.Value, opPos token.Pos, index int, what string) {
@@ -1240,6 +1205,9 @@ func (g *graph) closureRetains(mc *ssa.MakeClosure) {
 		}
 	}
 	for j, b := range mc.Bindings {
+		if g.closureBindingSkipped(mc, j) {
+			continue
+		}
 		if bn := g.val(b); bn != nil && leaks(j) {
 			g.add(bn, ev(evEscape, mc, "captured by a closure that may retain or share it"))
 		}
@@ -1280,10 +1248,10 @@ func (g *graph) closureUsedOnlyAtCallSites(mc *ssa.MakeClosure, v ssa.Value) boo
 			if cc.Value == v && v == mc {
 				continue
 			}
-			if sp, ok := g.st.spawnOf(g.fn, r); ok && sp.fn == v {
+			if sp, ok := g.st.spawnOf(g.fn, r); ok && sp.isCallbackValue(v) {
 				continue
 			}
-			if !g.isIsoArg(cc, v) {
+			if !g.isIsoArg(cc, v) && !g.isSyncCallArg(r, cc, v) {
 				return false
 			}
 		case *ssa.DebugRef:
@@ -1292,6 +1260,115 @@ func (g *graph) closureUsedOnlyAtCallSites(mc *ssa.MakeClosure, v ssa.Value) boo
 		}
 	}
 	return true
+}
+
+// isSyncCallArg reports whether every argument position where v is passed to ins is a SyncCall
+// parameter of the callee (static or all known dynamic targets).
+func (g *graph) isSyncCallArg(ins ssa.Instruction, cc *ssa.CallCommon, v ssa.Value) bool {
+	if cc.IsInvoke() || cc.Value == v {
+		return false
+	}
+	if _, isSpawn := g.st.spawnOf(g.fn, ins); isSpawn {
+		return false
+	}
+	found := false
+	for _, a := range cc.Args {
+		if a == v {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	if fn := cc.StaticCallee(); fn != nil {
+		sum := g.st.summary(fn)
+		for i, a := range cc.Args {
+			if a == v && !sum.syncCalls(i) {
+				return false
+			}
+		}
+		return true
+	}
+	targets, all := g.st.calledFunctions(g.fn, cc.Value)
+	if !all || len(targets) == 0 {
+		return false
+	}
+	for _, t := range targets {
+		sum := g.st.summary(t.fn)
+		for i, a := range cc.Args {
+			if a == v && !sum.syncCalls(i) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func unwrapClosureArg(v ssa.Value) *ssa.MakeClosure {
+	for {
+		switch x := v.(type) {
+		case *ssa.MakeClosure:
+			return x
+		case *ssa.ChangeType:
+			v = x.X
+		default:
+			return nil
+		}
+	}
+}
+
+// applySyncClosure applies a closure's own freeLeaks, writesFree, readsFree, reflectsStructFree,
+// releasesFree, releasesGlobal, and (for non-deferred calls) freePublish contracts at the
+// synchronous call site ins where it is passed to a SyncCall parameter, instead of charging
+// evEscape at MakeClosure or pessimistic dynamic-call writes.
+func (g *graph) applySyncClosure(ins ssa.Instruction, mc *ssa.MakeClosure) {
+	fn, _ := mc.Fn.(*ssa.Function)
+	var sum *summary
+	if fn != nil {
+		if !strings.HasPrefix(fn.Synthetic, "bound method wrapper") || methodBehind(fn) != nil {
+			sum = g.st.summary(fn)
+		}
+	}
+	if sum == nil {
+		sum = pessimistic
+	}
+	var publishes []pubArgSpec
+	if fn != nil && g.st.contracts != nil {
+		publishes = g.st.contracts.freePublish[canonicalBodyFn(fn)]
+	}
+	_, deferred := ins.(*ssa.Defer)
+	for j, b := range mc.Bindings {
+		published := false
+		for _, spec := range publishes {
+			if spec.argIdx == j && !deferred {
+				g.transferHeld(ins, b, spec.what, spec.freezesToImm)
+				published = true
+			}
+		}
+		if sum.freeLeaks(j) && !published {
+			e := ev(evEscape, ins, "captured by a closure that may retain or share it")
+			if slices.ContainsFunc(publishes, func(s pubArgSpec) bool { return s.argIdx == j }) {
+				e.byContract = g.publishedHeld(b)
+			}
+			g.add(g.val(b), e)
+		}
+		if sum.writesFree(j) {
+			g.written(ins, b, "captured by a closure that may write it")
+		}
+		if sum.readsFree(j) {
+			g.read(ins, b, "captured by a closure that may read it")
+		}
+		if sum.reflectsStructFree(j) {
+			g.reflectStruct(ins, b, "captured by a closure that may reflect on it")
+		}
+		if sum.releasesFree(j) {
+			g.released(ins, b, "captured by a closure that may unlock it")
+		}
+	}
+	if sum.releasesGlobal {
+		g.releasesGlobal = true
+	}
 }
 
 // isIsoArg reports whether v is passed to a //gosree:iso parameter of the callee (static,
@@ -1443,7 +1520,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		// Check spawners table hits on resolved concrete receivers (e.g. (*sync.WaitGroup).Go).
 		spawned := map[int]spawnerHit{}
 		for _, h := range spHits {
-			idx := h.sp.arg - 1
+			idx := h.sp.CallbackArg - 1
 			if idx >= 0 && idx < len(cc.Args) {
 				if _, exists := spawned[idx]; !exists {
 					spawned[idx] = h
@@ -1467,8 +1544,8 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		for i, a := range cc.Args {
 			if h, isSp := spawned[i]; isSp {
 				sp := h.sp
-				sp.arg = i
-				site := spawnSite{ins: ins, fn: a, arg: i, via: h.name, spawner: sp}
+				sp.CallbackArg = i
+				site := spawnSite{ins: ins, fn: a, rawFn: a, arg: i, via: h.name, Spec: sp}
 				g.transfer(ins, a, site.what(a))
 				g.writtenCaptures(ins, a, "captured by a callback started by "+h.name+", which may write it")
 				continue
@@ -1533,7 +1610,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 	}
 	fn := cc.StaticCallee()
 	if fn == nil {
-		if mc := rangeOverFuncClosure(g.fn, ins, cc); mc != nil {
+		if mc := rangeOverFuncClosure(cc); mc != nil && g.isSyncRangeOverFuncIter(cc.Value) {
 			yieldSum := g.st.summary(mc.Fn.(*ssa.Function))
 			for j, b := range mc.Bindings {
 				if yieldSum.freeLeaks(j) {
@@ -1599,16 +1676,21 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		}
 		return
 	}
-	// A callback the callee runs on another goroutine moves there, like a go statement's function.
-	// Its argument is then a transfer and not also an escape into the callee.
-	spawned := -1
+	// A callback (and any payload arguments) the callee runs on another goroutine moves there, like
+	// a go statement's function and arguments. Those arguments are transfers and not also escapes
+	// into the callee.
+	var skipSpawned func(int) bool
 	if sp, ok := spawnOf(ins); ok && sp.via != "" {
-		spawned = sp.arg
-		g.transfer(ins, sp.fn, sp.what(sp.fn))
+		skipSpawned = sp.isSpawnedArg
+		g.transferWithOp(ins, sp.fn, token.NoPos, sp.arg, sp.what(sp.fn))
 		g.writtenCaptures(ins, sp.fn, "captured by a callback started by "+sp.via+", which may write it")
+		for i, a := range sp.args {
+			g.transferWithOp(ins, a, token.NoPos, sp.argIndices[i], sp.whatArg())
+			g.written(ins, a, "passed to a goroutine started by "+sp.via+", which may write it")
+		}
 	} else if callIns, ok := ins.(*ssa.Call); ok && isExecCmdStart(callIns) && len(cc.Args) > 0 {
 		if writers := execCmdWriters(cc.Args[0]); len(writers) > 0 {
-			spawned = 0
+			skipSpawned = func(idx int) bool { return idx == 0 }
 			for _, w := range writers {
 				g.transfer(ins, w.val, "assigned to "+w.field+" of os/exec.Cmd started by (*os/exec.Cmd).Start")
 			}
@@ -1624,14 +1706,20 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 	if sum.releasesGlobal {
 		g.releasesGlobal = true
 	}
-	g.link(cc, sum, result, spawned, published, rc)
+	g.link(cc, sum, result, skipSpawned, published, rc)
 	for i, a := range cc.Args {
-		if i != spawned && sum.releases(i) {
+		if (skipSpawned == nil || !skipSpawned(i)) && sum.releases(i) {
 			g.released(ins, a, "passed to "+name+", which may unlock it")
 		}
 		an := g.val(a)
-		if an == nil || i == spawned {
+		if an == nil || (skipSpawned != nil && skipSpawned(i)) {
 			continue
+		}
+		if sum.syncCalls(i) {
+			if mc := unwrapClosureArg(a); mc != nil {
+				g.applySyncClosure(ins, mc)
+				continue
+			}
 		}
 		switch {
 		case published[i]:
@@ -1782,11 +1870,11 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 		if sums[k].releasesGlobal {
 			g.releasesGlobal = true
 		}
-		g.link(cc, sums[k], result, -1, published, rc)
+		g.link(cc, sums[k], result, nil, published, rc)
 		if obj, ok := t.fn.Object().(*types.Func); ok {
-			if sp, name, ok := spawnerForObj(obj); ok && sp.arg < len(cc.Args) {
-				if _, exists := spawned[sp.arg]; !exists {
-					spawned[sp.arg] = spawnerHit{sp: sp, name: name}
+			if name, sp, ok := spawners.LookupFunc(obj); ok && sp.CallbackArg < len(cc.Args) {
+				if _, exists := spawned[sp.CallbackArg]; !exists {
+					spawned[sp.CallbackArg] = spawnerHit{sp: sp, name: name}
 				}
 			}
 		}
@@ -1815,10 +1903,16 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 			continue
 		}
 		if h, isSp := spawned[i]; isSp {
-			site := spawnSite{ins: ins, fn: a, arg: i, via: h.name, spawner: h.sp}
+			site := spawnSite{ins: ins, fn: a, rawFn: a, arg: i, via: h.name, Spec: h.sp}
 			g.transfer(ins, a, site.what(a))
 			g.writtenCaptures(ins, a, "captured by a callback started by "+h.name+", which may write it")
 			continue
+		}
+		if !slices.ContainsFunc(sums, func(s *summary) bool { return !s.syncCalls(i) }) {
+			if mc := unwrapClosureArg(a); mc != nil {
+				g.applySyncClosure(ins, mc)
+				continue
+			}
 		}
 		if published[i] {
 			// The contract stands for the publish; what else a callee does with it is an escape.
@@ -1889,7 +1983,7 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 	}
 }
 
-func rangeOverFuncClosure(parent *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommon) *ssa.MakeClosure {
+func rangeOverFuncClosure(cc *ssa.CallCommon) *ssa.MakeClosure {
 	if len(cc.Args) != 1 {
 		return nil
 	}
@@ -1907,31 +2001,105 @@ func rangeOverFuncClosure(parent *ssa.Function, ins ssa.Instruction, cc *ssa.Cal
 	if yieldFn.Signature.Params().Len() > 2 {
 		return nil
 	}
-	if yieldFn.Synthetic == "range-over-func" || strings.Contains(yieldFn.Name(), "$range") {
+	if yieldFn.Synthetic == "range-over-func yield" {
 		return mc
 	}
 	if _, isRange := yieldFn.Syntax().(*ast.RangeStmt); isRange {
 		return mc
 	}
-	if parent != nil && parent.Syntax() != nil {
-		found := false
-		ast.Inspect(parent.Syntax(), func(n ast.Node) bool {
-			if found || n == nil {
+	return nil
+}
+
+// isSyncRangeOverFuncIter reports whether v is a range-over-func iterator verified to invoke its
+// yield callback synchronously without retaining or spawning it: either every resolved target
+// function/closure neither leaks nor spawns parameter 0, or v originates exclusively from verified
+// non-leaking standard library iterator constructors (kinds.IsSyncIterator).
+func (g *graph) isSyncRangeOverFuncIter(v ssa.Value) bool {
+	if targets, all := g.st.calledFunctions(g.fn, v); all && len(targets) > 0 {
+		for _, t := range targets {
+			s := g.st.summary(t.fn)
+			if s.leaks(0) || s.spawns(0) || s.isIso(0) {
 				return false
 			}
-			if rng, ok := n.(*ast.RangeStmt); ok {
-				if ins.Pos() >= rng.Pos() && ins.Pos() <= rng.End() {
-					found = true
+		}
+		return true
+	}
+	return isStdlibSyncIter(v)
+}
+
+func isStdlibSyncIter(v ssa.Value) bool {
+	seen := map[ssa.Value]bool{}
+	found := false
+	var walk func(ssa.Value) bool
+	walk = func(v ssa.Value) bool {
+		if v == nil {
+			return false
+		}
+		if seen[v] {
+			return true
+		}
+		seen[v] = true
+		switch x := v.(type) {
+		case *ssa.Call:
+			cc := x.Common()
+			if cc.IsInvoke() {
+				return false
+			}
+			callee := cc.StaticCallee()
+			if callee == nil {
+				return false
+			}
+			if kinds.IsSyncIterator(canonicalCalleeFullName(callee)) {
+				found = true
+				return true
+			}
+			return false
+		case *ssa.ChangeType:
+			return walk(x.X)
+		case *ssa.Phi:
+			if len(x.Edges) == 0 {
+				return false
+			}
+			for _, e := range x.Edges {
+				if !walk(e) {
 					return false
 				}
 			}
 			return true
-		})
-		if found {
-			return mc
+		case *ssa.UnOp:
+			alloc, ok := x.X.(*ssa.Alloc)
+			if !ok || x.Op != token.MUL || alloc.Referrers() == nil {
+				return false
+			}
+			uses := usesOfCell(alloc)
+			if uses.open || len(uses.stores) == 0 {
+				return false
+			}
+			for _, st := range uses.stores {
+				if !walk(st.Val) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
 		}
 	}
-	return nil
+	return walk(v) && found
+}
+
+func canonicalCalleeFullName(fn *ssa.Function) string {
+	if fn == nil {
+		return ""
+	}
+	if o := fn.Origin(); o != nil {
+		fn = o
+	}
+	obj, ok := fn.Object().(*types.Func)
+	if !ok || obj == nil {
+		return ""
+	}
+	return obj.Origin().FullName()
 }
 
 func extractOfResult(result ssa.Value, idx int) ssa.Value {
@@ -1951,12 +2119,12 @@ func extractOfResult(result ssa.Value, idx int) ssa.Value {
 // where the callee's own graph joined them. A callback the callee runs on another goroutine (argument
 // skip) is a transfer, not memory joined to the others: a spawner that keeps its callback (a ServeMux
 // storing a handler) owns that link.
-func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip int, published map[int]bool, rc resolvedCallContract) {
+func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip func(int) bool, published map[int]bool, rc resolvedCallContract) {
 	n := len(cc.Args) + cc.Signature().Results().Len()
 	at := func(pos, depth int) *node {
 		var v ssa.Value
 		switch {
-		case pos == skip || pos >= n || (pos < len(cc.Args) && (sum.spawns(pos) || (published[pos] && !rc.alsoEscapes(pos)))):
+		case (skip != nil && skip(pos)) || pos >= n || (pos < len(cc.Args) && (sum.spawns(pos) || (published[pos] && !rc.alsoEscapes(pos)))):
 			return nil
 		case pos < len(cc.Args):
 			v = cc.Args[pos]
@@ -2060,7 +2228,7 @@ func (g *graph) pointsTo(n *node) []*node {
 func (g *graph) appendPointsTo(dst []*node, n *node) []*node {
 	start := len(dst)
 	var seen map[*node]bool
-	for c := n.find(); c != nil; {
+	for c := n.Find(); c != nil; {
 		if seen != nil {
 			if seen[c] {
 				break
@@ -2086,10 +2254,11 @@ func (g *graph) appendPointsTo(dst []*node, n *node) []*node {
 			}
 		}
 		dst = append(dst, c)
-		if c.pointee == nil {
+		p := c.PointeeRoot()
+		if p == nil {
 			break
 		}
-		c = c.pointee.find()
+		c = p
 	}
 	return dst
 }
@@ -2097,7 +2266,7 @@ func (g *graph) appendPointsTo(dst []*node, n *node) []*node {
 // region returns every class reachable from n through pointees, plus every class that can reach one
 // of those (a container holding a pointer into the region).
 func (g *graph) region(n *node) map[*node]bool {
-	n = n.find()
+	n = n.Find()
 	if g.regions != nil {
 		if cached, ok := g.regions[n]; ok {
 			return cached
@@ -2128,17 +2297,17 @@ func (g *graph) buildRev() {
 	}
 	g.rev = map[*node][]*node{}
 	seen := map[*node]bool{}
-	for _, n := range g.nodes {
+	for _, n := range g.alias.Nodes() {
 		if n == nil {
 			continue
 		}
 		// Walk the whole pointee chain: intermediate classes need not belong to any SSA value.
-		for r := n.find(); !seen[r]; {
+		for r := n.Find(); !seen[r]; {
 			seen[r] = true
-			if r.pointee == nil {
+			p := r.PointeeRoot()
+			if p == nil {
 				break
 			}
-			p := r.pointee.find()
 			g.rev[p] = append(g.rev[p], r)
 			r = p
 		}
@@ -2170,7 +2339,7 @@ func capBorrowHelperKind(fn *ssa.Function) (annot.BorrowKind, bool) {
 }
 
 type spawnerHit struct {
-	sp   spawner
+	sp   spawners.Spec
 	name string
 }
 
@@ -2208,7 +2377,7 @@ func (st *state) interfaceCallTargets(fn *ssa.Function, cc *ssa.CallCommon) (tar
 			continue
 		}
 		origObj := mObj.Origin()
-		if sp, name, ok := spawnerForObj(origObj); ok {
+		if name, sp, ok := spawners.LookupFunc(origObj); ok {
 			if !slices.ContainsFunc(spHits, func(h spawnerHit) bool { return h.name == name }) {
 				spHits = append(spHits, spawnerHit{sp: sp, name: name})
 			}
@@ -2342,8 +2511,8 @@ func (st *state) interfaceMethodMayTransfer(recvType types.Type, methodName stri
 			return true
 		}
 	}
-	for full := range spawners {
-		if strings.HasSuffix(full, "."+methodName) {
+	for _, e := range spawners.Entries() {
+		if strings.HasSuffix(e.Name, "."+methodName) {
 			return true
 		}
 	}
@@ -2432,20 +2601,20 @@ func (g *graph) callOfGlobalFact(ins ssa.Instruction, cc *ssa.CallCommon, result
 	}
 	spawned := map[int]spawnerHit{}
 	for _, spName := range gf.SpawnerNames {
-		if sp, ok := spawners[spName]; ok && sp.arg < len(cc.Args) {
-			if _, exists := spawned[sp.arg]; !exists {
-				spawned[sp.arg] = spawnerHit{sp: sp, name: spName}
+		if sp, ok := spawners.Lookup(spName); ok && sp.CallbackArg < len(cc.Args) {
+			if _, exists := spawned[sp.CallbackArg]; !exists {
+				spawned[sp.CallbackArg] = spawnerHit{sp: sp, name: spName}
 			}
 		}
 	}
-	g.link(cc, sum, result, -1, nil, resolvedCallContract{})
+	g.link(cc, sum, result, nil, nil, resolvedCallContract{})
 	for i, a := range cc.Args {
 		an := g.val(a)
 		if an == nil {
 			continue
 		}
 		if h, isSp := spawned[i]; isSp {
-			site := spawnSite{ins: ins, fn: a, arg: i, via: h.name, spawner: h.sp}
+			site := spawnSite{ins: ins, fn: a, rawFn: a, arg: i, via: h.name, Spec: h.sp}
 			g.transfer(ins, a, site.what(a))
 			g.writtenCaptures(ins, a, "captured by a callback started by "+h.name+", which may write it")
 			continue
