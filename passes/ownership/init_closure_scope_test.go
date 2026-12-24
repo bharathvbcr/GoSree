@@ -88,14 +88,48 @@ func main() {
 	}
 }
 
+// A hook reached through a package map lookup held in a local and started twice races on n and
+// is reported as SAFE008 now that ssautil.GlobalRoot follows map lookups back to table.
+func TestHookReachedThroughMapLookupIsReported(t *testing.T) {
+	const head = `package main
+
+var table = map[string]func(){}
+
+func init() {
+	n := 0
+	table["h"] = func() { n++ }
+}
+`
+	for name, body := range map[string]string{
+		"called inside goroutines": `
+func main() {
+	go func() { table["h"]() }()
+	go func() { table["h"]() }()
+}
+`,
+		"held in local and started": `
+func main() {
+	h := table["h"]
+	go h()
+	go h()
+}
+`,
+	} {
+		if got := advDiagLines(t, head+body, "SAFE008"); len(got) == 0 {
+			t.Errorf("%s: want SAFE008 on n, got none", name)
+		}
+	}
+}
+
 // A known miss, pinned so that closing it is a decision and not an accident. A hook reached
-// through a map lookup held in a local and started twice races on n, and no SAFE008 is reported
-// (the go statements still get SAFE002 and SAFE004; main, before #132, gives no SAFE008 either).
-// The same hook called inside the goroutines is reported. concurrentGlobals follows the closures
-// a started value may be, and the map lookup has none in sight, so table is not taken as
-// reachable from concurrent code. Counting every package variable as concurrent whenever such a
-// value is started reports it, and also flags hooks only called synchronously
-// (TestHookCalledOnlySynchronouslyBesideAnUnresolvedCallIsClean), so that rule is not used.
+// through an interface-dispatched getter held in a local and started twice races on n, and no
+// SAFE008 is reported (the go statements still get SAFE002 and SAFE004). The same hook called
+// inside the goroutines is reported. concurrentGlobals follows the closures a started value may
+// be and global roots reachable through static projections/getters, and the interface call has
+// none in sight, so table is not taken as reachable from concurrent code. Counting every package
+// variable as concurrent whenever such a value is started reports it, and also flags hooks only
+// called synchronously (TestHookCalledOnlySynchronouslyBesideAnUnresolvedCallIsClean), so that
+// rule is not used.
 func TestHookReachedThroughAnUnresolvedValueIsAKnownMiss(t *testing.T) {
 	const head = `package main
 
@@ -105,6 +139,11 @@ func init() {
 	n := 0
 	table["h"] = func() { n++ }
 }
+
+type hookGetter interface{ get() func() }
+type tableGetter struct{}
+
+func (tableGetter) get() func() { return table["h"] }
 `
 	if got := advDiagLines(t, head+`
 func main() {
@@ -116,7 +155,8 @@ func main() {
 	}
 	if got := advDiagLines(t, head+`
 func main() {
-	h := table["h"]
+	var g hookGetter = tableGetter{}
+	h := g.get()
 	go h()
 	go h()
 }
