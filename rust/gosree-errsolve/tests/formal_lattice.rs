@@ -6,7 +6,7 @@ use gosree_errsolve::{
     PackageResult, PhiIR, SolveError, Terminator, TupleMeta, ASSIGN_NIL_MUST_NIL,
     ASSIGN_NIL_NON_NIL, COND_IS_NIL, COND_OPAQUE, FUNC_RETURNS_CONCRETE_ERR_PTR, NONE_U32,
     REQ_MAGIC, RESP_MAGIC, RULE_ERR002, RULE_ERR004, SLOT_IS_ERROR, SUB_ERR002_UNCHECKED,
-    SUB_ERR004_MAY_NIL,
+    SUB_ERR004_MAY_NIL, SUB_ERR004_MUST_NIL,
 };
 
 /// Proves fixpoint soundness across asymmetric diamond Phi merges (`bb0 -> {bb2, bb1}`,
@@ -424,12 +424,42 @@ fn gen_random_cyclic_cfg(rng: &mut XorShift64) -> FuncIR {
     let mut site_id = 1u32;
     for (bb, term) in terms.into_iter().enumerate() {
         let mut phis = Vec::new();
-        if bb > 0 && preds[bb].len() >= 2 && rng.range(2) == 0 {
+        if bb == 0 && rng.range(3) == 0 {
+            // Generate entry-block Phis (empty or referencing arbitrary predecessors/back-edges)
+            // so randomized invariance tests exercise pure-join Phi semantics at bb0.
             let dst_slot = rng.range(n_slots) as u32;
-            let incoming = preds[bb]
-                .iter()
-                .map(|&p| (p, rng.range(n_slots) as u32))
-                .collect();
+            let mut incoming = Vec::new();
+            for &p in &preds[0] {
+                if rng.range(2) == 0 {
+                    incoming.push((p, rng.range(n_slots) as u32));
+                }
+            }
+            if incoming.is_empty() && rng.range(2) == 0 {
+                incoming.push((rng.range(n_blocks) as u32, rng.range(n_slots) as u32));
+            }
+            phis.push(PhiIR { dst_slot, incoming });
+        } else if bb > 0 && !preds[bb].is_empty() && rng.range(2) == 0 {
+            let dst_slot = rng.range(n_slots) as u32;
+            let partial = rng.range(2) == 0;
+            let incoming = if partial {
+                // Omit at least one predecessor (including possibly all) to test partial Phis.
+                preds[bb]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, &p)| {
+                        if idx != 0 && rng.range(2) == 0 {
+                            Some((p, rng.range(n_slots) as u32))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            } else {
+                preds[bb]
+                    .iter()
+                    .map(|&p| (p, rng.range(n_slots) as u32))
+                    .collect()
+            };
             phis.push(PhiIR { dst_slot, incoming });
         }
 
@@ -542,26 +572,277 @@ fn randomized_cyclic_cfgs_are_worklist_order_invariant() {
     }
 }
 
+/// Regression test for the 4-block partial-Phi non-monotonicity reproducer:
+/// - bb0: s0 = MustNil; Cond(OPAQUE) -> true: bb1, false: bb2
+/// - bb1: Jump bb2
+/// - bb2: s1 = Phi(bb1: s0) [omits predecessor bb0!]; Jump bb3
+/// - bb3: BoxConcreteErr(s1); Stop
+///
+/// Pre-fix bug: under LIFO, bb2 popped before bb1 while `out_edges[1]` was unreachable,
+/// leaving `s1 = MayNil` from `base` and tainting `bb3` permanently (`ERR004_MAY_NIL`),
+/// whereas FIFO popped bb1 first and produced `ERR004_MUST_NIL`.
+#[test]
+fn four_block_partial_phi_reproducer_is_worklist_order_invariant() {
+    use gosree_errsolve::{solve_function_with_worklist_order, WorklistOrder};
+
+    let fn_ir = FuncIR {
+        flags: 0,
+        slot_flags: vec![0, 0],
+        tuples: vec![],
+        blocks: vec![
+            BlockIR {
+                phis: vec![],
+                ops: vec![OpIR::AssignSlot {
+                    site_id: 1,
+                    dst_slot: 0,
+                    src_slot: NONE_U32,
+                    nil_hint: ASSIGN_NIL_MUST_NIL,
+                    writable_hint: 0,
+                }],
+                term: Terminator::Cond {
+                    true_bb: 1,
+                    false_bb: 2,
+                    cond_kind: COND_OPAQUE,
+                    cond_slot: NONE_U32,
+                },
+            },
+            BlockIR {
+                phis: vec![],
+                ops: vec![],
+                term: Terminator::Jump { target: 2 },
+            },
+            BlockIR {
+                phis: vec![PhiIR {
+                    dst_slot: 1,
+                    incoming: vec![(1, 0)],
+                }],
+                ops: vec![],
+                term: Terminator::Jump { target: 3 },
+            },
+            BlockIR {
+                phis: vec![],
+                ops: vec![OpIR::BoxConcreteErr {
+                    site_id: 2,
+                    ptr_slot: 1,
+                }],
+                term: Terminator::Stop,
+            },
+        ],
+    };
+
+    let orders = [
+        WorklistOrder::Fifo,
+        WorklistOrder::Lifo,
+        WorklistOrder::Shuffled(1),
+        WorklistOrder::Shuffled(42),
+        WorklistOrder::Shuffled(0xDEAD_BEEF),
+    ];
+
+    let baseline = solve_function_with_worklist_order(0, &fn_ir, &[], WorklistOrder::Fifo)
+        .expect("FIFO solve of 4-block partial-Phi reproducer");
+    assert_eq!(
+        baseline.findings,
+        vec![Finding {
+            func_idx: 0,
+            site_id: 2,
+            rule_code: RULE_ERR004,
+            sub_kind: SUB_ERR004_MUST_NIL,
+        }],
+        "4-block partial-Phi reproducer must emit ERR004_MUST_NIL"
+    );
+
+    for &order in &orders[1..] {
+        let got = solve_function_with_worklist_order(0, &fn_ir, &[], order)
+            .unwrap_or_else(|e| panic!("{order:?} solve failed: {e}"));
+        assert_eq!(
+            baseline, got,
+            "4-block partial-Phi reproducer diverged between Fifo and {order:?}"
+        );
+    }
+}
+
+/// Regression test verifying entry-block `PhiIR` nodes with a back-edge converge identically
+/// across FIFO, LIFO, and shuffled worklist orders under pure-join Phi semantics.
+#[test]
+fn entry_block_phi_with_backedge_is_worklist_order_invariant() {
+    use gosree_errsolve::{solve_function_with_worklist_order, WorklistOrder};
+
+    // bb0: s1 = Phi(bb1: s0); s0 = MustNil; Cond(OPAQUE) -> true: bb1, false: bb2
+    // bb1: Jump bb0 (back-edge!)
+    // bb2: BoxConcreteErr(s1); Stop
+    let fn_ir = FuncIR {
+        flags: 0,
+        slot_flags: vec![0, 0],
+        tuples: vec![],
+        blocks: vec![
+            BlockIR {
+                phis: vec![PhiIR {
+                    dst_slot: 1,
+                    incoming: vec![(1, 0)],
+                }],
+                ops: vec![OpIR::AssignSlot {
+                    site_id: 1,
+                    dst_slot: 0,
+                    src_slot: NONE_U32,
+                    nil_hint: ASSIGN_NIL_MUST_NIL,
+                    writable_hint: 0,
+                }],
+                term: Terminator::Cond {
+                    true_bb: 1,
+                    false_bb: 2,
+                    cond_kind: COND_OPAQUE,
+                    cond_slot: NONE_U32,
+                },
+            },
+            BlockIR {
+                phis: vec![],
+                ops: vec![],
+                term: Terminator::Jump { target: 0 },
+            },
+            BlockIR {
+                phis: vec![],
+                ops: vec![OpIR::BoxConcreteErr {
+                    site_id: 2,
+                    ptr_slot: 1,
+                }],
+                term: Terminator::Stop,
+            },
+        ],
+    };
+
+    let baseline = solve_function_with_worklist_order(0, &fn_ir, &[], WorklistOrder::Fifo)
+        .expect("FIFO solve of entry-block Phi");
+    assert_eq!(
+        baseline.findings,
+        vec![Finding {
+            func_idx: 0,
+            site_id: 2,
+            rule_code: RULE_ERR004,
+            sub_kind: SUB_ERR004_MUST_NIL,
+        }]
+    );
+
+    for order in [
+        WorklistOrder::Lifo,
+        WorklistOrder::Shuffled(7),
+        WorklistOrder::Shuffled(99),
+    ] {
+        let got = solve_function_with_worklist_order(0, &fn_ir, &[], order)
+            .unwrap_or_else(|e| panic!("{order:?} solve failed: {e}"));
+        assert_eq!(baseline, got);
+    }
+}
+
 #[cfg(kani)]
 mod kani_formal_lattice {
-    use gosree_errsolve::kani_support;
+    use gosree_errsolve::{
+        kani_support, BlockIR, FuncIR, OpIR, PhiIR, Terminator, TupleMeta, ASSIGN_NIL_MUST_NIL,
+        COND_GT_ZERO, COND_IS_NIL, COND_NOT_NIL, NONE_U32, SLOT_IS_ERROR, TUPLE_IO_READ,
+    };
 
-    /// Proves that the cyclic `COND_IS_NIL` back-edge invalidation CFG converges to the exact
-    /// same unique least fixpoint under ANY arbitrary nondeterministic worklist schedule.
+    /// Proves that the composed production block transfer (`apply_phis_into` -> `step_op` ->
+    /// `write_outgoing_edges`) on a `PhiIR` + `AssignSlot` + `COND_IS_NIL` block (mirroring the
+    /// cyclic `err_link` invalidation CFG) is monotone over all symbolically ordered input
+    /// states and predecessor edge states.
     #[kani::proof]
-    fn prove_cyclic_err_link_invalidation_schedule_invariant() {
-        let det = kani_support::solve_cyclic_invalidation_nondet(false);
-        let nondet = kani_support::solve_cyclic_invalidation_nondet(true);
-        assert_eq!(det, nondet);
+    #[kani::unwind(3)]
+    fn prove_cyclic_err_link_invalidation_block_transfer_monotone() {
+        let fn_ir = FuncIR {
+            flags: 0,
+            slot_flags: vec![SLOT_IS_ERROR, 0],
+            tuples: vec![TupleMeta {
+                err_slot: 0,
+                call_site_id: 1,
+                flags: 0,
+            }],
+            blocks: Vec::new(),
+        };
+        let block = BlockIR {
+            phis: vec![PhiIR {
+                dst_slot: 1,
+                incoming: vec![(0, 1)],
+            }],
+            ops: vec![OpIR::AssignSlot {
+                site_id: 2,
+                dst_slot: 0,
+                src_slot: NONE_U32,
+                nil_hint: ASSIGN_NIL_MUST_NIL,
+                writable_hint: 0,
+            }],
+            term: Terminator::Cond {
+                true_bb: 2,
+                false_bb: 3,
+                cond_kind: COND_IS_NIL,
+                cond_slot: 0,
+            },
+        };
+        kani_support::assert_block_transfer_monotone(&fn_ir, &block, 1, 1, &[]);
     }
 
-    /// Proves that a cyclic `COND_NOT_NIL` or `COND_GT_ZERO` CFG converges to the exact same
-    /// unique least fixpoint under ANY arbitrary nondeterministic worklist schedule.
+    /// Proves that the composed production block transfer (`apply_phis_into` -> `step_op` ->
+    /// `write_outgoing_edges`) on a `PhiIR` + `BindTuple` + (`COND_NOT_NIL` | `COND_GT_ZERO`)
+    /// block is monotone over all symbolically ordered input states and predecessor edge states.
     #[kani::proof]
-    fn prove_cyclic_not_nil_and_gt_zero_schedule_invariant() {
+    #[kani::unwind(3)]
+    fn prove_cyclic_not_nil_and_gt_zero_block_transfer_monotone() {
         let use_gt_zero: bool = kani::any();
-        let det = kani_support::solve_cyclic_not_nil_or_gt_zero_nondet(use_gt_zero, false);
-        let nondet = kani_support::solve_cyclic_not_nil_or_gt_zero_nondet(use_gt_zero, true);
-        assert_eq!(det, nondet);
+        let fn_ir = FuncIR {
+            flags: 0,
+            slot_flags: vec![SLOT_IS_ERROR, 0],
+            tuples: vec![TupleMeta {
+                err_slot: 0,
+                call_site_id: 1,
+                flags: if use_gt_zero { TUPLE_IO_READ } else { 0 },
+            }],
+            blocks: Vec::new(),
+        };
+        let block = BlockIR {
+            phis: vec![PhiIR {
+                dst_slot: 1,
+                incoming: vec![(0, 1)],
+            }],
+            ops: vec![OpIR::BindTuple {
+                site_id: 1,
+                tuple_id: 0,
+                err_slot: 0,
+                companions: vec![1],
+            }],
+            term: Terminator::Cond {
+                true_bb: 2,
+                false_bb: 3,
+                cond_kind: if use_gt_zero {
+                    COND_GT_ZERO
+                } else {
+                    COND_NOT_NIL
+                },
+                cond_slot: if use_gt_zero { 1 } else { 0 },
+            },
+        };
+        kani_support::assert_block_transfer_monotone(&fn_ir, &block, 1, 1, &[]);
+    }
+
+    /// Proves that the partial-Phi block from the 4-block reproducer (`s1 = Phi(pred0: s0);
+    /// Jump bb3`) has a monotone production transfer (`apply_phis_into` -> `write_outgoing_edges`)
+    /// even when `base` is already reachable (`MayNil`) while the listed predecessor transitions
+    /// from unreachable to reachable (`MustNil`) — directly rejecting the pre-fix downward
+    /// overwrite bug.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_partial_phi_block_transfer_monotone() {
+        let fn_ir = FuncIR {
+            flags: 0,
+            slot_flags: vec![0, 0],
+            tuples: Vec::new(),
+            blocks: Vec::new(),
+        };
+        let block = BlockIR {
+            phis: vec![PhiIR {
+                dst_slot: 1,
+                incoming: vec![(0, 0)],
+            }],
+            ops: Vec::new(),
+            term: Terminator::Jump { target: 3 },
+        };
+        kani_support::assert_block_transfer_monotone(&fn_ir, &block, 2, 2, &[]);
     }
 }
