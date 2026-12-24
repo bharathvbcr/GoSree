@@ -3,6 +3,7 @@ package kinds
 import (
 	"fmt"
 	"go/types"
+	"go/version"
 	"sort"
 	"strings"
 )
@@ -22,21 +23,51 @@ type FuncOverride struct {
 	Fresh bool
 	// Why records the documentation or convention the assumption rests on.
 	Why string
+	// MinGo is the Go release that introduced this standard-library symbol (e.g. "go1.16"), or ""
+	// for symbols present in all supported Go versions. Future standard-library additions must set
+	// MinGo so analysis on older local Go toolchains skips unavailable symbols cleanly.
+	MinGo string
 }
 
 // funcOverrides is the curated table of function summaries gosree assumes rather than computes. Every
 // entry counts toward the override budget (TestOverrideBudget).
 var funcOverrides = []FuncOverride{
-	{"context.WithCancel", []bool{true}, []bool{false}, true,
-		"the returned Context is new; its CancelFunc is documented safe to call from multiple goroutines"},
-	{"context.WithTimeout", []bool{true, false}, []bool{false, false}, true,
-		"the returned Context is new; its CancelFunc is documented safe to call from multiple goroutines"},
-	{"io.ReadAll", []bool{true}, []bool{true}, true,
-		"returns the data it read in a slice it allocates; the reader is read, so it is written"},
-	{"encoding/json.Marshal", []bool{true}, []bool{true}, true,
-		"returns a copy of its encoder's buffer; the value may run MarshalJSON, so it stays leaked and written"},
-	{"os/exec.Command", []bool{false, false}, []bool{false, false}, true,
-		"allocates and returns a fresh *exec.Cmd; its arguments are strings"},
+	{
+		Name:   "context.WithCancel",
+		Leaks:  []bool{true},
+		Writes: []bool{false},
+		Fresh:  true,
+		Why:    "the returned Context is new; its CancelFunc is documented safe to call from multiple goroutines",
+	},
+	{
+		Name:   "context.WithTimeout",
+		Leaks:  []bool{true, false},
+		Writes: []bool{false, false},
+		Fresh:  true,
+		Why:    "the returned Context is new; its CancelFunc is documented safe to call from multiple goroutines",
+	},
+	{
+		Name:   "io.ReadAll",
+		Leaks:  []bool{true},
+		Writes: []bool{true},
+		Fresh:  true,
+		Why:    "returns the data it read in a slice it allocates; the reader is read, so it is written",
+		MinGo:  "go1.16",
+	},
+	{
+		Name:   "encoding/json.Marshal",
+		Leaks:  []bool{true},
+		Writes: []bool{true},
+		Fresh:  true,
+		Why:    "returns a copy of its encoder's buffer; the value may run MarshalJSON, so it stays leaked and written",
+	},
+	{
+		Name:   "os/exec.Command",
+		Leaks:  []bool{false, false},
+		Writes: []bool{false, false},
+		Fresh:  true,
+		Why:    "allocates and returns a fresh *exec.Cmd; its arguments are strings",
+	},
 }
 
 // FuncOverrides returns the function override table, sorted by name.
@@ -140,12 +171,44 @@ func Params(fn *types.Func) int {
 	return n
 }
 
+// SkipForGoVersion reports whether a call-table entry gated by minGo should be skipped when
+// checking a package with Go version goVer. If minGo is empty, goVer is empty or invalid, or
+// goVer's language version is at least minGo, it returns false so the entry is validated strictly.
+// An invalid minGo returns an error rather than silently skipping.
+func SkipForGoVersion(goVer, minGo string) (bool, error) {
+	if minGo == "" {
+		return false, nil
+	}
+	if !version.IsValid(minGo) {
+		return false, fmt.Errorf("invalid minGo version %q", minGo)
+	}
+	if goVer == "" || !version.IsValid(goVer) {
+		return false, nil
+	}
+	return version.Compare(version.Lang(goVer), version.Lang(minGo)) < 0, nil
+}
+
 // CheckFuncOverrides checks every entry of overrides that belongs to pkg: its name resolves to a
-// function of pkg and its Leaks and Writes have one flag per parameter. An entry that does not match
-// is an error, never a skipped entry.
+// function of pkg and its Leaks and Writes have one flag per parameter. Entries whose MinGo is
+// newer than pkg.GoVersion() are skipped; when pkg.GoVersion() is empty or at least MinGo, any
+// mismatch is an error, never a skipped entry.
 func CheckFuncOverrides(pkg *types.Package, overrides []FuncOverride) error {
+	return CheckFuncOverridesAt(pkg, pkg.GoVersion(), overrides)
+}
+
+// CheckFuncOverridesAt is like CheckFuncOverrides but uses goVer as the package's Go version
+// (for callers that resolve the stdlib toolchain version when go/packages leaves pkg.GoVersion()
+// empty).
+func CheckFuncOverridesAt(pkg *types.Package, goVer string, overrides []FuncOverride) error {
 	for _, o := range overrides {
 		if PackageOf(o.Name) != pkg.Path() {
+			continue
+		}
+		skip, err := SkipForGoVersion(goVer, o.MinGo)
+		if err != nil {
+			return fmt.Errorf("function override %s: %w", o.Name, err)
+		}
+		if skip {
 			continue
 		}
 		fn, err := Resolve(pkg, o.Name)
