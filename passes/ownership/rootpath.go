@@ -312,6 +312,24 @@ func (pw *pathWalk) stored(mem, base ssa.Value, under []*accessPath, p *accessPa
 			if r.X == base && pw.stored(mem, r, append(slices.Clip(under), &accessPath{kind: stepElemAddr}), p, by) {
 				return true
 			}
+		case *ssa.Call:
+			// copy(base, src) puts the elements of src in base.
+			b, ok := r.Call.Value.(*ssa.Builtin)
+			if !ok || b.Name() != "copy" || r.Call.Args[0] != base || r.Call.Args[1] == base {
+				continue
+			}
+			q := p
+			if !some {
+				if _, ok := inStored(under, want, rest); !ok {
+					continue
+				}
+				for range under {
+					q = q.next
+				}
+			}
+			if pw.walk(r.Call.Args[1], q, r) {
+				return true
+			}
 		case *ssa.Slice:
 			if r.X == base && pw.stored(mem, r, under, p, by) {
 				return true
@@ -468,7 +486,7 @@ func (pw *pathWalk) callResult(call *ssa.Call, k int, p *accessPath) bool {
 		if !ok {
 			continue
 		}
-		if t == nil {
+		if l.DepthB == 0 {
 			t = call.Call.Signature().Results().At(k).Type()
 		}
 		arg := args[l.A]
@@ -649,4 +667,35 @@ func (w *rootWalk) root(v ssa.Value, roots map[ssa.Value]string) (ssa.Value, boo
 		w.cut = true
 	}
 	return found, ok
+}
+
+// valueParts returns the paths to the pointers, maps, slices and interfaces that a value of type t
+// is made of, each with its type: the value itself, or for a struct or array the ones in it.
+func valueParts(t types.Type) []valuePart {
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		var out []valuePart
+		for i := range u.NumFields() {
+			for _, part := range valueParts(u.Field(i).Type()) {
+				out = append(out, valuePart{part.path.before(stepField, i, nil), part.t})
+			}
+		}
+		return out
+	case *types.Array:
+		var out []valuePart
+		for _, part := range valueParts(u.Elem()) {
+			out = append(out, valuePart{part.path.before(stepElem, 0, nil), part.t})
+		}
+		return out
+	case *types.Basic:
+		if u.Kind() != types.UnsafePointer {
+			return nil
+		}
+	}
+	return []valuePart{{nil, t}}
+}
+
+type valuePart struct {
+	path *accessPath
+	t    types.Type
 }

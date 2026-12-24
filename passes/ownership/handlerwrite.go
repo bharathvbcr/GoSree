@@ -1,9 +1,11 @@
 package ownership
 
 import (
+	"cmp"
 	"fmt"
 	"go/token"
 	"go/types"
+	"maps"
 	"slices"
 	"strings"
 
@@ -76,10 +78,64 @@ func (fr frame) into(callee *ssa.Function, ins ssa.Instruction, last token.Pos) 
 	return frame{fn: callee, site: fr.at(ins, last)}
 }
 
+// heldAt is a value of frame fr that the call at site hands to a function: new memory that holds
+// shared memory. What the function reaches through its parameter is looked up from the value.
+type heldAt struct {
+	fr   frame
+	v    ssa.Value
+	site ssa.Instruction
+}
+
+type heldVisit struct {
+	fr   frame
+	v    ssa.Value
+	path string
+}
+
+// rootIn follows path p into v, a value of frame fr, back to memory every request shares, and
+// returns its description. A parameter that holds shared memory is followed to the calls that hand
+// it over; seen ends that in a recursive function.
+func (w *rootWalk) rootIn(fr frame, v ssa.Value, p *accessPath, by ssa.Instruction, shared map[frame]map[ssa.Value]string, held map[frame]map[ssa.Value]map[heldAt]int, seen map[heldVisit]bool) (desc string, ok bool) {
+	pw := w.newWalk(func(v ssa.Value, p *accessPath) (done, stop bool) {
+		if d, ok := shared[fr][v]; ok {
+			desc = d
+			return true, true
+		}
+		calls := held[fr][v]
+		if visit := (heldVisit{fr, v, p.keyOf()}); len(calls) == 0 || seen[visit] {
+			return false, false
+		} else {
+			seen[visit] = true
+		}
+		// In source order, so that the same root is named on every run.
+		for _, c := range slices.SortedFunc(maps.Keys(calls), func(a, b heldAt) int {
+			return cmp.Or(cmp.Compare(a.site.Pos(), b.site.Pos()), cmp.Compare(a.v.Name(), b.v.Name()), cmp.Compare(a.fr.site, b.fr.site))
+		}) {
+			if d, ok := w.rootIn(c.fr, c.v, p, c.site, shared, held, seen); ok {
+				desc = d
+				return true, true
+			}
+		}
+		return false, false
+	})
+	ok = pw.walk(v, p, by)
+	if !ok && pw.cutBelow() {
+		w.cut = true
+	}
+	return desc, ok
+}
+
+// holdsMemory reports whether a value of type t can lead to other memory.
+func holdsMemory(t types.Type) bool {
+	_, basic := t.Underlying().(*types.Basic)
+	return !basic
+}
+
 // checkHandlerWrites reports SAFE008 for the handler registered at sp.
 func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 	walk := newRootWalk(st.summary)
 	shared := map[frame]map[ssa.Value]string{}
+	held := map[frame]map[ssa.Value]map[heldAt]int{}
 	// A frame waits in the queue once however many values are added to it meanwhile: queueing it
 	// per value scanned a function with a hundred shared parameters a hundred times.
 	var queue []frame
@@ -107,6 +163,25 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 			queue = append(queue, fr)
 		}
 	}
+	know := func(fr frame) int { return len(shared[fr]) + len(held[fr]) }
+	// hold records that param of fr is v at a call in from, and scans fr again when from knows more
+	// than it did the last time.
+	hold := func(fr frame, param ssa.Value, from heldAt) {
+		if held[fr] == nil {
+			held[fr] = map[ssa.Value]map[heldAt]int{}
+		}
+		if held[fr][param] == nil {
+			held[fr][param] = map[heldAt]int{}
+		}
+		if was, ok := held[fr][param][from]; ok && was >= know(from.fr) {
+			return
+		}
+		held[fr][param][from] = know(from.fr)
+		if !queued[fr] {
+			queued[fr] = true
+			queue = append(queue, fr)
+		}
+	}
 	// One finding per source line: `t = append(t, x)` is an append into t and a store back to it.
 	type line struct {
 		file string
@@ -126,9 +201,56 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 		cur := queue[0]
 		queue = queue[1:]
 		queued[cur] = false
-		fn, r := cur.fn, shared[cur]
+		fn := cur.fn
 		at := func(ins ssa.Instruction) token.Pos { return cur.at(ins, regPos) }
 		into := func(callee *ssa.Function, ins ssa.Instruction) frame { return cur.into(callee, ins, regPos) }
+		root := func(v ssa.Value) (string, bool) {
+			return walk.rootIn(cur, v, nil, nil, shared, held, map[heldVisit]bool{})
+		}
+		// given is root for a value handed to a call: a struct handed over by value gives the callee
+		// the shared memory its fields point to. Shareable memory is left out.
+		given := func(v ssa.Value, ins ssa.Instruction) (string, bool) {
+			for {
+				if m, ok := v.(*ssa.MakeInterface); ok {
+					v = m.X
+				} else if c, ok := v.(*ssa.ChangeInterface); ok {
+					v = c.X
+				} else {
+					break
+				}
+			}
+			if st.cls.Shareable(v.Type()) {
+				return "", false
+			}
+			for _, part := range valueParts(v.Type()) {
+				if st.cls.Shareable(part.t) {
+					continue
+				}
+				if desc, ok := walk.rootIn(cur, v, part.path, ins, shared, held, map[heldVisit]bool{}); ok {
+					return desc, true
+				}
+			}
+			return "", false
+		}
+		// pass hands v, an argument or a captured value at ins, to param of callee.
+		pass := func(callee *ssa.Function, param, v ssa.Value, ins ssa.Instruction) {
+			if desc, ok := root(v); ok {
+				add(into(callee, ins), param, desc)
+				return
+			}
+			if !holdsMemory(v.Type()) {
+				return
+			}
+			// v is new memory. It may hold shared memory, so many loads into it.
+			var inside *accessPath
+			for range rootWalkLoads {
+				inside = inside.before(stepSome, 0, nil)
+				if _, ok := walk.rootIn(cur, v, inside, ins, shared, held, map[heldVisit]bool{}); ok {
+					hold(into(callee, ins), param, heldAt{cur, v, ins})
+					return
+				}
+			}
+		}
 		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			// A walk back from a value this instruction uses that ran out of budget did not find
 			// shared memory and did not rule it out: say so here, where it gave up.
@@ -152,10 +274,10 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				if _, guarded := st.slotOf(acc.addr); guarded {
 					return // SAFE009 checks guarded memory at every access
 				}
-				if root, ok := walk.root(acc.addr, r); ok && once(at(ins)) {
+				if desc, ok := root(acc.addr); ok && once(at(ins)) {
 					st.report(at(ins), HandlerWrite, fmt.Sprintf(
 						"%s is written here by a handler registered with %s%s, which shares it with every concurrent request",
-						r[root], sp.via, st.at(regPos)))
+						desc, sp.via, st.at(regPos)))
 				}
 			}
 			if wrote {
@@ -179,10 +301,10 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 					if _, guarded := st.slotOf(v); guarded {
 						continue
 					}
-					if root, ok := walk.root(v, r); ok && !st.cls.Shareable(v.Type()) && once(at(ins)) {
+					if desc, ok := given(v, ins); ok && !st.cls.Shareable(v.Type()) && once(at(ins)) {
 						st.report(at(ins), HandlerWrite, fmt.Sprintf(
 							"%s is passed to interface method %s, which may write it, by a handler registered with %s%s, which shares it with every concurrent request",
-							r[root], cc.Method.Name(), sp.via, st.at(regPos)))
+							desc, cc.Method.Name(), sp.via, st.at(regPos)))
 						return
 					}
 				}
@@ -203,7 +325,7 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				// value of this function: when the called value is itself read from shared
 				// memory, a closure that writes what it captured may be writing that memory, and
 				// the call stays reported.
-				if known, all := st.calledFunctions(fn, cc.Value); all && !st.sharedClosureWrites(known, rest, r, walk) {
+				if known, all := st.calledFunctions(fn, cc.Value); all && !st.sharedClosureWrites(known, rest, root) {
 					targets, rest = targets[:0], nil
 					for _, k := range known {
 						t := callTarget{fn: k.fn}
@@ -220,10 +342,10 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 					if _, guarded := st.slotOf(v); guarded {
 						continue
 					}
-					if root, ok := walk.root(v, r); ok && !st.cls.Shareable(v.Type()) && once(at(ins)) {
+					if desc, ok := given(v, ins); ok && !st.cls.Shareable(v.Type()) && once(at(ins)) {
 						st.report(at(ins), HandlerWrite, fmt.Sprintf(
 							"%s is passed to a dynamic function call, which may write it, by a handler registered with %s%s, which shares it with every concurrent request",
-							r[root], sp.via, st.at(regPos)))
+							desc, sp.via, st.at(regPos)))
 						return
 					}
 				}
@@ -237,8 +359,8 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				for _, mc := range closureCandidates(a) {
 					if argFn, ok := mc.Fn.(*ssa.Function); ok && len(argFn.Blocks) > 0 && st.followable(argFn) {
 						for j, b := range mc.Bindings {
-							if root, ok := walk.root(b, r); ok && j < len(argFn.FreeVars) {
-								add(into(argFn, ins), argFn.FreeVars[j], r[root])
+							if j < len(argFn.FreeVars) {
+								pass(argFn, argFn.FreeVars[j], b, ins)
 							}
 						}
 					}
@@ -247,23 +369,21 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 			for _, t := range targets {
 				callee := t.fn
 				if len(callee.Blocks) == 0 || !st.followable(callee) {
-					st.checkCalleeWrites(at(ins), cc, callee, r, walk, sp, regPos, once)
+					st.checkCalleeWrites(at(ins), cc, callee, func(v ssa.Value) (string, bool) { return given(v, ins) }, sp, regPos, once)
 					continue
 				}
 				for i, a := range cc.Args {
 					if i >= len(callee.Params) {
 						break
 					}
-					if root, ok := walk.root(a, r); ok {
-						add(into(callee, ins), callee.Params[i], r[root])
-					}
+					pass(callee, callee.Params[i], a, ins)
 				}
 				if t.mc == nil {
 					continue
 				}
 				for j, b := range t.mc.Bindings {
-					if root, ok := walk.root(b, r); ok && j < len(callee.FreeVars) {
-						add(into(callee, ins), callee.FreeVars[j], r[root])
+					if j < len(callee.FreeVars) {
+						pass(callee, callee.FreeVars[j], b, ins)
 					}
 				}
 			}
@@ -279,9 +399,9 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 // sharedClosureWrites reports whether a called value that leads back to shared memory (one of
 // rest does) may be a closure that writes something it captured: such a closure, stored in the
 // memory every request shares, may have captured that memory where it was made.
-func (st *state) sharedClosureWrites(known []calledFunc, rest []ssa.Value, r map[ssa.Value]string, walk *rootWalk) bool {
+func (st *state) sharedClosureWrites(known []calledFunc, rest []ssa.Value, root func(ssa.Value) (string, bool)) bool {
 	fromShared := slices.ContainsFunc(rest, func(v ssa.Value) bool {
-		_, ok := walk.root(v, r)
+		_, ok := root(v)
 		return ok
 	})
 	if !fromShared {
@@ -306,16 +426,16 @@ func (st *state) sharedClosureWrites(known []calledFunc, rest []ssa.Value, r map
 // the callee's summary says it may write that parameter. Shareable arguments (a mutex, an atomic, an
 // imm value) are exempt: their methods synchronise or never write. pos is where the call is
 // reported, which is not the call's own position when it sits in a synthesised function.
-func (st *state) checkCalleeWrites(pos token.Pos, cc *ssa.CallCommon, callee *ssa.Function, r map[ssa.Value]string, walk *rootWalk, sp spawnSite, regPos token.Pos, once func(token.Pos) bool) {
+func (st *state) checkCalleeWrites(pos token.Pos, cc *ssa.CallCommon, callee *ssa.Function, root func(ssa.Value) (string, bool), sp spawnSite, regPos token.Pos, once func(token.Pos) bool) {
 	sum := st.summary(callee)
 	for i, a := range cc.Args {
-		root, ok := walk.root(a, r)
+		desc, ok := root(a)
 		if !ok || !sum.writes(i) || st.cls.Shareable(a.Type()) || !once(pos) {
 			continue
 		}
 		st.report(pos, HandlerWrite, fmt.Sprintf(
 			"%s is passed to %s, which may write it%s, by a handler registered with %s%s, which shares it with every concurrent request",
-			r[root], calleeName(callee), sum.unavailable(), sp.via, st.at(regPos)))
+			desc, calleeName(callee), sum.unavailable(), sp.via, st.at(regPos)))
 		return
 	}
 }
