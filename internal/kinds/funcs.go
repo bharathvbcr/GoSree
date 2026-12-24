@@ -3,6 +3,7 @@ package kinds
 import (
 	"fmt"
 	"go/types"
+	"go/version"
 	"sort"
 	"strings"
 )
@@ -53,6 +54,10 @@ type FuncOverride struct {
 	Why string
 	// Tier classifies the entry as stdlib (default when empty) or third_party.
 	Tier RegistryTier
+	// MinGo is the Go release that introduced this standard-library symbol (e.g. "go1.16"), or ""
+	// for symbols present in all supported Go versions. Future standard-library additions must set
+	// MinGo so analysis on older local Go toolchains skips unavailable symbols cleanly.
+	MinGo string
 }
 
 // EffectiveTier returns o.Tier, defaulting to TierStdlib when omitted.
@@ -286,6 +291,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "returns a freshly allocated copy of b without mutating or retaining b",
 		Tier:   TierStdlib,
+		MinGo:  "go1.20",
 	},
 	{
 		Name:   "bytes.Equal",
@@ -523,6 +529,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "the returned Context is new; its CancelCauseFunc is documented safe to call from multiple goroutines",
 		Tier:   TierStdlib,
+		MinGo:  "go1.20",
 	},
 	{
 		Name:   "context.WithTimeout",
@@ -547,6 +554,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "returns a new derived Context that is safe for concurrent use",
 		Tier:   TierStdlib,
+		MinGo:  "go1.21",
 	},
 	{
 		Name:   "context.Cause",
@@ -555,6 +563,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "reads the cancellation error from a concurrent-safe Context without retaining or mutating it",
 		Tier:   TierStdlib,
+		MinGo:  "go1.20",
 	},
 	{
 		Name:   "(context.Context).Done",
@@ -686,6 +695,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "returns the data it read in a slice it allocates; the reader is read, so it is written",
 		Tier:   TierStdlib,
+		MinGo:  "go1.16",
 	},
 	{
 		Name:   "io.Copy",
@@ -750,6 +760,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "returns a fresh ReadCloser wrapper that retains r",
 		Tier:   TierStdlib,
+		MinGo:  "go1.16",
 	},
 	{
 		Name:   "(io.Reader).Read",
@@ -789,6 +800,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "allocates a fresh *slog.Logger retaining h",
 		Tier:   TierStdlib,
+		MinGo:  "go1.21",
 	},
 	{
 		Name:   "(*log/slog.Logger).With",
@@ -797,6 +809,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "returns a fresh child *slog.Logger retaining the supplied attribute arguments",
 		Tier:   TierStdlib,
+		MinGo:  "go1.21",
 	},
 	{
 		Name:   "(*log/slog.Logger).WithGroup",
@@ -805,6 +818,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "returns a fresh child *slog.Logger with the given group name",
 		Tier:   TierStdlib,
+		MinGo:  "go1.21",
 	},
 	{
 		Name:   "(*log/slog.Logger).Enabled",
@@ -813,6 +827,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "checks whether logging is enabled at level without retaining or mutating arguments",
 		Tier:   TierStdlib,
+		MinGo:  "go1.21",
 	},
 	{
 		Name:   "log/slog.String",
@@ -821,6 +836,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "constructs a value-typed Attr from immutable strings",
 		Tier:   TierStdlib,
+		MinGo:  "go1.21",
 	},
 	{
 		Name:   "log/slog.Int",
@@ -829,6 +845,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "constructs a value-typed Attr from immutable primitives",
 		Tier:   TierStdlib,
+		MinGo:  "go1.21",
 	},
 	{
 		Name:   "log/slog.Int64",
@@ -837,6 +854,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "constructs a value-typed Attr from immutable primitives",
 		Tier:   TierStdlib,
+		MinGo:  "go1.21",
 	},
 	{
 		Name:   "log/slog.Uint64",
@@ -845,6 +863,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "constructs a value-typed Attr from immutable primitives",
 		Tier:   TierStdlib,
+		MinGo:  "go1.21",
 	},
 	{
 		Name:   "log/slog.Float64",
@@ -853,6 +872,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "constructs a value-typed Attr from immutable primitives",
 		Tier:   TierStdlib,
+		MinGo:  "go1.21",
 	},
 	{
 		Name:   "log/slog.Bool",
@@ -861,6 +881,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "constructs a value-typed Attr from immutable primitives",
 		Tier:   TierStdlib,
+		MinGo:  "go1.21",
 	},
 	{
 		Name:   "log/slog.Duration",
@@ -869,6 +890,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "constructs a value-typed Attr from immutable primitives",
 		Tier:   TierStdlib,
+		MinGo:  "go1.21",
 	},
 	{
 		Name:   "log/slog.Time",
@@ -877,6 +899,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "constructs a value-typed Attr from immutable time.Time",
 		Tier:   TierStdlib,
+		MinGo:  "go1.21",
 	},
 
 	// --- net ---
@@ -1185,6 +1208,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "reads wildcard path value from Request without mutating or retaining Request",
 		Tier:   TierStdlib,
+		MinGo:  "go1.22",
 	},
 	{
 		Name:   "(*net/http.Client).Do",
@@ -1219,6 +1243,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "pure string copy",
 		Tier:   TierStdlib,
+		MinGo:  "go1.20",
 	},
 	{
 		Name:   "strings.Contains",
@@ -1331,6 +1356,7 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "pure string split",
 		Tier:   TierStdlib,
+		MinGo:  "go1.18",
 	},
 	{
 		Name:   "(*strings.Builder).Write",
@@ -1930,12 +1956,44 @@ func Params(fn *types.Func) int {
 	return n
 }
 
+// SkipForGoVersion reports whether a call-table entry gated by minGo should be skipped when
+// checking a package with Go version goVer. If minGo is empty, goVer is empty or invalid, or
+// goVer's language version is at least minGo, it returns false so the entry is validated strictly.
+// An invalid minGo returns an error rather than silently skipping.
+func SkipForGoVersion(goVer, minGo string) (bool, error) {
+	if minGo == "" {
+		return false, nil
+	}
+	if !version.IsValid(minGo) {
+		return false, fmt.Errorf("invalid minGo version %q", minGo)
+	}
+	if goVer == "" || !version.IsValid(goVer) {
+		return false, nil
+	}
+	return version.Compare(version.Lang(goVer), version.Lang(minGo)) < 0, nil
+}
+
 // CheckFuncOverrides checks every entry of overrides that belongs to pkg: its name resolves to a
-// function of pkg and its Leaks and Writes have one flag per parameter. An entry that does not match
-// is an error, never a skipped entry.
+// function of pkg and its Leaks and Writes have one flag per parameter. Entries whose MinGo is
+// newer than pkg.GoVersion() are skipped; when pkg.GoVersion() is empty or at least MinGo, any
+// mismatch is an error, never a skipped entry.
 func CheckFuncOverrides(pkg *types.Package, overrides []FuncOverride) error {
+	return CheckFuncOverridesAt(pkg, pkg.GoVersion(), overrides)
+}
+
+// CheckFuncOverridesAt is like CheckFuncOverrides but uses goVer as the package's Go version
+// (for callers that resolve the stdlib toolchain version when go/packages leaves pkg.GoVersion()
+// empty).
+func CheckFuncOverridesAt(pkg *types.Package, goVer string, overrides []FuncOverride) error {
 	for _, o := range overrides {
 		if PackageOf(o.Name) != pkg.Path() {
+			continue
+		}
+		skip, err := SkipForGoVersion(goVer, o.MinGo)
+		if err != nil {
+			return fmt.Errorf("function override %s: %w", o.Name, err)
+		}
+		if skip {
 			continue
 		}
 		fn, err := Resolve(pkg, o.Name)
