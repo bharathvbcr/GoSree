@@ -85,7 +85,7 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 
 	var foreign, escape []event
 	for c := range reg {
-		for _, e := range c.events {
+		for _, e := range c.Data {
 			if t.freezesToImm && e.global != nil && st.isInitOnlyImmutableGlobal(e.global) {
 				continue
 			}
@@ -140,7 +140,7 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 }
 
 func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]bool, reach transferReach) {
-	root = root.find()
+	root = root.Find()
 	var vals []ssa.Value
 	if t.guardedStore {
 		classVals := g.ensureClassVals()
@@ -310,7 +310,7 @@ func (st *state) checkDeferredUse(g *graph, t transfer, reg map[*node]bool, reac
 			if op == nil || *op == nil {
 				continue
 			}
-			if n := g.nodes[*op]; n != nil && reg[n.find()] {
+			if n := g.alias.Lookup(*op); n != nil && reg[n] {
 				st.report(d.Pos(), UseAfter, fmt.Sprintf("this deferred call uses %s, which runs when the function returns, after it was %s%s",
 					describe(*op), t.what, st.at(t.pos)))
 				break
@@ -539,7 +539,7 @@ func (st *state) borrowFromExprInSyntax(expr ast.Expr, syntax ast.Node, resolved
 	if resolved == nil {
 		resolved = map[*types.Var]bool{}
 	}
-	if id := rootIdent(expr); id != nil {
+	if id := selectedIdent(expr); id != nil {
 		if vr := st.borrowVarFromIdent(id); vr != nil {
 			if kStr, isB := st.borrowKind(vr); isB {
 				return vr, vr.Name(), kStr
@@ -570,7 +570,7 @@ func (st *state) borrowFromExprInSyntax(expr ast.Expr, syntax ast.Node, resolved
 			if ue, ok := arg.(*ast.UnaryExpr); ok && ue.Op == token.AND {
 				arg = ast.Unparen(ue.X)
 			}
-			if id := rootIdent(arg); id != nil {
+			if id := selectedIdent(arg); id != nil {
 				if v, ok := st.pass.TypesInfo.Uses[id].(*types.Var); ok && v != nil {
 					return v, id.Name, kStr
 				}
@@ -1282,8 +1282,8 @@ func (st *state) borrowsInClosureValue(g *graph, v ssa.Value) []capturedBorrow {
 				}
 				if bn := g.val(b); bn != nil {
 					reg := g.region(bn)
-					for rv, rn := range g.nodes {
-						if rn == nil || !reg[rn.find()] {
+					for rv, rn := range g.alias.Nodes() {
+						if rn == nil || !reg[rn.Find()] {
 							continue
 						}
 						switch x := rv.(type) {
@@ -1387,7 +1387,7 @@ func (st *state) checkBorrowCalls(g *graph) {
 	}
 }
 
-func rootIdent(e ast.Expr) *ast.Ident {
+func selectedIdent(e ast.Expr) *ast.Ident {
 	for e != nil {
 		switch x := ast.Unparen(e).(type) {
 		case *ast.Ident:

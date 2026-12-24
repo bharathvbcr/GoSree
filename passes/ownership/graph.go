@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/tools/go/ssa"
 
+	"github.com/bharathvbcr/gosree/internal/alias"
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/kinds"
 	"github.com/bharathvbcr/gosree/internal/spawners"
@@ -65,22 +66,7 @@ type event struct {
 
 func (e event) accountedTo(param int) bool { return e.byContract == param+1 }
 
-type node struct {
-	parent  *node
-	pointee *node
-	events  []event
-	size    uint32
-}
-
-func (n *node) find() *node {
-	for n.parent != nil {
-		if n.parent.parent != nil {
-			n.parent = n.parent.parent
-		}
-		n = n.parent
-	}
-	return n
-}
+type node = alias.Node[[]event]
 
 type transfer struct {
 	instr        ssa.Instruction
@@ -105,7 +91,7 @@ type transfer struct {
 type graph struct {
 	st         *state
 	fn         *ssa.Function
-	nodes      map[ssa.Value]*node
+	alias      *alias.Graph[[]event]
 	transfers  []transfer
 	final             map[ssa.Value]bool
 	deadCellStores    map[*ssa.Store]bool
@@ -143,13 +129,73 @@ func (st *state) buildGraph(fn *ssa.Function) *graph {
 	g := &graph{
 		st:            st,
 		fn:            fn,
-		nodes:         map[ssa.Value]*node{},
 		idx:           map[ssa.Instruction]int{},
 		regions:       map[*node]map[*node]bool{},
 		regionVals:    map[*node][]ssa.Value{},
 		releaseParams: make([]bool, len(fn.Params)),
 		releaseFree:   make([]bool, len(fn.FreeVars)),
 	}
+	g.alias = alias.New[[]event](alias.Hooks[[]event]{
+		Filter: func(v ssa.Value) bool {
+			if _, guarded := g.st.localGuards[v]; guarded {
+				// A guarded local's cell is shared by design; SAFE009 checks its accesses.
+				return false
+			}
+			if g.final[v] {
+				return false
+			}
+			switch v := v.(type) {
+			case *ssa.Const, *ssa.Function, *ssa.Builtin:
+				return false
+			case *ssa.Global:
+				return true
+			case *ssa.Alloc:
+				return !g.st.cls.Shareable(v.Type())
+			case *ssa.UnOp:
+				if v.Op == token.MUL && g.final[v.X] {
+					// Loading from a final shareable cell yields a proven-shareable value.
+					return false
+				}
+				return !isProvenShareable(g.st, v)
+			default:
+				return !isProvenShareable(g.st, v)
+			}
+		},
+		OnNewNode: func(v ssa.Value, n *node) {
+			if gv, ok := v.(*ssa.Global); ok {
+				d := "package variable " + gv.Name()
+				n.Data = append(n.Data,
+					event{kind: evForeign, pos: gv.Pos(), desc: d, param: -1, free: -1, global: gv},
+					event{kind: evEscape, pos: gv.Pos(), desc: "stored in " + d, param: -1, free: -1, global: gv})
+			}
+		},
+		OnUnion: func(dst, src *node) {
+			dst.Data = append(dst.Data, src.Data...)
+			src.Data = nil
+		},
+		OnNilSource: func(ins ssa.Instruction, dst *node, src ssa.Value) {
+			switch ins.(type) {
+			case *ssa.FieldAddr, *ssa.Field:
+				g.add(dst, ev(evForeign, ins, "a field of shared value "+src.Type().String()))
+			case *ssa.IndexAddr, *ssa.Index:
+				g.add(dst, ev(evForeign, ins, "an element of shared value "+src.Type().String()))
+			case *ssa.ChangeInterface:
+				g.add(dst, ev(evForeign, ins, "conversion of a shared interface value"))
+			case *ssa.TypeAssert:
+				g.add(dst, ev(evForeign, ins, "type assertion on a value of shared type "+src.Type().String()))
+			case *ssa.UnOp:
+				g.add(dst, ev(evForeign, ins, "load through a shared pointer of type "+src.Type().String()))
+			}
+		},
+		OnNilDest: func(ins ssa.Instruction, val *node, _ ssa.Value) {
+			switch ins.(type) {
+			case *ssa.Store:
+				g.add(val, ev(evEscape, ins, "stored through a shared pointer"))
+			case *ssa.MapUpdate:
+				g.add(val, ev(evEscape, ins, "stored in a shared map"))
+			}
+		},
+	})
 	for _, b := range fn.Blocks {
 		for i, ins := range b.Instrs {
 			g.idx[ins] = i
@@ -166,14 +212,14 @@ func (st *state) buildGraph(fn *ssa.Function) *graph {
 		if n == nil || st.isIsoParam(p) {
 			continue
 		}
-		n.events = append(n.events, event{kind: evForeign, pos: p.Pos(), desc: "parameter " + p.Name(), param: i, free: -1})
+		n.Data = append(n.Data, event{kind: evForeign, pos: p.Pos(), desc: "parameter " + p.Name(), param: i, free: -1})
 	}
 	for i, fv := range fn.FreeVars {
 		n := g.val(fv)
 		if n == nil || g.ownedFree {
 			continue
 		}
-		n.events = append(n.events, event{kind: evForeign, pos: fv.Pos(), desc: "captured variable " + fv.Name(), param: -1, free: i})
+		n.Data = append(n.Data, event{kind: evForeign, pos: fv.Pos(), desc: "captured variable " + fv.Name(), param: -1, free: i})
 	}
 	for _, b := range fn.Blocks {
 		for _, ins := range b.Instrs {
@@ -197,8 +243,9 @@ func (g *graph) ensureClassVals() map[*node][]ssa.Value {
 	if g.classVals != nil {
 		return g.classVals
 	}
-	cv := make(map[*node][]ssa.Value, len(g.nodes)/2+1)
-	for v, n := range g.nodes {
+	nodes := g.alias.Nodes()
+	cv := make(map[*node][]ssa.Value, len(nodes)/2+1)
+	for v, n := range nodes {
 		if n == nil {
 			continue
 		}
@@ -206,7 +253,7 @@ func (g *graph) ensureClassVals() map[*node][]ssa.Value {
 		case *ssa.Global, *ssa.Const, *ssa.Function:
 			continue
 		}
-		r := n.find()
+		r := n.Find()
 		cv[r] = append(cv[r], v)
 	}
 	g.classVals = cv
@@ -229,101 +276,20 @@ func (g *graph) dominates(a, b ssa.Instruction) bool {
 	return a.Block().Dominates(b.Block())
 }
 
-func (g *graph) newNode() *node { return &node{size: 1} }
+func (g *graph) val(v ssa.Value) *node { return g.alias.Val(v) }
 
-// val returns v's class, or nil when values of v's type cannot carry unchecked shared memory.
-func (g *graph) val(v ssa.Value) *node {
-	if n, ok := g.nodes[v]; ok {
-		if n == nil {
-			return nil
-		}
-		return n.find()
-	}
-	var n *node
-	if _, guarded := g.st.localGuards[v]; guarded {
-		// A guarded local's cell is shared by design; SAFE009 checks its accesses.
-		g.nodes[v] = nil
-		return nil
-	}
-	if g.final[v] {
-		g.nodes[v] = nil
-		return nil
-	}
-	switch v := v.(type) {
-	case *ssa.Const, *ssa.Function, *ssa.Builtin:
-	case *ssa.Global:
-		n = g.newNode()
-		d := "package variable " + v.Name()
-		n.events = append(n.events,
-			event{kind: evForeign, pos: v.Pos(), desc: d, param: -1, free: -1, global: v},
-			event{kind: evEscape, pos: v.Pos(), desc: "stored in " + d, param: -1, free: -1, global: v})
-	case *ssa.Alloc:
-		if !g.st.cls.Shareable(v.Type()) {
-			n = g.newNode()
-		}
-	case *ssa.UnOp:
-		if v.Op == token.MUL && g.final[v.X] {
-			// Loading from a final shareable cell yields a proven-shareable value.
-		} else if !isProvenShareable(g.st, v) {
-			n = g.newNode()
-		}
-	default:
-		if !isProvenShareable(g.st, v) {
-			n = g.newNode()
-		}
-	}
-	g.nodes[v] = n
-	return n
-}
+func (g *graph) union(a, b *node) { g.alias.Union(a, b) }
 
-func (g *graph) union(a, b *node) {
-	a, b = a.find(), b.find()
-	if a == b {
-		return
-	}
-	if a.size < b.size {
-		a, b = b, a
-	}
-	b.parent = a
-	a.size += b.size
-	a.events = append(a.events, b.events...)
-	b.events = nil
-	pa, pb := a.pointee, b.pointee
-	b.pointee = nil
-	switch {
-	case pa == nil:
-		a.pointee = pb
-	case pb != nil:
-		g.union(pa, pb)
-		a.pointee = pa.find()
-	}
-}
+func (g *graph) pointee(n *node) *node { return g.alias.Pointee(n) }
 
-func (g *graph) pointee(n *node) *node {
-	n = n.find()
-	if n.pointee == nil {
-		n.pointee = g.newNode()
-	}
-	n.pointee = n.pointee.find()
-	return n.pointee
-}
-
-func (g *graph) join(v, x ssa.Value) {
-	vn := g.val(v)
-	if vn == nil {
-		return
-	}
-	if xn := g.val(x); xn != nil {
-		g.union(vn, xn)
-	}
-}
+func (g *graph) join(v, x ssa.Value) { g.alias.Join(v, x) }
 
 func (g *graph) add(n *node, e event) {
 	if n == nil {
 		return
 	}
-	n = n.find()
-	n.events = append(n.events, e)
+	n = n.Find()
+	n.Data = append(n.Data, e)
 }
 
 func ev(kind eventKind, ins ssa.Instruction, desc string) event {
@@ -497,88 +463,44 @@ func (g *graph) instr(ins ssa.Instruction) {
 			g.read(ins, acc.addr, "read here")
 		}
 	}
+	skipAlias := false
 	switch ins := ins.(type) {
-	case *ssa.Alloc, *ssa.MakeSlice, *ssa.MakeMap:
-		g.val(ins.(ssa.Value))
+	case *ssa.MakeClosure:
+		skipAlias = true
+	case *ssa.UnOp:
+		if ins.Op == token.MUL {
+			if _, ok := g.preOverwriteLoads[ins]; ok {
+				skipAlias = true
+			}
+		}
+	case *ssa.Store:
+		if g.deadCellStores[ins] {
+			skipAlias = true
+		}
+	}
+	if !skipAlias {
+		g.alias.Instr(ins)
+	}
+	switch ins := ins.(type) {
 	case *ssa.MakeClosure:
 		c := g.val(ins)
 		g.bindClosureCaptures(ins, c)
 		g.closureRetains(ins)
-	case *ssa.Phi:
-		for _, e := range ins.Edges {
-			g.join(ins, e)
-		}
-	// A field or element of a shared value (one with no class: an imm or shared-by-design type) is
-	// shared memory too, not a fresh value; a load through a shared pointer is treated the same way.
-	case *ssa.FieldAddr:
-		g.deriveOrForeign(ins, ins.X, "a field of shared value "+ins.X.Type().String())
-	case *ssa.Field:
-		g.deriveOrForeign(ins, ins.X, "a field of shared value "+ins.X.Type().String())
-	case *ssa.IndexAddr:
-		g.deriveOrForeign(ins, ins.X, "an element of shared value "+ins.X.Type().String())
-	case *ssa.Index:
-		g.deriveOrForeign(ins, ins.X, "an element of shared value "+ins.X.Type().String())
-	case *ssa.Slice:
-		g.join(ins, ins.X)
-	case *ssa.ChangeType:
-		g.join(ins, ins.X)
-	case *ssa.SliceToArrayPointer:
-		g.join(ins, ins.X)
-	case *ssa.Range:
-		g.join(ins, ins.X)
-	case *ssa.Extract:
-		if c, ok := ins.Tuple.(*ssa.Call); ok && !c.Common().IsInvoke() && c.Common().StaticCallee() != nil {
-			g.val(ins)
-		} else {
-			g.join(ins, ins.Tuple)
-		}
-	case *ssa.MakeInterface:
-		// Boxing a shareable value copies it, so the interface is fresh.
-		g.join(ins, ins.X)
-	case *ssa.Convert:
-		// string <-> []byte/[]rune conversions copy; pointer conversions keep the class.
-		g.join(ins, ins.X)
-	case *ssa.MultiConvert:
-		g.join(ins, ins.X)
-	case *ssa.ChangeInterface:
-		g.deriveOrForeign(ins, ins.X, "conversion of a shared interface value")
-	case *ssa.TypeAssert:
-		g.deriveOrForeign(ins, ins.X, "type assertion on a value of shared type "+ins.X.Type().String())
 	case *ssa.UnOp:
 		switch ins.Op {
 		case token.MUL:
-			vn := g.val(ins)
-			if vn == nil {
-				return
-			}
 			if rs, ok := g.preOverwriteLoads[ins]; ok {
-				for _, s := range rs {
-					if sn := g.val(s.Val); sn != nil {
-						g.union(vn, sn)
+				if vn := g.val(ins); vn != nil {
+					for _, s := range rs {
+						if sn := g.val(s.Val); sn != nil {
+							g.union(vn, sn)
+						}
 					}
 				}
-				return
-			}
-			if xn := g.val(ins.X); xn != nil {
-				g.union(vn, g.pointee(xn))
-			} else {
-				g.add(vn, ev(evForeign, ins, "load through a shared pointer of type "+ins.X.Type().String()))
 			}
 		case token.ARROW:
 			// A received value was moved to this goroutine by its sender: it is owned here.
 			g.val(ins)
-		}
-	case *ssa.Lookup:
-		if vn := g.val(ins); vn != nil {
-			if xn := g.val(ins.X); xn != nil {
-				g.union(vn, g.pointee(xn))
-			}
-		}
-	case *ssa.Next:
-		if vn := g.val(ins); vn != nil {
-			if in := g.val(ins.Iter); in != nil {
-				g.union(vn, g.pointee(in))
-			}
 		}
 	case *ssa.Store:
 		if sp, ok := fieldSpawnOf(ins); ok {
@@ -587,27 +509,8 @@ func (g *graph) instr(ins ssa.Instruction) {
 		if g.deadCellStores[ins] {
 			return
 		}
-		vn := g.val(ins.Val)
-		if vn == nil {
-			return
-		}
-		if an := g.val(ins.Addr); an != nil {
-			g.union(g.pointee(an), vn)
-		} else {
-			g.add(vn, ev(evEscape, ins, "stored through a shared pointer"))
-		}
 		g.guardedStoreTransfer(ins, ins.Addr, ins.Val)
 	case *ssa.MapUpdate:
-		mn := g.val(ins.Map)
-		for _, x := range []ssa.Value{ins.Key, ins.Value} {
-			if xn := g.val(x); xn != nil {
-				if mn != nil {
-					g.union(g.pointee(mn), xn)
-				} else {
-					g.add(xn, ev(evEscape, ins, "stored in a shared map"))
-				}
-			}
-		}
 		g.guardedStoreTransfer(ins, ins.Map, ins.Key)
 		g.guardedStoreTransfer(ins, ins.Map, ins.Value)
 	case *ssa.Send:
@@ -633,18 +536,6 @@ func (g *graph) instr(ins ssa.Instruction) {
 	case *ssa.Defer:
 		g.call(ins, ins.Common(), nil)
 	}
-}
-
-func (g *graph) deriveOrForeign(v, x ssa.Value, desc string) {
-	vn := g.val(v)
-	if vn == nil {
-		return
-	}
-	if xn := g.val(x); xn != nil {
-		g.union(vn, xn)
-		return
-	}
-	g.add(vn, ev(evForeign, v.(ssa.Instruction), desc))
 }
 
 // guardedStoreTransfer records a guarded-publication transfer when val (a non-shareable,
@@ -2372,7 +2263,7 @@ func (g *graph) pointsTo(n *node) []*node {
 func (g *graph) appendPointsTo(dst []*node, n *node) []*node {
 	start := len(dst)
 	var seen map[*node]bool
-	for c := n.find(); c != nil; {
+	for c := n.Find(); c != nil; {
 		if seen != nil {
 			if seen[c] {
 				break
@@ -2398,10 +2289,11 @@ func (g *graph) appendPointsTo(dst []*node, n *node) []*node {
 			}
 		}
 		dst = append(dst, c)
-		if c.pointee == nil {
+		p := c.PointeeRoot()
+		if p == nil {
 			break
 		}
-		c = c.pointee.find()
+		c = p
 	}
 	return dst
 }
@@ -2409,7 +2301,7 @@ func (g *graph) appendPointsTo(dst []*node, n *node) []*node {
 // region returns every class reachable from n through pointees, plus every class that can reach one
 // of those (a container holding a pointer into the region).
 func (g *graph) region(n *node) map[*node]bool {
-	n = n.find()
+	n = n.Find()
 	if g.regions != nil {
 		if cached, ok := g.regions[n]; ok {
 			return cached
@@ -2440,17 +2332,17 @@ func (g *graph) buildRev() {
 	}
 	g.rev = map[*node][]*node{}
 	seen := map[*node]bool{}
-	for _, n := range g.nodes {
+	for _, n := range g.alias.Nodes() {
 		if n == nil {
 			continue
 		}
 		// Walk the whole pointee chain: intermediate classes need not belong to any SSA value.
-		for r := n.find(); !seen[r]; {
+		for r := n.Find(); !seen[r]; {
 			seen[r] = true
-			if r.pointee == nil {
+			p := r.PointeeRoot()
+			if p == nil {
 				break
 			}
-			p := r.pointee.find()
 			g.rev[p] = append(g.rev[p], r)
 			r = p
 		}
