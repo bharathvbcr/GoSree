@@ -161,7 +161,11 @@ func (st *state) computeFreezeInfo(g *graph) *freezeInfo {
 			}
 		} else {
 			instrAllReadOnly[t.instr] = false
-			setBit(fi.regionHasMutableTransfer, r)
+			for c := range regionNodes[r] {
+				if m := nodeMask[c]; m != nil {
+					orBitvec(fi.regionHasMutableTransfer, m)
+				}
+			}
 		}
 	}
 
@@ -454,7 +458,7 @@ func (st *state) isReadOnlyConsumer(g *graph, t transfer, reg map[*node]bool) bo
 		if mc, ok := t.v.(*ssa.MakeClosure); ok {
 			return st.closureReadsOnly(g, mc, reg)
 		}
-		if sp.repeated {
+		if sp.Repeated {
 			// Repeated handler registration (e.g. http.Handle("/", srv) where srv implements http.Handler).
 			roots := handlerRoots(st.ssa.Pkg.Prog, sp)
 			if len(roots) == 0 {
@@ -536,7 +540,13 @@ func (st *state) closureReadsOnly(g *graph, mc *ssa.MakeClosure, reg map[*node]b
 	}
 	for j, b := range mc.Bindings {
 		bn := g.val(b)
-		if bn == nil || !reg[bn.find()] {
+		if bn == nil {
+			if g.final[b] && (sum.writesFree(j) || sum.freeLeaks(j)) {
+				return false
+			}
+			continue
+		}
+		if !reg[bn.find()] {
 			continue
 		}
 		if sum.writesFree(j) || sum.freeLeaks(j) {
