@@ -184,3 +184,16 @@ func callGlobalIfaceRelease(r globalReleaser) {
 
 var _ globalReleaser = globalRelImpl{}
 
+// Unlock-then-relock helper called while holding the mutex must not be falsely flagged.
+func withUnlockHelper(mu *sync.Mutex, f func()) {
+	mu.Unlock()
+	f()
+	mu.Lock()
+}
+
+func useWithUnlockHelper() {
+	var mu sync.Mutex
+	mu.Lock()
+	defer mu.Unlock()
+	withUnlockHelper(&mu, func() {})
+}

@@ -2394,7 +2394,7 @@ func (st *state) checkGuardedFunc(gs *guardState, fns []*ssa.Function, fn *ssa.F
 								mbMap := getMayBefore()
 								mb := mbMap[ins][p]
 								if heldMode == 0 && mb == 0 {
-									if isStableLockRoot(p.root) && !st.isCallerHeldUnlock(gs, fns, fn, p, mbMap) {
+									if isStableLockRoot(p.root) && !st.isCallerHeldUnlock(gs, fns, fn, callIns, p, mbMap) {
 										opName := "Unlock"
 										if k == opRUnlock {
 											opName = "RUnlock"
@@ -3343,15 +3343,55 @@ func isStableLockRoot(v ssa.Value) bool {
 	}
 }
 
+// wasHeldBefore reports whether p was held in mayBefore at any instruction that can
+// reach target along fn's control-flow graph. Checking only CFG predecessors avoids
+// mistaking an unlock-then-relock helper (mu.Unlock(); f(); mu.Lock()) for a double
+// unlock while still catching Lock(); Unlock(); Unlock() across straight-line or
+// branching paths.
+func wasHeldBefore(fn *ssa.Function, target ssa.Instruction, p guardPath, mayBefore map[ssa.Instruction]mayLockset) bool {
+	b := target.Block()
+	if b == nil {
+		return false
+	}
+	for _, prev := range b.Instrs {
+		if prev == target {
+			break
+		}
+		if mayBefore[prev][p] > 0 {
+			return true
+		}
+	}
+	if len(b.Preds) == 0 {
+		return false
+	}
+	visited := make([]bool, len(fn.Blocks))
+	queue := make([]*ssa.BasicBlock, 0, len(b.Preds))
+	queue = append(queue, b.Preds...)
+	for len(queue) > 0 {
+		pb := queue[0]
+		queue = queue[1:]
+		if pb.Index < 0 || pb.Index >= len(visited) || visited[pb.Index] {
+			continue
+		}
+		visited[pb.Index] = true
+		for _, prev := range pb.Instrs {
+			if mayBefore[prev][p] > 0 {
+				return true
+			}
+		}
+		queue = append(queue, pb.Preds...)
+	}
+	return false
+}
+
 // isCallerHeldUnlock reports whether fn is an intentional unlock wrapper or closure whose
 // enclosing function or an in-package caller holds the mutex path p.
-func (st *state) isCallerHeldUnlock(gs *guardState, fns []*ssa.Function, fn *ssa.Function, p guardPath, mayBefore map[ssa.Instruction]mayLockset) bool {
-	// If p was held at some earlier point in fn (e.g. Lock(); Unlock(); Unlock()), this is a
-	// double unlock inside fn, never a caller-held unlock helper.
-	for _, mset := range mayBefore {
-		if mset[p] > 0 {
-			return false
-		}
+func (st *state) isCallerHeldUnlock(gs *guardState, fns []*ssa.Function, fn *ssa.Function, target ssa.Instruction, p guardPath, mayBefore map[ssa.Instruction]mayLockset) bool {
+	// If p was held at some earlier point on a CFG path reaching target
+	// (e.g. Lock(); Unlock(); Unlock()), this is a double unlock inside fn, never
+	// a caller-held unlock helper.
+	if wasHeldBefore(fn, target, p, mayBefore) {
+		return false
 	}
 
 	// 0. Exported cross-package unlock wrappers (e.g. sync.Locker.Unlock(), UnlockGlobal()):
