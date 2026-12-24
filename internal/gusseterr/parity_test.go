@@ -14,7 +14,7 @@ import (
 func TestSelfTestAndPanicFirewall(t *testing.T) {
 	ctx := context.Background()
 	if !gusseterr.NativeActive() {
-		t.Skip("native Rust Gusset engine inactive (!unix or !cgo)")
+		t.Skip("native Rust Gusset engine inactive (not Linux/macOS, or !cgo)")
 	}
 	if err := gusseterr.SelfTest(ctx); err != nil {
 		t.Fatalf("SelfTest failed: %v", err)
@@ -599,6 +599,119 @@ func TestLatePhiActivationAndCyclicErrLinkOracleParity(t *testing.T) {
 		if !bytes.Equal(gotBytes, wantBytes) {
 			gotRes, _ := gusseterr.DecodeResult(gotBytes)
 			t.Fatalf("Rust vs Oracle mismatch:\nRust:   %+v\nOracle: %+v", gotRes, wantRes)
+		}
+	}
+}
+
+func TestPhiMonotonicityAndParityCompletePartialAndEntry(t *testing.T) {
+	ctx := context.Background()
+
+	pkg := []gusseterr.FuncIR{
+		// Function 0: Complete diamond Phi (bb0 -> {bb2, bb1}, bb1 -> bb2 -> bb3).
+		// s0 = NonNil, s1 = MustNil, s2 = Phi(bb0: s0, bb1: s1) -> MayNil -> ERR004_MAY_NIL.
+		{
+			Flags:     gusseterr.FuncReturnsConcreteErrPtr,
+			SlotFlags: []uint8{0, 0, 0},
+			Blocks: []gusseterr.BlockIR{
+				{
+					Ops: []gusseterr.OpIR{
+						{Kind: gusseterr.OpAssignSlot, SiteID: 1, SlotA: 0, SlotB: gusseterr.NoneU32, NilHint: gusseterr.AssignNilNonNil},
+						{Kind: gusseterr.OpAssignSlot, SiteID: 2, SlotA: 1, SlotB: gusseterr.NoneU32, NilHint: gusseterr.AssignNilMustNil},
+					},
+					Term: gusseterr.Terminator{Kind: gusseterr.TermCond, Target: 2, FalseBB: 1, CondKind: gusseterr.CondOpaque, CondSlot: gusseterr.NoneU32},
+				},
+				{
+					Term: gusseterr.Terminator{Kind: gusseterr.TermJump, Target: 2},
+				},
+				{
+					Phis: []gusseterr.PhiIR{{DstSlot: 2, Incoming: []gusseterr.PhiEdge{{PredBB: 0, SrcSlot: 0}, {PredBB: 1, SrcSlot: 1}}}},
+					Term: gusseterr.Terminator{Kind: gusseterr.TermJump, Target: 3},
+				},
+				{
+					Ops:  []gusseterr.OpIR{{Kind: gusseterr.OpBoxConcreteErr, SiteID: 10, SlotA: 2}},
+					Term: gusseterr.Terminator{Kind: gusseterr.TermReturn, SiteID: 11, RetSlot: 2},
+				},
+			},
+		},
+		// Function 1: 4-block partial-Phi reproducer (bb0 -> {bb2, bb1}, bb1 -> bb2 -> bb3).
+		// bb2 pops before bb1 under FIFO; Phi(bb1: s0) omits bb0. Pure-join Phi semantics
+		// must converge to MustNil -> ERR004_MUST_NIL in both Rust and Go oracle.
+		{
+			SlotFlags: []uint8{0, 0},
+			Blocks: []gusseterr.BlockIR{
+				{
+					Ops:  []gusseterr.OpIR{{Kind: gusseterr.OpAssignSlot, SiteID: 1, SlotA: 0, SlotB: gusseterr.NoneU32, NilHint: gusseterr.AssignNilMustNil}},
+					Term: gusseterr.Terminator{Kind: gusseterr.TermCond, Target: 2, FalseBB: 1, CondKind: gusseterr.CondOpaque, CondSlot: gusseterr.NoneU32},
+				},
+				{
+					Term: gusseterr.Terminator{Kind: gusseterr.TermJump, Target: 2},
+				},
+				{
+					Phis: []gusseterr.PhiIR{{DstSlot: 1, Incoming: []gusseterr.PhiEdge{{PredBB: 1, SrcSlot: 0}}}},
+					Term: gusseterr.Terminator{Kind: gusseterr.TermJump, Target: 3},
+				},
+				{
+					Ops:  []gusseterr.OpIR{{Kind: gusseterr.OpBoxConcreteErr, SiteID: 20, SlotA: 1}},
+					Term: gusseterr.Terminator{Kind: gusseterr.TermStop},
+				},
+			},
+		},
+		// Function 2: Entry-block Phi with back-edge (bb0 -> {bb1, bb2}, bb1 -> bb0).
+		// bb0: s1 = Phi(bb1: s0); s0 = MustNil; bb2: BoxConcreteErr(s1) -> ERR004_MUST_NIL.
+		{
+			SlotFlags: []uint8{0, 0},
+			Blocks: []gusseterr.BlockIR{
+				{
+					Phis: []gusseterr.PhiIR{{DstSlot: 1, Incoming: []gusseterr.PhiEdge{{PredBB: 1, SrcSlot: 0}}}},
+					Ops:  []gusseterr.OpIR{{Kind: gusseterr.OpAssignSlot, SiteID: 1, SlotA: 0, SlotB: gusseterr.NoneU32, NilHint: gusseterr.AssignNilMustNil}},
+					Term: gusseterr.Terminator{Kind: gusseterr.TermCond, Target: 1, FalseBB: 2, CondKind: gusseterr.CondOpaque, CondSlot: gusseterr.NoneU32},
+				},
+				{
+					Term: gusseterr.Terminator{Kind: gusseterr.TermJump, Target: 0},
+				},
+				{
+					Ops:  []gusseterr.OpIR{{Kind: gusseterr.OpBoxConcreteErr, SiteID: 30, SlotA: 1}},
+					Term: gusseterr.Terminator{Kind: gusseterr.TermStop},
+				},
+			},
+		},
+	}
+
+	req, err := gusseterr.EncodePackage(pkg)
+	if err != nil {
+		t.Fatalf("EncodePackage: %v", err)
+	}
+	wantBytes, err := gusseterr.SolveFrameOracle(ctx, req)
+	if err != nil {
+		t.Fatalf("SolveFrameOracle: %v", err)
+	}
+	wantRes, err := gusseterr.DecodeResult(wantBytes)
+	if err != nil {
+		t.Fatalf("DecodeResult: %v", err)
+	}
+
+	wantFindings := []gusseterr.Finding{
+		{FuncIdx: 0, SiteID: 10, RuleCode: gusseterr.RuleERR004, SubKind: gusseterr.SubERR004MayNil},
+		{FuncIdx: 1, SiteID: 20, RuleCode: gusseterr.RuleERR004, SubKind: gusseterr.SubERR004MustNil},
+		{FuncIdx: 2, SiteID: 30, RuleCode: gusseterr.RuleERR004, SubKind: gusseterr.SubERR004MustNil},
+	}
+	if len(wantRes.Findings) != len(wantFindings) {
+		t.Fatalf("oracle findings = %+v, want %+v", wantRes.Findings, wantFindings)
+	}
+	for i := range wantFindings {
+		if wantRes.Findings[i] != wantFindings[i] {
+			t.Fatalf("oracle finding[%d] = %+v, want %+v", i, wantRes.Findings[i], wantFindings[i])
+		}
+	}
+
+	if gusseterr.NativeActive() {
+		gotBytes, err := gusseterr.SolveFrame(ctx, req)
+		if err != nil {
+			t.Fatalf("SolveFrame: %v", err)
+		}
+		if !bytes.Equal(gotBytes, wantBytes) {
+			gotRes, _ := gusseterr.DecodeResult(gotBytes)
+			t.Fatalf("Rust vs Oracle Phi parity mismatch:\nRust:   %+v\nOracle: %+v", gotRes, wantRes)
 		}
 	}
 }

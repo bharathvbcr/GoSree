@@ -13,7 +13,7 @@ import (
 func requireNative(b *testing.B) {
 	b.Helper()
 	if !gusseterr.NativeActive() {
-		b.Skip("native Rust Gusset engine inactive (CGO_ENABLED=0 or !unix)")
+		b.Skip("native Rust Gusset engine inactive (CGO_ENABLED=0 or not Linux/macOS)")
 	}
 }
 

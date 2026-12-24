@@ -39,9 +39,9 @@ func TestFuncFactGobAtomicWritesAndBackwardCompat(t *testing.T) {
 		t.Fatalf("Reads mismatch: got %v, want %v", dec.Reads, orig.Reads)
 	}
 
-	// Backward compatibility: clear bit 4 (hasAtomicWrites) and strip trailing AtomicWrites bytes.
+	// Backward compatibility: clear bit 7 (hasAtomicWrites) and strip trailing AtomicWrites bytes.
 	legacy := append([]byte(nil), raw[:len(raw)-2]...)
-	legacy[0] &^= 1 << 4
+	legacy[0] &^= 1 << 7
 	var legacyDec ownership.FuncFact
 	if err := legacyDec.GobDecode(legacy); err != nil {
 		t.Fatalf("GobDecode legacy payload: %v", err)
