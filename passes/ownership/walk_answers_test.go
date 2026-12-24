@@ -308,7 +308,7 @@ var walkBounds = map[string]string{
 	"releaseSummaries: maxReleasesPerFn":               "past that many releases the function is taken to release: errs toward reporting (docs/RULES.md)",
 	"acquireSummaries: maxAcquireRounds":               "the acquisition is not credited: errs toward reporting (docs/RULES.md)",
 	"sharedLoadRoot: for range 16":                     "only the search for a reason not to check the write stops (a shareable type, a guarded field); the write is then checked like any other, so past 16 steps the check reports more, never less",
-	"sharedRootSeen: rootWalkBudget":                   "the walk reports where it stopped (SAFE008-incomplete or SAFE005-incomplete, by the check that asked)",
+	"walk: rootWalkBudget":                             "the walk is marked cut, and cutBelow passes that to whoever asked about a callee's result: the check reports where it stopped (SAFE008-incomplete or SAFE005-incomplete)",
 	"checkHandlerWrites: handlerStepLimit":             "the handler is reported as not fully examined (SAFE008-incomplete)",
 	"immReturns: immMaxRounds":                         "the result that has not settled is used as it stands and reported (SAFE005-incomplete)",
 	"canInlineClosure: maxInlineDepth":                 "stops virtual inlining of deeper nested closures and falls back to summary-based transferFree propagation plus standalone closure checking",

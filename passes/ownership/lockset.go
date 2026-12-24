@@ -360,109 +360,26 @@ func (st *state) slotOf(v ssa.Value) (slot, bool) {
 	return slots[0], true
 }
 
-// slotsOf returns every guarded memory slot that v may derive from, tracing through derivations,
-// loads, ssa.Phi merges, ssa.Call results (via FuncFact/summary Links), and local alloc stores.
+// slotsOf returns every guarded memory slot that v may derive from, by the walk SAFE008 uses to find
+// shared memory (rootpath.go): through derivations, loads, phis, the results of calls, and what this
+// function stored in new memory it made.
 func (st *state) slotsOf(v ssa.Value) []slot {
 	var out []slot
-	seen := map[ssa.Value]bool{}
-	seenSlot := map[slot]bool{}
-	addSlot := func(s slot) {
-		if !seenSlot[s] {
-			seenSlot[s] = true
-			out = append(out, s)
-		}
+	if st.slotWalk == nil {
+		st.slotWalk = newRootWalk(st.summary)
 	}
-	var walk func(cur ssa.Value)
-	callResult := func(call *ssa.Call, resIdx int) {
-		cc := call.Common()
-		if b, ok := cc.Value.(*ssa.Builtin); ok {
-			if (b.Name() == "append" || b.Name() == "ssa:wrapnilchk") && len(cc.Args) > 0 {
-				walk(cc.Args[0])
+	pw := st.slotWalk.newWalk(func(v ssa.Value, _ *accessPath) (done, stop bool) {
+		if s, ok := st.guardedAt(v); ok {
+			if !slices.Contains(out, s) {
+				out = append(out, s)
 			}
-			return
+			return true, false
 		}
-		callee := cc.StaticCallee()
-		if callee == nil || cc.IsInvoke() {
-			return
-		}
-		sum := st.summary(callee)
-		if sum == nil {
-			return
-		}
-		nArgs := len(cc.Args)
-		for _, l := range sum.links {
-			if l.B == nArgs+resIdx && l.DepthB == 0 && l.A < nArgs {
-				walk(cc.Args[l.A])
-			}
-		}
-	}
-	walk = func(cur ssa.Value) {
-		if cur == nil || seen[cur] {
-			return
-		}
-		seen[cur] = true
-		if s, ok := st.guardedAt(cur); ok {
-			addSlot(s)
-			return
-		}
-		switch x := cur.(type) {
-		case *ssa.FieldAddr:
-			walk(x.X)
-		case *ssa.IndexAddr:
-			walk(x.X)
-		case *ssa.Field:
-			walk(x.X)
-		case *ssa.Index:
-			walk(x.X)
-		case *ssa.Lookup:
-			walk(x.X)
-		case *ssa.Extract:
-			if call, ok := x.Tuple.(*ssa.Call); ok {
-				callResult(call, x.Index)
-				return
-			}
-			walk(x.Tuple)
-		case *ssa.Slice:
-			walk(x.X)
-		case *ssa.SliceToArrayPointer:
-			walk(x.X)
-		case *ssa.ChangeType:
-			walk(x.X)
-		case *ssa.Convert:
-			walk(x.X)
-		case *ssa.MultiConvert:
-			walk(x.X)
-		case *ssa.MakeInterface:
-			walk(x.X)
-		case *ssa.ChangeInterface:
-			walk(x.X)
-		case *ssa.TypeAssert:
-			walk(x.X)
-		case *ssa.Phi:
-			for _, e := range x.Edges {
-				walk(e)
-			}
-		case *ssa.Call:
-			if x.Call.Signature().Results().Len() == 1 {
-				callResult(x, 0)
-			}
-		case *ssa.UnOp:
-			if x.Op != token.MUL {
-				return
-			}
-			if a, ok := x.X.(*ssa.Alloc); ok && a.Referrers() != nil {
-				if _, isLocalGuard := st.localGuards[a]; !isLocalGuard {
-					for _, ref := range *a.Referrers() {
-						if store, ok := ref.(*ssa.Store); ok && store.Addr == a {
-							walk(store.Val)
-						}
-					}
-				}
-			}
-			walk(x.X)
-		}
-	}
-	walk(v)
+		// What a guarded local held before is not what it holds now.
+		_, guarded := st.localGuards[v]
+		return guarded, false
+	})
+	pw.walk(v, nil, nil)
 	return out
 }
 

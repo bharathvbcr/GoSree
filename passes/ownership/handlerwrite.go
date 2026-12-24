@@ -40,6 +40,9 @@ var (
 	// rootWalkBudget is how many values one walk back from a value to shared memory visits. The
 	// largest walk in the standard library and the reference service visits 110.
 	rootWalkBudget = 4096
+	// rootWalkLoads and rootWalkSteps are how much of an access path a walk back keeps (accessPath).
+	rootWalkLoads = 3
+	rootWalkSteps = 16
 )
 
 // A frame is a function the check follows the shared memory into. A function go/ssa synthesises (a
@@ -612,269 +615,27 @@ func writeOf(ins ssa.Instruction) (write, bool) {
 }
 
 // rootWalk is what a walk back to shared memory reads besides the value: the summaries of callees
-// whose bodies are not here, and a memo of which parameters each result of a function leads back
-// to. The memo makes a chain of getters cost one walk per function instead of one per path: without
-// it a chain of N functions with two returns each is walked 2^N times when it leads nowhere.
+// whose bodies are not here, and the answers about results of functions whose bodies are, by access
+// path (rootpath.go). Keeping those makes a chain of getters cost one walk per function instead of
+// one per path: without it a chain of N functions with two returns each is walked 2^N times when it
+// leads nowhere.
 type rootWalk struct {
 	// sums returns a callee's summary; nil for a walk that reads none, where the result of a call
 	// into another package ends the walk.
-	sums func(*ssa.Function) *summary
-	// derive[fn, k] are the parameters result k of fn may be memory of.
-	derive map[resultKey][]int
-	// busy holds, for each result being computed, the parameters found for it so far: what a
-	// recursive call to the function is taken to return until the computation settles.
-	busy map[resultKey][]int
-	// met are the busy results a walk read since the set was last cleared. A result computed from
-	// another's unsettled answer is not kept.
-	met map[resultKey]bool
+	sums    func(*ssa.Function) *summary
+	results map[resultKey]*resultQuery
+	// solving is set while a question about a result is being answered; waited are the questions
+	// asked meanwhile.
+	solving bool
+	waited  []*resultQuery
 	// cut is set when a walk stopped on its budget (rootWalkBudget) instead of at an answer: its
 	// "no" then means "not found", not "not there". The caller clears it before the walks it asks
-	// about and reads it after. cutResults are the memoised results a cut walk went into, so reading
-	// one of them later sets cut again.
-	cut        bool
-	cutResults map[resultKey]bool
-}
-
-type resultKey struct {
-	fn *ssa.Function
-	k  int
+	// about and reads it after.
+	cut bool
 }
 
 // newRootWalk returns a walk that reads callee summaries from sums; with nil it reads none, and the
 // result of a call into another package ends the walk.
 func newRootWalk(sums func(*ssa.Function) *summary) *rootWalk {
-	return &rootWalk{sums: sums, derive: map[resultKey][]int{}, busy: map[resultKey][]int{}, met: map[resultKey]bool{}, cutResults: map[resultKey]bool{}}
-}
-
-// root follows v back through derivations, loads and call results to one of roots.
-func (w *rootWalk) root(v ssa.Value, roots map[ssa.Value]string) (ssa.Value, bool) {
-	return sharedRootSeen(v, roots, map[ssa.Value]bool{}, w)
-}
-
-// resultParams returns the parameters of fn that its result k may be memory of, by following every
-// return of its body. A result that only contains a parameter's memory (a new wrapper around it) is
-// not memory of it.
-//
-// A recursive function is solved as a fixpoint: while its result is being computed, a call to it
-// returns the parameters found so far, and the returns are walked again until that set stops growing
-// (it only grows, and has at most one entry per parameter). So f(x, y) that returns f(y, x) finds
-// both. A result computed while another function's result was still unsettled is returned to that
-// computation and not kept, since the other may yet grow.
-func (w *rootWalk) resultParams(fn *ssa.Function, k int) []int {
-	key := resultKey{fn, k}
-	if out, ok := w.derive[key]; ok {
-		if w.cutResults[key] {
-			w.cut = true
-		}
-		return out
-	}
-	if out, ok := w.busy[key]; ok {
-		w.met[key] = true
-		return out
-	}
-	w.busy[key] = nil
-	outer := w.met
-	w.met = map[resultKey]bool{}
-	// Whether this result's own walks were cut is kept with it (cutResults); the caller's flag is
-	// put back, and set as well if they were.
-	cutBefore := w.cut
-	w.cut = false
-	defer func() {
-		if w.cut {
-			w.cutResults[key] = true
-		}
-		w.cut = w.cut || cutBefore
-	}()
-	index := make(map[ssa.Value]int, len(fn.Params))
-	for i, p := range fn.Params {
-		index[p] = i
-	}
-	found := map[int]bool{}
-	var out []int
-	for {
-		delete(w.met, key)
-		for _, b := range fn.Blocks {
-			for _, ins := range b.Instrs {
-				ret, ok := ins.(*ssa.Return)
-				if !ok || k >= len(ret.Results) {
-					continue
-				}
-				// A walk stops at the first parameter it reaches, and a Phi may reach several: walk
-				// again without the ones found until none is left.
-				params := make(map[ssa.Value]string, len(fn.Params))
-				for _, p := range fn.Params {
-					if !found[index[p]] {
-						params[p] = ""
-					}
-				}
-				for len(params) > 0 {
-					p, ok := w.root(ret.Results[k], params)
-					if !ok {
-						break
-					}
-					found[index[p]] = true
-					delete(params, p)
-				}
-			}
-		}
-		if len(found) == len(out) || !w.met[key] {
-			break // nothing new, or nothing read the unsettled set: settled
-		}
-		out = out[:0:0]
-		for i := range found {
-			out = append(out, i)
-		}
-		slices.Sort(out)
-		w.busy[key] = out
-	}
-	out = out[:0:0]
-	for i := range found {
-		out = append(out, i)
-	}
-	slices.Sort(out)
-	delete(w.busy, key)
-	delete(w.met, key)
-	if len(w.met) == 0 {
-		w.derive[key] = out
-	}
-	for other := range w.met {
-		outer[other] = true
-	}
-	w.met = outer
-	return out
-}
-
-// callResultRoot reports whether result k of call is memory of one of roots: the callee returns
-// memory of an argument that leads back to a root. With the callee's body it asks resultParams.
-// Without it (a function of another package) it reads the callee's summary, when the walk has
-// summaries: a link that joins result k itself (depth 0) to an argument says the same thing. Both
-// answer one question, so a getter is treated alike wherever it is declared and however many
-// results it has.
-func callResultRoot(call *ssa.Call, k int, roots map[ssa.Value]string, seen map[ssa.Value]bool, w *rootWalk) (ssa.Value, bool) {
-	callee := call.Call.StaticCallee()
-	if callee == nil {
-		return nil, false
-	}
-	var from []int
-	if len(callee.Blocks) > 0 {
-		from = w.resultParams(callee, k)
-	} else if w.sums != nil {
-		if sum := w.sums(callee); sum != nil {
-			nArgs := len(call.Call.Args)
-			for _, l := range sum.links {
-				// Positions index the arguments, then the results, and A is the smaller: a link
-				// between an argument and a result has the argument at A.
-				if l.B == nArgs+k && l.DepthB == 0 && l.A < nArgs {
-					from = append(from, l.A)
-				}
-			}
-		}
-	}
-	for _, i := range from {
-		if i >= len(call.Call.Args) {
-			continue
-		}
-		if r, ok := sharedRootSeen(call.Call.Args[i], roots, seen, w); ok {
-			return r, true
-		}
-	}
-	return nil, false
-}
-
-// sharedRootSeen is one walk: seen holds the values it has visited. Each turn of the loop visits a
-// value not visited before, so the walk ends; rootWalkBudget bounds what one walk costs, and a walk
-// that reaches it sets w.cut instead of answering no in silence.
-func sharedRootSeen(v ssa.Value, roots map[ssa.Value]string, seen map[ssa.Value]bool, w *rootWalk) (ssa.Value, bool) {
-	for {
-		if _, ok := roots[v]; ok {
-			return v, true
-		}
-		if v == nil || seen[v] {
-			return nil, false
-		}
-		if len(seen) >= rootWalkBudget {
-			w.cut = true
-			return nil, false
-		}
-		seen[v] = true
-		switch x := v.(type) {
-		case *ssa.FieldAddr:
-			v = x.X
-		case *ssa.IndexAddr:
-			v = x.X
-		case *ssa.Field:
-			v = x.X
-		case *ssa.Index:
-			v = x.X
-		case *ssa.Lookup:
-			v = x.X
-		case *ssa.Extract:
-			if call, ok := x.Tuple.(*ssa.Call); ok {
-				return callResultRoot(call, x.Index, roots, seen, w)
-			}
-			v = x.Tuple
-		case *ssa.Slice:
-			v = x.X
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.MakeInterface:
-			v = x.X
-		case *ssa.ChangeInterface:
-			v = x.X
-		case *ssa.TypeAssert:
-			v = x.X
-		case *ssa.UnOp:
-			if x.Op != token.MUL {
-				return nil, false
-			}
-			var alloc *ssa.Alloc
-			if a, ok := x.X.(*ssa.Alloc); ok {
-				alloc = a
-			} else if fa, ok := x.X.(*ssa.FieldAddr); ok {
-				alloc, _ = fa.X.(*ssa.Alloc)
-			}
-			if alloc != nil && alloc.Referrers() != nil {
-				for _, ref := range *alloc.Referrers() {
-					if st, ok := ref.(*ssa.Store); ok && st.Addr == alloc {
-						if r, ok := sharedRootSeen(st.Val, roots, seen, w); ok {
-							return r, true
-						}
-					}
-					if fa, ok := ref.(*ssa.FieldAddr); ok && fa.Referrers() != nil {
-						for _, r2 := range *fa.Referrers() {
-							if st, ok := r2.(*ssa.Store); ok && st.Addr == fa {
-								if r, ok := sharedRootSeen(st.Val, roots, seen, w); ok {
-									return r, true
-								}
-							}
-						}
-					}
-					if ia, ok := ref.(*ssa.IndexAddr); ok && ia.Referrers() != nil {
-						for _, r2 := range *ia.Referrers() {
-							if st, ok := r2.(*ssa.Store); ok && st.Addr == ia {
-								if r, ok := sharedRootSeen(st.Val, roots, seen, w); ok {
-									return r, true
-								}
-							}
-						}
-					}
-				}
-			}
-			v = x.X
-		case *ssa.Call:
-			if x.Call.Signature().Results().Len() != 1 {
-				return nil, false // a tuple is not memory; its elements are reached through Extract
-			}
-			return callResultRoot(x, 0, roots, seen, w)
-		case *ssa.Phi:
-			for _, e := range x.Edges {
-				if r, ok := sharedRootSeen(e, roots, seen, w); ok {
-					return r, true
-				}
-			}
-			return nil, false
-		default:
-			return nil, false
-		}
-	}
+	return &rootWalk{sums: sums, results: map[resultKey]*resultQuery{}}
 }

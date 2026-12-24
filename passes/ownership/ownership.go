@@ -209,7 +209,9 @@ type state struct {
 	immIn map[types.Type]types.Type
 	// loadWalk is the walk the shared-load check follows values back with, and forwardedCalls are
 	// the calls inside synthesised wrappers that it checked at the calls entering them (forward.go).
-	loadWalk       *rootWalk
+	loadWalk *rootWalk
+	// slotWalk is the walk slotsOf asks: it reads summaries, which loadWalk does not.
+	slotWalk       *rootWalk
 	forwardedCalls map[ssa.Instruction]bool
 
 	// litBindings and litBorrows memoise the closure lookups of findBorrowsInLitInSyntax, so the
