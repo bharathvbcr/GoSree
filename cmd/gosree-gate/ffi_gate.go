@@ -574,6 +574,27 @@ func readExports(path string) ([]string, error) {
 	return out, nil
 }
 
+// isLinkVersionQuery reports whether a link invocation is a pure version query
+// (-V / -V=full) with no other flags or arguments.
+func isLinkVersionQuery(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	var sawVersion bool
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		norm := normalizeFlag(a)
+		if norm == "-V" || strings.HasPrefix(norm, "-V=") {
+			sawVersion = true
+			continue
+		}
+		return false
+	}
+	return sawVersion
+}
+
 // checkLinkInvocation inspects non-stdlib link invocations that reference
 // rust/target/gusset and verifies libgusset.a SHA-256 parity with
 // zz_archive_hash.go, zero LTO sections, and exported symbol presence.

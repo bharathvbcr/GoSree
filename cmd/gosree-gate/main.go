@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/unitchecker"
@@ -64,14 +65,21 @@ func run(rawArgs []string) int {
 	toolName := strings.TrimSuffix(filepath.Base(tool), ".exe")
 	switch toolName {
 	case "cgo":
-		if !isVersionQuery(args) {
+		ca := parseCgoArgs(args)
+		if !ca.versionQuery {
 			if err := checkCgoInvocation(args); err != nil {
 				return pipeline.ExitFindings
 			}
 		}
-		return runTool(tool, args)
+		code := runTool(tool, args)
+		if code == pipeline.ExitClean && ca.isAttestationCandidate() {
+			if fp := attestFingerprint(); fp != "" {
+				attestCgoOutputs(ca, resolveAttestDir(), fp)
+			}
+		}
+		return code
 	case "link":
-		if !isVersionQuery(args) {
+		if !isLinkVersionQuery(args) {
 			if err := checkLinkInvocation(args); err != nil {
 				return pipeline.ExitFindings
 			}
@@ -97,20 +105,24 @@ func run(rawArgs []string) int {
 		return pipeline.ExitFindings
 	}
 
-	// 3. Salt `compile -V` / `compile -V=full` so gated builds compute distinct GOCACHE ActionIDs.
-	if isVersionQuery(args) {
+	// 3. Parse compiler arguments before version-query dispatch so flag values like
+	//    `-D -V` or `-trimpath -V` are never mistaken for version queries.
+	ca := parseCompileArgs(args)
+
+	// 4. Salt `compile -V` / `compile -V=full` only when no source files or output
+	//    archive are specified, so gated builds compute distinct GOCACHE ActionIDs.
+	if ca.versionQuery && len(ca.goFiles) == 0 && ca.outFile == "" {
 		handleCompileVersionQuery(tool, args, fingerprint)
 		return pipeline.ExitClean
 	}
 
-	// 4. Parse compiler arguments and extract Go source files.
-	ca := parseCompileArgs(args)
 	if len(ca.goFiles) == 0 {
 		return runTool(tool, args)
 	}
 
 	// 5. Skip genuine standard library compilation units.
-	if isStandardLibrary(args, ca.goFiles) {
+	cacheDir := resolveCacheDir()
+	if isStandardLibrary(ca, resolveAttestDir(), attestFingerprint()) {
 		return runTool(tool, args)
 	}
 
@@ -134,7 +146,6 @@ func run(rawArgs []string) int {
 
 	cfgPath := filepath.Join(tmpDir, "unit.cfg")
 	vetxOut := filepath.Join(tmpDir, "out.vetx")
-	cacheDir := resolveCacheDir()
 	vetxOnly := mode == ModeFactsOnly
 
 	cfg, err := buildUnitcheckerConfig(ca, pol, fingerprint, cacheDir, vetxOut, vetxOnly)
@@ -178,13 +189,20 @@ func run(rawArgs []string) int {
 	return pipeline.ExitClean
 }
 
-func isVersionQuery(args []string) bool {
-	for _, a := range args {
-		if a == "-V=full" || a == "-V" || strings.HasPrefix(a, "-V=") {
-			return true
-		}
+// attestFingerprint keys cgo attestations. It covers the gate binary only: cmd/go runs cgo in
+// $GOROOT/src/<pkg> but compile in the user's directory, so a relative GOSREE_GATE_POLICY or
+// GOSREE_BIN would give the two steps different keys. Neither setting affects what an attestation
+// states, which is that this gate saw cgo generate the file from GOROOT sources.
+func attestFingerprint() string {
+	selfBin, err := os.Executable()
+	if err != nil {
+		return ""
 	}
-	return false
+	fp, err := computeGateFingerprint(selfBin, "", defaultPolicy())
+	if err != nil {
+		return ""
+	}
+	return fp
 }
 
 func findGosreeBin() string {
@@ -206,19 +224,118 @@ func findGosreeBin() string {
 	return ""
 }
 
+func isSpaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// splitQuoted splits s using cmd/go's internal/quoted rules: fields are separated
+// by ASCII whitespace, and single- or double-quoted tokens are kept intact without
+// unescaping.
+func splitQuoted(s string) ([]string, error) {
+	var f []string
+	for len(s) > 0 {
+		for len(s) > 0 && isSpaceByte(s[0]) {
+			s = s[1:]
+		}
+		if len(s) == 0 {
+			break
+		}
+		if s[0] == '"' || s[0] == '\'' {
+			quote := s[0]
+			s = s[1:]
+			i := 0
+			for i < len(s) && s[i] != quote {
+				i++
+			}
+			if i >= len(s) {
+				return nil, fmt.Errorf("unterminated %c string", quote)
+			}
+			f = append(f, s[:i])
+			s = s[i+1:]
+			continue
+		}
+		i := 0
+		for i < len(s) && !isSpaceByte(s[i]) {
+			i++
+		}
+		f = append(f, s[:i])
+		s = s[i:]
+	}
+	return f, nil
+}
+
+// joinQuoted joins tokens into a string parseable by splitQuoted, quoting tokens
+// that contain whitespace or quotes.
+func joinQuoted(args []string) (string, error) {
+	var buf []byte
+	for i, arg := range args {
+		if i > 0 {
+			buf = append(buf, ' ')
+		}
+		var sawSpace, sawSingleQuote, sawDoubleQuote bool
+		for _, c := range arg {
+			switch {
+			case c > unicode.MaxASCII:
+				continue
+			case isSpaceByte(byte(c)):
+				sawSpace = true
+			case c == '\'':
+				sawSingleQuote = true
+			case c == '"':
+				sawDoubleQuote = true
+			}
+		}
+		switch {
+		case !sawSpace && !sawSingleQuote && !sawDoubleQuote:
+			buf = append(buf, arg...)
+		case !sawSingleQuote:
+			buf = append(buf, '\'')
+			buf = append(buf, arg...)
+			buf = append(buf, '\'')
+		case !sawDoubleQuote:
+			buf = append(buf, '"')
+			buf = append(buf, arg...)
+			buf = append(buf, '"')
+		default:
+			return "", fmt.Errorf("argument %q contains both single and double quotes", arg)
+		}
+	}
+	return string(buf), nil
+}
+
+func sanitizeGOFLAGS(val string) string {
+	fields, err := splitQuoted(val)
+	if err != nil {
+		return ""
+	}
+	var kept []string
+	for i := 0; i < len(fields); i++ {
+		f := fields[i]
+		if f == "-toolexec" || f == "--toolexec" {
+			i++ // drop the following value token too
+			continue
+		}
+		if strings.HasPrefix(f, "-toolexec=") || strings.HasPrefix(f, "--toolexec=") {
+			continue
+		}
+		kept = append(kept, f)
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	joined, err := joinQuoted(kept)
+	if err != nil {
+		return strings.Join(kept, " ")
+	}
+	return joined
+}
+
 func cleanEnv() []string {
 	var env []string
 	for _, e := range os.Environ() {
 		if strings.HasPrefix(e, "GOFLAGS=") {
-			val := strings.TrimPrefix(e, "GOFLAGS=")
-			var kept []string
-			for _, f := range strings.Fields(val) {
-				if !strings.HasPrefix(f, "-toolexec") {
-					kept = append(kept, f)
-				}
-			}
-			if len(kept) > 0 {
-				env = append(env, "GOFLAGS="+strings.Join(kept, " "))
+			if sanitized := sanitizeGOFLAGS(strings.TrimPrefix(e, "GOFLAGS=")); sanitized != "" {
+				env = append(env, "GOFLAGS="+sanitized)
 			}
 		} else {
 			env = append(env, e)
