@@ -140,7 +140,7 @@ func old_checkIfInitShadow(
 		return
 	}
 	for _, lhs := range assign.Lhs {
-		id, ok := unparenExpr(lhs).(*ast.Ident)
+		id, ok := ast.Unparen(lhs).(*ast.Ident)
 		if !ok || id.Name == "_" {
 			continue
 		}
@@ -201,7 +201,7 @@ func old_checkStmtShadow(
 			return
 		}
 		for _, lhs := range s.Lhs {
-			id, ok := unparenExpr(lhs).(*ast.Ident)
+			id, ok := ast.Unparen(lhs).(*ast.Ident)
 			if !ok || id.Name == "_" {
 				continue
 			}
@@ -254,7 +254,7 @@ func old_outerReadAfterWithoutReassign(
 		}
 		if assign, ok := topStmt.(*ast.AssignStmt); ok {
 			for _, lhs := range assign.Lhs {
-				if id, ok := unparenExpr(lhs).(*ast.Ident); ok {
+				if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
 					if pass.TypesInfo.Uses[id] == out.v || pass.TypesInfo.Defs[id] == out.v {
 						// Check if RHS itself reads out.v (e.g., err = wrap(err)).
 						rhsReads := false
@@ -319,7 +319,7 @@ func old_isLHSOfPlainAssign(root ast.Node, target *ast.Ident) bool {
 	walkNoNestedClosures(root, func(n ast.Node) {
 		if as, ok := n.(*ast.AssignStmt); ok && (as.Tok == token.ASSIGN || as.Tok == token.DEFINE) {
 			for _, lhs := range as.Lhs {
-				if unparenExpr(lhs) == target {
+				if ast.Unparen(lhs) == target {
 					isLHS = true
 				}
 			}

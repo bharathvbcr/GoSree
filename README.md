@@ -12,7 +12,7 @@
 [![Runtime Overhead](https://img.shields.io/badge/runtime%20overhead-0%20bytes%20%2F%200%20instrs-2ea44f?style=flat-square)](docs/TOOLING_AND_ERASURE.md)
 [![Go Race Corpus](https://img.shields.io/badge/race%20corpus%20recall-229%2F234%20(97.9%25)-00ADD8?style=flat-square)](#measured-on-the-go-race-detectors-corpus)
 
-[Quick Start](#quick-start) · [Capabilities](#capability--directive-overview) · [Rules (`SAFE` / `BORROW` / `CAP` / `ERR`)](#rules--diagnostics) · [How It Works](#how-it-works) · [Fork-Join](#fork-join) · [Race Corpus](#measured-on-the-go-race-detectors-corpus) · [Docs](docs/)
+[Quick Start](#quick-start) · [Capabilities](#capability--directive-overview) · [Rules (`SAFE` / `BORROW` / `CAP` / `ERR` / `SYNC`)](#rules--diagnostics) · [How It Works](#how-it-works) · [Fork-Join](#fork-join) · [Race Corpus](#measured-on-the-go-race-detectors-corpus) · [Docs](docs/)
 
 </div>
 
@@ -63,10 +63,12 @@ flowchart TD
     end
 
     subgraph Passes ["GoSree Static Analysis Passes"]
-        UnsafeBan["Unsafe Ban Pass\n(passes/unsafeban)\nSAFE001"]
-        Borrow["Second-Class Borrow Checker\n(passes/borrow)\nBORROW001 - BORROW004"]
-        Ownership["Ownership & Capabilities Pass\n(passes/ownership)\nSAFE002 - SAFE009, CAP003"]
+        UnsafeBan["Unsafe Ban Pass (safeunsafe)\n(passes/unsafeban)\nSAFE001"]
+        Borrow["Second-Class Borrow Checker (borrow)\n(passes/borrow)\nBORROW001 - BORROW004"]
+        Ownership["Ownership & Capabilities Pass (safeownership)\n(passes/ownership)\nSAFE002 - SAFE010, CAP003"]
         Errcheck["Error-Discipline Pass (safeerr)\n(passes/errcheck)\nERR001 - ERR005"]
+        SyncProto["Sync Primitive Protocol Pass (syncproto)\n(passes/syncproto)\nSYNC001 - SYNC003"]
+        Stale["Stale Escape-Hatch Pass (safestale)\n(internal/annot/stale)\nSAFE007 (stale //gosree:unsafe)"]
     end
 
     subgraph Engines ["Core Analysis Engines"]
@@ -96,6 +98,8 @@ flowchart TD
     Parser --> UnsafeBan
     Annot --> Errcheck
     SSA --> Errcheck
+    Annot --> SyncProto
+    SSA --> SyncProto
     Errcheck --> Wire
     Wire --> Solver
 
@@ -105,10 +109,18 @@ flowchart TD
     Ownership --> ForkJoin
     Ownership --> ImmValidator
 
+    UnsafeBan --> Stale
+    Borrow --> Stale
+    Ownership --> Stale
+    Errcheck --> Stale
+    SyncProto --> Stale
+
     UnsafeBan --> Driver
     Borrow --> Driver
     Ownership --> Driver
     Errcheck --> Driver
+    SyncProto --> Driver
+    Stale --> Driver
     Driver --> Vet
     Driver --> Gate
     Src --> Eraser
@@ -224,7 +236,7 @@ build/gosree-erase -w ./...        # rewrite files in place atomically
 Comprehensive guides, specifications, and reference manuals are located in [`docs/`](docs/) and [`specs/`](specs/):
 
 - 📘 **[Architecture & Subsystem Design](docs/ARCHITECTURE.md)**: Deep dive into the static analysis pipeline, Steensgaard alias graph with pointer depths, SSA CFG traversal, and module interactions.
-- 📋 **[Rules & Diagnostics Reference](docs/RULES.md)**: Complete catalog of all diagnostic codes (`SAFE001`–`SAFE009`, `BORROW001`–`BORROW004`, `CAP003`, `ERR001`–`ERR005`) with failing/passing examples and remediation patterns.
+- 📋 **[Rules & Diagnostics Reference](docs/RULES.md)**: Complete catalog of all diagnostic codes (`SAFE001`–`SAFE010`, `BORROW001`–`BORROW004`, `CAP003`, `ERR001`–`ERR005`, `SYNC001`–`SYNC003`) with failing/passing examples and remediation patterns.
 - 🏷️ **[Directives & Capability Markers](docs/DIRECTIVES.md)**: Specification for comment directives (`//gosree:...`), attachment rules, and `cap.*` marker types.
 - ⏳ **[Second-Class Borrows & Non-Lexical Lifetimes (NLL)](docs/BORROW_CHECKING_AND_NLL.md)**: How second-class borrows avoid Rust's explicit lifetime parameters (`'a`), storage constraints, and flow-sensitive SSA conflict resolution.
 - 🔀 **[Concurrency Model & Goroutine Boundaries](docs/CONCURRENCY_MODEL.md)**: Goroutine boundary invariants, spawner taxonomy, fork-join join points, HTTP handler self-races, and mutex locksets.
@@ -246,9 +258,10 @@ Comprehensive guides, specifications, and reference manuals are located in [`doc
 | [**SAFE004**](docs/RULES.md#safe004-moved-value-escapes-elsewhere) | `passes/ownership` | A moved value also escapes elsewhere (stored in a package variable, kept by a callee, returned) |
 | [**SAFE005**](docs/RULES.md#safe005-deep-immutability-violation) | `passes/ownership` | A `//gosree:imm` type is malformed, written after its composite literal, or modified after loading from a concurrent container (`atomic.Pointer[T].Load`, `sync.Map.Load`) |
 | [**SAFE006**](docs/RULES.md#safe006-package-global-mutation) | `passes/ownership` | A package variable is written outside initialisation and is not `//gosree:guarded_by`; reported once at the declaration, with each write as a related position |
-| [**SAFE007**](docs/RULES.md#safe007-malformed-directive) | `internal/annot` | A malformed `//gosree:` directive, a comment that reads as one but is not (`// gosree:iso p`), a `//gosree:holds` function that unlocks its mutex, or an invalid `guarded_by` declaration |
+| [**SAFE007**](docs/RULES.md#safe007-malformed-directive) | `internal/annot` + `internal/annot/stale` | A malformed `//gosree:` directive, a comment that reads as one but is not (`// gosree:iso p`), a `//gosree:holds` function that unlocks its mutex, an invalid `guarded_by` declaration, or a stale `//gosree:unsafe` escape hatch (reported by `safestale` by default) |
 | [**SAFE008**](docs/RULES.md#safe008-self-racing-handler-writes) | `passes/ownership` | A handler (a callback that runs concurrently with itself) writes memory it shares with its other invocations: what it captured, or its receiver |
 | [**SAFE009**](docs/RULES.md#safe009-guarded-memory-access-violation) | `passes/ownership` | `//gosree:guarded_by` memory is accessed without its mutex held, a `//gosree:holds` function is called without it, or a value read from guarded memory leaves the lock |
+| [**SAFE010**](docs/RULES.md#safe010-atomic-discipline-violation) | `passes/ownership` | Plain read or write of memory that is also written through `sync/atomic` outside initialisation |
 | [**BORROW001**](docs/RULES.md#borrow001-second-class-borrow-storage-violation) | `passes/borrow` | Second-class borrow stored in a struct field, package global variable (including package-level function literals), or sent on a channel (transient stack structs excepted) |
 | [**BORROW002**](docs/RULES.md#borrow002-conflicting-borrows) | `passes/borrow` | Conflicting simultaneous mutable borrows or mutable-immutable aliasing (NLL flow-sensitive across same-line statements, loop back-edges, and backward-goto loops) |
 | [**BORROW003**](docs/RULES.md#borrow003-owner-mutation-during-active-borrow) | `passes/borrow` | Owner variable mutated or moved while an active second-class borrow exists |
@@ -259,6 +272,9 @@ Comprehensive guides, specifications, and reference manuals are located in [`doc
 | [**ERR003**](docs/RULES.md#err003-shadowed-overwritten-or-inverted-error) | `passes/errcheck` + `rust/gosree-errsolve` | Error lost via inner `err :=` shadow, unread overwrite, or `if err != nil { return nil }` |
 | [**ERR004**](docs/RULES.md#err004-typed-nil-concrete-error-interface-boxing) | `passes/errcheck` + `rust/gosree-errsolve` | Concrete `*T` error pointer that may be `nil` boxed into an `error` interface |
 | [**ERR005**](docs/RULES.md#err005-writable-resource-close-error-discarded) | `passes/errcheck` + `rust/gosree-errsolve` | `Close()` / `defer f.Close()` on writable or written resource discards flush error |
+| [**SYNC001**](docs/RULES.md#sync001-concurrent-channel-send-or-close-violation) | `passes/syncproto` | Concurrent channel send-vs-close or double-close across goroutines or helper callees |
+| [**SYNC002**](docs/RULES.md#sync002-non-copyable-sync-primitive-overwrite-or-copy) | `passes/syncproto` | Overwrite or by-value copy of a shared non-copyable `sync` or `sync/atomic` primitive |
+| [**SYNC003**](docs/RULES.md#sync003-waitgroup-add-racing-with-wait) | `passes/syncproto` | `sync.WaitGroup.Add` called in a child goroutine concurrently with `Wait` without a synchronization barrier |
 
 ---
 
@@ -658,7 +674,7 @@ go test ./tests/stress -short               # markers and harness self-tests onl
 go test ./tests/stress -run TestStress -v   # print the per-rule HIT / MISS / FP ledger
 ```
 
-The stress ledger records **762 hits locked**, 92 known misses, 47 known false positives, and 0 crashes across 146 fixture packages in 136 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-12-19). Of its 58 runtime witnesses, 46 are convicted statically (`HIT` only).
+The stress ledger records **777 hits locked**, 87 known misses, 44 known false positives, and 0 crashes across 146 fixture packages in 136 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-12-20). Of its 58 runtime witnesses, 47 are convicted statically (`HIT` only).
 
 Each rule has `analysistest` cases with `// want` expectations, so a disabled rule fails its test:
 - [`cmd/gosree/`](cmd/gosree/main.go): the multichecker driver for standalone and `go vet -vettool` execution, with the exit-code and flag preflight ([`preflight.go`](cmd/gosree/preflight.go), tested in `cmd/gosree/preflight_test.go` and `cmd/gosree/main_test.go`).

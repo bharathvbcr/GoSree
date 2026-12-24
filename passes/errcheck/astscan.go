@@ -122,7 +122,7 @@ func scanFuncAST(pass *analysis.Pass, syntax ast.Node) *funcASTInfo {
 	walkNoNestedClosures(body, func(n ast.Node) {
 		switch stmt := n.(type) {
 		case *ast.ExprStmt:
-			if call, ok := unparenExpr(stmt.X).(*ast.CallExpr); ok {
+			if call, ok := ast.Unparen(stmt.X).(*ast.CallExpr); ok {
 				classifyDiscardedCall(pass, info, call, stmt.Pos(), false, false)
 			}
 		case *ast.DeferStmt:
@@ -161,19 +161,8 @@ func walkCounted(root ast.Node, visits *int, visit func(ast.Node)) {
 	})
 }
 
-func unparenExpr(e ast.Expr) ast.Expr {
-	for e != nil {
-		p, ok := e.(*ast.ParenExpr)
-		if !ok {
-			return e
-		}
-		e = p.X
-	}
-	return nil
-}
-
 func isBlankIdent(e ast.Expr) bool {
-	id, ok := unparenExpr(e).(*ast.Ident)
+	id, ok := ast.Unparen(e).(*ast.Ident)
 	return ok && id.Name == "_"
 }
 
@@ -199,7 +188,7 @@ func isCloseErrMethod(pass *analysis.Pass, call *ast.CallExpr) (*ast.SelectorExp
 	if len(call.Args) != 0 {
 		return nil, false
 	}
-	sel, ok := unparenExpr(call.Fun).(*ast.SelectorExpr)
+	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
 	if !ok || sel.Sel.Name != "Close" {
 		return nil, false
 	}
@@ -258,7 +247,7 @@ func isBenignErrCall(pass *analysis.Pass, call *ast.CallExpr) bool {
 		}
 	}
 
-	if sel, ok := unparenExpr(call.Fun).(*ast.SelectorExpr); ok {
+	if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
 		if selection, ok := pass.TypesInfo.Selections[sel]; ok {
 			recvStr := types.TypeString(selection.Recv(), nil)
 			switch recvStr {
@@ -284,8 +273,8 @@ func isInfallibleOrStdStreamWriter(pass *analysis.Pass, arg ast.Expr) bool {
 			return true
 		}
 	}
-	if sel, ok := unparenExpr(arg).(*ast.SelectorExpr); ok {
-		if pkgID, ok := unparenExpr(sel.X).(*ast.Ident); ok {
+	if sel, ok := ast.Unparen(arg).(*ast.SelectorExpr); ok {
+		if pkgID, ok := ast.Unparen(sel.X).(*ast.Ident); ok {
 			if pkgName, ok := pass.TypesInfo.Uses[pkgID].(*types.PkgName); ok {
 				p := pkgName.Imported().Path()
 				if p == "io" && sel.Sel.Name == "Discard" {
@@ -312,7 +301,7 @@ func isHashWriter(t types.Type) bool {
 }
 
 func calleeFuncObj(pass *analysis.Pass, call *ast.CallExpr) *types.Func {
-	fun := unparenExpr(call.Fun)
+	fun := ast.Unparen(call.Fun)
 	switch x := fun.(type) {
 	case *ast.Ident:
 		if fn, ok := pass.TypesInfo.Uses[x].(*types.Func); ok {
@@ -328,12 +317,12 @@ func calleeFuncObj(pass *analysis.Pass, call *ast.CallExpr) *types.Func {
 			return fn
 		}
 	case *ast.IndexExpr:
-		if id, ok := unparenExpr(x.X).(*ast.Ident); ok {
+		if id, ok := ast.Unparen(x.X).(*ast.Ident); ok {
 			if fn, ok := pass.TypesInfo.Uses[id].(*types.Func); ok {
 				return fn
 			}
 		}
-		if sel, ok := unparenExpr(x.X).(*ast.SelectorExpr); ok {
+		if sel, ok := ast.Unparen(x.X).(*ast.SelectorExpr); ok {
 			if fn, ok := pass.TypesInfo.Uses[sel.Sel].(*types.Func); ok {
 				return fn
 			}
@@ -353,7 +342,7 @@ func describeCallAST(pass *analysis.Pass, call *ast.CallExpr) string {
 }
 
 func exprSummary(e ast.Expr) string {
-	e = unparenExpr(e)
+	e = ast.Unparen(e)
 	switch x := e.(type) {
 	case *ast.Ident:
 		return x.Name
@@ -372,7 +361,7 @@ func checkBlankedTupleAssign(pass *analysis.Pass, info *funcASTInfo, stmt *ast.A
 	if len(stmt.Rhs) != 1 || len(stmt.Lhs) < 2 {
 		return
 	}
-	call, ok := unparenExpr(stmt.Rhs[0]).(*ast.CallExpr)
+	call, ok := ast.Unparen(stmt.Rhs[0]).(*ast.CallExpr)
 	if !ok {
 		return
 	}
@@ -542,7 +531,7 @@ func checkIfInitShadow(
 		return
 	}
 	for _, lhs := range assign.Lhs {
-		id, ok := unparenExpr(lhs).(*ast.Ident)
+		id, ok := ast.Unparen(lhs).(*ast.Ident)
 		if !ok || id.Name == "_" {
 			continue
 		}
@@ -603,7 +592,7 @@ func checkStmtShadow(
 			return
 		}
 		for _, lhs := range s.Lhs {
-			id, ok := unparenExpr(lhs).(*ast.Ident)
+			id, ok := ast.Unparen(lhs).(*ast.Ident)
 			if !ok || id.Name == "_" {
 				continue
 			}
@@ -682,7 +671,7 @@ func buildShadowReadIndex(pass *analysis.Pass, body *ast.BlockStmt, visits *int)
 	walkCounted(body, visits, func(n ast.Node) {
 		if as, ok := n.(*ast.AssignStmt); ok && (as.Tok == token.ASSIGN || as.Tok == token.DEFINE) {
 			for _, l := range as.Lhs {
-				if id, ok := unparenExpr(l).(*ast.Ident); ok {
+				if id, ok := ast.Unparen(l).(*ast.Ident); ok {
 					lhs[id] = true
 				}
 			}
@@ -710,7 +699,7 @@ func buildShadowReadIndex(pass *analysis.Pass, body *ast.BlockStmt, visits *int)
 		}
 		seen := make(map[*types.Var]bool, len(assign.Lhs))
 		for _, l := range assign.Lhs {
-			id, ok := unparenExpr(l).(*ast.Ident)
+			id, ok := ast.Unparen(l).(*ast.Ident)
 			if !ok {
 				continue
 			}
@@ -805,7 +794,7 @@ func isGuardedTerminatingIf(pass *analysis.Pass, ifS *ast.IfStmt, errVar *types.
 	if ifS == nil || ifS.Body == nil {
 		return false
 	}
-	bin, ok := unparenExpr(ifS.Cond).(*ast.BinaryExpr)
+	bin, ok := ast.Unparen(ifS.Cond).(*ast.BinaryExpr)
 	if !ok || bin.Op != token.NEQ {
 		return false
 	}
@@ -816,7 +805,7 @@ func isGuardedTerminatingIf(pass *analysis.Pass, ifS *ast.IfStmt, errVar *types.
 		varExpr, nilExpr = bin.Y, bin.X
 	}
 	_ = nilExpr
-	id, ok := unparenExpr(varExpr).(*ast.Ident)
+	id, ok := ast.Unparen(varExpr).(*ast.Ident)
 	if !ok || pass.TypesInfo.Uses[id] != errVar {
 		return false
 	}
@@ -824,7 +813,7 @@ func isGuardedTerminatingIf(pass *analysis.Pass, ifS *ast.IfStmt, errVar *types.
 }
 
 func isNilIdent(pass *analysis.Pass, e ast.Expr) bool {
-	id, ok := unparenExpr(e).(*ast.Ident)
+	id, ok := ast.Unparen(e).(*ast.Ident)
 	if !ok || id.Name != "nil" {
 		return false
 	}
@@ -841,8 +830,8 @@ func blockAlwaysExitsScope(b *ast.BlockStmt) bool {
 	case *ast.ReturnStmt, *ast.BranchStmt:
 		return true
 	case *ast.ExprStmt:
-		if call, ok := unparenExpr(s.X).(*ast.CallExpr); ok {
-			if id, ok := unparenExpr(call.Fun).(*ast.Ident); ok && id.Name == "panic" {
+		if call, ok := ast.Unparen(s.X).(*ast.CallExpr); ok {
+			if id, ok := ast.Unparen(call.Fun).(*ast.Ident); ok && id.Name == "panic" {
 				return true
 			}
 			// Check for Fatal/FailNow/os.Exit style calls syntactically.
