@@ -157,25 +157,25 @@ func cellModifiedBefore(cell *ssa.Alloc, initStore *ssa.Store, load *ssa.UnOp) b
 				if r == initStore {
 					continue
 				}
-				if reachableAfter(r)(load) {
+				if ssautil.ReachableAfter(r)(load) {
 					return true
 				}
 				continue
 			}
 			// Address of cell stored elsewhere (e.g. pp := &p).
-			if hasOtherWrite() && reachableAfter(r)(load) {
+			if hasOtherWrite() && ssautil.ReachableAfter(r)(load) {
 				return true
 			}
 		case *ssa.MakeClosure:
 			for j, b := range r.Bindings {
 				if b == cell && freeVarWritten(r.Fn.(*ssa.Function).FreeVars[j]) {
-					if reachableAfter(r)(load) {
+					if ssautil.ReachableAfter(r)(load) {
 						return true
 					}
 				}
 			}
 		case ssa.CallInstruction:
-			if hasOtherWrite() && reachableAfter(r)(load) {
+			if hasOtherWrite() && ssautil.ReachableAfter(r)(load) {
 				return true
 			}
 		default:
@@ -206,7 +206,7 @@ func uncapturedSingleStore(load *ssa.UnOp) ssa.Value {
 			}
 		}
 	}
-	if store != nil && store.Block() != nil && dominates(store, load) && !cellModifiedBefore(cell, store, load) {
+	if store != nil && store.Block() != nil && ssautil.Dominates(store, load) && !cellModifiedBefore(cell, store, load) {
 		return store.Val
 	}
 	return nil
@@ -241,7 +241,7 @@ func stableLoad(load *ssa.UnOp) bool {
 				}
 			}
 		}
-		if store != nil && (store.Block() == nil || !dominates(store, load)) {
+		if store != nil && (store.Block() == nil || !ssautil.Dominates(store, load)) {
 			return false
 		}
 		return !cellModifiedBefore(cell, store, load)
@@ -535,16 +535,24 @@ const (
 	opTryRLock
 )
 
-var lockOps = map[string]lockOpKind{
-	"(*sync.Mutex).Lock":       opLock,
-	"(*sync.Mutex).Unlock":     opUnlock,
-	"(*sync.Mutex).TryLock":    opTryLock,
-	"(*sync.RWMutex).Lock":     opLock,
-	"(*sync.RWMutex).Unlock":   opUnlock,
-	"(*sync.RWMutex).TryLock":  opTryLock,
-	"(*sync.RWMutex).RLock":    opRLock,
-	"(*sync.RWMutex).RUnlock":  opUnlock,
-	"(*sync.RWMutex).TryRLock": opTryRLock,
+// lockOpEntry records a mutex operation and the minimum Go release that introduced it.
+// Future standard-library additions must set minGo so analysis on older local Go toolchains
+// skips unavailable symbols cleanly.
+type lockOpEntry struct {
+	kind  lockOpKind
+	minGo string
+}
+
+var lockOps = map[string]lockOpEntry{
+	"(*sync.Mutex).Lock":       {kind: opLock},
+	"(*sync.Mutex).Unlock":     {kind: opUnlock},
+	"(*sync.Mutex).TryLock":    {kind: opTryLock, minGo: "go1.18"},
+	"(*sync.RWMutex).Lock":     {kind: opLock},
+	"(*sync.RWMutex).Unlock":   {kind: opUnlock},
+	"(*sync.RWMutex).TryLock":  {kind: opTryLock, minGo: "go1.18"},
+	"(*sync.RWMutex).RLock":    {kind: opRLock},
+	"(*sync.RWMutex).RUnlock":  {kind: opUnlock},
+	"(*sync.RWMutex).TryRLock": {kind: opTryRLock, minGo: "go1.18"},
 }
 
 // lockOp returns the mutex operation a call is and the mutex it is on: a call of a mutex method,
@@ -576,7 +584,7 @@ func lockTargetOp(t lockTarget) (lockOpKind, ssa.Value) {
 	if !ok {
 		return 0, nil
 	}
-	return lockOps[obj.FullName()], t.args[0]
+	return lockOps[obj.FullName()].kind, t.args[0]
 }
 
 // methodValue returns the method and the receiver a target is when it is a method value: the
@@ -2528,7 +2536,7 @@ func (st *state) checkExitLockBalance(gs *guardState, fn *ssa.Function, before m
 	for i, ret := range rets {
 		at := before[ret].clone()
 		for j := len(defers) - 1; j >= 0; j-- {
-			if dominates(defers[j], ret) {
+			if ssautil.Dominates(defers[j], ret) {
 				prev := at.clone()
 				st.callStep(gs, at, defers[j], defers[j].Common(), false)
 				for p := range prev {
@@ -2684,21 +2692,22 @@ func (st *state) guardExempt(gs *guardState, fn *ssa.Function, ins ssa.Instructi
 		if s.base.steps[i] != '*' {
 			continue
 		}
-		if cur.pointee == nil {
+		p := cur.PointeeRoot()
+		if p == nil {
 			return false
 		}
-		cur = cur.pointee.find()
-		for _, e := range cur.events {
+		cur = p
+		for _, e := range cur.Data {
 			if e.kind == evForeign {
 				return false
 			}
 		}
 	}
 	for c := range g.region(cur) {
-		for _, e := range c.events {
+		for _, e := range c.Data {
 			switch e.kind {
 			case evEscape, evTransfer, evReturn:
-				if e.instr == nil || e.instr == ins || reachableAfter(e.instr)(ins) {
+				if e.instr == nil || e.instr == ins || ssautil.ReachableAfter(e.instr)(ins) {
 					return false
 				}
 			}
