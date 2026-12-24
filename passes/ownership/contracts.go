@@ -40,6 +40,10 @@ type capContract struct {
 	shareableResults []int
 	// displayName is the human-readable function/method name in diagnostics.
 	displayName string
+	// minGo is the Go release that introduced this standard-library symbol (e.g. "go1.21"), or ""
+	// for symbols present in all supported Go versions. Future standard-library additions must set
+	// minGo so analysis on older local Go toolchains skips unavailable symbols cleanly.
+	minGo string
 }
 
 func (c capContract) isShareableResult(idx int) bool {
@@ -52,6 +56,7 @@ var capContracts = map[string]capContract{
 		what:         "published via (*sync/atomic.Pointer).Store",
 		freezesToImm: true,
 		displayName:  "(*sync/atomic.Pointer).Store",
+		minGo:        "go1.19",
 	},
 	"(*sync/atomic.Pointer[T]).Swap": {
 		publishArgs:        []int{1},
@@ -59,16 +64,19 @@ var capContracts = map[string]capContract{
 		sharedReadOnlyLoad: true,
 		freezesToImm:       true,
 		displayName:        "(*sync/atomic.Pointer).Swap",
+		minGo:              "go1.19",
 	},
 	"(*sync/atomic.Pointer[T]).CompareAndSwap": {
 		publishArgs:  []int{2},
 		what:         "published via (*sync/atomic.Pointer).CompareAndSwap",
 		freezesToImm: true,
 		displayName:  "(*sync/atomic.Pointer).CompareAndSwap",
+		minGo:        "go1.19",
 	},
 	"(*sync/atomic.Pointer[T]).Load": {
 		sharedReadOnlyLoad: true,
 		displayName:        "(*sync/atomic.Pointer).Load",
+		minGo:              "go1.19",
 	},
 	"(*sync/atomic.Value).Store": {
 		publishArgs:  []int{1},
@@ -82,12 +90,14 @@ var capContracts = map[string]capContract{
 		sharedReadOnlyLoad: true,
 		freezesToImm:       true,
 		displayName:        "(*sync/atomic.Value).Swap",
+		minGo:              "go1.17",
 	},
 	"(*sync/atomic.Value).CompareAndSwap": {
 		publishArgs:  []int{2},
 		what:         "published via (*sync/atomic.Value).CompareAndSwap",
 		freezesToImm: true,
 		displayName:  "(*sync/atomic.Value).CompareAndSwap",
+		minGo:        "go1.17",
 	},
 	"(*sync/atomic.Value).Load": {
 		sharedReadOnlyLoad: true,
@@ -105,6 +115,7 @@ var capContracts = map[string]capContract{
 	"(*sync.Map).LoadAndDelete": {
 		sharedReadOnlyLoad: true,
 		displayName:        "(*sync.Map).LoadAndDelete",
+		minGo:              "go1.15",
 	},
 	"(*sync.Map).LoadOrStore": {
 		publishArgs:        []int{1, 2},
@@ -117,11 +128,13 @@ var capContracts = map[string]capContract{
 		what:               "published via (*sync.Map).Swap",
 		sharedReadOnlyLoad: true,
 		displayName:        "(*sync.Map).Swap",
+		minGo:              "go1.20",
 	},
 	"(*sync.Map).CompareAndSwap": {
 		publishArgs: []int{3},
 		what:        "published via (*sync.Map).CompareAndSwap",
 		displayName: "(*sync.Map).CompareAndSwap",
+		minGo:       "go1.20",
 	},
 	"(*sync.Pool).Put": {
 		publishArgs: []int{1},
@@ -147,6 +160,7 @@ var capContracts = map[string]capContract{
 	"context.WithCancelCause": {
 		shareableResults: []int{0, 1},
 		displayName:      "context.WithCancelCause",
+		minGo:            "go1.20",
 	},
 	"context.WithTimeout": {
 		shareableResults: []int{0, 1},
@@ -155,6 +169,7 @@ var capContracts = map[string]capContract{
 	"context.WithTimeoutCause": {
 		shareableResults: []int{0, 1},
 		displayName:      "context.WithTimeoutCause",
+		minGo:            "go1.21",
 	},
 	"context.WithDeadline": {
 		shareableResults: []int{0, 1},
@@ -163,10 +178,12 @@ var capContracts = map[string]capContract{
 	"context.WithDeadlineCause": {
 		shareableResults: []int{0, 1},
 		displayName:      "context.WithDeadlineCause",
+		minGo:            "go1.21",
 	},
 	"context.WithoutCancel": {
 		shareableResults: []int{0},
 		displayName:      "context.WithoutCancel",
+		minGo:            "go1.21",
 	},
 	"context.WithValue": {
 		publishArgs:      []int{1, 2},
@@ -396,15 +413,6 @@ func (st *state) capMethodMayHave(full, name string, want *types.Signature) bool
 		return sameSignature(have, want, generic)
 	}
 	return true
-}
-
-func capContractNames() []string {
-	out := make([]string, 0, len(capContracts))
-	for name := range capContracts {
-		out = append(out, name)
-	}
-	sort.Strings(out)
-	return out
 }
 
 func isBoundMethodWrapper(fn *ssa.Function) bool {

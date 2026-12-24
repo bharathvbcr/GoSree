@@ -1140,7 +1140,7 @@ func (st *state) validateFrozenFuncs(fns []*ssa.Function) {
 					}
 					reg := g.region(n)
 					for c := range reg {
-						for _, e := range c.events {
+						for _, e := range c.Data {
 							if e.global != nil && st.isFrozenGlobal(e.global) {
 								continue
 							}
@@ -1165,7 +1165,7 @@ func (st *state) validateFrozenFuncs(fns []*ssa.Function) {
 							if op == nil || *op == nil {
 								continue
 							}
-							if on := g.nodes[*op]; on != nil && reg[on.find()] {
+							if on := g.alias.Lookup(*op); on != nil && reg[on] {
 								if st.callMayWriteOperand(d.Common(), *op, reg) {
 									st.report(d.Pos(), Imm, fmt.Sprintf(
 										"//gosree:frozen constructor %s has a deferred write to its return value",
@@ -1178,7 +1178,7 @@ func (st *state) validateFrozenFuncs(fns []*ssa.Function) {
 					// Check transfers inside the constructor (e.g. spawned goroutine writing the result).
 					for _, t := range g.transfers {
 						tn := g.val(t.v)
-						if tn == nil || !reg[tn.find()] {
+						if tn == nil || !reg[tn.Find()] {
 							continue
 						}
 						if isChannelSendInstr(t.instr) || !st.transferIsReadOnly(t, reg) {
@@ -1231,7 +1231,7 @@ func (st *state) validateFrozenLocals(g *graph) {
 	transfersByNode := make(map[*node][]transfer, len(g.transfers))
 	for _, t := range g.transfers {
 		if tn := g.val(t.v); tn != nil {
-			root := tn.find()
+			root := tn.Find()
 			transfersByNode[root] = append(transfersByNode[root], t)
 		}
 	}
@@ -1267,7 +1267,7 @@ func (st *state) validateFrozenLocals(g *graph) {
 		}
 
 		for c := range reg {
-			for _, e := range c.events {
+			for _, e := range c.Data {
 				if e.global != nil && st.isFrozenGlobal(e.global) {
 					continue
 				}
@@ -1314,7 +1314,7 @@ func (st *state) validateFrozenLocals(g *graph) {
 				if op == nil || *op == nil {
 					continue
 				}
-				if on := g.nodes[*op]; on != nil && reg[on.find()] {
+				if on := g.alias.Lookup(*op); on != nil && reg[on] {
 					if st.callMayWriteOperand(d.Common(), *op, reg) {
 						st.report(d.Pos(), Imm, fmt.Sprintf(
 							"deferred write to //gosree:frozen variable %s runs after freeze point%s",
@@ -1326,7 +1326,7 @@ func (st *state) validateFrozenLocals(g *graph) {
 		}
 		// Check goroutines/closures started after freeze: any writing/leaking goroutine violates freeze.
 		for c := range reg {
-			for _, t := range transfersByNode[c.find()] {
+			for _, t := range transfersByNode[c.Find()] {
 				if !fr.isAfter(g, t.instr) {
 					continue
 				}
@@ -1366,7 +1366,7 @@ func (st *state) recordFrozenLocal(fn *ssa.Function, val ssa.Value, reg map[*nod
 			st.frozenLocalRegions[fn] = map[*node]*frozenRegion{}
 		}
 		for c := range reg {
-			st.frozenLocalRegions[fn][c.find()] = fr
+			st.frozenLocalRegions[fn][c.Find()] = fr
 		}
 	}
 }
@@ -1451,7 +1451,7 @@ func (st *state) isFrozenLocalTransfer(g *graph, t transfer, n *node) bool {
 	if st.frozenLocalRegions == nil || g == nil || n == nil {
 		return false
 	}
-	fr := st.frozenLocalRegions[g.fn][n.find()]
+	fr := st.frozenLocalRegions[g.fn][n.Find()]
 	if fr == nil {
 		return false
 	}
@@ -1478,7 +1478,7 @@ func (st *state) transferIsReadOnly(t transfer, reg map[*node]bool) bool {
 			return false
 		}
 		for j, bnd := range mc.Bindings {
-			if bn := st.graphOf(t.instr.Parent()).val(bnd); bn != nil && reg[bn.find()] {
+			if bn := st.graphOf(t.instr.Parent()).val(bnd); bn != nil && reg[bn.Find()] {
 				if sum.writesFree(j) || sum.freeLeaks(j) {
 					return false
 				}
@@ -1563,7 +1563,7 @@ func (st *state) inPreFreezeInit(ins ssa.Instruction, x ssa.Value) bool {
 	if st.frozenLocalRegions != nil && st.frozenLocalRegions[fn] != nil {
 		g := st.graphOf(fn)
 		if n := g.val(x); n != nil {
-			if fr := st.frozenLocalRegions[fn][n.find()]; fr != nil && !fr.isAfter(g, ins) {
+			if fr := st.frozenLocalRegions[fn][n.Find()]; fr != nil && !fr.isAfter(g, ins) {
 				return true
 			}
 		}
