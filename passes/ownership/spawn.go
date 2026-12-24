@@ -524,16 +524,6 @@ func (sp spawnSite) whatArg() string {
 	return "passed to a goroutine started by " + sp.via
 }
 
-// closure returns the function literal this site starts and its closure value, when the closure is
-// used by this site alone (as the function to run, not as an argument too).
-func (sp spawnSite) closure() (*ssa.Function, *ssa.MakeClosure) {
-	mc, ok := sp.fn.(*ssa.MakeClosure)
-	if !ok || soleSpawn(mc, false) != sp.ins {
-		return nil, nil
-	}
-	return mc.Fn.(*ssa.Function), mc
-}
-
 // soleSpawn returns the spawn site that starts mc when that is mc's only use. With once set it also
 // requires the site to be outside any loop, so each run of the parent starts exactly one instance.
 func soleSpawn(mc *ssa.MakeClosure, once bool) ssa.Instruction {

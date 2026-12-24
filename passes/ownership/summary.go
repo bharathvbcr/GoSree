@@ -312,7 +312,6 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		}
 		rest = rest[nr:]
 		f.FutureWait = string(rest[:sLen])
-		rest = rest[sLen:]
 	} else {
 		f.FutureWait = ""
 	}

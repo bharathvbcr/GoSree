@@ -643,7 +643,7 @@ fn four_block_partial_phi_reproducer_is_worklist_order_invariant() {
     ];
 
     let baseline = solve_function_with_worklist_order(0, &fn_ir, &[], WorklistOrder::Fifo)
-        .expect("FIFO solve of 4-block partial-Phi reproducer");
+        .unwrap_or_else(|e| panic!("FIFO solve of 4-block partial-Phi reproducer failed: {e}"));
     assert_eq!(
         baseline.findings,
         vec![Finding {
@@ -715,7 +715,7 @@ fn entry_block_phi_with_backedge_is_worklist_order_invariant() {
     };
 
     let baseline = solve_function_with_worklist_order(0, &fn_ir, &[], WorklistOrder::Fifo)
-        .expect("FIFO solve of entry-block Phi");
+        .unwrap_or_else(|e| panic!("FIFO solve of entry-block Phi failed: {e}"));
     assert_eq!(
         baseline.findings,
         vec![Finding {
