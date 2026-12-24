@@ -10,6 +10,8 @@ This document provides a comprehensive reference for all diagnostic codes emitte
 
 ## Diagnostic Code Summary
 
+`cmd/gosree` and `cmd/gosree-gate` register all seven analyzers from `internal/pipeline.Analyzers()` by default: `safeannot`, `safeunsafe`, `safeownership`, `borrow`, `safeerr`, `syncproto`, and `safestale`.
+
 | Code | Subsystem | Description |
 |---|---|---|
 | **[SAFE001](#safe001-unsafe-operations-ban)** | `passes/unsafeban` | Use of `unsafe`, assembly, cgo, or unsafe reflection |
@@ -18,7 +20,7 @@ This document provides a comprehensive reference for all diagnostic codes emitte
 | **[SAFE004](#safe004-moved-value-escapes-elsewhere)** | `passes/ownership` | Moved value also escapes into globals, returns, or callees |
 | **[SAFE005](#safe005-deep-immutability-violation)** | `passes/ownership` | Immutability invariant violated on `//gosree:imm` type |
 | **[SAFE006](#safe006-package-global-mutation)** | `passes/ownership` | Package variable mutated outside `init()` without mutex guard |
-| **[SAFE007](#safe007-malformed-directive)** | `internal/annot` | Malformed, mispositioned, unknown, or unresolvable directive (and, only when the `safestale` analyzer is run, a stale `//gosree:unsafe`) |
+| **[SAFE007](#safe007-malformed-directive)** | `internal/annot` + `internal/annot/stale` | Malformed, mispositioned, unknown, or unresolvable directive, or a stale `//gosree:unsafe` escape hatch (reported by `safestale`, which `cmd/gosree` and `cmd/gosree-gate` run by default) |
 | **[SAFE008](#safe008-self-racing-handler-writes)** | `passes/ownership` | HTTP handler writes shared receiver or captured memory |
 | **[SAFE009](#safe009-guarded-memory-access-violation)** | `passes/ownership` | Guarded memory accessed without holding required mutex |
 | **[SAFE010](#safe010-atomic-discipline-violation)** | `passes/ownership` | Plain read or write of memory that is also written through `sync/atomic` |
@@ -292,7 +294,7 @@ Emitted when a `//gosree:` directive (see [DIRECTIVES.md](DIRECTIVES.md)) is syn
 - `unsafe` without a reason, or with a reason that has no letter or digit.
 - `iso`/`mub`/`rob` naming a name that is not a parameter, or two conflicting capabilities on one variable.
 - A borrow directive attached to something other than a function or assignment (for example a struct field).
-- Stale `//gosree:unsafe` (it mutes no finding): produced by the `safestale` analyzer (`internal/annot/stale`), which `cmd/gosree` does not register, so it is emitted only when that analyzer is run (its own test).
+- Stale `//gosree:unsafe` (it mutes no finding): produced by the `safestale` analyzer (`internal/annot/stale`), which requires the six preceding analyzers and is registered and run by default by `cmd/gosree` and `cmd/gosree-gate`.
 - Guarded-by referencing a nonexistent mutex, a non-mutex, or guarding an exported field or variable.
 - Guarded-by target variable is not in scope.
 - Directive attached to a node it does not support (`//gosree:iso` above a `var`: `must be in a function's doc comment`; `//gosree:imm` outside a type declaration; `//gosree:unsafe` with nothing to attach to: `is not attached to a statement or declaration`).
