@@ -223,6 +223,12 @@ func (g *Graph[P]) Join(v, x ssa.Value) {
 	}
 }
 
+// Alias makes v another name for x: they share x's node, or v has none when x has none. No node is
+// created for v, so OnNewNode does not run for it.
+func (g *Graph[P]) Alias(v, x ssa.Value) {
+	g.nodes[v] = g.Val(x)
+}
+
 func (g *Graph[P]) derive(ins ssa.Instruction, v, x ssa.Value) {
 	vn := g.Val(v)
 	if vn == nil {

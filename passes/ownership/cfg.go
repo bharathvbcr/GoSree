@@ -6,16 +6,245 @@ import (
 
 	"golang.org/x/tools/go/ssa"
 
+	"github.com/bharathvbcr/gosree/internal/kinds"
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
-// cfgReach stores precomputed per-block CFG reachability bitsets for one function.
-// Row i (rows[i*words : (i+1)*words]) has bit j set iff block j is reachable from block i
-// along one or more CFG edges (i.e. starting from block i's successors).
+// cfgSeg is a contiguous slice [from, to) of instructions within a basic block in a virtual CFG
+// that splices virtually inlined closures into their enclosing function's CFG.
+type cfgSeg struct {
+	b       *ssa.BasicBlock
+	from    int
+	to      int
+	site    *inlineSite // non-nil when b.Instrs[to-1] is an inlined call
+	retSite *inlineSite // non-nil when b ends with a *ssa.Return of an inlined callee
+}
+
+// cfgReach stores precomputed per-block (or per-segment, when closures are virtually inlined)
+// CFG reachability bitsets for one function.
+// Row i (rows[i*words : (i+1)*words]) has bit j set iff node j is reachable from node i
+// along one or more CFG edges.
 type cfgReach struct {
 	nBlocks int
 	words   int
 	rows    []uint64
+	// Virtual CFG fields (nil when no closures were inlined into the graph).
+	segs      []cfgSeg
+	blockSegs map[*ssa.BasicBlock][]int
+	segSuccs  [][]int
+}
+
+func (r *cfgReach) isVirtual() bool { return r != nil && len(r.segs) > 0 }
+
+func (r *cfgReach) reachesSeg(fromSeg, toSeg int) bool {
+	if r == nil || fromSeg < 0 || fromSeg >= r.nBlocks || toSeg < 0 || toSeg >= r.nBlocks {
+		return false
+	}
+	return (r.rows[fromSeg*r.words+toSeg/64] & (uint64(1) << uint(toSeg%64))) != 0
+}
+
+func (r *cfgReach) segOfInstr(g *graph, ins ssa.Instruction) int {
+	if r == nil || ins == nil {
+		return -1
+	}
+	ids := r.blockSegs[ins.Block()]
+	if len(ids) == 0 {
+		return -1
+	}
+	if len(ids) == 1 {
+		return ids[0]
+	}
+	idx := g.idxOf(ins)
+	for _, id := range ids {
+		seg := r.segs[id]
+		if idx >= seg.from && idx < seg.to {
+			return id
+		}
+	}
+	return ids[len(ids)-1]
+}
+
+func buildVirtualCFGReach(g *graph) *cfgReach {
+	if g == nil || g.fn == nil || len(g.fn.Blocks) == 0 {
+		return nil
+	}
+	funcs := make([]*ssa.Function, 0, 1+len(g.inlinedFuncs))
+	funcs = append(funcs, g.fn)
+	funcs = append(funcs, g.inlinedFuncs...)
+
+	var segs []cfgSeg
+	blockSegs := map[*ssa.BasicBlock][]int{}
+	callSeg := map[ssa.Instruction]int{}
+
+	for _, fn := range funcs {
+		retSite := g.inlineCallee[fn]
+		for _, b := range fn.Blocks {
+			start := 0
+			for i, ins := range b.Instrs {
+				if site := g.inlineSites[ins]; site != nil {
+					id := len(segs)
+					segs = append(segs, cfgSeg{b: b, from: start, to: i + 1, site: site})
+					blockSegs[b] = append(blockSegs[b], id)
+					callSeg[ins] = id
+					start = i + 1
+				}
+			}
+			id := len(segs)
+			seg := cfgSeg{b: b, from: start, to: len(b.Instrs)}
+			if retSite != nil && len(b.Instrs) > 0 {
+				if _, isRet := b.Instrs[len(b.Instrs)-1].(*ssa.Return); isRet {
+					seg.retSite = retSite
+				}
+			}
+			segs = append(segs, seg)
+			blockSegs[b] = append(blockSegs[b], id)
+		}
+	}
+
+	n := len(segs)
+	segSuccs := make([][]int, n)
+	addEdge := func(from, to int) {
+		if from < 0 || from >= n || to < 0 || to >= n {
+			return
+		}
+		for _, existing := range segSuccs[from] {
+			if existing == to {
+				return
+			}
+		}
+		segSuccs[from] = append(segSuccs[from], to)
+	}
+
+	for id, seg := range segs {
+		switch {
+		case seg.site != nil:
+			if entryIDs := blockSegs[seg.site.callee.Blocks[0]]; len(entryIDs) > 0 {
+				addEdge(id, entryIDs[0])
+			}
+			if seg.site.isRange {
+				if tgt := seg.site.jumpTargets[0]; tgt != nil {
+					if tgtIDs := blockSegs[tgt]; len(tgtIDs) > 0 {
+						addEdge(id, tgtIDs[0])
+					}
+				} else if id+1 < n && segs[id+1].b == seg.b {
+					addEdge(id, id+1)
+				}
+			}
+		case seg.retSite != nil:
+			cSeg, hasCSeg := callSeg[seg.retSite.call]
+			contSeg := -1
+			if hasCSeg && cSeg+1 < n && segs[cSeg+1].b == segs[cSeg].b {
+				contSeg = cSeg + 1
+			}
+			if !seg.retSite.isRange {
+				if contSeg >= 0 {
+					addEdge(id, contSeg)
+				}
+			} else {
+				retTrue, jumpCode, hasCode := rangeFuncReturnExit(seg.retSite.callee, seg.b)
+				if retTrue {
+					if entryIDs := blockSegs[seg.retSite.callee.Blocks[0]]; len(entryIDs) > 0 {
+						addEdge(id, entryIDs[0])
+					}
+				}
+				if hasCode {
+					if tgt := seg.retSite.jumpTargets[jumpCode]; tgt != nil {
+						if tgtIDs := blockSegs[tgt]; len(tgtIDs) > 0 {
+							addEdge(id, tgtIDs[0])
+						}
+					} else if contSeg >= 0 {
+						addEdge(id, contSeg)
+					}
+				} else if len(seg.retSite.jumpTargets) > 0 {
+					for _, tgt := range seg.retSite.jumpTargets {
+						if tgtIDs := blockSegs[tgt]; len(tgtIDs) > 0 {
+							addEdge(id, tgtIDs[0])
+						}
+					}
+				} else if contSeg >= 0 {
+					addEdge(id, contSeg)
+				}
+			}
+		default:
+			for _, succ := range seg.b.Succs {
+				if succIDs := blockSegs[succ]; len(succIDs) > 0 {
+					addEdge(id, succIDs[0])
+				}
+			}
+		}
+	}
+
+	words := (n + 63) / 64
+	rows := make([]uint64, n*words)
+
+	postOrder := make([]int, 0, n)
+	visited := make([]bool, n)
+	type frame struct {
+		id   int
+		next int
+	}
+	stack := make([]frame, 0, min(n, 64))
+	visit := func(root int) {
+		if root < 0 || root >= n || visited[root] {
+			return
+		}
+		visited[root] = true
+		stack = append(stack, frame{id: root, next: 0})
+		for len(stack) > 0 {
+			top := &stack[len(stack)-1]
+			succs := segSuccs[top.id]
+			if top.next < len(succs) {
+				succ := succs[top.next]
+				top.next++
+				if !visited[succ] {
+					visited[succ] = true
+					stack = append(stack, frame{id: succ, next: 0})
+				}
+				continue
+			}
+			postOrder = append(postOrder, top.id)
+			stack = stack[:len(stack)-1]
+		}
+	}
+	for id := range n {
+		visit(id)
+	}
+
+	for changed := true; changed; {
+		changed = false
+		for _, bi := range postOrder {
+			succs := segSuccs[bi]
+			if len(succs) == 0 {
+				continue
+			}
+			bOff := bi * words
+			for _, si := range succs {
+				wIdx := bOff + si/64
+				bit := uint64(1) << uint(si%64)
+				if rows[wIdx]&bit == 0 {
+					rows[wIdx] |= bit
+					changed = true
+				}
+				sOff := si * words
+				for w := range words {
+					old := rows[bOff+w]
+					nw := old | rows[sOff+w]
+					if nw != old {
+						rows[bOff+w] = nw
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	return &cfgReach{
+		nBlocks:   n,
+		words:     words,
+		rows:      rows,
+		segs:      segs,
+		blockSegs: blockSegs,
+		segSuccs:  segSuccs,
+	}
 }
 
 func buildCFGReach(fn *ssa.Function) *cfgReach {
@@ -101,6 +330,14 @@ func (r *cfgReach) reaches(from, to *ssa.BasicBlock) bool {
 	if r == nil || from == nil || to == nil {
 		return false
 	}
+	if r.isVirtual() {
+		fIDs := r.blockSegs[from]
+		tIDs := r.blockSegs[to]
+		if len(fIDs) == 0 || len(tIDs) == 0 {
+			return false
+		}
+		return r.reachesSeg(fIDs[len(fIDs)-1], tIDs[0])
+	}
 	fi, ti := from.Index, to.Index
 	if fi < 0 || fi >= r.nBlocks || ti < 0 || ti >= r.nBlocks {
 		return false
@@ -113,11 +350,29 @@ type transferReach struct {
 	cfg       *cfgReach
 	start     *ssa.BasicBlock
 	caseBlock *ssa.BasicBlock
+	startSeg  int
 	sIdx      int
 	g         *graph
 }
 
 func reachForTransfer(g *graph, t transfer) transferReach {
+	if g != nil && g.hasInlined() {
+		cfg := g.ensureReach()
+		if t.caseBlock != nil {
+			seg := -1
+			if ids := cfg.blockSegs[t.caseBlock]; len(ids) > 0 {
+				seg = ids[0]
+			}
+			return transferReach{cfg: cfg, caseBlock: t.caseBlock, startSeg: seg, g: g}
+		}
+		return transferReach{
+			cfg:      cfg,
+			start:    t.instr.Block(),
+			startSeg: cfg.segOfInstr(g, t.instr),
+			sIdx:     g.idxOf(t.instr),
+			g:        g,
+		}
+	}
 	if t.caseBlock != nil {
 		var cfg *cfgReach
 		if g != nil && g.fn == t.caseBlock.Parent() {
@@ -125,7 +380,7 @@ func reachForTransfer(g *graph, t transfer) transferReach {
 		} else {
 			cfg = buildCFGReach(t.caseBlock.Parent())
 		}
-		return transferReach{cfg: cfg, caseBlock: t.caseBlock, g: g}
+		return transferReach{cfg: cfg, caseBlock: t.caseBlock, startSeg: -1, g: g}
 	}
 	start := t.instr.Block()
 	var cfg *cfgReach
@@ -134,11 +389,22 @@ func reachForTransfer(g *graph, t transfer) transferReach {
 	} else {
 		cfg = buildCFGReach(start.Parent())
 	}
-	return transferReach{cfg: cfg, start: start, sIdx: g.idxOf(t.instr), g: g}
+	return transferReach{cfg: cfg, start: start, startSeg: -1, sIdx: g.idxOf(t.instr), g: g}
 }
 
 func (tr transferReach) blockReachable(b *ssa.BasicBlock) bool {
 	if b == nil {
+		return false
+	}
+	if tr.cfg.isVirtual() {
+		for _, sid := range tr.cfg.blockSegs[b] {
+			if tr.caseBlock != nil && sid == tr.startSeg {
+				return true
+			}
+			if tr.cfg.reachesSeg(tr.startSeg, sid) {
+				return true
+			}
+		}
 		return false
 	}
 	if tr.caseBlock != nil {
@@ -150,6 +416,19 @@ func (tr transferReach) blockReachable(b *ssa.BasicBlock) bool {
 func (tr transferReach) after(target ssa.Instruction) bool {
 	if target == nil {
 		return false
+	}
+	if tr.cfg.isVirtual() {
+		tSeg := tr.cfg.segOfInstr(tr.g, target)
+		if tSeg < 0 {
+			return false
+		}
+		if tr.caseBlock != nil {
+			return tSeg == tr.startSeg || tr.cfg.reachesSeg(tr.startSeg, tSeg)
+		}
+		if tr.cfg.reachesSeg(tr.startSeg, tSeg) {
+			return true
+		}
+		return tSeg == tr.startSeg && tr.g.idxOf(target) > tr.sIdx
 	}
 	if tr.caseBlock != nil {
 		return tr.blockReachable(target.Block())
@@ -237,6 +516,7 @@ type use struct {
 
 type useAfterItem struct {
 	b      *ssa.BasicBlock
+	seg    int
 	from   int
 	synced bool
 }
@@ -264,6 +544,21 @@ func (sc *useAfterScratch) reset(nBlocks int) {
 	if sc.opBuf == nil {
 		sc.opBuf = make([]*ssa.Value, 0, 16)
 	}
+}
+
+func (sc *useAfterScratch) markVisitedIdx(idx int, synced bool) bool {
+	slot := 0
+	if synced {
+		slot = 1
+	}
+	if idx >= 0 && idx < len(sc.gen) {
+		if sc.gen[idx][slot] == sc.cur {
+			return false
+		}
+		sc.gen[idx][slot] = sc.cur
+		return true
+	}
+	return false
 }
 
 func (sc *useAfterScratch) markVisited(b *ssa.BasicBlock, synced bool, fallback *map[*ssa.BasicBlock]uint8) bool {
@@ -314,7 +609,9 @@ func tier1MayHaveUseAfter(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 	}
 	// By SSA dominance, every use of an instruction w is dominated by def; if def has not yet
 	// executed on all paths reaching the search start, any forward path to a use must hit def first.
-	if def != nil && def.Block() != nil && fn != nil && startBlock != fn.Recover {
+	// Dominance is intra-function only, so skip this shortcut when def and startBlock belong to
+	// different functions (e.g. parent vs virtually inlined closure).
+	if def != nil && def.Block() != nil && fn != nil && def.Block().Parent() == startBlock.Parent() && startBlock != fn.Recover {
 		if cb != nil {
 			if def.Block() == cb || !def.Block().Dominates(cb) {
 				return false
@@ -336,6 +633,9 @@ func tier1MayHaveUseAfter(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 		if _, dbg := ref.(*ssa.DebugRef); dbg {
 			continue
 		}
+		if g != nil && (g.inlinedMCs[ref] || g.inlineSites[ref] != nil) {
+			continue
+		}
 		if phi, ok := ref.(*ssa.Phi); ok {
 			preds := phi.Block().Preds
 			for pi, edge := range phi.Edges {
@@ -350,6 +650,12 @@ func tier1MayHaveUseAfter(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 				} else if pred == sBlock || reach.blockReachable(pred) {
 					return true
 				}
+			}
+			continue
+		}
+		if reach.cfg.isVirtual() {
+			if reach.after(ref) {
+				return true
 			}
 			continue
 		}
@@ -379,7 +685,7 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 	} else {
 		// By SSA dominance, every use of an instruction w is dominated by def; if def has not yet
 		// executed on all paths reaching the search start, any forward path to a use must hit def first.
-		if def != nil && def.Block() != nil && fn != nil && startBlock != fn.Recover {
+		if def != nil && def.Block() != nil && fn != nil && def.Block().Parent() == startBlock.Parent() && startBlock != fn.Recover {
 			if cb != nil {
 				if def.Block() == cb || !def.Block().Dominates(cb) {
 					return use{}, false
@@ -393,6 +699,9 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 	if sc == nil {
 		sc = &useAfterScratch{}
 	}
+	if g != nil && g.hasInlined() {
+		return useAfterVirtual(g, s, cb, w, def, joins, sc, skipUse, ignoreUse)
+	}
 	nBlocks := 0
 	if fn != nil {
 		nBlocks = len(fn.Blocks)
@@ -403,9 +712,9 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 	var visitedFallback map[*ssa.BasicBlock]uint8
 
 	if cb != nil {
-		sc.queue = append(sc.queue, useAfterItem{cb, 0, false})
+		sc.queue = append(sc.queue, useAfterItem{b: cb, from: 0, synced: false})
 	} else {
-		sc.queue = append(sc.queue, useAfterItem{s.Block(), g.idxOf(s) + 1, false})
+		sc.queue = append(sc.queue, useAfterItem{b: s.Block(), from: g.idxOf(s) + 1, synced: false})
 	}
 	for head := 0; head < len(sc.queue); head++ {
 		it := sc.queue[head]
@@ -482,7 +791,136 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 				}
 			}
 			if sc.markVisited(succ, synced, &visitedFallback) {
-				sc.queue = append(sc.queue, useAfterItem{succ, 0, synced})
+				sc.queue = append(sc.queue, useAfterItem{b: succ, from: 0, synced: synced})
+			}
+		}
+	}
+	if found != nil {
+		return *found, true
+	}
+	return use{}, false
+}
+
+func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, def ssa.Instruction, joins joinSet, sc *useAfterScratch, skipUse func(ssa.Instruction, ssa.Value) bool, ignoreUse func(ssa.Instruction) bool) (use, bool) {
+	cfg := g.ensureReach()
+	if cfg == nil || !cfg.isVirtual() {
+		return use{}, false
+	}
+	sc.reset(cfg.nBlocks)
+
+	var startSeg, startFrom int
+	if cb != nil {
+		ids := cfg.blockSegs[cb]
+		if len(ids) == 0 {
+			return use{}, false
+		}
+		startSeg = ids[0]
+		startFrom = 0
+	} else {
+		startSeg = cfg.segOfInstr(g, s)
+		if startSeg < 0 {
+			return use{}, false
+		}
+		startFrom = g.idxOf(s) + 1
+	}
+
+	var found *use
+	sc.queue = append(sc.queue, useAfterItem{seg: startSeg, from: startFrom, synced: false})
+	for head := 0; head < len(sc.queue); head++ {
+		it := sc.queue[head]
+		seg := cfg.segs[it.seg]
+		synced := it.synced
+		killed := false
+		for i := it.from; i < seg.to; i++ {
+			ins := seg.b.Instrs[i]
+			if ins == def {
+				killed = true
+				break
+			}
+			if joins.instrs[ins] {
+				if _, isIf := ins.(*ssa.If); !isIf {
+					killed = true
+					break
+				}
+			}
+			if _, isPhi := ins.(*ssa.Phi); !isPhi {
+				if _, dbg := ins.(*ssa.DebugRef); !dbg && !g.inlinedMCs[ins] && g.inlineSites[ins] == nil && !joins.skipInstrs[ins] && (joins.afterBarrier == nil || joins.afterBarrier(ins)) && usesValueWithBuf(ins, w, sc.opBuf) {
+					if skipUse != nil && skipUse(ins, w) {
+						continue
+					}
+					if ignoreUse != nil && ignoreUse(ins) {
+						goto afterVirtualUseCheck
+					}
+					u := use{at: ins, pos: posOfWithGraph(g, ins, s), synced: synced}
+					if !synced {
+						return u, true
+					}
+					if found == nil {
+						found = &u
+					}
+					killed = true
+					break
+				}
+			}
+		afterVirtualUseCheck:
+			if isSync(ins) {
+				synced = true
+			}
+		}
+		if killed {
+			continue
+		}
+		if seg.site == nil && seg.retSite == nil {
+			for si, succ := range seg.b.Succs {
+				if iff, ok := lastInstr(seg.b).(*ssa.If); ok && joins.instrs[iff] {
+					_, negated := unwrapBoolCond(iff.Cond)
+					if (si == 0) != negated {
+						continue
+					}
+				}
+				if joins.edges[cfgEdge{from: seg.b, to: succ}] {
+					continue
+				}
+				for pi, pred := range succ.Preds {
+					if pred != seg.b {
+						continue
+					}
+					for _, ins := range succ.Instrs {
+						phi, ok := ins.(*ssa.Phi)
+						if !ok {
+							break
+						}
+						if phi.Edges[pi] == w {
+							u := use{at: phi, pos: posOfWithGraph(g, lastInstr(seg.b), s), synced: synced}
+							if !synced {
+								return u, true
+							}
+							if found == nil {
+								found = &u
+							}
+						}
+					}
+				}
+				if succIDs := cfg.blockSegs[succ]; len(succIDs) > 0 {
+					succSeg := succIDs[0]
+					if sc.markVisitedIdx(succSeg, synced) {
+						sc.queue = append(sc.queue, useAfterItem{seg: succSeg, from: cfg.segs[succSeg].from, synced: synced})
+					}
+				}
+			}
+			continue
+		}
+		for _, succSeg := range cfg.segSuccs[it.seg] {
+			if seg.retSite != nil && seg.retSite.isRange {
+				if p, isParam := w.(*ssa.Parameter); isParam && p.Parent() == seg.retSite.callee {
+					if entryIDs := cfg.blockSegs[seg.retSite.callee.Blocks[0]]; len(entryIDs) > 0 && succSeg == entryIDs[0] {
+						// A yield parameter is bound to a fresh argument on the next iteration.
+						continue
+					}
+				}
+			}
+			if sc.markVisitedIdx(succSeg, synced) {
+				sc.queue = append(sc.queue, useAfterItem{seg: succSeg, from: cfg.segs[succSeg].from, synced: synced})
 			}
 		}
 	}
@@ -833,6 +1271,46 @@ func storesNotReachableAfterCaptures(captures []*ssa.MakeClosure, stores []*ssa.
 	return true
 }
 
+// recapturedByRangeBody reports whether v is captured by the body of a range-over-func loop that
+// captures it again in a closure of its own, which writes through it. The body runs once per element, so the inner closure's
+// accesses follow its earlier copies' accesses, though no access follows the outer capture in the
+// enclosing function.
+func recapturedByRangeBody(cls *kinds.Classifier, v ssa.Value) bool {
+	for _, r := range *v.Referrers() {
+		mc, ok := r.(*ssa.MakeClosure)
+		if !ok || !isRangeBody(mc) {
+			continue
+		}
+		for j, b := range mc.Bindings {
+			if b != v {
+				continue
+			}
+			for _, fr := range *mc.Fn.(*ssa.Function).FreeVars[j].Referrers() {
+				inner, ok := fr.(*ssa.MakeClosure)
+				if !ok {
+					continue
+				}
+				for k, ib := range inner.Bindings {
+					if ib == mc.Fn.(*ssa.Function).FreeVars[j] &&
+						!extractFreeVarPlaces(cls, inner.Fn.(*ssa.Function).FreeVars[k]).isAllReadOnlyShareableFields() {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isRangeBody(mc *ssa.MakeClosure) bool {
+	for _, r := range *mc.Referrers() {
+		if c, ok := r.(*ssa.Call); ok && rangeOverFuncClosure(c.Common()) == mc {
+			return true
+		}
+	}
+	return false
+}
+
 func structCellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bool) bool {
 	ptr, ok := comp[0].Type().Underlying().(*types.Pointer)
 	if !ok {
@@ -842,6 +1320,11 @@ func structCellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bo
 	u, ok := collectParentCellUses(st.cls, comp, inComp)
 	if !ok || len(u.captures) == 0 {
 		return false
+	}
+	for _, v := range comp {
+		if recapturedByRangeBody(st.cls, v) {
+			return false
+		}
 	}
 
 	// Verify exclusivity of any non-Shareable field values or pointer-to-struct pointees so
