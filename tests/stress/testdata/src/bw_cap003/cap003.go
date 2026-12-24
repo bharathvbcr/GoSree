@@ -63,7 +63,7 @@ func spawn(p *int) { go func() { *p = 1 }() }
 
 //gosree:mub b
 func viaSpawningHelper(b *int) {
-	spawn(b) // HIT(SAFE002)
+	spawn(b) // HIT(SAFE002) HIT(BORROW001): spawn starts a goroutine that writes through b while this frame may still use it
 }
 
 // 6b. control: the same spawner with its parameter marked iso, which makes the callee clean. The
@@ -74,7 +74,7 @@ func spawnIso(p *int) { go func() { *p = 1 }() }
 
 //gosree:mub b
 func viaIsoSpawner(b *int) {
-	spawnIso(b) // HIT(SAFE002)
+	spawnIso(b) // HIT(SAFE002) HIT(BORROW001)
 	*b = 2      // HIT(SAFE003)
 }
 
@@ -83,7 +83,7 @@ func viaIsoSpawner(b *int) {
 //gosree:mub b
 func viaWaitGroupGo(b *int) {
 	var wg sync.WaitGroup
-	wg.Go(func() { *b = 1 }) // HIT(CAP003)
+	wg.Go(func() { *b = 1 }) // HIT(CAP003) HIT(BORROW001)
 	wg.Wait()
 }
 
@@ -91,7 +91,7 @@ func viaWaitGroupGo(b *int) {
 //
 //gosree:mub b
 func viaAfterFunc(b *int) {
-	time.AfterFunc(time.Millisecond, func() { *b = 1 }) // HIT(CAP003)
+	time.AfterFunc(time.Millisecond, func() { *b = 1 }) // HIT(CAP003) HIT(BORROW001)
 }
 
 // 9. a generic helper that starts the goroutine (InferredIso catches the unowned borrow at the call site).
@@ -99,7 +99,7 @@ func goWith[T any](v T, f func(T)) { go f(v) }
 
 //gosree:mub b
 func viaGeneric(b *int) {
-	goWith(b, func(p *int) { *p = 1 }) // HIT(SAFE002)
+	goWith(b, func(p *int) { *p = 1 }) // HIT(SAFE002) HIT(BORROW001): goWith starts f(b) on a new goroutine
 }
 
 // 10. a local borrow (not a parameter) inside a struct sent on a channel.

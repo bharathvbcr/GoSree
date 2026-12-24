@@ -396,7 +396,7 @@ func TestSummaryScalingLinearPerSCC(t *testing.T) {
 			reports:    map[reportKey]bool{},
 			suppressed: map[reportKey]bool{},
 			graphs:     map[*ssa.Function]*graph{},
-			joinCache:  map[ssa.Instruction]map[ssa.Instruction]bool{},
+			joinCache:  map[joinKey]joinSet{},
 		}
 		st.cls = st.newClassifier()
 		start := time.Now()

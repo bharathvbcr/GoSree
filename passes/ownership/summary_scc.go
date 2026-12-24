@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 const (
@@ -24,8 +26,8 @@ const (
 	// maxSCCRounds caps fixpoint iterations within a cyclic SCC; if exceeded, members widen to
 	// pessimistic summaries.
 	maxSCCRounds = 16
-	// flagExtV2 in FuncFact's flags byte indicates the v2 extended payload follows Acquires (and hasV2).
-	flagExtV2 byte = 1 << 4
+	// flagExtV2 in FuncFact's flags byte indicates the v2 extended payload follows Acquires (and hasV2 / ChanReleases / FutureInit / FutureWait).
+	flagExtV2 byte = 1 << 7
 )
 
 // CapEdgeKind classifies a directional capability flow edge between two summary endpoints.
@@ -99,7 +101,7 @@ func normalizeFieldPath(path string) (string, bool) {
 	return "." + strings.Join(parts[:maxCapFieldDepth], "."), true
 }
 
-func joinFieldPath(outer, inner string) (string, bool) {
+func joinCapFieldPath(outer, inner string) (string, bool) {
 	if outer == "" {
 		return normalizeFieldPath(inner)
 	}
@@ -493,7 +495,7 @@ func traceClosureValToOuterParam(v ssa.Value, closureFn *ssa.Function, mc *ssa.M
 			if len(steps) > 0 {
 				innerPath = "." + strings.Join(steps, ".")
 			}
-			combined, _ := joinFieldPath(pPath, innerPath)
+			combined, _ := joinCapFieldPath(pPath, innerPath)
 			return pIdx, pDepth + depth, combined, true
 		case *ssa.FieldAddr:
 			if name := fieldNameOf(x.X.Type(), x.Field); name != "" {
@@ -721,7 +723,7 @@ func extractSpawnAndWaitEffects(fn *ssa.Function, g *graph, s *summary, st *stat
 				for _, we := range cs.waitEffects {
 					if we.SyncParam >= 0 && we.SyncParam < len(call.Call.Args) {
 						if pIdx, _, outerPath, ok := traceParamFieldPath(call.Call.Args[we.SyncParam], fn); ok {
-							combined, _ := joinFieldPath(outerPath, we.SyncFieldPath)
+							combined, _ := joinCapFieldPath(outerPath, we.SyncFieldPath)
 							waitEffects = append(waitEffects, WaitEffect{
 								SyncParam:     pIdx,
 								SyncFieldPath: combined,
@@ -756,7 +758,7 @@ func extractSpawnAndWaitEffects(fn *ssa.Function, g *graph, s *summary, st *stat
 				continue
 			}
 			c, ok := call.Call.Args[1].(*ssa.Const)
-			if !ok || c.Value == nil || c.Int64() != 1 || reachableAfter(call)(call) {
+			if !ok || c.Value == nil || c.Int64() != 1 || ssautil.ReachableAfter(call)(call) {
 				continue
 			}
 			if pIdx, _, pPath, ok := traceParamFieldPath(call.Call.Args[0], fn); ok {
@@ -802,7 +804,7 @@ func extractSpawnAndWaitEffects(fn *ssa.Function, g *graph, s *summary, st *stat
 				}
 				entry := out[cbIdx]
 				entry.calls = append(entry.calls, bins)
-				if len(entry.calls) > 1 || reachableAfter(bins)(bins) {
+				if len(entry.calls) > 1 || ssautil.ReachableAfter(bins)(bins) {
 					entry.repeated = true
 				}
 				out[cbIdx] = entry
@@ -846,14 +848,14 @@ func extractSpawnAndWaitEffects(fn *ssa.Function, g *graph, s *summary, st *stat
 			// before doneDefer (LIFO would run it after wg.Done()).
 			for _, c := range cbCalls {
 				if d2, isDef := c.(*ssa.Defer); isDef {
-					if d2 == doneDefer || reachableAfter(d2)(doneDefer) {
+					if d2 == doneDefer || ssautil.ReachableAfter(d2)(doneDefer) {
 						return false
 					}
 				}
 			}
 			// doneDefer must dominate every cbCall (registered before cb runs).
 			for _, c := range cbCalls {
-				if !dominates(doneDefer, c) {
+				if !ssautil.Dominates(doneDefer, c) {
 					return false
 				}
 			}
@@ -861,7 +863,7 @@ func extractSpawnAndWaitEffects(fn *ssa.Function, g *graph, s *summary, st *stat
 		}
 		if len(doneCalls) > 0 {
 			for _, dc := range doneCalls {
-				after := reachableAfter(dc)
+				after := ssautil.ReachableAfter(dc)
 				for _, c := range cbCalls {
 					if _, isDef := c.(*ssa.Defer); isDef || after(c) {
 						return false
@@ -878,7 +880,7 @@ func extractSpawnAndWaitEffects(fn *ssa.Function, g *graph, s *summary, st *stat
 		for _, ins := range b.Instrs {
 			switch ins := ins.(type) {
 			case *ssa.Go:
-				inLoop := reachableAfter(ins)(ins)
+				inLoop := ssautil.ReachableAfter(ins)(ins)
 				// Case 2a: direct `go cb(...)`
 				if pIdx, _, pPath, ok := traceParamFieldPath(ins.Call.Value, fn); ok && pPath == "" {
 					if _, isSig := fn.Params[pIdx].Type().Underlying().(*types.Signature); isSig {
@@ -909,7 +911,7 @@ func extractSpawnAndWaitEffects(fn *ssa.Function, g *graph, s *summary, st *stat
 					}
 					if !rep {
 						for _, wa := range wgAdds {
-							if dominates(wa.ins, ins) && bodyReleasesWGAfter(body, mc, wa.syncParam, wa.syncPath, info.calls) {
+							if ssautil.Dominates(wa.ins, ins) && bodyReleasesWGAfter(body, mc, wa.syncParam, wa.syncPath, info.calls) {
 								se.SyncParam = wa.syncParam
 								se.SyncFieldPath = wa.syncPath
 								se.WaitMethod = "(*sync.WaitGroup).Wait"
@@ -931,12 +933,12 @@ func extractSpawnAndWaitEffects(fn *ssa.Function, g *graph, s *summary, st *stat
 				if !ok || sp.arg < 0 || sp.arg >= len(ins.Call.Args) {
 					continue
 				}
-				inLoop := reachableAfter(ins)(ins)
+				inLoop := ssautil.ReachableAfter(ins)(ins)
 				resolveSync := func() (int, string, string) {
-					if sp.syncParam >= 0 && sp.syncParam < len(ins.Call.Args) && sp.wait != "" {
+					if sp.syncParam >= 0 && sp.syncParam < len(ins.Call.Args) && sp.Wait != "" {
 						if pIdx, _, outerPath, ok := traceParamFieldPath(ins.Call.Args[sp.syncParam], fn); ok {
-							combined, _ := joinFieldPath(outerPath, sp.syncFieldPath)
-							return pIdx, combined, sp.wait
+							combined, _ := joinCapFieldPath(outerPath, sp.syncFieldPath)
+							return pIdx, combined, sp.Wait
 						}
 					}
 					return -1, "", ""
@@ -944,7 +946,7 @@ func extractSpawnAndWaitEffects(fn *ssa.Function, g *graph, s *summary, st *stat
 				// Direct forwarding of callback param: e.g. `SafeGoWG(wg, cb)` -> `wg.Go(cb)`
 				if pIdx, _, pPath, ok := traceParamFieldPath(sp.fn, fn); ok && pPath == "" {
 					if _, isSig := fn.Params[pIdx].Type().Underlying().(*types.Signature); isSig {
-						rep := sp.repeated || inLoop
+						rep := sp.Repeated || inLoop
 						syncP, syncPath, waitM := -1, "", ""
 						if !rep {
 							syncP, syncPath, waitM = resolveSync()
@@ -952,7 +954,7 @@ func extractSpawnAndWaitEffects(fn *ssa.Function, g *graph, s *summary, st *stat
 						spawnEffects = append(spawnEffects, SpawnEffect{
 							CallbackParam: pIdx,
 							Repeated:      rep,
-							Handler:       sp.handlerMethod != "",
+							Handler:       sp.HandlerMethod != "",
 							SyncParam:     syncP,
 							SyncFieldPath: syncPath,
 							WaitMethod:    waitM,
@@ -965,7 +967,7 @@ func extractSpawnAndWaitEffects(fn *ssa.Function, g *graph, s *summary, st *stat
 					if body, ok := mc.Fn.(*ssa.Function); ok && len(body.Blocks) > 0 {
 						invoked := findInvokedCallbacks(body, mc, nil)
 						for cbIdx, info := range invoked {
-							rep := sp.repeated || inLoop || info.repeated
+							rep := sp.Repeated || inLoop || info.repeated
 							syncP, syncPath, waitM := -1, "", ""
 							if !rep {
 								syncP, syncPath, waitM = resolveSync()
@@ -973,7 +975,7 @@ func extractSpawnAndWaitEffects(fn *ssa.Function, g *graph, s *summary, st *stat
 							spawnEffects = append(spawnEffects, SpawnEffect{
 								CallbackParam: cbIdx,
 								Repeated:      rep,
-								Handler:       sp.handlerMethod != "",
+								Handler:       sp.HandlerMethod != "",
 								SyncParam:     syncP,
 								SyncFieldPath: syncPath,
 								WaitMethod:    waitM,
