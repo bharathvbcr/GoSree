@@ -809,11 +809,41 @@ func adjustPromotedMethodSummary(s *summary, promoted bool) *summary {
 	return &out
 }
 
-// resolveDynamicCall resolves an unresolved dynamic function value using calledFunctions first and
-// the VTA function-flow graph second, returning a structured pessimisticReason on fallback.
+// resolveDynamicCall resolves an unresolved dynamic function value using bounded origin tracing
+// first and the VTA function-flow graph second, returning a structured pessimisticReason on
+// fallback. If the bounded origin walk is cut (q.cut), resolveDynamicCall stops and returns
+// reasonBudgetExceeded so the call remains consistent with applyCallContract's cut reporting.
 func (st *state) resolveDynamicCall(fn *ssa.Function, v ssa.Value) ([]calledFunc, pessimisticReason) {
-	if targets, all := st.calledFunctions(fn, v); all && len(targets) > 0 {
-		return targets, reasonNone
+	if st.contracts != nil {
+		q := st.ask()
+		leaves, incomplete := q.origins(fn, v)
+		if q.cut {
+			return nil, reasonBudgetExceeded
+		}
+		if !incomplete && len(leaves) > 0 {
+			var targets []calledFunc
+			allKnown := true
+			for _, lf := range leaves {
+				var t calledFunc
+				switch x := lf.v.(type) {
+				case *ssa.Function:
+					t.fn = x
+				case *ssa.MakeClosure:
+					t.fn, _ = x.Fn.(*ssa.Function)
+					t.mc = x
+				}
+				if t.fn == nil {
+					allKnown = false
+					break
+				}
+				if !slices.Contains(targets, t) {
+					targets = append(targets, t)
+				}
+			}
+			if allKnown && len(targets) > 0 {
+				return targets, reasonNone
+			}
+		}
 	}
 	if st.devirt == nil {
 		return nil, reasonOpenWorld

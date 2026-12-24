@@ -1700,6 +1700,21 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 				note(ins, s, false)
 			}
 		}
+		if ci, ok := ins.(ssa.CallInstruction); ok && !ci.Common().IsInvoke() {
+			cc := ci.Common()
+			if callee := cc.StaticCallee(); callee != nil && len(cc.Args) > 0 {
+				if obj := callee.Object(); obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == atomicPkg {
+					isLoad := strings.HasPrefix(callee.Name(), "Load")
+					need := lockWrite
+					if isLoad {
+						need = lockRead
+					}
+					if s, ok := st.slotOf(cc.Args[0]); ok && !st.guardExempt(gs, fn, ins, s) && !held(ins, s, need) {
+						note(ins, s, !isLoad)
+					}
+				}
+			}
+		}
 		// //gosree:holds helpers need their mutex held at the call.
 		if ci, ok := ins.(ssa.CallInstruction); ok && !ci.Common().IsInvoke() {
 			cc := ci.Common()

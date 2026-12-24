@@ -1738,16 +1738,7 @@ func (g *graph) callOfDevirtInterface(ins ssa.Instruction, cc *ssa.CallCommon, r
 		}
 	}
 
-	if result == nil {
-		return true
-	}
-	if cc.Signature().Results().Len() > 1 && result.Referrers() != nil {
-		for _, r := range *result.Referrers() {
-			if ext, ok := r.(*ssa.Extract); ok && ext.Tuple == result && !merged.isFreshResult(ext.Index) && !(ext.Index == 0 && hasContract && rc.freshResult) {
-				g.add(g.val(ext), ev(evForeign, ins, "result of interface method "+cc.Method.Name()))
-			}
-		}
-	} else if !merged.fresh && (!hasContract || !rc.freshResult) {
+	if result != nil && (!hasContract || !rc.freshResult) {
 		g.add(g.val(result), ev(evForeign, ins, "result of interface method "+cc.Method.Name()))
 	}
 	return true

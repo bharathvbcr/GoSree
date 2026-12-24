@@ -49,7 +49,7 @@ func viaInterface() {
 	var g goer = &wg
 	j := &Job{}
 	g.Go(func() { j.ID = 2 })
-	j.ID = 1 // MISS(SAFE003): WaitGroup.Go behind an interface is an invoke; spawnOf returns false for invokes
+	j.ID = 1 // HIT(SAFE003)
 	wg.Wait()
 }
 
