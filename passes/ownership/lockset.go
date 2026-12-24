@@ -535,16 +535,24 @@ const (
 	opTryRLock
 )
 
-var lockOps = map[string]lockOpKind{
-	"(*sync.Mutex).Lock":       opLock,
-	"(*sync.Mutex).Unlock":     opUnlock,
-	"(*sync.Mutex).TryLock":    opTryLock,
-	"(*sync.RWMutex).Lock":     opLock,
-	"(*sync.RWMutex).Unlock":   opUnlock,
-	"(*sync.RWMutex).TryLock":  opTryLock,
-	"(*sync.RWMutex).RLock":    opRLock,
-	"(*sync.RWMutex).RUnlock":  opUnlock,
-	"(*sync.RWMutex).TryRLock": opTryRLock,
+// lockOpEntry records a mutex operation and the minimum Go release that introduced it.
+// Future standard-library additions must set minGo so analysis on older local Go toolchains
+// skips unavailable symbols cleanly.
+type lockOpEntry struct {
+	kind  lockOpKind
+	minGo string
+}
+
+var lockOps = map[string]lockOpEntry{
+	"(*sync.Mutex).Lock":       {kind: opLock},
+	"(*sync.Mutex).Unlock":     {kind: opUnlock},
+	"(*sync.Mutex).TryLock":    {kind: opTryLock, minGo: "go1.18"},
+	"(*sync.RWMutex).Lock":     {kind: opLock},
+	"(*sync.RWMutex).Unlock":   {kind: opUnlock},
+	"(*sync.RWMutex).TryLock":  {kind: opTryLock, minGo: "go1.18"},
+	"(*sync.RWMutex).RLock":    {kind: opRLock},
+	"(*sync.RWMutex).RUnlock":  {kind: opUnlock},
+	"(*sync.RWMutex).TryRLock": {kind: opTryRLock, minGo: "go1.18"},
 }
 
 // lockOp returns the mutex operation a call is and the mutex it is on: a call of a mutex method,
@@ -576,7 +584,7 @@ func lockTargetOp(t lockTarget) (lockOpKind, ssa.Value) {
 	if !ok {
 		return 0, nil
 	}
-	return lockOps[obj.FullName()], t.args[0]
+	return lockOps[obj.FullName()].kind, t.args[0]
 }
 
 // methodValue returns the method and the receiver a target is when it is a method value: the
