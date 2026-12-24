@@ -10,6 +10,7 @@ import (
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
 
+	"github.com/bharathvbcr/gosree/internal/spawners"
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
@@ -24,8 +25,24 @@ import (
 // caller of which is initialisation and whose value is never taken.
 func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 	initOnly := st.initFuncs(fns)
+	onceOwner, onceGlobalOf := st.onceInitOwners(fns, initOnly)
 	writes := map[*ssa.Global][]token.Pos{}
+	onceWritePos := map[*ssa.Global][]token.Pos{}
+	onceWriters := map[*ssa.Global]map[*ssa.Function]bool{}
+	nonOnceWrite := map[*ssa.Global]bool{}
 	mutated := map[*ssa.Global]bool{}
+	recordWrite := func(g *ssa.Global, pos token.Pos, fn *ssa.Function) {
+		if root := onceOwner[fn]; root != nil {
+			if onceWriters[g] == nil {
+				onceWriters[g] = map[*ssa.Function]bool{}
+			}
+			onceWriters[g][root] = true
+			onceWritePos[g] = append(onceWritePos[g], pos)
+			return
+		}
+		nonOnceWrite[g] = true
+		writes[g] = append(writes[g], pos)
+	}
 	for _, fn := range fns {
 		if initOnly[fn] {
 			continue
@@ -44,7 +61,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 				if _, guarded := st.slotOf(addr); guarded {
 					return // SAFE009 checks guarded variables and fields at every access
 				}
-				writes[g] = append(writes[g], posOf(ins, ins))
+				recordWrite(g, posOf(ins, ins), fn)
 				return
 			}
 			c, ok := ins.(ssa.CallInstruction)
@@ -59,7 +76,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 				for _, v := range append([]ssa.Value{cc.Value}, cc.Args...) {
 					if g, ok := st.globalMutArg(v); ok {
 						mutated[g] = true
-						writes[g] = append(writes[g], posOf(ins, ins))
+						recordWrite(g, posOf(ins, ins), fn)
 					}
 				}
 				return
@@ -76,12 +93,15 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 					}
 					if g, ok := st.globalMutArg(v); ok {
 						mutated[g] = true
-						writes[g] = append(writes[g], posOf(ins, ins))
+						recordWrite(g, posOf(ins, ins), fn)
 					}
 				}
 				return
 			}
 			if callee.Pkg == st.ssa.Pkg && initOnly[callee] {
+				return
+			}
+			if callee.Pkg == st.ssa.Pkg && onceOwner[fn] != nil && onceOwner[callee] == onceOwner[fn] {
 				return
 			}
 			if callee.Pkg != nil && callee.Pkg.Pkg != nil && callee.Pkg.Pkg.Path() == "testing" && callee.Name() == "MainStart" {
@@ -94,10 +114,23 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 				}
 				if g, ok := st.globalMutArg(a); ok {
 					mutated[g] = true
-					writes[g] = append(writes[g], posOf(ins, ins))
+					recordWrite(g, posOf(ins, ins), fn)
 				}
 			}
 		})
+	}
+	for g, positions := range onceWritePos {
+		exempt := false
+		if !nonOnceWrite[g] && len(onceWriters[g]) == 1 {
+			for root := range onceWriters[g] {
+				if og := onceGlobalOf[root]; og != nil && !nonOnceWrite[og] && len(writes[og]) == 0 {
+					exempt = true
+				}
+			}
+		}
+		if !exempt {
+			writes[g] = append(writes[g], positions...)
+		}
 	}
 	// In non-main packages, an unexported non-shareable package variable whose backing
 	// state escapes across an exported boundary (returned from an exported function/method,
@@ -410,6 +443,211 @@ func (st *state) checkGlobals() {
 	}
 }
 
+// checkInitClosures inspects initOnly functions (including init and package initialisers) for
+// stores of closures into package variables. When the target package variable is reachable from
+// concurrent execution or exported boundaries, each stored closure's captured free variables are
+// checked as shared roots via checkHandlerWrites (SAFE008).
+func (st *state) checkInitClosures(fns []*ssa.Function) {
+	initOnly := st.initFuncs(fns)
+	var initFns []*ssa.Function
+	for _, fn := range fns {
+		if initOnly[fn] && len(fn.Blocks) > 0 {
+			initFns = append(initFns, fn)
+		}
+	}
+	if pkgInit := st.ssa.Pkg.Func("init"); pkgInit != nil && len(pkgInit.Blocks) > 0 {
+		if !slices.Contains(initFns, pkgInit) {
+			initFns = append(initFns, pkgInit)
+		}
+	}
+	type initClosureStore struct {
+		ins ssa.Instruction
+		g   *ssa.Global
+		val ssa.Value
+	}
+	var stores []initClosureStore
+	addStore := func(ins ssa.Instruction, addr, val ssa.Value) {
+		if val == nil {
+			return
+		}
+		g, ok := st.globalRoot(addr)
+		if !ok || g.Pkg != st.ssa.Pkg {
+			return
+		}
+		addValue := func(v ssa.Value) {
+			if _, isSig := v.Type().Underlying().(*types.Signature); isSig {
+				if _, isFn := v.(*ssa.Function); !isFn {
+					if _, isConst := v.(*ssa.Const); !isConst {
+						stores = append(stores, initClosureStore{ins: ins, g: g, val: v})
+					}
+				}
+			}
+		}
+		targets, rest := callTargets(val)
+		inSight := false
+		for _, t := range targets {
+			if t.mc == nil {
+				continue
+			}
+			inSight = true
+			if len(t.mc.Bindings) > 0 {
+				stores = append(stores, initClosureStore{ins: ins, g: g, val: t.mc})
+			}
+		}
+		if !inSight {
+			addValue(val)
+			return
+		}
+		// What else the stored value may be is checked as a value, as one with no closure in
+		// sight is.
+		for _, r := range rest {
+			addValue(r)
+		}
+	}
+	for _, fn := range initFns {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			switch x := ins.(type) {
+			case *ssa.Store:
+				addStore(ins, x.Addr, x.Val)
+			case *ssa.MapUpdate:
+				addStore(ins, x.Map, x.Value)
+			}
+		})
+	}
+	if len(stores) == 0 {
+		return
+	}
+	concGlobals := st.concurrentGlobals(fns)
+	for _, s := range stores {
+		if !concGlobals[s.g] {
+			continue
+		}
+		regPos := posOf(s.ins, s.ins)
+		sp := spawnSite{
+			ins:  s.ins,
+			fn:   s.val,
+			via:  "package variable " + s.g.Name(),
+			Spec: spawners.Spec{Repeated: true},
+		}
+		st.transferMuted, st.transferAt = false, regPos
+		st.checkHandlerWrites(sp, regPos)
+		st.transferMuted, st.transferAt = false, token.NoPos
+	}
+}
+
+// concurrentGlobals returns the package variables of st.ssa.Pkg that are reachable from concurrent
+// execution (goroutines, spawner callbacks) or exported boundaries in non-main packages.
+func (st *state) concurrentGlobals(fns []*ssa.Function) map[*ssa.Global]bool {
+	out := map[*ssa.Global]bool{}
+	nonMain := st.ssa.Pkg != nil && st.ssa.Pkg.Pkg != nil && st.ssa.Pkg.Pkg.Name() != "main"
+	if nonMain {
+		for _, m := range st.ssa.Pkg.Members {
+			if g, ok := m.(*ssa.Global); ok && token.IsExported(g.Name()) {
+				out[g] = true
+			}
+		}
+	}
+	inPkg := make(map[*ssa.Function]bool, len(fns))
+	for _, fn := range fns {
+		inPkg[fn] = true
+	}
+	conc := map[*ssa.Function]bool{}
+	var queue []*ssa.Function
+	enqueue := func(fn *ssa.Function) {
+		if fn != nil && inPkg[fn] && len(fn.Blocks) > 0 && !conc[fn] {
+			conc[fn] = true
+			queue = append(queue, fn)
+		}
+	}
+	enqueueVal := func(caller *ssa.Function, v ssa.Value) {
+		if v == nil {
+			return
+		}
+		if _, isSig := v.Type().Underlying().(*types.Signature); !isSig {
+			return
+		}
+		if f, ok := v.(*ssa.Function); ok {
+			enqueue(f)
+			return
+		}
+		for _, mc := range closureCandidates(v) {
+			if f, ok := mc.Fn.(*ssa.Function); ok {
+				enqueue(f)
+			}
+		}
+		if known, all := st.calledFunctions(caller, v); all {
+			for _, k := range known {
+				enqueue(k.fn)
+			}
+		}
+	}
+	for _, fn := range fns {
+		if len(fn.Blocks) == 0 {
+			continue
+		}
+		if nonMain {
+			if obj, ok := fn.Object().(*types.Func); ok && obj.Exported() {
+				enqueue(fn)
+			}
+		}
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			switch x := ins.(type) {
+			case *ssa.Go:
+				cc := x.Common()
+				enqueueVal(fn, cc.Value)
+				if g, ok := st.globalRoot(cc.Value); ok && g.Pkg == st.ssa.Pkg {
+					out[g] = true
+				}
+				for _, a := range cc.Args {
+					enqueueVal(fn, a)
+				}
+			case *ssa.Send:
+				enqueueVal(fn, x.X)
+			case *ssa.Select:
+				for _, s := range x.States {
+					if s.Dir == types.SendOnly && s.Send != nil {
+						enqueueVal(fn, s.Send)
+					}
+				}
+			}
+			if sp, ok := st.spawnOf(fn, ins); ok {
+				if sf := spawnedFunc(st.ssa.Pkg.Prog, sp.fn, sp.HandlerMethod); sf != nil {
+					enqueue(sf)
+				}
+				enqueueVal(fn, sp.fn)
+				if g, ok := st.globalRoot(sp.fn); ok && g.Pkg == st.ssa.Pkg {
+					out[g] = true
+				}
+			}
+		})
+	}
+	var opBuf [8]*ssa.Value
+	for head := 0; head < len(queue); head++ {
+		fn := queue[head]
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			for _, op := range ins.Operands(opBuf[:0]) {
+				if op == nil || *op == nil {
+					continue
+				}
+				if g, ok := (*op).(*ssa.Global); ok && g.Pkg == st.ssa.Pkg {
+					out[g] = true
+				}
+			}
+			if c, ok := ins.(ssa.CallInstruction); ok {
+				cc := c.Common()
+				if !cc.IsInvoke() {
+					enqueue(cc.StaticCallee())
+					enqueueVal(fn, cc.Value)
+				}
+				for _, a := range cc.Args {
+					enqueueVal(fn, a)
+				}
+			}
+		})
+	}
+	return out
+}
+
 // isInitOnlyImmutableGlobal reports whether g is a package variable of this package proven to be
 // written only during package initialisation and unreachable for external mutation.
 func (st *state) isInitOnlyImmutableGlobal(g *ssa.Global) bool {
@@ -503,27 +741,7 @@ func (st *state) initFuncs(fns []*ssa.Function) map[*ssa.Function]bool {
 				}
 			case *ssa.MakeClosure:
 				if mcFn, ok := c.Fn.(*ssa.Function); ok {
-					refs := c.Referrers()
-					syncOnly := refs != nil && len(*refs) > 0
-					if syncOnly {
-						for _, ref := range *refs {
-							switch rc := ref.(type) {
-							case *ssa.Call, *ssa.Defer:
-								cc := rc.(ssa.CallInstruction).Common()
-								if cc.IsInvoke() || cc.Value != c {
-									syncOnly = false
-								}
-								for _, arg := range cc.Args {
-									if arg == c {
-										syncOnly = false
-									}
-								}
-							default:
-								syncOnly = false
-							}
-						}
-					}
-					if syncOnly {
+					if st.closureSyncOnly(fn, c) {
 						static = mcFn
 						callers[mcFn] = append(callers[mcFn], fn)
 					} else {
@@ -561,6 +779,258 @@ func (st *state) initFuncs(fns []*ssa.Function) map[*ssa.Function]bool {
 		}
 	}
 	return out
+}
+
+// closureSyncOnly reports whether closure mc in fn is only ever invoked synchronously (directly,
+// via defer, or passed to a SyncCall parameter).
+func (st *state) closureSyncOnly(fn *ssa.Function, mc *ssa.MakeClosure) bool {
+	seen := map[ssa.Value]bool{}
+	uses := 0
+	var check func(v ssa.Value) bool
+	check = func(v ssa.Value) bool {
+		if seen[v] {
+			return true
+		}
+		seen[v] = true
+		refs := v.Referrers()
+		if refs == nil {
+			return false
+		}
+		for _, ref := range *refs {
+			switch rc := ref.(type) {
+			case *ssa.DebugRef:
+				continue
+			case *ssa.ChangeType:
+				if !check(rc) {
+					return false
+				}
+			case *ssa.Call, *ssa.Defer:
+				uses++
+				cc := rc.(ssa.CallInstruction).Common()
+				if cc.IsInvoke() {
+					return false
+				}
+				if cc.Value == v && v == mc && !usedAsArg(rc, v, -1) {
+					continue
+				}
+				if cc.Value == v {
+					return false
+				}
+				if _, isSpawn := spawnOf(rc); isSpawn {
+					return false
+				}
+				if callee := cc.StaticCallee(); callee != nil {
+					sum := st.summary(callee)
+					for i, arg := range cc.Args {
+						if arg == v && !sum.syncCalls(i) {
+							return false
+						}
+					}
+					continue
+				}
+				targets, all := st.calledFunctions(fn, cc.Value)
+				if !all || len(targets) == 0 {
+					return false
+				}
+				for _, t := range targets {
+					sum := st.summary(t.fn)
+					for i, arg := range cc.Args {
+						if arg == v && !sum.syncCalls(i) {
+							return false
+						}
+					}
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	return check(mc) && uses > 0
+}
+
+// onceInitOwners identifies functions that run exclusively under a single package-level
+// (*sync.Once).Do call: the Do callback itself (when used at no other site) and any same-package
+// helper whose every non-init caller runs exclusively under that same Do callback.
+func (st *state) onceInitOwners(fns []*ssa.Function, initOnly map[*ssa.Function]bool) (map[*ssa.Function]*ssa.Function, map[*ssa.Function]*ssa.Global) {
+	scanFns := fns
+	if pkgInit := st.ssa.Pkg.Func("init"); pkgInit != nil {
+		scanFns = append(append([]*ssa.Function(nil), fns...), pkgInit)
+	}
+	callers := map[*ssa.Function][]*ssa.Function{}
+	taken := map[*ssa.Function]bool{}
+	onceCandidate := map[*ssa.Function]*ssa.Global{}
+	var opBuf [8]*ssa.Value
+	for _, fn := range scanFns {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			var static *ssa.Function
+			var onceArgFn *ssa.Function
+			switch c := ins.(type) {
+			case *ssa.Call:
+				cc := c.Common()
+				if !cc.IsInvoke() {
+					callee := cc.StaticCallee()
+					if callee != nil && calleeFullName(callee) == "(*sync.Once).Do" && len(cc.Args) == 2 {
+						if og, ok := onceGlobalRoot(cc.Args[0]); ok && og.Pkg == st.ssa.Pkg {
+							if f, ok := cc.Args[1].(*ssa.Function); ok && f.Pkg == st.ssa.Pkg {
+								onceArgFn = f
+								if _, dup := onceCandidate[f]; dup {
+									taken[f] = true
+								} else {
+									onceCandidate[f] = og
+								}
+							}
+						}
+					}
+					if f, ok := cc.Value.(*ssa.Function); ok {
+						static = f
+						callers[f] = append(callers[f], fn)
+					}
+				}
+			case *ssa.Defer:
+				cc := c.Common()
+				if !cc.IsInvoke() {
+					if f, ok := cc.Value.(*ssa.Function); ok {
+						static = f
+						callers[f] = append(callers[f], fn)
+					}
+				}
+			case *ssa.MakeClosure:
+				if mcFn, ok := c.Fn.(*ssa.Function); ok {
+					if og, ok := st.onceDoClosureGlobal(c); ok && mcFn.Pkg == st.ssa.Pkg {
+						static = mcFn
+						if _, dup := onceCandidate[mcFn]; dup {
+							taken[mcFn] = true
+						} else {
+							onceCandidate[mcFn] = og
+						}
+					} else if st.closureSyncOnly(fn, c) {
+						static = mcFn
+						callers[mcFn] = append(callers[mcFn], fn)
+					} else {
+						taken[mcFn] = true
+					}
+				}
+			}
+			for _, op := range ins.Operands(opBuf[:0]) {
+				if op == nil {
+					continue
+				}
+				if f, ok := (*op).(*ssa.Function); ok && f != static && f != onceArgFn {
+					taken[f] = true
+				}
+			}
+		})
+	}
+	onceOwner := map[*ssa.Function]*ssa.Function{}
+	onceGlobalOf := map[*ssa.Function]*ssa.Global{}
+	for fn, og := range onceCandidate {
+		if initOnly[fn] || taken[fn] || len(callers[fn]) > 0 {
+			continue
+		}
+		onceOwner[fn] = fn
+		onceGlobalOf[fn] = og
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, fn := range fns {
+			if initOnly[fn] || onceOwner[fn] != nil || taken[fn] || len(callers[fn]) == 0 || fn.Pkg != st.ssa.Pkg {
+				continue
+			}
+			var root *ssa.Function
+			ok := true
+			for _, c := range callers[fn] {
+				if initOnly[c] {
+					continue
+				}
+				r := onceOwner[c]
+				if r == nil || (root != nil && root != r) {
+					ok = false
+					break
+				}
+				root = r
+			}
+			if ok && root != nil {
+				onceOwner[fn] = root
+				changed = true
+			}
+		}
+	}
+	return onceOwner, onceGlobalOf
+}
+
+func (st *state) onceDoClosureGlobal(mc *ssa.MakeClosure) (*ssa.Global, bool) {
+	seen := map[ssa.Value]bool{}
+	var found *ssa.Global
+	matches := 0
+	var check func(v ssa.Value) bool
+	check = func(v ssa.Value) bool {
+		if seen[v] {
+			return true
+		}
+		seen[v] = true
+		refs := v.Referrers()
+		if refs == nil {
+			return false
+		}
+		for _, ref := range *refs {
+			switch r := ref.(type) {
+			case *ssa.DebugRef:
+				continue
+			case *ssa.ChangeType:
+				if !check(r) {
+					return false
+				}
+			case *ssa.Call:
+				cc := r.Common()
+				if cc.IsInvoke() || cc.Value == v || len(cc.Args) != 2 || cc.Args[1] != v {
+					return false
+				}
+				callee := cc.StaticCallee()
+				if callee == nil || calleeFullName(callee) != "(*sync.Once).Do" {
+					return false
+				}
+				og, ok := onceGlobalRoot(cc.Args[0])
+				if !ok || og.Pkg != st.ssa.Pkg {
+					return false
+				}
+				found = og
+				matches++
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	if !check(mc) || matches != 1 {
+		return nil, false
+	}
+	return found, true
+}
+
+func onceGlobalRoot(v ssa.Value) (*ssa.Global, bool) {
+	seen := map[ssa.Value]bool{}
+	for v != nil && !seen[v] {
+		seen[v] = true
+		switch x := v.(type) {
+		case *ssa.Global:
+			return x, true
+		case *ssa.FieldAddr:
+			v = x.X
+		case *ssa.ChangeType:
+			v = x.X
+		case *ssa.UnOp:
+			if x.Op == token.MUL {
+				if g, ok := x.X.(*ssa.Global); ok {
+					return g, true
+				}
+			}
+			return nil, false
+		default:
+			return nil, false
+		}
+	}
+	return nil, false
 }
 
 func isInit(fn *ssa.Function) bool {

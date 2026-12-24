@@ -1392,6 +1392,24 @@ func (bc *borrowChecker) checkOwnerMutation() {
 	}
 
 	// 1. Direct Owner Assignment, IncDec, Builtin Mutation, Closure Call, Move, and Unannotated Address-Take in AST
+	checkClosureVar := func(cId *ast.Ident, pos token.Pos, ins ssa.Instruction) {
+		if cId == nil {
+			return
+		}
+		if cVar, ok := bc.pass.TypesInfo.Uses[cId].(*types.Var); ok && cVar != nil {
+			if mutatedVars := closureMutates[cVar]; len(mutatedVars) > 0 {
+				for _, mv := range mutatedVars {
+					for _, brw := range bc.borrows {
+						if brw.OwnerVar == mv && bc.mayExecuteAfterBorrow(brw, pos, ins) && bc.isBorrowActiveAt(brw, pos, ins) {
+							bc.report(pos, OwnerInvalidation, fmt.Sprintf(
+								"cannot assign to '%s' (via closure '%s') because it is borrowed at line %d",
+								brw.OwnerName, cId.Name, brw.Line))
+						}
+					}
+				}
+			}
+		}
+	}
 	ast.Inspect(syntax, func(n ast.Node) bool {
 		switch stmt := n.(type) {
 		case *ast.AssignStmt:
@@ -1509,6 +1527,10 @@ func (bc *borrowChecker) checkOwnerMutation() {
 				}
 			}
 		case *ast.RangeStmt:
+			if stmt.X != nil {
+				ins := bc.findInstructionAtOrAfter(stmt.X.Pos())
+				checkClosureVar(baseIdent(stmt.X), stmt.X.Pos(), ins)
+			}
 			if stmt.Tok == token.ASSIGN {
 				for _, rExpr := range []ast.Expr{stmt.Key, stmt.Value} {
 					if rExpr == nil {
@@ -1572,28 +1594,10 @@ func (bc *borrowChecker) checkOwnerMutation() {
 				}
 			}
 			// B. Call to or passing of a pre-defined mutating closure: mutator(), h.f(), runIt(mutator)
-			checkClosureVar := func(cId *ast.Ident) {
-				if cId == nil {
-					return
-				}
-				if cVar, ok := bc.pass.TypesInfo.Uses[cId].(*types.Var); ok && cVar != nil {
-					if mutatedVars := closureMutates[cVar]; len(mutatedVars) > 0 {
-						for _, mv := range mutatedVars {
-							for _, brw := range bc.borrows {
-								if brw.OwnerVar == mv && bc.mayExecuteAfterBorrow(brw, stmt.Pos(), ins) && bc.isBorrowActiveAt(brw, stmt.Pos(), ins) {
-									bc.report(stmt.Pos(), OwnerInvalidation, fmt.Sprintf(
-										"cannot assign to '%s' (via closure '%s') because it is borrowed at line %d",
-										brw.OwnerName, cId.Name, brw.Line))
-								}
-							}
-						}
-					}
-				}
-			}
-			checkClosureVar(baseIdent(stmt.Fun))
+			checkClosureVar(baseIdent(stmt.Fun), stmt.Pos(), ins)
 			for _, arg := range stmt.Args {
 				if argId, ok := ast.Unparen(arg).(*ast.Ident); ok {
-					checkClosureVar(argId)
+					checkClosureVar(argId, stmt.Pos(), ins)
 				}
 			}
 			// B2. Passing borrowed owner to an //gosree:iso parameter or passing pre-existing pointer alias to a non-rob function
