@@ -22,7 +22,7 @@
 // promoted to HIT. Every run logs the ledger (hits, misses, false positives, crashes), so a green
 // run never reads as "no known holes".
 //
-// The analyzers run exactly as cmd/gosree runs them (annot, unsafeban, ownership, borrow), through
+// The analyzers run exactly as cmd/gosree runs them (via pipeline.Analyzers()), through
 // the same driver package multichecker uses.
 package stress_test
 
@@ -42,18 +42,13 @@ import (
 	"golang.org/x/tools/go/analysis/checker"
 	"golang.org/x/tools/go/packages"
 
-	"github.com/bharathvbcr/gosree/internal/annot"
-	"github.com/bharathvbcr/gosree/internal/annot/stale"
-	"github.com/bharathvbcr/gosree/passes/borrow"
-	"github.com/bharathvbcr/gosree/passes/errcheck"
-	"github.com/bharathvbcr/gosree/passes/ownership"
-	"github.com/bharathvbcr/gosree/passes/syncproto"
+	"github.com/bharathvbcr/gosree/internal/pipeline"
 	"github.com/bharathvbcr/gosree/passes/unsafeban"
 )
 
-// cliAnalyzers is the analyzer set of cmd/gosree/main.go, in its order.
+// cliAnalyzers returns the canonical analyzer set of cmd/gosree/main.go, in its order.
 func cliAnalyzers() []*analysis.Analyzer {
-	return []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, borrow.Analyzer, errcheck.Analyzer, syncproto.Analyzer, stale.Analyzer}
+	return pipeline.Analyzers()
 }
 
 var (
