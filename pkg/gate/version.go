@@ -45,6 +45,22 @@ func ComputeGateFingerprint(selfBin, toolBin string, pol *Policy) (string, error
 	return hex.EncodeToString(sum[:16]), nil
 }
 
+// attestFingerprint keys cgo attestations. It covers the gate binary only: cmd/go runs cgo in
+// $GOROOT/src/<pkg> but compile in the user's directory, so a relative GOSREE_GATE_POLICY or
+// GOSREE_BIN would give the two steps different keys. Neither setting affects what an attestation
+// states, which is that this gate saw cgo generate the file from GOROOT sources.
+func attestFingerprint() string {
+	selfBin, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	fp, err := ComputeGateFingerprint(selfBin, "", DefaultPolicy())
+	if err != nil {
+		return ""
+	}
+	return fp
+}
+
 func hashFileSHA256(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {

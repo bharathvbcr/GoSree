@@ -159,9 +159,19 @@ func Run(cfg Config, args []string) int {
 	tool := args[0]
 	toolArgs := args[1:]
 
-	// 1. Only intercept compiler invocations; transparently pass through asm, link, cgo, etc.
-	//    (including their -V / -V=full version queries).
+	// 1. Intercept compile and cgo tool invocations; transparently pass through
+	//    asm, link, buildid, etc. (including their -V / -V=full version queries).
 	toolName := strings.TrimSuffix(filepath.Base(tool), ".exe")
+	if toolName == "cgo" {
+		ca := ParseCgoArgs(toolArgs)
+		code := execTool(cfg, tool, toolArgs)
+		if code == ExitClean && ca.IsAttestationCandidate() {
+			if fp := attestFingerprint(); fp != "" {
+				AttestCgoOutputs(ca, cfg.goroot(), resolveAttestDir(), fp)
+			}
+		}
+		return code
+	}
 	if toolName != "compile" {
 		return execTool(cfg, tool, toolArgs)
 	}
@@ -185,8 +195,8 @@ func Run(cfg Config, args []string) int {
 	}
 
 	// 4. Salt `compile -V` / `compile -V=full` only when -V appeared as a real flag
-	//    token with no positional .go inputs.
-	if inv.VersionQuery {
+	//    token with no positional .go inputs or output archive.
+	if inv.VersionQuery && inv.OutputFile == "" {
 		return handleCompileVersionQuery(cfg, tool, toolArgs, fingerprint)
 	}
 
@@ -197,7 +207,7 @@ func Run(cfg Config, args []string) int {
 
 	// 6. Skip verified standard library compilation units.
 	goroot := cfg.goroot()
-	if IsStandardLibrary(inv, goroot) {
+	if IsStandardLibrary(inv, goroot, resolveAttestDir(), attestFingerprint()) {
 		return execTool(cfg, tool, toolArgs)
 	}
 

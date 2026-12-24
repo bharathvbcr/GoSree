@@ -81,6 +81,19 @@ func resolveCacheDir() string {
 	if dir := strings.TrimSpace(os.Getenv(GateCacheEnvVar)); dir != "" {
 		return dir
 	}
+	return defaultCacheDir()
+}
+
+// resolveAttestDir returns the directory for cgo attestations. A relative GOSREE_GATE_CACHE is not
+// used for them: the cgo step would resolve it inside GOROOT, where compile never looks.
+func resolveAttestDir() string {
+	if dir := resolveCacheDir(); filepath.IsAbs(dir) {
+		return dir
+	}
+	return defaultCacheDir()
+}
+
+func defaultCacheDir() string {
 	if gocache := strings.TrimSpace(os.Getenv("GOCACHE")); gocache != "" && gocache != "off" {
 		return filepath.Join(gocache, "gosree-vetx")
 	}
