@@ -137,7 +137,7 @@ func sharedBefore(a *ssa.Alloc, ins ssa.Instruction) bool {
 		if cellAccess(a, r) {
 			continue
 		}
-		if r == ins || reachableAfter(r)(ins) {
+		if r == ins || ssautil.ReachableAfter(r)(ins) {
 			return true
 		}
 	}

@@ -439,7 +439,7 @@ func scanBlankDiscardedAndUsedVars(pass *analysis.Pass, syntax ast.Node) (map[*t
 		}
 		if as.Tok == token.ASSIGN || as.Tok == token.DEFINE {
 			for _, lhs := range as.Lhs {
-				if id, ok := unparenExpr(lhs).(*ast.Ident); ok {
+				if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
 					lhsAssignIdents[id] = true
 				}
 			}
@@ -447,7 +447,7 @@ func scanBlankDiscardedAndUsedVars(pass *analysis.Pass, syntax ast.Node) (map[*t
 		if as.Tok == token.ASSIGN {
 			for i, lhs := range as.Lhs {
 				if isBlankIdent(lhs) && i < len(as.Rhs) {
-					if id, ok := unparenExpr(as.Rhs[i]).(*ast.Ident); ok {
+					if id, ok := ast.Unparen(as.Rhs[i]).(*ast.Ident); ok {
 						blankRHSIdents[id] = true
 						if v, ok := pass.TypesInfo.Uses[id].(*types.Var); ok {
 							discarded[v] = true
@@ -1480,16 +1480,19 @@ func (fl *funcLowerer) build(flags uint8) gusseterr.FuncIR {
 		for instrIdx, ins := range b.Instrs {
 			switch x := ins.(type) {
 			case *ssa.Phi:
+				// Go SSA guarantees len(x.Edges) == len(b.Preds) on non-entry blocks (b.Index > 0).
+				// Iterating b.Preds ensures every CFG predecessor is lowered in predecessor order.
 				dst := fl.slot(x)
-				inc := make([]gusseterr.PhiEdge, 0, len(x.Edges))
-				for ei, edgeVal := range x.Edges {
-					if ei < len(b.Preds) {
-						predIdx := uint32(b.Preds[ei].Index)
-						inc = append(inc, gusseterr.PhiEdge{
-							PredBB:  predIdx,
-							SrcSlot: fl.slot(edgeVal),
-						})
+				inc := make([]gusseterr.PhiEdge, 0, len(b.Preds))
+				for ei, pred := range b.Preds {
+					if ei >= len(x.Edges) {
+						break
 					}
+					edgeVal := x.Edges[ei]
+					inc = append(inc, gusseterr.PhiEdge{
+						PredBB:  uint32(pred.Index),
+						SrcSlot: fl.slot(edgeVal),
+					})
 					fl.propagateBlankedMeta(x, edgeVal)
 				}
 				phis = append(phis, gusseterr.PhiIR{DstSlot: dst, Incoming: inc})
@@ -2508,7 +2511,7 @@ func (fl *funcLowerer) blankedAssignWritesNonLocalOrUsed(callPos token.Pos) bool
 		if !ok || len(as.Rhs) != 1 || len(as.Lhs) < 2 {
 			return
 		}
-		call, ok := unparenExpr(as.Rhs[0]).(*ast.CallExpr)
+		call, ok := ast.Unparen(as.Rhs[0]).(*ast.CallExpr)
 		if !ok || call.Lparen != callPos {
 			return
 		}
@@ -2516,7 +2519,7 @@ func (fl *funcLowerer) blankedAssignWritesNonLocalOrUsed(callPos token.Pos) bool
 			if isBlankIdent(lhs) {
 				continue
 			}
-			id, isID := unparenExpr(lhs).(*ast.Ident)
+			id, isID := ast.Unparen(lhs).(*ast.Ident)
 			if !isID {
 				matched = true
 				return
@@ -2596,7 +2599,7 @@ func (fl *funcLowerer) errVarNameAt(pos token.Pos) string {
 		fl.errNames = make(map[token.Pos]string)
 		if fl.fn.Syntax() != nil {
 			note := func(stmt ast.Stmt, call ast.Expr) {
-				if c, ok := unparenExpr(call).(*ast.CallExpr); ok {
+				if c, ok := ast.Unparen(call).(*ast.CallExpr); ok {
 					if v := fl.extractLHSAssignedErrVar(stmt, c.Lparen); v != nil {
 						fl.errNames[c.Lparen] = v.Name()
 					}
@@ -2643,7 +2646,7 @@ func (fl *funcLowerer) extractLHSAssignedErrVar(stmt ast.Stmt, callPos token.Pos
 		if len(s.Rhs) != 1 || len(s.Lhs) == 0 {
 			return nil
 		}
-		call, ok := unparenExpr(s.Rhs[0]).(*ast.CallExpr)
+		call, ok := ast.Unparen(s.Rhs[0]).(*ast.CallExpr)
 		if !ok || call.Lparen != callPos {
 			return nil
 		}
@@ -2651,7 +2654,7 @@ func (fl *funcLowerer) extractLHSAssignedErrVar(stmt ast.Stmt, callPos token.Pos
 		if isBlankIdent(errLHS) {
 			return nil
 		}
-		if id, ok := unparenExpr(errLHS).(*ast.Ident); ok {
+		if id, ok := ast.Unparen(errLHS).(*ast.Ident); ok {
 			var v *types.Var
 			if dv, ok := fl.pkg.pass.TypesInfo.Defs[id].(*types.Var); ok {
 				v = dv
@@ -2672,7 +2675,7 @@ func (fl *funcLowerer) extractLHSAssignedErrVar(stmt ast.Stmt, callPos token.Pos
 			if !ok || len(vs.Values) != 1 || len(vs.Names) == 0 {
 				continue
 			}
-			call, ok := unparenExpr(vs.Values[0]).(*ast.CallExpr)
+			call, ok := ast.Unparen(vs.Values[0]).(*ast.CallExpr)
 			if !ok || call.Lparen != callPos {
 				continue
 			}
@@ -2700,11 +2703,11 @@ func (fl *funcLowerer) stmtListDiscardsWithBlank(rest []ast.Stmt, target *types.
 		// Check `_ = err` before any reassignment to `err`.
 		for i, lhs := range as.Lhs {
 			if isBlankIdent(lhs) && i < len(as.Rhs) {
-				if id, ok := unparenExpr(as.Rhs[i]).(*ast.Ident); ok && fl.pkg.pass.TypesInfo.Uses[id] == target {
+				if id, ok := ast.Unparen(as.Rhs[i]).(*ast.Ident); ok && fl.pkg.pass.TypesInfo.Uses[id] == target {
 					return true
 				}
 			}
-			if id, ok := unparenExpr(lhs).(*ast.Ident); ok {
+			if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
 				if fl.pkg.pass.TypesInfo.Uses[id] == target || fl.pkg.pass.TypesInfo.Defs[id] == target {
 					return false
 				}
@@ -2837,7 +2840,7 @@ func isExplicitBlankAssignAt(pass *analysis.Pass, syntax ast.Node, callPos token
 		if !ok || len(as.Rhs) != 1 || len(as.Lhs) != 1 || !isBlankIdent(as.Lhs[0]) {
 			return
 		}
-		if call, ok := unparenExpr(as.Rhs[0]).(*ast.CallExpr); ok {
+		if call, ok := ast.Unparen(as.Rhs[0]).(*ast.CallExpr); ok {
 			if call.Lparen == callPos || pass.Fset.Position(call.Lparen).Line == callLine {
 				found = true
 			}
