@@ -6,14 +6,23 @@
 package main
 
 import (
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 )
 
+const clients = 8
+
+// inHandler holds every request until all of them are in the handler, so no two of the writes below
+// are ordered and the race detector convicts every run, not only those where requests overlap.
+var inHandler sync.WaitGroup
+
 type Stats struct{ served int }
 
 func (s *Stats) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	inHandler.Done()
+	inHandler.Wait()
 	s.served++ // HIT(SAFE008): every request shares the receiver
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -24,18 +33,17 @@ func main() {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	url := srv.URL + "/api/x"
+	inHandler.Add(clients)
 	var wg sync.WaitGroup
-	for range 8 {
+	for range clients {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for range 10 {
-				resp, err := http.Get(url)
-				if err != nil {
-					return
-				}
-				_ = resp.Body.Close()
+			resp, err := http.Get(url)
+			if err != nil {
+				log.Fatal(err)
 			}
+			_ = resp.Body.Close()
 		}()
 	}
 	wg.Wait()
