@@ -12,8 +12,8 @@ import (
 // TestOverrideBudget turns the abandon criterion's cap on assumptions into a failing build.
 func TestOverrideBudget(t *testing.T) {
 	n := assumptions()
-	t.Logf("assumptions: %d of %d (types %d, functions %d, spawners %d)",
-		n, overrideBudget, len(kinds.Overrides()), len(kinds.FuncOverrides()), spawners.Count())
+	t.Logf("assumptions: %d of %d (types %d, functions %d, spawners %d, iterators %d)",
+		n, overrideBudget, len(kinds.Overrides()), len(kinds.FuncOverrides()), spawners.Count(), len(kinds.SyncIterators()))
 	if n > overrideBudget {
 		t.Fatalf("%d assumptions exceed the budget of %d", n, overrideBudget)
 	}

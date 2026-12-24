@@ -12,6 +12,7 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/kinds"
 	"github.com/bharathvbcr/gosree/internal/spawners"
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
@@ -94,6 +95,11 @@ type transfer struct {
 	// closure that captured the variable publishes it (transferHeld). The variable and its
 	// value are one region, so the checks read v's as for any transfer.
 	held bool
+	// guardedStore: v is a non-shareable value stored into //gosree:guarded_by memory
+	// (guardedSlot). checkTransfer checks post-store uses (SAFE003) that execute without
+	// holding guardedSlot's mutex, skipping exempt stores (guardExempt) and SAFE002/SAFE004.
+	guardedStore bool
+	guardedSlot  slot
 }
 
 type graph struct {
@@ -115,6 +121,12 @@ type graph struct {
 	// cutCalls are the calls whose callees could not all be found while they pass an argument one
 	// of them could publish (applyCallContract). checkTransfers reports them (TransferCut).
 	cutCalls []ssa.Instruction
+	// closureSkip records closure bindings that access only read-only Shareable fields (and have
+	// no conflicting post-capture parent write) and are therefore omitted from the closure region.
+	closureSkip map[*ssa.MakeClosure]map[int]bool
+	// closureProj records non-escaping field-path projections for closure bindings so checkUseAfter
+	// and computeJoins can operate at projected place granularity.
+	closureProj map[*ssa.MakeClosure]map[int]freeVarProjection
 	// releaseParams / releaseFree / releasesGlobal track mutex unlocks reachable from parameters,
 	// free variables, or package globals even when the mutex or struct type is shareable.
 	releaseParams  []bool
@@ -419,9 +431,57 @@ func (g *graph) released(ins ssa.Instruction, v ssa.Value, desc string) {
 // body runs where gosree cannot see it may write all of them.
 func (g *graph) writtenCaptures(ins ssa.Instruction, v ssa.Value, desc string) {
 	if mc, ok := spawners.UnwrapBoxed(v).(*ssa.MakeClosure); ok {
-		for _, b := range mc.Bindings {
+		for j, b := range mc.Bindings {
+			if g.closureBindingSkipped(mc, j) {
+				continue
+			}
 			g.written(ins, b, desc)
 		}
+	}
+}
+
+func (g *graph) closureBindingSkipped(mc *ssa.MakeClosure, idx int) bool {
+	return g.closureSkip != nil && g.closureSkip[mc][idx]
+}
+
+func (g *graph) closureBindingProj(mc *ssa.MakeClosure, idx int) (freeVarProjection, bool) {
+	if g.closureProj == nil {
+		return freeVarProjection{}, false
+	}
+	p, ok := g.closureProj[mc][idx]
+	return p, ok
+}
+
+func (g *graph) bindClosureCaptures(mc *ssa.MakeClosure, c *node) {
+	fn, _ := mc.Fn.(*ssa.Function)
+	for j, b := range mc.Bindings {
+		bn := g.val(b)
+		if bn == nil || c == nil {
+			continue
+		}
+		if fn != nil && j < len(fn.FreeVars) {
+			proj := extractFreeVarPlaces(g.st.cls, fn.FreeVars[j])
+			if g.canSkipShareableCapture(mc, b, proj) {
+				if g.closureSkip == nil {
+					g.closureSkip = map[*ssa.MakeClosure]map[int]bool{}
+				}
+				if g.closureSkip[mc] == nil {
+					g.closureSkip[mc] = map[int]bool{}
+				}
+				g.closureSkip[mc][j] = true
+				continue
+			}
+			if proj.isFieldProjected() {
+				if g.closureProj == nil {
+					g.closureProj = map[*ssa.MakeClosure]map[int]freeVarProjection{}
+				}
+				if g.closureProj[mc] == nil {
+					g.closureProj[mc] = map[int]freeVarProjection{}
+				}
+				g.closureProj[mc][j] = proj
+			}
+		}
+		g.union(g.pointee(c), bn)
 	}
 }
 
@@ -439,11 +499,7 @@ func (g *graph) instr(ins ssa.Instruction) {
 		g.val(ins.(ssa.Value))
 	case *ssa.MakeClosure:
 		c := g.val(ins)
-		for _, b := range ins.Bindings {
-			if bn := g.val(b); bn != nil && c != nil {
-				g.union(g.pointee(c), bn)
-			}
-		}
+		g.bindClosureCaptures(ins, c)
 		g.closureRetains(ins)
 	case *ssa.Phi:
 		for _, e := range ins.Edges {
@@ -526,6 +582,7 @@ func (g *graph) instr(ins ssa.Instruction) {
 		} else {
 			g.add(vn, ev(evEscape, ins, "stored through a shared pointer"))
 		}
+		g.guardedStoreTransfer(ins, ins.Addr, ins.Val)
 	case *ssa.MapUpdate:
 		mn := g.val(ins.Map)
 		for _, x := range []ssa.Value{ins.Key, ins.Value} {
@@ -537,6 +594,8 @@ func (g *graph) instr(ins ssa.Instruction) {
 				}
 			}
 		}
+		g.guardedStoreTransfer(ins, ins.Map, ins.Key)
+		g.guardedStoreTransfer(ins, ins.Map, ins.Value)
 	case *ssa.Send:
 		g.transferWithOp(ins, ins.X, ins.Pos(), 0, "sent on a channel")
 	case *ssa.Select:
@@ -572,6 +631,38 @@ func (g *graph) deriveOrForeign(v, x ssa.Value, desc string) {
 		return
 	}
 	g.add(vn, ev(evForeign, v.(ssa.Instruction), desc))
+}
+
+// guardedStoreTransfer records a guarded-publication transfer when val (a non-shareable,
+// non-constant value) is stored into a //gosree:guarded_by destination slot. Same-mutex moves
+// (src.muPath == dst.muPath) are skipped. Exemption checks (guardExempt) run in checkTransfers
+// once the function graph and guard summaries are available.
+func (g *graph) guardedStoreTransfer(ins ssa.Instruction, dstAddr, val ssa.Value) {
+	if val == nil {
+		return
+	}
+	if _, isConst := val.(*ssa.Const); isConst || g.st.cls.Shareable(val.Type()) {
+		return
+	}
+	if g.val(val) == nil {
+		return
+	}
+	dst, ok := g.st.slotOf(dstAddr)
+	if !ok {
+		return
+	}
+	if src, ok := g.st.slotOf(val); ok && src.known && dst.known && src.muPath == dst.muPath {
+		return
+	}
+	g.transfers = append(g.transfers, transfer{
+		instr:        ins,
+		v:            val,
+		pos:          posOf(ins, ins),
+		what:         fmt.Sprintf("stored into %s (guarded by %s)", dst.name(), dst.mu.Name()),
+		index:        -1,
+		guardedStore: true,
+		guardedSlot:  dst,
+	})
 }
 
 func (g *graph) transferWithCase(ins ssa.Instruction, cb *ssa.BasicBlock, v ssa.Value, opPos token.Pos, index int, what string) {
@@ -1241,6 +1332,9 @@ func (g *graph) closureRetains(mc *ssa.MakeClosure) {
 		}
 	}
 	for j, b := range mc.Bindings {
+		if g.closureBindingSkipped(mc, j) {
+			continue
+		}
 		if bn := g.val(b); bn != nil && leaks(j) {
 			g.add(bn, ev(evEscape, mc, "captured by a closure that may retain or share it"))
 		}
@@ -1284,7 +1378,7 @@ func (g *graph) closureUsedOnlyAtCallSites(mc *ssa.MakeClosure, v ssa.Value) boo
 			if sp, ok := g.st.spawnOf(g.fn, r); ok && sp.isCallbackValue(v) {
 				continue
 			}
-			if !g.isIsoArg(cc, v) {
+			if !g.isIsoArg(cc, v) && !g.isSyncCallArg(r, cc, v) {
 				return false
 			}
 		case *ssa.DebugRef:
@@ -1293,6 +1387,115 @@ func (g *graph) closureUsedOnlyAtCallSites(mc *ssa.MakeClosure, v ssa.Value) boo
 		}
 	}
 	return true
+}
+
+// isSyncCallArg reports whether every argument position where v is passed to ins is a SyncCall
+// parameter of the callee (static or all known dynamic targets).
+func (g *graph) isSyncCallArg(ins ssa.Instruction, cc *ssa.CallCommon, v ssa.Value) bool {
+	if cc.IsInvoke() || cc.Value == v {
+		return false
+	}
+	if _, isSpawn := g.st.spawnOf(g.fn, ins); isSpawn {
+		return false
+	}
+	found := false
+	for _, a := range cc.Args {
+		if a == v {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	if fn := cc.StaticCallee(); fn != nil {
+		sum := g.st.summary(fn)
+		for i, a := range cc.Args {
+			if a == v && !sum.syncCalls(i) {
+				return false
+			}
+		}
+		return true
+	}
+	targets, all := g.st.calledFunctions(g.fn, cc.Value)
+	if !all || len(targets) == 0 {
+		return false
+	}
+	for _, t := range targets {
+		sum := g.st.summary(t.fn)
+		for i, a := range cc.Args {
+			if a == v && !sum.syncCalls(i) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func unwrapClosureArg(v ssa.Value) *ssa.MakeClosure {
+	for {
+		switch x := v.(type) {
+		case *ssa.MakeClosure:
+			return x
+		case *ssa.ChangeType:
+			v = x.X
+		default:
+			return nil
+		}
+	}
+}
+
+// applySyncClosure applies a closure's own freeLeaks, writesFree, readsFree, reflectsStructFree,
+// releasesFree, releasesGlobal, and (for non-deferred calls) freePublish contracts at the
+// synchronous call site ins where it is passed to a SyncCall parameter, instead of charging
+// evEscape at MakeClosure or pessimistic dynamic-call writes.
+func (g *graph) applySyncClosure(ins ssa.Instruction, mc *ssa.MakeClosure) {
+	fn, _ := mc.Fn.(*ssa.Function)
+	var sum *summary
+	if fn != nil {
+		if !strings.HasPrefix(fn.Synthetic, "bound method wrapper") || methodBehind(fn) != nil {
+			sum = g.st.summary(fn)
+		}
+	}
+	if sum == nil {
+		sum = pessimistic
+	}
+	var publishes []pubArgSpec
+	if fn != nil && g.st.contracts != nil {
+		publishes = g.st.contracts.freePublish[canonicalBodyFn(fn)]
+	}
+	_, deferred := ins.(*ssa.Defer)
+	for j, b := range mc.Bindings {
+		published := false
+		for _, spec := range publishes {
+			if spec.argIdx == j && !deferred {
+				g.transferHeld(ins, b, spec.what, spec.freezesToImm)
+				published = true
+			}
+		}
+		if sum.freeLeaks(j) && !published {
+			e := ev(evEscape, ins, "captured by a closure that may retain or share it")
+			if slices.ContainsFunc(publishes, func(s pubArgSpec) bool { return s.argIdx == j }) {
+				e.byContract = g.publishedHeld(b)
+			}
+			g.add(g.val(b), e)
+		}
+		if sum.writesFree(j) {
+			g.written(ins, b, "captured by a closure that may write it")
+		}
+		if sum.readsFree(j) {
+			g.read(ins, b, "captured by a closure that may read it")
+		}
+		if sum.reflectsStructFree(j) {
+			g.reflectStruct(ins, b, "captured by a closure that may reflect on it")
+		}
+		if sum.releasesFree(j) {
+			g.released(ins, b, "captured by a closure that may unlock it")
+		}
+	}
+	if sum.releasesGlobal {
+		g.releasesGlobal = true
+	}
 }
 
 // isIsoArg reports whether v is passed to a //gosree:iso parameter of the callee (static,
@@ -1534,7 +1737,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 	}
 	fn := cc.StaticCallee()
 	if fn == nil {
-		if mc := rangeOverFuncClosure(g.fn, ins, cc); mc != nil {
+		if mc := rangeOverFuncClosure(cc); mc != nil && g.isSyncRangeOverFuncIter(cc.Value) {
 			yieldSum := g.st.summary(mc.Fn.(*ssa.Function))
 			for j, b := range mc.Bindings {
 				if yieldSum.freeLeaks(j) {
@@ -1638,6 +1841,12 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		an := g.val(a)
 		if an == nil || (skipSpawned != nil && skipSpawned(i)) {
 			continue
+		}
+		if sum.syncCalls(i) {
+			if mc := unwrapClosureArg(a); mc != nil {
+				g.applySyncClosure(ins, mc)
+				continue
+			}
 		}
 		switch {
 		case published[i]:
@@ -1826,6 +2035,12 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 			g.writtenCaptures(ins, a, "captured by a callback started by "+h.name+", which may write it")
 			continue
 		}
+		if !slices.ContainsFunc(sums, func(s *summary) bool { return !s.syncCalls(i) }) {
+			if mc := unwrapClosureArg(a); mc != nil {
+				g.applySyncClosure(ins, mc)
+				continue
+			}
+		}
 		if published[i] {
 			// The contract stands for the publish; what else a callee does with it is an escape.
 			if rc.alsoEscapes(i) {
@@ -1895,7 +2110,7 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 	}
 }
 
-func rangeOverFuncClosure(parent *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommon) *ssa.MakeClosure {
+func rangeOverFuncClosure(cc *ssa.CallCommon) *ssa.MakeClosure {
 	if len(cc.Args) != 1 {
 		return nil
 	}
@@ -1913,31 +2128,105 @@ func rangeOverFuncClosure(parent *ssa.Function, ins ssa.Instruction, cc *ssa.Cal
 	if yieldFn.Signature.Params().Len() > 2 {
 		return nil
 	}
-	if yieldFn.Synthetic == "range-over-func" || strings.Contains(yieldFn.Name(), "$range") {
+	if yieldFn.Synthetic == "range-over-func yield" {
 		return mc
 	}
 	if _, isRange := yieldFn.Syntax().(*ast.RangeStmt); isRange {
 		return mc
 	}
-	if parent != nil && parent.Syntax() != nil {
-		found := false
-		ast.Inspect(parent.Syntax(), func(n ast.Node) bool {
-			if found || n == nil {
+	return nil
+}
+
+// isSyncRangeOverFuncIter reports whether v is a range-over-func iterator verified to invoke its
+// yield callback synchronously without retaining or spawning it: either every resolved target
+// function/closure neither leaks nor spawns parameter 0, or v originates exclusively from verified
+// non-leaking standard library iterator constructors (kinds.IsSyncIterator).
+func (g *graph) isSyncRangeOverFuncIter(v ssa.Value) bool {
+	if targets, all := g.st.calledFunctions(g.fn, v); all && len(targets) > 0 {
+		for _, t := range targets {
+			s := g.st.summary(t.fn)
+			if s.leaks(0) || s.spawns(0) || s.isIso(0) {
 				return false
 			}
-			if rng, ok := n.(*ast.RangeStmt); ok {
-				if ins.Pos() >= rng.Pos() && ins.Pos() <= rng.End() {
-					found = true
+		}
+		return true
+	}
+	return isStdlibSyncIter(v)
+}
+
+func isStdlibSyncIter(v ssa.Value) bool {
+	seen := map[ssa.Value]bool{}
+	found := false
+	var walk func(ssa.Value) bool
+	walk = func(v ssa.Value) bool {
+		if v == nil {
+			return false
+		}
+		if seen[v] {
+			return true
+		}
+		seen[v] = true
+		switch x := v.(type) {
+		case *ssa.Call:
+			cc := x.Common()
+			if cc.IsInvoke() {
+				return false
+			}
+			callee := cc.StaticCallee()
+			if callee == nil {
+				return false
+			}
+			if kinds.IsSyncIterator(canonicalCalleeFullName(callee)) {
+				found = true
+				return true
+			}
+			return false
+		case *ssa.ChangeType:
+			return walk(x.X)
+		case *ssa.Phi:
+			if len(x.Edges) == 0 {
+				return false
+			}
+			for _, e := range x.Edges {
+				if !walk(e) {
 					return false
 				}
 			}
 			return true
-		})
-		if found {
-			return mc
+		case *ssa.UnOp:
+			alloc, ok := x.X.(*ssa.Alloc)
+			if !ok || x.Op != token.MUL || alloc.Referrers() == nil {
+				return false
+			}
+			uses := usesOfCell(alloc)
+			if uses.open || len(uses.stores) == 0 {
+				return false
+			}
+			for _, st := range uses.stores {
+				if !walk(st.Val) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
 		}
 	}
-	return nil
+	return walk(v) && found
+}
+
+func canonicalCalleeFullName(fn *ssa.Function) string {
+	if fn == nil {
+		return ""
+	}
+	if o := fn.Origin(); o != nil {
+		fn = o
+	}
+	obj, ok := fn.Object().(*types.Func)
+	if !ok || obj == nil {
+		return ""
+	}
+	return obj.Origin().FullName()
 }
 
 func extractOfResult(result ssa.Value, idx int) ssa.Value {
