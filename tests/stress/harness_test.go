@@ -22,7 +22,7 @@
 // promoted to HIT. Every run logs the ledger (hits, misses, false positives, crashes), so a green
 // run never reads as "no known holes".
 //
-// The analyzers run exactly as cmd/gosree runs them (annot, unsafeban, ownership, borrow), through
+// The analyzers run exactly as cmd/gosree runs them (via pipeline.Analyzers()), through
 // the same driver package multichecker uses.
 package stress_test
 
@@ -42,16 +42,12 @@ import (
 	"golang.org/x/tools/go/analysis/checker"
 	"golang.org/x/tools/go/packages"
 
-	"github.com/bharathvbcr/gosree/internal/annot"
-	"github.com/bharathvbcr/gosree/passes/borrow"
-	"github.com/bharathvbcr/gosree/passes/errcheck"
-	"github.com/bharathvbcr/gosree/passes/ownership"
-	"github.com/bharathvbcr/gosree/passes/unsafeban"
+	"github.com/bharathvbcr/gosree/internal/pipeline"
 )
 
-// cliAnalyzers is the analyzer set of cmd/gosree/main.go, in its order.
+// cliAnalyzers returns the canonical analyzer set of cmd/gosree/main.go, in its order.
 func cliAnalyzers() []*analysis.Analyzer {
-	return []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, borrow.Analyzer, errcheck.Analyzer}
+	return pipeline.Analyzers()
 }
 
 var (
@@ -194,6 +190,16 @@ func gopath(t *testing.T) string {
 	return testdata + string(os.PathListSeparator) + gen
 }
 
+const stressLoadMode = packages.NeedName |
+	packages.NeedFiles |
+	packages.NeedCompiledGoFiles |
+	packages.NeedImports |
+	packages.NeedDeps |
+	packages.NeedTypes |
+	packages.NeedSyntax |
+	packages.NeedTypesInfo |
+	packages.NeedTypesSizes
+
 // analyze loads the named fixture roots (each with its sub-packages) and runs the CLI's analyzers
 // over them in one driver invocation. It fails the test on anything that stops a fixture from
 // being checked: a load error, a type error, or a root that matched no package.
@@ -204,7 +210,7 @@ func analyze(t *testing.T, roots []string) []*fixture {
 		patterns = append(patterns, r+"/...")
 	}
 	cfg := &packages.Config{
-		Mode: packages.LoadAllSyntax,
+		Mode: stressLoadMode,
 		Dir:  filepath.Join("testdata", "src"),
 		Env: append(os.Environ(),
 			"GOPATH="+gopath(t), "GO111MODULE=off", "GOPROXY=off", "GOWORK=off", "GOFLAGS="),

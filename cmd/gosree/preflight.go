@@ -3,19 +3,32 @@ package main
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/bharathvbcr/gosree/internal/pipeline"
 )
 
-// Exit codes. multichecker and the standalone driver already use 0, 1 and 3; the others are listed
-// so the contract is in one place.
-const (
-	exitClean    = 0 // every package loaded, type-checked and analysed, and nothing was reported
-	exitFailed   = 1 // a package could not be loaded or type-checked, or an analyzer failed: no verdict
-	exitUsage    = 2 // a flag gosree does not accept, or one it refuses because it would change the verdict
-	exitFindings = 3 // every package was analysed and at least one finding was reported
-)
+// buildTag is what a //go:build expression accepts as a tag.
+var buildTag = regexp.MustCompile(`^[A-Za-z0-9_.]+$`)
+
+// parseTags splits a -tags value on commas, dropping empty entries, and rejects any token that is
+// not a valid Go build tag (including whitespace, quotes, or flag prefixes).
+func parseTags(s string) ([]string, error) {
+	var tags []string
+	for _, t := range strings.Split(s, ",") {
+		if t == "" {
+			continue
+		}
+		if !buildTag.MatchString(t) {
+			return nil, fmt.Errorf("-tags takes a comma-separated list of build tags: %q is not a valid build tag", t)
+		}
+		tags = append(tags, t)
+	}
+	return tags, nil
+}
 
 // valueFlags are the flags of the driver that take a value, so that "-tags x" is read as one flag.
 var valueFlags = map[string]bool{
@@ -72,12 +85,45 @@ func (f cmdFlag) truthy() bool {
 	return err != nil || b
 }
 
+// knownDriverFlags are the non-analyzer flags accepted by the driver.
+var knownDriverFlags = map[string]bool{
+	"V": true, "all": true, "c": true, "cpuprofile": true, "debug": true,
+	"diff": true, "fix": true, "flags": true, "json": true, "memprofile": true,
+	"source": true, "tags": true, "test": true, "trace": true, "v": true,
+	"help": true, "h": true,
+}
+
 // plan is what gosree does with its command line before the driver sees it.
 type plan struct {
-	args     []string // the arguments the driver gets (without argv[0])
-	goflags  string   // text appended to GOFLAGS, so go list honours -tags
-	json     bool     // -json: the driver exits 0 even with findings, so gosree re-derives the exit code
-	warnings []string // printed to stderr before the run
+	args        []string // the arguments the driver gets (without argv[0])
+	tags        []string // validated build tags passed explicitly to go list and packages.Load
+	flagEnd     int      // index in args of the first positional argument or "--"
+	meta        bool     // -V, truthy -help/-h, last truthy -flags, or leading "help" positional argument
+	unknownFlag bool     // a flag not in knownDriverFlags or analyzers
+	warnings    []string // printed to stderr before the run
+}
+
+// positional returns the non-flag arguments (starting at flagEnd), including any leading "--".
+func (p plan) positional() []string {
+	return p.args[p.flagEnd:]
+}
+
+// packageArgs returns the non-flag arguments representing packages, stripping any leading "--".
+func (p plan) packageArgs() []string {
+	rest := p.positional()
+	if len(rest) > 0 && rest[0] == "--" {
+		rest = rest[1:]
+	}
+	return rest
+}
+
+// hasHelpSubcommand reports whether positional starts with the "help" subcommand
+// (allowing a leading "--" separator, matching flag.FlagSet.Parse).
+func hasHelpSubcommand(positional []string) bool {
+	if len(positional) > 0 && positional[0] == "--" {
+		positional = positional[1:]
+	}
+	return len(positional) > 0 && positional[0] == "help"
 }
 
 // parseCommandLine reads the flags that decide what a run covers or what its exit status means.
@@ -106,16 +152,20 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 		given[name] = v
 	}
 	printFlags := false // the last value of -flags
+	var tagsErr error   // deferred until after printFlags so meta-commands like -flags -tags -flags=false still work
 	flags, end := scanFlags(args)
 	for _, f := range flags {
 		name := f.name
 		truthy := f.truthy
+		if !knownDriverFlags[name] && !known[name] {
+			p.unknownFlag = true
+		}
 		switch {
 		case name == "V":
-			return plan{args: args}, nil // the driver answers this without analysing anything
+			return plan{args: args, flagEnd: end, meta: true, unknownFlag: p.unknownFlag}, nil // the driver answers this without analysing anything
 		case name == "help" || name == "h":
 			if truthy() {
-				return plan{args: args}, nil
+				return plan{args: args, flagEnd: end, meta: true, unknownFlag: p.unknownFlag}, nil
 			}
 			// The driver does not define -help or -h: the flag package prints usage and exits 0 for
 			// any value, so -h=false would pass code it never analysed. Drop it and keep checking.
@@ -130,15 +180,18 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 				return plan{}, errors.New("-" + name + " is not supported: gosree offers no suggested fixes, and the driver exits 0 and prints no findings in this mode, so a gate would pass code that has findings")
 			}
 		case name == "tags":
-			if v := strings.TrimSpace(f.value); v != "" {
-				if strings.ContainsAny(v, " \t") {
-					return plan{}, errors.New("-tags takes a comma-separated list; a space-separated list is not supported")
-				}
-				p.goflags += " -tags=" + v
+			if !f.hasValue {
+				break // keep for flag parsing to report the missing argument
 			}
-			continue // consumed here: the driver would accept it and ignore it
-		case name == "json":
-			p.json = truthy()
+			tags, err := parseTags(f.value)
+			if err != nil {
+				if tagsErr == nil {
+					tagsErr = err
+				}
+			} else {
+				p.tags = tags
+			}
+			continue // consumed here: passed explicitly to go list and packages.Load
 		case name == "test":
 			testsOff = !truthy() // like every flag, the last -test decides
 			record("test", !testsOff)
@@ -151,10 +204,15 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 		}
 		kept = append(kept, args[f.start:f.end]...)
 	}
-	p.args = append(kept, args[end:]...)
 	if printFlags {
-		return plan{args: args}, nil // the driver prints its flags and exits without analysing
+		return plan{args: args, flagEnd: end, meta: true, unknownFlag: p.unknownFlag}, nil // the driver prints its flags and exits without analysing
 	}
+	if tagsErr != nil {
+		return plan{}, tagsErr
+	}
+	p.flagEnd = len(kept)
+	p.args = append(kept, args[end:]...)
+	p.meta = hasHelpSubcommand(args[end:])
 
 	for _, name := range changed {
 		p.warnings = append(p.warnings, fmt.Sprintf("-%s was given more than once with different values: the last, -%s=%t, decides", name, name, given[name]))
@@ -185,7 +243,7 @@ func parseCommandLine(args []string, analyzers []string) (plan, error) {
 			what = append(what, "-"+a+" ("+covers[a]+")")
 		}
 		p.warnings = append(p.warnings, "analysis passes are switched off by the command line: "+strings.Join(what, "; ")+
-			". Exit status "+strconv.Itoa(exitClean)+" then does not mean those rules were checked")
+			". Exit status "+strconv.Itoa(pipeline.ExitClean)+" then does not mean those rules were checked")
 	}
 	return p, nil
 }
@@ -199,9 +257,11 @@ func hasFalse(enabled map[string]bool, name string) bool {
 var covers = map[string]string{
 	"safeannot":     "directive parsing, SAFE007",
 	"safeunsafe":    "SAFE001, the unsafe ban",
-	"safeownership": "the ownership and sharing rules SAFE002 to SAFE009 and CAP003",
+	"safeownership": "the ownership and sharing rules SAFE002 to SAFE010 and CAP003",
 	"borrow":        "the borrow rules",
 	"safeerr":       "the error-discipline rules ERR001 to ERR005",
+	"safestale":     "stale escape hatches, SAFE007",
+	"syncproto":     "the sync primitive protocol rules SYNC001 to SYNC003",
 }
 
 // usage formats a refusal.

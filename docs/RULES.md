@@ -10,6 +10,8 @@ This document provides a comprehensive reference for all diagnostic codes emitte
 
 ## Diagnostic Code Summary
 
+`cmd/gosree` and `cmd/gosree-gate` register all seven analyzers from `internal/pipeline.Analyzers()` by default: `safeannot`, `safeunsafe`, `safeownership`, `borrow`, `safeerr`, `syncproto`, and `safestale`.
+
 | Code | Subsystem | Description |
 |---|---|---|
 | **[SAFE001](#safe001-unsafe-operations-ban)** | `passes/unsafeban` | Use of `unsafe`, assembly, cgo, or unsafe reflection |
@@ -18,9 +20,10 @@ This document provides a comprehensive reference for all diagnostic codes emitte
 | **[SAFE004](#safe004-moved-value-escapes-elsewhere)** | `passes/ownership` | Moved value also escapes into globals, returns, or callees |
 | **[SAFE005](#safe005-deep-immutability-violation)** | `passes/ownership` | Immutability invariant violated on `//gosree:imm` type |
 | **[SAFE006](#safe006-package-global-mutation)** | `passes/ownership` | Package variable mutated outside `init()` without mutex guard |
-| **[SAFE007](#safe007-malformed-directive)** | `internal/annot` | Malformed, mispositioned, unknown, or unresolvable directive (and, only when the `safestale` analyzer is run, a stale `//gosree:unsafe`) |
+| **[SAFE007](#safe007-malformed-directive)** | `internal/annot` + `internal/annot/stale` | Malformed, mispositioned, unknown, or unresolvable directive, or a stale `//gosree:unsafe` escape hatch (reported by `safestale`, which `cmd/gosree` and `cmd/gosree-gate` run by default) |
 | **[SAFE008](#safe008-self-racing-handler-writes)** | `passes/ownership` | HTTP handler writes shared receiver or captured memory |
 | **[SAFE009](#safe009-guarded-memory-access-violation)** | `passes/ownership` | Guarded memory accessed without holding required mutex |
+| **[SAFE010](#safe010-atomic-discipline-violation)** | `passes/ownership` | Plain read or write of memory that is also written through `sync/atomic` |
 | **[BORROW001](#borrow001-second-class-borrow-storage-violation)** | `passes/borrow` | Second-class borrow stored in struct field or package global |
 | **[BORROW002](#borrow002-conflicting-borrows)** | `passes/borrow` | Conflicting simultaneous mutable or aliased borrows (NLL) |
 | **[BORROW003](#borrow003-owner-mutation-during-active-borrow)** | `passes/borrow` | Owner mutated or moved while active borrow exists |
@@ -31,6 +34,9 @@ This document provides a comprehensive reference for all diagnostic codes emitte
 | **[ERR003](#err003-shadowed-overwritten-or-inverted-error)** | `passes/errcheck` + `rust/gosree-errsolve` | Error lost via inner `err :=` shadow, unread overwrite, or `if err != nil { return nil }` |
 | **[ERR004](#err004-typed-nil-concrete-error-interface-boxing)** | `passes/errcheck` + `rust/gosree-errsolve` | Concrete `*T` error pointer that may be `nil` boxed into an `error` interface |
 | **[ERR005](#err005-writable-resource-close-error-discarded)** | `passes/errcheck` + `rust/gosree-errsolve` | `Close()` / `defer f.Close()` on writable or written resource discards flush error |
+| **[SYNC001](#sync001-concurrent-channel-send-or-close-violation)** | `passes/syncproto` | Concurrent channel send-vs-close or double-close across goroutines or helper callees |
+| **[SYNC002](#sync002-non-copyable-sync-primitive-overwrite-or-copy)** | `passes/syncproto` | Overwrite or by-value copy of a shared non-copyable `sync` or `sync/atomic` primitive |
+| **[SYNC003](#sync003-waitgroup-add-racing-with-wait)** | `passes/syncproto` | `sync.WaitGroup.Add` called in a child goroutine concurrently with `Wait` without a synchronization barrier |
 
 Every finding makes the `gosree` driver exit with status 3 (`cmd/gosree/preflight.go`: 0 clean, 1 failed, 2 usage, 3 findings); diagnostics carry no separate severity levels.
 
@@ -56,7 +62,7 @@ package example
 import "unsafe"
 
 func Cast(p *int) *float64 {
-    // SAFE001: unsafe.Pointer bypasses Go's memory safety; wrap it in //gosree:unsafe <reason>
+    // SAFE001: unsafe.Pointer bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>
     return (*float64)(unsafe.Pointer(p))
 }
 ```
@@ -82,6 +88,8 @@ A value crossing to another goroutine (via `go f(x)`, channel send `ch <- x`, or
 - Aliases an incoming parameter of the caller.
 - Aliases a package-level global variable.
 - Aliases a return value that the callee may still reference.
+
+Known miss: a goroutine that only uses a channel, `sync` or `sync/atomic` pointer, `testing.TB`, `*log.Logger`, `*slog.Logger` or `*regexp.Regexp` field of memory the function does not own (`go func() { <-p.ch }()`) is not reported, so a caller reassigning that field while the goroutine reads it is missed (pinned in `TestSyncOrChanFieldOfAParameterIsAKnownMiss`).
 
 > [!NOTE]
 > **Diagnostic Category: `SAFE002-incomplete`**
@@ -286,7 +294,7 @@ Emitted when a `//gosree:` directive (see [DIRECTIVES.md](DIRECTIVES.md)) is syn
 - `unsafe` without a reason, or with a reason that has no letter or digit.
 - `iso`/`mub`/`rob` naming a name that is not a parameter, or two conflicting capabilities on one variable.
 - A borrow directive attached to something other than a function or assignment (for example a struct field).
-- Stale `//gosree:unsafe` (it mutes no finding): produced by the `safestale` analyzer (`internal/annot/stale`), which `cmd/gosree` does not register, so it is emitted only when that analyzer is run (its own test).
+- Stale `//gosree:unsafe` (it mutes no finding): produced by the `safestale` analyzer (`internal/annot/stale`), which requires the six preceding analyzers and is registered and run by default by `cmd/gosree` and `cmd/gosree-gate`.
 - Guarded-by referencing a nonexistent mutex, a non-mutex, or guarding an exported field or variable.
 - Guarded-by target variable is not in scope.
 - Directive attached to a node it does not support (`//gosree:iso` above a `var`: `must be in a function's doc comment`; `//gosree:imm` outside a type declaration; `//gosree:unsafe` with nothing to attach to: `is not attached to a statement or declaration`).
@@ -423,6 +431,49 @@ func (s *SafeMap) Get(key string) int {
     s.mu.RLock()
     defer s.mu.RUnlock()
     return s.data[key] // OK: s.mu held via RLock
+}
+```
+
+---
+
+## SAFE010: Atomic Discipline Violation
+
+### Semantics
+`checkAtomicDiscipline` (`passes/ownership/atomic.go`) finds every memory location (a package variable, a struct field, or a local cell) that a `sync/atomic` pointer call writes outside initialisation, then reports each plain read or plain write of that location:
+- Accesses that are all `sync/atomic` are synchronised with each other and are not reported (and pure-atomic counters stay clean under `SAFE006` and `SAFE008`).
+- A plain read or write of a location that also has a non-init `sync/atomic` write is a data race and is `SAFE010`; the conflicting atomic call is attached as a related position.
+- Initialisation (`init` functions and writes before the location escapes) is exempt.
+- A `//gosree:guarded_by` location that receives a `sync/atomic` write without its mutex held is reported as `SAFE009` (`... is written atomically via sync/atomic.<Op> here without holding it`), not `SAFE010`.
+- Hatch a reviewed access with `//gosree:unsafe(SAFE010) <reason>`.
+
+### Failing Example
+```go
+package example
+
+import "sync/atomic"
+
+var hits int64
+
+func hit() { atomic.AddInt64(&hits, 1) }
+
+func report() int64 {
+    // SAFE010: package variable hits is read plainly here while also written atomically via sync/atomic.AddInt64 (line 7); use sync/atomic for all accesses
+    return hits
+}
+```
+
+### Passing Remediation
+```go
+package example
+
+import "sync/atomic"
+
+var hits int64
+
+func hit() { atomic.AddInt64(&hits, 1) }
+
+func report() int64 {
+    return atomic.LoadInt64(&hits) // OK: every access goes through sync/atomic
 }
 ```
 
@@ -820,4 +871,108 @@ func WriteReport(path string, body []byte) (err error) {
 
 ## Suppressing ERR findings
 
-`safeerr` honors the same escape hatch as every other pass: a `//gosree:unsafe <reason>` covering the finding's position mutes it (`passes/errcheck/errcheck.go`, `ix.Suppressed` then `ix.Mute`), counted in `Summary.FindingsMuted`. Findings are deduplicated per line, rule and sub-kind. Fixture: `suppressedUnsafe` in `passes/errcheck/testdata/src/errbasic/basic.go`.
+`safeerr` honors the same escape hatch as every other pass: a `//gosree:unsafe(ERR00n) <reason>` naming the finding's rule and covering its position mutes it (`passes/errcheck/errcheck.go`, `ix.Suppressed` then `ix.Mute`), counted in `Summary.FindingsMuted`. Findings are deduplicated per line, rule and sub-kind. Fixture: `suppressedUnsafe` in `passes/errcheck/testdata/src/errbasic/basic.go`.
+
+---
+
+## SYNC001: Concurrent Channel Send or Close Violation
+
+### Semantics
+`SYNC001` (`passes/syncproto`) tracks channel send (`c <- v`, `SendOnly` `select` cases) and `close(c)` operations across goroutines and helper callees (using exported `FuncFact` summaries across package boundaries). It flags:
+- Concurrent `close(c)` and send on `c` across goroutines (possible panic: send on closed channel).
+- Concurrent `close(c)` from multiple goroutines, including loop-spawned goroutines sharing an outer channel (possible panic: close of closed channel).
+
+Concurrent `close(c)` with receive (`<-c`, `for range c`), `len(c)`, and `cap(c)` is permitted, as are operations provably ordered by goroutine spawn or a channel join handshake.
+
+### Failing Example
+```go
+func BadCloseSend() {
+    c := make(chan int, 1)
+    go func() {
+        close(c) // SYNC001: concurrent channel close and send across goroutines
+    }()
+    c <- 1
+}
+```
+
+### Passing Remediation
+```go
+func GoodCloseAfterSend() {
+    c := make(chan int, 1)
+    c <- 1
+    go func() {
+        close(c)
+    }()
+}
+```
+
+---
+
+## SYNC002: Non-Copyable Sync Primitive Overwrite or Copy
+
+### Semantics
+`SYNC002` (`passes/syncproto`) checks every non-copyable pointer-override `sync` and `sync/atomic` type from `internal/kinds/kinds.go` (`sync.Mutex`, `sync.RWMutex`, `sync.WaitGroup`, `sync.Once`, `sync.Cond`, `sync.Map`, `sync.Pool`, `sync/atomic.Bool`, `Int32`, `Int64`, `Uint32`, `Uint64`, `Uintptr`, `Pointer`, `Value`). It flags:
+- Overwriting (`*ssa.Store`) an instance that is shared across goroutines (directly or through a helper callee).
+- Copying an instance by value (`*ssa.UnOp` dereference, passing by value to `go f(mu)`, or sending by value over a channel).
+
+Initial setup in the parent goroutine strictly before spawning any goroutine that shares the primitive (such as `&sync.Pool{New: ...}` or `cond := sync.Cond{L: &mu}`) is permitted.
+
+### Failing Example
+```go
+func BadMutexOverwrite() {
+    var mu sync.Mutex
+    go func() {
+        mu = sync.Mutex{} // SYNC002: overwrite of shared non-copyable sync.Mutex
+    }()
+    mu.Lock()
+}
+```
+
+### Passing Remediation
+```go
+func GoodMutexSetup() {
+    var mu sync.Mutex
+    mu = sync.Mutex{} // Initial setup before goroutine spawn is allowed
+    go func() {
+        mu.Lock()
+        mu.Unlock()
+    }()
+}
+```
+
+---
+
+## SYNC003: WaitGroup Add Racing with Wait
+
+### Semantics
+`SYNC003` (`passes/syncproto`) tracks `(*sync.WaitGroup).Add` (non-negative or unknown delta), `Done`, and `Wait` across goroutines and helper callees. Calling `wg.Add` inside a child goroutine when another goroutine calls `wg.Wait()` can race if the counter is zero. `SYNC003` reports the racy `Add` with a related position pointing to `Wait`, while recognizing channel handshakes that order `Add` before `Wait` (such as signaling a `waiting` channel after `wg.Add(1)` and draining `<-waiting` before `wg.Wait()`).
+
+### Failing Example
+```go
+func BadWaitGroupAdd() {
+    var wg sync.WaitGroup
+    go func() {
+        wg.Add(1) // SYNC003: sync.WaitGroup.Add called in child goroutine concurrently with Wait
+        wg.Done()
+    }()
+    wg.Wait()
+}
+```
+
+### Passing Remediation
+```go
+func GoodWaitGroupAdd() {
+    var wg sync.WaitGroup
+    wg.Add(1)
+    go func() {
+        wg.Done()
+    }()
+    wg.Wait()
+}
+```
+
+---
+
+## Suppressing SYNC findings
+
+`syncproto` honors `//gosree:unsafe(SYNC001) <reason>` (or `SYNC002`, `SYNC003`) via `annot.Index.Mute`, which mutes only findings of a listed rule inside the code the hatch covers, and `internal/annot/stale` (`safestale`) requires `syncproto.Analyzer` so active suppressions are never reported as stale.

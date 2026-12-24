@@ -31,8 +31,15 @@ type packageBuilder struct {
 	astInfos     map[*ssa.Function]*funcASTInfo
 	// parentIndexes caches the per-parent facts the plans share; planWork counts the instructions,
 	// blocks and referrers visited while building them (a deterministic cost measure for tests).
-	parentIndexes map[*ssa.Function]*parentIndex
-	planWork      uint64
+	parentIndexes     map[*ssa.Function]*parentIndex
+	boxedErrSummaries map[*ssa.Function]boxedErrSummary
+	planWork          uint64
+}
+
+type boxedErrSummary struct {
+	hasBoxed     bool
+	mayNil       bool
+	concreteType types.Type
 }
 
 func newPackageBuilder(pass *analysis.Pass, funcs []*ssa.Function) *packageBuilder {
@@ -41,16 +48,17 @@ func newPackageBuilder(pass *analysis.Pass, funcs []*ssa.Function) *packageBuild
 		idxMap[fn] = uint32(i)
 	}
 	b := &packageBuilder{
-		pass:          pass,
-		funcs:         funcs,
-		funcIdxMap:    idxMap,
-		sites:         []siteMeta{{pos: token.NoPos}}, // site 0 reserved
-		blankedBySite: make(map[uint32]siteMeta),
-		closurePlans:  make(map[*ssa.Function]*closurePlan),
-		closureCalls:  make(map[*ssa.Function]*closureCall),
-		closureFxs:    make(map[*ssa.Function]*closureFx),
-		astInfos:      make(map[*ssa.Function]*funcASTInfo),
-		parentIndexes: make(map[*ssa.Function]*parentIndex),
+		pass:              pass,
+		funcs:             funcs,
+		funcIdxMap:        idxMap,
+		sites:             []siteMeta{{pos: token.NoPos}}, // site 0 reserved
+		blankedBySite:     make(map[uint32]siteMeta),
+		closurePlans:      make(map[*ssa.Function]*closurePlan),
+		closureCalls:      make(map[*ssa.Function]*closureCall),
+		closureFxs:        make(map[*ssa.Function]*closureFx),
+		astInfos:          make(map[*ssa.Function]*funcASTInfo),
+		parentIndexes:     make(map[*ssa.Function]*parentIndex),
+		boxedErrSummaries: make(map[*ssa.Function]boxedErrSummary),
 	}
 	return b
 }
@@ -76,11 +84,272 @@ func (b *packageBuilder) blankedCallSite(_ uint32, siteID uint32) (token.Pos, st
 }
 
 func (b *packageBuilder) lowerAll() []gusseterr.FuncIR {
+	b.computeBoxedErrSummaries()
 	out := make([]gusseterr.FuncIR, len(b.funcs))
 	for i, fn := range b.funcs {
 		out[i] = b.lowerFunc(uint32(i), fn)
 	}
 	return out
+}
+
+func sigReturnsNonErrInterface(sig *types.Signature) bool {
+	if sig == nil || sig.Results() == nil || sig.Results().Len() != 1 {
+		return false
+	}
+	t := sig.Results().At(0).Type()
+	return types.IsInterface(t) && !implementsError(t)
+}
+
+// computeBoxedErrSummaries computes an intra-package fixpoint summary for functions returning a
+// non-error interface (such as any), recording whether any reachable return can yield a boxed
+// concrete error pointer (*T implementing error) and whether that pointer may be nil.
+func (b *packageBuilder) computeBoxedErrSummaries() {
+	var cands []*ssa.Function
+	for _, fn := range b.funcs {
+		if len(fn.Blocks) > 0 && sigReturnsNonErrInterface(fn.Signature) {
+			cands = append(cands, fn)
+		}
+	}
+	if len(cands) == 0 {
+		return
+	}
+	for {
+		changed := false
+		for _, fn := range cands {
+			next := b.summarizeBoxedErrFunc(fn)
+			prev := b.boxedErrSummaries[fn]
+			if next.hasBoxed != prev.hasBoxed || next.mayNil != prev.mayNil || (prev.concreteType == nil && next.concreteType != nil) {
+				b.boxedErrSummaries[fn] = next
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+}
+
+func (b *packageBuilder) boxedErrCallSummary(cc *ssa.CallCommon) (boxedErrSummary, bool) {
+	if !sigReturnsNonErrInterface(cc.Signature()) {
+		return boxedErrSummary{}, false
+	}
+	callee := cc.StaticCallee()
+	if callee == nil {
+		return boxedErrSummary{}, false
+	}
+	if _, inPkg := b.funcIdxMap[callee]; inPkg {
+		sum := b.boxedErrSummaries[callee]
+		return sum, sum.hasBoxed
+	}
+	if obj := callee.Object(); obj != nil {
+		var fact FuncFact
+		if b.pass.ImportObjectFact(obj, &fact) && fact.MayReturnBoxedNilConcrete {
+			return boxedErrSummary{hasBoxed: true, mayNil: true, concreteType: errorType}, true
+		}
+	}
+	return boxedErrSummary{}, false
+}
+
+func (b *packageBuilder) summarizeBoxedErrFunc(fn *ssa.Function) boxedErrSummary {
+	localCells := make(map[*ssa.Alloc]bool)
+	for _, blk := range fn.Blocks {
+		for _, ins := range blk.Instrs {
+			if alloc, ok := ins.(*ssa.Alloc); ok && isLocalCellAlloc(alloc) {
+				localCells[alloc] = true
+			}
+		}
+	}
+
+	valInfo := make(map[ssa.Value]boxedErrSummary)
+	mergeVal := func(v ssa.Value, s boxedErrSummary) bool {
+		if !s.hasBoxed {
+			return false
+		}
+		cur := valInfo[v]
+		next := cur
+		next.hasBoxed = true
+		if s.mayNil {
+			next.mayNil = true
+		}
+		if next.concreteType == nil && s.concreteType != nil {
+			next.concreteType = s.concreteType
+		}
+		if next.hasBoxed != cur.hasBoxed || next.mayNil != cur.mayNil || next.concreteType != cur.concreteType {
+			valInfo[v] = next
+			return true
+		}
+		return false
+	}
+
+	for _, blk := range fn.Blocks {
+		if blk == fn.Recover {
+			continue
+		}
+		for _, ins := range blk.Instrs {
+			switch x := ins.(type) {
+			case *ssa.MakeInterface:
+				if isConcreteErrPtr(x.X.Type()) && !(types.IsInterface(x.Type()) && implementsError(x.Type())) {
+					mayNil := b.concretePtrMayNil(x.X, blk, localCells, make(map[ssa.Value]bool))
+					mergeVal(x, boxedErrSummary{hasBoxed: true, mayNil: mayNil, concreteType: x.X.Type()})
+				}
+			case *ssa.Call:
+				if sum, ok := b.boxedErrCallSummary(&x.Call); ok {
+					mergeVal(x, sum)
+				}
+			}
+		}
+	}
+	if len(valInfo) == 0 {
+		return boxedErrSummary{}
+	}
+
+	for {
+		changed := false
+		for _, blk := range fn.Blocks {
+			if blk == fn.Recover {
+				continue
+			}
+			for _, ins := range blk.Instrs {
+				switch x := ins.(type) {
+				case *ssa.Phi:
+					for _, edge := range x.Edges {
+						if s, ok := valInfo[edge]; ok && mergeVal(x, s) {
+							changed = true
+						}
+					}
+				case *ssa.ChangeInterface:
+					if s, ok := valInfo[x.X]; ok && mergeVal(x, s) {
+						changed = true
+					}
+				case *ssa.ChangeType:
+					if s, ok := valInfo[x.X]; ok && mergeVal(x, s) {
+						changed = true
+					}
+				case *ssa.Store:
+					if alloc, ok := x.Addr.(*ssa.Alloc); ok && localCells[alloc] {
+						if s, ok := valInfo[x.Val]; ok && mergeVal(alloc, s) {
+							changed = true
+						}
+					}
+				case *ssa.UnOp:
+					if x.Op == token.MUL {
+						if alloc, ok := x.X.(*ssa.Alloc); ok && localCells[alloc] {
+							if s, ok := valInfo[alloc]; ok && mergeVal(x, s) {
+								changed = true
+							}
+						}
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	var out boxedErrSummary
+	for _, blk := range fn.Blocks {
+		if blk == fn.Recover || len(blk.Instrs) == 0 {
+			continue
+		}
+		ret, ok := blk.Instrs[len(blk.Instrs)-1].(*ssa.Return)
+		if !ok || len(ret.Results) != 1 {
+			continue
+		}
+		if s, ok := valInfo[ret.Results[0]]; ok && s.hasBoxed {
+			out.hasBoxed = true
+			if s.mayNil {
+				out.mayNil = true
+			}
+			if out.concreteType == nil && s.concreteType != nil {
+				out.concreteType = s.concreteType
+			}
+		}
+	}
+	return out
+}
+
+func (b *packageBuilder) concretePtrMayNil(v ssa.Value, atBlock *ssa.BasicBlock, localCells map[*ssa.Alloc]bool, seen map[ssa.Value]bool) bool {
+	if v == nil || seen[v] {
+		return true
+	}
+	seen[v] = true
+	if blockDominatedByNonNilCheck(atBlock, v) {
+		return false
+	}
+	switch x := v.(type) {
+	case *ssa.Const:
+		return x.IsNil()
+	case *ssa.Alloc:
+		if localCells[x] {
+			return true
+		}
+		return false
+	case *ssa.Phi:
+		for i, edge := range x.Edges {
+			edgeBlk := atBlock
+			if x.Block() != nil && i < len(x.Block().Preds) {
+				edgeBlk = x.Block().Preds[i]
+			}
+			if b.concretePtrMayNil(edge, edgeBlk, localCells, seen) {
+				return true
+			}
+		}
+		return false
+	case *ssa.ChangeType:
+		return b.concretePtrMayNil(x.X, atBlock, localCells, seen)
+	case *ssa.Call:
+		if callee := x.Call.StaticCallee(); callee != nil {
+			if obj := callee.Object(); obj != nil {
+				var fact FuncFact
+				if b.pass.ImportObjectFact(obj, &fact) {
+					return fact.MayReturnNilConcrete
+				}
+				if strings.HasPrefix(callee.Name(), "New") {
+					return false
+				}
+				if obj.Pkg() != nil && isStdlibInfallibleConstructor(obj.Pkg().Path(), obj.Name()) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return true
+}
+
+func blockDominatedByNonNilCheck(blk *ssa.BasicBlock, target ssa.Value) bool {
+	for cur := blk; cur != nil; cur = cur.Idom() {
+		if len(cur.Preds) != 1 {
+			continue
+		}
+		pred := cur.Preds[0]
+		if len(pred.Instrs) == 0 || len(pred.Succs) != 2 {
+			continue
+		}
+		ifIns, ok := pred.Instrs[len(pred.Instrs)-1].(*ssa.If)
+		if !ok {
+			continue
+		}
+		bin, ok := ifIns.Cond.(*ssa.BinOp)
+		if !ok || (bin.Op != token.NEQ && bin.Op != token.EQL) {
+			continue
+		}
+		var subj ssa.Value
+		if c, ok := bin.Y.(*ssa.Const); ok && c.IsNil() {
+			subj = bin.X
+		} else if c, ok := bin.X.(*ssa.Const); ok && c.IsNil() {
+			subj = bin.Y
+		}
+		if subj != target {
+			continue
+		}
+		isTrueBranch := pred.Succs[0] == cur
+		if (bin.Op == token.NEQ && isTrueBranch) || (bin.Op == token.EQL && !isTrueBranch) {
+			return true
+		}
+	}
+	return false
 }
 
 type funcLowerer struct {
@@ -111,6 +380,7 @@ type funcLowerer struct {
 
 	lineIdx         *blockLineIndex
 	consumedBlanked map[token.Pos]bool
+	paths           *pathTracker
 }
 
 func (b *packageBuilder) lowerFunc(funcIdx uint32, fn *ssa.Function) gusseterr.FuncIR {
@@ -169,7 +439,7 @@ func scanBlankDiscardedAndUsedVars(pass *analysis.Pass, syntax ast.Node) (map[*t
 		}
 		if as.Tok == token.ASSIGN || as.Tok == token.DEFINE {
 			for _, lhs := range as.Lhs {
-				if id, ok := unparenExpr(lhs).(*ast.Ident); ok {
+				if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
 					lhsAssignIdents[id] = true
 				}
 			}
@@ -177,7 +447,7 @@ func scanBlankDiscardedAndUsedVars(pass *analysis.Pass, syntax ast.Node) (map[*t
 		if as.Tok == token.ASSIGN {
 			for i, lhs := range as.Lhs {
 				if isBlankIdent(lhs) && i < len(as.Rhs) {
-					if id, ok := unparenExpr(as.Rhs[i]).(*ast.Ident); ok {
+					if id, ok := ast.Unparen(as.Rhs[i]).(*ast.Ident); ok {
 						blankRHSIdents[id] = true
 						if v, ok := pass.TypesInfo.Uses[id].(*types.Var); ok {
 							discarded[v] = true
@@ -275,6 +545,11 @@ func (fl *funcLowerer) rootSlot(v ssa.Value) uint32 {
 // be reassigned by other code between loads, so nilness refinements must not flow across loads and
 // stay on rootSlot.
 func (fl *funcLowerer) resourceSlot(v ssa.Value) uint32 {
+	if fl.paths != nil {
+		if s, ok := fl.paths.slotForValue(v); ok {
+			return s
+		}
+	}
 	if load, ok := v.(*ssa.UnOp); ok && load.Op == token.MUL {
 		if fv, ok := load.X.(*ssa.FreeVar); ok {
 			return fl.slot(fv)
@@ -458,9 +733,18 @@ func (fl *funcLowerer) seedBoxedConcreteErr() {
 			continue
 		}
 		for _, ins := range b.Instrs {
-			if mi, ok := ins.(*ssa.MakeInterface); ok {
-				if isConcreteErrPtr(mi.X.Type()) && !(types.IsInterface(mi.Type()) && implementsError(mi.Type())) {
-					fl.boxedConcreteErr[mi] = mi.X.Type()
+			switch x := ins.(type) {
+			case *ssa.MakeInterface:
+				if isConcreteErrPtr(x.X.Type()) && !(types.IsInterface(x.Type()) && implementsError(x.Type())) {
+					fl.boxedConcreteErr[x] = x.X.Type()
+				}
+			case *ssa.Call:
+				if sum, ok := fl.pkg.boxedErrCallSummary(&x.Call); ok {
+					ct := sum.concreteType
+					if ct == nil {
+						ct = errorType
+					}
+					fl.boxedConcreteErr[x] = ct
 				}
 			}
 		}
@@ -1144,6 +1428,7 @@ func (fl *funcLowerer) build(flags uint8) gusseterr.FuncIR {
 	fl.seedIOReadErrVals()
 	fl.seedClosurePairs()
 	fl.seedCompanionVals()
+	fl.initPathTracker()
 
 	nBlocks := len(fl.fn.Blocks)
 	blocks := make([]gusseterr.BlockIR, nBlocks)
@@ -1179,20 +1464,35 @@ func (fl *funcLowerer) build(flags uint8) gusseterr.FuncIR {
 			})
 		}
 
+		if fl.paths != nil {
+			for _, ev := range fl.paths.phiResets[bbIdx] {
+				ops = append(ops, gusseterr.OpIR{
+					Kind:    gusseterr.OpAssignSlot,
+					SiteID:  0,
+					SlotA:   ev.ver.slot,
+					SlotB:   gusseterr.NoneU32,
+					NilHint: gusseterr.AssignNilMayNil,
+				})
+			}
+		}
+
 		terminatedEarly := false
-		for _, ins := range b.Instrs {
+		for instrIdx, ins := range b.Instrs {
 			switch x := ins.(type) {
 			case *ssa.Phi:
+				// Go SSA guarantees len(x.Edges) == len(b.Preds) on non-entry blocks (b.Index > 0).
+				// Iterating b.Preds ensures every CFG predecessor is lowered in predecessor order.
 				dst := fl.slot(x)
-				inc := make([]gusseterr.PhiEdge, 0, len(x.Edges))
-				for ei, edgeVal := range x.Edges {
-					if ei < len(b.Preds) {
-						predIdx := uint32(b.Preds[ei].Index)
-						inc = append(inc, gusseterr.PhiEdge{
-							PredBB:  predIdx,
-							SrcSlot: fl.slot(edgeVal),
-						})
+				inc := make([]gusseterr.PhiEdge, 0, len(b.Preds))
+				for ei, pred := range b.Preds {
+					if ei >= len(x.Edges) {
+						break
 					}
+					edgeVal := x.Edges[ei]
+					inc = append(inc, gusseterr.PhiEdge{
+						PredBB:  uint32(pred.Index),
+						SrcSlot: fl.slot(edgeVal),
+					})
 					fl.propagateBlankedMeta(x, edgeVal)
 				}
 				phis = append(phis, gusseterr.PhiIR{DstSlot: dst, Incoming: inc})
@@ -1200,13 +1500,14 @@ func (fl *funcLowerer) build(flags uint8) gusseterr.FuncIR {
 			case *ssa.Call:
 				fl.lowerCall(x, &ops, consumedUnhandled, consumedCloses)
 				fl.bindClosurePair(x, &ops)
-				fl.replayClosureEffects(x, &ops)
+				fl.replayClosureEffects(x, b, instrIdx, deferRuns[bbIdx], &ops)
 				if noReturnKindOf(&x.Call) != callReturns {
 					terminatedEarly = true
 				}
 
 			case *ssa.Defer:
 				fl.lowerDefer(x, &ops, consumedUnhandled, consumedCloses, deferRuns[bbIdx])
+				fl.replayDeferredClosureEffects(x, b, instrIdx, deferRuns[bbIdx], &ops)
 
 			case *ssa.Go:
 				fl.lowerGo(x, &ops, consumedUnhandled)
@@ -1249,6 +1550,21 @@ func (fl *funcLowerer) build(flags uint8) gusseterr.FuncIR {
 					}
 					fl.emitUseCompanion(&ops, x.Pos(), x.Addr)
 				}
+				if fl.paths != nil {
+					for _, ev := range fl.paths.storeEvents[x] {
+						src := gusseterr.NoneU32
+						if ev.storeVal != nil && slotFlagsForType(ev.storeVal.Type())&gusseterr.SlotIsError == 0 {
+							src = fl.resourceSlot(ev.storeVal)
+						}
+						ops = append(ops, gusseterr.OpIR{
+							Kind:    gusseterr.OpAssignSlot,
+							SiteID:  0,
+							SlotA:   ev.ver.slot,
+							SlotB:   src,
+							NilHint: gusseterr.AssignNilMayNil,
+						})
+					}
+				}
 
 			case *ssa.MapUpdate:
 				fl.emitUseCompanion(&ops, x.Pos(), x.Map)
@@ -1270,6 +1586,13 @@ func (fl *funcLowerer) build(flags uint8) gusseterr.FuncIR {
 							SlotB:   fl.slot(alloc),
 							NilHint: gusseterr.AssignNilCopy,
 						})
+						if isErrorInterface(x.Type()) {
+							ops = append(ops, gusseterr.OpIR{
+								Kind:   gusseterr.OpObserveErr,
+								SiteID: 0,
+								SlotA:  fl.slot(x),
+							})
+						}
 						fl.propagateBlankedMeta(x, alloc)
 					} else {
 						fl.emitUseCompanion(&ops, x.Pos(), x.X)
@@ -1368,6 +1691,13 @@ func (fl *funcLowerer) build(flags uint8) gusseterr.FuncIR {
 					SlotB:   fl.slot(x.X),
 					NilHint: gusseterr.AssignNilCopy,
 				})
+				if isErrorInterface(x.Type()) || isErrorInterface(x.X.Type()) {
+					ops = append(ops, gusseterr.OpIR{
+						Kind:   gusseterr.OpObserveErr,
+						SiteID: 0,
+						SlotA:  fl.slot(x),
+					})
+				}
 				fl.propagateBlankedMeta(x, x.X)
 			case *ssa.Convert:
 				if isBasicValueUse(x.X.Type()) {
@@ -1380,6 +1710,13 @@ func (fl *funcLowerer) build(flags uint8) gusseterr.FuncIR {
 					SlotB:   fl.slot(x.X),
 					NilHint: gusseterr.AssignNilCopy,
 				})
+				if isErrorInterface(x.Type()) || isErrorInterface(x.X.Type()) {
+					ops = append(ops, gusseterr.OpIR{
+						Kind:   gusseterr.OpObserveErr,
+						SiteID: 0,
+						SlotA:  fl.slot(x),
+					})
+				}
 				fl.propagateBlankedMeta(x, x.X)
 			case *ssa.ChangeInterface:
 				if isErrorInterface(x.X.Type()) || len(fl.valErrVars[x.X]) > 0 {
@@ -1392,6 +1729,13 @@ func (fl *funcLowerer) build(flags uint8) gusseterr.FuncIR {
 					SlotB:   fl.slot(x.X),
 					NilHint: gusseterr.AssignNilCopy,
 				})
+				if isErrorInterface(x.Type()) || isErrorInterface(x.X.Type()) {
+					ops = append(ops, gusseterr.OpIR{
+						Kind:   gusseterr.OpObserveErr,
+						SiteID: 0,
+						SlotA:  fl.slot(x),
+					})
+				}
 				fl.propagateBlankedMeta(x, x.X)
 			case *ssa.MakeInterface:
 				if types.IsInterface(x.Type()) && implementsError(x.Type()) && isConcreteErrPtr(x.X.Type()) {
@@ -1415,6 +1759,13 @@ func (fl *funcLowerer) build(flags uint8) gusseterr.FuncIR {
 					SlotB:   fl.slot(x.X),
 					NilHint: gusseterr.AssignNilCopy,
 				})
+				if isErrorInterface(x.Type()) || isErrorInterface(x.X.Type()) {
+					ops = append(ops, gusseterr.OpIR{
+						Kind:   gusseterr.OpObserveErr,
+						SiteID: 0,
+						SlotA:  fl.slot(x),
+					})
+				}
 				fl.propagateBlankedMeta(x, x.X)
 			case *ssa.BinOp:
 				if !isGuardComparison(x) {
@@ -1428,6 +1779,17 @@ func (fl *funcLowerer) build(flags uint8) gusseterr.FuncIR {
 					if isErrorInterface(x.Y.Type()) || len(fl.valErrVars[x.Y]) > 0 {
 						fl.emitObserveErr(&ops, x.Y)
 					}
+				}
+			}
+			if fl.paths != nil {
+				for _, ev := range fl.paths.instrResets[ins] {
+					ops = append(ops, gusseterr.OpIR{
+						Kind:    gusseterr.OpAssignSlot,
+						SiteID:  0,
+						SlotA:   ev.ver.slot,
+						SlotB:   gusseterr.NoneU32,
+						NilHint: gusseterr.AssignNilMayNil,
+					})
 				}
 			}
 			if terminatedEarly {
@@ -1446,6 +1808,15 @@ func (fl *funcLowerer) build(flags uint8) gusseterr.FuncIR {
 			Phis: phis,
 			Ops:  ops,
 			Term: term,
+		}
+	}
+
+	// Append demand-driven path-version phis after all blocks are lowered.
+	if fl.paths != nil {
+		for bi, pPhis := range fl.paths.blockPhis {
+			if bi >= 0 && bi < len(blocks) {
+				blocks[bi].Phis = append(blocks[bi].Phis, pPhis...)
+			}
 		}
 	}
 
@@ -1486,6 +1857,14 @@ func (fl *funcLowerer) lowerCall(
 			SiteID: 0,
 			SlotA:  fl.resourceSlot(recv),
 		})
+	} else if mc, ok := cc.Value.(*ssa.MakeClosure); ok && !cc.IsInvoke() {
+		if recv, isBW := boundWriteReceiver(mc); isBW {
+			*ops = append(*ops, gusseterr.OpIR{
+				Kind:   gusseterr.OpMarkWritable,
+				SiteID: 0,
+				SlotA:  fl.resourceSlot(recv),
+			})
+		}
 	}
 
 	// 1. Check Close() error statement discard (ERR005).
@@ -1570,6 +1949,19 @@ func (fl *funcLowerer) lowerCall(
 	}
 
 	if !sigReturnsErrorLast(sig) {
+		if sum, ok := fl.pkg.boxedErrCallSummary(cc); ok {
+			nh := gusseterr.AssignNilNonNil
+			if sum.mayNil {
+				nh = gusseterr.AssignNilMayNil
+			}
+			*ops = append(*ops, gusseterr.OpIR{
+				Kind:    gusseterr.OpAssignSlot,
+				SiteID:  0,
+				SlotA:   fl.slot(ins),
+				SlotB:   gusseterr.NoneU32,
+				NilHint: nh,
+			})
+		}
 		// Still check if single non-error return is a writable resource wrapper (e.g. bufio.NewWriter).
 		if isWritableResourceProducer(cc) {
 			s := fl.slot(ins)
@@ -1887,6 +2279,8 @@ func (fl *funcLowerer) lowerTerminator(b *ssa.BasicBlock, ops *[]gusseterr.OpIR)
 			}
 		}
 
+		fl.replayReturnedClosureEffects(t, b, len(b.Instrs)-1, ops)
+
 		sid := fl.pkg.addSite(t.Pos(), "return", "")
 		return gusseterr.Terminator{
 			Kind:     gusseterr.TermReturn,
@@ -2117,7 +2511,7 @@ func (fl *funcLowerer) blankedAssignWritesNonLocalOrUsed(callPos token.Pos) bool
 		if !ok || len(as.Rhs) != 1 || len(as.Lhs) < 2 {
 			return
 		}
-		call, ok := unparenExpr(as.Rhs[0]).(*ast.CallExpr)
+		call, ok := ast.Unparen(as.Rhs[0]).(*ast.CallExpr)
 		if !ok || call.Lparen != callPos {
 			return
 		}
@@ -2125,7 +2519,7 @@ func (fl *funcLowerer) blankedAssignWritesNonLocalOrUsed(callPos token.Pos) bool
 			if isBlankIdent(lhs) {
 				continue
 			}
-			id, isID := unparenExpr(lhs).(*ast.Ident)
+			id, isID := ast.Unparen(lhs).(*ast.Ident)
 			if !isID {
 				matched = true
 				return
@@ -2205,7 +2599,7 @@ func (fl *funcLowerer) errVarNameAt(pos token.Pos) string {
 		fl.errNames = make(map[token.Pos]string)
 		if fl.fn.Syntax() != nil {
 			note := func(stmt ast.Stmt, call ast.Expr) {
-				if c, ok := unparenExpr(call).(*ast.CallExpr); ok {
+				if c, ok := ast.Unparen(call).(*ast.CallExpr); ok {
 					if v := fl.extractLHSAssignedErrVar(stmt, c.Lparen); v != nil {
 						fl.errNames[c.Lparen] = v.Name()
 					}
@@ -2252,7 +2646,7 @@ func (fl *funcLowerer) extractLHSAssignedErrVar(stmt ast.Stmt, callPos token.Pos
 		if len(s.Rhs) != 1 || len(s.Lhs) == 0 {
 			return nil
 		}
-		call, ok := unparenExpr(s.Rhs[0]).(*ast.CallExpr)
+		call, ok := ast.Unparen(s.Rhs[0]).(*ast.CallExpr)
 		if !ok || call.Lparen != callPos {
 			return nil
 		}
@@ -2260,7 +2654,7 @@ func (fl *funcLowerer) extractLHSAssignedErrVar(stmt ast.Stmt, callPos token.Pos
 		if isBlankIdent(errLHS) {
 			return nil
 		}
-		if id, ok := unparenExpr(errLHS).(*ast.Ident); ok {
+		if id, ok := ast.Unparen(errLHS).(*ast.Ident); ok {
 			var v *types.Var
 			if dv, ok := fl.pkg.pass.TypesInfo.Defs[id].(*types.Var); ok {
 				v = dv
@@ -2281,7 +2675,7 @@ func (fl *funcLowerer) extractLHSAssignedErrVar(stmt ast.Stmt, callPos token.Pos
 			if !ok || len(vs.Values) != 1 || len(vs.Names) == 0 {
 				continue
 			}
-			call, ok := unparenExpr(vs.Values[0]).(*ast.CallExpr)
+			call, ok := ast.Unparen(vs.Values[0]).(*ast.CallExpr)
 			if !ok || call.Lparen != callPos {
 				continue
 			}
@@ -2309,11 +2703,11 @@ func (fl *funcLowerer) stmtListDiscardsWithBlank(rest []ast.Stmt, target *types.
 		// Check `_ = err` before any reassignment to `err`.
 		for i, lhs := range as.Lhs {
 			if isBlankIdent(lhs) && i < len(as.Rhs) {
-				if id, ok := unparenExpr(as.Rhs[i]).(*ast.Ident); ok && fl.pkg.pass.TypesInfo.Uses[id] == target {
+				if id, ok := ast.Unparen(as.Rhs[i]).(*ast.Ident); ok && fl.pkg.pass.TypesInfo.Uses[id] == target {
 					return true
 				}
 			}
-			if id, ok := unparenExpr(lhs).(*ast.Ident); ok {
+			if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
 				if fl.pkg.pass.TypesInfo.Uses[id] == target || fl.pkg.pass.TypesInfo.Defs[id] == target {
 					return false
 				}
@@ -2446,7 +2840,7 @@ func isExplicitBlankAssignAt(pass *analysis.Pass, syntax ast.Node, callPos token
 		if !ok || len(as.Rhs) != 1 || len(as.Lhs) != 1 || !isBlankIdent(as.Lhs[0]) {
 			return
 		}
-		if call, ok := unparenExpr(as.Rhs[0]).(*ast.CallExpr); ok {
+		if call, ok := ast.Unparen(as.Rhs[0]).(*ast.CallExpr); ok {
 			if call.Lparen == callPos || pass.Fset.Position(call.Lparen).Line == callLine {
 				found = true
 			}

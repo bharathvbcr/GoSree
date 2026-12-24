@@ -90,7 +90,7 @@ func oneLeaks(cond bool) {
 	}
 	m := &Msg{val: 2}
 	tr.Send(m)
-	go func() { _ = m.val }() // want "SAFE004:.*one of 2 concrete methods for Send"
+	go func() { m.val = 99 }() // want "SAFE004:.*one of 2 concrete methods for Send"
 }
 `)
 }
@@ -132,7 +132,7 @@ type ExportedLogger interface {
 func UseOpenWorld(l ExportedLogger) { // want UseOpenWorld:"ownership summary"
 	m := &Msg{val: 9}
 	l.Info(m)
-	go func() { _ = m.val }() // want "SAFE004:.*open-world interface dispatch"
+	go func() { m.val = 99 }() // want "SAFE004:.*open-world interface dispatch"
 }
 `)
 }
@@ -152,7 +152,7 @@ func useReflectMakeFunc() {
 	f := v.Interface().(func(*Msg))
 	m := &Msg{val: 1}
 	f(m)
-	go func() { _ = m.val }() // want "SAFE004:.*reflection-created type or dynamic dispatch"
+	go func() { m.val = 99 }() // want "SAFE004:.*reflection-created type or dynamic dispatch"
 }
 `)
 }
@@ -178,7 +178,7 @@ func usePlugin(p *plugin.Plugin) {
 	r := sym.(Runner)
 	m := &Msg{val: 3}
 	r.Run(m)
-	go func() { _ = m.val }() // want "SAFE004:.*plugin boundary"
+	go func() { m.val = 99 }() // want "SAFE004:.*plugin boundary"
 }
 `)
 }
@@ -209,7 +209,7 @@ func overflow() {
 	var l Logger = &nopLogger{}
 	m := &Msg{val: 42}
 	l.Info(m)
-	go func() { _ = m.val }() // want "SAFE004:.*devirtualization budget exceeded"
+	go func() { m.val = 99 }() // want "SAFE004:.*devirtualization budget exceeded"
 }
 `)
 }

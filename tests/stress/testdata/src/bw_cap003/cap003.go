@@ -27,7 +27,7 @@ func captureDirect(b *int) {
 //gosree:mub b
 func captureViaTuple(b *int) {
 	t := Tuple{p: b}
-	go func() { *t.p = 1 }() // HIT(SAFE002) MISS(CAP003): t.p is b; the goroutine writes through it while the caller may still use b
+	go func() { *t.p = 1 }() // HIT(CAP003): t.p is b; the goroutine writes through it while the caller may still use b
 }
 
 // 3. the tuple passed as a go-statement argument.
@@ -44,7 +44,7 @@ func tupleAsGoArg(b *int) {
 func methodValueOfTuple(b *int) {
 	t := Tuple{p: b}
 	f := t.bump
-	go f() // HIT(SAFE002) MISS(CAP003): f's receiver is t, which holds b
+	go f() // HIT(CAP003): f's receiver is t, which holds b
 }
 
 // 5. a closure capturing a closure that captures the borrow.
@@ -62,7 +62,7 @@ func spawn(p *int) { go func() { *p = 1 }() } // HIT(SAFE002)
 
 //gosree:mub b
 func viaSpawningHelper(b *int) {
-	spawn(b) // MISS(CAP003): spawn starts a goroutine that writes through b while this frame may still use it
+	spawn(b) // HIT(CAP003) HIT(BORROW001): spawn starts a goroutine that writes through b while this frame may still use it
 }
 
 // 6b. control: the same spawner with its parameter marked iso, which makes the callee clean. The
@@ -73,7 +73,7 @@ func spawnIso(p *int) { go func() { *p = 1 }() }
 
 //gosree:mub b
 func viaIsoSpawner(b *int) {
-	spawnIso(b) // HIT(SAFE002)
+	spawnIso(b) // HIT(SAFE002) HIT(BORROW001)
 	*b = 2      // HIT(SAFE003)
 }
 
@@ -82,7 +82,7 @@ func viaIsoSpawner(b *int) {
 //gosree:mub b
 func viaWaitGroupGo(b *int) {
 	var wg sync.WaitGroup
-	wg.Go(func() { *b = 1 }) // HIT(CAP003)
+	wg.Go(func() { *b = 1 }) // HIT(CAP003) HIT(BORROW001)
 	wg.Wait()
 }
 
@@ -90,7 +90,7 @@ func viaWaitGroupGo(b *int) {
 //
 //gosree:mub b
 func viaAfterFunc(b *int) {
-	time.AfterFunc(time.Millisecond, func() { *b = 1 }) // HIT(CAP003)
+	time.AfterFunc(time.Millisecond, func() { *b = 1 }) // HIT(CAP003) HIT(BORROW001)
 }
 
 // 9. a generic helper that starts the goroutine.
@@ -98,7 +98,7 @@ func goWith[T any](v T, f func(T)) { go f(v) } // HIT(SAFE002)
 
 //gosree:mub b
 func viaGeneric(b *int) {
-	goWith(b, func(p *int) { *p = 1 }) // MISS(CAP003): goWith starts f(b) on a new goroutine
+	goWith(b, func(p *int) { *p = 1 }) // HIT(CAP003) HIT(BORROW001): goWith starts f(b) on a new goroutine
 }
 
 // 10. a local borrow (not a parameter) inside a struct sent on a channel.

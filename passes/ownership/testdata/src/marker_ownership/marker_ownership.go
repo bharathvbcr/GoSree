@@ -134,13 +134,14 @@ func TestMoveRebindAndInlineSend(ch chan *Node) int { // want TestMoveRebindAndI
 // ============================================================================
 
 // 13 (Item 12): Trailing directive on closing line of a multi-line statement attaches to that statement
+// and does not propagate to a use-after-move on the next line.
 func TestTrailingUnsafeOnMultilineGo() { // want TestTrailingUnsafeOnMultilineGo:"ownership summary"
 	x := 0
 	_ = x
 	go func() {
 		x = 1
-	}() //gosree:unsafe intentional suppression on closing line of multiline go
-	x = 2
+	}() //gosree:unsafe(SAFE003) intentional suppression on closing line of multiline go
+	x = 2 // want `SAFE003: variable x is used after it was captured by a goroutine`
 
 	y := 0
 	_ = y
@@ -239,7 +240,7 @@ func TestTupleResultDisjointLink(ch chan *Node, shared *Node) { // want TestTupl
 	ch <- r0 // want `SAFE002: .* is sent on a channel but is not owned here: it may alias parameter shared`
 }
 
-// 19 (Item 13): Range-over-func iterator obtained as a func value keeps ownership
+// 19 (Item 13): Unknown dynamic range-over-func iterator fails closed because it may retain or spawn yield
 func TestDynamicRangeOverFuncKeepsOwnership(ch chan *Node, iter func(func(int) bool)) { // want TestDynamicRangeOverFuncKeepsOwnership:"ownership summary"
 	n := &Node{Val: 1}
 	sum := 0
@@ -247,7 +248,7 @@ func TestDynamicRangeOverFuncKeepsOwnership(ch chan *Node, iter func(func(int) b
 		sum += v + n.Val
 	}
 	n.Val = sum
-	ch <- n
+	ch <- n // want `SAFE004: variable n is sent on a channel but also escapes: passed to a dynamic function call`
 }
 
 // 20 (Item 9): Timer.Stop and context.AfterFunc stop() on true branch restores ownership

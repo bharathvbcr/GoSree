@@ -35,12 +35,12 @@ flowchart TD
         B1 --> B2 --> B3 & B4 & B5
     end
 
-    subgraph Ownership ["3. Reference Capabilities & Concurrency (passes/ownership/)"]
+    subgraph Ownership ["3. Reference Capabilities & Concurrency (passes/ownership/, safeownership)"]
         O1["\\iso (unique owned): affine move on channel send / go spawn (SAFE003)"]
         O2["Fork-join synchronization recovery (sync.WaitGroup, channel join)"]
         O3["\\imm (deeply immutable): transitive verification & lock-free sharing (SAFE005)"]
         O4["\\mub / \\rob: thread-confinement & escape ban (CAP003)"]
-        O5["Mutex lockset must-analysis (SAFE009) & handler writes (SAFE008)"]
+        O5["Mutex lockset must-analysis (SAFE009), handler writes (SAFE008) & atomic discipline (SAFE010)"]
         O1 --> O2
         O3 --> O4 --> O5
     end
@@ -61,12 +61,29 @@ flowchart TD
         E1 --> E2 --> E3 & E4
     end
 
+    subgraph SyncProto ["6. Sync Primitive Protocols (passes/syncproto/, syncproto)"]
+        S1["SYNC001 concurrent channel send/close, SYNC002 non-copyable sync/atomic overwrite or copy"]
+        S2["SYNC003 WaitGroup.Add racing with Wait without a synchronization barrier"]
+        S1 --> S2
+    end
+
+    subgraph Stale ["7. Stale Escape-Hatch Check (internal/annot/stale/, safestale)"]
+        ST1["Runs after all six muting passes; reports unused //gosree:unsafe hatches (SAFE007)"]
+    end
+
     D3 --> B1
     D3 --> O1
     D3 --> E1
+    D3 --> S1
+    B5 --> ST1
+    O5 --> ST1
+    E4 --> ST1
+    S2 --> ST1
     B5 --> T3
     O5 --> T3
     E4 --> T3
+    S2 --> T3
+    ST1 --> T3
 ```
 
 ---
@@ -83,7 +100,7 @@ Every feature is listed with the milestone it belongs to and the command that ch
 | 4 | `//gosree:rob` / `//gosree:ref` Param Directive | Marks parameter as second-class read-only borrow (`&T` / `\rob`) | M1 | `go test ./internal/annot ./passes/borrow` |
 | 5 | `//gosree:mut` Local Binding Directive | Marks local pointer binding as active second-class mutable borrow | M1 | `go test ./passes/borrow` |
 | 6 | `//gosree:rob` Local Binding Directive | Marks local pointer binding as active second-class read-only borrow | M1 | `go test ./passes/borrow` |
-| 7 | `//gosree:unsafe <reason>` Escape Hatch | Suppresses diagnostics for attached declaration or statement; a missing reason is `SAFE007` | M1 | `go test ./internal/annot ./passes/ownership` |
+| 7 | `//gosree:unsafe(RULE) <reason>` Escape Hatch | Suppresses the named rules' diagnostics for attached declaration or statement; a missing rule list or reason is `SAFE007` | M1 | `go test ./internal/annot ./passes/ownership` |
 | 8 | Near-Miss Directive Reporting | A comment that reads as a directive but is not one (`// gosree:iso p`, `//Gosree:holds mu`) is reported as `SAFE007` instead of silently doing nothing | M1 | `go test ./internal/annot` |
 | 9 | Generic Marker Type `cap.Mut[T]` / `Mub[T]` | Type expression representing `&mut T` / `\mub` | M3 | `go test ./cap` |
 | 10 | Generic Marker Type `cap.Ref[T]` / `Rob[T]` | Type expression representing `&T` / `\rob` | M3 | `go test ./cap` |
@@ -118,6 +135,7 @@ Every feature is listed with the milestone it belongs to and the command that ch
 | 39 | Cross-Package Unsafe Ban Detection | `passes/unsafeban` detects cross-package `unsafe.Pointer` exposure via type aliases, function signatures, variables, maps, and interface methods (`SAFE001`) | M1 | `go test ./passes/unsafeban` |
 | 40 | Lockset Fixpoint Convergence & Alias Union-by-Size | `passes/ownership` implements path-prefix widening, DAG post-order worklist, and union-by-size in alias graphs, preventing self-hosting CPU hangs and nondeterminism | M2 | `go test ./passes/ownership` |
 | 41 | Build Gate (`cmd/gosree-gate`) | `go build -toolexec` wrapper: analyses every non-standard-library package before it is compiled and stops the build on findings or a failed analysis (the compile step exits 3, `go build` exits 1); `-std` and symlinks cannot exempt user code; needs `-a` or its own `GOCACHE` to see cached packages ([Tooling §1.6](docs/TOOLING_AND_ERASURE.md#16-build-gate-cmdgosree-gate)) | M5 | `go test ./cmd/gosree-gate ./tests/gates` |
+| 42 | Sync Primitive Protocol Pass (`passes/syncproto`) | Static protocol safety for channels (`SYNC001`: concurrent send-vs-close and double-close), non-copyable `sync`/`sync/atomic` primitives (`SYNC002`: shared overwrite and by-value copy), and `sync.WaitGroup` (`SYNC003`: child `Add` racing with `Wait` without a barrier), with bounded interprocedural `FuncFact` summaries and `//gosree:unsafe` support | M5 | `go test ./passes/syncproto` |
 
 ---
 
@@ -153,8 +171,9 @@ A milestone is complete when its check command exits 0. The stress suite takes m
 ├── passes/
 │   ├── unsafeban/          # SAFE001 ban on unsafe operations
 │   ├── borrow/             # Second-class borrow checker pass (BORROW001-004)
-│   ├── ownership/          # Reference capabilities & concurrency pass (SAFE002-009, CAP003)
-│   └── errcheck/           # Error-discipline pass safeerr (ERR001-005)
+│   ├── ownership/          # Reference capabilities & concurrency pass (SAFE002-010, CAP003)
+│   ├── errcheck/           # Error-discipline pass safeerr (ERR001-005)
+│   └── syncproto/          # Sync primitive protocol pass (SYNC001-003)
 ├── rust/                   # Cargo workspace: gosree-errsolve (solver), gusset-engine (libgusset.a for Gusset)
 ├── specs/                  # Lean 4 sketch of the hook rules (not machine-checked)
 ├── tests/
@@ -175,11 +194,12 @@ A milestone is complete when its check command exits 0. The stress suite takes m
 
 ## Build Prerequisites
 
-With cgo on a unix target, build the Rust archive before the Go binary, with the gusset checkout as a sibling directory (`../gusset`, which `rust/gusset-engine` depends on by path), at the commit `go.mod` pins:
+With cgo on a unix target, build and stage the Rust archive before the Go binary, with the gusset checkout as a sibling directory (`../gusset`, which `rust/gusset-engine` depends on by path), at the commit `go.mod` pins, and `llvm-tools` (`rustup component add llvm-tools`) or `llvm-objcopy`/`objcopy` available for stripping LTO bitcode:
 
 ```bash
-(cd rust && cargo build --release)   # rust/target/release/libgusset.a
+(cd rust && cargo build --release)   # produces rust/target/release/libgusset.a
+bash scripts/stage-gusset.sh         # strips LTO bitcode -> rust/target/gusset/libgusset.a
 go build -o build/gosree ./cmd/gosree
 ```
 
-Skipping the first step fails at link time (`ld: library 'gusset' not found`). With `CGO_ENABLED=0`, or on a non-unix target, no Rust is needed and the pure-Go oracle runs instead. That build can also be installed without a checkout: `CGO_ENABLED=0 go install github.com/bharathvbcr/gosree/cmd/gosree@latest`.
+Skipping the build or staging step fails at link time (`ld: library 'gusset' not found`, because `internal/gusseterr/engine_unix.go` links `-L rust/target/gusset`). With `CGO_ENABLED=0`, or on a non-unix target, no Rust is needed and the pure-Go oracle runs instead. That build can also be installed without a checkout: `CGO_ENABLED=0 go install github.com/bharathvbcr/gosree/cmd/gosree@latest`.

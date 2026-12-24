@@ -25,6 +25,6 @@ func main() {
 	var s Submitter = worker{done: done}
 	j := &Job{}
 	s.Submit(j)
-	j.ID = 1 // HIT(SAFE003)
+	j.ID = 1 // HIT(SAFE003): Submit owns j, and the interface call moves it
 	<-done
 }

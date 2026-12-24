@@ -25,27 +25,52 @@ func (st *state) checkTransfers(g *graph) {
 			originCutNote()))
 	}
 	for _, t := range g.transfers {
+		if t.guardedStore && st.isGuardedStoreExempt(g.fn, t) {
+			continue
+		}
 		st.stats.Transfers++
-		// A //gosree:unsafe on the transfer covers everything the transfer causes, including uses
-		// after it that lie outside the scope.
-		muted := st.ix.Suppressed(t.pos)
-		before, raised := st.mutedFindings, st.findings
-		st.muted, st.transferAt = muted, t.pos
+		raised := st.findings
+		st.transferMuted, st.transferAt = false, t.pos
 		st.checkTransfer(g, t)
-		st.muted, st.transferAt = false, token.NoPos
 		if st.findings > raised {
 			st.stats.FlaggedTransfers++
 		}
-		if muted && st.mutedFindings > before {
+		if st.transferMuted {
 			st.stats.SuppressedTransfers++
-			st.ix.Mute(t.pos)
 		}
+		st.transferMuted, st.transferAt = false, token.NoPos
+	}
+	st.checkBorrowCalls(g)
+	// A handler registered by a struct-field store (#104) is checked like one started by a call: its
+	// findings point back at the store, and only a hatch at a finding's own position mutes it (#109).
+	for _, sp := range g.fieldSpawns {
+		st.transferMuted, st.transferAt = false, sp.ins.Pos()
+		st.checkHandlerWrites(sp, sp.ins.Pos())
+		st.transferMuted, st.transferAt = false, token.NoPos
 	}
 }
 
+func (st *state) isGuardedStoreExempt(fn *ssa.Function, t transfer) bool {
+	gs := st.ensureGuardSummaries(st.globalFns)
+	return st.guardExempt(gs, fn, t.instr, t.guardedSlot)
+}
+
 func (st *state) checkTransfer(g *graph, t transfer) {
+	if t.guardedStore {
+		n := g.val(t.v)
+		if n == nil {
+			return
+		}
+		reach := reachForTransfer(g, t)
+		ptReg := map[*node]bool{}
+		for _, c := range g.pointsTo(n) {
+			ptReg[c] = true
+		}
+		st.checkUseAfter(g, t, n, ptReg, reach)
+		return
+	}
 	borrowEscaped := st.checkBorrowEscape(g, t)
-	if sp, ok := spawnOf(t.instr); ok && sp.repeated && t.v == sp.fn && !borrowEscaped {
+	if sp, ok := st.spawnOf(g.fn, t.instr); ok && sp.Repeated && t.v == sp.fn && !borrowEscaped {
 		st.checkHandlerWrites(sp, t.pos)
 	}
 	if borrowEscaped && t.what != "captured by a goroutine" {
@@ -56,8 +81,7 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 		return
 	}
 	reg := g.region(n)
-	reachMask := reachableBlocksForTransfer(t)
-	after := reachableAfterTransferWithMask(g, t, reachMask)
+	reach := reachForTransfer(g, t)
 
 	var foreign, escape []event
 	for c := range reg {
@@ -72,13 +96,13 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 				// It did not exist before the call, so it does not say who held the value when
 				// it was handed over, unless the call can run again: the value may then be what
 				// an earlier round handed back.
-				if e.instr != nil && e.instr == t.instr && !after(e.instr) {
+				if e.instr != nil && e.instr == t.instr && !reach.after(e.instr) {
 					continue
 				}
 				foreign = append(foreign, e)
 			case evEscape:
 				// An escape after the move is itself a use after the move; SAFE003 reports it.
-				if e.instr != nil && after(e.instr) {
+				if e.instr != nil && reach.after(e.instr) {
 					continue
 				}
 				escape = append(escape, e)
@@ -112,34 +136,105 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 		st.report(t.pos, Escapes, fmt.Sprintf("%s is %s but also escapes: %s%s",
 			what, t.what, e.desc, st.at(e.pos)))
 	}
-	st.checkUseAfter(g, t, n, reg, reachMask, after)
+	st.checkUseAfter(g, t, n, reg, reach)
 }
 
-func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]bool, reachMask []bool, after func(ssa.Instruction) bool) {
+func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]bool, reach transferReach) {
 	root = root.find()
-	vals, cached := g.regionVals[root]
-	if !cached {
-		for v, n := range g.nodes {
-			if n == nil || !reg[n.find()] {
-				continue
-			}
-			switch v.(type) {
-			case *ssa.Global, *ssa.Const, *ssa.Function:
-				continue
-			}
-			vals = append(vals, v)
+	var vals []ssa.Value
+	if t.guardedStore {
+		classVals := g.ensureClassVals()
+		for c := range reg {
+			vals = append(vals, classVals[c]...)
 		}
 		sort.Slice(vals, func(i, j int) bool { return compareSSAValOrder(g, vals[i], vals[j]) < 0 })
-		if g.regionVals != nil {
-			g.regionVals[root] = vals
+	} else {
+		var cached bool
+		vals, cached = g.regionVals[root]
+		if !cached {
+			classVals := g.ensureClassVals()
+			for c := range reg {
+				vals = append(vals, classVals[c]...)
+			}
+			sort.Slice(vals, func(i, j int) bool { return compareSSAValOrder(g, vals[i], vals[j]) < 0 })
+			if g.regionVals != nil {
+				g.regionVals[root] = vals
+			}
 		}
 	}
-	joins := st.joins(g, t)
+	var locksBefore map[ssa.Instruction]lockset
+	if t.guardedStore && t.guardedSlot.known {
+		gs := st.ensureGuardSummaries(st.globalFns)
+		locksBefore = st.locksOf(gs, g.fn)
+	}
+	var joins joinSet
+	var skipUse func(ssa.Instruction, ssa.Value) bool
+	joinsReady := false
 	for _, w := range vals {
 		if t.freezesToImm && st.directInitOnlyGlobal(w) {
 			continue
 		}
-		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, reachMask)
+		// Tier 1: fast location-insensitive check using precomputed CFG bitsets and w.Referrers().
+		if !tier1MayHaveUseAfter(g, t.instr, t.caseBlock, w, reach) {
+			continue
+		}
+		// Tier 2: location-sensitive BFS with reusable walkgen scratchpad.
+		if !joinsReady {
+			joins = st.joins(g, t)
+			if mc, ok := t.v.(*ssa.MakeClosure); ok && g.closureProj != nil && len(g.closureProj[mc]) > 0 {
+				if disjoint := g.disjointProjectedInstrs(mc); len(disjoint) > 0 {
+					skipUse = func(ins ssa.Instruction, _ ssa.Value) bool {
+						return disjoint[ins]
+					}
+				}
+			}
+			joinsReady = true
+		}
+		var ignoreUse func(ssa.Instruction) bool
+		if t.guardedStore && locksBefore != nil {
+			muPath := t.guardedSlot.muPath
+			curW := w
+			ignoreUse = func(ins ssa.Instruction) bool {
+				ls, ok := locksBefore[ins]
+				if !ok {
+					return false
+				}
+				held := ls[muPath]
+				if held == 0 {
+					return false
+				}
+				switch x := ins.(type) {
+				case *ssa.Return, *ssa.Send, *ssa.Go, *ssa.Select:
+					return false
+				case *ssa.Store:
+					if x.Val == curW {
+						if a, ok := x.Addr.(*ssa.Alloc); ok && !a.Heap {
+							return true
+						}
+						if dst2, ok := st.slotOf(x.Addr); ok && dst2.known && dst2.muPath == muPath {
+							return held >= lockWrite
+						}
+						return false
+					}
+					return held >= lockWrite
+				case *ssa.MapUpdate:
+					if x.Key == curW || x.Value == curW {
+						if dst2, ok := st.slotOf(x.Map); ok && dst2.known && dst2.muPath == muPath {
+							return held >= lockWrite
+						}
+						return false
+					}
+					return held >= lockWrite
+				case ssa.CallInstruction:
+					return held >= lockWrite
+				}
+				if _, isWrite := writeOf(ins); isWrite {
+					return held >= lockWrite
+				}
+				return held >= lockRead
+			}
+		}
+		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, nil, &st.useScratch, skipUse, ignoreUse)
 		if !ok {
 			continue
 		}
@@ -152,7 +247,17 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		st.report(u.pos, cat, fmt.Sprintf("%s is used after it was %s%s%s",
 			describe(w), t.what, st.at(t.pos), note))
 	}
-	st.checkDeferredUse(g, t, reg, after)
+	if callIns, ok := t.instr.(*ssa.Call); ok {
+		if sp, ok := spawnOf(callIns); ok && sp.via == "time.AfterFunc" && t.v == sp.fn {
+			for _, rc := range timerResetCalls(callIns) {
+				if reach.after(rc) {
+					st.report(rc.Pos(), UseAfter, fmt.Sprintf("%s is restarted by (*time.Timer).Reset after it was %s%s",
+						describe(t.v), t.what, st.at(t.pos)))
+				}
+			}
+		}
+	}
+	st.checkDeferredUse(g, t, reg, reach)
 }
 
 func compareSSAValOrder(g *graph, a, b ssa.Value) int {
@@ -192,13 +297,13 @@ func compareSSAValOrder(g *graph, a, b ssa.Value) int {
 // checkDeferredUse reports deferred calls registered before a move that touch the moved memory: they
 // run when the function returns, which is after the move. (A defer registered after the move is an
 // ordinary use and checkUseAfter reports it.)
-func (st *state) checkDeferredUse(g *graph, t transfer, reg map[*node]bool, after func(ssa.Instruction) bool) {
+func (st *state) checkDeferredUse(g *graph, t transfer, reg map[*node]bool, reach transferReach) {
 	if len(g.defers) == 0 {
 		return
 	}
 	var opBuf [8]*ssa.Value
 	for _, d := range g.defers {
-		if after(d) {
+		if reach.after(d) {
 			continue
 		}
 		for _, op := range d.Operands(opBuf[:0]) {
@@ -319,11 +424,21 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 			st.report(t.pos, BorrowEscape, msg)
 			return true
 		}
+		if len(closureCandidates(t.v)) > 0 {
+			if borrows := st.borrowsInClosureValue(g, t.v); len(borrows) > 0 {
+				for _, b := range borrows {
+					msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: cannot be sent on a channel", b.name, b.kindStr)
+					st.report(t.pos, BorrowEscape, msg)
+				}
+				return true
+			}
+		}
 	}
 
 	// 2. Goroutine closure capture (go statement or spawner callback)
-	if sp, ok := spawnOf(t.instr); ok {
-		if t.what == "captured by a goroutine" || t.what == "started as a goroutine" || sp.via != "" {
+	if sp, ok := st.spawnOf(g.fn, t.instr); ok {
+		isCallback := t.index == sp.arg || t.v == sp.fn
+		if isCallback && (t.what == "captured by a goroutine" || t.what == "started as a goroutine" || sp.via != "") {
 			borrows := st.identifyCapturedBorrowsSpawn(g, sp)
 			if len(borrows) > 0 {
 				for _, b := range borrows {
@@ -346,8 +461,8 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 		}
 	}
 
-	// 3. Goroutine argument or method receiver
-	if t.what == "passed to a goroutine" || t.what == "receiver of a method started as a goroutine" || t.what == "started as a goroutine" {
+	// 3. Goroutine argument, spawner payload argument, or method receiver
+	if t.what == "passed to a goroutine" || t.what == "receiver of a method started as a goroutine" || t.what == "started as a goroutine" || strings.HasPrefix(t.what, "passed to a goroutine started by ") {
 		if vr, name, kindStr := st.identifyBorrow(g, t); vr != nil {
 			msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: cannot be passed as argument to go statement", name, kindStr)
 			st.report(t.pos, BorrowEscape, msg)
@@ -412,10 +527,6 @@ func (st *state) borrowVarFromIdent(id *ast.Ident) *types.Var {
 	return nil
 }
 
-func (st *state) borrowFromExpr(expr ast.Expr) (*types.Var, string, string) {
-	return st.borrowFromExprInSyntax(expr, nil, nil)
-}
-
 // borrowFromExprInSyntax finds the borrow expr carries: a borrow variable at its root, one a
 // variable at its root was assigned from (looked up in syntax), or one passed to a call that hands
 // a parameter back. resolved holds the variables whose assignments have been looked at; nil starts
@@ -448,16 +559,16 @@ func (st *state) borrowFromExprInSyntax(expr ast.Expr, syntax ast.Node, resolved
 			}
 		}
 	}
-	unwrapped := unparen(expr)
+	unwrapped := ast.Unparen(expr)
 	if call, ok := unwrapped.(*ast.CallExpr); ok && len(call.Args) > 0 {
 		if k := st.ix.BorrowAt(call.Pos()); k != annot.BorrowNone {
 			kStr := `\rob`
 			if k == annot.BorrowMut {
 				kStr = `\mub`
 			}
-			arg := unparen(call.Args[0])
+			arg := ast.Unparen(call.Args[0])
 			if ue, ok := arg.(*ast.UnaryExpr); ok && ue.Op == token.AND {
-				arg = unparen(ue.X)
+				arg = ast.Unparen(ue.X)
 			}
 			if id := rootIdent(arg); id != nil {
 				if v, ok := st.pass.TypesInfo.Uses[id].(*types.Var); ok && v != nil {
@@ -468,7 +579,7 @@ func (st *state) borrowFromExprInSyntax(expr ast.Expr, syntax ast.Node, resolved
 				}
 			}
 		}
-		if funId, ok := unparen(call.Fun).(*ast.Ident); ok {
+		if funId, ok := ast.Unparen(call.Fun).(*ast.Ident); ok {
 			if fnObj, ok := st.pass.TypesInfo.Uses[funId].(*types.Func); ok && st.ssa != nil && st.ssa.Pkg != nil && st.ssa.Pkg.Prog != nil {
 				if callee := st.ssa.Pkg.Prog.FuncValue(fnObj); callee != nil && len(callee.Blocks) > 0 {
 					for _, b := range callee.Blocks {
@@ -489,6 +600,49 @@ func (st *state) borrowFromExprInSyntax(expr ast.Expr, syntax ast.Node, resolved
 	return nil, "", ""
 }
 
+func (st *state) varAssignsInSyntax(syntax ast.Node) map[*types.Var][]ast.Expr {
+	if m, ok := st.varAssigns[syntax]; ok {
+		return m
+	}
+	m := map[*types.Var][]ast.Expr{}
+	ast.Inspect(syntax, func(n ast.Node) bool {
+		switch stmt := n.(type) {
+		case *ast.AssignStmt:
+			for i, lhs := range stmt.Lhs {
+				if i >= len(stmt.Rhs) {
+					break
+				}
+				if lid, ok := ast.Unparen(lhs).(*ast.Ident); ok {
+					var lv *types.Var
+					if v, ok := st.pass.TypesInfo.Defs[lid].(*types.Var); ok {
+						lv = v
+					} else if v, ok := st.pass.TypesInfo.Uses[lid].(*types.Var); ok {
+						lv = v
+					}
+					if lv != nil {
+						m[lv] = append(m[lv], stmt.Rhs[i])
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for i, nameId := range stmt.Names {
+				if i >= len(stmt.Values) {
+					break
+				}
+				if lv, ok := st.pass.TypesInfo.Defs[nameId].(*types.Var); ok && lv != nil {
+					m[lv] = append(m[lv], stmt.Values[i])
+				}
+			}
+		}
+		return true
+	})
+	if st.varAssigns == nil {
+		st.varAssigns = map[ast.Node]map[*types.Var][]ast.Expr{}
+	}
+	st.varAssigns[syntax] = m
+	return m
+}
+
 func (st *state) resolveBorrowVarInSyntax(vr *types.Var, syntax ast.Node, resolved map[*types.Var]bool) (*types.Var, string, string) {
 	if vr == nil {
 		return nil, "", ""
@@ -500,53 +654,12 @@ func (st *state) resolveBorrowVarInSyntax(vr *types.Var, syntax ast.Node, resolv
 		return nil, "", ""
 	}
 	resolved[vr] = true
-	var foundVr *types.Var
-	var foundName, foundKind string
-	ast.Inspect(syntax, func(n ast.Node) bool {
-		if n == nil || foundVr != nil {
-			return false
+	for _, rhs := range st.varAssignsInSyntax(syntax)[vr] {
+		if bVr, bName, kStr := st.borrowFromExprInSyntax(rhs, syntax, resolved); bVr != nil {
+			return bVr, bName, kStr
 		}
-		switch stmt := n.(type) {
-		case *ast.AssignStmt:
-			for i, lhs := range stmt.Lhs {
-				if i >= len(stmt.Rhs) {
-					break
-				}
-				if lid, ok := unparen(lhs).(*ast.Ident); ok {
-					var lv *types.Var
-					if v, ok := st.pass.TypesInfo.Defs[lid].(*types.Var); ok {
-						lv = v
-					} else if v, ok := st.pass.TypesInfo.Uses[lid].(*types.Var); ok {
-						lv = v
-					}
-					if lv == vr {
-						if bVr, bName, kStr := st.borrowFromExprInSyntax(stmt.Rhs[i], syntax, resolved); bVr != nil {
-							foundVr, foundName, foundKind = bVr, bName, kStr
-							return false
-						}
-					}
-				}
-			}
-		case *ast.ValueSpec:
-			for i, nameId := range stmt.Names {
-				if i >= len(stmt.Values) {
-					break
-				}
-				if lv, ok := st.pass.TypesInfo.Defs[nameId].(*types.Var); ok && lv == vr {
-					if bVr, bName, kStr := st.borrowFromExprInSyntax(stmt.Values[i], syntax, resolved); bVr != nil {
-						foundVr, foundName, foundKind = bVr, bName, kStr
-						return false
-					}
-				}
-			}
-		}
-		return true
-	})
-	return foundVr, foundName, foundKind
-}
-
-func (st *state) extractBorrowFromSend(snd *ast.SendStmt) (*types.Var, string, string) {
-	return st.extractBorrowFromSendInSyntax(snd, nil)
+	}
+	return nil, "", ""
 }
 
 func (st *state) extractBorrowFromSendInSyntax(snd *ast.SendStmt, syntax ast.Node) (*types.Var, string, string) {
@@ -599,9 +712,9 @@ func (st *state) borrowFromValSeen(v ssa.Value, seen map[ssa.Value]bool) (*types
 			return nil, "", ""
 		case *ssa.Call:
 			if callee := x.Call.StaticCallee(); callee != nil {
-				if isCapBorrowHelper(callee) && len(x.Call.Args) > 0 {
+				if bk, ok := capBorrowHelperKind(callee); ok && len(x.Call.Args) > 0 {
 					kStr := `\rob`
-					if strings.Contains(callee.Name(), "Mut") || strings.Contains(callee.Name(), "Mub") {
+					if bk == annot.BorrowMut {
 						kStr = `\mub`
 					}
 					if alloc, ok := x.Call.Args[0].(*ssa.Alloc); ok {
@@ -656,53 +769,145 @@ func (st *state) borrowFromValSeen(v ssa.Value, seen map[ssa.Value]bool) (*types
 	return nil, "", ""
 }
 
+type indexedSend struct {
+	seq int
+	snd *ast.SendStmt
+}
+
+type indexedCall struct {
+	seq  int
+	call *ast.CallExpr
+}
+
+// funcASTIndex indexes a function's transfer-relevant AST nodes once in AST pre-order so
+// identifyBorrow and identifyCapturedBorrowsSpawn avoid rescanning the entire function syntax.
+type funcASTIndex struct {
+	selectsByLine  map[int]*ast.SelectStmt
+	sendsByLine    map[int]indexedSend
+	sendsByPos     map[token.Pos]indexedSend
+	gosByLine      map[int]*ast.GoStmt
+	allGosByLine   map[int][]*ast.GoStmt
+	callsByLine    map[int]indexedCall
+	callsByPos     map[token.Pos]indexedCall
+	allCallsByLine map[int][]*ast.CallExpr
+}
+
+func (st *state) ensureASTIndex(g *graph, syntax ast.Node) *funcASTIndex {
+	if g.astIdx != nil {
+		return g.astIdx
+	}
+	idx := &funcASTIndex{
+		selectsByLine:  map[int]*ast.SelectStmt{},
+		sendsByLine:    map[int]indexedSend{},
+		sendsByPos:     map[token.Pos]indexedSend{},
+		gosByLine:      map[int]*ast.GoStmt{},
+		allGosByLine:   map[int][]*ast.GoStmt{},
+		callsByLine:    map[int]indexedCall{},
+		callsByPos:     map[token.Pos]indexedCall{},
+		allCallsByLine: map[int][]*ast.CallExpr{},
+	}
+	seq := 0
+	ast.Inspect(syntax, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		seq++
+		switch x := n.(type) {
+		case *ast.SelectStmt:
+			line := st.pass.Fset.Position(x.Pos()).Line
+			if _, exists := idx.selectsByLine[line]; !exists {
+				idx.selectsByLine[line] = x
+			}
+		case *ast.SendStmt:
+			entry := indexedSend{seq: seq, snd: x}
+			posLine := st.pass.Fset.Position(x.Pos()).Line
+			if _, exists := idx.sendsByLine[posLine]; !exists {
+				idx.sendsByLine[posLine] = entry
+			}
+			arrowLine := st.pass.Fset.Position(x.Arrow).Line
+			if _, exists := idx.sendsByLine[arrowLine]; !exists {
+				idx.sendsByLine[arrowLine] = entry
+			}
+			if x.Arrow.IsValid() {
+				if _, exists := idx.sendsByPos[x.Arrow]; !exists {
+					idx.sendsByPos[x.Arrow] = entry
+				}
+			}
+			if x.Pos().IsValid() {
+				if _, exists := idx.sendsByPos[x.Pos()]; !exists {
+					idx.sendsByPos[x.Pos()] = entry
+				}
+			}
+		case *ast.GoStmt:
+			line := st.pass.Fset.Position(x.Pos()).Line
+			if _, exists := idx.gosByLine[line]; !exists {
+				idx.gosByLine[line] = x
+			}
+			idx.allGosByLine[line] = append(idx.allGosByLine[line], x)
+		case *ast.CallExpr:
+			line := st.pass.Fset.Position(x.Pos()).Line
+			idx.allCallsByLine[line] = append(idx.allCallsByLine[line], x)
+			if st.ix.BorrowAt(x.Pos()) == annot.BorrowNone {
+				entry := indexedCall{seq: seq, call: x}
+				if _, exists := idx.callsByLine[line]; !exists {
+					idx.callsByLine[line] = entry
+				}
+				if x.Lparen.IsValid() {
+					if _, exists := idx.callsByPos[x.Lparen]; !exists {
+						idx.callsByPos[x.Lparen] = entry
+					}
+				}
+				if x.Pos().IsValid() {
+					if _, exists := idx.callsByPos[x.Pos()]; !exists {
+						idx.callsByPos[x.Pos()] = entry
+					}
+				}
+			}
+		}
+		return true
+	})
+	g.astIdx = idx
+	return idx
+}
+
 func (st *state) identifyBorrow(g *graph, t transfer) (*types.Var, string, string) {
 	syntax := g.fn.Syntax()
 	if syntax == nil {
 		return st.borrowFromVal(t.v)
 	}
 	targetLine := st.pass.Fset.Position(t.pos).Line
+	astIdx := st.ensureASTIndex(g, syntax)
 
 	// 1. Select statement send: select { case ch <- x: ... }
 	if _, ok := t.instr.(*ssa.Select); ok {
 		var matchedSend *ast.SendStmt
-		ast.Inspect(syntax, func(n ast.Node) bool {
-			if n == nil || matchedSend != nil {
-				return false
-			}
-			sel, ok := n.(*ast.SelectStmt)
-			if !ok || (sel.Pos() != t.pos && st.pass.Fset.Position(sel.Pos()).Line != targetLine) {
-				return true
-			}
-			if sel.Body != nil {
-				stateIdx := 0
-				for _, stmt := range sel.Body.List {
-					cc, ok := stmt.(*ast.CommClause)
-					if !ok || cc.Comm == nil {
-						// default: clause
-						continue
-					}
-					snd, ok := cc.Comm.(*ast.SendStmt)
-					if !ok {
-						// receive clause
-						stateIdx++
-						continue
-					}
-					matched := false
-					if t.opPos.IsValid() && snd.Arrow == t.opPos {
-						matched = true
-					} else if t.index >= 0 && stateIdx == t.index {
-						matched = true
-					}
-					if matched {
-						matchedSend = snd
-						return false
-					}
-					stateIdx++
+		if sel := astIdx.selectsByLine[targetLine]; sel != nil && sel.Body != nil {
+			stateIdx := 0
+			for _, stmt := range sel.Body.List {
+				cc, ok := stmt.(*ast.CommClause)
+				if !ok || cc.Comm == nil {
+					// default: clause
+					continue
 				}
+				snd, ok := cc.Comm.(*ast.SendStmt)
+				if !ok {
+					// receive clause
+					stateIdx++
+					continue
+				}
+				matched := false
+				if t.opPos.IsValid() && snd.Arrow == t.opPos {
+					matched = true
+				} else if t.index >= 0 && stateIdx == t.index {
+					matched = true
+				}
+				if matched {
+					matchedSend = snd
+					break
+				}
+				stateIdx++
 			}
-			return false
-		})
+		}
 
 		if matchedSend != nil {
 			if vr, name, kStr := st.extractBorrowFromSendInSyntax(matchedSend, syntax); vr != nil {
@@ -714,23 +919,17 @@ func (st *state) identifyBorrow(g *graph, t transfer) (*types.Var, string, strin
 
 	// 2. Direct channel send statement: ch <- x
 	if _, ok := t.instr.(*ssa.Send); ok {
-		var targetSend *ast.SendStmt
-		ast.Inspect(syntax, func(n ast.Node) bool {
-			if n == nil || targetSend != nil {
-				return false
+		var best indexedSend
+		if e, ok := astIdx.sendsByLine[targetLine]; ok {
+			best = e
+		}
+		if t.opPos.IsValid() {
+			if e, ok := astIdx.sendsByPos[t.opPos]; ok && (best.snd == nil || e.seq < best.seq) {
+				best = e
 			}
-			if snd, ok := n.(*ast.SendStmt); ok {
-				if (t.opPos.IsValid() && (snd.Arrow == t.opPos || snd.Pos() == t.opPos)) ||
-					st.pass.Fset.Position(snd.Pos()).Line == targetLine ||
-					st.pass.Fset.Position(snd.Arrow).Line == targetLine {
-					targetSend = snd
-					return false
-				}
-			}
-			return true
-		})
-		if targetSend != nil {
-			if vr, name, kStr := st.extractBorrowFromSendInSyntax(targetSend, syntax); vr != nil {
+		}
+		if best.snd != nil {
+			if vr, name, kStr := st.extractBorrowFromSendInSyntax(best.snd, syntax); vr != nil {
 				return vr, name, kStr
 			}
 		}
@@ -739,17 +938,7 @@ func (st *state) identifyBorrow(g *graph, t transfer) (*types.Var, string, strin
 
 	// 3. Goroutine spawn: go fn(args...)
 	if goIns, ok := t.instr.(*ssa.Go); ok {
-		var targetGo *ast.GoStmt
-		ast.Inspect(syntax, func(n ast.Node) bool {
-			if n == nil || targetGo != nil {
-				return false
-			}
-			if gs, ok := n.(*ast.GoStmt); ok && (gs.Pos() == t.pos || st.pass.Fset.Position(gs.Pos()).Line == targetLine) {
-				targetGo = gs
-				return false
-			}
-			return true
-		})
+		targetGo := astIdx.gosByLine[targetLine]
 
 		if targetGo != nil && targetGo.Call != nil {
 			if t.what == "passed to a goroutine" {
@@ -760,7 +949,7 @@ func (st *state) identifyBorrow(g *graph, t transfer) (*types.Var, string, strin
 						targetArg = targetGo.Call.Args[t.index]
 					}
 				} else {
-					if sel, ok := unparen(targetGo.Call.Fun).(*ast.SelectorExpr); ok && (cc.Method != nil || len(cc.Args) == len(targetGo.Call.Args)+1) {
+					if sel, ok := ast.Unparen(targetGo.Call.Fun).(*ast.SelectorExpr); ok && (cc.Method != nil || len(cc.Args) == len(targetGo.Call.Args)+1) {
 						if t.index == 0 {
 							targetArg = sel.X
 						} else if t.index > 0 && t.index-1 < len(targetGo.Call.Args) {
@@ -779,7 +968,7 @@ func (st *state) identifyBorrow(g *graph, t transfer) (*types.Var, string, strin
 				}
 				return st.borrowFromVal(t.v)
 			} else if t.what == "receiver of a method started as a goroutine" {
-				if sel, ok := unparen(targetGo.Call.Fun).(*ast.SelectorExpr); ok {
+				if sel, ok := ast.Unparen(targetGo.Call.Fun).(*ast.SelectorExpr); ok {
 					if vr, name, kStr := st.borrowFromExprInSyntax(sel.X, syntax, nil); vr != nil {
 						return vr, name, kStr
 					}
@@ -796,24 +985,21 @@ func (st *state) identifyBorrow(g *graph, t transfer) (*types.Var, string, strin
 
 	// 4. Function/method call (cap.Move or owned //gosree:iso / cap.Iso parameter)
 	if callIns, ok := t.instr.(*ssa.Call); ok {
-		var targetCall *ast.CallExpr
-		ast.Inspect(syntax, func(n ast.Node) bool {
-			if n == nil || targetCall != nil {
-				return false
+		var best indexedCall
+		if e, ok := astIdx.callsByLine[targetLine]; ok {
+			best = e
+		}
+		if t.pos.IsValid() {
+			if e, ok := astIdx.callsByPos[t.pos]; ok && (best.call == nil || e.seq < best.seq) {
+				best = e
 			}
-			if ce, ok := n.(*ast.CallExpr); ok && (ce.Pos() == t.pos || ce.Lparen == t.pos || st.pass.Fset.Position(ce.Pos()).Line == targetLine) {
-				if st.ix.BorrowAt(ce.Pos()) == annot.BorrowNone {
-					targetCall = ce
-					return false
-				}
-			}
-			return true
-		})
+		}
+		targetCall := best.call
 		if targetCall != nil {
 			var targetArg ast.Expr
 			cc := callIns.Common()
 			if !cc.IsInvoke() {
-				if sel, ok := unparen(targetCall.Fun).(*ast.SelectorExpr); ok && (cc.Method != nil || len(cc.Args) == len(targetCall.Args)+1) {
+				if sel, ok := ast.Unparen(targetCall.Fun).(*ast.SelectorExpr); ok && (cc.Method != nil || len(cc.Args) == len(targetCall.Args)+1) {
 					if t.index == 0 {
 						targetArg = sel.X
 					} else if t.index > 0 && t.index-1 < len(targetCall.Args) {
@@ -842,10 +1028,6 @@ type capturedBorrow struct {
 	kindStr string
 }
 
-func (st *state) findBorrowsInLit(fl *ast.FuncLit) []capturedBorrow {
-	return st.findBorrowsInLitInSyntax(fl, nil, nil)
-}
-
 // litKey identifies one findBorrowsInLitInSyntax search from the top.
 type litKey struct {
 	fl    *ast.FuncLit
@@ -862,7 +1044,7 @@ func (st *state) closureBindings(syntax ast.Node) map[*types.Var][]*ast.FuncLit 
 	}
 	m := map[*types.Var][]*ast.FuncLit{}
 	bind := func(id *ast.Ident, rhs ast.Expr) {
-		fl, ok := unparen(rhs).(*ast.FuncLit)
+		fl, ok := ast.Unparen(rhs).(*ast.FuncLit)
 		if !ok {
 			return
 		}
@@ -874,7 +1056,7 @@ func (st *state) closureBindings(syntax ast.Node) map[*types.Var][]*ast.FuncLit 
 		switch stmt := n.(type) {
 		case *ast.AssignStmt:
 			for i, lhs := range stmt.Lhs {
-				if id, ok := unparen(lhs).(*ast.Ident); ok && i < len(stmt.Rhs) {
+				if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && i < len(stmt.Rhs) {
 					bind(id, stmt.Rhs[i])
 				}
 			}
@@ -960,14 +1142,6 @@ func (st *state) findBorrowsInLitInSyntax(fl *ast.FuncLit, outerSyntax ast.Node,
 	return res
 }
 
-func (st *state) identifyCapturedBorrows(g *graph, goIns *ssa.Go) []capturedBorrow {
-	sp, ok := spawnOf(goIns)
-	if !ok {
-		return nil
-	}
-	return st.identifyCapturedBorrowsSpawn(g, sp)
-}
-
 func (st *state) identifyCapturedBorrowsSpawn(g *graph, sp spawnSite) []capturedBorrow {
 	syntax := g.fn.Syntax()
 	if syntax == nil || sp.ins == nil {
@@ -986,8 +1160,17 @@ func (st *state) identifyCapturedBorrowsSpawn(g *graph, sp spawnSite) []captured
 		}
 	}
 
-	// 1. Try SSA resolution: every closure sp.fn may be. The goroutine runs whichever it is, so what
-	// any of them borrows crosses; taking the first one found left the others' borrows out.
+	// 1. Try SSA borrow propagation over closure bindings and the alias graph. This handles
+	// direct captures, nested closures, struct tuples holding borrows, and bound method values.
+	addBorrows(st.borrowsInClosureValue(g, sp.fn))
+	if len(foundBorrows) > 0 {
+		sort.Slice(foundBorrows, func(i, j int) bool {
+			return foundBorrows[i].vr.Pos() < foundBorrows[j].vr.Pos()
+		})
+		return foundBorrows
+	}
+
+	// 2. Try AST-backed FuncLit resolution for any closure candidate not caught by SSA bindings.
 	for _, mc := range closureCandidates(sp.fn) {
 		if fn, ok := mc.Fn.(*ssa.Function); ok && fn != nil {
 			if fl, ok := fn.Syntax().(*ast.FuncLit); ok {
@@ -996,50 +1179,43 @@ func (st *state) identifyCapturedBorrowsSpawn(g *graph, sp spawnSite) []captured
 		}
 	}
 	if len(foundBorrows) > 0 {
+		sort.Slice(foundBorrows, func(i, j int) bool {
+			return foundBorrows[i].vr.Pos() < foundBorrows[j].vr.Pos()
+		})
 		return foundBorrows
 	}
 
-	// 2. Try AST walk at targetLine
-
-	ast.Inspect(syntax, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.GoStmt:
-			if st.pass.Fset.Position(node.Pos()).Line != targetLine {
-				return true
+	// 2. Try indexed AST lookup at targetLine
+	astIdx := st.ensureASTIndex(g, syntax)
+	for _, node := range astIdx.allGosByLine[targetLine] {
+		// Case 2a: Direct FuncLit (go func() { ... }())
+		if fl, ok := ast.Unparen(node.Call.Fun).(*ast.FuncLit); ok {
+			if borrows := st.findBorrowsInLitInSyntax(fl, syntax, nil); len(borrows) > 0 {
+				addBorrows(borrows)
+				continue
 			}
-			// Case 2a: Direct FuncLit (go func() { ... }())
-			if fl, ok := unparen(node.Call.Fun).(*ast.FuncLit); ok {
-				if borrows := st.findBorrowsInLitInSyntax(fl, syntax, nil); len(borrows) > 0 {
-					addBorrows(borrows)
-					return false
-				}
-			}
-			// Case 2b: Variable-bound closure (go fn())
-			if id, ok := unparen(node.Call.Fun).(*ast.Ident); ok {
-				if v, ok := st.pass.TypesInfo.ObjectOf(id).(*types.Var); ok {
-					// Every closure the variable may hold: the goroutine runs whichever it holds then.
-					for _, fl := range st.closureBindings(syntax)[v] {
-						if borrows := st.findBorrowsInLitInSyntax(fl, syntax, nil); len(borrows) > 0 {
-							addBorrows(borrows)
-						}
-					}
-				}
-			}
-			return false
-		case *ast.CallExpr:
-			if st.pass.Fset.Position(node.Pos()).Line != targetLine {
-				return true
-			}
-			for _, arg := range node.Args {
-				if fl, ok := unparen(arg).(*ast.FuncLit); ok {
+		}
+		// Case 2b: Variable-bound closure (go fn())
+		if id, ok := ast.Unparen(node.Call.Fun).(*ast.Ident); ok {
+			if v, ok := st.pass.TypesInfo.ObjectOf(id).(*types.Var); ok {
+				// Every closure the variable may hold: the goroutine runs whichever it holds then.
+				for _, fl := range st.closureBindings(syntax)[v] {
 					if borrows := st.findBorrowsInLitInSyntax(fl, syntax, nil); len(borrows) > 0 {
 						addBorrows(borrows)
 					}
 				}
 			}
 		}
-		return true
-	})
+	}
+	for _, node := range astIdx.allCallsByLine[targetLine] {
+		for _, arg := range node.Args {
+			if fl, ok := ast.Unparen(arg).(*ast.FuncLit); ok {
+				if borrows := st.findBorrowsInLitInSyntax(fl, syntax, nil); len(borrows) > 0 {
+					addBorrows(borrows)
+				}
+			}
+		}
+	}
 
 	if len(foundBorrows) > 0 {
 		sort.Slice(foundBorrows, func(i, j int) bool {
@@ -1049,17 +1225,144 @@ func (st *state) identifyCapturedBorrowsSpawn(g *graph, sp spawnSite) []captured
 	return foundBorrows
 }
 
-func (st *state) identifyCapturedBorrow(g *graph, goIns *ssa.Go) (*types.Var, string, string) {
-	borrows := st.identifyCapturedBorrows(g, goIns)
-	if len(borrows) > 0 {
-		return borrows[0].vr, borrows[0].name, borrows[0].kindStr
+// borrowsInClosureValue propagates stack-scoped borrows through SSA closure bindings and the
+// function's alias graph, covering direct captures, nested closures, struct tuples, and bound
+// method values.
+func (st *state) borrowsInClosureValue(g *graph, v ssa.Value) []capturedBorrow {
+	if g == nil || v == nil {
+		return nil
 	}
-	return nil, "", ""
+	var out []capturedBorrow
+	seenVar := map[*types.Var]bool{}
+	seenMC := map[*ssa.MakeClosure]bool{}
+	add := func(vr *types.Var, name, kindStr string) {
+		if vr == nil || seenVar[vr] {
+			return
+		}
+		seenVar[vr] = true
+		out = append(out, capturedBorrow{vr: vr, name: name, kindStr: kindStr})
+	}
+	var walk func(val ssa.Value)
+	walk = func(val ssa.Value) {
+		for _, mc := range closureCandidates(val) {
+			if seenMC[mc] {
+				continue
+			}
+			seenMC[mc] = true
+			for _, b := range mc.Bindings {
+				if vr, name, kindStr := st.borrowFromVal(b); vr != nil {
+					add(vr, name, kindStr)
+				}
+				if bn := g.val(b); bn != nil {
+					reg := g.region(bn)
+					for rv, rn := range g.nodes {
+						if rn == nil || !reg[rn.find()] {
+							continue
+						}
+						switch x := rv.(type) {
+						case *ssa.Parameter:
+							if vr, ok := x.Object().(*types.Var); ok {
+								if kStr, isB := st.borrowKind(vr); isB {
+									add(vr, vr.Name(), kStr)
+								}
+							}
+						case *ssa.Alloc:
+							if mv := varAtPos(st.ix.MubVars, x.Pos()); mv != nil {
+								add(mv, mv.Name(), `\mub`)
+							} else if rv := varAtPos(st.ix.RobVars, x.Pos()); rv != nil {
+								add(rv, rv.Name(), `\rob`)
+							}
+						case *ssa.MakeClosure:
+							walk(x)
+						}
+					}
+				}
+				walk(b)
+			}
+		}
+	}
+	walk(v)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].vr.Pos() < out[j].vr.Pos()
+	})
+	return out
+}
+
+// checkBorrowCalls reports CAP003 when a stack-scoped borrow is passed to a callee parameter
+// whose summary indicates the callee transfers that parameter across a goroutine boundary
+// (FuncFact.Crosses), such as unannotated spawning helpers and generic spawning helpers.
+func (st *state) checkBorrowCalls(g *graph) {
+	if g == nil || g.fn == nil {
+		return
+	}
+	checkArg := func(callIns *ssa.Call, sum *summary, paramIdx int, arg ssa.Value, calleeDesc string) {
+		if sum == nil || sum.pessimistic || !sum.crosses(paramIdx) || sum.isIso(paramIdx) || sum.spawns(paramIdx) {
+			return
+		}
+		if vr, name, kindStr := st.borrowFromVal(arg); vr != nil {
+			msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: passed to %s, which starts a goroutine with it", name, kindStr, calleeDesc)
+			st.report(posOf(callIns, callIns), BorrowEscape, msg)
+			return
+		}
+		if len(closureCandidates(arg)) > 0 {
+			for _, b := range st.borrowsInClosureValue(g, arg) {
+				msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: passed to %s, which starts a goroutine with it", b.name, b.kindStr, calleeDesc)
+				st.report(posOf(callIns, callIns), BorrowEscape, msg)
+			}
+		}
+	}
+	for _, blk := range g.fn.Blocks {
+		for _, ins := range blk.Instrs {
+			callIns, ok := ins.(*ssa.Call)
+			if !ok {
+				continue
+			}
+			cc := callIns.Common()
+			if cc.IsInvoke() {
+				targets, _, _, _ := st.interfaceCallTargets(g.fn, cc)
+				for _, mFn := range targets {
+					sum := st.summary(mFn)
+					for i, a := range cc.Args {
+						checkArg(callIns, sum, i+1, a, calleeName(mFn))
+					}
+				}
+				continue
+			}
+			if _, isBuiltin := cc.Value.(*ssa.Builtin); isBuiltin {
+				continue
+			}
+			if fn := cc.StaticCallee(); fn != nil {
+				sum := st.summary(fn)
+				for i, a := range cc.Args {
+					checkArg(callIns, sum, i, a, calleeName(fn))
+				}
+				continue
+			}
+			if targets, all := st.calledFunctions(g.fn, cc.Value); all {
+				for _, t := range targets {
+					sum := st.summary(t.fn)
+					for i, a := range cc.Args {
+						checkArg(callIns, sum, i, a, calleeName(t.fn))
+					}
+				}
+			} else if gf, gv := st.globalFuncFact(cc.Value); gf != nil {
+				sum := &summary{
+					isoParam:     gf.Summary.Iso,
+					spawnParam:   gf.Summary.Spawns,
+					crossesParam: gf.Summary.Crosses,
+					pessimistic:  gf.Summary.Unknown,
+				}
+				for i, a := range cc.Args {
+					checkArg(callIns, sum, i, a, gv.Name())
+				}
+			}
+		}
+	}
 }
 
 func rootIdent(e ast.Expr) *ast.Ident {
 	for e != nil {
-		switch x := unparen(e).(type) {
+		switch x := ast.Unparen(e).(type) {
 		case *ast.Ident:
 			return x
 		case *ast.StarExpr:

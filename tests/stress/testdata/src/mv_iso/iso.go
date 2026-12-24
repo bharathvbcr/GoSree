@@ -42,7 +42,7 @@ func viaInterface() {
 	var s Sink = S{}
 	j := &Job{}
 	s.Take(j)
-	j.ID = 1 // HIT(SAFE003)
+	j.ID = 1 // HIT(SAFE003): j was passed to iso parameter j of S.Take, which started a goroutine writing it
 }
 
 // iso through a method value: the wrapper made for the value has its method's summary, with the

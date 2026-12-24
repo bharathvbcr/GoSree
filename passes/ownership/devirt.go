@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sort"
 
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -308,7 +309,7 @@ func (st *state) buildDevirtIndex(fns []*ssa.Function) *devirtIndex {
 			}
 		}
 
-		forEachInstr(fn, func(ins ssa.Instruction) {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			if di.budgetExceeded {
 				return
 			}

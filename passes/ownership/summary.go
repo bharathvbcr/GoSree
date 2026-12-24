@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/binary"
 	"errors"
+	"go/token"
 	"go/types"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // FuncFact summarises how a function treats its arguments, so callers in other packages can check
@@ -24,6 +26,10 @@ type FuncFact struct {
 	// Spawns[i]: parameter i is a function value that the callee starts on another goroutine or sends
 	// on a channel, so passing a callback to it is a goroutine boundary.
 	Spawns []bool
+	// SyncCall[i]: parameter i is a function value that the callee only invokes synchronously before
+	// returning (or forwards to another SyncCall parameter) and never stores, returns, sends, or
+	// spawns.
+	SyncCall []bool
 	// Fresh: every pointer-bearing result is a fresh allocation that nothing else references, or
 	// memory of the arguments it is linked to (Links).
 	Fresh bool
@@ -33,11 +39,33 @@ type FuncFact struct {
 	// Writes[i]: the function may write memory reachable from argument i (through its pointers, map
 	// or slice), itself or through functions it calls.
 	Writes []bool
+	// Reads[i]: the function may read memory reachable from argument i (through its pointers, map
+	// or slice), itself or through functions it calls.
+	Reads []bool
+	// ReflectsStruct[i]: the function may inspect fields of argument i via reflection (e.g.
+	// reflect.ValueOf, fmt.Println, fmt.Fprintf, encoding/json.Marshal).
+	ReflectsStruct []bool
+	// Releases[i]: the function may unlock a mutex reachable from argument i (directly, through a
+	// field or container element, or through a callee).
+	Releases []bool
+	// ReleasesGlobal: the function may unlock a package-level mutex directly or through a callee.
+	ReleasesGlobal bool
+	// Crosses[i]: parameter i (of any type) reaches a goroutine boundary (evTransfer) in the callee.
+	Crosses []bool
 	// Links are the parameters and results whose memory the function joins, as root.Add(child) or
 	// root.First() do (see Link).
 	Links []Link
 	// Acquires are the parameter mutexes the function returns holding (lockset.go).
 	Acquires []acquire
+	// ChanReleases[i]: parameter i is a channel that this function cleanly releases (sends or
+	// closes after all accesses to other parameters, without receiving from or leaking it).
+	ChanReleases []bool
+	// FutureInit names the struct field path (e.g. "errCh") on receiver 0 that this method
+	// initializes with a fresh MakeChan, or "".
+	FutureInit string
+	// FutureWait names the struct field path (e.g. "errCh") on receiver 0 that this method waits
+	// on via channel receive, or "".
+	FutureWait string
 	// Unknown: gosree could not analyse the function (it has no body, or depends on one that could
 	// not be), so Leaks and Writes are all set by assumption, not because it was seen to do either.
 	Unknown bool
@@ -114,7 +142,23 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if f.Unknown {
 		flags |= 1 << 1
 	}
-	buf := make([]byte, 0, 16+len(f.Links)*8+len(f.Acquires)*12)
+	if f.ReleasesGlobal {
+		flags |= 1 << 2
+	}
+	hasV2 := len(f.Reads) > 0 || len(f.ReflectsStruct) > 0 || len(f.Releases) > 0 || len(f.Crosses) > 0 || len(f.SyncCall) > 0
+	if hasV2 {
+		flags |= 1 << 3
+	}
+	if len(f.ChanReleases) > 0 {
+		flags |= 1 << 4
+	}
+	if f.FutureInit != "" {
+		flags |= 1 << 5
+	}
+	if f.FutureWait != "" {
+		flags |= 1 << 6
+	}
+	buf := make([]byte, 0, 20+len(f.Links)*8+len(f.Acquires)*12)
 	buf = append(buf, flags)
 	buf = appendBoolBits(buf, f.Leaks)
 	buf = appendBoolBits(buf, f.Iso)
@@ -136,6 +180,24 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = append(buf, a.Steps...)
 		buf = append(buf, byte(a.Mode))
 	}
+	if hasV2 {
+		buf = appendBoolBits(buf, f.Reads)
+		buf = appendBoolBits(buf, f.ReflectsStruct)
+		buf = appendBoolBits(buf, f.Releases)
+		buf = appendBoolBits(buf, f.Crosses)
+		buf = appendBoolBits(buf, f.SyncCall)
+	}
+	if flags&(1<<4) != 0 {
+		buf = appendBoolBits(buf, f.ChanReleases)
+	}
+	if flags&(1<<5) != 0 {
+		buf = binary.AppendUvarint(buf, uint64(len(f.FutureInit)))
+		buf = append(buf, f.FutureInit...)
+	}
+	if flags&(1<<6) != 0 {
+		buf = binary.AppendUvarint(buf, uint64(len(f.FutureWait)))
+		buf = append(buf, f.FutureWait...)
+	}
 	return buf, nil
 }
 
@@ -147,6 +209,8 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	flags := data[0]
 	f.Fresh = (flags & (1 << 0)) != 0
 	f.Unknown = (flags & (1 << 1)) != 0
+	f.ReleasesGlobal = (flags & (1 << 2)) != 0
+	hasV2 := (flags & (1 << 3)) != 0
 	rest := data[1:]
 	var err error
 	if f.Leaks, rest, err = readBoolBits(rest); err != nil {
@@ -221,6 +285,58 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.Acquires = nil
 	}
+	if hasV2 {
+		if f.Reads, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if f.ReflectsStruct, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if f.Releases, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if f.Crosses, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if f.SyncCall, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+	} else {
+		f.Reads = nil
+		f.ReflectsStruct = nil
+		f.Releases = nil
+		f.Crosses = nil
+		f.SyncCall = nil
+	}
+	if flags&(1<<4) != 0 {
+		if f.ChanReleases, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+	} else {
+		f.ChanReleases = nil
+	}
+	if flags&(1<<5) != 0 {
+		sLen, nr := binary.Uvarint(rest)
+		if nr <= 0 || sLen > uint64(len(rest)-nr) {
+			return errors.New("truncated FuncFact futureInit")
+		}
+		rest = rest[nr:]
+		f.FutureInit = string(rest[:sLen])
+		rest = rest[sLen:]
+	} else {
+		f.FutureInit = ""
+	}
+	if flags&(1<<6) != 0 {
+		sLen, nr := binary.Uvarint(rest)
+		if nr <= 0 || sLen > uint64(len(rest)-nr) {
+			return errors.New("truncated FuncFact futureWait")
+		}
+		rest = rest[nr:]
+		f.FutureWait = string(rest[:sLen])
+		rest = rest[sLen:]
+	} else {
+		f.FutureWait = ""
+	}
 	return nil
 }
 
@@ -247,24 +363,196 @@ func (f *ImmFact) GobDecode(data []byte) error {
 	return nil
 }
 
+// InterfaceMethodFact summarizes ownership and lock contracts on one interface method.
+// Parameter indices are 0-based (excluding the receiver).
+type InterfaceMethodFact struct {
+	Name   string
+	Iso    []bool
+	Spawns []bool
+	Holds  []string
+}
+
+// InterfaceFact summarizes ownership and lock contracts on a named interface's methods,
+// from explicit //gosree:iso and //gosree:holds directives on the interface and from
+// concrete implementations in the interface's package.
+type InterfaceFact struct {
+	Methods []InterfaceMethodFact
+}
+
+// AFact marks InterfaceFact as an analysis fact.
+func (*InterfaceFact) AFact() {}
+
+func (f *InterfaceFact) String() string { return "interface contract" }
+
+func appendStringBytes(buf []byte, s string) []byte {
+	buf = binary.AppendUvarint(buf, uint64(len(s)))
+	return append(buf, s...)
+}
+
+func readStringBytes(data []byte) (string, []byte, error) {
+	n, r := binary.Uvarint(data)
+	if r <= 0 || n > 1<<20 || n > uint64(len(data)-r) {
+		return "", nil, errors.New("corrupt string length")
+	}
+	data = data[r:]
+	return string(data[:n]), data[n:], nil
+}
+
+func (f *InterfaceFact) GobEncode() ([]byte, error) {
+	buf := make([]byte, 0, 32)
+	buf = binary.AppendUvarint(buf, uint64(len(f.Methods)))
+	for _, m := range f.Methods {
+		buf = appendStringBytes(buf, m.Name)
+		buf = appendBoolBits(buf, m.Iso)
+		buf = appendBoolBits(buf, m.Spawns)
+		buf = binary.AppendUvarint(buf, uint64(len(m.Holds)))
+		for _, h := range m.Holds {
+			buf = appendStringBytes(buf, h)
+		}
+	}
+	return buf, nil
+}
+
+func (f *InterfaceFact) GobDecode(data []byte) error {
+	nMethods, r := binary.Uvarint(data)
+	if r <= 0 || nMethods > 1<<20 || nMethods > uint64(len(data)-r)/4 {
+		return errors.New("corrupt InterfaceFact methods length")
+	}
+	rest := data[r:]
+	if nMethods == 0 {
+		f.Methods = nil
+		return nil
+	}
+	f.Methods = make([]InterfaceMethodFact, int(nMethods))
+	var err error
+	for i := range f.Methods {
+		var m InterfaceMethodFact
+		if m.Name, rest, err = readStringBytes(rest); err != nil {
+			return err
+		}
+		if m.Iso, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if m.Spawns, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		nHolds, nr := binary.Uvarint(rest)
+		if nr <= 0 || nHolds > 1<<20 || nHolds > uint64(len(rest)-nr) {
+			return errors.New("corrupt InterfaceFact holds length")
+		}
+		rest = rest[nr:]
+		if nHolds > 0 {
+			m.Holds = make([]string, int(nHolds))
+			for j := range m.Holds {
+				if m.Holds[j], rest, err = readStringBytes(rest); err != nil {
+					return err
+				}
+			}
+		}
+		f.Methods[i] = m
+	}
+	return nil
+}
+
+// GlobalFact summarizes an init-only package-level function variable whose address is not
+// taken and which has no post-init writes in its declaring package.
+type GlobalFact struct {
+	InitOnly     bool
+	Summary      FuncFact
+	SpawnerNames []string
+}
+
+// AFact marks GlobalFact as an analysis fact.
+func (*GlobalFact) AFact() {}
+
+func (f *GlobalFact) String() string { return "init-only global func" }
+
+func (f *GlobalFact) GobEncode() ([]byte, error) {
+	sumBytes, err := f.Summary.GobEncode()
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 0, 16+len(sumBytes))
+	if f.InitOnly {
+		buf = append(buf, 1)
+	} else {
+		buf = append(buf, 0)
+	}
+	buf = binary.AppendUvarint(buf, uint64(len(sumBytes)))
+	buf = append(buf, sumBytes...)
+	buf = binary.AppendUvarint(buf, uint64(len(f.SpawnerNames)))
+	for _, s := range f.SpawnerNames {
+		buf = appendStringBytes(buf, s)
+	}
+	return buf, nil
+}
+
+func (f *GlobalFact) GobDecode(data []byte) error {
+	if len(data) < 1 {
+		return errors.New("empty GlobalFact payload")
+	}
+	f.InitOnly = data[0] != 0
+	rest := data[1:]
+	sLen, r := binary.Uvarint(rest)
+	if r <= 0 || sLen > 1<<20 || sLen > uint64(len(rest)-r) {
+		return errors.New("corrupt GlobalFact summary length")
+	}
+	rest = rest[r:]
+	if err := f.Summary.GobDecode(rest[:sLen]); err != nil {
+		return err
+	}
+	rest = rest[sLen:]
+	nSp, r := binary.Uvarint(rest)
+	if r <= 0 || nSp > 1<<20 || nSp > uint64(len(rest)-r) {
+		return errors.New("corrupt GlobalFact spawner length")
+	}
+	rest = rest[r:]
+	if nSp > 0 {
+		f.SpawnerNames = make([]string, int(nSp))
+		var err error
+		for i := range f.SpawnerNames {
+			if f.SpawnerNames[i], rest, err = readStringBytes(rest); err != nil {
+				return err
+			}
+		}
+	} else {
+		f.SpawnerNames = nil
+	}
+	return nil
+}
+
 type summary struct {
 	leakParam []bool
 	// leakBesides[i]: the function does something with argument i that leaks it and that its
 	// contract at a call does not account for (event.byContract). Only a function of this package
 	// has it: no other function has a contract worked out from its body.
-	leakBesides []bool
-	isoParam    []bool
-	spawnParam  []bool
-	leakFree    []bool
+	leakBesides   []bool
+	isoParam      []bool
+	spawnParam    []bool
+	syncCallParam []bool
+	crossesParam  []bool
+	leakFree      []bool
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
-	writeParam  []bool
-	writeFree   []bool
-	fresh       bool
-	freshResult []bool
+	writeParam     []bool
+	writeFree      []bool
+	readParam      []bool
+	readFree       []bool
+	reflectParam   []bool
+	reflectFree    []bool
+	releaseParam   []bool
+	releaseFree    []bool
+	releasesGlobal bool
+	fresh          bool
+	freshResult    []bool
 	// links are the parameters and results the function joins (FuncFact.Links).
 	links    []Link
 	acquires []acquire
+	// chanReleaseParam[i]: parameter i is cleanly released by this function (FuncFact.ChanReleases).
+	chanReleaseParam  []bool
+	chanMayCloseParam []bool
+	futureInit        string
+	futureWait        string
 	// pessimistic marks a summary for a function gosree could not analyse.
 	pessimistic bool
 	// reason records why a summary fell back to pessimistic, for structured diagnostics.
@@ -345,6 +633,23 @@ func (s *summary) isIso(i int) bool { return i < len(s.isoParam) && s.isoParam[i
 
 func (s *summary) spawns(i int) bool { return i < len(s.spawnParam) && s.spawnParam[i] }
 
+func (s *summary) syncCalls(i int) bool {
+	if s.pessimistic || i >= len(s.syncCallParam) {
+		return false
+	}
+	return s.syncCallParam[i]
+}
+
+func (s *summary) chanReleases(i int) bool {
+	return !s.pessimistic && i >= 0 && i < len(s.chanReleaseParam) && s.chanReleaseParam[i]
+}
+
+func (s *summary) chanMayClose(i int) bool {
+	return i >= 0 && i < len(s.chanMayCloseParam) && s.chanMayCloseParam[i]
+}
+
+func (s *summary) crosses(i int) bool { return i < len(s.crossesParam) && s.crossesParam[i] }
+
 func (s *summary) freeLeaks(j int) bool {
 	if s.pessimistic || j >= len(s.leakFree) {
 		return true
@@ -365,6 +670,45 @@ func (s *summary) writesFree(j int) bool {
 		return true
 	}
 	return s.writeFree[j]
+}
+
+// reads reports whether calling the function may read memory reachable from argument i.
+func (s *summary) reads(i int) bool {
+	if s.pessimistic || i >= len(s.readParam) {
+		return true
+	}
+	return s.readParam[i]
+}
+
+func (s *summary) readsFree(j int) bool {
+	if s.pessimistic || j >= len(s.readFree) {
+		return true
+	}
+	return s.readFree[j]
+}
+
+// reflectsStruct reports whether calling the function may inspect struct fields of argument i via reflection.
+func (s *summary) reflectsStruct(i int) bool {
+	return !s.pessimistic && i < len(s.reflectParam) && s.reflectParam[i]
+}
+
+func (s *summary) reflectsStructFree(j int) bool {
+	return !s.pessimistic && j < len(s.reflectFree) && s.reflectFree[j]
+}
+
+// releases reports whether calling the function may unlock a mutex reachable from argument i.
+func (s *summary) releases(i int) bool {
+	if s.pessimistic {
+		return true
+	}
+	return i < len(s.releaseParam) && s.releaseParam[i]
+}
+
+func (s *summary) releasesFree(j int) bool {
+	if s.pessimistic {
+		return true
+	}
+	return j < len(s.releaseFree) && s.releaseFree[j]
 }
 
 func (s *summary) isFreshResult(k int) bool {
@@ -404,17 +748,28 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		leakParam: make([]bool, len(fn.Params)),
 		isoParam:  make([]bool, len(fn.Params)),
 
-		leakBesides: make([]bool, len(fn.Params)),
-		spawnParam:  make([]bool, len(fn.Params)),
-		leakFree:    make([]bool, len(fn.FreeVars)),
+		leakBesides:   make([]bool, len(fn.Params)),
+		spawnParam:    make([]bool, len(fn.Params)),
+		syncCallParam: make([]bool, len(fn.Params)),
+		crossesParam:  make([]bool, len(fn.Params)),
+		leakFree:      make([]bool, len(fn.FreeVars)),
 
-		writeParam:  make([]bool, len(fn.Params)),
-		writeFree:   make([]bool, len(fn.FreeVars)),
-		fresh:       true,
-		freshResult: fr,
+		writeParam:   make([]bool, len(fn.Params)),
+		writeFree:    make([]bool, len(fn.FreeVars)),
+		readParam:    make([]bool, len(fn.Params)),
+		readFree:     make([]bool, len(fn.FreeVars)),
+		reflectParam: make([]bool, len(fn.Params)),
+		reflectFree:  make([]bool, len(fn.FreeVars)),
+		releaseParam: make([]bool, len(fn.Params)),
+		releaseFree:  make([]bool, len(fn.FreeVars)),
+		fresh:        true,
+		freshResult:  fr,
 	}
 	for i, p := range fn.Params {
 		s.isoParam[i] = st.isIsoParam(p)
+		if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
+			s.syncCallParam[i] = true
+		}
 	}
 	return s
 }
@@ -516,22 +871,40 @@ func (st *state) summaryForExtFunc(obj *types.Func) *summary {
 func (st *state) resolveExtFuncSummary(obj *types.Func) *summary {
 	if o, ok := kinds.FuncOverrideFor(obj.FullName()); ok {
 		// An assumption replaces the computed summary (internal/kinds/funcs.go).
-		return &summary{leakParam: o.Leaks, writeParam: o.Writes, fresh: o.Fresh}
+		reads := make([]bool, len(o.Leaks))
+		for i := range reads {
+			reads[i] = true
+		}
+		var reflects []bool
+		if obj.FullName() == "encoding/json.Marshal" {
+			reflects = []bool{true}
+		}
+		return &summary{leakParam: o.Leaks, writeParam: o.Writes, readParam: reads, reflectParam: reflects, fresh: o.Fresh}
 	}
 	var f FuncFact
 	imported := st.pass.ImportObjectFact(obj, &f)
 	if !imported || f.Unknown {
+		if obj.FullName() == "reflect.ValueOf" {
+			return &summary{
+				leakParam:    []bool{true},
+				writeParam:   []bool{false},
+				readParam:    []bool{true},
+				reflectParam: []bool{true},
+			}
+		}
 		if cs, has := bodylessContractFor(obj.FullName()); has {
 			return cs
 		}
 		if c, ok := capContracts[obj.FullName()]; ok && c.freshResult {
 			leaks := make([]bool, kinds.Params(obj))
 			writes := make([]bool, len(leaks))
+			reads := make([]bool, len(leaks))
 			for i := range leaks {
 				leaks[i] = true
 				writes[i] = true
+				reads[i] = true
 			}
-			return &summary{leakParam: leaks, writeParam: writes, fresh: true}
+			return &summary{leakParam: leaks, writeParam: writes, readParam: reads, fresh: true}
 		}
 		if obj.Pkg() != nil && obj.Pkg().Path() == atomicPkg {
 			return atomicSummary(kinds.Params(obj))
@@ -542,14 +915,43 @@ func (st *state) resolveExtFuncSummary(obj *types.Func) *summary {
 		return pessimisticWith(reasonBodyless)
 	}
 	s := &summary{
-		leakParam:   f.Leaks,
-		isoParam:    f.Iso,
-		spawnParam:  f.Spawns,
-		writeParam:  f.Writes,
-		fresh:       f.Fresh,
-		freshResult: f.FreshResult,
-		links:       f.Links,
-		acquires:    f.Acquires,
+		leakParam:        f.Leaks,
+		isoParam:         f.Iso,
+		spawnParam:       f.Spawns,
+		syncCallParam:    f.SyncCall,
+		crossesParam:     f.Crosses,
+		writeParam:       f.Writes,
+		readParam:        f.Reads,
+		reflectParam:     f.ReflectsStruct,
+		releaseParam:     f.Releases,
+		releasesGlobal:   f.ReleasesGlobal,
+		fresh:            f.Fresh,
+		freshResult:      f.FreshResult,
+		links:            f.Links,
+		acquires:         f.Acquires,
+		chanReleaseParam: f.ChanReleases,
+		futureInit:       f.FutureInit,
+		futureWait:       f.FutureWait,
+	}
+	if len(f.ChanReleases) > 0 {
+		// Cross-package facts do not distinguish send vs close; assume a released channel may close
+		// so sequential turn-taking stays conservative across package boundaries.
+		s.chanMayCloseParam = slices.Clone(f.ChanReleases)
+	}
+	if obj.FullName() == "reflect.ValueOf" {
+		if len(s.reflectParam) == 0 {
+			s.reflectParam = []bool{true}
+		} else {
+			s.reflectParam[0] = true
+		}
+		if len(s.readParam) == 0 {
+			s.readParam = []bool{true}
+		} else {
+			s.readParam[0] = true
+		}
+	}
+	if obj.FullName() == "(*sync.Cond).Wait" {
+		s.releaseParam = make([]bool, len(f.Releases))
 	}
 	if c, ok := capContracts[obj.FullName()]; ok && c.freshResult {
 		s.fresh = true
@@ -585,22 +987,44 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 	}
 	n := len(w.Params)
 	s := &summary{
-		leakParam:   make([]bool, n),
-		leakBesides: make([]bool, n),
-		isoParam:    make([]bool, n),
-		spawnParam:  make([]bool, n),
-		writeParam:  make([]bool, n),
-		leakFree:    make([]bool, len(w.FreeVars)),
-		writeFree:   make([]bool, len(w.FreeVars)),
-		fresh:       ms.fresh,
-		freshResult: slices.Clone(ms.freshResult),
+		leakParam:      make([]bool, n),
+		leakBesides:    make([]bool, n),
+		isoParam:       make([]bool, n),
+		spawnParam:     make([]bool, n),
+		syncCallParam:  make([]bool, n),
+		crossesParam:   make([]bool, n),
+		writeParam:     make([]bool, n),
+		readParam:      make([]bool, n),
+		reflectParam:   make([]bool, n),
+		releaseParam:   make([]bool, n),
+		leakFree:       make([]bool, len(w.FreeVars)),
+		writeFree:      make([]bool, len(w.FreeVars)),
+		readFree:       make([]bool, len(w.FreeVars)),
+		reflectFree:    make([]bool, len(w.FreeVars)),
+		releaseFree:    make([]bool, len(w.FreeVars)),
+		releasesGlobal: ms.releasesGlobal,
+		fresh:          ms.fresh,
+		freshResult:    slices.Clone(ms.freshResult),
 	}
 	for i := range n {
 		s.leakParam[i] = ms.leaks(i + shift)
 		s.leakBesides[i] = ms.leaksBesidesContract(i + shift)
 		s.isoParam[i] = ms.isIso(i + shift)
 		s.spawnParam[i] = ms.spawns(i + shift)
+		s.syncCallParam[i] = ms.syncCalls(i + shift)
+		s.crossesParam[i] = ms.crosses(i + shift)
 		s.writeParam[i] = ms.writes(i + shift)
+		s.readParam[i] = ms.reads(i + shift)
+		s.reflectParam[i] = ms.reflectsStruct(i + shift)
+		s.releaseParam[i] = ms.releases(i + shift)
+		if ms.chanReleases(i + shift) {
+			if s.chanReleaseParam == nil {
+				s.chanReleaseParam = make([]bool, n)
+				s.chanMayCloseParam = make([]bool, n)
+			}
+			s.chanReleaseParam[i] = true
+			s.chanMayCloseParam[i] = ms.chanMayClose(i + shift)
+		}
 	}
 	keepReceiver := func() {
 		switch {
@@ -615,6 +1039,9 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		// called; a captured variable has no such fact, so it is retained.
 		s.leakFree[0] = ms.leaks(0) || ms.isIso(0) || ms.spawns(0)
 		s.writeFree[0] = ms.writes(0)
+		s.readFree[0] = ms.reads(0)
+		s.reflectFree[0] = ms.reflectsStruct(0)
+		s.releaseFree[0] = ms.releases(0)
 	}
 	sameReceiver := shift == 0 && n > 0 && len(method.Params) > 0 && types.Identical(w.Params[0].Type(), method.Params[0].Type())
 	var links []Link
@@ -628,6 +1055,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		if other := l.B - shift; other < n {
 			if other >= 0 {
 				s.leakParam[other] = true
+				s.syncCallParam[other] = false
 			}
 		} else {
 			s.fresh = false
@@ -637,7 +1065,48 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		}
 	}
 	s.links = mergeLinks(nil, links)
+	if shift == 0 && len(w.Params) > 0 && (ms.futureInit != "" || ms.futureWait != "") {
+		if prefix, ok := promotedRecvPrefix(w, method); ok {
+			if ms.futureInit != "" {
+				s.futureInit = joinFieldPath(prefix, ms.futureInit)
+			}
+			if ms.futureWait != "" {
+				parts := strings.Split(ms.futureWait, ",")
+				for i, p := range parts {
+					parts[i] = joinFieldPath(prefix, p)
+				}
+				s.futureWait = strings.Join(parts, ",")
+			}
+		}
+	}
 	return s
+}
+
+// promotedRecvPrefix returns the struct field path from w.Params[0] to the receiver passed to
+// method inside a synthesised promoted-method wrapper w.
+func promotedRecvPrefix(w, method *ssa.Function) (string, bool) {
+	if len(w.Params) == 0 {
+		return "", false
+	}
+	for _, b := range w.Blocks {
+		for _, ins := range b.Instrs {
+			c, ok := ins.(*ssa.Call)
+			if !ok || c.Call.IsInvoke() || len(c.Call.Args) == 0 {
+				continue
+			}
+			callee := c.Call.StaticCallee()
+			if callee == nil {
+				continue
+			}
+			if o := callee.Origin(); o != nil {
+				callee = o
+			}
+			if callee == method {
+				return fieldPathFrom(c.Call.Args[0], w.Params[0])
+			}
+		}
+	}
+	return "", false
 }
 
 // summaryRead returns the summary worked out for a function of this package, or nil, and records
@@ -652,12 +1121,23 @@ func (st *state) summaryRead(fn *ssa.Function) *summary {
 		return nil
 	}
 	if st.sumFor != nil && st.sumFor != fn {
-		readers := st.sumReaders[fn]
-		if readers == nil {
-			readers = map[*ssa.Function]bool{}
-			st.sumReaders[fn] = readers
+		if idx, hasIdx := st.sumFnIdx[st.sumFor]; hasIdx {
+			if st.sumReaders == nil {
+				st.sumReaders = map[*ssa.Function]*readerList{}
+			}
+			rl := st.sumReaders[fn]
+			if rl == nil {
+				rl = &readerList{seen: map[*ssa.Function]bool{}, sorted: true}
+				st.sumReaders[fn] = rl
+			}
+			if !rl.seen[st.sumFor] {
+				rl.seen[st.sumFor] = true
+				if len(rl.entries) > 0 && rl.entries[len(rl.entries)-1].idx > idx {
+					rl.sorted = false
+				}
+				rl.entries = append(rl.entries, readerEntry{idx: idx, fn: st.sumFor})
+			}
 		}
-		readers[st.sumFor] = true
 	}
 	return s
 }
@@ -669,10 +1149,12 @@ func (st *state) summaryRead(fn *ssa.Function) *summary {
 // cleared.
 func atomicSummary(n int) *summary {
 	leaks := make([]bool, n)
+	reads := make([]bool, n)
 	for i := range leaks {
 		leaks[i] = true
+		reads[i] = true
 	}
-	return &summary{leakParam: leaks, writeParam: make([]bool, n)}
+	return &summary{leakParam: leaks, writeParam: make([]bool, n), readParam: reads}
 }
 
 func (st *state) isIsoParam(p *ssa.Parameter) bool {
@@ -716,11 +1198,19 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 		return ok
 	}
 	isWrite := func(e event) bool { return e.kind == evWrite }
+	isRead := func(e event) bool { return e.kind == evRead }
+	isReflect := func(e event) bool { return e.kind == evReflectStruct }
+	isRelease := func(e event) bool { return e.kind == evRelease }
+	isNonLeakEvent := func(k eventKind) bool {
+		return k == evWrite || k == evRead || k == evReflectStruct || k == evRelease
+	}
+	s.releasesGlobal = g.releasesGlobal
 	for i, p := range fn.Params {
+		s.releaseParam[i] = i < len(g.releaseParams) && g.releaseParams[i]
 		if n := g.val(p); n != nil {
 			leak := func(e event) bool {
 				switch {
-				case e.kind == evWrite:
+				case isNonLeakEvent(e.kind):
 					return false
 				case e.kind == evForeign && e.param >= 0:
 					return !linkTo(i, n, e.param)
@@ -766,23 +1256,48 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 				return true
 			})
 			s.writeParam[i] = fwdHas(g, n, isWrite)
+			s.readParam[i] = fwdHas(g, n, isRead)
+			s.reflectParam[i] = fwdHas(g, n, isReflect)
+			s.releaseParam[i] = s.releaseParam[i] || fwdHas(g, n, isRelease)
+			hasTransfer := regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
+			s.crossesParam[i] = hasTransfer
 			if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
-				s.spawnParam[i] = regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
+				s.spawnParam[i] = hasTransfer
+				s.syncCallParam[i] = !s.spawnParam[i] && !s.leakParam[i] && isSyncCallParam(fn, p, st)
 			}
+		} else {
+			s.syncCallParam[i] = false
 		}
 	}
 	for j, fv := range fn.FreeVars {
+		s.releaseFree[j] = j < len(g.releaseFree) && g.releaseFree[j]
 		if n := g.val(fv); n != nil {
 			s.leakFree[j] = regionHas(g, n, func(e event) bool {
-				switch e.kind {
-				case evWrite:
+				switch {
+				case isNonLeakEvent(e.kind):
 					return false
-				case evForeign:
+				case e.kind == evForeign:
 					return e.free != j
 				}
 				return true
 			})
 			s.writeFree[j] = fwdHas(g, n, isWrite)
+			s.readFree[j] = fwdHas(g, n, isRead)
+			s.reflectFree[j] = fwdHas(g, n, isReflect)
+			s.releaseFree[j] = s.releaseFree[j] || fwdHas(g, n, isRelease)
+		}
+	}
+	if obj, ok := fn.Object().(*types.Func); ok {
+		switch obj.FullName() {
+		case "reflect.ValueOf":
+			if len(s.reflectParam) > 0 {
+				s.reflectParam[0] = true
+				s.readParam[0] = true
+			}
+		case "(*sync.Cond).Wait":
+			for i := range s.releaseParam {
+				s.releaseParam[i] = false
+			}
 		}
 	}
 	for _, b := range fn.Blocks {
@@ -804,7 +1319,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			}
 			if regionScan(g, n, func(e event) bool {
 				switch {
-				case e.kind == evReturn || e.kind == evWrite:
+				case e.kind == evReturn || isNonLeakEvent(e.kind):
 					return false
 				case e.kind == evForeign && e.param >= 0:
 					return !linkTo(np+k, n, e.param)
@@ -819,7 +1334,104 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 		}
 	}
 	s.links = mergeLinks(nil, links)
+	s.chanReleaseParam, s.chanMayCloseParam = computeChanReleases(fn, g, st)
+	s.futureInit, s.futureWait = computeFutureProtocol(fn, s, st)
 	return s
+}
+
+// isSyncCallParam reports whether function-typed parameter p is only ever invoked synchronously
+// before fn returns (directly, via defer, or forwarded to another SyncCall parameter), and never
+// stored, returned, sent on a channel, spawned, or passed to an unknown or non-SyncCall callee.
+func isSyncCallParam(fn *ssa.Function, p *ssa.Parameter, st *state) bool {
+	seen := map[ssa.Value]bool{}
+	var check func(v ssa.Value) bool
+	check = func(v ssa.Value) bool {
+		if seen[v] {
+			return true
+		}
+		seen[v] = true
+		refs := v.Referrers()
+		if refs == nil {
+			return true
+		}
+		for _, r := range *refs {
+			switch ins := r.(type) {
+			case *ssa.DebugRef:
+				continue
+			case *ssa.ChangeType:
+				if !check(ins) {
+					return false
+				}
+			case *ssa.Phi:
+				if !check(ins) {
+					return false
+				}
+			case *ssa.BinOp:
+				if !isNilCheck(ins, v) {
+					return false
+				}
+			case *ssa.Call, *ssa.Defer:
+				cc := ins.(ssa.CallInstruction).Common()
+				if cc.IsInvoke() {
+					return false
+				}
+				if _, isSpawn := st.spawnOf(fn, ins); isSpawn {
+					return false
+				}
+				asVal := cc.Value == v
+				asArg := false
+				for _, a := range cc.Args {
+					if a == v {
+						asArg = true
+						break
+					}
+				}
+				if asVal && !asArg {
+					continue
+				}
+				if !asArg {
+					return false
+				}
+				if callee := cc.StaticCallee(); callee != nil {
+					sum := st.summary(callee)
+					for k, a := range cc.Args {
+						if a == v && !sum.syncCalls(k) {
+							return false
+						}
+					}
+					continue
+				}
+				targets, all := st.calledFunctions(fn, cc.Value)
+				if !all || len(targets) == 0 {
+					return false
+				}
+				for _, t := range targets {
+					sum := st.summary(t.fn)
+					for k, a := range cc.Args {
+						if a == v && !sum.syncCalls(k) {
+							return false
+						}
+					}
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	return check(p)
+}
+
+func isNilCheck(b *ssa.BinOp, v ssa.Value) bool {
+	if b.Op != token.EQL && b.Op != token.NEQ {
+		return false
+	}
+	other := b.Y
+	if b.Y == v {
+		other = b.X
+	}
+	c, ok := other.(*ssa.Const)
+	return ok && c.IsNil()
 }
 
 // Link says a function joins the memory of two of its parameters or results: positions index the
@@ -884,11 +1496,20 @@ func fwdHas(g *graph, n *node, bad func(event) bool) bool {
 }
 
 func sameSummary(a, b *summary) bool {
-	return a.fresh == b.fresh && slices.Equal(a.freshResult, b.freshResult) &&
+	return a.fresh == b.fresh && a.releasesGlobal == b.releasesGlobal &&
+		slices.Equal(a.freshResult, b.freshResult) &&
 		slices.Equal(a.leakParam, b.leakParam) && slices.Equal(a.spawnParam, b.spawnParam) &&
+		slices.Equal(a.syncCallParam, b.syncCallParam) &&
+		slices.Equal(a.crossesParam, b.crossesParam) &&
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
-		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) && slices.Equal(a.links, b.links)
+		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) &&
+		slices.Equal(a.readParam, b.readParam) && slices.Equal(a.readFree, b.readFree) &&
+		slices.Equal(a.reflectParam, b.reflectParam) && slices.Equal(a.reflectFree, b.reflectFree) &&
+		slices.Equal(a.releaseParam, b.releaseParam) && slices.Equal(a.releaseFree, b.releaseFree) &&
+		slices.Equal(a.links, b.links) &&
+		slices.Equal(a.chanReleaseParam, b.chanReleaseParam) && slices.Equal(a.chanMayCloseParam, b.chanMayCloseParam) &&
+		a.futureInit == b.futureInit && a.futureWait == b.futureWait
 }
 
 // orInto returns next with every flag prev set also set.
@@ -925,8 +1546,10 @@ func andInto(prev, next []bool) []bool {
 // function that read the summary while its own was worked out (summaryRead).
 func (st *state) computeSummaries(fns []*ssa.Function) {
 	inPkg := make(map[*ssa.Function]bool, len(fns))
-	for _, fn := range fns {
+	st.sumFnIdx = make(map[*ssa.Function]int, len(fns))
+	for i, fn := range fns {
 		inPkg[fn] = true
+		st.sumFnIdx[fn] = i
 		if len(fn.Blocks) == 0 {
 			if obj, ok := fn.Object().(*types.Func); ok {
 				if cs, has := bodylessContractFor(obj.Origin().FullName()); has {
@@ -1023,9 +1646,15 @@ func (st *state) computeSummaries(fns []*ssa.Function) {
 				}
 				// In the order they come in fns: the order of a map differs from run to run, and
 				// so would the order the summaries are worked out in.
-				for _, reader := range fns {
-					if st.sumReaders[fn][reader] {
-						again(reader)
+				if rl := st.sumReaders[fn]; rl != nil {
+					if !rl.sorted {
+						slices.SortFunc(rl.entries, func(a, b readerEntry) int {
+							return a.idx - b.idx
+						})
+						rl.sorted = true
+					}
+					for _, e := range rl.entries {
+						again(e.fn)
 					}
 				}
 			} else {
@@ -1050,9 +1679,342 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.leakBesides = orInto(prev.leakBesides, next.leakBesides)
 	out.isoParam = orInto(prev.isoParam, next.isoParam)
 	out.spawnParam = orInto(prev.spawnParam, next.spawnParam)
+	out.syncCallParam = andInto(prev.syncCallParam, next.syncCallParam)
+	out.crossesParam = orInto(prev.crossesParam, next.crossesParam)
 	out.leakFree = orInto(prev.leakFree, next.leakFree)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)
+	out.readParam = orInto(prev.readParam, next.readParam)
+	out.readFree = orInto(prev.readFree, next.readFree)
+	out.reflectParam = orInto(prev.reflectParam, next.reflectParam)
+	out.reflectFree = orInto(prev.reflectFree, next.reflectFree)
+	out.releaseParam = orInto(prev.releaseParam, next.releaseParam)
+	out.releaseFree = orInto(prev.releaseFree, next.releaseFree)
+	out.releasesGlobal = prev.releasesGlobal || next.releasesGlobal
 	out.links = mergeLinks(prev.links, next.links)
+	// chanReleaseParam, futureInit, and futureWait are only credited when proven in next;
+	// keep them monotone by clearing if prev had already stabilized differently (or retaining next
+	// when prev is the initial empty optimistic state).
+	if len(prev.chanReleaseParam) > 0 && len(next.chanReleaseParam) > 0 {
+		out.chanReleaseParam = andInto(prev.chanReleaseParam, next.chanReleaseParam)
+		out.chanMayCloseParam = orInto(prev.chanMayCloseParam, next.chanMayCloseParam)
+	}
+	if prev.futureInit != "" && next.futureInit != prev.futureInit {
+		out.futureInit = ""
+	}
+	if prev.futureWait != "" && next.futureWait != prev.futureWait {
+		out.futureWait = ""
+	}
 	return &out
+}
+
+// computeChanReleases finds channel parameters of fn that fn cleanly releases (sends or closes
+// after all accesses to other pointer-bearing parameters/freevars, without receiving from or
+// leaking the channel).
+func computeChanReleases(fn *ssa.Function, g *graph, st *state) ([]bool, []bool) {
+	if len(fn.Blocks) == 0 || len(fn.Params) == 0 {
+		return nil, nil
+	}
+	var chanParams []int
+	for i, p := range fn.Params {
+		if _, ok := p.Type().Underlying().(*types.Chan); ok {
+			chanParams = append(chanParams, i)
+		}
+	}
+	if len(chanParams) == 0 {
+		return nil, nil
+	}
+	var releases, mayClose []bool
+	for _, i := range chanParams {
+		p := fn.Params[i]
+		var rels []ssa.Instruction
+		closed := false
+		var walkChan func(v ssa.Value) bool
+		walkChan = func(v ssa.Value) bool {
+			refs := v.Referrers()
+			if refs == nil {
+				return false
+			}
+			for _, r := range *refs {
+				switch r := r.(type) {
+				case *ssa.DebugRef:
+				case *ssa.ChangeType:
+					if _, ok := r.Type().Underlying().(*types.Chan); !ok || !walkChan(r) {
+						return false
+					}
+				case *ssa.Send:
+					if r.X == v {
+						return false
+					}
+					rels = append(rels, r)
+				case *ssa.Select:
+					for _, s := range r.States {
+						if s.Send == v {
+							return false
+						}
+						if s.Chan == v {
+							if s.Dir != types.SendOnly {
+								return false
+							}
+							rels = append(rels, r)
+						}
+					}
+				case *ssa.Call:
+					if !walkChanCall(r, r.Common(), v, &rels, &closed, fn, st) {
+						return false
+					}
+				case *ssa.Defer:
+					if !walkChanCall(r, r.Common(), v, &rels, &closed, fn, st) {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+			return true
+		}
+		if !walkChan(p) || len(rels) == 0 {
+			continue
+		}
+		// Check that every release in rels runs after all accesses to other parameters/freevars.
+		otherRegion := map[*node]bool{}
+		for j, op := range fn.Params {
+			if j == i {
+				continue
+			}
+			if n := g.val(op); n != nil {
+				for c := range g.region(n) {
+					otherRegion[c] = true
+				}
+			}
+		}
+		for _, fv := range fn.FreeVars {
+			if n := g.val(fv); n != nil {
+				for c := range g.region(n) {
+					otherRegion[c] = true
+				}
+			}
+		}
+		var accesses []ssa.Instruction
+		var defers []*ssa.Defer
+		if len(otherRegion) > 0 {
+			ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+				if _, dbg := ins.(*ssa.DebugRef); dbg {
+					return
+				}
+				var opBuf [8]*ssa.Value
+				for _, op := range ins.Operands(opBuf[:0]) {
+					if op == nil || *op == nil {
+						continue
+					}
+					if n := g.nodes[*op]; n != nil && otherRegion[n.find()] {
+						accesses = append(accesses, ins)
+						if d, ok := ins.(*ssa.Defer); ok {
+							defers = append(defers, d)
+						}
+						return
+					}
+				}
+			})
+		}
+		if !releasedClean(rels, accesses, defers) {
+			continue
+		}
+		if releases == nil {
+			releases = make([]bool, len(fn.Params))
+			mayClose = make([]bool, len(fn.Params))
+		}
+		releases[i] = true
+		mayClose[i] = closed
+	}
+	return releases, mayClose
+}
+
+func walkChanCall(ins ssa.Instruction, cc *ssa.CallCommon, v ssa.Value, rels *[]ssa.Instruction, closed *bool, fn *ssa.Function, st *state) bool {
+	if cc.IsInvoke() || cc.Value == v {
+		return false
+	}
+	if b, ok := cc.Value.(*ssa.Builtin); ok {
+		switch b.Name() {
+		case "len", "cap":
+			return true
+		case "close":
+			*rels = append(*rels, ins)
+			*closed = true
+			return true
+		}
+		return false
+	}
+	callee := cc.StaticCallee()
+	if callee == nil || callee == fn {
+		return false
+	}
+	argIdx := -1
+	for i, a := range cc.Args {
+		if a == v {
+			if argIdx >= 0 {
+				return false
+			}
+			argIdx = i
+		}
+	}
+	if argIdx < 0 {
+		return false
+	}
+	cs := st.summary(callee)
+	if !cs.chanReleases(argIdx) {
+		return false
+	}
+	*rels = append(*rels, ins)
+	if cs.chanMayClose(argIdx) {
+		*closed = true
+	}
+	return true
+}
+
+// fieldPathFrom returns the dot-separated struct field path from root to v if v is a chain of
+// *ssa.FieldAddr instructions rooted at root, or ("", false) otherwise.
+func fieldPathFrom(v, root ssa.Value) (string, bool) {
+	if v == root {
+		return "", true
+	}
+	var parts []string
+	cur := v
+	for cur != root {
+		fa, ok := cur.(*ssa.FieldAddr)
+		if !ok {
+			return "", false
+		}
+		ptr, ok := fa.X.Type().Underlying().(*types.Pointer)
+		if !ok {
+			return "", false
+		}
+		st, ok := ptr.Elem().Underlying().(*types.Struct)
+		if !ok || fa.Field < 0 || fa.Field >= st.NumFields() {
+			return "", false
+		}
+		parts = append(parts, st.Field(fa.Field).Name())
+		cur = fa.X
+	}
+	slices.Reverse(parts)
+	return strings.Join(parts, "."), true
+}
+
+// computeFutureProtocol detects single-use request-reply struct methods on receiver 0:
+//   - initField: method stores a fresh MakeChan into a channel field of receiver 0 without leaking it.
+//   - waitField: method receives from a channel field of receiver 0 without sending/closing/leaking it.
+func computeFutureProtocol(fn *ssa.Function, s *summary, st *state) (initField, waitField string) {
+	if len(fn.Blocks) == 0 || len(fn.Params) == 0 || s.leaks(0) {
+		return "", ""
+	}
+	recv := fn.Params[0]
+	ptr, ok := recv.Type().Underlying().(*types.Pointer)
+	if !ok {
+		return "", ""
+	}
+	if _, ok := ptr.Elem().Underlying().(*types.Struct); !ok {
+		return "", ""
+	}
+
+	var initCandidates []string
+	var waitCandidates []string
+	sentOrClosedFields := map[string]bool{}
+
+	for _, b := range fn.Blocks {
+		for _, ins := range b.Instrs {
+			switch x := ins.(type) {
+			case *ssa.Store:
+				if _, isMk := x.Val.(*ssa.MakeChan); isMk {
+					if path, ok := fieldPathFrom(x.Addr, recv); ok && path != "" {
+						initCandidates = append(initCandidates, path)
+					}
+				}
+			case *ssa.UnOp:
+				if x.Op == token.ARROW {
+					if ld, ok := x.X.(*ssa.UnOp); ok && ld.Op == token.MUL {
+						if path, ok := fieldPathFrom(ld.X, recv); ok && path != "" {
+							waitCandidates = append(waitCandidates, path)
+						}
+					}
+				}
+			case *ssa.Select:
+				for _, state := range x.States {
+					ld, ok := state.Chan.(*ssa.UnOp)
+					if !ok || ld.Op != token.MUL {
+						continue
+					}
+					path, ok := fieldPathFrom(ld.X, recv)
+					if !ok || path == "" {
+						continue
+					}
+					if state.Dir == types.RecvOnly {
+						waitCandidates = append(waitCandidates, path)
+					} else if state.Dir == types.SendOnly {
+						sentOrClosedFields[path] = true
+					}
+				}
+			case *ssa.Send:
+				if ld, ok := x.Chan.(*ssa.UnOp); ok && ld.Op == token.MUL {
+					if path, ok := fieldPathFrom(ld.X, recv); ok && path != "" {
+						sentOrClosedFields[path] = true
+					}
+				}
+			case *ssa.Call:
+				cc := x.Common()
+				if cc.IsInvoke() {
+					continue
+				}
+				if bi, ok := cc.Value.(*ssa.Builtin); ok && bi.Name() == "close" && len(cc.Args) == 1 {
+					if ld, ok := cc.Args[0].(*ssa.UnOp); ok && ld.Op == token.MUL {
+						if path, ok := fieldPathFrom(ld.X, recv); ok && path != "" {
+							sentOrClosedFields[path] = true
+						}
+					}
+					continue
+				}
+				callee := cc.StaticCallee()
+				if callee == nil || callee == fn || len(cc.Args) == 0 {
+					continue
+				}
+				prefix, ok := fieldPathFrom(cc.Args[0], recv)
+				if !ok {
+					continue
+				}
+				cs := st.summary(callee)
+				if cs.futureInit != "" {
+					p := cs.futureInit
+					if prefix != "" {
+						p = prefix + "." + p
+					}
+					initCandidates = append(initCandidates, p)
+				}
+				if cs.futureWait != "" {
+					for _, wp := range strings.Split(cs.futureWait, ",") {
+						if wp != "" {
+							waitCandidates = append(waitCandidates, joinFieldPath(prefix, wp))
+						}
+					}
+				}
+			}
+		}
+	}
+
+	slices.Sort(initCandidates)
+	initCandidates = slices.Compact(initCandidates)
+	if len(initCandidates) == 1 && !sentOrClosedFields[initCandidates[0]] {
+		initField = initCandidates[0]
+	}
+
+	slices.Sort(waitCandidates)
+	waitCandidates = slices.Compact(waitCandidates)
+	var cleanWait []string
+	for _, w := range waitCandidates {
+		if !sentOrClosedFields[w] {
+			cleanWait = append(cleanWait, w)
+		}
+	}
+	if len(cleanWait) > 0 {
+		waitField = strings.Join(cleanWait, ",")
+	}
+	return initField, waitField
 }

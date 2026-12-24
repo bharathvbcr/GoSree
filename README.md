@@ -12,7 +12,7 @@
 [![Runtime Overhead](https://img.shields.io/badge/runtime%20overhead-0%20bytes%20%2F%200%20instrs-2ea44f?style=flat-square)](docs/TOOLING_AND_ERASURE.md)
 [![Go Race Corpus](https://img.shields.io/badge/race%20corpus%20recall-229%2F234%20(97.9%25)-00ADD8?style=flat-square)](#measured-on-the-go-race-detectors-corpus)
 
-[Quick Start](#quick-start) · [Capabilities](#capability--directive-overview) · [Rules (`SAFE` / `BORROW` / `CAP` / `ERR`)](#rules--diagnostics) · [How It Works](#how-it-works) · [Fork-Join](#fork-join) · [Race Corpus](#measured-on-the-go-race-detectors-corpus) · [Docs](docs/)
+[Quick Start](#quick-start) · [Capabilities](#capability--directive-overview) · [Rules (`SAFE` / `BORROW` / `CAP` / `ERR` / `SYNC`)](#rules--diagnostics) · [How It Works](#how-it-works) · [Fork-Join](#fork-join) · [Race Corpus](#measured-on-the-go-race-detectors-corpus) · [Docs](docs/)
 
 </div>
 
@@ -42,7 +42,7 @@ The code stays plain, idiomatic Go: annotations are comments (`//gosree:`) or ze
 | **Read-Only Borrow (`\rob`)** | `//gosree:rob p` · `//gosree:ref p` · `//gosree:rob` on a local binding | `cap.Ref[T]` / `cap.Rob[T]` | Stack-confined shared read-only borrow (`&T`); multiple readers allowed, no concurrent `\mub`, no heap/goroutine escape | `BORROW001`–`004`, `CAP003` |
 | **Guarded Memory** | `//gosree:guarded_by mu [x, y]` | — | Unexported struct field, package global, or local variable accessed only while mutex `mu` is held (`RLock` for reads, `Lock` for writes) | `SAFE009`; `SAFE007` for a malformed declaration |
 | **Lock Precondition** | `//gosree:holds mu` | — | Function or method requires caller to hold `mu` on every incoming CFG path and must not unlock it | `SAFE007` (unlocks `mu`), `SAFE009` (called without `mu`) |
-| **Escape Hatch** | `//gosree:unsafe <reason>` | — | Audited, reason-mandatory suppression for a declaration, transfer, or statement; counted in the module hatch ratio | `SAFE007` (missing reason), `ownership.Stats` |
+| **Escape Hatch** | `//gosree:unsafe(RULE[,RULE]) <reason>` | — | Audited, reason-mandatory suppression of the named rules for a declaration, transfer, or statement; mutes only findings at its own position; counted in the module hatch ratio | `SAFE007` (missing rule list, unknown rule or missing reason), `ownership.Stats` |
 
 Those are all the verbs: `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut`, `ref`. The block form `/*gosree:mut*/` reads the same way. A comment that looks like a directive but is not one (`// gosree:iso p`, `//Gosree:holds mu`) is reported as `SAFE007` so it cannot silently do nothing; a comment with any other prefix is plain prose.
 
@@ -63,10 +63,12 @@ flowchart TD
     end
 
     subgraph Passes ["GoSree Static Analysis Passes"]
-        UnsafeBan["Unsafe Ban Pass\n(passes/unsafeban)\nSAFE001"]
-        Borrow["Second-Class Borrow Checker\n(passes/borrow)\nBORROW001 - BORROW004"]
-        Ownership["Ownership & Capabilities Pass\n(passes/ownership)\nSAFE002 - SAFE009, CAP003"]
+        UnsafeBan["Unsafe Ban Pass (safeunsafe)\n(passes/unsafeban)\nSAFE001"]
+        Borrow["Second-Class Borrow Checker (borrow)\n(passes/borrow)\nBORROW001 - BORROW004"]
+        Ownership["Ownership & Capabilities Pass (safeownership)\n(passes/ownership)\nSAFE002 - SAFE010, CAP003"]
         Errcheck["Error-Discipline Pass (safeerr)\n(passes/errcheck)\nERR001 - ERR005"]
+        SyncProto["Sync Primitive Protocol Pass (syncproto)\n(passes/syncproto)\nSYNC001 - SYNC003"]
+        Stale["Stale Escape-Hatch Pass (safestale)\n(internal/annot/stale)\nSAFE007 (stale //gosree:unsafe)"]
     end
 
     subgraph Engines ["Core Analysis Engines"]
@@ -96,6 +98,8 @@ flowchart TD
     Parser --> UnsafeBan
     Annot --> Errcheck
     SSA --> Errcheck
+    Annot --> SyncProto
+    SSA --> SyncProto
     Errcheck --> Wire
     Wire --> Solver
 
@@ -105,10 +109,18 @@ flowchart TD
     Ownership --> ForkJoin
     Ownership --> ImmValidator
 
+    UnsafeBan --> Stale
+    Borrow --> Stale
+    Ownership --> Stale
+    Errcheck --> Stale
+    SyncProto --> Stale
+
     UnsafeBan --> Driver
     Borrow --> Driver
     Ownership --> Driver
     Errcheck --> Driver
+    SyncProto --> Driver
+    Stale --> Driver
     Driver --> Vet
     Driver --> Gate
     Src --> Eraser
@@ -116,17 +128,17 @@ flowchart TD
 
 ### Analyzers
 
-`cmd/gosree` registers five analyzers, in this order ([`cmd/gosree/main.go`](cmd/gosree/main.go)):
+`cmd/gosree` and `gosree-gate` register seven analyzers, in this order (`Analyzers()` in [`internal/pipeline`](internal/pipeline/pipeline.go)):
 
 | Analyzer (`-NAME` flag) | Package | Rules |
 |---|---|---|
 | `safeannot` | [`internal/annot`](internal/annot/annot.go) | Directive parsing; `SAFE007` (malformed directives, near misses, bad `guarded_by` declarations, missing hatch reasons) |
 | `safeunsafe` | [`passes/unsafeban`](passes/unsafeban/unsafeban.go) | `SAFE001` |
-| `safeownership` | [`passes/ownership`](passes/ownership/ownership.go) | `SAFE002`–`SAFE006`, `SAFE007` (a `holds` function that unlocks its mutex), `SAFE008`, `SAFE009`, `CAP003` |
+| `safeownership` | [`passes/ownership`](passes/ownership/ownership.go) | `SAFE002`–`SAFE006`, `SAFE007` (a `holds` function that unlocks its mutex), `SAFE008`, `SAFE009`, `SAFE010`, `CAP003` |
 | `borrow` | [`passes/borrow`](passes/borrow/borrow.go) | `BORROW001`–`BORROW004` |
 | `safeerr` | [`passes/errcheck`](passes/errcheck/errcheck.go) | `ERR001`–`ERR005` |
-
-A sixth analyzer, `safestale` ([`internal/annot/stale`](internal/annot/stale/stale.go)), requires the five above and reports escape hatches that mute nothing (`SAFE007`). The driver does not register it; `cmd/gosree-corpus` runs it to count stale hatches (`unsafe_stale`), and its own tests run it.
+| `syncproto` | [`passes/syncproto`](passes/syncproto/syncproto.go) | `SYNC001`–`SYNC003` |
+| `safestale` | [`internal/annot/stale`](internal/annot/stale/stale.go) | `SAFE007` for escape hatches that mute nothing; it requires the six above, so it runs after every pass that mutes. `cmd/gosree-corpus` also runs it to count stale hatches (`unsafe_stale`) |
 
 ---
 
@@ -134,16 +146,18 @@ A sixth analyzer, `safestale` ([`internal/annot/stale`](internal/annot/stale/sta
 
 ### 1. Build the Analyzer
 
-The error-discipline pass (`safeerr`) solves its dataflow lattice in a Rust engine linked in-process through [Gusset](https://github.com/bharathvbcr/gusset). With cgo on a unix target, build the Rust archive first:
+The error-discipline pass (`safeerr`) solves its dataflow lattice in a Rust engine linked in-process through [Gusset](https://github.com/bharathvbcr/gusset). With cgo on a unix target, build and stage the Rust archive first:
 
 ```bash
-# Prerequisites: a Rust toolchain, and the gusset checkout as a sibling directory (../gusset)
-(cd rust && cargo build --release)     # produces rust/target/release/libgusset.a (gitignored)
+# Prerequisites: a Rust toolchain, an objcopy tool (llvm-objcopy, rust-objcopy via
+# `rustup component add llvm-tools`, or GNU objcopy on Linux; or set OBJCOPY), and
+# the gusset checkout as a sibling directory (../gusset)
+bash scripts/build-gusset.sh           # builds rust/target/release/libgusset.a and stages rust/target/gusset/libgusset.a (gitignored)
 go build -o build/gosree ./cmd/gosree
 ```
 
 - **Sibling checkout:** `rust/gusset-engine` depends on `../../../gusset/crates/gusset` by path, so gusset must sit next to this repository. Check it out at the commit `go.mod` pins (`0ab48ca`). The Go half of gusset comes from that module version, and the two halves must match ([Tooling §1.5](docs/TOOLING_AND_ERASURE.md#15-build-prerequisites-rust-engine-and-the-pure-go-fallback)).
-- **Skipping `cargo build` fails at link time:** the cgo directive in [`internal/gusseterr/engine_unix.go`](internal/gusseterr/engine_unix.go) adds `-L rust/target/release`. Without that archive `go build ./cmd/gosree` ends with `ld: library 'gusset' not found`.
+- **Staging step (`scripts/stage-gusset.sh`):** `scripts/build-gusset.sh` runs `cargo build --manifest-path rust/Cargo.toml --locked --release` and then `bash scripts/stage-gusset.sh`, which strips LTO bitcode sections and writes `rust/target/gusset/libgusset.a`. Skipping this step fails at link time: the cgo directive in [`internal/gusseterr/engine_unix.go`](internal/gusseterr/engine_unix.go) adds `-L rust/target/gusset`, and without that staged archive `go build ./cmd/gosree` ends with `ld: library 'gusset' not found`. If you already built `rust/target/release/libgusset.a`, you can run `bash scripts/stage-gusset.sh` directly.
 - **No checkout:** `CGO_ENABLED=0 go install github.com/bharathvbcr/gosree/cmd/gosree@latest` installs the pure-Go build. `go install` cannot build the Rust archive, so the Rust solver needs a checkout.
 - **Without cgo (`CGO_ENABLED=0`) or on a non-unix target** no Rust is needed: [`engine_other.go`](internal/gusseterr/engine_other.go) solves with the pure-Go reference oracle ([`oracle.go`](internal/gusseterr/oracle.go)), whose output is byte-identical to the Rust engine's (`TestDifferentialParityRandomizedCFGs` compares them on 250 randomized frames when the native engine is active). Findings are the same; only speed and heap use differ. `errcheck.Summary.UsedRustGusset` reports which engine ran.
 
@@ -188,18 +202,20 @@ go test -timeout 30m ./tests/stress
 
 ### 5. Optional: Gate `go build` itself (`cmd/gosree-gate`)
 
-`cmd/gosree-gate` is a `-toolexec` wrapper. It runs GoSree on each package before the compiler writes that package's object file, and stops the build when anything is reported:
+`cmd/gosree-gate` is a `-toolexec` wrapper. It runs GoSree via `go/analysis/unitchecker` on each package before the compiler writes that package's object file, and stops the build when anything is reported:
 
 ```bash
 go build -o build/gosree ./cmd/gosree
 go build -o build/gosree-gate ./cmd/gosree-gate
-go build -toolexec=$(pwd)/build/gosree-gate -a ./...
+go build -toolexec=$(pwd)/build/gosree-gate ./...
 ```
 
-- **Finds the checker** at `$GOSREE_BIN`, next to `gosree-gate`, or on `PATH`. With none, it runs the five analyzers in-process.
-- **Fails closed.** A finding, or an analysis that cannot finish, makes the compile step exit 3 before any object file is written, and `go build` then exits 1. A clean package compiles as usual.
-- **Exempts only the real standard library.** `-gcflags=-std` and symlinks into `GOROOT` do not exempt your own code. Third-party dependencies are analysed too, with no allowlist.
-- **Pass `-a`, or use a separate `GOCACHE`.** A package already in the build cache from a build without the gate is not recompiled, so the gate never sees it.
+- **Salted `GOCACHE` keys (no `-a` required).** `gosree-gate` salts `compile -V=full` with a deterministic fingerprint of `gosree-gate`, `gosree`, and the active policy, so gated builds never reuse ungated `GOCACHE` artifacts while unchanged gated builds remain incremental.
+- **Single-pass `unitchecker` with sidecar `.vetx` fact reuse.** Each compiled package is analysed once using `-importcfg` and cached `.vetx` facts (`$GOSREE_GATE_CACHE` or `$GOCACHE/gosree-vetx`), avoiding transitive re-analysis. Missing sidecar `.vetx` entries fail closed with a rebuild diagnostic.
+- **Finds the checker** at `$GOSREE_BIN`, next to `gosree-gate`, or on `PATH` (invoked in `unitchecker` mode). With none, it runs its built-in `unitchecker` driver with the same seven analyzers.
+- **Fails closed.** A finding, policy error, missing sidecar `.vetx` entry, or analysis failure makes the compile step exit 3 before any object file is written, and `go build` then exits 1.
+- **Exempts only the real standard library.** `-gcflags=-std`, symlinks into `GOROOT`, and mixed user/cgo files do not exempt your own code.
+- **Configurable third-party policy.** Defaults to strict `enforce` for all non-stdlib packages. Configure per-prefix `enforce`, `facts-only` (`VetxOnly: true`, preserving cross-package `ownership` and `errcheck` facts), or `skip` rules via `$GOSREE_GATE_POLICY` or `.gosree-gate.json`.
 - `go test`, `go run` and `go install` take the same `-toolexec` flag.
 
 Details, exit statuses and limits: [Tooling §1.6](docs/TOOLING_AND_ERASURE.md#16-build-gate-cmdgosree-gate).
@@ -220,7 +236,7 @@ build/gosree-erase -w ./...        # rewrite files in place atomically
 Comprehensive guides, specifications, and reference manuals are located in [`docs/`](docs/) and [`specs/`](specs/):
 
 - 📘 **[Architecture & Subsystem Design](docs/ARCHITECTURE.md)**: Deep dive into the static analysis pipeline, Steensgaard alias graph with pointer depths, SSA CFG traversal, and module interactions.
-- 📋 **[Rules & Diagnostics Reference](docs/RULES.md)**: Complete catalog of all diagnostic codes (`SAFE001`–`SAFE009`, `BORROW001`–`BORROW004`, `CAP003`, `ERR001`–`ERR005`) with failing/passing examples and remediation patterns.
+- 📋 **[Rules & Diagnostics Reference](docs/RULES.md)**: Complete catalog of all diagnostic codes (`SAFE001`–`SAFE010`, `BORROW001`–`BORROW004`, `CAP003`, `ERR001`–`ERR005`, `SYNC001`–`SYNC003`) with failing/passing examples and remediation patterns.
 - 🏷️ **[Directives & Capability Markers](docs/DIRECTIVES.md)**: Specification for comment directives (`//gosree:...`), attachment rules, and `cap.*` marker types.
 - ⏳ **[Second-Class Borrows & Non-Lexical Lifetimes (NLL)](docs/BORROW_CHECKING_AND_NLL.md)**: How second-class borrows avoid Rust's explicit lifetime parameters (`'a`), storage constraints, and flow-sensitive SSA conflict resolution.
 - 🔀 **[Concurrency Model & Goroutine Boundaries](docs/CONCURRENCY_MODEL.md)**: Goroutine boundary invariants, spawner taxonomy, fork-join join points, HTTP handler self-races, and mutex locksets.
@@ -242,9 +258,10 @@ Comprehensive guides, specifications, and reference manuals are located in [`doc
 | [**SAFE004**](docs/RULES.md#safe004-moved-value-escapes-elsewhere) | `passes/ownership` | A moved value also escapes elsewhere (stored in a package variable, kept by a callee, returned) |
 | [**SAFE005**](docs/RULES.md#safe005-deep-immutability-violation) | `passes/ownership` | A `//gosree:imm` type is malformed, written after its composite literal, or modified after loading from a concurrent container (`atomic.Pointer[T].Load`, `sync.Map.Load`) |
 | [**SAFE006**](docs/RULES.md#safe006-package-global-mutation) | `passes/ownership` | A package variable is written outside initialisation and is not `//gosree:guarded_by`; reported once at the declaration, with each write as a related position |
-| [**SAFE007**](docs/RULES.md#safe007-malformed-directive) | `internal/annot` | A malformed `//gosree:` directive, a comment that reads as one but is not (`// gosree:iso p`), a `//gosree:holds` function that unlocks its mutex, or an invalid `guarded_by` declaration |
+| [**SAFE007**](docs/RULES.md#safe007-malformed-directive) | `internal/annot` + `internal/annot/stale` | A malformed `//gosree:` directive, a comment that reads as one but is not (`// gosree:iso p`), a `//gosree:holds` function that unlocks its mutex, an invalid `guarded_by` declaration, or a stale `//gosree:unsafe` escape hatch (reported by `safestale` by default) |
 | [**SAFE008**](docs/RULES.md#safe008-self-racing-handler-writes) | `passes/ownership` | A handler (a callback that runs concurrently with itself) writes memory it shares with its other invocations: what it captured, or its receiver |
 | [**SAFE009**](docs/RULES.md#safe009-guarded-memory-access-violation) | `passes/ownership` | `//gosree:guarded_by` memory is accessed without its mutex held, a `//gosree:holds` function is called without it, or a value read from guarded memory leaves the lock |
+| [**SAFE010**](docs/RULES.md#safe010-atomic-discipline-violation) | `passes/ownership` | Plain read or write of memory that is also written through `sync/atomic` outside initialisation |
 | [**BORROW001**](docs/RULES.md#borrow001-second-class-borrow-storage-violation) | `passes/borrow` | Second-class borrow stored in a struct field, package global variable (including package-level function literals), or sent on a channel (transient stack structs excepted) |
 | [**BORROW002**](docs/RULES.md#borrow002-conflicting-borrows) | `passes/borrow` | Conflicting simultaneous mutable borrows or mutable-immutable aliasing (NLL flow-sensitive across same-line statements, loop back-edges, and backward-goto loops) |
 | [**BORROW003**](docs/RULES.md#borrow003-owner-mutation-during-active-borrow) | `passes/borrow` | Owner variable mutated or moved while an active second-class borrow exists |
@@ -255,6 +272,9 @@ Comprehensive guides, specifications, and reference manuals are located in [`doc
 | [**ERR003**](docs/RULES.md#err003-shadowed-overwritten-or-inverted-error) | `passes/errcheck` + `rust/gosree-errsolve` | Error lost via inner `err :=` shadow, unread overwrite, or `if err != nil { return nil }` |
 | [**ERR004**](docs/RULES.md#err004-typed-nil-concrete-error-interface-boxing) | `passes/errcheck` + `rust/gosree-errsolve` | Concrete `*T` error pointer that may be `nil` boxed into an `error` interface |
 | [**ERR005**](docs/RULES.md#err005-writable-resource-close-error-discarded) | `passes/errcheck` + `rust/gosree-errsolve` | `Close()` / `defer f.Close()` on writable or written resource discards flush error |
+| [**SYNC001**](docs/RULES.md#sync001-concurrent-channel-send-or-close-violation) | `passes/syncproto` | Concurrent channel send-vs-close or double-close across goroutines or helper callees |
+| [**SYNC002**](docs/RULES.md#sync002-non-copyable-sync-primitive-overwrite-or-copy) | `passes/syncproto` | Overwrite or by-value copy of a shared non-copyable `sync` or `sync/atomic` primitive |
+| [**SYNC003**](docs/RULES.md#sync003-waitgroup-add-racing-with-wait) | `passes/syncproto` | `sync.WaitGroup.Add` called in a child goroutine concurrently with `Wait` without a synchronization barrier |
 
 ---
 
@@ -374,7 +394,7 @@ func update(p *int) { *p++ }
 //gosree:rob p          // on a func: parameter p is a read-only second-class borrow (&T)
 func read(p *int) int { return *p }
 
-//gosree:unsafe <reason> // exempts the next statement, or the whole function from its doc comment
+//gosree:unsafe(SAFE003) <reason> // mutes the named rules in the next statement, or the whole function from its doc comment
 
 type Server struct {
 	mu   sync.Mutex
@@ -589,9 +609,9 @@ Per annotated test, the categories without the directives and with them, as pred
 go run ./cmd/gosree-corpus -module ~/src/service [-tests] [packages]
 ```
 
-This analyses any module (patterns default to `./...`) and prints, per package and in total, the transfers GoSree checked, how many needed `//gosree:unsafe` (a transfer counts once, and only if the directive actually muted a finding), the findings the ownership pass muted, and the findings that remain. The JSON goes to `build/module-report.json`. With `-tests`, each package is counted once through its test variant, so no file is counted twice. It reads `ownership.Stats`, which the analyzer returns for every package, and the stale analyzer's result, so a driver never parses diagnostic text.
+This analyses any module (patterns default to `./...`) and prints, per package and in total, the transfers GoSree checked, how many needed `//gosree:unsafe` (a transfer counts once, when at least one finding it caused was muted, at the transfer, at a use after it or at a write in a handler it registered), the findings the ownership pass muted, and the findings that remain. The JSON goes to `build/module-report.json`. With `-tests`, each package is counted once through its test variant, so no file is counted twice. It reads `ownership.Stats`, which the analyzer returns for every package, and the stale analyzer's result, so a driver never parses diagnostic text.
 
-The hatch ratio, suppressed transfers over transfers, is the measurand of the [abandon criterion](docs/ROADMAP.md). Callbacks count as transfers, so a `net/http` service's handlers are in the denominator. Goroutines started by a library function missing from the spawner table are not. Beside the ratio the report counts:
+The hatch ratio, suppressed transfers over transfers, is the measurand of the [abandon criterion](docs/ROADMAP.md). Callbacks count as transfers, so a `net/http` service's handlers are in the denominator. Goroutines started by a library function missing from the spawner table are not. The numerator changed on the analysis stack (2026-12-19): a transfer now counts when any finding it caused was muted, wherever the hatch sits, where before only a mute at the transfer itself counted, so ratios measured earlier, the reference service figures in the ROADMAP among them, are not comparable with ratios measured now. Beside the ratio the report counts:
 - flagged transfers (any finding, muted or not) and clean ones;
 - `//gosree:unsafe` directives that muted nothing (`unsafe_stale`), taken from `safestale` after every pass that mutes (borrow and errcheck run as its dependencies);
 - the checked claims: `guarded_by`, `holds`, valid imm types and iso parameters.
@@ -654,7 +674,7 @@ go test ./tests/stress -short               # markers and harness self-tests onl
 go test ./tests/stress -run TestStress -v   # print the per-rule HIT / MISS / FP ledger
 ```
 
-The stress ledger records **622 hits locked**, 178 known misses, 46 known false positives, and 0 crashes across 144 fixture packages in 134 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-11-11). Of its 58 runtime witnesses, 21 are convicted statically (`HIT` only).
+The stress ledger records **776 hits locked**, 87 known misses, 44 known false positives, and 0 crashes across 146 fixture packages in 136 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-12-20). Of its 58 runtime witnesses, 47 are convicted statically (`HIT` only).
 
 Each rule has `analysistest` cases with `// want` expectations, so a disabled rule fails its test:
 - [`cmd/gosree/`](cmd/gosree/main.go): the multichecker driver for standalone and `go vet -vettool` execution, with the exit-code and flag preflight ([`preflight.go`](cmd/gosree/preflight.go), tested in `cmd/gosree/preflight_test.go` and `cmd/gosree/main_test.go`).

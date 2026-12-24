@@ -12,7 +12,7 @@ This document describes the architectural subsystems, static analysis pipelines,
 
 ## 1. High-Level System Architecture
 
-`gosree` operates as a set of modular analyzers built on the official Go analysis framework (`golang.org/x/tools/go/analysis`, pinned in [`go.mod`](../go.mod)) and the SSA intermediate representation (`golang.org/x/tools/go/ssa`). The driver is `cmd/gosree`, a `multichecker` that registers five analyzers: `annot`, `safeunsafe`, `safeownership`, `borrow` and `safeerr`.
+`gosree` operates as a set of modular analyzers built on the official Go analysis framework (`golang.org/x/tools/go/analysis`, pinned in [`go.mod`](../go.mod)) and the SSA intermediate representation (`golang.org/x/tools/go/ssa`). The driver is `cmd/gosree`, a `multichecker` that registers the seven analyzers of `pipeline.Analyzers()`: `safeannot`, `safeunsafe`, `safeownership`, `borrow`, `safeerr`, `syncproto` and `safestale`.
 
 ```mermaid
 flowchart TD
@@ -27,10 +27,12 @@ flowchart TD
     end
 
     subgraph Passes ["GoSree Static Analysis Passes"]
-        UnsafeBan["Unsafe Ban Pass\n(passes/unsafeban)\nSAFE001"]
-        Borrow["Second-Class Borrow Checker\n(passes/borrow)\nBORROW001 - BORROW004"]
-        Ownership["Ownership & Capabilities Pass\n(passes/ownership)\nSAFE002 - SAFE006, SAFE008, SAFE009, CAP003"]
+        UnsafeBan["Unsafe Ban Pass\n(passes/unsafeban, safeunsafe)\nSAFE001"]
+        Borrow["Second-Class Borrow Checker\n(passes/borrow, borrow)\nBORROW001 - BORROW004"]
+        Ownership["Ownership & Capabilities Pass\n(passes/ownership, safeownership)\nSAFE002 - SAFE006, SAFE008 - SAFE010, CAP003"]
         ErrCheck["Error Discipline Pass\n(passes/errcheck, safeerr)\nERR001 - ERR005"]
+        SyncProto["Sync Primitive Protocol Pass\n(passes/syncproto, syncproto)\nSYNC001 - SYNC003"]
+        Stale["Stale Escape-Hatch Pass\n(internal/annot/stale, safestale)\nSAFE007 (stale //gosree:unsafe)"]
     end
 
     subgraph CoreEngines ["Core Analysis Engines"]
@@ -42,7 +44,7 @@ flowchart TD
         Lower["SSA CFG lowering + AST scan\n(passes/errcheck/lower.go, astscan.go)"]
         Bridge["Wire frame GSE1 / GSR1\n(internal/gusseterr)"]
         RustEngine["Rust solver via gusset\n(rust/gosree-errsolve)\nunix and cgo only"]
-        GoOracle["Pure-Go reference oracle\n(internal/gusseterr/oracle.go)\n!unix or !cgo"]
+        GoOracle["Pure-Go reference oracle\n(internal/gusseterr/oracle.go)\n!(linux || darwin) or !cgo"]
     end
 
     subgraph Tooling ["Toolchain & Drivers"]
@@ -59,9 +61,11 @@ flowchart TD
     Annot --> Borrow
     Annot --> Ownership
     Annot --> ErrCheck
+    Annot --> SyncProto
     SSA --> Borrow
     SSA --> Ownership
     SSA --> ErrCheck
+    SSA --> SyncProto
     UnsafeBan --> Ownership
 
     Borrow --> NLL
@@ -74,10 +78,18 @@ flowchart TD
     Bridge --> RustEngine
     Bridge --> GoOracle
 
+    UnsafeBan --> Stale
+    Borrow --> Stale
+    Ownership --> Stale
+    ErrCheck --> Stale
+    SyncProto --> Stale
+
     UnsafeBan --> Driver
     Borrow --> Driver
     Ownership --> Driver
     ErrCheck --> Driver
+    SyncProto --> Driver
+    Stale --> Driver
     Driver --> Vet
     Driver --> Gate
     Src --> Eraser
@@ -87,19 +99,21 @@ flowchart TD
 
 ## 2. Pipeline Execution Sequence
 
-When `gosree` analyzes a package, the analysis framework orders the analyzers by their `Requires` lists. `annot` and `buildssa` require nothing among them. `safeunsafe` requires `annot`; `safeownership` requires `annot`, `safeunsafe` and `buildssa`; `borrow` and `safeerr` each require `annot` and `buildssa`. Nothing orders `borrow` and `safeerr` relative to the `safeunsafe`-then-`safeownership` chain, so the diagram shows them as independent branches.
+When `gosree` analyzes a package, the analysis framework orders the analyzers by their `Requires` lists. `safeannot` (`internal/annot`) and `buildssa` require nothing among them. `safeunsafe` requires `safeannot`; `safeownership` requires `safeannot`, `safeunsafe`, and `buildssa`; `borrow`, `safeerr`, and `syncproto` each require `safeannot` and `buildssa`. Nothing orders `borrow`, `safeerr`, and `syncproto` relative to the `safeunsafe`-then-`safeownership` chain, so the diagram shows them as independent branches. Finally, `safestale` (`internal/annot/stale`) requires all six preceding analyzers (`safeannot`, `safeunsafe`, `safeownership`, `borrow`, `safeerr`, and `syncproto`), so it runs after every muting pass finishes and reports any `//gosree:unsafe` escape hatch that muted nothing (`SAFE007`).
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Driver as cmd/gosree (multichecker)
-    participant Annot as internal/annot
+    participant Annot as internal/annot (safeannot)
     participant SSA as buildssa
-    participant Unsafe as passes/unsafeban
-    participant Borrow as passes/borrow
-    participant Own as passes/ownership
-    participant Err as passes/errcheck
+    participant Unsafe as passes/unsafeban (safeunsafe)
+    participant Borrow as passes/borrow (borrow)
+    participant Own as passes/ownership (safeownership)
+    participant Err as passes/errcheck (safeerr)
     participant Solver as internal/gusseterr (Rust or Go oracle)
+    participant Sync as passes/syncproto (syncproto)
+    participant Stale as internal/annot/stale (safestale)
 
     Driver->>Annot: Parse comments, build annot.Index (SAFE007 for malformed directives)
     Annot-->>Driver: *annot.Index
@@ -110,28 +124,34 @@ sequenceDiagram
         Driver->>Unsafe: SAFE001 checks on AST and imports
         Unsafe-->>Driver: Diagnostics (unsafe members, cgo, linkname, noescape, assembly, reflect writes)
         Note over Driver,Own: safeownership requires safeunsafe
-        Driver->>Own: Run safeownership (Requires: annot, safeunsafe, buildssa)
+        Driver->>Own: Run safeownership (Requires: safeannot, safeunsafe, buildssa)
         Own->>Own: Validate //gosree:imm types (SAFE005)
         Own->>Own: Compute call summaries and per-function Steensgaard graphs
         Own->>Own: Per function: goroutine transfers and channel sends (SAFE002-004, CAP003), handler self-races (SAFE008), fork-join joins
         Own->>Own: Writes to imm values (SAFE005)
         Own->>Own: Package-variable writes (SAFE006)
-        Own->>Own: Must-locksets for guarded memory (SAFE009)
+        Own->>Own: Must-locksets for guarded memory (SAFE009) & atomic discipline (SAFE010)
         Own-->>Driver: Diagnostics and Stats
     and Second-Class Borrow Checks
-        Driver->>Borrow: Run borrow (Requires: annot, buildssa)
+        Driver->>Borrow: Run borrow (Requires: safeannot, buildssa)
         Borrow->>Borrow: CheckStorage: declaration checks, then per-function storage escapes (BORROW001)
         Borrow->>Borrow: CheckBorrows: flow-sensitive SSA borrow analysis (BORROW002-004)
         Borrow-->>Driver: Diagnostics (BORROW001-BORROW004)
     and Error Discipline
-        Driver->>Err: Run safeerr (Requires: annot, buildssa)
+        Driver->>Err: Run safeerr (Requires: safeannot, buildssa)
         Err->>Err: Lower each SSA function CFG and scan its AST into FuncIR
         Err->>Solver: One batched GSE1 frame per package
         Solver-->>Err: GSR1 findings and may-return-nil bits
         Err-->>Driver: Diagnostics (ERR001-ERR005) and FuncFacts
+    and Sync Primitive Protocols
+        Driver->>Sync: Run syncproto (Requires: safeannot, buildssa)
+        Sync->>Sync: Interprocedural channel, non-copyable primitive, and WaitGroup protocol checks
+        Sync-->>Driver: Diagnostics (SYNC001-SYNC003) and FuncFacts
     end
 
     Note over Driver: Each pass mutes a finding itself through annot.Index when a //gosree:unsafe scope covers it
+    Driver->>Stale: Run safestale (Requires: safeannot, safeunsafe, safeownership, borrow, safeerr, syncproto)
+    Stale-->>Driver: Diagnostics (SAFE007 for stale //gosree:unsafe hatches)
     Driver-->>Driver: Print diagnostics (go vet prints them under -vettool)
 ```
 
@@ -152,7 +172,7 @@ The directive engine extracts safety claims, capabilities, and suppression scope
   - Deep immutability on a type: `//gosree:imm`
   - Concurrency locks: `//gosree:guarded_by <mu>` on a field, package variable or local, and `//gosree:holds <mu>` on a function
   - Local borrow bindings on an assignment: `//gosree:mut`, `//gosree:rob`, or inline `/*gosree:mut*/`, `/*gosree:rob*/`
-  - Scoped suppressions: `//gosree:unsafe <reason>`
+  - Scoped suppressions: `//gosree:unsafe(RULE[,RULE]) <reason>`, local to their own position; a bare `//gosree:unsafe` is `SAFE007` and mutes nothing
 - **Output Data Structure:** Produces an [`*annot.Index`](../internal/annot/annot.go) exported as the `analysis.Pass` result. It holds the `//gosree:unsafe` scopes (with a record of which ones muted a finding), `IsoVars`, `ImmTypes`, `Guarded`, `Holds`, `MubVars`, `RobVars` and `Borrows`.
 
 ### 3.2 Second-Class Borrow Checker ([`passes/borrow`](../passes/borrow/borrow.go))
@@ -234,7 +254,7 @@ stateDiagram-v2
 
 `safeerr` enforces `ERR001`-`ERR005` (discarded errors, unchecked companion values, lost or shadowed errors, typed-nil errors, dropped `Close()` on writable resources). Rule semantics and engine internals are in [ERROR_DISCIPLINE.md](ERROR_DISCIPLINE.md); this section covers only where it sits in the system.
 
-**Ordering.** `safeerr` requires `annot.Analyzer` and `buildssa.Analyzer` only (`Analyzer.Requires` in `errcheck.go`). It does not depend on `unsafeban`, `ownership` or `borrow`, so it is independent of them; the multichecker lists it last (`analyzers` in `cmd/gosree/main.go`). The `safestale` analyzer (`internal/annot/stale`) requires all five analyzers, so that a `//gosree:unsafe` is judged stale only after every rule, including `ERR*`, has had the chance to mute against it. It is defined but unregistered: only `annot`, `unsafeban`, `ownership`, `borrow` and `errcheck` run in `cmd/gosree`, and `safestale` is exercised only by its own test.
+**Ordering.** `safeerr` requires `annot.Analyzer` and `buildssa.Analyzer` only (`Analyzer.Requires` in `errcheck.go`). It does not depend on `unsafeban`, `ownership` or `borrow`, so it is independent of them; `pipeline.Analyzers()` lists it after `borrow`. The `safestale` analyzer (`internal/annot/stale`) requires the six analyzers before it, `syncproto` included, so that a `//gosree:unsafe` is judged stale only after every rule, including `ERR*` and `SYNC*`, has had the chance to mute against it; it is registered last in `cmd/gosree` and `gosree-gate`.
 
 ```mermaid
 flowchart LR
@@ -253,7 +273,7 @@ flowchart LR
 **Data flow.**
 1. `run` collects every source function and its anonymous closures (`collectPackageFuncs`, `errcheck.go`).
 2. Each function's SSA CFG is lowered to a `gusseterr.FuncIR`, with facts the AST supplies (shadowing, blanked tuple assignments, discarded calls) merged in (`lowerFunc` in `lower.go`; `scanFuncAST` in `astscan.go`).
-3. `gusseterr.Solve` encodes the whole package as one batched request frame, crosses into the solver once, and decodes the response (`engine_unix.go`). On `unix && cgo` the solver is the Rust crate `rust/gosree-errsolve`, linked in-process through gusset (`rust/gusset-engine` builds the `gusset` static library). On `!unix || !cgo` the same call runs the pure-Go oracle (`engine_other.go`), which is documented as bit-exact; `internal/gusseterr/parity_test.go` compares the two.
+3. `gusseterr.Solve` encodes the whole package as one batched request frame, crosses into the solver once, and decodes the response (`engine_unix.go`). On `(linux || darwin) && cgo` the solver is the Rust crate `rust/gosree-errsolve`, linked in-process through gusset (`rust/gusset-engine` builds the `gusset` static library). On `!(linux || darwin) || !cgo` the same call runs the pure-Go oracle (`engine_other.go`), which is documented as bit-exact; `internal/gusseterr/parity_test.go` compares the two.
 4. A solver error fails the package analysis (`run` returns it as `safeerr solver failed`); it is not reported as a clean result.
 
 **Where results surface.**
@@ -387,14 +407,18 @@ flowchart TD
     cmd_gosree --> passes_borrow["passes/borrow"]
     cmd_gosree --> passes_ownership["passes/ownership"]
     cmd_gosree --> passes_errcheck["passes/errcheck"]
+    cmd_gosree --> passes_syncproto["passes/syncproto"]
+    cmd_gosree --> internal_stale
 
     passes_unsafeban --> internal_annot
     passes_borrow --> internal_annot
     passes_ownership --> internal_annot
     passes_errcheck --> internal_annot
+    passes_syncproto --> internal_annot
     passes_errcheck --> internal_gusseterr["internal/gusseterr"]
     internal_gusseterr -.->|"unix and cgo"| rust_engine["rust/gosree-errsolve\n(via gusset)"]
-    internal_stale["internal/annot/stale (defined, unregistered)"] --> passes_errcheck
+    internal_stale["internal/annot/stale"] --> passes_errcheck
+    internal_stale --> passes_syncproto
     internal_stale --> passes_ownership
     internal_stale --> passes_borrow
     internal_stale --> passes_unsafeban
@@ -431,7 +455,7 @@ flowchart TD
     subgraph gusseterr_internals ["internal/gusseterr (Internal Modules)"]
         gusseterr_wire["wire.go (GSE1/GSR1 frames)"]
         gusseterr_unix["engine_unix.go (unix and cgo)"]
-        gusseterr_other["engine_other.go (!unix or !cgo)"]
+        gusseterr_other["engine_other.go (!(linux || darwin) or !cgo)"]
         gusseterr_oracle["oracle.go (pure-Go solver)"]
     end
     internal_gusseterr -.-> gusseterr_internals

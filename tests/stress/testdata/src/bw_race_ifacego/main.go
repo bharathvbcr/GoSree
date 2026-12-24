@@ -19,7 +19,7 @@ func main() {
 	b := &x //gosree:mut
 	var wg sync.WaitGroup
 	var g goer = &wg
-	g.Go(func() { *b = 1 }) // HIT(CAP003)
+	g.Go(func() { *b = 1 }) // HIT(CAP003) HIT(BORROW001): the closure capturing the \mut borrow b runs on a new goroutine (WaitGroup.Go via interface dispatch)
 	*b = 2
 	wg.Wait()
 	fmt.Println(x)

@@ -1,8 +1,20 @@
+erre92e/a.go:65:2: ERR005: Close() on writable resource h.w discards flush error
 erre92e/a.go:71:2: ERR005: Close() on writable resource w discards flush error
+erre92e/a.go:77:2: ERR005: deferred Close() on writable resource h.w discards flush error
 erre92e/a.go:83:2: ERR005: deferred Close() on writable resource w discards flush error
+erre92e/a.go:89:2: ERR005: Close() on writable resource *pw discards flush error
 erre92e/a.go:96:2: ERR005: Close() on writable resource *pw discards flush error
+erre92e/a.go:102:2: ERR005: Close() on writable resource h.w discards flush error
+erre92e/a.go:108:2: ERR005: Close() on writable resource h.w discards flush error
+erre92e/a.go:114:2: ERR005: Close() on writable resource e discards flush error
 erre92e/a.go:120:2: ERR005: Close() on writable resource w discards flush error
+erre92e/a.go:128:2: ERR005: Close() on writable resource o.in.w discards flush error
+erre92e/a.go:136:2: ERR005: Close() on writable resource o.in.w discards flush error
+erre92e/a.go:142:2: ERR005: Close() on writable resource h.H.w discards flush error
+erre92e/a.go:148:2: ERR005: Close() on writable resource h.w discards flush error
+erre92e/a.go:157:2: ERR005: Close() on writable resource h.w discards flush error
 erre92e/a.go:164:2: ERR005: Close() on writable resource w discards flush error
+erre92e/a.go:171:2: ERR005: Close() on writable resource h.w discards flush error
 erre92e/a.go:179:2: ERR005: Close() on writable resource a discards flush error
 erre92e/a.go:189:2: ERR005: Close() on writable resource a discards flush error
 erre92e/a.go:197:2: ERR005: Close() on writable resource a discards flush error
@@ -10,8 +22,27 @@ erre92e/a.go:205:2: ERR005: Close() on writable resource a discards flush error
 erre92e/a.go:214:3: ERR005: Close() on writable resource a discards flush error
 erre92e/a.go:224:2: ERR005: Close() on writable resource a discards flush error
 erre92e/a.go:233:2: ERR005: Close() on writable resource a discards flush error
+erre92e/a.go:377:3: ERR005: Close() on writable resource n.w discards flush error
+erre92e/a.go:386:3: ERR005: Close() on writable resource h.w discards flush error
 erre92e/a.go:394:3: ERR005: Close() on writable resource w discards flush error
+erre92e/a.go:402:3: ERR005: Close() on writable resource h.w discards flush error
+erre92e/a.go:418:2: ERR005: Close() on writable resource h.w discards flush error
 erre92e/a.go:428:2: ERR005: Close() on writable resource w discards flush error
+erre92e/a.go:437:2: ERR005: Close() on writable resource h.w discards flush error
 erre92e/a.go:446:2: ERR005: Close() on writable resource w discards flush error
+erre92e/a.go:469:2: ERR005: Close() on writable resource o.w discards flush error
+erre92e/a.go:495:2: ERR005: Close() on writable resource o.w discards flush error
+erre92e/a.go:510:2: ERR005: Close() on writable resource h.w1 discards flush error
+erre92e/a.go:539:2: ERR005: Close() on writable resource h.w discards flush error
+erre92e/a.go:540:2: ERR005: Close() on writable resource h.w discards flush error
 erre92e/a.go:555:2: ERR005: Close() on writable resource w discards flush error
 erre92e/a.go:574:2: ERR005: Close() on writable resource w discards flush error
+erre92e/a.go:590:2: ERR005: Close() on writable resource w discards flush error
+erre92e/a.go:597:2: ERR005: Close() on writable resource h.w discards flush error
+erre92e/a.go:627:3: ERR005: deferred Close() on writable resource h.w discards flush error
+erre92e/a.go:637:3: ERR005: deferred Close() on writable resource h.w discards flush error
+erre92e/a.go:646:3: ERR005: deferred Close() on writable resource *pw discards flush error
+erre92e/a.go:655:3: ERR005: Close() on writable resource h.w discards flush error
+erre92e/a.go:663:2: ERR005: Close() on writable resource h.w discards flush error
+erre92e/a.go:681:17: ERR005: deferred Close() on writable resource w discards flush error
+erre92e/a.go:690:4: ERR005: Close() on writable resource w discards flush error

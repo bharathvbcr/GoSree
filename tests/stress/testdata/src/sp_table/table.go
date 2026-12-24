@@ -49,7 +49,7 @@ func viaInterface() {
 	var g goer = &wg
 	j := &Job{}
 	g.Go(func() { j.ID = 2 })
-	j.ID = 1 // HIT(SAFE003)
+	j.ID = 1 // HIT(SAFE003): WaitGroup.Go behind an interface is resolved via receiver tracing
 	wg.Wait()
 }
 
@@ -59,7 +59,7 @@ var after = time.AfterFunc
 func viaFuncVar() {
 	j := &Job{}
 	after(time.Millisecond, func() { j.ID = 2 })
-	j.ID = 1 // MISS(SAFE003): time.AfterFunc in a package func variable is a dynamic call, not in the table
+	j.ID = 1 // HIT(SAFE003): time.AfterFunc in a package func variable is resolved to the spawners table
 }
 
 // control: a function value of the package function itself is a static callee.

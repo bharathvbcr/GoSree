@@ -20,66 +20,61 @@ import (
 	"bytes"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
+	"flag"
 	"fmt"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 
-	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/analysis/multichecker"
+	"golang.org/x/tools/go/analysis/unitchecker"
 
-	"github.com/bharathvbcr/gosree/internal/annot"
-	"github.com/bharathvbcr/gosree/passes/borrow"
-	"github.com/bharathvbcr/gosree/passes/errcheck"
-	"github.com/bharathvbcr/gosree/passes/ownership"
-	"github.com/bharathvbcr/gosree/passes/unsafeban"
+	"github.com/bharathvbcr/gosree/internal/pipeline"
 )
 
-// childEnv marks the process that runs the driver for a -json parent.
-const childEnv = "GOSREE_JSON_CHILD"
-
-var analyzers = []*analysis.Analyzer{annot.Analyzer, unsafeban.Analyzer, ownership.Analyzer, borrow.Analyzer, errcheck.Analyzer}
+var analyzers = pipeline.Analyzers()
 
 func main() {
-	if os.Getenv(childEnv) == "" {
-		var names []string
-		for _, a := range analyzers {
-			names = append(names, a.Name)
-		}
-		p, err := parseCommandLine(os.Args[1:], names)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, usage(err))
-			os.Exit(exitUsage)
-		}
-		if !vetxOnly(p.args) {
-			for _, w := range p.warnings {
-				fmt.Fprintln(os.Stderr, "gosree: WARNING: "+w)
-			}
-		}
-		os.Args = append(os.Args[:1:1], cfgDirAsPattern(p.args)...)
-		if !unitcheckerMode(p.args) && !isMetaCommand(p.args) && !hasUnknownFlag(p.args, analyzers) {
-			if len(packageArgs(p.args)) == 0 {
-				fmt.Fprintln(os.Stderr, "gosree: no package arguments provided")
-				fmt.Fprintln(os.Stderr, "Usage: gosree [flags] [packages...]")
-				fmt.Fprintln(os.Stderr, "Run 'gosree help' for more detail.")
-				os.Exit(exitUsage)
-			}
-		}
-		if !unitcheckerMode(p.args) && p.goflags != "" {
-			os.Setenv("GOFLAGS", strings.TrimSpace(os.Getenv("GOFLAGS")+p.goflags))
-		}
-		if !unitcheckerMode(p.args) {
-			// After GOFLAGS carries -tags, so go list resolves patterns as the driver will.
-			for _, pat := range unmatchedWildcards(p.args, goListMatches) {
-				fmt.Fprintf(os.Stderr, "gosree: WARNING: %s matched no packages, so nothing was checked for it\n", pat)
-			}
-		}
-		if p.json && !unitcheckerMode(p.args) {
-			os.Exit(runJSON(p.args))
+	var names []string
+	for _, a := range analyzers {
+		names = append(names, a.Name)
+	}
+	p, err := parseCommandLine(os.Args[1:], names)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, usage(err))
+		os.Exit(pipeline.ExitUsage)
+	}
+	isUnitchecker := p.unitcheckerMode()
+	if !(isUnitchecker && vetxOnly(p.positional()[0])) {
+		for _, w := range p.warnings {
+			fmt.Fprintln(os.Stderr, "gosree: WARNING: "+w)
 		}
 	}
-	multichecker.Main(analyzers...)
+	if isUnitchecker {
+		os.Args = append(os.Args[:1:1], p.args...)
+		if flag.CommandLine.Lookup("test") == nil {
+			_ = flag.Bool("test", true, "indicates whether test files should be analyzed, too")
+		}
+		unitchecker.Main(analyzers...)
+		return
+	}
+	driverArgs := p.cfgDirAsPattern(isUnitchecker)
+	if !p.meta && !p.unknownFlag {
+		if len(p.packageArgs()) == 0 {
+			fmt.Fprintln(os.Stderr, "gosree: no package arguments provided")
+			fmt.Fprintln(os.Stderr, "Usage: gosree [flags] [packages...]")
+			fmt.Fprintln(os.Stderr, "Run 'gosree help' for more detail.")
+			os.Exit(pipeline.ExitUsage)
+		}
+	}
+	if !p.meta {
+		for _, pat := range unmatchedPositionalWildcards(p.positional(), func(pats []string) (map[string]bool, error) {
+			return goListMatchesWithTags(p.tags, pats)
+		}) {
+			fmt.Fprintf(os.Stderr, "gosree: WARNING: %s matched no packages, so nothing was checked for it\n", pat)
+		}
+	}
+	os.Exit(runStandalone(filepath.Base(os.Args[0]), driverArgs, p.tags, analyzers))
 }
 
 // unitcheckerMode reports whether go vet is driving: it runs the tool once per package with flags
@@ -87,7 +82,14 @@ func main() {
 // .cfg argument make it a standalone run, and so does a .cfg that is not a regular file (a package
 // directory named x.cfg).
 func unitcheckerMode(args []string) bool {
-	rest := args[flagEnd(args):]
+	return unitcheckerPositional(args[flagEnd(args):])
+}
+
+func (p plan) unitcheckerMode() bool {
+	return unitcheckerPositional(p.positional())
+}
+
+func unitcheckerPositional(rest []string) bool {
 	if len(rest) != 1 || !strings.HasSuffix(rest[0], ".cfg") {
 		return false
 	}
@@ -100,8 +102,16 @@ func unitcheckerMode(args []string) bool {
 // given as "x.cfg/." (the same package).
 func cfgDirAsPattern(args []string) []string {
 	end := flagEnd(args)
+	return cfgDirAsPatternAt(args, end, unitcheckerPositional(args[end:]))
+}
+
+func (p plan) cfgDirAsPattern(isUnitchecker bool) []string {
+	return cfgDirAsPatternAt(p.args, p.flagEnd, isUnitchecker)
+}
+
+func cfgDirAsPatternAt(args []string, end int, isUnitchecker bool) []string {
 	rest := args[end:]
-	if len(rest) != 1 || !strings.HasSuffix(rest[0], ".cfg") || unitcheckerMode(args) {
+	if len(rest) != 1 || !strings.HasSuffix(rest[0], ".cfg") || isUnitchecker {
 		return args
 	}
 	if fi, err := os.Stat(rest[0]); err != nil || !fi.IsDir() {
@@ -113,11 +123,10 @@ func cfgDirAsPattern(args []string) []string {
 // isMetaCommand reports whether the command is a query that requires no package arguments:
 // -flags, -V, -help, -h, or the "help" subcommand.
 func isMetaCommand(args []string) bool {
-	end := flagEnd(args)
-	if end < len(args) && args[end] == "help" {
+	flags, end := scanFlags(args)
+	if hasHelpSubcommand(args[end:]) {
 		return true
 	}
-	flags, _ := scanFlags(args)
 	printFlags := false // the last value of -flags decides, as in parseCommandLine
 	for _, f := range flags {
 		switch f.name {
@@ -134,83 +143,15 @@ func isMetaCommand(args []string) bool {
 	return printFlags
 }
 
-// packageArgs returns the non-flag arguments representing packages, stripping any leading "--".
-func packageArgs(args []string) []string {
-	end := flagEnd(args)
-	rest := args[end:]
-	if len(rest) > 0 && rest[0] == "--" {
-		rest = rest[1:]
-	}
-	return rest
-}
-
-var knownDriverFlags = map[string]bool{
-	"V": true, "all": true, "c": true, "cpuprofile": true, "debug": true,
-	"diff": true, "fix": true, "flags": true, "json": true, "memprofile": true,
-	"source": true, "tags": true, "test": true, "trace": true, "v": true,
-	"help": true, "h": true,
-}
-
-func hasUnknownFlag(args []string, analyzers []*analysis.Analyzer) bool {
-	known := make(map[string]bool, len(knownDriverFlags)+len(analyzers))
-	for k, v := range knownDriverFlags {
-		known[k] = v
-	}
-	for _, a := range analyzers {
-		known[a.Name] = true
-	}
-	flags, _ := scanFlags(args)
-	for _, f := range flags {
-		if !known[f.name] {
-			return true
-		}
-	}
-	return false
-}
-
 // vetxOnly reports whether go vet runs the tool on a dependency only to collect facts: the package
 // is then not one the user asked about, and a warning about the run would repeat for every one.
-func vetxOnly(args []string) bool {
-	if !unitcheckerMode(args) {
-		return false
-	}
-	data, err := os.ReadFile(args[len(args)-1]) // the one positional argument, the .cfg path
+func vetxOnly(cfgPath string) bool {
+	data, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return false
 	}
 	var cfg struct{ VetxOnly bool }
 	return json.Unmarshal(data, &cfg) == nil && cfg.VetxOnly
-}
-
-// runJSON runs the driver in a child process and returns the exit status for its output. With -json
-// the driver prints the findings and exits 0, so a gate that trusts the status would pass code
-// with findings; here a findings object makes the status 3 and an error object makes it 1.
-func runJSON(args []string) int {
-	self, err := os.Executable()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "gosree: cannot locate itself to run -json:", err)
-		return exitFailed
-	}
-	cmd := exec.Command(self, args...)
-	cmd.Env = append(os.Environ(), childEnv+"=1")
-	cmd.Stderr = os.Stderr
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	code := 0
-	if err := cmd.Run(); err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			code = ee.ExitCode()
-		} else {
-			fmt.Fprintln(os.Stderr, "gosree: cannot run the driver for -json:", err)
-			return exitFailed
-		}
-	}
-	cleaned := dedupJSON(out.Bytes())
-	os.Stdout.Write(cleaned)
-	if code != exitClean {
-		return code
-	}
-	return jsonExit(cleaned)
 }
 
 type jsonDiagKey struct {
@@ -291,20 +232,20 @@ func dedupJSON(data []byte) []byte {
 // either a list of findings or an {"error": ...} object. Output it cannot read is a failure.
 func jsonExit(data []byte) int {
 	if len(bytes.TrimSpace(data)) == 0 {
-		return exitClean
+		return pipeline.ExitClean
 	}
 	var tree map[string]map[string]any
 	if err := json.Unmarshal(data, &tree); err != nil {
 		fmt.Fprintln(os.Stderr, "gosree: cannot read the driver's -json output:", err)
-		return exitFailed
+		return pipeline.ExitFailed
 	}
-	code, failed := exitClean, false
+	code, failed := pipeline.ExitClean, false
 	for _, byAnalyzer := range tree {
 		for _, v := range byAnalyzer {
 			switch v := v.(type) {
 			case []any:
 				if len(v) > 0 {
-					code = max(code, exitFindings)
+					code = max(code, pipeline.ExitFindings)
 				}
 			case map[string]any:
 				if _, isErr := v["error"]; isErr {
@@ -314,7 +255,7 @@ func jsonExit(data []byte) int {
 		}
 	}
 	if failed {
-		return exitFailed // as the text mode: a failed analysis outranks findings
+		return pipeline.ExitFailed // as the text mode: a failed analysis outranks findings
 	}
 	return code
 }
