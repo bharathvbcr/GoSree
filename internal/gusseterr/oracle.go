@@ -1369,21 +1369,11 @@ func applyPhisOracle(block *BlockIR, base *absState, outEdges [][]edgePair, bb u
 			}
 		}
 		d := int(phi.DstSlot)
-		if o.kind != originBot {
-			st.origin[d] = o
-		}
-		if nv != nilBot {
-			st.nilv[d] = nv
-		}
-		if ev.kind != errVarBot {
-			st.errVar[d] = ev
-		}
-		if w != writableBot {
-			st.writable[d] = w
-		}
-		if el.kind != errLinkBot {
-			st.errLink[d] = el
-		}
+		st.origin[d] = o
+		st.nilv[d] = nv
+		st.errVar[d] = ev
+		st.writable[d] = w
+		st.errLink[d] = el
 	}
 	return st
 }

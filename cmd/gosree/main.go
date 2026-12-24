@@ -27,7 +27,6 @@ import (
 	"slices"
 	"strings"
 
-	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/unitchecker"
 
 	"github.com/bharathvbcr/gosree/internal/pipeline"
@@ -45,12 +44,13 @@ func main() {
 		fmt.Fprintln(os.Stderr, usage(err))
 		os.Exit(pipeline.ExitUsage)
 	}
-	if !vetxOnly(p.args) {
+	isUnitchecker := p.unitcheckerMode()
+	if !(isUnitchecker && vetxOnly(p.positional()[0])) {
 		for _, w := range p.warnings {
 			fmt.Fprintln(os.Stderr, "gosree: WARNING: "+w)
 		}
 	}
-	if unitcheckerMode(p.args) {
+	if isUnitchecker {
 		os.Args = append(os.Args[:1:1], p.args...)
 		if flag.CommandLine.Lookup("test") == nil {
 			_ = flag.Bool("test", true, "indicates whether test files should be analyzed, too")
@@ -58,19 +58,21 @@ func main() {
 		unitchecker.Main(analyzers...)
 		return
 	}
-	driverArgs := cfgDirAsPattern(p.args)
-	if !isMetaCommand(p.args) && !hasUnknownFlag(p.args, analyzers) {
-		if len(packageArgs(p.args)) == 0 {
+	driverArgs := p.cfgDirAsPattern(isUnitchecker)
+	if !p.meta && !p.unknownFlag {
+		if len(p.packageArgs()) == 0 {
 			fmt.Fprintln(os.Stderr, "gosree: no package arguments provided")
 			fmt.Fprintln(os.Stderr, "Usage: gosree [flags] [packages...]")
 			fmt.Fprintln(os.Stderr, "Run 'gosree help' for more detail.")
 			os.Exit(pipeline.ExitUsage)
 		}
 	}
-	for _, pat := range unmatchedWildcards(p.args, func(pats []string) (map[string]bool, error) {
-		return goListMatchesWithTags(p.tags, pats)
-	}) {
-		fmt.Fprintf(os.Stderr, "gosree: WARNING: %s matched no packages, so nothing was checked for it\n", pat)
+	if !p.meta {
+		for _, pat := range unmatchedPositionalWildcards(p.positional(), func(pats []string) (map[string]bool, error) {
+			return goListMatchesWithTags(p.tags, pats)
+		}) {
+			fmt.Fprintf(os.Stderr, "gosree: WARNING: %s matched no packages, so nothing was checked for it\n", pat)
+		}
 	}
 	os.Exit(runStandalone(filepath.Base(os.Args[0]), driverArgs, p.tags, analyzers))
 }
@@ -80,7 +82,14 @@ func main() {
 // .cfg argument make it a standalone run, and so does a .cfg that is not a regular file (a package
 // directory named x.cfg).
 func unitcheckerMode(args []string) bool {
-	rest := args[flagEnd(args):]
+	return unitcheckerPositional(args[flagEnd(args):])
+}
+
+func (p plan) unitcheckerMode() bool {
+	return unitcheckerPositional(p.positional())
+}
+
+func unitcheckerPositional(rest []string) bool {
 	if len(rest) != 1 || !strings.HasSuffix(rest[0], ".cfg") {
 		return false
 	}
@@ -93,8 +102,16 @@ func unitcheckerMode(args []string) bool {
 // given as "x.cfg/." (the same package).
 func cfgDirAsPattern(args []string) []string {
 	end := flagEnd(args)
+	return cfgDirAsPatternAt(args, end, unitcheckerPositional(args[end:]))
+}
+
+func (p plan) cfgDirAsPattern(isUnitchecker bool) []string {
+	return cfgDirAsPatternAt(p.args, p.flagEnd, isUnitchecker)
+}
+
+func cfgDirAsPatternAt(args []string, end int, isUnitchecker bool) []string {
 	rest := args[end:]
-	if len(rest) != 1 || !strings.HasSuffix(rest[0], ".cfg") || unitcheckerMode(args) {
+	if len(rest) != 1 || !strings.HasSuffix(rest[0], ".cfg") || isUnitchecker {
 		return args
 	}
 	if fi, err := os.Stat(rest[0]); err != nil || !fi.IsDir() {
@@ -106,11 +123,10 @@ func cfgDirAsPattern(args []string) []string {
 // isMetaCommand reports whether the command is a query that requires no package arguments:
 // -flags, -V, -help, -h, or the "help" subcommand.
 func isMetaCommand(args []string) bool {
-	end := flagEnd(args)
-	if end < len(args) && args[end] == "help" {
+	flags, end := scanFlags(args)
+	if hasHelpSubcommand(args[end:]) {
 		return true
 	}
-	flags, _ := scanFlags(args)
 	printFlags := false // the last value of -flags decides, as in parseCommandLine
 	for _, f := range flags {
 		switch f.name {
@@ -127,47 +143,10 @@ func isMetaCommand(args []string) bool {
 	return printFlags
 }
 
-// packageArgs returns the non-flag arguments representing packages, stripping any leading "--".
-func packageArgs(args []string) []string {
-	end := flagEnd(args)
-	rest := args[end:]
-	if len(rest) > 0 && rest[0] == "--" {
-		rest = rest[1:]
-	}
-	return rest
-}
-
-var knownDriverFlags = map[string]bool{
-	"V": true, "all": true, "c": true, "cpuprofile": true, "debug": true,
-	"diff": true, "fix": true, "flags": true, "json": true, "memprofile": true,
-	"source": true, "tags": true, "test": true, "trace": true, "v": true,
-	"help": true, "h": true,
-}
-
-func hasUnknownFlag(args []string, analyzers []*analysis.Analyzer) bool {
-	known := make(map[string]bool, len(knownDriverFlags)+len(analyzers))
-	for k, v := range knownDriverFlags {
-		known[k] = v
-	}
-	for _, a := range analyzers {
-		known[a.Name] = true
-	}
-	flags, _ := scanFlags(args)
-	for _, f := range flags {
-		if !known[f.name] {
-			return true
-		}
-	}
-	return false
-}
-
 // vetxOnly reports whether go vet runs the tool on a dependency only to collect facts: the package
 // is then not one the user asked about, and a warning about the run would repeat for every one.
-func vetxOnly(args []string) bool {
-	if !unitcheckerMode(args) {
-		return false
-	}
-	data, err := os.ReadFile(args[len(args)-1]) // the one positional argument, the .cfg path
+func vetxOnly(cfgPath string) bool {
+	data, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return false
 	}
