@@ -4,6 +4,7 @@ import (
 	"go/types"
 	"math/bits"
 
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -1559,7 +1560,7 @@ func (g *graph) isLocalInitClean(root ssa.Value, derefs int, ins ssa.Instruction
 			for _, e := range c.events {
 				switch e.kind {
 				case evEscape, evTransfer, evReturn:
-					if e.instr == nil || e.instr == ins || reachableAfter(e.instr)(ins) {
+					if e.instr == nil || e.instr == ins || ssautil.ReachableAfter(e.instr)(ins) {
 						return false
 					}
 				}
@@ -1605,7 +1606,7 @@ func (g *graph) isLocalInitClean(root ssa.Value, derefs int, ins ssa.Instruction
 			for _, e := range r.events {
 				switch e.kind {
 				case evEscape, evTransfer, evReturn:
-					if e.instr == nil || e.instr == ins || reachableAfter(e.instr)(ins) {
+					if e.instr == nil || e.instr == ins || ssautil.ReachableAfter(e.instr)(ins) {
 						return false
 					}
 				}
