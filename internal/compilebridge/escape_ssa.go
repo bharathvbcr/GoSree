@@ -22,6 +22,13 @@ type SSAStats struct {
 // non-escaping; unverified parameters, third-party aliases, and parameters
 // with contract violations remain conservatively escaping (`p.Escapes = true`).
 func RunEscapePass(irPkg *IRPackage) EscapeStats {
+	return RunEscapePassWithExports(irPkg, nil)
+}
+
+// RunEscapePassWithExports models cmd/compile/internal/escape consuming both
+// intra-package verified FlagNoEscape flags and cross-package verified
+// summaries decoded from unified export data.
+func RunEscapePassWithExports(irPkg *IRPackage, imports *ExportIndex) EscapeStats {
 	var stats EscapeStats
 
 	for _, fn := range irPkg.Funcs {
@@ -36,21 +43,30 @@ func RunEscapePass(irPkg *IRPackage) EscapeStats {
 		}
 	}
 
-	// Propagate verified callee non-escape facts to caller stack allocations.
+	// Propagate verified callee non-escape facts to caller stack allocations,
+	// both within the package and across package boundaries via export data.
 	for _, fn := range irPkg.Funcs {
 		for i := range fn.CallSites {
 			cs := &fn.CallSites[i]
 			if !cs.PassesLocalAddr || cs.CalleeObj == nil {
 				continue
 			}
-			callee := irPkg.FuncByObj[cs.CalleeObj]
-			if callee == nil || cs.ArgIndex >= len(callee.Params) {
+			if callee := irPkg.FuncByObj[cs.CalleeObj]; callee != nil {
+				if cs.ArgIndex < len(callee.Params) {
+					param := callee.Params[cs.ArgIndex]
+					if param.Verified && !param.Escapes {
+						cs.ArgRetainedOnStack = true
+						stats.StackAllocsRetained++
+					}
+				}
 				continue
 			}
-			param := callee.Params[cs.ArgIndex]
-			if param.Verified && !param.Escapes {
-				cs.ArgRetainedOnStack = true
-				stats.StackAllocsRetained++
+			// Cross-package call: consult verified export-data summary.
+			if summary, ok := imports.LookupFuncParam(cs.CalleeObj, cs.ArgIndex); ok {
+				if summary.Verified && summary.Flags.Has(FlagNoEscape) {
+					cs.ArgRetainedOnStack = true
+					stats.StackAllocsRetained++
+				}
 			}
 		}
 	}
