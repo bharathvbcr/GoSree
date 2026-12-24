@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -933,8 +934,13 @@ func (w *fpWalker) builtin(f *fpFrame, v ssa.Value, d desig, ins ssa.CallInstruc
 	all := d.with(step{k: stAnyIndex})
 	switch b.Name() {
 	case "len", "cap":
-		if _, isMap := v.Type().Underlying().(*types.Map); isMap {
+		switch v.Type().Underlying().(type) {
+		case *types.Map:
 			w.record(f, ins, d, false, false)
+		case *types.Slice:
+			if len(d.path) >= 2 && d.path[len(d.path)-1].k == stDeref && d.path[len(d.path)-2].k == stField {
+				w.record(f, ins, d, false, false)
+			}
 		}
 	case "append":
 		if len(args) > 0 && args[0] == v {
@@ -1858,6 +1864,9 @@ func overlapWithLoop(a, b []step, loopDisjoint func(int64) bool) bool {
 		switch {
 		case x.k == stField && y.k == stField:
 			if x.n != y.n {
+				if hasDerefStep(a[i+1:]) && hasDerefStep(b[i+1:]) {
+					return true
+				}
 				return false
 			}
 		case isIndexStep(x.k) && isIndexStep(y.k):
@@ -1887,6 +1896,15 @@ func overlapWithLoop(a, b []step, loopDisjoint func(int64) bool) bool {
 		}
 	}
 	return true
+}
+
+func hasDerefStep(steps []step) bool {
+	for _, s := range steps {
+		if s.k == stDeref {
+			return true
+		}
+	}
+	return false
 }
 
 // excluded reports whether a mutex held at both accesses keeps them apart: both hold it, and at
@@ -1935,7 +1953,7 @@ type moveVerdict struct {
 // with itself (a handler, a callee that may start its callback more than once, or a loop-enclosed
 // go/wg.Go spawn). loopEnclosed says whether the spawn instruction can reach itself in the CFG.
 func childOf(st *state, t transfer) (fn *ssa.Function, mc *ssa.MakeClosure, call ssa.CallInstruction, argIdx int, selfConcurrent bool, loopEnclosed bool, ok bool) {
-	loopEnclosed = t.instr != nil && reachableAfter(t.instr)(t.instr)
+	loopEnclosed = t.instr != nil && ssautil.ReachableAfter(t.instr)(t.instr)
 	switch ins := t.instr.(type) {
 	case *ssa.Go:
 		if t.index < 0 {
@@ -1961,7 +1979,7 @@ func childOf(st *state, t transfer) (fn *ssa.Function, mc *ssa.MakeClosure, call
 			return nil, nil, nil, 0, false, false, false
 		}
 		if sp, ok := spawnOf(ins); ok && sp.via != "" && sp.fn == m {
-			return f, m, ins, -1, sp.repeated || loopEnclosed, loopEnclosed && !sp.repeated, true
+			return f, m, ins, -1, sp.Repeated || loopEnclosed, loopEnclosed && !sp.Repeated, true
 		}
 		if callee := ins.Call.StaticCallee(); callee != nil {
 			sum := st.summary(callee)

@@ -219,12 +219,12 @@ func (st *state) inferAutoActorFields(
 								parent:  fn,
 								goIns:   x,
 								recvVal: x.Call.Args[0],
-								inLoop:  reachableAfter(x)(x),
+								inLoop:  ssautil.ReachableAfter(x)(x),
 							})
 						}
 					}
 				} else if mc, isMC := x.Call.Value.(*ssa.MakeClosure); isMC {
-					if childFn, ok := mc.Fn.(*ssa.Function); ok && len(childFn.Blocks) > 0 && !reachableAfter(x)(x) {
+					if childFn, ok := mc.Fn.(*ssa.Function); ok && len(childFn.Blocks) > 0 && !ssautil.ReachableAfter(x)(x) {
 						for _, b := range mc.Bindings {
 							if named, _ := derefNamedStruct(b.Type()); named != nil {
 								tn := named.Origin().Obj()

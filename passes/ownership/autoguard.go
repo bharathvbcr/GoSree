@@ -110,7 +110,7 @@ func singleStableStore(load *ssa.UnOp) ssa.Value {
 			store = s
 		}
 	}
-	if store != nil && store.Block() != nil && dominates(store, load) {
+	if store != nil && store.Block() != nil && ssautil.Dominates(store, load) {
 		return store.Val
 	}
 	return nil
@@ -633,12 +633,12 @@ func (st *state) autoPrePub(fn *ssa.Function, ins ssa.Instruction, basePtr ssa.V
 					if a, ok := x.Addr.(*ssa.Alloc); ok && !a.Heap && a.Parent() == fn && !allocCaptured(a) {
 						continue
 					}
-					if reachableAfter(x)(ins) {
+					if ssautil.ReachableAfter(x)(ins) {
 						return false
 					}
 				}
 			default:
-				if reachableAfter(x)(ins) {
+				if ssautil.ReachableAfter(x)(ins) {
 					return false
 				}
 			}
@@ -3655,6 +3655,30 @@ func (st *state) computeLocalFieldSyncFacts(fns []*ssa.Function) {
 			continue
 		}
 		unexposedType := !tn.Exported() && !st.typeExposedOutsidePkg(named)
+		hasServiceEvidence := st.actorCandidateTypes[tn] || named.NumMethods() > 0
+		if !hasServiceEvidence {
+			for i := range s.NumFields() {
+				sf := s.Field(i)
+				f := sf.Origin()
+				if isSyncPrimitiveValueType(sf.Type()) || st.ix.Guarded[f] != nil || st.autoGuarded[f] != nil ||
+					st.autoAtomicFields[f] || st.autoActorFields[f] || st.paramAutoGuarded[f] != nil || sf.Embedded() {
+					hasServiceEvidence = true
+					break
+				}
+				if unexposedType {
+					switch sf.Type().Underlying().(type) {
+					case *types.Signature, *types.Interface:
+						hasServiceEvidence = true
+					}
+					if hasServiceEvidence {
+						break
+					}
+				}
+			}
+		}
+		if !hasServiceEvidence {
+			continue
+		}
 		for i := range s.NumFields() {
 			sf := s.Field(i)
 			f := sf.Origin()

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
@@ -25,6 +26,9 @@ func (st *state) checkTransfers(g *graph) {
 			originCutNote()))
 	}
 	for _, t := range g.transfers {
+		if t.guardedStore && st.isGuardedStoreExempt(g.fn, t) {
+			continue
+		}
 		st.stats.Transfers++
 		raised := st.findings
 		st.transferMuted, st.transferAt = false, t.pos
@@ -47,10 +51,28 @@ func (st *state) checkTransfers(g *graph) {
 	}
 }
 
+func (st *state) isGuardedStoreExempt(fn *ssa.Function, t transfer) bool {
+	gs := st.ensureGuardSummaries(st.globalFns)
+	return st.guardExempt(gs, fn, t.instr, t.guardedSlot)
+}
+
 func (st *state) checkTransfer(g *graph, t transfer) {
+	if t.guardedStore {
+		n := g.val(t.v)
+		if n == nil {
+			return
+		}
+		reach := reachForTransfer(g, t)
+		ptReg := map[*node]bool{}
+		for _, c := range g.pointsTo(n) {
+			ptReg[c] = true
+		}
+		st.checkUseAfter(g, t, n, ptReg, reach)
+		return
+	}
 	borrowEscaped := st.checkBorrowEscape(g, t)
 	handlerFlagged := false
-	if sp, ok := st.spawnOf(g.fn, t.instr); ok && sp.repeated && t.v == sp.fn && !borrowEscaped {
+	if sp, ok := st.spawnOf(g.fn, t.instr); ok && sp.Repeated && t.v == sp.fn && !borrowEscaped {
 		handlerFlagged = st.checkHandlerWrites(sp, t.pos)
 	}
 	if borrowEscaped && t.what != "captured by a goroutine" {
@@ -136,18 +158,34 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 
 func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]bool, reach transferReach) {
 	root = root.find()
-	vals, cached := g.regionVals[root]
-	if !cached {
+	var vals []ssa.Value
+	if t.guardedStore {
 		classVals := g.ensureClassVals()
 		for c := range reg {
 			vals = append(vals, classVals[c]...)
 		}
 		sort.Slice(vals, func(i, j int) bool { return compareSSAValOrder(g, vals[i], vals[j]) < 0 })
-		if g.regionVals != nil {
-			g.regionVals[root] = vals
+	} else {
+		var cached bool
+		vals, cached = g.regionVals[root]
+		if !cached {
+			classVals := g.ensureClassVals()
+			for c := range reg {
+				vals = append(vals, classVals[c]...)
+			}
+			sort.Slice(vals, func(i, j int) bool { return compareSSAValOrder(g, vals[i], vals[j]) < 0 })
+			if g.regionVals != nil {
+				g.regionVals[root] = vals
+			}
 		}
 	}
-	var joins map[ssa.Instruction]bool
+	var locksBefore map[ssa.Instruction]lockset
+	if t.guardedStore && t.guardedSlot.known {
+		gs := st.ensureGuardSummaries(st.globalFns)
+		locksBefore = st.locksOf(gs, g.fn)
+	}
+	var joins joinSet
+	var skipUse func(ssa.Instruction, ssa.Value) bool
 	joinsReady := false
 	type found struct {
 		w ssa.Value
@@ -165,13 +203,64 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		// Tier 2: location-sensitive BFS with reusable walkgen scratchpad.
 		if !joinsReady {
 			joins = st.joins(g, t)
+			if mc, ok := t.v.(*ssa.MakeClosure); ok && g.closureProj != nil && len(g.closureProj[mc]) > 0 {
+				if disjoint := g.disjointProjectedInstrs(mc); len(disjoint) > 0 {
+					skipUse = func(ins ssa.Instruction, _ ssa.Value) bool {
+						return disjoint[ins]
+					}
+				}
+			}
 			joinsReady = true
 		}
 		wj := joins
-		if len(wj) == 0 {
+		if wj.empty() {
 			wj = st.joinsForValue(g, t, w)
 		}
-		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, wj, nil, &st.useScratch)
+		var ignoreUse func(ssa.Instruction) bool
+		if t.guardedStore && locksBefore != nil {
+			muPath := t.guardedSlot.muPath
+			curW := w
+			ignoreUse = func(ins ssa.Instruction) bool {
+				ls, ok := locksBefore[ins]
+				if !ok {
+					return false
+				}
+				held := ls[muPath]
+				if held == 0 {
+					return false
+				}
+				switch x := ins.(type) {
+				case *ssa.Return, *ssa.Send, *ssa.Go, *ssa.Select:
+					return false
+				case *ssa.Store:
+					if x.Val == curW {
+						if a, ok := x.Addr.(*ssa.Alloc); ok && !a.Heap {
+							return true
+						}
+						if dst2, ok := st.slotOf(x.Addr); ok && dst2.known && dst2.muPath == muPath {
+							return held >= lockWrite
+						}
+						return false
+					}
+					return held >= lockWrite
+				case *ssa.MapUpdate:
+					if x.Key == curW || x.Value == curW {
+						if dst2, ok := st.slotOf(x.Map); ok && dst2.known && dst2.muPath == muPath {
+							return held >= lockWrite
+						}
+						return false
+					}
+					return held >= lockWrite
+				case ssa.CallInstruction:
+					return held >= lockWrite
+				}
+				if _, isWrite := writeOf(ins); isWrite {
+					return held >= lockWrite
+				}
+				return held >= lockRead
+			}
+		}
+		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, wj, nil, &st.useScratch, skipUse, ignoreUse)
 		if !ok {
 			continue
 		}
@@ -186,7 +275,7 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			joins = st.joins(g, t)
 			joinsReady = true
 		}
-		verdict = st.refineMove(g, t, joins, vals)
+		verdict = st.refineMove(g, t, joins.instrs, vals)
 	}
 	for _, f := range uses {
 		w, u := f.w, f.u
@@ -266,7 +355,7 @@ func pointsToIntersects(g *graph, c *node, targetPts map[*node]bool) bool {
 
 func (st *state) nodeWriteMayTouchTarget(g *graph, targetPts map[*node]bool, c *node, ins ssa.Instruction, allowSiblingRepeatedReg bool) bool {
 	if allowSiblingRepeatedReg {
-		if sp2, ok := spawnOf(ins); ok && sp2.repeated && strings.Contains(sp2.via, "net/http.") {
+		if sp2, ok := spawnOf(ins); ok && sp2.Repeated && strings.Contains(sp2.via, "net/http.") {
 			return false
 		}
 		if call, isCall := ins.(*ssa.Call); isCall && !call.Call.IsInvoke() {
@@ -400,7 +489,7 @@ func (st *state) handlerHasUnguardedHiddenWrite(hb handlerBody) bool {
 					continue
 				}
 				if sp2, isSp := st.spawnSiteOf(ins); isSp {
-					if sp2.repeated {
+					if sp2.Repeated {
 						if !strings.Contains(sp2.via, "net/http.") {
 							return true
 						}
@@ -573,7 +662,7 @@ func (st *state) handlerForeignCallersClean(g *graph, reg map[*node]bool, target
 					continue
 				}
 				cg := st.graphOf(caller)
-				afterCall := reachableAfter(call)
+				afterCall := ssautil.ReachableAfter(call)
 				for pIdx := range paramSet {
 					if pIdx >= len(call.Call.Args) {
 						return false
@@ -636,7 +725,7 @@ func (st *state) isVerifiedHandlerReg(g *graph, t transfer, reg map[*node]bool, 
 		return false
 	}
 	sp, ok := spawnOf(t.instr)
-	if !ok || !sp.repeated || t.v != sp.fn {
+	if !ok || !sp.Repeated || t.v != sp.fn {
 		return false
 	}
 	prog := st.ssa.Pkg.Prog
@@ -704,7 +793,7 @@ func (st *state) isUnjoinedConcurrentSpawnBefore(g *graph, spawnIns, beforeIns s
 			continue
 		}
 		joins := st.joins(g, other)
-		if !everyPathReachesJoinBefore(g, spawnIns, beforeIns, joins) {
+		if !everyPathReachesJoinBefore(g, spawnIns, beforeIns, joins.instrs) {
 			return true
 		}
 	}
@@ -796,7 +885,7 @@ func (st *state) isVerifiedScopedForkJoin(g *graph, t transfer, after func(ssa.I
 		return false
 	}
 	sp, ok := st.spawnSiteAt(t.instr, t.index)
-	if !ok || sp.repeated || t.v != sp.fn {
+	if !ok || sp.Repeated || t.v != sp.fn {
 		return false
 	}
 	mc, ok := t.v.(*ssa.MakeClosure)
@@ -808,10 +897,10 @@ func (st *state) isVerifiedScopedForkJoin(g *graph, t transfer, after func(ssa.I
 		return false
 	}
 	joins := st.joins(g, t)
-	if len(joins) == 0 {
+	if joins.empty() {
 		joins = st.spawnerWaitJoins(g, t)
 	}
-	if !everyPathJoinsBeforeReturn(g, t, joins) {
+	if !everyPathJoinsBeforeReturn(g, t, joins.instrs) {
 		return false
 	}
 	cs := st.summary(fn)
@@ -819,7 +908,7 @@ func (st *state) isVerifiedScopedForkJoin(g *graph, t transfer, after func(ssa.I
 		return false
 	}
 	fg := st.graphOf(fn)
-	inWindow := instrsAfter(g, t, joins, nil)
+	inWindow := instrsAfter(g, t, joins.instrs, nil)
 	// Mode J applies only to single-shot scoped fork-joins; a loop-enclosed spawn that can reach
 	// itself without a join may run concurrently with prior iterations and must not bypass SAFE003.
 	if inWindow[t.instr] {
@@ -847,12 +936,12 @@ func (st *state) isVerifiedScopedForkJoin(g *graph, t transfer, after func(ssa.I
 			if !cs.writesFree(j) && st.isScopedReadOnlyInParent(g, t, b, inWindow) {
 				continue
 			}
-			if st.isSingleRootMoveBenign(g, t, fn, mc, j, b, joins, after, reach) {
+			if st.isSingleRootMoveBenign(g, t, fn, mc, j, b, joins.instrs, after, reach) {
 				continue
 			}
 		}
 		if helperMC, isMC := b.(*ssa.MakeClosure); isMC && helperMC.Parent() == g.fn && freeVarOnlyCalledDirectly(fv) {
-			if st.isHelperClosureBindingBenign(g, t, helperMC, joins, after, reach) {
+			if st.isHelperClosureBindingBenign(g, t, helperMC, joins.instrs, after, reach) {
 				continue
 			}
 		}
@@ -1083,7 +1172,7 @@ func (st *state) isSingleRootMoveBenign(g *graph, t transfer, fn *ssa.Function, 
 			case *ssa.Global, *ssa.Const, *ssa.Function:
 				continue
 			}
-			if _, used := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, &reach, &st.useScratch); used && !sender.covered[w] {
+			if _, used := useAfterForGraph(g, t.instr, t.caseBlock, w, joinSet{instrs: joins}, &reach, &st.useScratch, nil, nil); used && !sender.covered[w] {
 				return false
 			}
 		}
@@ -1288,7 +1377,8 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 
 	// 2. Goroutine closure capture (go statement or spawner callback)
 	if sp, ok := st.spawnOf(g.fn, t.instr); ok {
-		if t.what == "captured by a goroutine" || t.what == "started as a goroutine" || sp.via != "" {
+		isCallback := t.index == sp.arg || t.v == sp.fn
+		if isCallback && (t.what == "captured by a goroutine" || t.what == "started as a goroutine" || sp.via != "") {
 			borrows := st.identifyCapturedBorrowsSpawn(g, sp)
 			if len(borrows) > 0 {
 				for _, b := range borrows {
@@ -1311,8 +1401,8 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 		}
 	}
 
-	// 3. Goroutine argument or method receiver
-	if t.what == "passed to a goroutine" || t.what == "receiver of a method started as a goroutine" || t.what == "started as a goroutine" {
+	// 3. Goroutine argument, spawner payload argument, or method receiver
+	if t.what == "passed to a goroutine" || t.what == "receiver of a method started as a goroutine" || t.what == "started as a goroutine" || strings.HasPrefix(t.what, "passed to a goroutine started by ") {
 		if vr, name, kindStr := st.identifyBorrow(g, t); vr != nil {
 			msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: cannot be passed as argument to go statement", name, kindStr)
 			st.report(t.pos, BorrowEscape, msg)

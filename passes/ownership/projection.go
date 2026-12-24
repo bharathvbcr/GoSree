@@ -5,6 +5,7 @@ import (
 	"go/types"
 	"slices"
 
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -240,10 +241,10 @@ func (st *state) fnHasUnjoinedSpawnWritingFreeVar(fn *ssa.Function, freeIdx int)
 	}
 	for _, tr := range fg.transfers {
 		joins := st.joins(fg, tr)
-		if len(joins) == 0 {
+		if joins.empty() {
 			joins = st.spawnerWaitJoins(fg, tr)
 		}
-		if everyPathJoinsBeforeReturn(fg, tr, joins) {
+		if everyPathJoinsBeforeReturn(fg, tr, joins.instrs) {
 			continue
 		}
 		tn := fg.val(tr.v)
@@ -330,7 +331,7 @@ func (st *state) collectFirstClassFuncsInPkg(fns []*ssa.Function) map[*ssa.Funct
 // handlerRegRootsClean checks that sp is a complete, cut-free repeated HTTP handler registration
 // with zero SAFE008 direct or hidden unguarded writes.
 func (st *state) handlerRegRootsClean(sp spawnSite) bool {
-	if !sp.repeated || st.ssa == nil || st.ssa.Pkg == nil {
+	if !sp.Repeated || st.ssa == nil || st.ssa.Pkg == nil {
 		return false
 	}
 	prog := st.ssa.Pkg.Prog
@@ -480,7 +481,7 @@ func (st *state) paramQualifiesSharedReadDirectional(g *graph, fn *ssa.Function,
 		}
 		reach := reachForTransfer(g, tr)
 		after := reach.after
-		if sp, ok := spawnOf(tr.instr); ok && sp.repeated && tr.v == sp.fn {
+		if sp, ok := spawnOf(tr.instr); ok && sp.Repeated && tr.v == sp.fn {
 			if !st.noSlicePostSiteOrConcurrentWrites(g, slice, tr.instr, after) {
 				return false
 			}
@@ -515,7 +516,7 @@ func (st *state) paramQualifiesSharedReadDirectional(g *graph, fn *ssa.Function,
 			if cs.pessimistic {
 				continue
 			}
-			afterCall := reachableAfter(call)
+			afterCall := ssautil.ReachableAfter(call)
 			for k, arg := range call.Call.Args {
 				if !cs.isSharedRead(k) || !slice.alias[arg] {
 					continue
@@ -590,7 +591,7 @@ func (st *state) paramQualifiesSharedRead(g *graph, fn *ssa.Function, pIdx int, 
 		}
 		reach := reachForTransfer(g, tr)
 		after := reach.after
-		if sp, ok := spawnOf(tr.instr); ok && sp.repeated && tr.v == sp.fn {
+		if sp, ok := spawnOf(tr.instr); ok && sp.Repeated && tr.v == sp.fn {
 			if !st.noPostSiteOrConcurrentWrites(g, pReg, pPts, tr.instr, after) {
 				return false
 			}
@@ -626,7 +627,7 @@ func (st *state) paramQualifiesSharedRead(g *graph, fn *ssa.Function, pIdx int, 
 			if cs.pessimistic {
 				continue
 			}
-			afterCall := reachableAfter(call)
+			afterCall := ssautil.ReachableAfter(call)
 			for k, arg := range call.Call.Args {
 				if !cs.isSharedRead(k) {
 					continue
@@ -723,7 +724,7 @@ func (st *state) checkSharedReadCalls(g *graph) {
 			if len(targets) == 0 {
 				continue
 			}
-			afterCall := reachableAfter(call)
+			afterCall := ssautil.ReachableAfter(call)
 			callPos := posOf(call, call)
 			for _, callee := range targets {
 				cs := st.summary(callee)
@@ -1219,7 +1220,7 @@ func (st *state) collectDirectionalSlice(g *graph, start ssa.Value, selfInstr ss
 						}
 					}
 					if cs.leaks(ai) {
-						if sp, isSp := spawnOf(rx); isSp && sp.repeated {
+						if sp, isSp := spawnOf(rx); isSp && sp.Repeated {
 							continue
 						}
 						if cs.isSharedRead(ai) {
@@ -1430,7 +1431,7 @@ func (st *state) verifyDirectionalClosuresAndReturns(g *graph, ds *directionalSl
 						continue
 					}
 				}
-				if sp, isSp := spawnOf(rx); isSp && sp.repeated && sp.fn == ref.mc {
+				if sp, isSp := spawnOf(rx); isSp && sp.Repeated && sp.fn == ref.mc {
 					continue
 				}
 				if _, isSp := st.spawnSiteOf(rx); isSp {
@@ -1562,7 +1563,7 @@ func (st *state) unexportedFuncCallersCleanForParam(fn *ssa.Function, paramIdx i
 				if st.cls.Shareable(arg.Type()) || cg.isAutoSyncCapture(call, arg) {
 					continue
 				}
-				afterCall := reachableAfter(call)
+				afterCall := ssautil.ReachableAfter(call)
 				ds, ok := st.collectDirectionalSlice(cg, arg, call)
 				if !ok || !st.checkDirectionalSliceForSharedRead(cg, callerSum, call, token.NoPos, fn, arg, ds, afterCall, false) {
 					return false
@@ -1623,7 +1624,7 @@ func (st *state) samePkgCalleeSafeForSharedSlice(callee *ssa.Function, paramIdx 
 		}
 		trReach := reachForTransfer(cg, tr)
 		af := trReach.after
-		if sp, isSp := spawnOf(tr.instr); isSp && sp.repeated && tr.v == sp.fn {
+		if sp, isSp := spawnOf(tr.instr); isSp && sp.Repeated && tr.v == sp.fn {
 			if !st.noPostSiteOrConcurrentWrites(cg, pReg, pPts, tr.instr, af) {
 				return false
 			}
@@ -1648,7 +1649,7 @@ func (st *state) samePkgCalleeSafeForSharedSlice(callee *ssa.Function, paramIdx 
 			if _, isRet := e.instr.(*ssa.Return); isRet {
 				continue
 			}
-			if sp, isSp := spawnOf(e.instr); isSp && sp.repeated {
+			if sp, isSp := spawnOf(e.instr); isSp && sp.Repeated {
 				if fnVal := cg.val(sp.fn); fnVal != nil && pointsToIntersects(cg, fnVal, pPts) {
 					continue
 				}
@@ -1808,7 +1809,7 @@ func (st *state) isProjectedSyncTransferAssumingParam(g *graph, t transfer, afte
 	if !ok || !st.isAnalyzableClosureFn(fn) {
 		return false
 	}
-	if sp, isSp := spawnOf(t.instr); isSp && sp.repeated && t.v == sp.fn {
+	if sp, isSp := spawnOf(t.instr); isSp && sp.Repeated && t.v == sp.fn {
 		if !st.handlerRegRootsClean(sp) {
 			return false
 		}
@@ -1848,7 +1849,7 @@ func (st *state) isProjectedSyncClosureInFn(parent *ssa.Function, mc *ssa.MakeCl
 		return false
 	}
 	pg := st.graphOf(parent)
-	afterMC := reachableAfter(mc)
+	afterMC := ssautil.ReachableAfter(mc)
 	sawProjected := false
 	for j, b := range mc.Bindings {
 		if j >= len(anon.FreeVars) {
@@ -1910,7 +1911,7 @@ type projCheckCtx struct {
 
 func (st *state) buildCtorIfaceFrozenForTransfer(t transfer) (frozen, needsCaller map[*types.Var]bool) {
 	sp, ok := spawnOf(t.instr)
-	if !ok || !sp.repeated || t.v != sp.fn {
+	if !ok || !sp.Repeated || t.v != sp.fn {
 		return nil, nil
 	}
 	spec := st.specializeHandlerCtorFields(sp)
