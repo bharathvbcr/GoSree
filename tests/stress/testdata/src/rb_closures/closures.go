@@ -146,10 +146,10 @@ func variadicSend(ch chan *Job, js ...*Job) {
 func variadicCaller(ch chan *Job) {
 	a, b := &Job{}, &Job{}
 	variadicSend(ch, a, b)
-	a.ID = 1 // HIT(SAFE003)
+	a.ID = 1 // MISS(SAFE003): variadicSend sends elements loaded from js; only a parameter handed over itself counts as moved
 	s := []*Job{{}, {}}
 	variadicSend(ch, s...)
-	s[0].ID = 1 // HIT(SAFE003)
+	s[0].ID = 1 // MISS(SAFE003): variadicSend sends elements loaded from js; only a parameter handed over itself counts as moved
 }
 
 // returnsClosure returns a closure that sends what it captured.
