@@ -39,6 +39,85 @@ func IndexIn(ins ssa.Instruction) int {
 	return -1
 }
 
+// Dominates reports whether a runs strictly before b on every path to b in the
+// same function. It returns false if either instruction is nil, lacks an
+// enclosing basic block or parent function, or belongs to a different function.
+func Dominates(a, b ssa.Instruction) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	ab, bb := a.Block(), b.Block()
+	if ab == nil || bb == nil {
+		return false
+	}
+	if ab.Parent() == nil || ab.Parent() != bb.Parent() {
+		return false
+	}
+	if ab == bb {
+		ai, bi := IndexIn(a), IndexIn(b)
+		return ai >= 0 && bi >= 0 && ai < bi
+	}
+	return ab.Dominates(bb)
+}
+
+// ReachableAfter returns a predicate reporting whether target can execute
+// strictly after start on some path in the same function's CFG (including
+// later iterations of a loop containing start). If start is nil, lacks an
+// enclosing basic block or parent function, or is not present in its block,
+// the returned predicate always returns false.
+func ReachableAfter(start ssa.Instruction) func(ssa.Instruction) bool {
+	if start == nil || start.Block() == nil {
+		return func(ssa.Instruction) bool { return false }
+	}
+	sb := start.Block()
+	fn := sb.Parent()
+	if fn == nil {
+		return func(ssa.Instruction) bool { return false }
+	}
+	sIdx := IndexIn(start)
+	if sIdx < 0 {
+		return func(ssa.Instruction) bool { return false }
+	}
+
+	seen := make([]bool, len(fn.Blocks))
+	var stackBuf [16]*ssa.BasicBlock
+	stack := stackBuf[:0]
+	for _, succ := range sb.Succs {
+		if succ != nil && succ.Index >= 0 && succ.Index < len(seen) && !seen[succ.Index] {
+			seen[succ.Index] = true
+			stack = append(stack, succ)
+		}
+	}
+	for len(stack) > 0 {
+		b := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, succ := range b.Succs {
+			if succ != nil && succ.Index >= 0 && succ.Index < len(seen) && !seen[succ.Index] {
+				seen[succ.Index] = true
+				stack = append(stack, succ)
+			}
+		}
+	}
+
+	return func(target ssa.Instruction) bool {
+		if target == nil || target.Block() == nil {
+			return false
+		}
+		tb := target.Block()
+		if tb.Parent() != fn {
+			return false
+		}
+		if tb.Index >= 0 && tb.Index < len(seen) && seen[tb.Index] {
+			return true
+		}
+		if tb == sb {
+			tIdx := IndexIn(target)
+			return tIdx >= 0 && tIdx > sIdx
+		}
+		return false
+	}
+}
+
 // GlobalRoot follows field, index, map lookup, tuple extract, slice, conversion,
 // interface, phi, local cell store, and getter call steps back to a package variable.
 // If budget <= 0, DefaultGlobalWalkBudget is used.
