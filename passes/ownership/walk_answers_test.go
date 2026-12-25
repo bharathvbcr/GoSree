@@ -320,10 +320,8 @@ var walkBounds = map[string]string{
 	"collectParentCellUses: closurePlaceStepLimit":     "returns ok=false so the cell group is excluded from finalCells",
 	"subtreeDisjoint: closurePlaceMaxDepth":            "returns false so the parent use is not skipped and remains checked by checkUseAfter",
 	"subtreeDisjoint: closurePlaceStepLimit":           "returns false so the parent use is not skipped and remains checked by checkUseAfter",
-	"useAfterForGraph: useAfterStepBudget":             "the BFS stops immediately and returns cut=true so checkUseAfter reports SAFE003-incomplete at the transfer",
-	"checkUseAfter: useAfterStepBudget":                "skips remaining per-value CFG walks for the function and reports SAFE003-incomplete at the transfer",
-	"checkTransfer: regionNodeBudget":                  "skips exhaustive per-value CFG walks for the transfer and widens it to flagged with SAFE002-incomplete",
-	"computeSummaries: summaryIterBudget":              "widens st.sums[fn] directly to pessimistic and notifies callers/readers once so the fixpoint terminates soundly",
+	"useAfterForGraph: useAfterStepBudget":             "returns cut=true with any use found so far, and checkUseAfter reports SAFE003-incomplete at the transfer",
+	"computeSummaries: summaryIterBudget":              "gives the function the pessimistic summary, re-queues its readers and reports SAFE002-incomplete at the function",
 	"GobDecode: for range 4":                           "not a walk: a function fact holds four lists of bits and each is decoded",
 }
 
