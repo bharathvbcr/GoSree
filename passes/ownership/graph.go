@@ -55,10 +55,10 @@ type event struct {
 	instr     ssa.Instruction // nil for parameters and free variables
 	caseBlock *ssa.BasicBlock // optional post-instruction branch block for evTransfer
 	pos       token.Pos
-	desc   string
-	param  int         // index of the parameter (or -1); the parameter's own foreign event is not a leak of itself
-	free   int         // index of the free variable (or -1)
-	global *ssa.Global // set when the event originates from a package variable
+	desc      string
+	param     int         // index of the parameter (or -1); the parameter's own foreign event is not a leak of itself
+	free      int         // index of the free variable (or -1)
+	global    *ssa.Global // set when the event originates from a package variable
 	// byContract is 1 + the index of the parameter whose contract at a call of this function
 	// accounts for this event, or 0. Two kinds of event are accounted for: a publish of the
 	// parameter that the index records for the function (directPublish, or a callForwards rule
