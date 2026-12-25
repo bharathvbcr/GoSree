@@ -75,7 +75,15 @@ type FuncFact struct {
 	// Unknown: gosree could not analyse the function (it has no body, or depends on one that could
 	// not be), so Leaks and Writes are all set by assumption, not because it was seen to do either.
 	Unknown bool
+	// CallForwards say which parameters the function hands to a function that is itself a
+	// parameter: Apply(f, p) with f(p) in it. What that does with the argument is decided at each
+	// call. exportedForwards says which are left out.
+	CallForwards []callForwardRule
 }
+
+// The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
+// follows in this order.
+const factCallForwards = 1 << 0
 
 // AFact marks FuncFact as an analysis fact.
 func (*FuncFact) AFact() {}
@@ -189,7 +197,44 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if flags&(1<<7) != 0 {
 		buf = appendBoolBits(buf, f.Moves)
 	}
+	if len(f.CallForwards) > 0 {
+		buf = append(buf, factCallForwards)
+		buf = binary.AppendUvarint(buf, uint64(len(f.CallForwards)))
+		for _, r := range f.CallForwards {
+			buf = binary.AppendUvarint(buf, uint64(r.targetParam))
+			buf = binary.AppendUvarint(buf, uint64(r.slot))
+			buf = binary.AppendUvarint(buf, uint64(r.argParam))
+		}
+	}
 	return buf, nil
+}
+
+// readCallForwards reads what GobEncode wrote for CallForwards.
+func readCallForwards(data []byte) ([]callForwardRule, []byte, error) {
+	index := func() (int, bool) {
+		v, n := binary.Uvarint(data)
+		if n <= 0 || v > 1<<20 {
+			return 0, false
+		}
+		data = data[n:]
+		return int(v), true
+	}
+	n, ok := index()
+	if !ok || n == 0 || n > len(data)/3 {
+		return nil, nil, errors.New("corrupt FuncFact callForwards length")
+	}
+	rules := make([]callForwardRule, n)
+	for i := range rules {
+		r := &rules[i]
+		var ok1, ok2, ok3 bool
+		r.targetParam, ok1 = index()
+		r.slot, ok2 = index()
+		r.argParam, ok3 = index()
+		if !ok1 || !ok2 || !ok3 {
+			return nil, nil, errors.New("truncated FuncFact callForwards")
+		}
+	}
+	return rules, data, nil
 }
 
 // GobDecode deserialises a compact binary FuncFact payload.
@@ -329,11 +374,28 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		f.FutureWait = ""
 	}
 	if flags&(1<<7) != 0 {
-		if f.Moves, _, err = readBoolBits(rest); err != nil {
+		if f.Moves, rest, err = readBoolBits(rest); err != nil {
 			return err
 		}
 	} else {
 		f.Moves = nil
+	}
+	f.CallForwards = nil
+	if len(rest) == 0 {
+		return nil
+	}
+	more := rest[0]
+	rest = rest[1:]
+	if more == 0 || more&^factCallForwards != 0 {
+		return errors.New("unknown FuncFact fields")
+	}
+	if more&factCallForwards != 0 {
+		if f.CallForwards, rest, err = readCallForwards(rest); err != nil {
+			return err
+		}
+	}
+	if len(rest) != 0 {
+		return errors.New("bytes left over in FuncFact payload")
 	}
 	return nil
 }

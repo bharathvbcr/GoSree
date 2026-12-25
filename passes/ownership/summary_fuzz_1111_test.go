@@ -32,8 +32,17 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"truncated futureInit": []byte{1 << 5, 0, 0, 0, 0, 0, 0, 0, 5, 'a', 'b'},
 		// Flags claim FutureWait (bit 6) with huge length.
 		"truncated futureWait": append([]byte{1 << 6, 0, 0, 0, 0, 0, 0, 0}, huge...),
-		"empty":                {},
-		"flags only":           {0},
+		// A second flags byte with no field, with one not known, and bytes after the last field.
+		"no second flags":    append(append([]byte{}, factPrefix...), 0, 0),
+		"unknown field":      append(append([]byte{}, factPrefix...), 0, 1<<7),
+		"bytes left over":    append(append([]byte{}, factPrefix...), 0, factCallForwards, 1, 0, 0, 1, 0),
+		"no callForwards":    append(append([]byte{}, factPrefix...), 0, factCallForwards, 0),
+		"callForwards count": append(append([]byte{}, factPrefix...), 0, factCallForwards, 2, 0, 0, 1),
+		"huge callForwards":  append(append(append([]byte{}, factPrefix...), 0, factCallForwards), huge...),
+		"callForwards cut":   append(append([]byte{}, factPrefix...), 0, factCallForwards, 1, 0, 0),
+		"callForwards index": append(append(append([]byte{}, factPrefix...), 0, factCallForwards, 1, 0, 0), huge...),
+		"empty":              {},
+		"flags only":         {0},
 	}
 	for name, data := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -59,6 +68,8 @@ func FuzzFuncFactDecode(f *testing.F) {
 			FutureInit:   "errCh",
 			FutureWait:   "ShutdownCh,errCh",
 		},
+		{Moves: []bool{false, true}, CallForwards: []callForwardRule{{targetParam: 0, slot: 0, argParam: 1}, {targetParam: 3, slot: 200, argParam: 2}}},
+		{CallForwards: []callForwardRule{{targetParam: 1, slot: 0, argParam: 0}}},
 	}
 	for _, s := range seeds {
 		raw, err := s.GobEncode()
@@ -85,4 +96,25 @@ func FuzzFuncFactDecode(f *testing.F) {
 			t.Fatalf("round trip changed the fact:\n first %+v\nsecond %+v", first, second)
 		}
 	})
+}
+
+// Every cut of a fact with all of its fields is refused, or is a fact without the last ones.
+func TestFuncFactCallForwards(t *testing.T) {
+	want := &FuncFact{
+		Leaks: []bool{true, true}, Moves: []bool{false, true},
+		CallForwards: []callForwardRule{{targetParam: 0, slot: 1, argParam: 1}, {targetParam: 300, slot: 0, argParam: 1}},
+	}
+	raw, err := want.GobEncode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeFact(raw)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("decoded %+v (%v), want %+v", got, err, want)
+	}
+	for n := range raw {
+		if got, err := decodeFact(raw[:n]); err == nil && got.CallForwards != nil {
+			t.Errorf("the first %d of %d bytes decode to %+v", n, len(raw), got)
+		}
+	}
 }

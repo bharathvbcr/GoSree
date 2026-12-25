@@ -474,6 +474,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.ChanReleases = append([]bool(nil), s.chanReleaseParam...)
 			f.FutureInit = s.futureInit
 			f.FutureWait = s.futureWait
+			f.CallForwards = st.exportedForwards(canonicalBodyFn(fn), s)
 			if acq != nil {
 				f.Acquires = append([]acquire(nil), acq[fn]...)
 			}

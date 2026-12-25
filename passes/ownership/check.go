@@ -258,6 +258,9 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		}
 		cat := UseAfter
 		note := ""
+		if u.synced && t.abroad {
+			continue
+		}
 		if u.synced {
 			cat = UseAfterSynced
 			note = " (after a synchronisation point, but not one that joins the goroutine it was moved to)"

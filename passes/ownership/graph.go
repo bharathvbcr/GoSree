@@ -93,6 +93,10 @@ type transfer struct {
 	// kept: context.WithValue stores the value in a context that stays with this goroutine
 	// (keptInContext). If this function owns the value, it may go on using it (checkKept).
 	kept bool
+	// abroad: a function that another package's function was given transfers v (exportedForwards).
+	// That may wait for its goroutine by a WaitGroup or a channel of its own, so a use after a
+	// synchronisation point is not reported.
+	abroad bool
 }
 
 type graph struct {
@@ -622,7 +626,7 @@ func (g *graph) handedOn(cc *ssa.CallCommon, callee *ssa.Function, i int, a ssa.
 		return 0
 	}
 	rules := 0
-	for _, cf := range ci.callForwards[canonicalBodyFn(callee)] {
+	for _, cf := range g.st.callForwardsOf(canonicalBodyFn(callee)) {
 		if cf.argParam != i {
 			continue
 		}
@@ -1510,6 +1514,9 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 				continue
 			}
 			g.transferWithOp(ins, a, token.NoPos, idx, spec.what)
+			if callee := canonicalBodyFn(cc.StaticCallee()); callee != nil {
+				g.transfers[len(g.transfers)-1].abroad = len(callee.Blocks) == 0 || g.st.contracts.forwardsAbroad[callee]
+			}
 			g.writtenCaptures(ins, a, "captured by a closure "+spec.what+", which may write it")
 		}
 	}
