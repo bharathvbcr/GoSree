@@ -149,9 +149,8 @@ flowchart TD
 The error-discipline pass (`safeerr`) solves its dataflow lattice in a Rust engine linked in-process through [Gusset](https://github.com/bharathvbcr/gusset). With cgo on a unix target, build and stage the Rust archive first:
 
 ```bash
-# Prerequisites: a Rust toolchain, an objcopy tool (llvm-objcopy, rust-objcopy via
-# `rustup component add llvm-tools`, or GNU objcopy on Linux; or set OBJCOPY), and
-# the gusset checkout as a sibling directory (../gusset)
+# Prerequisites: Rust and Go toolchains, and the gusset checkout as a sibling
+# directory (../gusset, or set GUSSET_DIR); its tools/gussetseal strips the archive
 bash scripts/build-gusset.sh           # builds rust/target/release/libgusset.a and stages rust/target/gusset/libgusset.a (gitignored)
 go build -o build/gosree ./cmd/gosree
 ```
@@ -252,7 +251,7 @@ Comprehensive guides, specifications, and reference manuals are located in [`doc
 
 | Code | Subsystem | Description |
 |---|---|---|
-| [**SAFE001**](docs/RULES.md#safe001-unsafe-operations-ban) | `passes/unsafeban` | `unsafe.Pointer`/`Add`/`Slice`/`String*` (however `unsafe` is imported, dot imports included), cross-package `unsafe.Pointer` exposure (via aliases, functions, maps, or interfaces), cgo, `//go:linkname`, assembly functions without Go body, `reflect.Value.Set*`/`UnsafeAddr`/`UnsafePointer`, `reflect.NewAt` |
+| [**SAFE001**](docs/RULES.md#safe001-unsafe-operations-ban) | `passes/unsafeban` | `unsafe.Pointer`/`Add`/`Slice`/`String*` (however `unsafe` is imported, dot imports included), cross-package `unsafe.Pointer` exposure (via aliases, functions, maps, or interfaces), cgo, `//go:linkname`, assembly functions without Go body, `reflect.Value.Set*`/`UnsafeAddr`/`UnsafePointer`, `reflect.NewAt`, calls through reflection (`reflect.Value.Call`/`CallSlice`/`MethodByName`), raw `syscall.Syscall*`/`RawSyscall*`; also in the files build constraints exclude from the package |
 | [**SAFE002**](docs/RULES.md#safe002-unowned-value-crossing-boundary) | `passes/ownership` | A value crossing to another goroutine is not owned: it may alias a parameter, a package variable, or a result the callee may still reference |
 | [**SAFE003**](docs/RULES.md#safe003-use-after-move) | `passes/ownership` | A value is used after it was moved via channel send, goroutine spawn, `//gosree:iso` call, or publication into a concurrent container (`atomic.Pointer[T].Store`, `atomic.Value.Store`, `sync.Map.Store`, `sync.Pool.Put`, `context.WithValue`); `SAFE003-forkjoin` category marks uses reached only after a channel receive, `select`, `WaitGroup.Wait` or `Lock` that is not a [join](docs/CONCURRENCY_MODEL.md#3-fork-join-synchronization-recovery) for that move |
 | [**SAFE004**](docs/RULES.md#safe004-moved-value-escapes-elsewhere) | `passes/ownership` | A moved value also escapes elsewhere (stored in a package variable, kept by a callee, returned) |
@@ -674,7 +673,7 @@ go test ./tests/stress -short               # markers and harness self-tests onl
 go test ./tests/stress -run TestStress -v   # print the per-rule HIT / MISS / FP ledger
 ```
 
-The stress ledger records **783 hits locked**, 86 known misses, 44 known false positives, and 0 crashes across 146 fixture packages in 136 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-12-24). Of its 58 runtime witnesses, 49 are convicted statically (`HIT` only).
+The stress ledger records **793 hits locked**, 82 known misses, 44 known false positives, and 0 crashes across 149 fixture packages in 138 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-12-25). Of its 58 runtime witnesses, 50 are convicted statically (`HIT` only).
 
 Each rule has `analysistest` cases with `// want` expectations, so a disabled rule fails its test:
 - [`cmd/gosree/`](cmd/gosree/main.go): the multichecker driver for standalone and `go vet -vettool` execution, with the exit-code and flag preflight ([`preflight.go`](cmd/gosree/preflight.go), tested in `cmd/gosree/preflight_test.go` and `cmd/gosree/main_test.go`).
