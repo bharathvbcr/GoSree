@@ -1948,6 +1948,7 @@ func (st *state) callForwardsOf(fn *ssa.Function) []CallForwardRule {
 // and target name) and whether any callee may keep/escape it.
 func (st *question) forwardTargetEffect(caller *ssa.Function, target ssa.Value, methodName string, slot int) (kind transferKind, targetName string, keeps bool) {
 	if methodName != "" {
+		keeps = true
 		if target != nil {
 			if imf := st.interfaceMethodContract(target.Type(), methodName); imf != nil {
 				switch {
@@ -1960,14 +1961,18 @@ func (st *question) forwardTargetEffect(caller *ssa.Function, target ssa.Value, 
 				}
 			}
 			if st.ssa != nil && st.ssa.Pkg != nil && st.ssa.Pkg.Prog != nil && st.interfaceMethodMayTransfer(target.Type(), methodName) {
-				concretes, _ := st.resolveInterfaceTypes(caller, target)
+				concretes, incomplete := st.resolveInterfaceTypes(caller, target)
+				allFound := !incomplete && len(concretes) > 0
+				anyLeaks := false
 				for _, ct := range concretes {
 					sel := st.ssa.Pkg.Prog.MethodSets.MethodSet(ct).Lookup(st.pass.Pkg, methodName)
 					if sel == nil {
+						allFound = false
 						continue
 					}
 					mObj, ok := sel.Obj().(*types.Func)
 					if !ok {
+						allFound = false
 						continue
 					}
 					if fullName, sp, isSp := spawners.LookupFunc(mObj); isSp && (sp.CallbackArg-1 == slot || slices.Contains(sp.PayloadArgs, slot+1)) {
@@ -1975,17 +1980,25 @@ func (st *question) forwardTargetEffect(caller *ssa.Function, target ssa.Value, 
 							kind = transferSpawn
 							targetName = fullName
 						}
+						anyLeaks = true
 					}
 					if mFn := st.ssa.Pkg.Prog.FuncValue(mObj.Origin()); mFn != nil {
-						if tk := st.summary(mFn).transferKind(slot + 1); tk.emitsTransfer() && transferRank(tk) > transferRank(kind) {
+						s := st.summary(mFn)
+						if tk := s.transferKind(slot + 1); tk.emitsTransfer() && transferRank(tk) > transferRank(kind) {
 							kind = tk
 							targetName = calleeName(mFn)
 						}
+						if s.leaks(slot+1) || s.transferKind(slot+1).emitsTransfer() {
+							anyLeaks = true
+						}
+					} else {
+						allFound = false
 					}
 				}
+				keeps = !allFound || anyLeaks || kind != transferNone
 			}
 		}
-		return kind, targetName, true
+		return kind, targetName, keeps
 	}
 
 	leaves, incomplete := st.origins(caller, target)
