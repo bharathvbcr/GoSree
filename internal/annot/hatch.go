@@ -21,6 +21,7 @@ var validHatchRules = map[string]bool{
 	"SAFE008":   true,
 	"SAFE009":   true,
 	"SAFE010":   true,
+	"SAFE011":   true,
 	"BORROW001": true,
 	"BORROW002": true,
 	"BORROW003": true,

@@ -1550,6 +1550,7 @@ func (g *graph) couldPublish(cc *ssa.CallCommon, rc resolvedCallContract) bool {
 func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) {
 	if cc.IsInvoke() {
 		published, rc, hasContract := g.applyCallContract(ins, cc)
+		promised := g.st.promisedAt(cc)
 		targets, spHits, complete, cut := g.st.interfaceCallTargets(g.fn, cc)
 		if cut && g.st.interfaceMethodMayTransfer(cc.Value.Type(), cc.Method.Name()) && g.hasNonShareableArg(cc) && !slices.Contains(g.cutCalls, ins) {
 			g.cutCalls = append(g.cutCalls, ins)
@@ -1571,8 +1572,8 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		}
 		desc := "passed to interface method " + cc.Method.Name() + " (dynamic dispatch may retain it)"
 		wdesc := "passed to interface method " + cc.Method.Name() + ", which may write it"
-		recvLeaks := !complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.leaks(0) })
-		recvWrites := !complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.writes(0) })
+		recvLeaks := promised.leaks(0) && (!complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.leaks(0) }))
+		recvWrites := promised.writes(0) && (!complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.writes(0) }))
 		if recvLeaks {
 			g.add(g.val(cc.Value), ev(evEscape, ins, desc))
 		}
@@ -1642,12 +1643,12 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				g.transferWithOp(ins, a, token.NoPos, i, "passed to "+movesName+", which passes it to a goroutine")
 				g.writtenCaptures(ins, a, "captured by a closure passed to "+movesName+", which may write it")
 			default:
-				argLeaks := !complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.leaks(i + 1) })
+				argLeaks := promised.leaks(i+1) && (!complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.leaks(i + 1) }))
 				if argLeaks {
 					g.add(g.val(a), g.forwardedEscape(ins, cc, i, a, desc))
 				}
 			}
-			argWrites := !complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.writes(i + 1) })
+			argWrites := promised.writes(i+1) && (!complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.writes(i + 1) }))
 			if argWrites && (!hasContract || !rc.suppressWrite) {
 				g.written(ins, a, wdesc)
 			}

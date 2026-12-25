@@ -42,9 +42,10 @@ The code stays plain, idiomatic Go: annotations are comments (`//gosree:`) or ze
 | **Read-Only Borrow (`\rob`)** | `//gosree:rob p` · `//gosree:ref p` · `//gosree:rob` on a local binding | `cap.Ref[T]` / `cap.Rob[T]` | Stack-confined shared read-only borrow (`&T`); multiple readers allowed, no concurrent `\mub`, no heap/goroutine escape | `BORROW001`–`004`, `CAP003` |
 | **Guarded Memory** | `//gosree:guarded_by mu [x, y]` | — | Unexported struct field, package global, or local variable accessed only while mutex `mu` is held (`RLock` for reads, `Lock` for writes) | `SAFE009`; `SAFE007` for a malformed declaration |
 | **Lock Precondition** | `//gosree:holds mu` | — | Function or method requires caller to hold `mu` on every incoming CFG path and must not unlock it | `SAFE007` (unlocks `mu`), `SAFE009` (called without `mu`) |
+| **Interface Promise** | `//gosree:noescape [p]` · `//gosree:readonly [p]` on an interface method | — | No method behind it keeps, or writes, the parameters named (or the receiver and every parameter), so a caller still owns what it passed | `SAFE011` where a value gets into the interface |
 | **Escape Hatch** | `//gosree:unsafe(RULE[,RULE]) <reason>` | — | Audited, reason-mandatory suppression of the named rules for a declaration, transfer, or statement; mutes only findings at its own position; counted in the module hatch ratio | `SAFE007` (missing rule list, unknown rule or missing reason), `ownership.Stats` |
 
-Those are all the verbs: `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut`, `ref`. The block form `/*gosree:mut*/` reads the same way. A comment that looks like a directive but is not one (`// gosree:iso p`, `//Gosree:holds mu`) is reported as `SAFE007` so it cannot silently do nothing; a comment with any other prefix is plain prose.
+Those are all the verbs: `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut`, `ref`, `noescape`, `readonly`. The block form `/*gosree:mut*/` reads the same way. A comment that looks like a directive but is not one (`// gosree:iso p`, `//Gosree:holds mu`) is reported as `SAFE007` so it cannot silently do nothing; a comment with any other prefix is plain prose.
 
 ---
 
@@ -65,7 +66,7 @@ flowchart TD
     subgraph Passes ["GoSree Static Analysis Passes"]
         UnsafeBan["Unsafe Ban Pass (safeunsafe)\n(passes/unsafeban)\nSAFE001"]
         Borrow["Second-Class Borrow Checker (borrow)\n(passes/borrow)\nBORROW001 - BORROW004"]
-        Ownership["Ownership & Capabilities Pass (safeownership)\n(passes/ownership)\nSAFE002 - SAFE010, CAP003"]
+        Ownership["Ownership & Capabilities Pass (safeownership)\n(passes/ownership)\nSAFE002 - SAFE011, CAP003"]
         Errcheck["Error-Discipline Pass (safeerr)\n(passes/errcheck)\nERR001 - ERR005"]
         SyncProto["Sync Primitive Protocol Pass (syncproto)\n(passes/syncproto)\nSYNC001 - SYNC004"]
         Stale["Stale Escape-Hatch Pass (safestale)\n(internal/annot/stale)\nSAFE007 (stale //gosree:unsafe)"]
@@ -134,7 +135,7 @@ flowchart TD
 |---|---|---|
 | `safeannot` | [`internal/annot`](internal/annot/annot.go) | Directive parsing; `SAFE007` (malformed directives, near misses, bad `guarded_by` declarations, missing hatch reasons) |
 | `safeunsafe` | [`passes/unsafeban`](passes/unsafeban/unsafeban.go) | `SAFE001` |
-| `safeownership` | [`passes/ownership`](passes/ownership/ownership.go) | `SAFE002`–`SAFE006`, `SAFE007` (a `holds` function that unlocks its mutex), `SAFE008`, `SAFE009`, `SAFE010`, `CAP003` |
+| `safeownership` | [`passes/ownership`](passes/ownership/ownership.go) | `SAFE002`–`SAFE006`, `SAFE007` (a `holds` function that unlocks its mutex), `SAFE008`, `SAFE009`, `SAFE010`, `SAFE011`, `CAP003` |
 | `borrow` | [`passes/borrow`](passes/borrow/borrow.go) | `BORROW001`–`BORROW004` |
 | `safeerr` | [`passes/errcheck`](passes/errcheck/errcheck.go) | `ERR001`–`ERR005` |
 | `syncproto` | [`passes/syncproto`](passes/syncproto/syncproto.go) | `SYNC001`–`SYNC004` |
@@ -235,7 +236,7 @@ build/gosree-erase -w ./...        # rewrite files in place atomically
 Comprehensive guides, specifications, and reference manuals are located in [`docs/`](docs/) and [`specs/`](specs/):
 
 - 📘 **[Architecture & Subsystem Design](docs/ARCHITECTURE.md)**: Deep dive into the static analysis pipeline, Steensgaard alias graph with pointer depths, SSA CFG traversal, and module interactions.
-- 📋 **[Rules & Diagnostics Reference](docs/RULES.md)**: Complete catalog of all diagnostic codes (`SAFE001`–`SAFE010`, `BORROW001`–`BORROW004`, `CAP003`, `ERR001`–`ERR005`, `SYNC001`–`SYNC004`) with failing/passing examples and remediation patterns.
+- 📋 **[Rules & Diagnostics Reference](docs/RULES.md)**: Complete catalog of all diagnostic codes (`SAFE001`–`SAFE011`, `BORROW001`–`BORROW004`, `CAP003`, `ERR001`–`ERR005`, `SYNC001`–`SYNC004`) with failing/passing examples and remediation patterns.
 - 🏷️ **[Directives & Capability Markers](docs/DIRECTIVES.md)**: Specification for comment directives (`//gosree:...`), attachment rules, and `cap.*` marker types.
 - ⏳ **[Second-Class Borrows & Non-Lexical Lifetimes (NLL)](docs/BORROW_CHECKING_AND_NLL.md)**: How second-class borrows avoid Rust's explicit lifetime parameters (`'a`), storage constraints, and flow-sensitive SSA conflict resolution.
 - 🔀 **[Concurrency Model & Goroutine Boundaries](docs/CONCURRENCY_MODEL.md)**: Goroutine boundary invariants, spawner taxonomy, fork-join join points, HTTP handler self-races, and mutex locksets.
@@ -261,6 +262,7 @@ Comprehensive guides, specifications, and reference manuals are located in [`doc
 | [**SAFE008**](docs/RULES.md#safe008-self-racing-handler-writes) | `passes/ownership` | A handler (a callback that runs concurrently with itself) writes memory it shares with its other invocations: what it captured, or its receiver |
 | [**SAFE009**](docs/RULES.md#safe009-guarded-memory-access-violation) | `passes/ownership` | `//gosree:guarded_by` memory is accessed without its mutex held, a `//gosree:holds` function is called without it, or a value read from guarded memory leaves the lock |
 | [**SAFE010**](docs/RULES.md#safe010-atomic-discipline-violation) | `passes/ownership` | Plain read or write of memory that is also written through `sync/atomic` outside initialisation |
+| [**SAFE011**](docs/RULES.md#safe011-broken-interface-promise) | `passes/ownership` | A value gets into an interface type with a `//gosree:noescape` or `//gosree:readonly` method, and its own method is not seen to keep that promise |
 | [**BORROW001**](docs/RULES.md#borrow001-second-class-borrow-storage-violation) | `passes/borrow` | Second-class borrow stored in a struct field, package global variable (including package-level function literals), or sent on a channel (transient stack structs excepted) |
 | [**BORROW002**](docs/RULES.md#borrow002-conflicting-borrows) | `passes/borrow` | Conflicting simultaneous mutable borrows or mutable-immutable aliasing (NLL flow-sensitive across same-line statements, loop back-edges, and backward-goto loops) |
 | [**BORROW003**](docs/RULES.md#borrow003-owner-mutation-during-active-borrow) | `passes/borrow` | Owner variable mutated or moved while an active second-class borrow exists |
