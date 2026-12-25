@@ -459,6 +459,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.Spawns = append([]bool(nil), s.spawnParam...)
 			f.SyncCall = append([]bool(nil), s.syncCallParam...)
 			f.Crosses = append([]bool(nil), s.crossesParam...)
+			f.Moves = append([]bool(nil), s.movesParam...)
 			f.Writes = append([]bool(nil), s.writeParam...)
 			f.Reads = append([]bool(nil), s.readParam...)
 			f.ReflectsStruct = append([]bool(nil), s.reflectParam...)
@@ -671,6 +672,7 @@ func (st *state) exportGlobalFacts() {
 				Iso:         make([]bool, nParams),
 				Spawns:      make([]bool, nParams),
 				Crosses:     make([]bool, nParams),
+				Moves:       make([]bool, nParams),
 				Writes:      make([]bool, nParams),
 				Fresh:       true,
 				FreshResult: make([]bool, nRes),
@@ -703,6 +705,7 @@ func (st *state) exportGlobalFacts() {
 				gf.Summary.Iso[i] = gf.Summary.Iso[i] || sum.isIso(i)
 				gf.Summary.Spawns[i] = gf.Summary.Spawns[i] || sum.spawns(i)
 				gf.Summary.Crosses[i] = gf.Summary.Crosses[i] || sum.crosses(i)
+				gf.Summary.Moves[i] = gf.Summary.Moves[i] || sum.moves(i)
 				gf.Summary.Writes[i] = gf.Summary.Writes[i] || sum.writes(i)
 			}
 			gf.Summary.Fresh = gf.Summary.Fresh && sum.fresh
