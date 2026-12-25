@@ -53,6 +53,8 @@ func (st *state) keptAcrossBuiltin(gs *guardState, s lockset) lockset {
 }
 
 // soleNamed reports whether the mutex steps into g is one the comment at the top of this file keeps.
+// One behind a pointer the variable holds is not: the pointer may have been copied. (No such path is
+// held today: stableLoad does not trust a load of a package variable.)
 func (u *mutexUses) soleNamed(g *ssa.Global, steps string) bool {
 	if u.all || g.Pkg != u.pkg || token.IsExported(g.Name()) || strings.Contains(steps, "*") {
 		return false

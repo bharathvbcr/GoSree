@@ -361,6 +361,7 @@ func TestLockForgottenAtBuiltin(t *testing.T) {
 		"second deferred":   "func un() { mu.Lock(); defer mu.Unlock(); mu.Unlock() }\nfunc f() { mu.Lock(); go un(); nums = append(nums, 1) } // REPORT",
 		"two deferred":      "func un() { mu.Lock(); defer mu.Unlock(); defer mu.Unlock() }\nfunc f() { mu.Lock(); go un(); nums = append(nums, 1) } // REPORT",
 		"deferred in range": "func seq(y func(int) bool) { y(1); y(2) }\nfunc un() { for range seq { mu.Lock(); defer mu.Unlock(); mu.Unlock() } }\nfunc f() { mu.Lock(); go un(); nums = append(nums, 1) } // REPORT",
+		"go second unlock":  "func un() { mu.Lock(); go mu.Unlock(); mu.Unlock() }\nfunc f() { mu.Lock(); go un(); nums = append(nums, 1) } // REPORT",
 		"failed try":        "func un() { mu.TryLock(); mu.Unlock() }\nfunc f() { mu.Lock(); go un(); nums = append(nums, 1) } // REPORT",
 		"swapped":           "func swap() { mu.Unlock(); println(); mu.Lock() }\nfunc f() { mu.Lock(); go swap(); nums = append(nums, 1) } // REPORT",
 		"overwritten":       "func f() { mu.Lock(); mu = sync.Mutex{}; nums = append(nums, 1) } // REPORT",
