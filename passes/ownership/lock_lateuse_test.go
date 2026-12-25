@@ -62,6 +62,7 @@ func TestLateUseAcrossBuiltin(t *testing.T) {
 		"in a captured map":   "func f() { mu.Lock(); println(); x := map[int][]int{1: nums}; defer func() { x[1][0] = 1 }(); mu.Unlock() } // REPORT",
 		"captured, goroutine": "func f() { mu.Lock(); println(); x := map[int][]int{1: nums}; go func() { x[1][0] = 1 }(); mu.Unlock() } // REPORT",
 		"captured, later":     "func f() { mu.Lock(); println(); x := map[int][]int{1: nums}; g := func() { x[1][0] = 1 }; mu.Unlock(); g() } // REPORT",
+		"captured, converted": "type fn func()\nfunc f() { mu.Lock(); println(); x := map[int][]int{1: nums}; g := fn(func() { x[1][0] = 1 }); mu.Unlock(); g() } // REPORT",
 		"captured, spawned":   "func f() { mu.Lock(); println(); x := map[int][]int{1: nums}; func() { go func() { x[1][0] = 1 }() }(); mu.Unlock() } // REPORT",
 		"captured, stored":    "var later func()\nfunc f() { mu.Lock(); println(); x := map[int][]int{1: nums}; later = func() { x[1][0] = 1 }; mu.Unlock() } // REPORT",
 		"on a branch":         "func f(c bool) {\n\tmu.Lock()\n\tprintln()\n\tif c {\n\t\tdefer write(nums) // REPORT\n\t}\n\tmu.Unlock()\n}",
