@@ -123,7 +123,7 @@ func Compute(a *int) {}
 	}
 
 	out := string(res)
-	if strings.Contains(out, "//gosree:") || strings.Contains(out, "//gosree:") {
+	if strings.Contains(out, "//gosree:") {
 		t.Fatalf("output still contains directives:\n%s", out)
 	}
 
@@ -251,7 +251,7 @@ func Calc() int {
 	}
 
 	out := string(res)
-	if strings.Contains(out, "/*gosree:") || strings.Contains(out, "/*gosree:") {
+	if strings.Contains(out, "/*gosree:") {
 		t.Fatalf("inline comments were not stripped:\n%s", out)
 	}
 

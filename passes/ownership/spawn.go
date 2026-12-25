@@ -288,9 +288,7 @@ func invalidatorCalls(fn *ssa.Function, sp spawnSite) []*ssa.Call {
 	seen := map[ssa.Value]bool{}
 	var out []*ssa.Call
 	var walkVal func(v ssa.Value)
-	var walkCell func(cell ssa.Value)
-
-	walkCell = func(cell ssa.Value) {
+	walkCell := func(cell ssa.Value) {
 		if seen[cell] || cell.Referrers() == nil {
 			return
 		}
@@ -483,16 +481,6 @@ func (sp spawnSite) what(v ssa.Value) string {
 // whatArg describes the move of a payload argument at this spawn site, for diagnostics.
 func (sp spawnSite) whatArg() string {
 	return "passed to a goroutine started by " + sp.via
-}
-
-// closure returns the function literal this site starts and its closure value, when the closure is
-// used by this site alone (as the function to run, not as an argument too).
-func (sp spawnSite) closure() (*ssa.Function, *ssa.MakeClosure) {
-	mc, ok := sp.fn.(*ssa.MakeClosure)
-	if !ok || soleSpawn(mc, false) != sp.ins {
-		return nil, nil
-	}
-	return mc.Fn.(*ssa.Function), mc
 }
 
 // soleSpawn returns the spawn site that starts mc when that is mc's only use. With once set it also

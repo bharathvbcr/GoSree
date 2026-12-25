@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"runtime/trace"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -207,6 +208,16 @@ Run '%[1]s help' for more detail,
 	}
 
 	hadLoadErr := packages.PrintErrors(initial) > 0
+
+	// go list names build-excluded test files with the package's other ignored files whether or not
+	// tests were asked for.
+	if !includeTests {
+		for _, p := range initial {
+			p.IgnoredFiles = slices.DeleteFunc(p.IgnoredFiles, func(name string) bool {
+				return strings.HasSuffix(name, "_test.go")
+			})
+		}
+	}
 
 	var factLog io.Writer
 	if dbg('f') {
