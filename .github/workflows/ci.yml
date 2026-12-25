@@ -36,7 +36,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
-          ref: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+          ref: 58c8f307428cd2978a1f74fa6383dcd47f78db22
           path: third_party/gusset
           persist-credentials: false
 
@@ -208,6 +208,7 @@ jobs:
           cargo fmt --manifest-path rust/Cargo.toml --all -- --check
           cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
           cargo deny --manifest-path rust/Cargo.toml check
+          RUSTFLAGS="-D rust-2024-compatibility" cargo check --manifest-path rust/Cargo.toml --locked --workspace --all-targets
           cargo test --manifest-path rust/Cargo.toml --locked --workspace
           cargo test --manifest-path rust/Cargo.toml --locked --workspace --release
           bash scripts/build-gusset.sh
@@ -399,7 +400,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
-          ref: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+          ref: 58c8f307428cd2978a1f74fa6383dcd47f78db22
           path: third_party/gusset
           persist-credentials: false
 
@@ -495,7 +496,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
-          ref: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+          ref: 58c8f307428cd2978a1f74fa6383dcd47f78db22
           path: third_party/gusset
           persist-credentials: false
 
@@ -554,7 +555,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
-          ref: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+          ref: 58c8f307428cd2978a1f74fa6383dcd47f78db22
           path: third_party/gusset
           persist-credentials: false
 
@@ -652,7 +653,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
-          ref: 4bf426aeaa18a3f70908b87f7385835be553bd9a
+          ref: 58c8f307428cd2978a1f74fa6383dcd47f78db22
           path: third_party/gusset
           persist-credentials: false
 
