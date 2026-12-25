@@ -14,11 +14,9 @@
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-
 if [[ "${1:-}" == "--" ]]; then
   shift
 fi
-
 SRC="${1:-$ROOT/rust/target/release/libgusset.a}"
 DST="${2:-$ROOT/rust/target/gusset/libgusset.a}"
 DST_DIR="$(dirname -- "$DST")"
@@ -29,23 +27,14 @@ if [[ ! -f "$SRC" ]]; then
 fi
 
 find_gusset_dir() {
-  if [[ -n "${GUSSET_DIR:-}" ]]; then
-    if [[ -d "$GUSSET_DIR/tools/gussetseal" ]]; then
-      printf '%s\n' "$GUSSET_DIR"
+  local cand
+  for cand in "${GUSSET_DIR:-}" "$ROOT/third_party/gusset" "$ROOT/../gusset"; do
+    if [[ -n "$cand" && -f "$cand/tools/gussetseal/main.go" ]]; then
+      (cd -- "$cand" && pwd)
       return 0
     fi
-    echo "stage-gusset.sh: GUSSET_DIR=$GUSSET_DIR does not contain tools/gussetseal" >&2
-    exit 1
-  fi
-  if [[ -d "$ROOT/third_party/gusset/tools/gussetseal" ]]; then
-    printf '%s\n' "$ROOT/third_party/gusset"
-    return 0
-  fi
-  if [[ -d "$ROOT/../gusset/tools/gussetseal" ]]; then
-    printf '%s\n' "$ROOT/../gusset"
-    return 0
-  fi
-  echo "stage-gusset.sh: missing gusset checkout with tools/gussetseal (checked third_party/gusset and ../gusset)" >&2
+  done
+  echo "stage-gusset.sh: cannot find gusset checkout with tools/gussetseal (checked GUSSET_DIR, third_party/gusset, ../gusset)" >&2
   exit 1
 }
 
@@ -54,15 +43,18 @@ mkdir -p -- "$DST_DIR"
 GUSSETSEAL="${GUSSETSEAL_BIN:-}"
 TMP_BIN=""
 if [[ -z "$GUSSETSEAL" ]]; then
-  GUSSET_CHECKOUT="$(find_gusset_dir)"
+  command -v go >/dev/null 2>&1 || { echo "stage-gusset.sh: go is not on PATH (needed to run gusset's tools/gussetseal)" >&2; exit 1; }
+  GUSSET_ROOT="$(find_gusset_dir)"
   TMP_BIN="$(mktemp "${TMPDIR:-/tmp}/gussetseal.XXXXXX")"
   trap 'rm -f -- "$TMP_BIN"' EXIT
+  # gussetseal runs on this machine whatever GOOS/GOARCH the caller is building for.
   (
-    cd -- "$GUSSET_CHECKOUT"
-    GOWORK=off go build -o "$TMP_BIN" ./tools/gussetseal
+    cd -- "$GUSSET_ROOT"
+    GOOS= GOARCH= GOWORK=off CGO_ENABLED=0 go build -buildvcs=false -o "$TMP_BIN" ./tools/gussetseal
   )
   GUSSETSEAL="$TMP_BIN"
 fi
 
 "$GUSSETSEAL" -strip-lto -o "$DST" -- "$SRC"
 chmod 0644 -- "$DST"
+echo "staged stripped archive: $DST (verified via gussetseal -strip-lto)"

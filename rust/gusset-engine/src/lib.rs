@@ -135,6 +135,7 @@ mod fault {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use gusset_core::ffi::{gusset_status_free, gusset_take};

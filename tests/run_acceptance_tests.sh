@@ -100,14 +100,14 @@ for t in "${TIERS[@]}"; do
   elif [[ "${p}" -eq 0 && "${f}" -eq 0 && "${s}" -gt 0 ]]; then
     SKIPPED_ONLY_TIERS="${SKIPPED_ONLY_TIERS:+${SKIPPED_ONLY_TIERS} }${t}"
   fi
-  if [[ "${p}" -eq 0 ]]; then
+  if [[ "${p}" -eq 0 && $((p + f + s)) -gt 0 ]]; then
     ZERO_PASS_TIERS="${ZERO_PASS_TIERS:+${ZERO_PASS_TIERS} }${t}"
   fi
   TOTAL_PASS=$((TOTAL_PASS + p)); TOTAL_FAIL=$((TOTAL_FAIL + f))
   TOTAL_SKIP=$((TOTAL_SKIP + s)); TOTAL_WANT=$((TOTAL_WANT + w))
 done
 
-if [[ "${TEST_EXIT_CODE}" -eq 0 && "${TOTAL_FAIL}" -eq 0 && "${TOTAL_PASS}" -gt 0 && -z "${ZERO_PASS_TIERS}" ]]; then
+if [[ "${TEST_EXIT_CODE}" -eq 0 && "${TOTAL_FAIL}" -eq 0 && "${TOTAL_PASS}" -gt 0 && -z "${EMPTY_TIERS}" && -z "${ZERO_PASS_TIERS}" ]]; then
   STATUS="PASSED"
 else
   STATUS="FAILED"
@@ -153,7 +153,9 @@ if [[ -n "${EMPTY_TIERS}" ]]; then
   REASONS="tier(s) ${EMPTY_TIERS} ran no tests"
 fi
 if [[ -n "${SKIPPED_ONLY_TIERS}" ]]; then
-  REASONS="${REASONS:+${REASONS}; }tier(s) ${SKIPPED_ONLY_TIERS} skipped all tests with 0 passed"
+  REASONS="${REASONS:+${REASONS}; }tier(s) ${SKIPPED_ONLY_TIERS} skipped all tests (had zero passed tests)"
+elif [[ -n "${ZERO_PASS_TIERS}" ]]; then
+  REASONS="${REASONS:+${REASONS}; }tier(s) ${ZERO_PASS_TIERS} had zero passed tests"
 fi
 if [[ -n "${REASONS}" ]]; then
   echo "FAILED (${REASONS}; go test exit code ${TEST_EXIT_CODE})"

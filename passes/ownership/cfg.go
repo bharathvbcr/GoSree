@@ -352,6 +352,10 @@ func tier1MayHaveUseAfter(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 	return false
 }
 
+// useAfterForGraph finds a use of w that can execute after s without w being redefined first. It
+// prefers a path with no synchronisation (channel receive, select, WaitGroup.Wait, Lock) between s
+// and the use; if every such use is preceded by synchronisation, the returned use has synced set. A
+// join (see forkjoin.go) hands the moved memory back, so paths stop there like at a redefinition.
 func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins joinSet, reach *transferReach, sc *useAfterScratch, skipUse func(ssa.Instruction, ssa.Value) bool, ignoreUse func(ssa.Instruction) bool) (use, bool) {
 	def, _ := w.(ssa.Instruction)
 	fn := s.Parent()

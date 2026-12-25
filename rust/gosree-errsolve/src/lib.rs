@@ -2459,6 +2459,7 @@ pub fn encode_package(funcs: &[FuncIR]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 
