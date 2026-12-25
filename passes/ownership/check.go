@@ -76,6 +76,8 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 	borrowEscaped := st.checkBorrowEscape(g, t)
 	if sp, ok := st.spawnOf(g.fn, t.instr); ok && sp.Repeated && t.v == sp.fn && !borrowEscaped {
 		st.checkHandlerWrites(sp, t.pos)
+	} else if sp, _, isWrapper := st.wrapperSite(t.instr, t.v); !ok && isWrapper && sp.Repeated && !borrowEscaped && !st.takesTurns(t.v) {
+		st.checkHandlerWrites(sp, t.pos)
 	}
 	if borrowEscaped && t.what != "captured by a goroutine" {
 		return true

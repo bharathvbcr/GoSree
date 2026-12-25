@@ -31,6 +31,8 @@ type spawnSite struct {
 	argIndices []int
 	// via names the spawning function, or is "" for a go statement.
 	via string
+	// again: via is a function of the program that may run fn at the same time as itself (startEffect).
+	again bool
 	spawners.Spec
 }
 
@@ -519,6 +521,14 @@ func (sp spawnSite) what(v ssa.Value) string {
 	return "started on a goroutine by " + sp.via
 }
 
+// sharedBy names the function that sp runs at the same time as itself, for diagnostics.
+func (sp spawnSite) sharedBy(at string) string {
+	if sp.again {
+		return "a function that " + sp.via + at + " starts more than once, which shares it with the other goroutines"
+	}
+	return "a handler registered with " + sp.via + at + ", which shares it with every concurrent request"
+}
+
 // whatArg describes the move of a payload argument at this spawn site, for diagnostics.
 func (sp spawnSite) whatArg() string {
 	return "passed to a goroutine started by " + sp.via
@@ -572,6 +582,9 @@ func spawnOfWithState(st *state, ins ssa.Instruction, target ssa.Value) (spawnSi
 	sum := st.summary(callee)
 	for i, a := range cc.Args {
 		if (target == nil || a == target) && sum.spawns(i) {
+			if site, _, ok := st.wrapperSite(ins, a); ok {
+				return site, true
+			}
 			return spawnSite{ins: ins, fn: a, arg: i, via: calleeName(callee)}, true
 		}
 	}

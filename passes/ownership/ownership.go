@@ -245,6 +245,9 @@ type state struct {
 	ifaceContracts map[*types.TypeName]*InterfaceFact
 	// ifaceEffects caches the promises of other packages' interface methods; nil for none.
 	ifaceEffects map[*types.Func]*annot.IfaceEffect
+	// wrappers and wgFields cache wrapperOf and wgFieldOK.
+	wrappers map[*ssa.Function]*wrapperEffects
+	wgFields map[*types.Var]bool
 	// globalFacts caches imported GlobalFact for package-level function variables.
 	globalFacts map[*types.Var]*GlobalFact
 	// ifaceCallCache memoizes interfaceCallTargets per CallCommon.
@@ -485,6 +488,9 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.FutureInit = s.futureInit
 			f.FutureWait = s.futureWait
 			f.CallForwards = st.exportedForwards(canonicalBodyFn(fn), s)
+			if w := st.wrapperOf(fn); w != nil {
+				f.Starts, f.Waits = w.starts, w.waits
+			}
 			if acq != nil {
 				f.Acquires = append([]acquire(nil), acq[fn]...)
 			}

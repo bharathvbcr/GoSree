@@ -345,6 +345,8 @@ type Store struct {
 ### Semantics
 HTTP request handlers run concurrently across incoming requests. The check fires at the handler's **registration** (`http.Handle`, `http.HandleFunc`, `(*ServeMux).Handle/HandleFunc`, ...), not at a `ServeHTTP` declaration with no registration. It also finds a handler that is registered from a map, a slice, an array or a local variable, or that a function returned together with an error. A write to memory shared across invocations (the receiver, or variables the handler closure captured) is flagged as `SAFE008` unless the field is `//gosree:guarded_by` (then `SAFE009` governs). Passing shared memory to an interface method or a dynamic call is reported too (`captured variable count is passed to a dynamic function call, which may write it, by a handler registered with ...`). A write to a package variable is `SAFE006`, not `SAFE008`; an atomic update through a captured `atomic.Int64` is not flagged.
 
+The same check runs for a callback without arguments that is handed to a function which may start it more than once at the same time (`Workers(n, f)` with `wg.Go(f)` in a loop). A callback that takes a lock, uses a channel or a `sync.Once`, or calls something that cannot be looked into is left alone.
+
 > [!NOTE]
 > **Diagnostic Category: `SAFE008-incomplete`**
 > Emitted with `Diagnostic.Category = "SAFE008-incomplete"` (message prefix `SAFE008: `) where the handler check reached one of its two bounds before it finished, so a write may be unreported:

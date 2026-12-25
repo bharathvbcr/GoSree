@@ -79,11 +79,19 @@ type FuncFact struct {
 	// parameter: Apply(f, p) with f(p) in it. What that does with the argument is decided at each
 	// call. exportedForwards says which are left out.
 	CallForwards []callForwardRule
+	// Starts and Waits are the callbacks the function starts on a goroutine that a caller can wait for,
+	// or that may run at the same time as themselves, and what it waits for (wrapper.go).
+	Starts []startEffect
+	Waits  []waitEffect
 }
 
 // The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
 // follows in this order.
-const factCallForwards = 1 << 0
+const (
+	factCallForwards = 1 << 0
+	factStarts       = 1 << 1
+	factWaits        = 1 << 2
+)
 
 // AFact marks FuncFact as an analysis fact.
 func (*FuncFact) AFact() {}
@@ -197,14 +205,32 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if flags&(1<<7) != 0 {
 		buf = appendBoolBits(buf, f.Moves)
 	}
+	more := byte(0)
 	if len(f.CallForwards) > 0 {
-		buf = append(buf, factCallForwards)
+		more |= factCallForwards
+	}
+	if len(f.Starts) > 0 {
+		more |= factStarts
+	}
+	if len(f.Waits) > 0 {
+		more |= factWaits
+	}
+	if more != 0 {
+		buf = append(buf, more)
+	}
+	if len(f.CallForwards) > 0 {
 		buf = binary.AppendUvarint(buf, uint64(len(f.CallForwards)))
 		for _, r := range f.CallForwards {
 			buf = binary.AppendUvarint(buf, uint64(r.targetParam))
 			buf = binary.AppendUvarint(buf, uint64(r.slot))
 			buf = binary.AppendUvarint(buf, uint64(r.argParam))
 		}
+	}
+	if len(f.Starts) > 0 {
+		buf = appendStarts(buf, f.Starts)
+	}
+	if len(f.Waits) > 0 {
+		buf = appendWaits(buf, f.Waits)
 	}
 	return buf, nil
 }
@@ -386,11 +412,21 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	}
 	more := rest[0]
 	rest = rest[1:]
-	if more == 0 || more&^factCallForwards != 0 {
+	if more == 0 || more&^(factCallForwards|factStarts|factWaits) != 0 {
 		return errors.New("unknown FuncFact fields")
 	}
 	if more&factCallForwards != 0 {
 		if f.CallForwards, rest, err = readCallForwards(rest); err != nil {
+			return err
+		}
+	}
+	if more&factStarts != 0 {
+		if f.Starts, rest, err = readStarts(rest); err != nil {
+			return err
+		}
+	}
+	if more&factWaits != 0 {
+		if f.Waits, rest, err = readWaits(rest); err != nil {
 			return err
 		}
 	}

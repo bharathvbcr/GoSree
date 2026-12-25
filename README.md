@@ -361,6 +361,8 @@ Two requests can run the same handler at once, and the code that registered it c
 - goroutines the handler starts, which the transfer rules check;
 - handler values it cannot resolve to a body.
 
+A callback handed to a function that may run it at the same time as itself (`Workers(n, f)` with `wg.Go(f)` in a loop, or two starts with no wait between them) is checked the same way, unless it takes an argument, or takes a lock, uses a channel or a `sync.Once`.
+
 There is no exemption by type for a direct write: `s.count++` on an `int` races. An argument of a shareable type (a mutex, an atomic, an imm value) is exempt at a call, so `h.mu.Lock()` and `h.count.Add(1)` are never reported, and neither are the functions of `sync/atomic`: atomic accesses are synchronised, not writes. A write under a lock is reported unless the memory is `//gosree:guarded_by`; then `SAFE009` checks it instead. A `//gosree:unsafe` on the registration mutes every `SAFE008` of that handler and counts as a suppressed transfer. One on a write mutes that line only. One finding is reported per source line.
 
 ---
@@ -512,11 +514,27 @@ A join needs all of these:
   - **A `sync.WaitGroup` local to the parent**, used only through `Add`, `Done` and `Wait`. Every `Add` is in the parent, adds a positive constant, is not in a loop, and dominates every `go` statement whose goroutine calls `Done`. Each such goroutine is started once and calls `Done` at most once on any path. The `Add`s sum to the number of those goroutines. The join is `Wait` in the parent. Under those conditions `Wait` returns only after every `Done`, `F`'s included.
   - **The receiver of `WaitGroup.Go` or `errgroup.Group.Go`/`TryGo`** that started `F`. The join is `Wait` on that same value in the parent, since `Wait` returns only after every function started on it has returned. No release check is needed (`F` returns after its last touch), and the join holds in a loop too, since one `Wait` covers every function started before it.
 
+A function that starts its callback, and one that waits, count like `WaitGroup.Go` and `Wait` ([`passes/ownership/wrapper.go`](passes/ownership/wrapper.go), carried across packages by `FuncFact`):
+
+```go
+func (s *Server) Go(f func())     { s.wg.Go(f) }
+func (s *Server) Shutdown() error { s.wg.Wait(); return nil }
+
+s.Go(func() { n++ })
+_ = s.Shutdown()
+n++ // accepted
+```
+
+- **The starter** does nothing with the callback but run it on one goroutine: it hands it to `WaitGroup.Go`, `errgroup.Group.Go` or another such function, or calls it in a goroutine before that calls `Done`, after an `Add` in the function itself.
+- **The waiter** calls `Wait` before every return. One that waits only on some paths, in a goroutine, or with a deferred call that may recover does not count.
+- **The WaitGroup's count can be relied on.** It is a local of the caller and the rules above hold for it, with the call of a starter as a balanced use; or it is an unexported field, each function of the package that declares it calls `Done` only for its own `Add`, and neither that package nor the caller's overwrites or copies the whole struct (`*s = Server{}`). Both calls are on the same value.
+- A waiter that is given the moved memory, or something that leads to it, may use it before it waits: that call is reported.
+
 `F` is started by a `go` statement or by a one-shot callback function (`time.AfterFunc`, `WaitGroup.Go` and the others in `spawn.go`). An HTTP handler never joins.
 
 Accepted shapes (each has an `analysistest` case in `testdata/src/moves/forkjoin.go`): `Done` after the last write, `defer wg.Done()`, one `Add(2)` covering two goroutines, send handshake, `close` with a comma-ok receive, `for range c`, `x = <-c` with the goroutine doing `c <- x`, a `select` send as the release, and a pointer passed as a `go` argument rather than captured. In `testdata/src/callbacks/callbacks.go`: `Wait` after `WaitGroup.Go` and after `errgroup.Group.Go`, and a `time.AfterFunc` callback that closes a channel the parent receives from. Rejected there: `Wait` on a different WaitGroup, and a callback that keeps the memory in a package variable.
 
-Still reported as `SAFE003-forkjoin`. Every item has a case, except `sync.Cond` and channels or WaitGroups held in struct fields:
+Still reported as `SAFE003-forkjoin`. Every item has a case, except `sync.Cond`, channels held in struct fields and WaitGroups in exported ones:
 
 - `Done` before the goroutine's last write, or a write in a defer registered before `defer wg.Done()`
 - `Wait` on a different WaitGroup, `Add` inside the goroutine, `Add` totals that do not match the number of `Done` goroutines, and WaitGroup reuse across several `Add`/`Wait` rounds
@@ -636,6 +654,7 @@ go run ./cmd/gosree-corpus -git ~/src/repo -rev <sha> -subdir backend/svc \
 - **Lock discipline is declared, not inferred.** `SAFE009` checks memory annotated `//gosree:guarded_by` (either guarding all names on a declaration, or selective names via `//gosree:guarded_by mu x, y`). A struct with guarded fields crosses goroutines only if it is also `//gosree:imm`.
 - **SAFE009 tracks lock acquisitions across packages and in-place closures.** Callee lock-acquisition summaries are exported via `FuncFact.Acquires`, and in-place closures inherit locks held by enclosing scopes even without capturing the mutex directly.
 - **Callback goroutine boundaries combine listed standard-library spawners and summary-inferred spawners.** Functions that spawn or transfer a callback parameter (`FuncFact.Spawns`) are treated as goroutine boundaries alongside `spawn.go` entries. External functions whose source is unavailable without `FuncFact` summaries fall back to `spawn.go`.
+- **A callback that a function of the program starts more than once is checked for SAFE008 only if it takes no arguments and no turns.** A callback that takes an argument (`Parallel(n, func(i int) { out[i] = i })`) usually works on its own part, and one that uses a lock, a channel or a `sync.Once` may be exclusive. A function that starts its callback and also calls it itself is not recognised.
 - **SAFE008 reports interface and dynamic calls on shared handler state.** Passing shared non-shareable memory to an interface method (`h.store.Put(...)`) inside a concurrent handler is reported as `SAFE008`, and so is passing it to a function value whose targets are not all in sight. Static calls into other packages are checked through the callee's `writes` summary bit.
 - **Tuple results track per-element links and freshness.** Static multi-return calls create per-index `*ssa.Extract` nodes and per-result freshness bits (`FreshResult`), though Steensgaard unification inside a single equivalence class remains flow-insensitive.
 - **SAFE009 resolves single-store local pointer aliases and stable struct pointer fields to their canonical mutex path.** `TryLock`/`TryRLock` conditions are recognised across boolean negations, single-store local boolean variables (`ok := mu.TryLock(); if ok`), and boolean constant comparisons. Dynamic pointer chains mutated after initialization remain distinct paths.
@@ -676,7 +695,7 @@ go test ./tests/stress -short               # markers and harness self-tests onl
 go test ./tests/stress -run TestStress -v   # print the per-rule HIT / MISS / FP ledger
 ```
 
-The stress ledger records **797 hits locked**, 78 known misses, 42 known false positives, and 0 crashes across 149 fixture packages in 138 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-12-25). Of its 58 runtime witnesses, 49 are convicted statically (`HIT` only).
+The stress ledger records **798 hits locked**, 78 known misses, 42 known false positives, and 0 crashes across 149 fixture packages in 138 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-12-25). Of its 58 runtime witnesses, 49 are convicted statically (`HIT` only).
 
 Each rule has `analysistest` cases with `// want` expectations, so a disabled rule fails its test:
 - [`cmd/gosree/`](cmd/gosree/main.go): the multichecker driver for standalone and `go vet -vettool` execution, with the exit-code and flag preflight ([`preflight.go`](cmd/gosree/preflight.go), tested in `cmd/gosree/preflight_test.go` and `cmd/gosree/main_test.go`).

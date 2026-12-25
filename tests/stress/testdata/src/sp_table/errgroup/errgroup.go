@@ -29,3 +29,17 @@ func (g *Group) Wait() error {
 	defer g.mu.Unlock()
 	return g.err
 }
+
+// Loose has the methods of Group, but does not count what it starts.
+type Loose struct {
+	wg sync.WaitGroup
+}
+
+func (g *Loose) Go(f func() error) {
+	go func() { _ = f() }() // HIT(SAFE002)
+}
+
+func (g *Loose) Wait() error {
+	g.wg.Wait()
+	return nil
+}

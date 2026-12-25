@@ -41,6 +41,15 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"huge callForwards":  append(append(append([]byte{}, factPrefix...), 0, factCallForwards), huge...),
 		"callForwards cut":   append(append([]byte{}, factPrefix...), 0, factCallForwards, 1, 0, 0),
 		"callForwards index": append(append(append([]byte{}, factPrefix...), 0, factCallForwards, 1, 0, 0), huge...),
+		"no starts":          append(append([]byte{}, factPrefix...), 0, factStarts, 0),
+		"starts count":       append(append([]byte{}, factPrefix...), 0, factStarts, 2, 0, 0, 1, 0),
+		"starts repeated":    append(append([]byte{}, factPrefix...), 0, factStarts, 1, 0, 2, 1, 0),
+		"starts field cut":   append(append([]byte{}, factPrefix...), 0, factStarts, 1, 0, 0, 1, 2, 'w'),
+		"huge starts":        append(append(append([]byte{}, factPrefix...), 0, factStarts), huge...),
+		"no waits":           append(append([]byte{}, factPrefix...), 0, factWaits, 0),
+		"waits field cut":    append(append([]byte{}, factPrefix...), 0, factWaits, 1, 0, 2, 'w'),
+		"huge waits":         append(append(append([]byte{}, factPrefix...), 0, factWaits), huge...),
+		"left over waits":    append(append([]byte{}, factPrefix...), 0, factWaits, 1, 0, 0, 0),
 		"empty":              {},
 		"flags only":         {0},
 	}
@@ -70,6 +79,8 @@ func FuzzFuncFactDecode(f *testing.F) {
 		},
 		{Moves: []bool{false, true}, CallForwards: []callForwardRule{{targetParam: 0, slot: 0, argParam: 1}, {targetParam: 3, slot: 200, argParam: 2}}},
 		{CallForwards: []callForwardRule{{targetParam: 1, slot: 0, argParam: 0}}},
+		{Starts: []startEffect{{callback: 1, sync: 0, field: "wg"}, {callback: 200, repeated: true, sync: -1}}},
+		{Leaks: []bool{true}, CallForwards: []callForwardRule{{targetParam: 1, slot: 0, argParam: 0}}, Waits: []waitEffect{{sync: 0, field: "wg"}, {sync: 1}}},
 	}
 	for _, s := range seeds {
 		raw, err := s.GobEncode()
