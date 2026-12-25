@@ -2,6 +2,8 @@
 //! must agree with the `extern "C"` exports in `rust/gusset-engine/src/lib.rs`,
 //! signature by signature, and with `internal/gusseterr/exports.txt`.
 
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;

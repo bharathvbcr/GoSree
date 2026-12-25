@@ -2125,18 +2125,21 @@ where
     };
 
     let mut steps: usize = 0;
-    while !worklist.is_empty() {
-        let bb = match order {
-            WorklistOrder::Fifo => worklist.pop_front().unwrap(),
-            WorklistOrder::Lifo => worklist.pop_back().unwrap(),
-            WorklistOrder::Shuffled(_) => {
+    while let Some(bb) = match order {
+        WorklistOrder::Fifo => worklist.pop_front(),
+        WorklistOrder::Lifo => worklist.pop_back(),
+        WorklistOrder::Shuffled(_) => {
+            if worklist.is_empty() {
+                None
+            } else {
                 prng ^= prng << 13;
                 prng ^= prng >> 7;
                 prng ^= prng << 17;
                 let idx = (prng as usize) % worklist.len();
-                worklist.swap_remove_back(idx).unwrap()
+                worklist.swap_remove_back(idx)
             }
-        };
+        }
+    } {
         let bb_usize = bb as usize;
         in_queue[bb_usize] = false;
         steps += 1;
@@ -2456,6 +2459,7 @@ pub fn encode_package(funcs: &[FuncIR]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

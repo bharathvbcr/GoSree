@@ -20,6 +20,70 @@ permissions:
   contents: read
 
 jobs:
+  supply-chain-lint:
+    name: Supply-chain and static-analysis lint
+    # Owner-branch PRs run on the owner's forge runner; everything else stays on GitHub-hosted.
+    # The forge job-started guard enforces the same rule on the box and refuses anything else.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.actor == 'bharathvbcr' && github.triggering_actor == 'bharathvbcr' && github.event.pull_request.user.login == 'bharathvbcr' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stack/') || startsWith(github.head_ref, 'chore/') || startsWith(github.head_ref, 'fix/'))) && fromJSON('["self-hosted","forge"]') || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout GoSree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned Gusset sibling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: 58c8f307428cd2978a1f74fa6383dcd47f78db22
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Link Gusset where rust/gusset-engine resolves ../../../gusset
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/third_party/gusset"
+          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
+          test -f "$src/go.mod"
+          test -f "$src/crates/gusset/Cargo.toml"
+          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+            ln -s "$src" "$dest"
+          fi
+          test -f "$dest/go.mod"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Setup Go toolchain
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install pinned lint tools into RUNNER_TEMP
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          lint_root="$RUNNER_TEMP/lint-tools"
+          rm -rf -- "$lint_root"
+          mkdir -p -- "$lint_root/bin"
+          LINT_INSTALL_DIR="$lint_root" sh tools/ci/lint.sh install
+          echo "$lint_root/bin" >> "$GITHUB_PATH"
+
+      - name: Run supply-chain and static-analysis lint pipeline
+        shell: bash
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          sh tools/ci/lint.sh
+
   verify:
     name: Rust solver, Go analyzer, and Lean 4 spec
     # Owner-branch PRs run on the owner's forge runner; everything else stays on GitHub-hosted.
@@ -152,11 +216,7 @@ jobs:
           go vet ./...
           gussetvet="${RUNNER_TEMP:-/tmp}/gussetvet"
           (cd third_party/gusset/tools/gussetvet && go build -o "$gussetvet" .)
-          if "$gussetvet" -flags >/dev/null 2>&1; then
-            go vet -vettool="$gussetvet" ./...
-          else
-            "$gussetvet" -exports internal/gusseterr/exports.txt internal/gusseterr
-          fi
+          "$gussetvet" -exports internal/gusseterr/exports.txt internal/gusseterr
           go test -timeout 30m -count=1 ./...
           go build -o /tmp/gosree ./cmd/gosree
           go build -o /tmp/gosree-gate ./cmd/gosree-gate
@@ -293,8 +353,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
-          ALPINE_IMAGE="golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c"
+          # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
+          ALPINE_IMAGE="golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa"
           docker run --rm -i \
             -v "$GITHUB_WORKSPACE:/work/GoSree" \
             -w /work/GoSree \

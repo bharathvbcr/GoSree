@@ -10,7 +10,7 @@
 # links it (matching gusset's internal/ltostrip staging pattern).
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="${1:-$ROOT/rust/target/release/libgusset.a}"
 DST_DIR="$ROOT/rust/target/gusset"
 DST="$DST_DIR/libgusset.a"
@@ -20,6 +20,20 @@ if [[ ! -f "$SRC" ]]; then
   echo "stage-gusset.sh: missing $SRC (run: cargo build --manifest-path rust/Cargo.toml --locked --release)" >&2
   exit 1
 fi
+
+SRC_ABS="$(cd -- "$(dirname -- "$SRC")" && pwd)/$(basename -- "$SRC")"
+
+find_gusset_dir() {
+  local cand
+  for cand in "${GUSSET_DIR:-}" "$ROOT/third_party/gusset" "$ROOT/../gusset"; do
+    if [[ -n "$cand" && -f "$cand/tools/gussetseal/main.go" ]]; then
+      (cd -- "$cand" && pwd)
+      return 0
+    fi
+  done
+  echo "stage-gusset.sh: cannot find gusset checkout with tools/gussetseal (checked GUSSET_DIR, third_party/gusset, ../gusset)" >&2
+  exit 1
+}
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -32,11 +46,14 @@ sha256_file() {
   fi
 }
 
-mkdir -p "$DST_DIR"
+command -v go >/dev/null 2>&1 || { echo "stage-gusset.sh: go is not on PATH (needed to run gusset's tools/gussetseal)" >&2; exit 1; }
+GUSSET_ROOT="$(find_gusset_dir)"
+mkdir -p -- "$DST_DIR"
 # A failed staging must leave nothing to link, not the previous build's archive.
 rm -f "$DST"
 
-(cd "$ROOT" && GOWORK=off go run github.com/bharathvbcr/gusset/tools/gussetseal -strip-lto -o "$DST" "$SRC")
+# gussetseal runs on this machine whatever GOOS/GOARCH the caller is building for.
+(cd -- "$GUSSET_ROOT" && GOOS= GOARCH= GOWORK=off CGO_ENABLED=0 go run -buildvcs=false ./tools/gussetseal -strip-lto -o "$DST" -- "$SRC_ABS")
 
 HASH="$(sha256_file "$DST")"
 if [[ ! "$HASH" =~ ^[0-9a-f]{64}$ ]]; then
@@ -70,4 +87,4 @@ else
   mv -f "$TMP_HASH" "$HASH_OUT"
 fi
 trap - EXIT
-echo "staged stripped archive: $DST (sha256: $HASH)"
+echo "staged stripped archive: $DST (verified via gussetseal -strip-lto, sha256: $HASH)"

@@ -19,8 +19,8 @@ PASS
 
 func sampleGate() bounds {
 	return bounds{
-		"BorrowMut":                           0,
-		"Move":                                0,
+		"BorrowMut":                            0,
+		"Move":                                 0,
 		"SolveFrameFile/SolveFrame/RustGusset": 16,
 	}
 }
