@@ -67,10 +67,10 @@ The SAFE003 row changed on 2026-11-12: five known misses are reported and their 
 `sp_table` and `sp_w_methodvalue`. No other marker changed in that day's seven commits.
 
 Runtime witnesses: 58 programs carry a `WITNESS` marker, 45 for the race detector and 13 for a panic
-or fatal error, and `TestWitnesses` passes on all 58 (the runtime convicts every one). For 10 of
-them the checker accepts the program (the file carries a `MISS`); the other 48 carry no `MISS` and
+or fatal error, and `TestWitnesses` passes on all 58 (the runtime convicts every one). For 9 of
+them the checker accepts the program (the file carries a `MISS`); the other 49 carry no `MISS` and
 at least one `HIT`, so the hazard is reported statically. Both numbers were counted from the files
-on 2026-12-24; they were 11 and 47 on `stack/analysis-2` (2026-12-20), 12 and 46 on `stack/analysis` (2026-12-19), and 33 and 25 at `dcbc28b`. This text said 37 and 21 before; by the same count it was 34 and 24 until
+on 2026-12-25; they were 10 and 48 on 2026-12-24, 11 and 47 on `stack/analysis-2` (2026-12-20), 12 and 46 on `stack/analysis` (2026-12-19), and 33 and 25 at `dcbc28b`. This text said 37 and 21 before; by the same count it was 34 and 24 until
 `sp_w_methodvalue` was promoted on 2026-11-12. Known analyzer crashes: 0.
 
 `lk_w_getter` (2 packages, one race witness) was added on 2026-11-11, after the run described
