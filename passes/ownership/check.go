@@ -172,8 +172,9 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		}
 	}
 	var locksBefore map[ssa.Instruction]lockset
+	var gs *guardState
 	if t.guardedStore && t.guardedSlot.known {
-		gs := st.ensureGuardSummaries(st.globalFns)
+		gs = st.ensureGuardSummaries(st.globalFns)
 		locksBefore = st.locksOf(gs, g.fn)
 	}
 	var joins joinSet
@@ -209,7 +210,7 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 					return false
 				}
 				held := ls[muPath]
-				if held == 0 {
+				if held == 0 || st.runsLate(gs, g.fn, ins, muPath) {
 					return false
 				}
 				switch x := ins.(type) {
