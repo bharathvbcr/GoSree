@@ -643,7 +643,13 @@ func accessesOf(ins ssa.Instruction) []access {
 				}
 				return []access{{addr: ins.Call.Args[0], kind: accessWrite}}
 			case "append":
-				return []access{{addr: ins.Call.Args[0], kind: accessWrite, grows: true}}
+				out := []access{{addr: ins.Call.Args[0], kind: accessWrite, grows: true}}
+				if len(ins.Call.Args) > 1 {
+					if _, ok := ins.Call.Args[1].Type().Underlying().(*types.Slice); ok {
+						out = append(out, access{addr: ins.Call.Args[1], kind: accessRead})
+					}
+				}
+				return out
 			}
 		}
 	}

@@ -1739,7 +1739,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			g.written(ins, a, "passed to a goroutine started by "+sp.via+", which may write it")
 		}
 	} else if callIns, ok := ins.(*ssa.Call); ok && isExecCmdStart(callIns) && len(cc.Args) > 0 {
-		if in := lentStdin(cc.Args[0]); in != nil {
+		if in := lentStdin(callIns); in != nil {
 			g.transfers = append(g.transfers, transfer{
 				instr: ins, v: in, pos: ins.Pos(), index: -1, onlyUse: true,
 				what: "assigned to Stdin of os/exec.Cmd started by (*os/exec.Cmd).Start",
@@ -2238,20 +2238,16 @@ func (g *graph) builtin(ins ssa.Instruction, b *ssa.Builtin, args []ssa.Value, r
 		if result == nil {
 			return
 		}
-		// The result may be the array of args[0]. What the other argument has is copied, so the
-		// result shares with it only what the elements themselves point to. A string is safe to
-		// share, but it does point to bytes, which a caller may ask about (the summary's links).
-		if !hasNoCapacity(args[0]) {
-			g.join(result, args[0])
-		}
-		elem := elemType(result.Type())
-		if g.st.cls.Shareable(elem) && !isString(elem) {
+		if copiesInto(args[0], elemType(result.Type())) {
+			// The result has a new array, and nothing in it leads back to what was copied. That is
+			// read (accessesOf).
+			if !hasNoCapacity(args[0]) {
+				g.join(result, args[0])
+			}
 			return
 		}
-		for _, a := range args[1:] {
-			if rn, an := g.val(result), g.val(a); rn != nil && an != nil {
-				g.union(g.pointee(rn), g.pointee(an))
-			}
+		for _, a := range args {
+			g.join(result, a)
 		}
 	case "copy":
 		// copy moves elements; it only creates aliasing when the elements themselves hold pointers.
@@ -2272,6 +2268,22 @@ func (g *graph) builtin(ins ssa.Instruction, b *ssa.Builtin, args []ssa.Value, r
 	}
 }
 
+// copiesInto reports whether append clones into dst: a new slice, or one cut to no capacity, whose elements
+// of type elem hold no pointers.
+func copiesInto(dst ssa.Value, elem types.Type) bool {
+	if !noPointers(elem) {
+		return false
+	}
+	switch x := dst.(type) {
+	case *ssa.Const, *ssa.MakeSlice:
+		return true
+	case *ssa.Slice:
+		_, literal := x.X.(*ssa.Alloc)
+		return literal || hasNoCapacity(x)
+	}
+	return false
+}
+
 // hasNoCapacity reports whether s is cut to no capacity, as in s[:0:0]: append never writes to its array.
 func hasNoCapacity(s ssa.Value) bool {
 	x, ok := s.(*ssa.Slice)
@@ -2282,9 +2294,22 @@ func hasNoCapacity(s ssa.Value) bool {
 	return ok && c.Int64() == 0
 }
 
-func isString(t types.Type) bool {
-	b, ok := t.Underlying().(*types.Basic)
-	return ok && b.Info()&types.IsString != 0
+// noPointers reports whether a value of type t holds nothing that points elsewhere.
+func noPointers(t types.Type) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		return u.Info()&(types.IsBoolean|types.IsNumeric) != 0
+	case *types.Array:
+		return noPointers(u.Elem())
+	case *types.Struct:
+		for f := range u.Fields() {
+			if !noPointers(f.Type()) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func elemType(t types.Type) types.Type {

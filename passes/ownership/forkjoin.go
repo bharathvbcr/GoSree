@@ -117,25 +117,55 @@ func (st *state) joins(g *graph, t transfer) joinSet {
 	return j
 }
 
-// failedEdges returns the edges taken where the error that c returned is not nil. A Start that fails has
+// failedEdges returns the edges taken only where the error that c returned is not nil. A Start that fails has
 // started no goroutine: it starts them last.
 func failedEdges(c *ssa.Call) []cfgEdge {
 	var out []cfgEdge
-	for _, r := range *c.Referrers() {
-		cmp, ok := r.(*ssa.BinOp)
-		if !ok || (cmp.Op != token.NEQ && cmp.Op != token.EQL) || !isNilComparison(cmp, c) {
+	// branch adds the edges that cond, which tells whether there is an error, decides on.
+	branch := func(cond ssa.Value, failed int) {
+		for _, r := range *cond.Referrers() {
+			if br, ok := r.(*ssa.If); ok && br.Block().Succs[0] != br.Block().Succs[1] {
+				out = append(out, cfgEdge{br.Block(), br.Block().Succs[failed]})
+			}
+		}
+	}
+	for _, err := range append(readBack(c), c) {
+		for _, r := range *err.Referrers() {
+			switch r := r.(type) {
+			case *ssa.BinOp:
+				if r.Op == token.NEQ && isNilComparison(r, err) {
+					branch(r, 0)
+				} else if r.Op == token.EQL && isNilComparison(r, err) {
+					branch(r, 1)
+				}
+			case *ssa.Call:
+				if f := r.Call.StaticCallee(); f != nil && r.Call.Args[0] == err {
+					if obj, ok := f.Object().(*types.Func); ok && (obj.FullName() == "errors.Is" || obj.FullName() == "errors.As") {
+						branch(r, 0)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// readBack returns the reads of v from a variable it was stored in, as far as the end of the block and the
+// next store.
+func readBack(v *ssa.Call) []ssa.Value {
+	var out []ssa.Value
+	for _, r := range *v.Referrers() {
+		st, ok := r.(*ssa.Store)
+		if !ok || st.Val != v {
 			continue
 		}
-		for _, r := range *cmp.Referrers() {
-			if br, ok := r.(*ssa.If); ok {
-				b := br.Block()
-				failed := 0
-				if cmp.Op == token.EQL {
-					failed = 1
-				}
-				if b.Succs[0] != b.Succs[1] {
-					out = append(out, cfgEdge{b, b.Succs[failed]})
-				}
+		instrs := st.Block().Instrs
+		for _, ins := range instrs[slices.Index(instrs, ssa.Instruction(st))+1:] {
+			if next, ok := ins.(*ssa.Store); ok && next.Addr == st.Addr {
+				break
+			}
+			if u, ok := ins.(*ssa.UnOp); ok && u.Op == token.MUL && u.X == st.Addr {
+				out = append(out, u)
 			}
 		}
 	}

@@ -492,8 +492,16 @@ func execCmdStreams(cmd ssa.Value, fields ...string) []execStream {
 
 // lentStdin returns the reader that Start lends to a goroutine as the Stdin of cmd, if a use of it before Wait
 // is certain to be a race: it is one of the standard library's that keep a position and have no lock, and
-// nothing but this function has cmd, so no one else can wait for it.
-func lentStdin(cmd ssa.Value) ssa.Value {
+// nothing but this function has cmd, so no one else can wait for it. Where Start failed there is no race, so
+// what becomes of its error has to be known too.
+func lentStdin(start *ssa.Call) ssa.Value {
+	cmd := start.Call.Args[0]
+	if len(failedEdges(start)) == 0 && slices.ContainsFunc(*start.Referrers(), func(r ssa.Instruction) bool {
+		_, debug := r.(*ssa.DebugRef)
+		return !debug
+	}) {
+		return nil
+	}
 	if _, ok := cmd.(*ssa.UnOp); ok {
 		return nil // read from a variable or a field that something else may have too
 	}
@@ -528,27 +536,15 @@ func isPlainReader(t types.Type) bool {
 	return false
 }
 
-// derived returns v and the values made from it by a conversion, a field access or a capture.
-func derived(v ssa.Value) map[ssa.Value]bool {
-	own := map[ssa.Value]bool{}
-	var add func(v ssa.Value)
-	add = func(v ssa.Value) {
-		if own[v] {
-			return
-		}
-		own[v] = true
-		if v.Referrers() == nil {
-			return
-		}
-		for _, r := range *v.Referrers() {
-			switch r := r.(type) {
-			case *ssa.MakeInterface, *ssa.ChangeInterface, *ssa.ChangeType, *ssa.FieldAddr, *ssa.MakeClosure, *ssa.Phi:
-				add(r.(ssa.Value))
-			}
-		}
+// readerCall reports whether ins calls a method of the reader v that a read at the same time is a race with. A
+// deferred call runs later, and Size reads only what no read changes.
+func readerCall(ins ssa.Instruction, v ssa.Value) bool {
+	c, ok := ins.(*ssa.Call)
+	if !ok {
+		return false
 	}
-	add(v)
-	return own
+	f := c.Call.StaticCallee()
+	return f != nil && f.Signature.Recv() != nil && c.Call.Args[0] == v && f.Name() != "Size"
 }
 
 // isParallelStream reports whether t is a stream that is documented as safe to use from several goroutines

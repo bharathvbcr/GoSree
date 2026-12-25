@@ -8,8 +8,8 @@ import (
 	"github.com/bharathvbcr/gosree/passes/ownership"
 )
 
-// TestAppendCopies: append copies the elements of its second argument, so the result shares with it only what
-// the elements point to. With its first argument it may share the array.
+// TestAppendCopies: append copies the elements of its second argument, so a clone of elements that hold no
+// pointers shares nothing with it. With its first argument the result may share the array.
 func TestAppendCopies(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"appended/appended.go": `package appended

@@ -10,8 +10,8 @@ import (
 
 // TestExecStreams: Start of an exec.Cmd lends what Stdout and Stderr are set to to its goroutines until Wait
 // returns, and a plain reader that Stdin is set to. An end of an io.Pipe is safe to use meanwhile, and a Start
-// that fails starts none. What a reader reads from may be read, and where something else has the command, it
-// may be what waits for it.
+// that fails starts none. Of the reader only a method called directly counts, and where something else has the
+// command, it may be what waits for it.
 func TestExecStreams(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"execstreams/execstreams.go": `package execstreams
@@ -19,6 +19,8 @@ func TestExecStreams(t *testing.T) {
 import (
 	"bufio"
 	"bytes"
+	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -27,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 )
 
 func sa1() {
@@ -327,6 +330,142 @@ func tb7() {
 	cmd.Stdin = in
 	if err := cmd.Start(); err != nil {
 		log.Fatal(err)
+	}
+	in.WriteString("x") // want "SAFE003"
+	_ = cmd.Wait()
+}
+
+func ra1() {
+	in := strings.NewReader("x")
+	cmd := exec.Command("a")
+	cmd.Stdin = in
+	_ = cmd.Start()
+	log.Print(in.Size())
+	_ = cmd.Wait()
+}
+func ra2() {
+	in := bufio.NewReader(strings.NewReader("x"))
+	cmd := exec.Command("a")
+	cmd.Stdin = in
+	_ = cmd.Start()
+	log.Print(in.Size())
+	_ = cmd.Wait()
+}
+func ra3(names []string) (err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("c: %w", err)
+		}
+	}()
+	in := bytes.NewReader(nil)
+	for _, n := range names {
+		cmd := exec.Command(n)
+		cmd.Stdin = in
+		if err = cmd.Start(); err != nil {
+			continue
+		}
+		return cmd.Wait()
+	}
+	return err
+}
+func ra4() (err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("c: %w", err)
+		}
+	}()
+	in := bytes.NewReader(nil)
+	cmd := exec.Command("n")
+	cmd.Stdin = in
+	if err = cmd.Start(); err != nil {
+		_, _ = in.Seek(0, 0)
+		log.Print(in.Len())
+		return err
+	}
+	return cmd.Wait()
+}
+func ra6(t *testing.T) error {
+	in := bytes.NewReader(nil)
+	cmd := exec.Command("n")
+	cmd.Stdin = in
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	t.Cleanup(func() { log.Print(in.Len()) })
+	return cmd.Wait()
+}
+func ra7() {
+	in := bytes.NewReader(nil)
+	cmd := exec.Command("n")
+	cmd.Stdin = in
+	_ = cmd.Start()
+	if in != nil {
+		log.Print("in")
+	}
+	_ = cmd.Wait()
+}
+func ra8() {
+	in := bytes.NewReader(nil)
+	cmd := exec.Command("n")
+	cmd.Stdin = in
+	err := cmd.Start()
+	if errors.Is(err, exec.ErrNotFound) {
+		log.Print(in.Len())
+		return
+	}
+	if err != nil {
+		return
+	}
+	_ = cmd.Wait()
+}
+func ra9() {
+	var in bytes.Buffer
+	f := func() { in.Reset() }
+	cmd := exec.Command("n")
+	cmd.Stdin = &in
+	_ = cmd.Start()
+	_ = cmd.Wait()
+	f()
+}
+func rb1() (err error) {
+	defer func() { err = nil }()
+	in := bytes.NewReader(nil)
+	cmd := exec.Command("n")
+	cmd.Stdin = in
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	log.Print(in.Len()) // want "SAFE003"
+	return cmd.Wait()
+}
+func rb2() {
+	in := bytes.NewReader(nil)
+	cmd := exec.Command("n")
+	cmd.Stdin = in
+	err := cmd.Start()
+	if err == nil {
+		log.Print(in.Len()) // want "SAFE003"
+		_ = cmd.Wait()
+	}
+}
+func rb3() {
+	in := bytes.NewReader(nil)
+	cmd := exec.Command("n")
+	cmd.Stdin = in
+	err := cmd.Start()
+	if err := check(err); err {
+		log.Print(in.Len())
+		return
+	}
+	_ = cmd.Wait()
+}
+func check(e error) bool { return e != nil }
+func rb4() {
+	var in bytes.Buffer
+	cmd := exec.Command("n")
+	cmd.Stdin = &in
+	if cmd.Start() != nil {
+		return
 	}
 	in.WriteString("x") // want "SAFE003"
 	_ = cmd.Wait()

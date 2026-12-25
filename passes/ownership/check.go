@@ -176,10 +176,7 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		}
 	}
 	if t.onlyUse {
-		// The command has the reader, and so has reg the command. Using that is fine, and so is reading
-		// what the reader reads from.
-		own := derived(t.v)
-		vals = slices.DeleteFunc(slices.Clone(vals), func(v ssa.Value) bool { return !own[v] })
+		vals = []ssa.Value{t.v}
 	}
 	var locksBefore map[ssa.Instruction]lockset
 	if t.guardedStore && t.guardedSlot.known {
@@ -210,6 +207,9 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			joinsReady = true
 		}
 		var ignoreUse func(ssa.Instruction) bool
+		if t.onlyUse {
+			ignoreUse = func(ins ssa.Instruction) bool { return !readerCall(ins, t.v) }
+		}
 		if t.guardedStore && locksBefore != nil {
 			muPath := t.guardedSlot.muPath
 			curW := w
