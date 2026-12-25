@@ -2842,10 +2842,16 @@ type asLeak struct {
 	how     string
 }
 
+type asAlias struct {
+	pos     token.Pos
+	valType types.Type
+}
+
 type asFieldInfo struct {
 	reads       []asAccess
 	writes      []asAccess
 	leaks       []asLeak
+	aliases     []asAlias
 	hasAtomicOp bool
 }
 
@@ -2938,6 +2944,7 @@ func (st *state) validateAutoSync(fns []*ssa.Function) {
 			return fi
 		}
 		wholeWrites := map[*types.TypeName]token.Pos{}
+		wholeReads := map[*types.TypeName]token.Pos{}
 
 		heldModes := func(ls lockset, ref asFieldRef) map[int]lockMode {
 			mus := mutexFields[ref.tn]
@@ -2957,6 +2964,199 @@ func (st *state) validateAutoSync(fns []*ssa.Function) {
 			return out
 		}
 
+		recordWholeValueLeak := func(val ssa.Value, pos token.Pos, how string) {
+			if val == nil {
+				return
+			}
+			if tn := autoSyncNamedIn(val.Type(), st.autoSync); tn != nil {
+				if s := structOf[tn]; s != nil {
+					for i := range s.NumFields() {
+						f := s.Field(i)
+						if annot.IsSyncMutex(f.Type()) {
+							continue
+						}
+						fi := getField(tn, i)
+						fi.leaks = append(fi.leaks, asLeak{pos: pos, valType: f.Type(), how: how})
+					}
+				}
+			}
+		}
+
+		checkCallLike := func(fn *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommon, ls lockset) {
+			if sp, ok := spawnOf(ins); ok && sp.via != "" {
+				if ref, ok := st.autoSyncFieldOf(sp.fn, st.autoSync); ok {
+					fi := getField(ref.tn, ref.fieldIdx)
+					fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: sp.fn.Type(), how: "passed to " + sp.via + ", which runs it on another goroutine"})
+				}
+			}
+			if b, isBuiltin := cc.Value.(*ssa.Builtin); isBuiltin {
+				switch b.Name() {
+				case "len", "cap":
+					for _, a := range cc.Args {
+						if ref, ok := st.autoSyncFieldOf(a, st.autoSync); ok && !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
+							fi := getField(ref.tn, ref.fieldIdx)
+							fi.reads = append(fi.reads, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref)})
+						}
+					}
+				case "delete", "clear":
+					if len(cc.Args) > 0 {
+						if ref, ok := st.autoSyncFieldOf(cc.Args[0], st.autoSync); ok && !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
+							fi := getField(ref.tn, ref.fieldIdx)
+							fi.writes = append(fi.writes, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref)})
+						}
+					}
+				case "copy":
+					if len(cc.Args) > 0 {
+						if ref, ok := st.autoSyncFieldOf(cc.Args[0], st.autoSync); ok {
+							fi := getField(ref.tn, ref.fieldIdx)
+							if !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
+								fi.writes = append(fi.writes, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref)})
+							}
+							if len(cc.Args) > 1 {
+								if et := sliceElemType(cc.Args[0].Type()); et != nil {
+									st.collectAutoSyncIncomingSliceElems(cc.Args[1], et, ins, ref, map[ssa.Value]bool{}, func(t types.Type) {
+										fi.aliases = append(fi.aliases, asAlias{pos: posOf(ins, ins), valType: t})
+									})
+								}
+							}
+						}
+					}
+					if len(cc.Args) > 1 {
+						if ref, ok := st.autoSyncFieldOf(cc.Args[1], st.autoSync); ok {
+							fi := getField(ref.tn, ref.fieldIdx)
+							if !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
+								fi.reads = append(fi.reads, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref)})
+							}
+							if et := sliceElemType(cc.Args[1].Type()); et != nil {
+								sameField := false
+								if dst, ok := st.autoSyncFieldOf(cc.Args[0], st.autoSync); ok && sameAutoSyncField(dst, ref) {
+									sameField = true
+								}
+								if !sameField {
+									fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: et, how: "copied out of the autosync struct"})
+								}
+							}
+						}
+					}
+				case "append":
+					if len(cc.Args) > 0 {
+						if ref, ok := st.autoSyncFieldOf(cc.Args[0], st.autoSync); ok {
+							fi := getField(ref.tn, ref.fieldIdx)
+							if !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
+								fi.writes = append(fi.writes, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref)})
+							}
+							if len(cc.Args) > 1 {
+								if et := sliceElemType(cc.Args[0].Type()); et != nil {
+									st.collectAutoSyncIncomingSliceElems(cc.Args[1], et, ins, ref, map[ssa.Value]bool{}, func(t types.Type) {
+										fi.aliases = append(fi.aliases, asAlias{pos: posOf(ins, ins), valType: t})
+									})
+								}
+							}
+						}
+					}
+					if len(cc.Args) > 1 {
+						if ref, ok := st.autoSyncFieldOf(cc.Args[1], st.autoSync); ok {
+							fi := getField(ref.tn, ref.fieldIdx)
+							if !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
+								fi.reads = append(fi.reads, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref)})
+							}
+							if et := sliceElemType(cc.Args[1].Type()); et != nil {
+								sameField := false
+								if dst, ok := st.autoSyncFieldOf(cc.Args[0], st.autoSync); ok && sameAutoSyncField(dst, ref) {
+									sameField = true
+								}
+								if !sameField {
+									fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: et, how: "appended out of the autosync struct"})
+								}
+							}
+						}
+					}
+				case "panic":
+					for _, a := range cc.Args {
+						if ref, ok := st.autoSyncFieldOf(a, st.autoSync); ok {
+							fi := getField(ref.tn, ref.fieldIdx)
+							if !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
+								fi.reads = append(fi.reads, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref), argType: a.Type()})
+							}
+							fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: a.Type(), how: "passed to panic"})
+						}
+					}
+				case "min", "max", "complex", "real", "imag", "print", "println":
+					for _, a := range cc.Args {
+						if ref, ok := st.autoSyncFieldOf(a, st.autoSync); ok && !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
+							fi := getField(ref.tn, ref.fieldIdx)
+							fi.reads = append(fi.reads, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref), argType: a.Type()})
+						}
+					}
+				}
+				return
+			}
+			if cc.IsInvoke() {
+				args := append([]ssa.Value{cc.Value}, cc.Args...)
+				for _, a := range args {
+					if ref, ok := st.autoSyncFieldOf(a, st.autoSync); ok && !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
+						fi := getField(ref.tn, ref.fieldIdx)
+						fi.reads = append(fi.reads, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref), argType: a.Type()})
+						fi.writes = append(fi.writes, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref), argType: a.Type()})
+						fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: a.Type(), how: "passed to interface method " + cc.Method.Name()})
+					}
+				}
+				return
+			}
+			callee := cc.StaticCallee()
+			if callee == nil {
+				// Calling a func field invokes a potentially stateful closure: require exclusive lock.
+				if ref, ok := st.autoSyncFieldOf(cc.Value, st.autoSync); ok && !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
+					fi := getField(ref.tn, ref.fieldIdx)
+					fi.writes = append(fi.writes, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref), argType: cc.Value.Type()})
+				}
+				for _, a := range cc.Args {
+					if ref, ok := st.autoSyncFieldOf(a, st.autoSync); ok && !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
+						fi := getField(ref.tn, ref.fieldIdx)
+						fi.reads = append(fi.reads, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref), argType: a.Type()})
+						fi.writes = append(fi.writes, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref), argType: a.Type()})
+						fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: a.Type(), how: "passed to a dynamic function call"})
+					}
+				}
+				return
+			}
+			if _, ok := lockOps[funcName(callee)]; ok {
+				return
+			}
+			if isAtomicCall(callee) {
+				for _, a := range cc.Args {
+					if ref, ok := st.autoSyncFieldOf(a, st.autoSync); ok && !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
+						fi := getField(ref.tn, ref.fieldIdx)
+						fi.hasAtomicOp = true
+					}
+				}
+				return
+			}
+			for i, a := range cc.Args {
+				ref, ok := st.autoSyncFieldOf(a, st.autoSync)
+				if !ok || st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
+					continue
+				}
+				var mayWrite, mayLeak bool
+				if callee.Pkg != st.ssa.Pkg {
+					sum := st.summary(callee)
+					mayWrite = sum.writes(i)
+					mayLeak = sum.leaks(i)
+				} else {
+					mayWrite, mayLeak = localParamEffects(callee, i)
+				}
+				fi := getField(ref.tn, ref.fieldIdx)
+				// Any call receiving a non-shareable field-derived argument may read its backing memory.
+				fi.reads = append(fi.reads, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref), argType: a.Type()})
+				if mayWrite {
+					fi.writes = append(fi.writes, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref), argType: a.Type()})
+				}
+				if mayLeak {
+					fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: a.Type(), how: "passed to " + calleeName(callee) + ", which may retain it"})
+				}
+			}
+		}
+
 		for _, fn := range fns {
 			if len(fn.Blocks) == 0 {
 				continue
@@ -2968,7 +3168,7 @@ func (st *state) validateAutoSync(fns []*ssa.Function) {
 					return
 				}
 
-				// Whole-struct overwrite of *T outside construction.
+				// Whole-struct overwrite of *T outside construction (and incoming alias check during construction).
 				if store, ok := ins.(*ssa.Store); ok {
 					if pt := pointee(store.Addr.Type()); pt != nil {
 						if tn := autoSyncNamedIn(pt, st.autoSync); tn != nil {
@@ -2976,28 +3176,88 @@ func (st *state) validateAutoSync(fns []*ssa.Function) {
 								if _, exists := wholeWrites[tn]; !exists {
 									wholeWrites[tn] = posOf(ins, ins)
 								}
+							} else if _, isZero := store.Val.(*ssa.Const); !isZero {
+								if s := structOf[tn]; s != nil {
+									for i := range s.NumFields() {
+										f := s.Field(i)
+										if annot.IsSyncMutex(f.Type()) {
+											continue
+										}
+										fi := getField(tn, i)
+										fi.aliases = append(fi.aliases, asAlias{pos: posOf(ins, ins), valType: f.Type()})
+									}
+								}
 							}
 						}
 					}
 				}
 
-				// Direct writes to fields (or elements/maps/slices derived from fields).
-				if w, ok := writeOf(ins); ok {
-					if ref, ok := st.autoSyncFieldOf(w.addr, st.autoSync); ok {
+				// Direct writes to fields via Store or MapUpdate (builtin writes are handled in checkCallLike).
+				switch x := ins.(type) {
+				case *ssa.Store:
+					if ref, ok := st.autoSyncFieldOf(x.Addr, st.autoSync); ok {
+						fi := getField(ref.tn, ref.fieldIdx)
 						if !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
-							fi := getField(ref.tn, ref.fieldIdx)
 							fi.writes = append(fi.writes, asAccess{
 								pos:  posOf(ins, ins),
 								held: heldModes(ls, ref),
 							})
 						}
+						st.collectAutoSyncIncomingAliases(x.Val, ins, ref, map[ssa.Value]bool{}, func(t types.Type) {
+							fi.aliases = append(fi.aliases, asAlias{pos: posOf(ins, ins), valType: t})
+						})
+					}
+				case *ssa.MapUpdate:
+					if ref, ok := st.autoSyncFieldOf(x.Map, st.autoSync); ok {
+						fi := getField(ref.tn, ref.fieldIdx)
+						if !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
+							fi.writes = append(fi.writes, asAccess{
+								pos:  posOf(ins, ins),
+								held: heldModes(ls, ref),
+							})
+						}
+						st.collectAutoSyncIncomingAliases(x.Key, ins, ref, map[ssa.Value]bool{}, func(t types.Type) {
+							fi.aliases = append(fi.aliases, asAlias{pos: posOf(ins, ins), valType: t})
+						})
+						st.collectAutoSyncIncomingAliases(x.Value, ins, ref, map[ssa.Value]bool{}, func(t types.Type) {
+							fi.aliases = append(fi.aliases, asAlias{pos: posOf(ins, ins), valType: t})
+						})
 					}
 				}
 
-				// Direct reads of fields (dereference, struct field extraction, map lookup, range).
+				// Direct reads of fields (dereference, whole-struct copy, struct field extraction, map lookup, range, next, slice-to-string convert, struct compare).
 				switch x := ins.(type) {
 				case *ssa.UnOp:
 					if x.Op == token.MUL {
+						if pt := pointee(x.X.Type()); pt != nil {
+							if tn := autoSyncNamedIn(pt, st.autoSync); tn != nil {
+								if !st.autoSyncBaseExempt(gs, fn, ins, x.X) {
+									if len(mutexFields[tn]) > 0 {
+										if _, exists := wholeReads[tn]; !exists {
+											wholeReads[tn] = posOf(ins, ins)
+										}
+									}
+									if s := structOf[tn]; s != nil {
+										bp, known := pathOf(x.X)
+										for i := range s.NumFields() {
+											f := s.Field(i)
+											if annot.IsSyncMutex(f.Type()) {
+												continue
+											}
+											ref := asFieldRef{
+												tn: tn, st: s, fieldIdx: i, field: f,
+												base: x.X, basePath: bp, baseKnown: known,
+											}
+											fi := getField(tn, i)
+											fi.reads = append(fi.reads, asAccess{
+												pos:  posOf(ins, ins),
+												held: heldModes(ls, ref),
+											})
+										}
+									}
+								}
+							}
+						}
 						if ref, ok := st.autoSyncFieldOf(x.X, st.autoSync); ok {
 							if !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
 								fi := getField(ref.tn, ref.fieldIdx)
@@ -3045,9 +3305,60 @@ func (st *state) validateAutoSync(fns []*ssa.Function) {
 							})
 						}
 					}
+				case *ssa.Next:
+					if rng, ok := x.Iter.(*ssa.Range); ok {
+						if ref, ok := st.autoSyncFieldOf(rng.X, st.autoSync); ok {
+							if !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
+								fi := getField(ref.tn, ref.fieldIdx)
+								fi.reads = append(fi.reads, asAccess{
+									pos:  posOf(ins, rng),
+									held: heldModes(ls, ref),
+								})
+							}
+						}
+					}
+				case *ssa.Convert:
+					if _, isSlice := x.X.Type().Underlying().(*types.Slice); isSlice {
+						if ref, ok := st.autoSyncFieldOf(x.X, st.autoSync); ok {
+							if !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
+								fi := getField(ref.tn, ref.fieldIdx)
+								fi.reads = append(fi.reads, asAccess{
+									pos:  posOf(ins, ins),
+									held: heldModes(ls, ref),
+								})
+							}
+						}
+					}
+				case *ssa.BinOp:
+					if x.Op == token.EQL || x.Op == token.NEQ {
+						for _, op := range []ssa.Value{x.X, x.Y} {
+							if tn := autoSyncNamedIn(op.Type(), st.autoSync); tn != nil {
+								if s := structOf[tn]; s != nil {
+									bp, known := pathOf(op)
+									for i := range s.NumFields() {
+										f := s.Field(i)
+										if annot.IsSyncMutex(f.Type()) {
+											continue
+										}
+										ref := asFieldRef{
+											tn: tn, st: s, fieldIdx: i, field: f,
+											base: op, basePath: bp, baseKnown: known,
+										}
+										if !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
+											fi := getField(tn, i)
+											fi.reads = append(fi.reads, asAccess{
+												pos:  posOf(ins, ins),
+												held: heldModes(ls, ref),
+											})
+										}
+									}
+								}
+							}
+						}
+					}
 				}
 
-				// Interior leaks and call-site read/write/retain effects.
+				// Interior leaks and call/defer-site read/write/retain effects.
 				switch x := ins.(type) {
 				case *ssa.Return:
 					for _, r := range x.Results {
@@ -3055,12 +3366,14 @@ func (st *state) validateAutoSync(fns []*ssa.Function) {
 							fi := getField(ref.tn, ref.fieldIdx)
 							fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: r.Type(), how: "returned"})
 						}
+						recordWholeValueLeak(r, posOf(ins, ins), "returned as part of a struct copy")
 					}
 				case *ssa.Send:
 					if ref, ok := st.autoSyncFieldOf(x.X, st.autoSync); ok {
 						fi := getField(ref.tn, ref.fieldIdx)
 						fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: x.X.Type(), how: "sent on a channel"})
 					}
+					recordWholeValueLeak(x.X, posOf(ins, ins), "sent on a channel as part of a struct copy")
 				case *ssa.Store:
 					if ref, ok := st.autoSyncFieldOf(x.Val, st.autoSync); ok {
 						if a, ok := x.Addr.(*ssa.Alloc); ok && !a.Heap {
@@ -3068,19 +3381,43 @@ func (st *state) validateAutoSync(fns []*ssa.Function) {
 								fi := getField(ref.tn, ref.fieldIdx)
 								fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: x.Val.Type(), how: "returned"})
 							}
-						} else if dst, ok := st.autoSyncFieldOf(x.Addr, st.autoSync); ok && dst.tn == ref.tn && dst.baseKnown && ref.baseKnown && dst.basePath == ref.basePath {
-							// Stored within the same struct instance.
+						} else if dst, ok := st.autoSyncFieldOf(x.Addr, st.autoSync); ok && sameAutoSyncField(dst, ref) {
+							// Stored back into the same field of the same struct instance.
 						} else {
 							fi := getField(ref.tn, ref.fieldIdx)
 							fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: x.Val.Type(), how: "stored outside the autosync struct"})
 						}
 					}
+					if a, ok := x.Addr.(*ssa.Alloc); ok && !a.Heap {
+						if isResultSlot(a) {
+							recordWholeValueLeak(x.Val, posOf(ins, ins), "returned as part of a struct copy")
+						}
+					} else {
+						recordWholeValueLeak(x.Val, posOf(ins, ins), "stored outside the autosync struct as part of a struct copy")
+					}
+				case *ssa.MapUpdate:
+					for _, mv := range []ssa.Value{x.Key, x.Value} {
+						if ref, ok := st.autoSyncFieldOf(mv, st.autoSync); ok {
+							if dst, ok := st.autoSyncFieldOf(x.Map, st.autoSync); ok && sameAutoSyncField(dst, ref) {
+								// Stored within the same field of the same struct instance.
+							} else {
+								fi := getField(ref.tn, ref.fieldIdx)
+								fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: mv.Type(), how: "stored in a map outside the autosync struct"})
+							}
+						}
+						recordWholeValueLeak(mv, posOf(ins, ins), "stored in a map as part of a struct copy")
+					}
 				case *ssa.Go:
+					if ref, ok := st.autoSyncFieldOf(x.Call.Value, st.autoSync); ok {
+						fi := getField(ref.tn, ref.fieldIdx)
+						fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: x.Call.Value.Type(), how: "started in a goroutine"})
+					}
 					for _, a := range x.Call.Args {
 						if ref, ok := st.autoSyncFieldOf(a, st.autoSync); ok {
 							fi := getField(ref.tn, ref.fieldIdx)
 							fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: a.Type(), how: "passed to a goroutine"})
 						}
+						recordWholeValueLeak(a, posOf(ins, ins), "passed to a goroutine as part of a struct copy")
 					}
 				case *ssa.MakeClosure:
 					if !isClosureCalledInPlace(x) {
@@ -3092,85 +3429,16 @@ func (st *state) validateAutoSync(fns []*ssa.Function) {
 						}
 					}
 				case *ssa.Call:
-					if sp, ok := spawnOf(x); ok && sp.via != "" {
-						if ref, ok := st.autoSyncFieldOf(sp.fn, st.autoSync); ok {
-							fi := getField(ref.tn, ref.fieldIdx)
-							fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: sp.fn.Type(), how: "passed to " + sp.via + ", which runs it on another goroutine"})
-						}
-					}
-					cc := x.Common()
-					if b, isBuiltin := cc.Value.(*ssa.Builtin); isBuiltin {
-						if b.Name() == "len" || b.Name() == "cap" {
-							for _, a := range cc.Args {
-								if ref, ok := st.autoSyncFieldOf(a, st.autoSync); ok && !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
-									fi := getField(ref.tn, ref.fieldIdx)
-									fi.reads = append(fi.reads, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref)})
-								}
-							}
-						}
-						return
-					}
-					if cc.IsInvoke() {
-						args := append([]ssa.Value{cc.Value}, cc.Args...)
-						for _, a := range args {
-							if ref, ok := st.autoSyncFieldOf(a, st.autoSync); ok && !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
-								fi := getField(ref.tn, ref.fieldIdx)
-								fi.writes = append(fi.writes, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref), argType: a.Type()})
-								fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: a.Type(), how: "passed to interface method " + cc.Method.Name()})
-							}
-						}
-						return
-					}
-					callee := cc.StaticCallee()
-					if callee == nil {
-						for _, a := range cc.Args {
-							if ref, ok := st.autoSyncFieldOf(a, st.autoSync); ok && !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
-								fi := getField(ref.tn, ref.fieldIdx)
-								fi.writes = append(fi.writes, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref), argType: a.Type()})
-								fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: a.Type(), how: "passed to a dynamic function call"})
-							}
-						}
-						return
-					}
-					if _, ok := lockOps[funcName(callee)]; ok {
-						return
-					}
-					if isAtomicCall(callee) {
-						for _, a := range cc.Args {
-							if ref, ok := st.autoSyncFieldOf(a, st.autoSync); ok && !st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
-								fi := getField(ref.tn, ref.fieldIdx)
-								fi.hasAtomicOp = true
-							}
-						}
-						return
-					}
-					for i, a := range cc.Args {
-						ref, ok := st.autoSyncFieldOf(a, st.autoSync)
-						if !ok || st.autoSyncBaseExempt(gs, fn, ins, ref.base) {
-							continue
-						}
-						var mayWrite, mayLeak bool
-						if callee.Pkg != st.ssa.Pkg {
-							sum := st.summary(callee)
-							mayWrite = sum.writes(i)
-							mayLeak = sum.leaks(i)
-						} else {
-							mayWrite, mayLeak = localParamEffects(callee, i)
-						}
-						fi := getField(ref.tn, ref.fieldIdx)
-						if mayWrite {
-							fi.writes = append(fi.writes, asAccess{pos: posOf(ins, ins), held: heldModes(ls, ref), argType: a.Type()})
-						}
-						if mayLeak {
-							fi.leaks = append(fi.leaks, asLeak{pos: posOf(ins, ins), valType: a.Type(), how: "passed to " + calleeName(callee) + ", which may retain it"})
-						}
-					}
+					checkCallLike(fn, ins, x.Common(), ls)
+				case *ssa.Defer:
+					dls := st.deferLockset(gs, fn, x, before)
+					checkCallLike(fn, ins, x.Common(), dls)
 				}
 			})
 		}
 
 		// Fixpoint evaluation: a candidate that fails is no longer shareable, which may invalidate
-		// another candidate that returns a pointer to it.
+		// another candidate that returns a pointer to it or stores it.
 		for changed := true; changed; {
 			changed = false
 			cls := st.newClassifier()
@@ -3187,6 +3455,15 @@ func (st *state) validateAutoSync(fns []*ssa.Function) {
 					changed = true
 					continue
 				}
+				if pos, ok := wholeReads[tn]; ok {
+					st.autoSync[tn] = false
+					problems[tn] = asProblem{
+						pos: pos,
+						msg: fmt.Sprintf("//gosree:autosync type %s is copied as a whole value outside construction", tn.Name()),
+					}
+					changed = true
+					continue
+				}
 				s := structOf[tn]
 				mus := mutexFields[tn]
 				var fail *asProblem
@@ -3196,7 +3473,20 @@ func (st *state) validateAutoSync(fns []*ssa.Function) {
 						continue
 					}
 					f := s.Field(i)
-					// 1. Check interior leaks.
+					// 1. Check incoming external aliases.
+					for _, al := range fi.aliases {
+						if !cls.Shareable(al.valType) {
+							fail = &asProblem{
+								pos: al.pos,
+								msg: fmt.Sprintf("//gosree:autosync type %s stores potentially externally aliased non-shareable value into field %s", tn.Name(), f.Name()),
+							}
+							break
+						}
+					}
+					if fail != nil {
+						break
+					}
+					// 2. Check interior leaks.
 					for _, lk := range fi.leaks {
 						if !cls.Shareable(lk.valType) {
 							fail = &asProblem{
@@ -3209,21 +3499,7 @@ func (st *state) validateAutoSync(fns []*ssa.Function) {
 					if fail != nil {
 						break
 					}
-					// 2. Check mixing atomic and plain accesses on the same field.
-					if fi.hasAtomicOp && (len(fi.writes) > 0 || len(fi.reads) > 0) {
-						pos := st.ix.AutoSyncTypes[tn]
-						if len(fi.writes) > 0 {
-							pos = fi.writes[0].pos
-						} else {
-							pos = fi.reads[0].pos
-						}
-						fail = &asProblem{
-							pos: pos,
-							msg: fmt.Sprintf("//gosree:autosync type %s mixes atomic and non-atomic accesses on field %s", tn.Name(), f.Name()),
-						}
-						break
-					}
-					// 3. Filter effective writes (ignoring call-writes on shareable argument types).
+					// 3. Filter effective reads and writes (ignoring call-args on shareable types).
 					var effWrites []asAccess
 					for _, w := range fi.writes {
 						if w.argType != nil && cls.Shareable(w.argType) {
@@ -3231,11 +3507,32 @@ func (st *state) validateAutoSync(fns []*ssa.Function) {
 						}
 						effWrites = append(effWrites, w)
 					}
+					var effReads []asAccess
+					for _, r := range fi.reads {
+						if r.argType != nil && cls.Shareable(r.argType) {
+							continue
+						}
+						effReads = append(effReads, r)
+					}
+					// 4. Check mixing atomic and plain accesses on the same field.
+					if fi.hasAtomicOp && (len(effWrites) > 0 || len(effReads) > 0) {
+						pos := st.ix.AutoSyncTypes[tn]
+						if len(effWrites) > 0 {
+							pos = effWrites[0].pos
+						} else {
+							pos = effReads[0].pos
+						}
+						fail = &asProblem{
+							pos: pos,
+							msg: fmt.Sprintf("//gosree:autosync type %s mixes atomic and non-atomic accesses on field %s", tn.Name(), f.Name()),
+						}
+						break
+					}
 					if len(effWrites) == 0 {
 						// Immutable after construction: reads require no mutex.
 						continue
 					}
-					// 4. Mutable field: there must exist a single struct-owned mutex guarding every
+					// 5. Mutable field: there must exist a single struct-owned mutex guarding every
 					// write (lockWrite) and every read (>= lockRead).
 					guardedBySome := false
 					for _, muIdx := range mus {
@@ -3249,7 +3546,7 @@ func (st *state) validateAutoSync(fns []*ssa.Function) {
 						if !okMu {
 							continue
 						}
-						for _, r := range fi.reads {
+						for _, r := range effReads {
 							if r.held[muIdx] < lockRead {
 								okMu = false
 								break
@@ -3280,7 +3577,7 @@ func (st *state) validateAutoSync(fns []*ssa.Function) {
 								}
 							}
 							if !foundBad {
-								for _, r := range fi.reads {
+								for _, r := range effReads {
 									if r.held[mus[0]] < lockRead {
 										badPos = r.pos
 										verb = "read"
@@ -3310,6 +3607,288 @@ func (st *state) validateAutoSync(fns []*ssa.Function) {
 			st.report(prob.pos, GuardViolation, prob.msg)
 		}
 	}
+}
+
+func sameAutoSyncField(a, b asFieldRef) bool {
+	return a.tn == b.tn && a.fieldIdx == b.fieldIdx && a.baseKnown && b.baseKnown && a.basePath == b.basePath
+}
+
+func sliceElemType(t types.Type) types.Type {
+	if sl, ok := t.Underlying().(*types.Slice); ok {
+		return sl.Elem()
+	}
+	return nil
+}
+
+// deferLockset returns the lockset guaranteed to be held when deferred call d executes at function
+// return, accounting for LIFO unlocks by later defers.
+func (st *state) deferLockset(gs *guardState, fn *ssa.Function, d *ssa.Defer, before map[ssa.Instruction]lockset) lockset {
+	var defers []*ssa.Defer
+	var rets []*ssa.Return
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+		switch x := ins.(type) {
+		case *ssa.Defer:
+			defers = append(defers, x)
+		case *ssa.Return:
+			if _, reach := before[x]; reach {
+				rets = append(rets, x)
+			}
+		}
+	})
+	if len(rets) == 0 {
+		return nil
+	}
+	var res lockset
+	hasRes := false
+	for _, ret := range rets {
+		if !ssautil.ReachableAfter(d)(ret) {
+			continue
+		}
+		at := before[ret].clone()
+		for _, d2 := range defers {
+			if d2 == d {
+				continue
+			}
+			if ssautil.ReachableAfter(d)(d2) {
+				sim := at.clone()
+				st.callStep(gs, sim, d2, d2.Common(), false)
+				for p := range at {
+					if sim[p] < at[p] {
+						if sim[p] == 0 {
+							delete(at, p)
+						} else {
+							at[p] = sim[p]
+						}
+					}
+				}
+			}
+		}
+		if !hasRes {
+			res = at
+			hasRes = true
+		} else {
+			res = meet(res, at)
+		}
+	}
+	return res
+}
+
+// collectAutoSyncIncomingAliases checks whether val is exclusively owned when stored into dstRef at
+// instruction ins (so no external caller can hold a racing alias). Any potentially externally
+// aliased value type is reported to onAlias, where the fixpoint loop filters out shareable types.
+func (st *state) collectAutoSyncIncomingAliases(val ssa.Value, ins ssa.Instruction, dstRef asFieldRef, seen map[ssa.Value]bool, onAlias func(types.Type)) {
+	if val == nil || seen[val] {
+		return
+	}
+	seen[val] = true
+	switch val.(type) {
+	case *ssa.Const, *ssa.Function:
+		return
+	}
+	if srcRef, ok := st.autoSyncFieldOf(val, st.autoSync); ok {
+		if sameAutoSyncField(srcRef, dstRef) {
+			return
+		}
+		onAlias(val.Type())
+		return
+	}
+	switch x := val.(type) {
+	case *ssa.MakeMap, *ssa.MakeSlice, *ssa.Alloc:
+		if !st.autoSyncFreshOwned(x, ins, nil, dstRef, seen, onAlias) {
+			onAlias(val.Type())
+		}
+	case *ssa.Slice:
+		if !autoSyncOnlyUsedBy(x, ins) {
+			onAlias(val.Type())
+			return
+		}
+		switch base := x.X.(type) {
+		case *ssa.Alloc, *ssa.MakeSlice:
+			if !st.autoSyncFreshOwned(base, ins, x, dstRef, seen, onAlias) {
+				onAlias(val.Type())
+			}
+		default:
+			if srcRef, ok := st.autoSyncFieldOf(x.X, st.autoSync); ok && sameAutoSyncField(srcRef, dstRef) {
+				return
+			}
+			onAlias(val.Type())
+		}
+	case *ssa.Call:
+		if b, ok := x.Call.Value.(*ssa.Builtin); ok && b.Name() == "append" && len(x.Call.Args) >= 2 && autoSyncOnlyUsedBy(x, ins) {
+			st.collectAutoSyncIncomingAliases(x.Call.Args[0], x, dstRef, seen, onAlias)
+			if et := sliceElemType(x.Type()); et != nil {
+				st.collectAutoSyncIncomingSliceElems(x.Call.Args[1], et, x, dstRef, seen, onAlias)
+			}
+			return
+		}
+		onAlias(val.Type())
+	case *ssa.MakeClosure:
+		if !autoSyncOnlyUsedBy(x, ins) {
+			onAlias(val.Type())
+			return
+		}
+		for _, b := range x.Bindings {
+			if a, ok := b.(*ssa.Alloc); ok && a.Parent() == x.Parent() {
+				if !st.autoSyncFreshOwned(a, ins, x, dstRef, seen, onAlias) {
+					onAlias(val.Type())
+					return
+				}
+			} else {
+				st.collectAutoSyncIncomingAliases(b, ins, dstRef, seen, onAlias)
+			}
+		}
+	case *ssa.UnOp:
+		if x.Op == token.MUL {
+			if a, ok := x.X.(*ssa.Alloc); ok && !a.Heap && a.Referrers() != nil {
+				for _, r := range *a.Referrers() {
+					if _, dbg := r.(*ssa.DebugRef); dbg {
+						continue
+					}
+					if r == x || r == ins {
+						continue
+					}
+					if store, ok := r.(*ssa.Store); ok && store.Addr == a && !ssautil.ReachableAfter(ins)(store) {
+						st.collectAutoSyncIncomingAliases(store.Val, store, dstRef, seen, onAlias)
+						continue
+					}
+					onAlias(val.Type())
+					return
+				}
+				return
+			}
+		}
+		onAlias(val.Type())
+	case *ssa.ChangeType:
+		if !autoSyncOnlyUsedBy(x, ins) {
+			onAlias(val.Type())
+			return
+		}
+		st.collectAutoSyncIncomingAliases(x.X, ins, dstRef, seen, onAlias)
+	case *ssa.Convert:
+		// Converting a string to []byte or []rune allocates a fresh slice copy.
+		if basic, ok := x.X.Type().Underlying().(*types.Basic); ok && basic.Info()&types.IsString != 0 && autoSyncOnlyUsedBy(x, ins) {
+			return
+		}
+		onAlias(val.Type())
+	default:
+		onAlias(val.Type())
+	}
+}
+
+// collectAutoSyncIncomingSliceElems checks the elements of a slice value src being copied or
+// appended into a slice field of dstRef.
+func (st *state) collectAutoSyncIncomingSliceElems(src ssa.Value, elemType types.Type, ins ssa.Instruction, dstRef asFieldRef, seen map[ssa.Value]bool, onAlias func(types.Type)) {
+	if src == nil {
+		return
+	}
+	if _, isConst := src.(*ssa.Const); isConst {
+		return
+	}
+	if sl, ok := src.(*ssa.Slice); ok {
+		if a, ok := sl.X.(*ssa.Alloc); ok && autoSyncOnlyUsedBy(sl, ins) {
+			if st.autoSyncFreshOwned(a, ins, sl, dstRef, seen, onAlias) {
+				return
+			}
+		}
+	}
+	onAlias(elemType)
+}
+
+func autoSyncOnlyUsedBy(v ssa.Value, target ssa.Instruction) bool {
+	refs := v.Referrers()
+	if refs == nil {
+		return true
+	}
+	for _, r := range *refs {
+		if _, dbg := r.(*ssa.DebugRef); dbg {
+			continue
+		}
+		if r != target {
+			return false
+		}
+	}
+	return true
+}
+
+// autoSyncFreshOwned reports whether a freshly allocated container (MakeMap, MakeSlice, Alloc) is
+// exclusively owned by target (optionally through wrapper instruction wrap), with no escaping
+// aliases and no uses reachable after target. Any values stored into the container before target
+// are checked recursively for external aliasing.
+func (st *state) autoSyncFreshOwned(root ssa.Value, target ssa.Instruction, wrap ssa.Instruction, dstRef asFieldRef, seen map[ssa.Value]bool, onAlias func(types.Type)) bool {
+	visited := map[ssa.Value]bool{}
+	var walk func(cur ssa.Value) bool
+	walk = func(cur ssa.Value) bool {
+		if cur == nil || visited[cur] {
+			return true
+		}
+		visited[cur] = true
+		refs := cur.Referrers()
+		if refs == nil {
+			return true
+		}
+		for _, r := range *refs {
+			if _, dbg := r.(*ssa.DebugRef); dbg {
+				continue
+			}
+			if r == target || r == wrap {
+				continue
+			}
+			switch x := r.(type) {
+			case *ssa.FieldAddr:
+				if !walk(x) {
+					return false
+				}
+			case *ssa.IndexAddr:
+				if !walk(x) {
+					return false
+				}
+			case *ssa.Store:
+				if x.Val == cur {
+					return false
+				}
+				if x.Addr == cur {
+					if ssautil.ReachableAfter(target)(x) {
+						return false
+					}
+					st.collectAutoSyncIncomingAliases(x.Val, x, dstRef, seen, onAlias)
+				}
+			case *ssa.MapUpdate:
+				if x.Map != cur {
+					return false
+				}
+				if ssautil.ReachableAfter(target)(x) {
+					return false
+				}
+				st.collectAutoSyncIncomingAliases(x.Key, x, dstRef, seen, onAlias)
+				st.collectAutoSyncIncomingAliases(x.Value, x, dstRef, seen, onAlias)
+			case *ssa.UnOp:
+				if ssautil.ReachableAfter(target)(x) {
+					return false
+				}
+			case *ssa.Lookup, *ssa.Range, *ssa.Index, *ssa.Field:
+				if ssautil.ReachableAfter(target)(r) {
+					return false
+				}
+			case *ssa.Call:
+				b, isBuiltin := x.Call.Value.(*ssa.Builtin)
+				if !isBuiltin {
+					return false
+				}
+				switch b.Name() {
+				case "len", "cap", "delete", "clear":
+					if ssautil.ReachableAfter(target)(x) {
+						return false
+					}
+				default:
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	return walk(root)
 }
 
 func autoSyncNamedIn(t types.Type, set map[*types.TypeName]bool) *types.TypeName {
@@ -3370,6 +3949,8 @@ func (st *state) autoSyncFieldOfSeen(v ssa.Value, set map[*types.TypeName]bool, 
 		case *ssa.Extract:
 			v = x.Tuple
 		case *ssa.Slice:
+			v = x.X
+		case *ssa.SliceToArrayPointer:
 			v = x.X
 		case *ssa.ChangeType:
 			v = x.X
@@ -3513,6 +4094,12 @@ func allocNotPublishedBefore(a *ssa.Alloc, ins ssa.Instruction) bool {
 			if x.Val == a {
 				pub = x
 			}
+		case *ssa.MapUpdate:
+			pub = x
+		case *ssa.Defer:
+			pub = x
+		case *ssa.Phi:
+			pub = x
 		case *ssa.Call:
 			if _, isBuiltin := x.Call.Value.(*ssa.Builtin); !isBuiltin {
 				callee := x.Call.StaticCallee()
@@ -3580,6 +4167,14 @@ func isAtomicCall(callee *ssa.Function) bool {
 	return callee.Pkg != nil && callee.Pkg.Pkg != nil && callee.Pkg.Pkg.Path() == atomicPkg
 }
 
+func isBasicScalar(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	b, ok := t.Underlying().(*types.Basic)
+	return ok && b.Kind() != types.UnsafePointer
+}
+
 // localParamEffects conservatively reports whether a same-package function may write or retain
 // parameter paramIdx without requiring full inter-procedural summaries.
 func localParamEffects(callee *ssa.Function, paramIdx int) (mayWrite, mayLeak bool) {
@@ -3590,7 +4185,7 @@ func localParamEffects(callee *ssa.Function, paramIdx int) (mayWrite, mayLeak bo
 	seen := map[ssa.Value]bool{}
 	var walk func(v ssa.Value)
 	walk = func(v ssa.Value) {
-		if v == nil || seen[v] || v.Referrers() == nil {
+		if v == nil || seen[v] || isBasicScalar(v.Type()) || v.Referrers() == nil {
 			return
 		}
 		seen[v] = true
@@ -3599,7 +4194,13 @@ func localParamEffects(callee *ssa.Function, paramIdx int) (mayWrite, mayLeak bo
 				mayWrite = true
 			}
 			switch x := r.(type) {
-			case *ssa.DebugRef, *ssa.Lookup, *ssa.Range, *ssa.Next, *ssa.BinOp:
+			case *ssa.DebugRef, *ssa.BinOp:
+			case *ssa.Lookup:
+				walk(x)
+			case *ssa.Range:
+				walk(x)
+			case *ssa.Next:
+				walk(x)
 			case *ssa.UnOp:
 				if x.Op == token.MUL {
 					walk(x)

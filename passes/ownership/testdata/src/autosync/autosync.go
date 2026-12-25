@@ -336,6 +336,320 @@ func (l *leakChan) bad(ch chan []int) {
 	ch <- l.items // want `SAFE009: //gosree:autosync type leakChan leaks non-shareable interior value from field items \(sent on a channel\)` `SAFE002:`
 }
 
+// --- Soundness probe tests (addressing PR #70 review findings) ---
+
+func helperReadMap(m map[string]int, k string) int {
+	return m[k]
+}
+
+// Valid counterparts: locked helper read, locked copy, LIFO-safe defer delete, locked internal func field.
+//gosree:autosync
+type safeProbeCounterparts struct {
+	mu  sync.Mutex
+	m   map[string]int
+	buf []byte
+	fn  func()
+}
+
+func newSafeProbeCounterparts() *safeProbeCounterparts {
+	n := 0
+	return &safeProbeCounterparts{
+		m:   make(map[string]int),
+		buf: make([]byte, 4),
+		fn:  func() { n++ },
+	}
+}
+
+func (s *safeProbeCounterparts) readUnderLock(k string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return helperReadMap(s.m, k)
+}
+
+func (s *safeProbeCounterparts) copyUnderLock(out []byte) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return copy(out, s.buf)
+}
+
+func (s *safeProbeCounterparts) deferDeleteUnderLock(k string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer delete(s.m, k) // LIFO: executes before Unlock
+}
+
+func (s *safeProbeCounterparts) callFnUnderLock() {
+	s.mu.Lock()
+	s.fn()
+	s.mu.Unlock()
+}
+
+// Probe 1a: caller's map passed to constructor and still written by caller.
+//gosree:autosync
+type callerMapCtor struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+func newCallerMapCtor(m map[string]int) *callerMapCtor {
+	return &callerMapCtor{m: m} // want `SAFE009: //gosree:autosync type callerMapCtor stores potentially externally aliased non-shareable value into field m`
+}
+
+func (c *callerMapCtor) get(k string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.m[k]
+}
+
+func raceCallerMap() {
+	m := make(map[string]int)
+	c := newCallerMapCtor(m)
+	go func() {
+		_ = c.get("k")
+	}()
+	m["k"] = 1 // want `SAFE003:`
+}
+
+// Probe 1b: local map stored into autosync struct and still written afterwards.
+//gosree:autosync
+type localAliasMap struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+func (c *localAliasMap) get(k string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.m[k]
+}
+
+func raceLocalAliasMap() {
+	m := make(map[string]int)
+	c := &localAliasMap{m: m} // want `SAFE009: //gosree:autosync type localAliasMap stores potentially externally aliased non-shareable value into field m`
+	go func() {
+		_ = c.get("k")
+	}()
+	m["k"] = 1 // want `SAFE003:`
+}
+
+// Probe 1c: caller's map stored under lock via setter.
+//gosree:autosync
+type callerMapSetter struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+func (c *callerMapSetter) setMap(m map[string]int) {
+	c.mu.Lock()
+	c.m = m // want `SAFE009: //gosree:autosync type callerMapSetter stores potentially externally aliased non-shareable value into field m`
+	c.mu.Unlock()
+}
+
+// Probe 2: map read by a helper after Unlock.
+//gosree:autosync
+type mapHelperAfterUnlock struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+func (c *mapHelperAfterUnlock) set(k string, v int) {
+	c.mu.Lock()
+	c.m[k] = v
+	c.mu.Unlock()
+}
+
+func (c *mapHelperAfterUnlock) badGet(k string) int {
+	c.mu.Lock()
+	m := c.m
+	c.mu.Unlock()
+	return helperReadMap(m, k) // want `SAFE009: //gosree:autosync type mapHelperAfterUnlock has mutable field m read without consistently holding a struct-owned mutex`
+}
+
+// Probe 3: unlocked copy of the whole struct.
+//gosree:autosync
+type wholeStructCopy struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (w *wholeStructCopy) inc() {
+	w.mu.Lock()
+	w.n++
+	w.mu.Unlock()
+}
+
+func (w *wholeStructCopy) badSnapshot() wholeStructCopy {
+	return *w // want `SAFE009: //gosree:autosync type wholeStructCopy is copied as a whole value outside construction`
+}
+
+// Probe 4a: func field called directly without the lock.
+//gosree:autosync
+type unlockedFuncCall struct {
+	mu sync.Mutex
+	fn func()
+}
+
+func newUnlockedFuncCall() *unlockedFuncCall {
+	x := 0
+	return &unlockedFuncCall{fn: func() { x++ }}
+}
+
+func (u *unlockedFuncCall) badRun() {
+	u.fn() // want `SAFE009: //gosree:autosync type unlockedFuncCall has mutable field fn written without consistently holding a struct-owned mutex`
+}
+
+// Probe 4b: func field loaded under lock and called after Unlock.
+//gosree:autosync
+type funcCallAfterUnlock struct {
+	mu sync.Mutex
+	fn func()
+}
+
+func newFuncCallAfterUnlock() *funcCallAfterUnlock {
+	x := 0
+	return &funcCallAfterUnlock{fn: func() { x++ }}
+}
+
+func (u *funcCallAfterUnlock) badRun() {
+	u.mu.Lock()
+	f := u.fn
+	u.mu.Unlock()
+	f() // want `SAFE009: //gosree:autosync type funcCallAfterUnlock has mutable field fn written without consistently holding a struct-owned mutex`
+}
+
+// Probe 5a: unlocked defer delete(d.m, k) (never locked).
+//gosree:autosync
+type deferDeleteUnlocked struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+func (d *deferDeleteUnlocked) bad(k string) {
+	defer delete(d.m, k) // want `SAFE009: //gosree:autosync type deferDeleteUnlocked has mutable field m written without consistently holding a struct-owned mutex`
+}
+
+// Probe 5b: defer delete(d.m, k) registered before defer d.mu.Unlock() (runs after Unlock).
+//gosree:autosync
+type deferDeleteWrongOrder struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+func (d *deferDeleteWrongOrder) bad(k string) {
+	d.mu.Lock()
+	defer delete(d.m, k) // want `SAFE009: //gosree:autosync type deferDeleteWrongOrder has mutable field m written without consistently holding a struct-owned mutex`
+	defer d.mu.Unlock()
+}
+
+// Probe 5c: defer delete(d.m, k) with explicit Unlock before return.
+//gosree:autosync
+type deferDeleteAfterUnlock struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+func (d *deferDeleteAfterUnlock) bad(k string) {
+	d.mu.Lock()
+	defer delete(d.m, k) // want `SAFE009: //gosree:autosync type deferDeleteAfterUnlock has mutable field m written without consistently holding a struct-owned mutex`
+	d.mu.Unlock()
+}
+
+// Probe 6a: copy(out, s) after Unlock.
+//gosree:autosync
+type copyAfterUnlock struct {
+	mu sync.Mutex
+	s  []byte
+}
+
+func (b *copyAfterUnlock) write(p []byte) {
+	b.mu.Lock()
+	b.s = append(b.s, p...)
+	b.mu.Unlock()
+}
+
+func (b *copyAfterUnlock) badCopy(out []byte) int {
+	b.mu.Lock()
+	s := b.s
+	b.mu.Unlock()
+	return copy(out, s) // want `SAFE009: //gosree:autosync type copyAfterUnlock has mutable field s read without consistently holding a struct-owned mutex`
+}
+
+// Probe 6b: append([]byte(nil), s...) after Unlock.
+//gosree:autosync
+type appendAfterUnlock struct {
+	mu sync.Mutex
+	s  []byte
+}
+
+func (b *appendAfterUnlock) write(p []byte) {
+	b.mu.Lock()
+	b.s = append(b.s, p...)
+	b.mu.Unlock()
+}
+
+func (b *appendAfterUnlock) badAppend() []byte {
+	b.mu.Lock()
+	s := b.s
+	b.mu.Unlock()
+	return append([]byte(nil), s...) // want `SAFE009: //gosree:autosync type appendAfterUnlock has mutable field s read without consistently holding a struct-owned mutex`
+}
+
+// Probe 6c: string(s) conversion after Unlock.
+//gosree:autosync
+type stringConvertAfterUnlock struct {
+	mu sync.Mutex
+	s  []byte
+}
+
+func (b *stringConvertAfterUnlock) write(p []byte) {
+	b.mu.Lock()
+	b.s = append(b.s, p...)
+	b.mu.Unlock()
+}
+
+func (b *stringConvertAfterUnlock) badString() string {
+	b.mu.Lock()
+	s := b.s
+	b.mu.Unlock()
+	return string(s) // want `SAFE009: //gosree:autosync type stringConvertAfterUnlock has mutable field s read without consistently holding a struct-owned mutex`
+}
+
+// Bonus probe: outgoing leak via MapUpdate into an external map.
+//gosree:autosync
+type leakViaMapUpdate struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+func (l *leakViaMapUpdate) bad(ext map[string]map[string]int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ext["k"] = l.m // want `SAFE009: //gosree:autosync type leakViaMapUpdate leaks non-shareable interior value from field m \(stored in a map outside the autosync struct\)`
+}
+
+// Bonus probe: unlocking inside range over map field.
+//gosree:autosync
+type unlockInRange struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+func (u *unlockInRange) set(k string, v int) {
+	u.mu.Lock()
+	u.m[k] = v
+	u.mu.Unlock()
+}
+
+func (u *unlockInRange) badRange() int {
+	u.mu.Lock()
+	sum := 0
+	for _, v := range u.m { // want `SAFE009: //gosree:autosync type unlockInRange has mutable field m read without consistently holding a struct-owned mutex`
+		sum += v
+		u.mu.Unlock()
+	}
+	return sum
+}
+
 // --- Adoption hint tests (Requirement 6) ---
 
 type unannotatedEmbedded struct {

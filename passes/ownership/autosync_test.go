@@ -13,10 +13,10 @@ func TestAutoSync(t *testing.T) {
 	if len(results) != 1 {
 		t.Fatalf("got %d results, want 1", len(results))
 	}
-	// 7 valid autosync types: ValidServer, RWMutexCache, EmbeddedMutexCounter,
-	// FieldProjected, AtomicMetrics, ChannelActor, NestedOuter.
-	if got := results[0].Result.(*ownership.Stats).AutoSync; got != 7 {
-		t.Errorf("Stats.AutoSync = %d, want 7", got)
+	// 8 valid autosync types: ValidServer, RWMutexCache, EmbeddedMutexCounter,
+	// FieldProjected, AtomicMetrics, ChannelActor, NestedOuter, safeProbeCounterparts.
+	if got := results[0].Result.(*ownership.Stats).AutoSync; got != 8 {
+		t.Errorf("Stats.AutoSync = %d, want 8", got)
 	}
 }
 
