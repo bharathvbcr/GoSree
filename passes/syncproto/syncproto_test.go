@@ -63,5 +63,5 @@ func TestSyncProtoMutexWaitGroupAndSingleGoroutine(t *testing.T) {
 // TestMutexOnlyWhenCertain: locks and unlocks whose other half is elsewhere, or depends on a condition,
 // are not reported.
 func TestMutexOnlyWhenCertain(t *testing.T) {
-	analysistest.Run(t, analysistest.TestData(), syncproto.Analyzer, "mutexpairs", "mutexcalls", "mutexlib", "mutextree")
+	analysistest.Run(t, analysistest.TestData(), syncproto.Analyzer, "mutexpairs", "mutexcalls", "mutexlib", "mutextree", "mutexdoubt")
 }

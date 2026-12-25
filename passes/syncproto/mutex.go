@@ -16,7 +16,8 @@ import (
 // SYNC004 reports a lock or unlock of a sync.Mutex or sync.RWMutex only where its state is certain:
 //
 //   - a Lock of a mutex that this function holds on every path here (a self-deadlock), when nothing in
-//     between and no goroutine or function value of the package may let go of it;
+//     between, and nobody but the function that locked it, ever unlocks that field or variable;
+//   - two Locks in a row, and then two Unlocks, whoever else unlocks it;
 //   - an Unlock of a mutex that this function unlocked on every path here, or made and never locked;
 //   - an Unlock in a function that is never entered with the mutex locked: the mutex is an unexported
 //     field or variable whose every Lock in the package is over before the locking function returns or
@@ -105,6 +106,9 @@ type mutexChecker struct {
 	madeBy map[*ssa.Function]*ssa.MakeClosure
 	stable map[ssa.Value]ssa.Value
 	class  map[lockKey]lockClass
+	// deferOrder numbers the defer statements of each function by block, then by place in it.
+	deferOrder map[*ssa.Defer]int
+	freed      classSet // the classes that some function unlocks without having locked them
 	// handedOff are the classes that a goroutine or a function value may unlock for another function.
 	handedOff classSet
 	// leftLocked are the classes that may be locked while code runs that did not lock them and is not
@@ -115,7 +119,8 @@ type mutexChecker struct {
 func (st *state) checkMutexes() {
 	m := &mutexChecker{
 		st: st, funcs: map[*ssa.Function]*mutexFunc{}, madeBy: map[*ssa.Function]*ssa.MakeClosure{},
-		stable: map[ssa.Value]ssa.Value{}, class: map[lockKey]lockClass{}, handedOff: classSet{}, leftLocked: classSet{},
+		stable: map[ssa.Value]ssa.Value{}, class: map[lockKey]lockClass{}, deferOrder: map[*ssa.Defer]int{}, freed: classSet{},
+		handedOff: classSet{}, leftLocked: classSet{},
 	}
 	var add func(fn *ssa.Function)
 	add = func(fn *ssa.Function) {
@@ -152,6 +157,9 @@ func (st *state) checkMutexes() {
 		})
 		return m.funcs[fn].frees.addAll(freed)
 	})
+	for _, f := range m.funcs {
+		m.freed.addAll(f.frees)
+	}
 	m.findHandOffs()
 	m.findHeldEntries(flows)
 	for _, fn := range m.order {
@@ -172,6 +180,9 @@ func (m *mutexChecker) collectClosures() {
 	for _, fn := range m.order {
 		for _, b := range fn.Blocks {
 			for _, ins := range b.Instrs {
+				if d, ok := ins.(*ssa.Defer); ok {
+					m.deferOrder[d] = len(m.deferOrder)
+				}
 				if mc, ok := ins.(*ssa.MakeClosure); ok {
 					f := mc.Fn.(*ssa.Function)
 					if m.madeBy[f] != nil {
@@ -221,31 +232,24 @@ func (m *mutexChecker) callee(call *ssa.CallCommon) *mutexFunc {
 	return m.funcs[fn]
 }
 
-// quietPackages call nothing of this package's that would lock or unlock.
+// quietPackages call nothing of this package's that would lock or unlock, and wait for nothing.
 var quietPackages = map[string]bool{
 	"bytes": true, "errors": true, "fmt": true, "log": true, "math": true, "math/rand": true,
-	"math/rand/v2": true, "strconv": true, "strings": true, "sync/atomic": true, "unicode": true,
-	"unicode/utf8": true,
+	"math/rand/v2": true, "strconv": true, "strings": true, "unicode": true, "unicode/utf8": true,
 }
 
-// runsUnknown reports whether call, which is no call of m.funcs, may run code that is not known.
+// runsUnknown reports whether call, which is no call of m.funcs, may run code that is not known, or
+// wait for another goroutine. A method value is not known: its receiver is not among the arguments.
 func runsUnknown(call *ssa.CallCommon) bool {
 	if _, ok := call.Value.(*ssa.Builtin); ok {
 		return false
 	}
 	fn := call.StaticCallee()
-	if fn == nil {
+	if fn == nil || fn.Synthetic != "" && fn.Origin() == nil {
 		return true
 	}
-	if obj := fn.Object(); obj != nil && obj.Pkg() != nil && quietPackages[obj.Pkg().Path()] {
-		return false
-	}
-	for _, a := range call.Args {
-		if _, basic := a.Type().Underlying().(*types.Basic); !basic {
-			return true
-		}
-	}
-	return false
+	obj := fn.Object()
+	return obj == nil || obj.Pkg() == nil || !quietPackages[obj.Pkg().Path()]
 }
 
 func callOf(ins ssa.Instruction) *ssa.CallCommon {
@@ -391,7 +395,9 @@ func (m *mutexChecker) binding(x *ssa.FreeVar) ssa.Value {
 }
 
 // onlyValue is the one value that the local variable cell ever holds, or nil. The variable's address
-// may go nowhere but into function literals that only read it.
+// may go nowhere but into function literals that only read it. It has to be set to a value that does
+// not change (a parameter), or where it is declared: a variable declared outside a loop and set in it
+// holds the value of an earlier round.
 func (m *mutexChecker) onlyValue(cell ssa.Value) ssa.Value {
 	alloc, ok := cell.(*ssa.Alloc)
 	if !ok {
@@ -430,11 +436,39 @@ func (m *mutexChecker) onlyValue(cell ssa.Value) ssa.Value {
 		}
 		return true
 	}
-	if !readOnly(alloc) {
+	if !readOnly(alloc) || !setWhereDeclared(alloc, set) {
 		return nil
 	}
 	m.stable[alloc] = set
 	return set
+}
+
+// setWhereDeclared reports whether each instance of the variable alloc has the value set of its own
+// round of any loop, whenever it is read.
+func setWhereDeclared(alloc *ssa.Alloc, set ssa.Value) bool {
+	if _, computed := set.(ssa.Instruction); !computed {
+		return true
+	}
+	declared := false
+	for _, ins := range alloc.Block().Instrs {
+		switch x := ins.(type) {
+		case *ssa.Alloc:
+			declared = declared || x == alloc
+		case *ssa.UnOp:
+			if x.X == alloc {
+				return false // read before it is set
+			}
+		case *ssa.MakeClosure:
+			if slices.Contains(x.Bindings, ssa.Value(alloc)) {
+				return false
+			}
+		case *ssa.Store:
+			if x.Addr == alloc {
+				return declared
+			}
+		}
+	}
+	return false
 }
 
 type held struct {
@@ -459,23 +493,28 @@ type lockState struct {
 	defers map[*ssa.Defer]bool
 	// stuck means that a Lock on some way here blocks forever, so what follows is not worth a report.
 	stuck bool
+	// relocked is where each mutex was locked while locked, the latest on every way here.
+	relocked map[lockKey]token.Pos
 }
 
 func (s *lockState) clone() *lockState {
 	return &lockState{
 		held: maps.Clone(s.held), may: maps.Clone(s.may), free: maps.Clone(s.free),
 		fresh: maps.Clone(s.fresh), locked: maps.Clone(s.locked), defers: maps.Clone(s.defers), stuck: s.stuck,
+		relocked: maps.Clone(s.relocked),
 	}
 }
 
 func (s *lockState) equal(o *lockState) bool {
 	return maps.Equal(s.held, o.held) && maps.Equal(s.may, o.may) && maps.Equal(s.free, o.free) &&
-		maps.Equal(s.fresh, o.fresh) && maps.Equal(s.locked, o.locked) && maps.Equal(s.defers, o.defers) && s.stuck == o.stuck
+		maps.Equal(s.fresh, o.fresh) && maps.Equal(s.locked, o.locked) && maps.Equal(s.defers, o.defers) && s.stuck == o.stuck &&
+		maps.Equal(s.relocked, o.relocked)
 }
 
 // meet narrows s to what also holds in o.
 func (s *lockState) meet(o *lockState) {
 	s.stuck = s.stuck || o.stuck
+	maps.DeleteFunc(s.relocked, func(k lockKey, p token.Pos) bool { return o.relocked[k] != p })
 	for k, h := range s.held {
 		g := o.held[k]
 		h = held{h.write && g.write, min(h.read, g.read)}
@@ -520,6 +559,10 @@ type lockEvent struct {
 	pos   token.Pos
 	call  *ssa.CallCommon
 	state *lockState
+	// relocked, for evUnheld, is where this function locked the mutex twice, so that this second Unlock
+	// is wrong if the second Lock ever returned.
+	relocked token.Pos
+	held     bool // for evUnheld: the function holds the mutex in the other mode
 }
 
 // flow is the state at the start of each block of fn that can be reached.
@@ -527,6 +570,7 @@ func (m *mutexChecker) flow(fn *ssa.Function, emit func(lockEvent)) map[*ssa.Bas
 	in := map[*ssa.BasicBlock]*lockState{fn.Blocks[0]: {
 		held: map[lockKey]held{}, may: map[lockKey]held{}, free: map[lockKey]bool{},
 		fresh: map[ssa.Value]bool{}, locked: classSet{}, defers: map[*ssa.Defer]bool{},
+		relocked: map[lockKey]token.Pos{},
 	}}
 	// Each pass can only narrow a state, or widen may, over the locks and defers that fn names, so
 	// this ends.
@@ -649,10 +693,7 @@ func (m *mutexChecker) step(s *lockState, ins ssa.Instruction, emit func(lockEve
 		s.defers[x] = true
 	case *ssa.RunDefers:
 		ds := slices.SortedFunc(maps.Keys(s.defers), func(a, b *ssa.Defer) int {
-			if a.Block() != b.Block() {
-				return cmp.Compare(b.Block().Index, a.Block().Index)
-			}
-			return slices.Index(a.Block().Instrs, ssa.Instruction(b)) - slices.Index(a.Block().Instrs, ssa.Instruction(a))
+			return cmp.Compare(m.deferOrder[b], m.deferOrder[a])
 		})
 		for _, d := range ds {
 			m.call(s, d.Common(), d.Pos(), s.defers[d], emit)
@@ -674,22 +715,22 @@ func (m *mutexChecker) call(s *lockState, call *ssa.CallCommon, pos token.Pos, s
 	case "TryLock", "TryRLock", "Lock", "RLock":
 		read := op == "RLock" || op == "TryRLock"
 		h := s.held[k]
-		if sure && !s.stuck && (h.write || h.read > 0 && op == "Lock") && (op == "Lock" || op == "RLock") {
+		if sure && (h.write || h.read > 0 && op == "Lock") && (op == "Lock" || op == "RLock") {
 			state := "locked"
 			if !h.write {
 				state = "read-locked"
 			}
-			emit(lockEvent{kind: evDoubleLock, class: c, pos: pos, msg: fmt.Sprintf(
+			emit(lockEvent{kind: evDoubleLock, class: c, pos: pos, state: s, msg: fmt.Sprintf(
 				"%s of a mutex that this function has already %s and not unlocked: it blocks forever", op, state)})
-			s.stuck = true
+			s.stuck, s.relocked[k] = true, pos
 		} else if s.may[k].write || s.may[k].read == maxReads {
 			// To get past this, someone else has to have unlocked it.
 			emit(lockEvent{kind: evRelock, class: c})
 		}
-		h, may := held{}, s.may[k]
+		may := s.may[k]
 		if read {
 			may.read = min(may.read+1, maxReads)
-			h.read = 1
+			h.read = min(h.read+1, maxReads)
 		} else {
 			may.write, h.write = true, true
 		}
@@ -709,17 +750,30 @@ func (m *mutexChecker) call(s *lockState, call *ssa.CallCommon, pos token.Pos, s
 			wrong = "that is already unlocked"
 		case !write && h.write:
 			wrong = "that is locked for writing: it needs Unlock"
+		case write && h.read > 0:
+			wrong = "that is locked for reading: it needs RUnlock"
 		}
 		switch {
-		case s.stuck:
 		case wrong != "" && sure:
-			emit(lockEvent{kind: evUnheld, class: c, pos: pos, msg: op + " of a mutex " + wrong})
+			emit(lockEvent{kind: evUnheld, class: c, pos: pos, state: s, msg: op + " of a mutex " + wrong,
+				relocked: s.relocked[k], held: s.held[k] != held{}})
+			delete(s.relocked, k)
 		case !s.locked[c]:
 			emit(lockEvent{kind: evFree, class: c, pos: pos, msg: op, state: s})
 		}
+		other := s.held[k]
+		if write {
+			other.write = false
+		} else {
+			other.read = max(other.read-1, 0)
+		}
 		m.forgetLocked(s, classSet{c: true})
 		dropLock(s.may, k, write)
-		delete(s.locked, c)
+		if other != (held{}) {
+			s.held[k] = other // still locked, in the other mode or for another read
+		} else {
+			delete(s.locked, c)
+		}
 		if sure && write {
 			s.free[k] = true
 		}
@@ -837,7 +891,7 @@ func (m *mutexChecker) findHandOffs() {
 						continue
 					}
 					switch x := ins.(type) {
-					case *ssa.UnOp, *ssa.FieldAddr, *ssa.ChangeType, *ssa.Phi:
+					case *ssa.UnOp, *ssa.FieldAddr, *ssa.ChangeType:
 						continue
 					case *ssa.Store:
 						if x.Addr == *op {
@@ -879,6 +933,14 @@ func (m *mutexChecker) findHeldEntries(flows map[*ssa.Function]map[*ssa.BasicBlo
 			}
 		}
 	}
+	twice, matched := map[token.Pos]lockClass{}, map[token.Pos]bool{}
+	defer func() {
+		for pos, c := range twice {
+			if !matched[pos] {
+				m.leftLocked[c] = true // it may be waiting for whoever unlocks it
+			}
+		}
+	}()
 	for _, fn := range m.order {
 		in := flows[fn]
 		if in == nil {
@@ -893,6 +955,10 @@ func (m *mutexChecker) findHeldEntries(flows map[*ssa.Function]map[*ssa.BasicBlo
 		}
 		m.replay(fn, in, func(ev lockEvent) {
 			switch ev.kind {
+			case evDoubleLock:
+				twice[ev.pos] = ev.class
+			case evUnheld:
+				matched[ev.relocked] = true
 			case evRelock:
 				m.leftLocked[ev.class] = true
 			case evReturn:
@@ -935,11 +1001,20 @@ func originOf(fn *ssa.Function) *ssa.Function {
 func (m *mutexChecker) report(fn *ssa.Function, ev lockEvent) {
 	switch ev.kind {
 	case evDoubleLock:
-		if !m.handedOff[ev.class] {
+		if m.ownsUnlock(ev.class) && !ev.state.stuck {
 			m.st.report(ev.pos, CategoryMutex, ev.msg)
 		}
 	case evUnheld:
-		m.st.report(ev.pos, CategoryMutex, ev.msg)
+		switch {
+		case ev.relocked.IsValid():
+			if !m.ownsUnlock(ev.class) {
+				m.st.report(ev.relocked, CategoryMutex, "Lock of a mutex that this function has already locked:"+
+					" it blocks forever or, if another goroutine unlocks it, the second Unlock here fails")
+			}
+		case ev.state.stuck, ev.held && !m.ownsUnlock(ev.class):
+		default:
+			m.st.report(ev.pos, CategoryMutex, ev.msg)
+		}
 	case evFree:
 		v, ok := ev.class.(*types.Var)
 		if !ok || ev.msg == "" || v.Exported() || v.Embedded() || v.Pkg() != m.st.pass.Pkg || fn.Parent() != nil ||
@@ -949,6 +1024,14 @@ func (m *mutexChecker) report(fn *ssa.Function, ev lockEvent) {
 		m.st.report(ev.pos, CategoryMutex, fmt.Sprintf(
 			"%s of %s, which is not locked here: every Lock of it in this package is unlocked before its function returns", ev.msg, v.Name()))
 	}
+}
+
+// ownsUnlock reports whether a mutex of class c is only ever unlocked by the function that locked it.
+func (m *mutexChecker) ownsUnlock(c lockClass) bool {
+	if v, ok := c.(*types.Var); ok && (v.Exported() || v.Embedded() || v.Pkg() != m.st.pass.Pkg) {
+		return false // another package may unlock it
+	}
+	return c != (anyLock{}) && !m.handedOff[c] && !m.freed[c]
 }
 
 // holds reports whether fn says that its caller has locked something.

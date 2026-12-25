@@ -151,4 +151,4 @@ type emb struct {
 }
 
 func UseEmb(e *emb)  { e.Lock(); defer e.Unlock(); e.n++ }
-func UseEmbD(e *emb) { e.Lock(); e.Lock(); e.n++ } // want "SYNC004:"
+func UseEmbD(e *emb) { e.Lock(); e.Lock(); e.n++ } // another package may unlock it

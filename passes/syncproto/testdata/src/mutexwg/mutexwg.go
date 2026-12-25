@@ -40,11 +40,11 @@ func (a *Acct) RWMutexLockWhileReadLocked() {
 
 // --- SYNC004: Unheld Unlock / RUnlock ---
 
-func (a *Acct) UnheldUnlock() {
+func (a *loose0) UnheldUnlock() {
 	a.mu.Unlock() // want "SYNC004:"
 }
 
-func (a *Acct) UnheldRUnlock() {
+func (a *loose1) UnheldRUnlock() {
 	a.rw.RUnlock() // want "SYNC004:"
 }
 
@@ -54,7 +54,7 @@ func (a *Acct) MismatchedLockRUnlock() {
 	a.rw.Unlock()
 }
 
-func (a *Acct) UnheldDeferredUnlock() {
+func (a *loose2) UnheldDeferredUnlock() {
 	defer a.mu.Unlock() // want "SYNC004:"
 }
 
@@ -102,7 +102,7 @@ func (a *Acct) ReentrantRLockClean() {
 }
 
 //gosree:holds mu
-func (a *Acct) HoldsAnnotatedUnlockExempt() {
+func (a *loose3) HoldsAnnotatedUnlockExempt() {
 	a.mu.Unlock()
 }
 
@@ -248,4 +248,30 @@ func doneFor(wg *sync.WaitGroup) { wg.Done() }
 func DoneInHelperWithoutAdd() {
 	var wg sync.WaitGroup
 	doneFor(&wg) // want "SYNC003:"
+}
+
+// Each of these unlocks a mutex that it did not lock, which leaves the type's other methods with no
+// certainty about it, so each has its own type.
+type (
+	loose0 struct {
+		mu sync.Mutex
+		rw sync.RWMutex
+	}
+	loose1 struct {
+		mu sync.Mutex
+		rw sync.RWMutex
+	}
+	loose2 struct {
+		mu sync.Mutex
+		rw sync.RWMutex
+	}
+	loose3 struct {
+		mu sync.Mutex
+		rw sync.RWMutex
+	}
+)
+
+func (a *Acct) UnlockWhileReadLocked() {
+	a.rw.RLock()
+	a.rw.Unlock() // want "SYNC004:"
 }

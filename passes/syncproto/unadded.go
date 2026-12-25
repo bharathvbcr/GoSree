@@ -68,7 +68,9 @@ func donesWithoutAdd(wg *ssa.Alloc, inPackage map[*ssa.Function]bool) []token.Po
 			case m == "Wait":
 				continue
 			case m == "Done" || m == "Add" && isNegativeConst(call.Args[1]):
-				dones = append(dones, pos)
+				if !at.IsValid() || always(c) {
+					dones = append(dones, pos)
+				}
 				continue
 			case m != "":
 				return false
@@ -77,10 +79,14 @@ func donesWithoutAdd(wg *ssa.Alloc, inPackage map[*ssa.Function]bool) []token.Po
 			if f == nil || !inPackage[f] {
 				return false
 			}
+			n := len(dones)
 			for i, a := range call.Args {
 				if a == v && !known(f.Params[i], pos) {
 					return false
 				}
+			}
+			if at.IsValid() && !always(c) {
+				dones = dones[:n]
 			}
 		}
 		return true
@@ -89,4 +95,18 @@ func donesWithoutAdd(wg *ssa.Alloc, inPackage map[*ssa.Function]bool) []token.Po
 		return nil
 	}
 	return dones
+}
+
+// always reports whether every call of ins's function that returns has run ins. A function that is
+// passed the WaitGroup may lower the counter only for some of its arguments.
+func always(ins ssa.Instruction) bool {
+	if _, later := ins.(*ssa.Go); later {
+		return false
+	}
+	for _, b := range ins.Parent().Blocks {
+		if _, ok := b.Instrs[len(b.Instrs)-1].(*ssa.Return); ok && !ins.Block().Dominates(b) {
+			return false
+		}
+	}
+	return true
 }

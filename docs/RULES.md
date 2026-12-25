@@ -956,7 +956,7 @@ func GoodMutexSetup() {
 ### Semantics
 `SYNC003` (`passes/syncproto`) tracks `(*sync.WaitGroup).Add` (non-negative or unknown delta), `Done`, and `Wait` across goroutines and helper callees. Calling `wg.Add` inside a child goroutine when another goroutine calls `wg.Wait()` can race if the counter is zero. `SYNC003` reports the racy `Add` with a related position pointing to `Wait`, while recognizing channel handshakes that order `Add` before `Wait` (such as signaling a `waiting` channel after `wg.Add(1)` and draining `<-waiting` before `wg.Wait()`).
 
-It also reports `Done`, or `Add` of a negative constant, on a local `WaitGroup` that nothing calls `Add` on: the counter goes negative, which panics. Every use of the `WaitGroup` has to be in the function, its function literals or functions of the same package that it is passed to; otherwise nothing is reported.
+It also reports `Done`, or `Add` of a negative constant, on a local `WaitGroup` that nothing calls `Add` on: the counter goes negative, which panics. Every use of the `WaitGroup` has to be in the function, its function literals or functions of the same package that it is passed to; otherwise nothing is reported. A `Done` in a function that is passed the `WaitGroup` counts only if every call reaches it. A `Done` in a function that is passed the `WaitGroup` counts only if every call reaches it.
 
 ### Failing Example
 ```go
@@ -988,11 +988,11 @@ func GoodWaitGroupAdd() {
 
 ### Semantics
 `SYNC004` (`passes/syncproto/mutex.go`) reports calls on a `sync.Mutex` or `sync.RWMutex` whose outcome is certain:
-- `Lock` of a mutex that the same function has locked on every path and not unlocked, or `RLock` of one it has locked for writing: it blocks forever. Nested `RLock` calls are not reported. Nothing is reported for a mutex that a goroutine or a function value of the package may unlock for its owner.
-- `Unlock` of a mutex that the function has already unlocked, or has made and never locked; and `RUnlock` of one that it has locked for writing. Each is a fatal error at run time.
+- `Lock` of a mutex that the same function has locked on every path and not unlocked, or `RLock` of one it has locked for writing: it blocks forever. Nested `RLock` calls are not reported. This needs a mutex that only the locking function ever unlocks: an unexported field or variable, or a local, that no other function, goroutine or function value of the package may unlock. Otherwise it is reported only where the function goes on to unlock the mutex twice as well.
+- `Unlock` of a mutex that the function has already unlocked, or has made and never locked; and an unlock in the wrong mode, `RUnlock` for `Lock` or `Unlock` for `RLock`. Each is a fatal error at run time.
 - `Unlock` of an unexported field or package variable that is never locked when the function is called: every `Lock` of it in the package is unlocked before its function returns, and no caller holds it.
 
-It does not report an `Unlock` whose `Lock` may be elsewhere, such as an exported `Unlock` method, a returned release function or a `//gosree:holds` function. It misses a deadlock through a callee that locks the same mutex, two mutexes locked in opposite orders, and two elements of a slice or two loads of a field that are the same mutex.
+It does not report an `Unlock` whose `Lock` may be elsewhere, such as an exported `Unlock` method, a returned release function or a `//gosree:holds` function. Waiting (a channel operation, a read of an atomic flag, a call into code that is not known) ends what is known of a mutex, since another goroutine may lock or unlock it meanwhile. It misses a deadlock through a callee that locks the same mutex, a `Lock` in a loop that only the next round finds locked, two mutexes locked in opposite orders, and two elements of a slice or two loads of a field that are the same mutex.
 
 ### Failing Example
 ```go
