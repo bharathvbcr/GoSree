@@ -55,6 +55,7 @@ func readBack() { t := &T{}; c := context.WithValue(context.Background(), K{}, t
 func moved(ch chan *T) { t := &T{}; c := context.WithValue(context.Background(), K{}, t); ch <- t; use(c) } // want "SAFE003"
 func unowned(t *T) { c := context.WithValue(context.Background(), K{}, t); go use(c) } // want "SAFE002"
 func overwritten(ctx context.Context) { t := &T{}; ctx = context.WithValue(ctx, K{}, t); go func() { use(ctx) }(); t.N = 1 } // want "SAFE003"
+func overwritten2(ch chan *T) { t := &T{}; ch <- t; t.N = 3; t = &T{}; func() { t.N++ }() } // want "SAFE003"
 func req() { r := &http.Request{}; t := &T{}; r2 := r.WithContext(context.WithValue(r.Context(), K{}, t)); go func() { use(r2.Context()) }(); t.N = 1 } // want "SAFE003"
 func mw(next http.Handler) http.Handler { return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t := &T{}; r2 := r.WithContext(context.WithValue(r.Context(), K{}, t)); next.ServeHTTP(w, r2); t.N++ }) } 
 func phi(b bool) { t := &T{}; c := context.Background(); if b { c = context.WithValue(c, K{}, t) }; go use(c); t.N = 1 } // want "SAFE003"
