@@ -63,3 +63,63 @@ func TestAcceptanceScriptJSONIsPure(t *testing.T) {
 		t.Errorf("the go test stream did not reach stderr: %q", stderr)
 	}
 }
+
+// TestAcceptanceScriptFailsAllSkippedTier verifies that when a requested tier skips every test
+// (zero passed tests) while other tiers pass, run_acceptance_tests.sh reports FAILED and exits non-zero.
+func TestAcceptanceScriptFailsAllSkippedTier(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	script, err := filepath.Abs(filepath.Join("..", "..", "tests", "run_acceptance_tests.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := t.TempDir()
+	fakeGo := filepath.Join(fakeBin, "go")
+	fakeGoScript := `#!/usr/bin/env bash
+if [[ "${1:-}" == "version" ]]; then
+  echo "go version go1.27.5 linux/amd64"
+  exit 0
+fi
+cat <<'EOF'
+=== RUN   TestTier1_Fake
+--- PASS: TestTier1_Fake (0.00s)
+=== RUN   TestTier2_Fake
+--- SKIP: TestTier2_Fake (0.00s)
+=== RUN   TestTier3_Fake
+--- PASS: TestTier3_Fake (0.00s)
+=== RUN   TestTier4_Fake
+--- PASS: TestTier4_Fake (0.00s)
+PASS
+ok  	github.com/bharathvbcr/gosree/tests/e2e	0.01s
+EOF
+exit 0
+`
+	if err := os.WriteFile(fakeGo, []byte(fakeGoScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := append(os.Environ(), "PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cmd := exec.Command(bash, script, "--tier", "all")
+	cmd.Env = env
+	outBytes, err := cmd.CombinedOutput()
+	out := string(outBytes)
+	if err == nil {
+		t.Fatalf("expected non-zero exit when tier 2 skipped all tests; got exit 0:\n%s", out)
+	}
+	if strings.Contains(out, "\nPASSED") || !strings.Contains(out, "FAILED") || !strings.Contains(out, "had zero passed tests") {
+		t.Errorf("expected FAILED with zero passed tests message, got:\n%s", out)
+	}
+
+	jsonCmd := exec.Command(bash, script, "--tier", "all", "--json")
+	jsonCmd.Env = env
+	jsonOut, err := jsonCmd.Output()
+	if err == nil {
+		t.Fatalf("expected non-zero exit in --json mode when tier 2 skipped all tests; got exit 0:\n%s", string(jsonOut))
+	}
+	var doc struct{ Status string }
+	if jerr := json.Unmarshal(jsonOut, &doc); jerr != nil || doc.Status != "FAILED" {
+		t.Errorf("expected JSON status FAILED (err=%v), got: %q", jerr, string(jsonOut))
+	}
+}

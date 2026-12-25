@@ -295,13 +295,15 @@ func run(pass *analysis.Pass) (any, error) {
 		IfaceEffects:         map[*types.Func]IfaceEffect{},
 		importedIfaceEffects: map[*types.Func]IfaceEffect{},
 	}
-	for _, of := range pass.AllObjectFacts() {
-		if f, ok := of.Fact.(*IfaceEffectFact); ok {
-			if fn, ok := of.Object.(*types.Func); ok && fn.Pkg() != pass.Pkg {
-				ix.importedIfaceEffects[fn.Origin()] = IfaceEffect{
-					NoEscape: append([]bool(nil), f.NoEscape...),
-					ReadOnly: append([]bool(nil), f.ReadOnly...),
-					Pos:      fn.Pos(),
+	if pass.AllObjectFacts != nil {
+		for _, of := range pass.AllObjectFacts() {
+			if f, ok := of.Fact.(*IfaceEffectFact); ok {
+				if fn, ok := of.Object.(*types.Func); ok && fn.Pkg() != pass.Pkg {
+					ix.importedIfaceEffects[fn.Origin()] = IfaceEffect{
+						NoEscape: append([]bool(nil), f.NoEscape...),
+						ReadOnly: append([]bool(nil), f.ReadOnly...),
+						Pos:      fn.Pos(),
+					}
 				}
 			}
 		}
@@ -351,12 +353,14 @@ func run(pass *analysis.Pass) (any, error) {
 		}
 		scanCapMarkers(pass, ix, file)
 	}
-	for fn, eff := range ix.IfaceEffects {
-		if fn.Pkg() == pass.Pkg {
-			pass.ExportObjectFact(fn, &IfaceEffectFact{
-				NoEscape: append([]bool(nil), eff.NoEscape...),
-				ReadOnly: append([]bool(nil), eff.ReadOnly...),
-			})
+	if pass.ExportObjectFact != nil {
+		for fn, eff := range ix.IfaceEffects {
+			if fn.Pkg() == pass.Pkg {
+				pass.ExportObjectFact(fn, &IfaceEffectFact{
+					NoEscape: append([]bool(nil), eff.NoEscape...),
+					ReadOnly: append([]bool(nil), eff.ReadOnly...),
+				})
+			}
 		}
 	}
 	return ix, nil
@@ -478,54 +482,9 @@ func (a *applier) applyHatch(cg *ast.CommentGroup, lead, verb, args string, hasR
 		a.malformed("%s%s is not attached to a statement or declaration", lead, verb)
 		return
 	}
-	if !hasRuleParen {
-		a.malformed("%s%s requires explicit rule tag(s), e.g. //gosree:unsafe(SAFE001) <reason>", lead, verb)
-		return
-	}
-	closeIdx := strings.IndexByte(args, ')')
-	if closeIdx < 0 {
-		a.malformed("%s%s has unclosed rule list: write //gosree:unsafe(RULE) <reason>", lead, verb)
-		return
-	}
-	rawRules := args[1:closeIdx]
-	rest := args[closeIdx+1:]
-	if rest != "" {
-		if firstSpace := strings.IndexFunc(rest, unicode.IsSpace); firstSpace != 0 {
-			a.malformed("%s%s needs white space between rule list and reason", lead, verb)
-			return
-		}
-	}
-	reason := strings.TrimSpace(rest)
-	if strings.TrimSpace(rawRules) == "" {
-		a.malformed("%s%s requires at least one rule name inside ()", lead, verb)
-		return
-	}
-	var rules []string
-	seen := map[string]bool{}
-	for _, part := range strings.Split(rawRules, ",") {
-		tok := strings.TrimSpace(part)
-		if tok == "" {
-			a.malformed("%s%s has an empty rule entry in (%s)", lead, verb, rawRules)
-			return
-		}
-		norm := strings.ToUpper(tok)
-		if !validHatchRules[norm] {
-			a.malformed("%s%s names unknown rule %q", lead, verb, tok)
-			return
-		}
-		if seen[norm] {
-			a.malformed("%s%s repeats rule %s", lead, verb, norm)
-			return
-		}
-		seen[norm] = true
-		rules = append(rules, norm)
-	}
-	if reason == "" {
-		a.malformed("%s%s needs a reason after the directive", lead, verb)
-		return
-	}
-	if !visibleReason(reason) {
-		a.malformed("%s%s needs a reason after the directive: %q has no visible letter or digit", lead, verb, reason)
+	rules, problem := parseHatchRules(args, hasRuleParen)
+	if problem != "" {
+		a.malformed("%s%s %s", lead, verb, problem)
 		return
 	}
 	h, ok := newHatch(a.pass.Fset, target, cg, a.c, inline, rules)
