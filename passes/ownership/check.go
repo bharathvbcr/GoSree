@@ -51,6 +51,7 @@ func (st *state) checkTransfers(g *graph) {
 		st.checkHandlerWrites(sp, sp.ins.Pos())
 		st.transferMuted, st.transferAt = false, token.NoPos
 	}
+	st.recordUseAfterSteps(g.bfsSteps)
 }
 
 func (st *state) isGuardedStoreExempt(fn *ssa.Function, t transfer) bool {
@@ -84,6 +85,14 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 		return borrowEscaped
 	}
 	reg := g.region(n)
+	st.recordRegionNodes(len(reg))
+	if len(reg) > regionNodeBudget {
+		st.budgets.RegionNodeCuts++
+		st.report(t.pos, TransferCut, fmt.Sprintf(
+			"%s is %s, but its alias region has %d nodes (exceeding budget %d), so exhaustive ownership and use-after-transfer checks were cut short",
+			describe(t.v), t.what, len(reg), regionNodeBudget))
+		return borrowEscaped
+	}
 	reach := reachForTransfer(g, t)
 
 	var foreign, escape []event
@@ -144,6 +153,13 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 }
 
 func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]bool, reach transferReach) {
+	if g.bfsSteps >= useAfterStepBudget {
+		st.budgets.UseAfterStepCuts++
+		st.report(t.pos, UseAfterCut, fmt.Sprintf(
+			"%s is %s, but the use-after-transfer walk for this function reached its %d-step budget before checking all reachable uses",
+			describe(t.v), t.what, useAfterStepBudget))
+		return
+	}
 	root = root.Find()
 	var vals []ssa.Value
 	if t.guardedStore {
@@ -238,7 +254,14 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 				return held >= lockRead
 			}
 		}
-		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, nil, &st.useScratch, skipUse, ignoreUse)
+		u, ok, cut := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, nil, &st.useScratch, skipUse, ignoreUse)
+		if cut {
+			st.budgets.UseAfterStepCuts++
+			st.report(t.pos, UseAfterCut, fmt.Sprintf(
+				"%s is %s, but the use-after-transfer walk for this function reached its %d-step budget before checking all reachable uses",
+				describe(t.v), t.what, useAfterStepBudget))
+			return
+		}
 		if !ok {
 			continue
 		}
