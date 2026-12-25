@@ -67,7 +67,7 @@ flowchart TD
         Borrow["Second-Class Borrow Checker (borrow)\n(passes/borrow)\nBORROW001 - BORROW004"]
         Ownership["Ownership & Capabilities Pass (safeownership)\n(passes/ownership)\nSAFE002 - SAFE010, CAP003"]
         Errcheck["Error-Discipline Pass (safeerr)\n(passes/errcheck)\nERR001 - ERR005"]
-        SyncProto["Sync Primitive Protocol Pass (syncproto)\n(passes/syncproto)\nSYNC001 - SYNC003"]
+        SyncProto["Sync Primitive Protocol Pass (syncproto)\n(passes/syncproto)\nSYNC001 - SYNC004"]
         Stale["Stale Escape-Hatch Pass (safestale)\n(internal/annot/stale)\nSAFE007 (stale //gosree:unsafe)"]
     end
 
@@ -137,7 +137,7 @@ flowchart TD
 | `safeownership` | [`passes/ownership`](passes/ownership/ownership.go) | `SAFE002`–`SAFE006`, `SAFE007` (a `holds` function that unlocks its mutex), `SAFE008`, `SAFE009`, `SAFE010`, `CAP003` |
 | `borrow` | [`passes/borrow`](passes/borrow/borrow.go) | `BORROW001`–`BORROW004` |
 | `safeerr` | [`passes/errcheck`](passes/errcheck/errcheck.go) | `ERR001`–`ERR005` |
-| `syncproto` | [`passes/syncproto`](passes/syncproto/syncproto.go) | `SYNC001`–`SYNC003` |
+| `syncproto` | [`passes/syncproto`](passes/syncproto/syncproto.go) | `SYNC001`–`SYNC004` |
 | `safestale` | [`internal/annot/stale`](internal/annot/stale/stale.go) | `SAFE007` for escape hatches that mute nothing; it requires the six above, so it runs after every pass that mutes. `cmd/gosree-corpus` also runs it to count stale hatches (`unsafe_stale`) |
 
 ---
@@ -149,14 +149,14 @@ flowchart TD
 The error-discipline pass (`safeerr`) solves its dataflow lattice in a Rust engine linked in-process through [Gusset](https://github.com/bharathvbcr/gusset). With cgo on a unix target, build and stage the Rust archive first:
 
 ```bash
-# Prerequisites: Rust and Go toolchains, and the gusset checkout as a sibling
-# directory (../gusset, or set GUSSET_DIR); its tools/gussetseal strips the archive
+# Prerequisites: Rust and Go toolchains, the gusset checkout as a sibling directory
+# (../gusset), and an objcopy (on macOS: rustup component add llvm-tools)
 bash scripts/build-gusset.sh           # builds rust/target/release/libgusset.a and stages rust/target/gusset/libgusset.a (gitignored)
 go build -o build/gosree ./cmd/gosree
 ```
 
 - **Sibling checkout:** `rust/gusset-engine` depends on `../../../gusset/crates/gusset` by path, so gusset must sit next to this repository. Check it out at the commit `go.mod` pins (`58c8f30`). The Go half of gusset comes from that module version, and the two halves must match ([Tooling §1.5](docs/TOOLING_AND_ERASURE.md#15-build-prerequisites-rust-engine-and-the-pure-go-fallback)).
-- **Staging step (`scripts/stage-gusset.sh`):** `scripts/build-gusset.sh` runs `cargo build --manifest-path rust/Cargo.toml --locked --release` and then `bash scripts/stage-gusset.sh`, which strips LTO bitcode sections and writes `rust/target/gusset/libgusset.a`. Skipping this step fails at link time: the cgo directive in [`internal/gusseterr/engine_unix.go`](internal/gusseterr/engine_unix.go) adds `-L rust/target/gusset`, and without that staged archive `go build ./cmd/gosree` ends with `ld: library 'gusset' not found`. If you already built `rust/target/release/libgusset.a`, you can run `bash scripts/stage-gusset.sh` directly.
+- **Staging step (`scripts/stage-gusset.sh`):** `scripts/build-gusset.sh` runs `cargo build --manifest-path rust/Cargo.toml --locked --release` and then `bash scripts/stage-gusset.sh`, which deletes the previously staged archive, strips LTO bitcode sections with `tools/gussetseal` from the gusset version `go.mod` pins, and writes `rust/target/gusset/libgusset.a`. It also writes that archive's hash to `internal/gusseterr/zz_archive_hash.go` (gitignored), so the next `go build` relinks when the archive changed. A stage that fails after that leaves nothing to link. If `go` cannot run the generator at all (for example under `GOFLAGS=-race` with cgo off), the script fails and the old archive stays. Skipping this step fails at link time: the cgo directive in [`internal/gusseterr/engine_unix.go`](internal/gusseterr/engine_unix.go) adds `-L rust/target/gusset`, and without that staged archive `go build ./cmd/gosree` ends with `ld: library 'gusset' not found`. If you already built `rust/target/release/libgusset.a`, you can run `bash scripts/stage-gusset.sh` directly.
 - **No checkout:** `CGO_ENABLED=0 go install github.com/bharathvbcr/gosree/cmd/gosree@latest` installs the pure-Go build. `go install` cannot build the Rust archive, so the Rust solver needs a checkout.
 - **Without cgo (`CGO_ENABLED=0`) or on a non-unix target** no Rust is needed: [`engine_other.go`](internal/gusseterr/engine_other.go) solves with the pure-Go reference oracle ([`oracle.go`](internal/gusseterr/oracle.go)), whose output is byte-identical to the Rust engine's (`TestDifferentialParityRandomizedCFGs` compares them on 250 randomized frames when the native engine is active). Findings are the same; only speed and heap use differ. `errcheck.Summary.UsedRustGusset` reports which engine ran.
 
@@ -235,7 +235,7 @@ build/gosree-erase -w ./...        # rewrite files in place atomically
 Comprehensive guides, specifications, and reference manuals are located in [`docs/`](docs/) and [`specs/`](specs/):
 
 - 📘 **[Architecture & Subsystem Design](docs/ARCHITECTURE.md)**: Deep dive into the static analysis pipeline, Steensgaard alias graph with pointer depths, SSA CFG traversal, and module interactions.
-- 📋 **[Rules & Diagnostics Reference](docs/RULES.md)**: Complete catalog of all diagnostic codes (`SAFE001`–`SAFE010`, `BORROW001`–`BORROW004`, `CAP003`, `ERR001`–`ERR005`, `SYNC001`–`SYNC003`) with failing/passing examples and remediation patterns.
+- 📋 **[Rules & Diagnostics Reference](docs/RULES.md)**: Complete catalog of all diagnostic codes (`SAFE001`–`SAFE010`, `BORROW001`–`BORROW004`, `CAP003`, `ERR001`–`ERR005`, `SYNC001`–`SYNC004`) with failing/passing examples and remediation patterns.
 - 🏷️ **[Directives & Capability Markers](docs/DIRECTIVES.md)**: Specification for comment directives (`//gosree:...`), attachment rules, and `cap.*` marker types.
 - ⏳ **[Second-Class Borrows & Non-Lexical Lifetimes (NLL)](docs/BORROW_CHECKING_AND_NLL.md)**: How second-class borrows avoid Rust's explicit lifetime parameters (`'a`), storage constraints, and flow-sensitive SSA conflict resolution.
 - 🔀 **[Concurrency Model & Goroutine Boundaries](docs/CONCURRENCY_MODEL.md)**: Goroutine boundary invariants, spawner taxonomy, fork-join join points, HTTP handler self-races, and mutex locksets.
@@ -272,8 +272,9 @@ Comprehensive guides, specifications, and reference manuals are located in [`doc
 | [**ERR004**](docs/RULES.md#err004-typed-nil-concrete-error-interface-boxing) | `passes/errcheck` + `rust/gosree-errsolve` | Concrete `*T` error pointer that may be `nil` boxed into an `error` interface |
 | [**ERR005**](docs/RULES.md#err005-writable-resource-close-error-discarded) | `passes/errcheck` + `rust/gosree-errsolve` | `Close()` / `defer f.Close()` on writable or written resource discards flush error |
 | [**SYNC001**](docs/RULES.md#sync001-concurrent-channel-send-or-close-violation) | `passes/syncproto` | Concurrent channel send-vs-close or double-close across goroutines or helper callees |
-| [**SYNC002**](docs/RULES.md#sync002-non-copyable-sync-primitive-overwrite-or-copy) | `passes/syncproto` | Overwrite or by-value copy of a shared non-copyable `sync` or `sync/atomic` primitive |
-| [**SYNC003**](docs/RULES.md#sync003-waitgroup-add-racing-with-wait) | `passes/syncproto` | `sync.WaitGroup.Add` called in a child goroutine concurrently with `Wait` without a synchronization barrier |
+| [**SYNC002**](docs/RULES.md#sync002-non-copyable-sync-primitive-overwrite-or-copy) | `passes/syncproto` | Overwrite or by-value copy of a shared non-copyable `sync` or `sync/atomic` primitive, or a receiver or parameter that is one by value |
+| [**SYNC003**](docs/RULES.md#sync003-waitgroup-add-racing-with-wait) | `passes/syncproto` | `sync.WaitGroup.Add` called in a child goroutine concurrently with `Wait` without a synchronization barrier, or `Done` on a local `WaitGroup` that nothing calls `Add` on |
+| [**SYNC004**](docs/RULES.md#sync004-mutex-locked-twice-or-unlocked-when-not-locked) | `passes/syncproto` | `Lock` of a `sync.Mutex` or `sync.RWMutex` that the function already holds, or `Unlock` of one that is certainly not locked |
 
 ---
 
@@ -673,7 +674,7 @@ go test ./tests/stress -short               # markers and harness self-tests onl
 go test ./tests/stress -run TestStress -v   # print the per-rule HIT / MISS / FP ledger
 ```
 
-The stress ledger records **793 hits locked**, 82 known misses, 44 known false positives, and 0 crashes across 149 fixture packages in 138 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-12-25). Of its 58 runtime witnesses, 50 are convicted statically (`HIT` only).
+The stress ledger records **798 hits locked**, 77 known misses, 44 known false positives, and 0 crashes across 149 fixture packages in 138 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-12-25). Of its 58 runtime witnesses, 50 are convicted statically (`HIT` only).
 
 Each rule has `analysistest` cases with `// want` expectations, so a disabled rule fails its test:
 - [`cmd/gosree/`](cmd/gosree/main.go): the multichecker driver for standalone and `go vet -vettool` execution, with the exit-code and flag preflight ([`preflight.go`](cmd/gosree/preflight.go), tested in `cmd/gosree/preflight_test.go` and `cmd/gosree/main_test.go`).

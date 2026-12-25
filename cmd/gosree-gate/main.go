@@ -88,6 +88,11 @@ func run(rawArgs []string) int {
 	// 3. Parse compiler arguments before version-query dispatch so flag values like
 	//    `-D -V` or `-trimpath -V` are never mistaken for version queries.
 	ca := parseCompileArgs(args)
+	if len(ca.notSource) > 0 {
+		// The compiler would build these as Go source, and the analysis would not see them.
+		fmt.Fprintf(os.Stderr, "gosree-gate: refusing to compile %q: source files must be named *.go to be analyzed\n", ca.notSource)
+		return pipeline.ExitFindings
+	}
 
 	// 4. Salt `compile -V` / `compile -V=full` only when no source files or output
 	//    archive are specified, so gated builds compute distinct GOCACHE ActionIDs.
