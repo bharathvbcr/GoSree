@@ -2218,8 +2218,20 @@ func (g *graph) builtin(ins ssa.Instruction, b *ssa.Builtin, args []ssa.Value, r
 		if result == nil {
 			return
 		}
-		for _, a := range args {
-			g.join(result, a)
+		// The result may be the array of args[0]. What the other argument has is copied, so the
+		// result shares with it only what the elements themselves point to. A string is safe to
+		// share, but it does point to bytes, which a caller may ask about (the summary's links).
+		if !hasNoCapacity(args[0]) {
+			g.join(result, args[0])
+		}
+		elem := elemType(result.Type())
+		if g.st.cls.Shareable(elem) && !isString(elem) {
+			return
+		}
+		for _, a := range args[1:] {
+			if rn, an := g.val(result), g.val(a); rn != nil && an != nil {
+				g.union(g.pointee(rn), g.pointee(an))
+			}
 		}
 	case "copy":
 		// copy moves elements; it only creates aliasing when the elements themselves hold pointers.
@@ -2238,6 +2250,21 @@ func (g *graph) builtin(ins ssa.Instruction, b *ssa.Builtin, args []ssa.Value, r
 			g.join(result, args[0])
 		}
 	}
+}
+
+// hasNoCapacity reports whether s is cut to no capacity, as in s[:0:0]: append never writes to its array.
+func hasNoCapacity(s ssa.Value) bool {
+	x, ok := s.(*ssa.Slice)
+	if !ok {
+		return false
+	}
+	c, ok := x.Max.(*ssa.Const)
+	return ok && c.Int64() == 0
+}
+
+func isString(t types.Type) bool {
+	b, ok := t.Underlying().(*types.Basic)
+	return ok && b.Info()&types.IsString != 0
 }
 
 func elemType(t types.Type) types.Type {
