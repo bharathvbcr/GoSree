@@ -798,15 +798,15 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 		}
 	}
 	if found != nil {
-		return *found, true
+		return *found, true, false
 	}
-	return use{}, false
+	return use{}, false, false
 }
 
-func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, def ssa.Instruction, joins joinSet, sc *useAfterScratch, skipUse func(ssa.Instruction, ssa.Value) bool, ignoreUse func(ssa.Instruction) bool) (use, bool) {
+func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, def ssa.Instruction, joins joinSet, sc *useAfterScratch, skipUse func(ssa.Instruction, ssa.Value) bool, ignoreUse func(ssa.Instruction) bool) (use, bool, bool) {
 	cfg := g.ensureReach()
 	if cfg == nil || !cfg.isVirtual() {
-		return use{}, false
+		return use{}, false, false
 	}
 	sc.reset(cfg.nBlocks)
 
@@ -814,14 +814,14 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 	if cb != nil {
 		ids := cfg.blockSegs[cb]
 		if len(ids) == 0 {
-			return use{}, false
+			return use{}, false, false
 		}
 		startSeg = ids[0]
 		startFrom = 0
 	} else {
 		startSeg = cfg.segOfInstr(g, s)
 		if startSeg < 0 {
-			return use{}, false
+			return use{}, false, false
 		}
 		startFrom = g.idxOf(s) + 1
 	}
@@ -829,6 +829,16 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 	var found *use
 	sc.queue = append(sc.queue, useAfterItem{seg: startSeg, from: startFrom, synced: false})
 	for head := 0; head < len(sc.queue); head++ {
+		if g != nil {
+			if g.bfsSteps >= useAfterStepBudget {
+				// A use already found behind a synchronisation is still a use.
+				if found != nil {
+					return *found, true, true
+				}
+				return use{}, false, true
+			}
+			g.bfsSteps++
+		}
 		it := sc.queue[head]
 		seg := cfg.segs[it.seg]
 		synced := it.synced
@@ -855,7 +865,7 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 					}
 					u := use{at: ins, pos: posOfWithGraph(g, ins, s), synced: synced}
 					if !synced {
-						return u, true
+						return u, true, false
 					}
 					if found == nil {
 						found = &u
@@ -895,7 +905,7 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 						if phi.Edges[pi] == w {
 							u := use{at: phi, pos: posOfWithGraph(g, lastInstr(seg.b), s), synced: synced}
 							if !synced {
-								return u, true
+								return u, true, false
 							}
 							if found == nil {
 								found = &u
