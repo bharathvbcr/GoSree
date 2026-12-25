@@ -3033,7 +3033,7 @@ func (st *state) checkInterfaceHolds(gs *guardState, fn *ssa.Function, ci ssa.Ca
 }
 
 const (
-	mayRead  uint8 = 1 << iota
+	mayRead uint8 = 1 << iota
 	mayWrite
 )
 
@@ -3462,7 +3462,7 @@ func (st *state) isCallerHeldUnlock(gs *guardState, fns []*ssa.Function, fn *ssa
 					}
 					if refs := mc.Referrers(); refs != nil {
 						for _, r := range *refs {
-							if rIns, ok := r.(ssa.Instruction); ok && parentBefore[rIns][pp] > 0 {
+							if parentBefore[r][pp] > 0 {
 								return true
 							}
 						}
@@ -3559,4 +3559,3 @@ func (st *state) isCallerHeldUnlock(gs *guardState, fns []*ssa.Function, fn *ssa
 	}
 	return false
 }
-
