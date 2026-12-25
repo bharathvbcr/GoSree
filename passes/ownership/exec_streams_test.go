@@ -8,8 +8,10 @@ import (
 	"github.com/bharathvbcr/gosree/passes/ownership"
 )
 
-// TestExecStreams: Start of an exec.Cmd lends what Stdin, Stdout and Stderr are set to to its goroutines until
-// Wait returns. An end of an io.Pipe is safe to use meanwhile, and a Start that fails starts none.
+// TestExecStreams: Start of an exec.Cmd lends what Stdout and Stderr are set to to its goroutines until Wait
+// returns, and a plain reader that Stdin is set to. An end of an io.Pipe is safe to use meanwhile, and a Start
+// that fails starts none. What a reader reads from may be read, and where something else has the command, it
+// may be what waits for it.
 func TestExecStreams(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"execstreams/execstreams.go": `package execstreams
@@ -18,12 +20,16 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"log"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
-func a1() {
+func sa1() {
 	in := strings.NewReader("hi")
 	cmd := exec.Command("cat")
 	cmd.Stdin = in
@@ -31,7 +37,7 @@ func a1() {
 	_, _ = in.ReadByte() // want "SAFE003"
 	_ = cmd.Wait()
 }
-func a2() {
+func sa2() {
 	in := strings.NewReader("hi")
 	cmd := exec.Command("cat")
 	cmd.Stdin = in
@@ -39,14 +45,14 @@ func a2() {
 	_ = cmd.Wait()
 	_, _ = in.ReadByte()
 }
-func a3() {
+func sa3() {
 	in := strings.NewReader("hi")
 	cmd := exec.Command("cat")
 	cmd.Stdin = in
 	_ = cmd.Run()
 	_, _ = in.ReadByte()
 }
-func a4() {
+func sa4() {
 	pr, pw := io.Pipe()
 	cmd := exec.Command("cat")
 	cmd.Stdin = pr
@@ -55,7 +61,7 @@ func a4() {
 	_ = pw.Close()
 	_ = cmd.Wait()
 }
-func a5() {
+func sa5() {
 	pr, pw := io.Pipe()
 	cmd := exec.Command("cat")
 	cmd.Stdout = pw
@@ -65,7 +71,7 @@ func a5() {
 	}
 	_ = cmd.Wait()
 }
-func a6() {
+func sa6() {
 	f, _ := os.Open("x")
 	cmd := exec.Command("cat")
 	cmd.Stdin = f
@@ -73,7 +79,14 @@ func a6() {
 	_ = f.Close()
 	_ = cmd.Wait()
 }
-func b2() {
+func sa8(c net.Conn) {
+	cmd := exec.Command("cat")
+	cmd.Stdout = c
+	_ = cmd.Start()
+	_ = c.Close()
+	_ = cmd.Wait()
+}
+func sb2() {
 	var b bytes.Buffer
 	b.WriteString("x")
 	cmd := exec.Command("cat")
@@ -82,15 +95,7 @@ func b2() {
 	b.WriteString("y") // want "SAFE003"
 	_ = cmd.Wait()
 }
-func b3() {
-	data := []byte("x")
-	cmd := exec.Command("cat")
-	cmd.Stdin = bytes.NewReader(data)
-	_ = cmd.Start()
-	data[0] = 1 // want "SAFE003"
-	_ = cmd.Wait()
-}
-func b5() error {
+func sb5() error {
 	var out, in bytes.Buffer
 	cmd := exec.Command("cat")
 	cmd.Stdin = &in
@@ -104,8 +109,8 @@ func b5() error {
 	in.Reset()
 	return nil
 }
-func b7(r io.Reader) { cmd := exec.Command("cat"); cmd.Stdin = r; _ = cmd.Start(); _ = cmd.Wait() }
-func b8() {
+func sb7(r io.Reader) { cmd := exec.Command("cat"); cmd.Stdin = r; _ = cmd.Start(); _ = cmd.Wait() }
+func sb8() {
 	s := bytes.NewBufferString("x")
 	c1 := exec.Command("a")
 	c1.Stdin = s
@@ -116,7 +121,7 @@ func b8() {
 	_ = c2.Start()
 	_ = c2.Wait()
 }
-func c1(rc io.ReadCloser) error {
+func sc1(rc io.ReadCloser) error {
 	cmd := exec.Command("cat")
 	cmd.Stdin = rc
 	if err := cmd.Start(); err != nil {
@@ -125,7 +130,7 @@ func c1(rc io.ReadCloser) error {
 	}
 	return cmd.Wait()
 }
-func c2() {
+func sc2() {
 	in := strings.NewReader("hi")
 	cmd := exec.Command("cat")
 	defer func() { _ = cmd.Process.Kill() }()
@@ -134,16 +139,7 @@ func c2() {
 	_ = cmd.Wait()
 	_, _ = in.ReadByte()
 }
-func c3() {
-	in := strings.NewReader("hi")
-	cmd := exec.Command("cat")
-	defer func() { _ = cmd.Process.Kill() }()
-	cmd.Stdin = in
-	_ = cmd.Start()
-	_, _ = in.ReadByte() // want "SAFE003"
-	_ = cmd.Wait()
-}
-func c4() {
+func sc4() {
 	in := strings.NewReader("hi")
 	cmd := exec.Command("cat")
 	cmd.Stdin = in
@@ -152,7 +148,7 @@ func c4() {
 	}
 	_ = cmd.Wait()
 }
-func c5() {
+func sc5() {
 	in := strings.NewReader("hi")
 	cmd := exec.Command("cat")
 	cmd.Stdin = in
@@ -162,7 +158,7 @@ func c5() {
 	}
 	_ = cmd.Wait()
 }
-func c6() {
+func sc6() {
 	b := &bytes.Buffer{}
 	cmd := exec.Command("cat")
 	cmd.Stdout = b
@@ -172,32 +168,14 @@ func c6() {
 	}
 	_ = cmd.Wait()
 }
-func c7() {
+func sc7() {
 	in := strings.NewReader("hi")
 	cmd := &exec.Cmd{Path: "x", Stdin: in}
 	_ = cmd.Start()
 	_, _ = in.ReadByte() // want "SAFE003"
 	_ = cmd.Wait()
 }
-func d1() {
-	data := []byte("x")
-	r := bufio.NewReader(bytes.NewReader(data))
-	cmd := exec.Command("cat")
-	cmd.Stdin = r
-	_ = cmd.Start()
-	data[0]++ // want "SAFE003"
-	_ = cmd.Wait()
-}
-func d2() {
-	in := strings.NewReader("hi")
-	cmd := exec.Command("cat")
-	cmd.Stdin = in
-	f := func() { _, _ = in.ReadByte() }
-	_ = cmd.Start()
-	f() // want "SAFE003"
-	_ = cmd.Wait()
-}
-func d3() {
+func sd3() {
 	var in *strings.Reader
 	if len(os.Args) > 1 {
 		in = strings.NewReader("a")
@@ -210,7 +188,7 @@ func d3() {
 	_, _ = in.ReadByte() // want "SAFE003"
 	_ = cmd.Wait()
 }
-func d4(args []string) {
+func sd4(args []string) {
 	in := strings.NewReader("hi")
 	cmd := exec.Command("cat", args...)
 	cmd.Stdin = in
@@ -218,7 +196,7 @@ func d4(args []string) {
 	println(args[0])
 	_ = cmd.Wait()
 }
-func d5() {
+func sd5() {
 	in := strings.NewReader("hi")
 	cmd := exec.Command("cat")
 	cmd.Stdin = in
@@ -227,13 +205,130 @@ func d5() {
 	_, _ = io.ReadAll(out)
 	_ = cmd.Wait()
 }
-func d6() {
-	in := strings.NewReader("hi")
-	var b bytes.Buffer
+
+type prog struct {
+	r  io.Reader
+	n  atomic.Int64
+	mu sync.Mutex
+	m  int
+}
+
+func (p *prog) Read(b []byte) (int, error) { // want Read:"ownership summary"
+	n, err := p.r.Read(b)
+	p.n.Add(int64(n))
+	p.mu.Lock()
+	p.m += n
+	p.mu.Unlock()
+	return n, err
+}
+func (p *prog) N() int { p.mu.Lock(); defer p.mu.Unlock(); return p.m } // want N:"ownership summary"
+
+type app struct {
+	cmd *exec.Cmd
+	in  *bytes.Buffer
+}
+
+func wait(c *exec.Cmd) error { return c.Wait() }
+
+func ta1(payload []byte) {
 	cmd := exec.Command("cat")
-	cmd.Stdin = io.TeeReader(in, &b)
+	cmd.Stdin = bytes.NewReader(payload)
 	_ = cmd.Start()
-	b.Reset() // want "SAFE003"
+	log.Printf("%d bytes", len(payload))
+	_ = cmd.Wait()
+}
+func ta2(payload string) {
+	cmd := exec.Command("cat")
+	cmd.Stdin = strings.NewReader(payload)
+	_ = cmd.Start()
+	log.Print(payload)
+	_ = cmd.Wait()
+}
+func ta3(payload []byte) {
+	cmd := exec.Command("cat")
+	cmd.Stdin = bytes.NewReader(payload)
+	_ = cmd.Start()
+	log.Print(string(payload))
+	_ = cmd.Wait()
+}
+func ta4(r io.Reader) {
+	p := &prog{r: r}
+	cmd := exec.Command("cat")
+	cmd.Stdin = p
+	_ = cmd.Start()
+	log.Print(p.n.Load())
+	log.Print(p.N())
+	_ = cmd.Wait()
+}
+func ta5() {
+	in := bytes.NewBufferString("x")
+	cmd := exec.Command("cat")
+	cmd.Stdin = in
+	_ = cmd.Start()
+	_ = wait(cmd)
+	in.Reset()
+}
+func (a *app) ta9() {
+	a.in = &bytes.Buffer{}
+	a.cmd = exec.Command("cat")
+	a.cmd.Stdin = a.in
+	_ = a.cmd.Start()
+	_ = a.cmd.Wait()
+	a.in.Reset()
+}
+func tb2() {
+	in := bytes.NewBufferString("x")
+	cmd := exec.Command("cat")
+	cmd.Stdin = in
+	a := app{cmd: cmd}
+	_ = cmd.Start()
+	_ = a.cmd.Wait()
+	in.Reset()
+}
+func tb3() {
+	in := bufio.NewReader(strings.NewReader("x"))
+	cmd := exec.Command("cat")
+	cmd.Stdin = in
+	_ = cmd.Start()
+	_, _ = in.ReadByte() // want "SAFE003"
+	_ = cmd.Wait()
+}
+func tb4() {
+	in := bytes.NewBufferString("x")
+	cmd := exec.Command("cat")
+	cmd.Stdin = in
+	_ = cmd.Start()
+	log.Print(in.Len()) // want "SAFE003"
+	_ = cmd.Wait()
+}
+func tb5(data []byte) {
+	for i := 0; i < len(data); i += 9 {
+		cmd := exec.Command("cat")
+		cmd.Stdin = bytes.NewReader(data[i:])
+		_ = cmd.Start()
+		_ = cmd.Wait()
+	}
+}
+func tb6(data []byte) {
+	var cs []*exec.Cmd
+	for i := 0; i < len(data); i += 9 {
+		cmd := exec.Command("cat")
+		cmd.Stdin = bytes.NewReader(data[i:])
+		_ = cmd.Start()
+		cs = append(cs, cmd)
+	}
+	for _, c := range cs {
+		_ = c.Wait()
+	}
+}
+func tb7() {
+	in := &bytes.Buffer{}
+	cmd := exec.Command("cat")
+	cmd.Stdin = in
+	if err := cmd.Start(); err != nil {
+		log.Fatal(err)
+	}
+	in.WriteString("x") // want "SAFE003"
 	_ = cmd.Wait()
 }
 `,

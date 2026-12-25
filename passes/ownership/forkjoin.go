@@ -96,10 +96,8 @@ func (st *state) joins(g *graph, t transfer) joinSet {
 	}
 	var j joinSet
 	if c, ok := t.instr.(*ssa.Call); ok && isExecCmdStart(c) && len(c.Call.Args) > 0 {
-		for _, cmd := range sameVariable(c.Call.Args[0]) {
-			for _, w := range waitCalls(g.fn, cmd, "(*os/exec.Cmd).Wait") {
-				j.addInstr(w)
-			}
+		for _, w := range waitCalls(g.fn, c.Call.Args[0], "(*os/exec.Cmd).Wait") {
+			j.addInstr(w)
 		}
 		for _, e := range failedEdges(c) {
 			j.addEdge(e)
@@ -117,56 +115,6 @@ func (st *state) joins(g *graph, t transfer) joinSet {
 	}
 	st.joinCache[key] = j
 	return j
-}
-
-// sameVariable returns v and, where it is read from a local variable that is set once, every other read
-// of that variable.
-func sameVariable(v ssa.Value) []ssa.Value {
-	out := []ssa.Value{v}
-	u, ok := v.(*ssa.UnOp)
-	if !ok || u.Op != token.MUL {
-		return out
-	}
-	cell, ok := u.X.(*ssa.Alloc)
-	if !ok {
-		return out
-	}
-	stores := 0
-	for _, r := range *cell.Referrers() {
-		switch r := r.(type) {
-		case *ssa.Store:
-			stores++
-		case *ssa.UnOp:
-			if r != u {
-				out = append(out, r)
-			}
-		case *ssa.MakeClosure:
-			for i, b := range r.Bindings {
-				if b == cell && writesCell(r.Fn.(*ssa.Function).FreeVars[i]) {
-					stores++
-				}
-			}
-		case *ssa.DebugRef:
-		default:
-			stores++
-		}
-	}
-	if stores != 1 {
-		return out[:1]
-	}
-	return out
-}
-
-// writesCell reports whether something other than a read is done with the variable that fv captured.
-func writesCell(fv *ssa.FreeVar) bool {
-	for _, r := range *fv.Referrers() {
-		if u, ok := r.(*ssa.UnOp); !ok || u.Op != token.MUL {
-			if _, ok := r.(*ssa.DebugRef); !ok {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // failedEdges returns the edges taken where the error that c returned is not nil. A Start that fails has

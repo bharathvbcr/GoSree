@@ -176,8 +176,9 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		}
 	}
 	if t.onlyUse {
-		// The command holds the stream, so its memory is in reg. Using the command is fine.
-		own := streamValues(t.v)
+		// The command has the reader, and so has reg the command. Using that is fine, and so is reading
+		// what the reader reads from.
+		own := derived(t.v)
 		vals = slices.DeleteFunc(slices.Clone(vals), func(v ssa.Value) bool { return !own[v] })
 	}
 	var locksBefore map[ssa.Instruction]lockset

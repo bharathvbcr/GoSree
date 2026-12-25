@@ -3,7 +3,6 @@ package ownership
 import (
 	"go/token"
 	"go/types"
-	"maps"
 	"slices"
 
 	"golang.org/x/tools/go/ssa"
@@ -491,62 +490,64 @@ func execCmdStreams(cmd ssa.Value, fields ...string) []execStream {
 	return out
 }
 
-// streamValues returns the values the stream v is made from (the data of a bytes.Reader) and those made from
-// any of them (a bufio.Reader over it, a closure that captured it).
-func streamValues(v ssa.Value) map[ssa.Value]bool {
+// lentStdin returns the reader that Start lends to a goroutine as the Stdin of cmd, if a use of it before Wait
+// is certain to be a race: it is one of the standard library's that keep a position and have no lock, and
+// nothing but this function has cmd, so no one else can wait for it.
+func lentStdin(cmd ssa.Value) ssa.Value {
+	if _, ok := cmd.(*ssa.UnOp); ok {
+		return nil // read from a variable or a field that something else may have too
+	}
+	in := execCmdStreams(cmd, "Stdin")
+	if len(in) != 1 || !isPlainReader(in[0].val.Type()) || cmd.Referrers() == nil {
+		return nil
+	}
+	for _, r := range *cmd.Referrers() {
+		switch r := r.(type) {
+		case *ssa.FieldAddr, *ssa.DebugRef:
+		case *ssa.Call:
+			f := r.Call.StaticCallee()
+			if f == nil || f.Signature.Recv() == nil || r.Call.Args[0] != cmd {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+	return in[0].val
+}
+
+func isPlainReader(t types.Type) bool {
+	p, ok := types.Unalias(t).(*types.Pointer)
+	if !ok {
+		return false
+	}
+	switch kinds.QualifiedName(p.Elem()) {
+	case "bytes.Buffer", "bytes.Reader", "strings.Reader", "bufio.Reader":
+		return true
+	}
+	return false
+}
+
+// derived returns v and the values made from it by a conversion, a field access or a capture.
+func derived(v ssa.Value) map[ssa.Value]bool {
 	own := map[ssa.Value]bool{}
-	var from, to func(v ssa.Value)
-	from = func(v ssa.Value) {
+	var add func(v ssa.Value)
+	add = func(v ssa.Value) {
 		if own[v] {
 			return
 		}
-		switch x := v.(type) {
-		case *ssa.Const, *ssa.Function, *ssa.Builtin, *ssa.Global:
-			return
-		case *ssa.Call:
-			own[v] = true
-			for _, a := range x.Call.Args {
-				from(a)
-			}
-		case *ssa.UnOp:
-			own[v] = true
-			from(x.X)
-		case *ssa.MakeInterface:
-			own[v] = true
-			from(x.X)
-		case *ssa.ChangeInterface:
-			own[v] = true
-			from(x.X)
-		case *ssa.Slice:
-			own[v] = true
-			from(x.X)
-		case *ssa.Extract:
-			own[v] = true
-			from(x.Tuple)
-		case *ssa.Phi:
-			own[v] = true
-			for _, e := range x.Edges {
-				from(e)
-			}
-		default:
-			own[v] = true
-		}
-	}
-	from(v)
-	to = func(v ssa.Value) {
+		own[v] = true
 		if v.Referrers() == nil {
 			return
 		}
 		for _, r := range *v.Referrers() {
-			if made, ok := r.(ssa.Value); ok && !own[made] {
-				own[made] = true
-				to(made)
+			switch r := r.(type) {
+			case *ssa.MakeInterface, *ssa.ChangeInterface, *ssa.ChangeType, *ssa.FieldAddr, *ssa.MakeClosure, *ssa.Phi:
+				add(r.(ssa.Value))
 			}
 		}
 	}
-	for _, v := range slices.Collect(maps.Keys(own)) {
-		to(v)
-	}
+	add(v)
 	return own
 }
 
