@@ -477,11 +477,6 @@ func usesValueWithBuf(ins ssa.Instruction, w ssa.Value, buf []*ssa.Value) bool {
 	return false
 }
 
-func usesValue(ins ssa.Instruction, w ssa.Value) bool {
-	var buf [8]*ssa.Value
-	return usesValueWithBuf(ins, w, buf[:0])
-}
-
 // syncNames are calls after which another goroutine's earlier writes are visible.
 var syncNames = map[string]bool{
 	"(*sync.WaitGroup).Wait": true,
@@ -586,14 +581,6 @@ func (sc *useAfterScratch) markVisited(b *ssa.BasicBlock, synced bool, fallback 
 	return true
 }
 
-// useAfter finds a use of w that can execute after s without w being redefined first. It prefers a
-// path with no synchronisation (channel receive, select, WaitGroup.Wait, Lock) between s and the use;
-// if every such use is preceded by synchronisation, the returned use has synced set. A join (see
-// forkjoin.go) hands the moved memory back, so paths stop there like at a redefinition.
-func useAfter(s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins joinSet) (use, bool) {
-	return useAfterForGraph(nil, s, cb, w, joins, nil, nil, nil, nil)
-}
-
 // tier1MayHaveUseAfter is the fast location-insensitive Tier 1 filter for checkUseAfter.
 // It uses SSA dominance, w.Referrers(), and precomputed CFG reachability bitsets to rule out
 // values that cannot possibly have a post-transfer use (including phi-node incoming edges).
@@ -670,6 +657,10 @@ func tier1MayHaveUseAfter(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 	return false
 }
 
+// useAfterForGraph finds a use of w that can execute after s without w being redefined first. It
+// prefers a path with no synchronisation (channel receive, select, WaitGroup.Wait, Lock) between s
+// and the use; if every such use is preceded by synchronisation, the returned use has synced set. A
+// join (see forkjoin.go) hands the moved memory back, so paths stop there like at a redefinition.
 func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins joinSet, reach *transferReach, sc *useAfterScratch, skipUse func(ssa.Instruction, ssa.Value) bool, ignoreUse func(ssa.Instruction) bool) (use, bool) {
 	def, _ := w.(ssa.Instruction)
 	fn := s.Parent()
