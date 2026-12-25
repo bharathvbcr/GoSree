@@ -15,7 +15,7 @@ import (
 )
 
 // nonCopyableSyncTypes matches every pointer-override sync and sync/atomic type in
-// internal/kinds/kinds.go:L22-L36.
+// internal/kinds/kinds.go (TestNonCopyableMatchesOverrides).
 var nonCopyableSyncTypes = map[string]bool{
 	"sync.Mutex":          true,
 	"sync.RWMutex":        true,
@@ -24,6 +24,7 @@ var nonCopyableSyncTypes = map[string]bool{
 	"sync.Cond":           true,
 	"sync.Map":            true,
 	"sync.Pool":           true,
+	"sync.Counter":        true,
 	"sync/atomic.Bool":    true,
 	"sync/atomic.Int32":   true,
 	"sync/atomic.Int64":   true,

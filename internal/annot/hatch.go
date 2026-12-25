@@ -1,9 +1,12 @@
 package annot
 
 import (
+	"fmt"
 	"go/ast"
 	"go/token"
+	"slices"
 	"strings"
+	"unicode"
 )
 
 // validHatchRules lists every normalized GoSree diagnostic rule code that a //gosree:unsafe(...)
@@ -184,4 +187,76 @@ func docOf(n ast.Node) *ast.CommentGroup {
 		return n.Doc
 	}
 	return nil
+}
+
+// parseHatchRules splits the text after //gosree:unsafe into its normalized rule codes. problem says
+// what is wrong with a malformed one, and is empty otherwise.
+func parseHatchRules(args string, hasRuleParen bool) (rules []string, problem string) {
+	if !hasRuleParen {
+		return nil, "requires explicit rule tag(s), e.g. //gosree:unsafe(SAFE001) <reason>"
+	}
+	closeIdx := strings.IndexByte(args, ')')
+	if closeIdx < 0 {
+		return nil, "has unclosed rule list: write //gosree:unsafe(RULE) <reason>"
+	}
+	rawRules := args[1:closeIdx]
+	rest := args[closeIdx+1:]
+	if rest != "" && strings.IndexFunc(rest, unicode.IsSpace) != 0 {
+		return nil, "needs white space between rule list and reason"
+	}
+	if strings.TrimSpace(rawRules) == "" {
+		return nil, "requires at least one rule name inside ()"
+	}
+	seen := map[string]bool{}
+	for part := range strings.SplitSeq(rawRules, ",") {
+		tok := strings.TrimSpace(part)
+		if tok == "" {
+			return nil, fmt.Sprintf("has an empty rule entry in (%s)", rawRules)
+		}
+		norm := strings.ToUpper(tok)
+		if !validHatchRules[norm] {
+			return nil, fmt.Sprintf("names unknown rule %q", tok)
+		}
+		if seen[norm] {
+			return nil, "repeats rule " + norm
+		}
+		seen[norm] = true
+		rules = append(rules, norm)
+	}
+	reason := strings.TrimSpace(rest)
+	if reason == "" {
+		return nil, "needs a reason after the directive"
+	}
+	if !visibleReason(reason) {
+		return nil, fmt.Sprintf("needs a reason after the directive: %q has no visible letter or digit", reason)
+	}
+	return rules, ""
+}
+
+// UnsafeMatcherFromAST returns a predicate reporting whether a position lies in a well-formed
+// //gosree:unsafe scope of file that lists rule. It needs no type information, so it serves files
+// the build excludes.
+func UnsafeMatcherFromAST(fset *token.FileSet, file *ast.File) func(token.Pos, string) bool {
+	var hatches []*hatch
+	starts, ends, _, _ := lineStarts(fset, file)
+	for _, cg := range file.Comments {
+		for _, c := range cg.List {
+			_, verb, args, hasRuleParen, ok := parseDirective(c.Text)
+			if !ok || verb != "unsafe" {
+				continue
+			}
+			rules, problem := parseHatchRules(args, hasRuleParen)
+			target, inline := attach(fset, cg, c, starts, ends)
+			if problem != "" || target == nil {
+				continue
+			}
+			if h, ok := newHatch(fset, target, cg, c, inline, rules); ok {
+				hatches = append(hatches, h)
+			}
+		}
+	}
+	return func(pos token.Pos, rule string) bool {
+		norm := normalizeRule(rule)
+		return slices.ContainsFunc(hatches, func(h *hatch) bool { return h.covers(pos, norm) })
+	}
 }
