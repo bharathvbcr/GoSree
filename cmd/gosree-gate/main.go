@@ -17,7 +17,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"unicode"
 
@@ -25,7 +24,6 @@ import (
 	"golang.org/x/tools/go/analysis/unitchecker"
 
 	"github.com/bharathvbcr/gosree/internal/pipeline"
-	"github.com/bharathvbcr/gosree/passes/unsafeban"
 )
 
 func main() {
@@ -135,17 +133,20 @@ func run(rawArgs []string) int {
 		fmt.Fprintf(os.Stderr, "gosree-gate: %v\n", err)
 		return pipeline.ExitFindings
 	}
+	if !vetxOnly {
+		// The compiler is not given the files a build constraint excludes, so find them here.
+		cfg.IgnoredFiles, err = excludedSiblingFiles(ca)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gosree-gate: looking for build-excluded files: %v\n", err)
+			return pipeline.ExitFindings
+		}
+	}
 	if err := writeUnitcheckerConfig(cfg, cfgPath); err != nil {
 		fmt.Fprintf(os.Stderr, "gosree-gate: failed to write unitchecker config: %v\n", err)
 		return pipeline.ExitFindings
 	}
 
-	unitErr := runUnitchecker(gosreeBin, cfgPath)
-	excludedDiags := 0
-	if !vetxOnly {
-		excludedDiags = scanExcludedSiblingFiles(ca.goFiles)
-	}
-	if unitErr != nil || excludedDiags > 0 {
+	if err := runUnitchecker(gosreeBin, cfgPath); err != nil {
 		// Compilation halted: suppress object emission and abort the build.
 		return pipeline.ExitFindings
 	}
@@ -329,57 +330,6 @@ func cleanEnv() []string {
 		}
 	}
 	return env
-}
-
-// scanExcludedSiblingFiles scans build-excluded .go files (behind //go:build constraints,
-// GOOS/GOARCH suffixes, or ignore tags) in the package directories of goFiles for SAFE001
-// escape hatches, writing any diagnostics to stderr and returning the finding count.
-func scanExcludedSiblingFiles(goFiles []string) int {
-	byDir := make(map[string]map[string]bool)
-	hasTest := make(map[string]bool)
-	for _, f := range goFiles {
-		abs, err := filepath.Abs(f)
-		if err != nil {
-			abs = f
-		}
-		dir := filepath.Dir(abs)
-		if byDir[dir] == nil {
-			byDir[dir] = make(map[string]bool)
-		}
-		byDir[dir][filepath.Base(abs)] = true
-		if strings.HasSuffix(abs, "_test.go") {
-			hasTest[dir] = true
-		}
-	}
-	dirs := make([]string, 0, len(byDir))
-	for d := range byDir {
-		dirs = append(dirs, d)
-	}
-	sort.Strings(dirs)
-
-	seen := make(map[string]bool)
-	var diags int
-	for _, dir := range dirs {
-		excluded, err := unsafeban.DiscoverExcludedFiles(dir, byDir[dir], hasTest[dir])
-		if err != nil {
-			continue
-		}
-		for _, ef := range excluded {
-			if seen[ef] {
-				continue
-			}
-			seen[ef] = true
-			findings, err := unsafeban.ScanExcludedFile(ef)
-			if err != nil {
-				continue
-			}
-			for _, f := range findings {
-				diags++
-				fmt.Fprintf(os.Stderr, "%s:%d:%d: %s\n", f.Filename, f.Line, f.Column, f.Message)
-			}
-		}
-	}
-	return diags
 }
 
 func runTool(tool string, args []string) int {

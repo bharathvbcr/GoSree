@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"runtime/trace"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,7 +26,6 @@ import (
 	"golang.org/x/tools/go/packages"
 
 	"github.com/bharathvbcr/gosree/internal/pipeline"
-	"github.com/bharathvbcr/gosree/passes/unsafeban"
 )
 
 // runStandalone executes gosree in standalone mode using packages.Load (with explicit BuildFlags
@@ -209,6 +209,16 @@ Run '%[1]s help' for more detail,
 
 	hadLoadErr := packages.PrintErrors(initial) > 0
 
+	// go list names build-excluded test files with the package's other ignored files whether or not
+	// tests were asked for.
+	if !includeTests {
+		for _, p := range initial {
+			p.IgnoredFiles = slices.DeleteFunc(p.IgnoredFiles, func(name string) bool {
+				return strings.HasSuffix(name, "_test.go")
+			})
+		}
+	}
+
 	var factLog io.Writer
 	if dbg('f') {
 		factLog = os.Stderr
@@ -227,14 +237,6 @@ Run '%[1]s help' for more detail,
 		return pipeline.ExitFailed
 	}
 
-	var excluded []excludedPkgFindings
-	for _, a := range selected {
-		if a.Name == unsafeban.Analyzer.Name {
-			excluded = scanExcludedPackages(posArgs, tags, !includeTests)
-			break
-		}
-	}
-
 	var code int
 	if jsonOut {
 		var buf bytes.Buffer
@@ -243,7 +245,6 @@ Run '%[1]s help' for more detail,
 			return pipeline.ExitFailed
 		}
 		cleaned := dedupJSON(buf.Bytes())
-		cleaned = mergeExcludedJSON(cleaned, excluded)
 		os.Stdout.Write(cleaned)
 		if hadLoadErr {
 			code = pipeline.ExitFailed
@@ -255,7 +256,6 @@ Run '%[1]s help' for more detail,
 			log.Print(err)
 			return pipeline.ExitFailed
 		}
-		writeExcludedText(os.Stderr, excluded)
 		var numErrors, rootDiags int
 		for act := range graph.All() {
 			if act.Err != nil {
@@ -263,9 +263,6 @@ Run '%[1]s help' for more detail,
 			} else if act.IsRoot {
 				rootDiags += len(act.Diagnostics)
 			}
-		}
-		for _, g := range excluded {
-			rootDiags += len(g.findings)
 		}
 		switch {
 		case hadLoadErr || numErrors > 0:

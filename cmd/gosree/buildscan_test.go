@@ -147,3 +147,65 @@ func punWindows(p *int) *float64 { return (*float64)(unsafe.Pointer(p)) }
 		t.Fatalf("json mode: expected exit code 0, got %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
 	}
 }
+
+// TestExcludedBuildTagFailsClosed: an excluded file that does not parse is a finding in every driver,
+// and one in a dependency is not the caller's.
+func TestExcludedBuildTagFailsClosed(t *testing.T) {
+	modDir := t.TempDir()
+	for name, content := range map[string]string{
+		"go.mod":            "module example.com/broken\n\ngo 1.24\n",
+		"visible.go":        "package broken\n",
+		"hidden_windows.go": "package broken\n\nfunc broken( {\n",
+		"user/user.go":      "package user\n\nimport _ \"example.com/broken\"\n",
+	} {
+		path := filepath.Join(modDir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"."}, {"-json", "."}} {
+		stdout, stderr, code := runGosreeInDir(t, modDir, args...)
+		if code != 3 || !strings.Contains(stdout+stderr, "was not checked") {
+			t.Errorf("gosree %v: exit %d, want 3 and a report that the file was not checked\nstdout: %s\nstderr: %s", args, code, stdout, stderr)
+		}
+	}
+	vet := exec.Command("go", "vet", "-vettool="+getExitGosreeBin(t), ".")
+	vet.Dir = modDir
+	if out, err := vet.CombinedOutput(); err == nil || !strings.Contains(string(out), "was not checked") {
+		t.Errorf("go vet: %v, want a report that the file was not checked\n%s", err, out)
+	}
+	if stdout, stderr, code := runGosreeInDir(t, modDir, "./user"); code != 0 {
+		t.Errorf("gosree ./user: exit %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+}
+
+// TestExcludedBuildTagScope: naming a file checks that file alone, and -test=false leaves excluded
+// test files out.
+func TestExcludedBuildTagScope(t *testing.T) {
+	modDir := t.TempDir()
+	pun := "package scope\n\nimport \"unsafe\"\n\nfunc pun(p *int) *float64 { return (*float64)(unsafe.Pointer(p)) }\n"
+	for name, content := range map[string]string{
+		"go.mod":            "module example.com/scope\n\ngo 1.24\n",
+		"visible.go":        "package scope\n",
+		"x_windows_test.go": pun,
+	} {
+		if err := os.WriteFile(filepath.Join(modDir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		args []string
+		code int
+	}{
+		{[]string{"."}, 3},
+		{[]string{"-test=false", "."}, 0},
+		{[]string{"visible.go"}, 0},
+	} {
+		if stdout, stderr, code := runGosreeInDir(t, modDir, tc.args...); code != tc.code {
+			t.Errorf("gosree %v: exit %d, want %d\nstdout: %s\nstderr: %s", tc.args, code, tc.code, stdout, stderr)
+		}
+	}
+}

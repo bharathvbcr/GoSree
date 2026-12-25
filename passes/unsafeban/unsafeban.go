@@ -6,6 +6,7 @@ package unsafeban
 import (
 	"go/ast"
 	"go/types"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -17,11 +18,9 @@ import (
 // Category is the diagnostic category for this pass.
 const Category = "SAFE001"
 
-// ReflectValueIfaceFact marks an exported interface type that reflect.Value implements
-// and that exposes at least one banned reflect.Value method.
-type ReflectValueIfaceFact struct {
-	Implements bool
-}
+// ReflectValueIfaceFact marks an exported interface type with a banned reflect.Value method that the
+// package declaring it converts a reflect.Value to.
+type ReflectValueIfaceFact struct{}
 
 // AFact marks ReflectValueIfaceFact as an analysis fact.
 func (*ReflectValueIfaceFact) AFact() {}
@@ -29,13 +28,23 @@ func (*ReflectValueIfaceFact) AFact() {}
 // String formats ReflectValueIfaceFact for diagnostics and analysistest.
 func (*ReflectValueIfaceFact) String() string { return "reflectValueIface" }
 
+// ReturnsReflectValueFact marks an exported function or method that returns a reflect.Value as some
+// interface type, any included.
+type ReturnsReflectValueFact struct{}
+
+// AFact marks ReturnsReflectValueFact as an analysis fact.
+func (*ReturnsReflectValueFact) AFact() {}
+
+// String formats ReturnsReflectValueFact for diagnostics and analysistest.
+func (*ReturnsReflectValueFact) String() string { return "returnsReflectValue" }
+
 // Analyzer reports unsafe, cgo, linkname, raw syscalls and raw reflect writes outside //gosree:unsafe scopes.
 var Analyzer = &analysis.Analyzer{
 	Name:      "safeunsafe",
 	Doc:       "forbid package unsafe, cgo, //go:linkname, raw syscalls and reflect writes outside //gosree:unsafe (" + Category + ")",
 	Run:       run,
 	Requires:  []*analysis.Analyzer{annot.Analyzer},
-	FactTypes: []analysis.Fact{new(ReflectValueIfaceFact)},
+	FactTypes: []analysis.Fact{new(ReflectValueIfaceFact), new(ReturnsReflectValueFact)},
 }
 
 // unsafeMembers are the unsafe package members that create or reinterpret pointers. Sizeof,
@@ -44,8 +53,23 @@ var unsafeMembers = map[string]bool{
 	"Pointer": true, "Add": true, "Slice": true, "SliceData": true, "String": true, "StringData": true,
 }
 
+// cgoMembers are the runtime/cgo package members (Go 1.28 cgobindings) that dynamically load
+// native C libraries and bypass Go's memory safety.
+var cgoMembers = map[string]bool{
+	"Open": true, "Library": true,
+}
+
+// cgoPragmas are the Go 1.28 cgo binding pragmas (GOEXPERIMENT=cgobindings) that link native code
+// or data into the program, and what each does. //cgo:type and //cgo:const only copy a C
+// declaration and are not listed.
+var cgoPragmas = map[string]string{
+	"dynload": "dynamically loads native C libraries",
+	"var":     "binds native C variables",
+	"func":    "binds native C functions",
+}
+
 func run(pass *analysis.Pass) (any, error) {
-	exportReflectValueIfaceFacts(pass)
+	exportReflectValueFacts(pass)
 
 	ix := pass.ResultOf[annot.Analyzer].(*annot.Index)
 	report := func(n ast.Node, msg string) {
@@ -66,6 +90,8 @@ func run(pass *analysis.Pass) (any, error) {
 					report(c, "//go:linkname reaches unexported symbols and bypasses type safety")
 				} else if strings.HasPrefix(c.Text, "//go:noescape") {
 					report(c, "//go:noescape disables escape analysis and bypasses Go's memory safety")
+				} else if d, ok := ast.ParseDirective(c.Pos(), c.Text); ok && d.Tool == "cgo" && cgoPragmas[d.Name] != "" {
+					report(c, "//cgo:"+d.Name+" "+cgoPragmas[d.Name]+" and bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 				}
 			}
 		}
@@ -97,13 +123,15 @@ func run(pass *analysis.Pass) (any, error) {
 				// as well as cross-package aliases/wrappers exposing unsafe.Pointer without importing "unsafe".
 				if obj, ok := pass.TypesInfo.Uses[n]; ok && obj.Pkg() != nil && obj.Pkg().Path() == "unsafe" && unsafeMembers[obj.Name()] {
 					report(n, "unsafe."+obj.Name()+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
+				} else if ok && obj.Pkg() != nil && obj.Pkg().Path() == "runtime/cgo" && cgoMembers[obj.Name()] {
+					report(n, "runtime/cgo."+obj.Name()+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 				} else if msg := unsafeExposure(pass, pass.TypesInfo.Uses[n]); msg != "" {
 					report(n, msg)
 				} else if !handledIdent[n] {
 					if name := syscallSymbol(pass.TypesInfo.Uses[n]); name != "" {
 						report(n, name+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 					} else if name := reflectSymbol(pass.TypesInfo.Uses[n]); name != "" {
-						report(n, name+" writes or exposes memory through reflection")
+						report(n, reflectMessage(name))
 					}
 				}
 			case *ast.FuncDecl:
@@ -114,17 +142,17 @@ func run(pass *analysis.Pass) (any, error) {
 				if name := syscallCall(pass, n); name != "" {
 					report(n, name+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 				} else if name := reflectWrite(pass, n); name != "" {
-					report(n, name+" writes or exposes memory through reflection")
+					report(n, reflectMessage(name))
 				}
 			case *ast.SelectorExpr:
 				if !calledSel[n] {
 					if name := syscallSymbol(pass.TypesInfo.Uses[n.Sel]); name != "" {
 						report(n, name+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 					} else if name := reflectSymbol(pass.TypesInfo.Uses[n.Sel]); name != "" {
-						report(n, name+" writes or exposes memory through reflection")
+						report(n, reflectMessage(name))
 					} else if recvType := pass.TypesInfo.TypeOf(n.X); recvType != nil && types.IsInterface(recvType) {
 						if isReflectValueInterfaceMethod(n.Sel.Name) && reflectValueImplements(pass, recvType) {
-							report(n, "reflect.Value."+n.Sel.Name+" writes or exposes memory through reflection")
+							report(n, reflectMessage("reflect.Value."+n.Sel.Name))
 						}
 					}
 				}
@@ -132,31 +160,101 @@ func run(pass *analysis.Pass) (any, error) {
 			return true
 		})
 	}
-	return nil, nil
+	return nil, checkIgnoredFiles(pass)
 }
 
-func exportReflectValueIfaceFacts(pass *analysis.Pass) {
-	if pass.Pkg == nil || len(pass.Analyzer.FactTypes) == 0 {
-		return
+// reflectMessage words the finding for the banned reflect function or method name.
+func reflectMessage(name string) string {
+	switch name {
+	case "reflect.Value.Call", "reflect.Value.CallSlice", "reflect.Value.MethodByName":
+		return name + " calls or selects a function through reflection, which the other rules cannot follow"
 	}
-	valType := findReflectValueType(pass.Pkg)
-	if valType == nil {
-		return
+	return name + " writes or exposes memory through reflection"
+}
+
+// exportReflectValueFacts records where this package hands a reflect.Value out as an interface, so a
+// package that never imports reflect is still checked when it uses one. Implementing an interface is
+// not enough on its own: reflect.Value satisfies interface{ Clear() }, and so does any cache.
+func exportReflectValueFacts(pass *analysis.Pass) {
+	// convert records that the expression src is converted to the interface type dst, if it is.
+	convert := func(dst types.Type, src ast.Expr) bool {
+		if dst == nil || !types.IsInterface(dst) || !isReflectValue(pass.TypesInfo.TypeOf(src)) {
+			return false
+		}
+		if named, ok := types.Unalias(dst).(*types.Named); ok && named.Obj().Pkg() == pass.Pkg && named.Obj().Exported() &&
+			ifaceHasBannedReflectMethod(named.Underlying().(*types.Interface)) {
+			pass.ExportObjectFact(named.Origin().Obj(), &ReflectValueIfaceFact{})
+		}
+		return true
 	}
-	scope := pass.Pkg.Scope()
-	for _, name := range scope.Names() {
-		tn, ok := scope.Lookup(name).(*types.TypeName)
-		if !ok || !tn.Exported() || tn.Type() == nil {
-			continue
-		}
-		iface, ok := tn.Type().Underlying().(*types.Interface)
-		if !ok || iface.NumMethods() == 0 || !ifaceHasBannedReflectMethod(iface) {
-			continue
-		}
-		if types.Implements(valType, iface) {
-			pass.ExportObjectFact(tn, &ReflectValueIfaceFact{Implements: true})
-		}
+	// visit walks the body of a function with signature sig, whose object is fn (nil for a literal).
+	var visit func(body ast.Node, sig *types.Signature, fn *types.Func)
+	visit = func(body ast.Node, sig *types.Signature, fn *types.Func) {
+		ast.Inspect(body, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.FuncDecl:
+				if n.Body != nil {
+					if f, ok := pass.TypesInfo.Defs[n.Name].(*types.Func); ok {
+						visit(n.Body, f.Signature(), f)
+					}
+				}
+				return false
+			case *ast.FuncLit:
+				if s, ok := pass.TypesInfo.TypeOf(n).(*types.Signature); ok {
+					visit(n.Body, s, nil)
+				}
+				return false
+			case *ast.ReturnStmt:
+				if sig == nil || len(n.Results) != sig.Results().Len() {
+					return true
+				}
+				for i, r := range n.Results {
+					if convert(sig.Results().At(i).Type(), r) && fn != nil && fn.Exported() {
+						pass.ExportObjectFact(fn, &ReturnsReflectValueFact{})
+					}
+				}
+			case *ast.AssignStmt:
+				if len(n.Lhs) == len(n.Rhs) {
+					for i, r := range n.Rhs {
+						convert(pass.TypesInfo.TypeOf(n.Lhs[i]), r)
+					}
+				}
+			case *ast.ValueSpec:
+				if n.Type != nil {
+					for _, v := range n.Values {
+						convert(pass.TypesInfo.TypeOf(n.Type), v)
+					}
+				}
+			case *ast.CallExpr:
+				tv := pass.TypesInfo.Types[n.Fun]
+				if tv.IsType() && len(n.Args) == 1 {
+					convert(tv.Type, n.Args[0])
+				} else if s, ok := tv.Type.(*types.Signature); ok {
+					for i, arg := range n.Args {
+						if i < s.Params().Len() {
+							convert(s.Params().At(i).Type(), arg)
+						}
+					}
+				}
+			}
+			return true
+		})
 	}
+	for _, file := range pass.Files {
+		visit(file, nil, nil)
+	}
+}
+
+// isReflectValue reports whether t is reflect.Value or a pointer to it.
+func isReflectValue(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if p, ok := types.Unalias(t).(*types.Pointer); ok {
+		t = p.Elem()
+	}
+	named, ok := types.Unalias(t).(*types.Named)
+	return ok && named.Obj().Name() == "Value" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "reflect"
 }
 
 func ifaceHasBannedReflectMethod(iface *types.Interface) bool {
@@ -216,66 +314,78 @@ func reflectWrite(pass *analysis.Pass, call *ast.CallExpr) string {
 	return ""
 }
 
+// reflectValueImplements reports whether a value of the interface type recvType may be a
+// reflect.Value: its declaring package puts one there, or reflect.Value implements it and this package
+// can hold one, because it imports reflect or uses a function that returns one as an interface.
 func reflectValueImplements(pass *analysis.Pass, recvType types.Type) bool {
-	if pass == nil || pass.Pkg == nil || recvType == nil {
-		return false
+	t := types.Unalias(recvType)
+	if tp, ok := t.(*types.TypeParam); ok {
+		t = types.Unalias(tp.Constraint())
 	}
-	unaliased := types.Unalias(recvType)
-	// Check exported ObjectFact on named interfaces and named type parameter constraints.
-	if named, ok := unaliased.(*types.Named); ok && named.Obj() != nil {
-		var fact ReflectValueIfaceFact
-		if pass.ImportObjectFact(named.Obj(), &fact) && fact.Implements {
-			return true
-		}
-	}
-	if tp, ok := unaliased.(*types.TypeParam); ok {
-		if named, ok := types.Unalias(tp.Constraint()).(*types.Named); ok && named.Obj() != nil {
-			var fact ReflectValueIfaceFact
-			if pass.ImportObjectFact(named.Obj(), &fact) && fact.Implements {
-				return true
-			}
-		}
+	if named, ok := t.(*types.Named); ok && pass.ImportObjectFact(named.Origin().Obj(), new(ReflectValueIfaceFact)) {
+		return true
 	}
 	iface, ok := recvType.Underlying().(*types.Interface)
 	if !ok {
 		return false
 	}
-	if valType := findReflectValueType(pass.Pkg); valType != nil {
-		return types.Implements(valType, iface)
+	for _, imp := range pass.Pkg.Imports() {
+		if imp.Path() == "reflect" {
+			if obj := imp.Scope().Lookup("Value"); obj != nil && obj.Type() != nil {
+				return types.Implements(obj.Type(), iface)
+			}
+		}
 	}
-	if named, ok := unaliased.(*types.Named); ok && named.Obj() != nil && named.Obj().Pkg() != nil {
-		if valType := findReflectValueType(named.Obj().Pkg()); valType != nil {
-			return types.Implements(valType, iface)
+	return iface.IsMethodSet() && implementedByReflectValue(iface) && receivesReflectValue(pass)
+}
+
+// receivesReflectValue reports whether the package uses a function of another one that returns a
+// reflect.Value as an interface.
+func receivesReflectValue(pass *analysis.Pass) bool {
+	for _, obj := range pass.TypesInfo.Uses {
+		if fn, ok := obj.(*types.Func); ok && fn.Pkg() != nil && fn.Pkg() != pass.Pkg &&
+			pass.ImportObjectFact(fn.Origin(), new(ReturnsReflectValueFact)) {
+			return true
 		}
 	}
 	return false
 }
 
-// findReflectValueType recursively walks transitive imports of pkg to locate reflect.Value.
-func findReflectValueType(pkg *types.Package) types.Type {
-	if pkg == nil {
-		return nil
-	}
-	visited := map[*types.Package]bool{}
-	var walk func(p *types.Package) types.Type
-	walk = func(p *types.Package) types.Type {
-		if p == nil || visited[p] {
-			return nil
+// implementedByReflectValue reports whether reflect.Value has every method of iface. It asks this
+// program's own reflect package rather than the checked package's imports, because under go vet the
+// type reflect.Value is loaded only if some export data mentions it.
+func implementedByReflectValue(iface *types.Interface) bool {
+	val := reflect.TypeFor[reflect.Value]()
+	for m := range iface.Methods() {
+		have, ok := val.MethodByName(m.Name())
+		if !ok {
+			return false
 		}
-		visited[p] = true
-		if p.Path() == "reflect" {
-			if obj := p.Scope().Lookup("Value"); obj != nil && obj.Type() != nil {
-				return obj.Type()
+		sig := m.Signature()
+		if sig.Variadic() != have.Type.IsVariadic() || sig.Params().Len() != have.Type.NumIn()-1 || sig.Results().Len() != have.Type.NumOut() {
+			return false
+		}
+		for i := range sig.Params().Len() {
+			if !sameType(sig.Params().At(i).Type(), have.Type.In(i+1)) {
+				return false
 			}
 		}
-		for _, imp := range p.Imports() {
-			if t := walk(imp); t != nil {
-				return t
+		for i := range sig.Results().Len() {
+			if !sameType(sig.Results().At(i).Type(), have.Type.Out(i)) {
+				return false
 			}
 		}
-		return nil
 	}
-	return walk(pkg)
+	return true
+}
+
+// sameType compares the types by name; the signatures of reflect.Value's methods use only standard
+// library and predeclared types.
+func sameType(t types.Type, r reflect.Type) bool {
+	if iface, ok := types.Unalias(t).(*types.Interface); ok && iface.Empty() {
+		return r.Kind() == reflect.Interface && r.NumMethod() == 0
+	}
+	return types.TypeString(t, nil) == r.String()
 }
 
 func isReflectValueInterfaceMethod(name string) bool {

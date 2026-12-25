@@ -9,3 +9,7 @@ type Setter interface {
 func NewSetter(p *int) Setter {
 	return reflect.ValueOf(p).Elem()
 }
+
+func NewAny(p *int) any {
+	return reflect.ValueOf(p).Elem()
+}
