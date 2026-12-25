@@ -624,6 +624,7 @@ type guardState struct {
 	initOnly map[*ssa.Function]bool
 	visiting map[*ssa.Function]bool
 	uses     *mutexUses // built on first use (lockalias.go)
+	forget   bool       // a builtin forgets every package mutex (exitLeaksForgetting)
 }
 
 // checkGuarded runs SAFE009 over the package's functions.
@@ -1740,7 +1741,7 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 		// A builtin runs no function, but some reports of an access after an unlock that was not seen
 		// come from forgetting the locks here: only a mutex with no such unlock is kept.
 		var kept lockset
-		if _, ok := cc.Value.(*ssa.Builtin); ok {
+		if _, ok := cc.Value.(*ssa.Builtin); ok && !gs.forget {
 			kept = st.keptAcrossBuiltin(gs, s)
 		}
 		// An interface method, or a called value nothing is known about: anything it receives
@@ -2509,11 +2510,35 @@ func mayReferenceMemory(t types.Type) bool {
 	return check(t)
 }
 
-// checkExitLockBalance compares post-defer locksets across all reachable ssa.Return instructions
-// in fn and reports asymmetric early-return lock leaks (where one return path still holds a mutex
+// checkExitLockBalance reports the returns of fn that exitLeaks finds to hold a mutex.
+func (st *state) checkExitLockBalance(gs *guardState, fn *ssa.Function, before map[ssa.Instruction]lockset) {
+	seen := map[exitLeak]bool{}
+	for _, l := range st.exitLeaks(gs, fn, before) {
+		seen[l] = true
+		st.report(posOf(l.ret, l.ret), GuardViolation, fmt.Sprintf(
+			"early return still holds %s while other return paths release it (unlock before returning or use defer)",
+			guardPathLabel(l.mu)))
+	}
+	for _, l := range st.exitLeaksForgetting(gs, fn, before) {
+		if !seen[l] {
+			st.report(posOf(l.ret, l.ret), GuardViolation, fmt.Sprintf(
+				"early return still holds %s and nothing unlocks it later (unlock before returning or use defer)",
+				guardPathLabel(l.mu)))
+		}
+	}
+}
+
+// exitLeak is a return and a mutex still held after it.
+type exitLeak struct {
+	ret *ssa.Return
+	mu  guardPath
+}
+
+// exitLeaks compares post-defer locksets across all reachable ssa.Return instructions
+// in fn and returns asymmetric early-return lock leaks (where one return path still holds a mutex
 // acquired in fn while another return path releases it). Functions that return holding a mutex on
 // every path (intentional lock-acquiring helpers) are accepted.
-func (st *state) checkExitLockBalance(gs *guardState, fn *ssa.Function, before map[ssa.Instruction]lockset) {
+func (st *state) exitLeaks(gs *guardState, fn *ssa.Function, before map[ssa.Instruction]lockset) []exitLeak {
 	entry := st.entryLocks(gs, fn)
 	var defers []*ssa.Defer
 	var rets []*ssa.Return
@@ -2542,7 +2567,7 @@ func (st *state) checkExitLockBalance(gs *guardState, fn *ssa.Function, before m
 		}
 	})
 	if len(rets) < 2 {
-		return
+		return nil
 	}
 	post := make([]lockset, len(rets))
 	anyHeld := map[guardPath]bool{}
@@ -2569,8 +2594,9 @@ func (st *state) checkExitLockBalance(gs *guardState, fn *ssa.Function, before m
 		allHeld = meet(allHeld, at)
 	}
 	if len(anyHeld) == 0 {
-		return
+		return nil
 	}
+	var leaks []exitLeak
 	for i, ret := range rets {
 		var leaked []guardPath
 		for p := range post[i] {
@@ -2592,11 +2618,10 @@ func (st *state) checkExitLockBalance(gs *guardState, fn *ssa.Function, before m
 			return cmp.Or(strings.Compare(guardPathLabel(a), guardPathLabel(b)), strings.Compare(a.steps, b.steps))
 		})
 		for _, p := range leaked {
-			st.report(posOf(ret, ret), GuardViolation, fmt.Sprintf(
-				"early return still holds %s while other return paths release it (unlock before returning or use defer)",
-				guardPathLabel(p)))
+			leaks = append(leaks, exitLeak{ret, p})
 		}
 	}
+	return leaks
 }
 
 func guardPathLabel(p guardPath) string {

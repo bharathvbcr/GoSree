@@ -546,6 +546,53 @@ func deferredOrNot(c, d bool) {
 	wantGuardLines(t, src, advDiagLines(t, src, "SAFE009"))
 }
 
+// TestNeverUnlockedAcrossBuiltin: a function that locks and never unlocks was reported only because a
+// builtin before one of its returns forgot the lock. It still is.
+func TestNeverUnlockedAcrossBuiltin(t *testing.T) {
+	src := aliasHead + `
+func neverUnlocked(c bool) int {
+	mu.Lock()
+	if c {
+		return 0 // REPORT
+	}
+	return len(nums)
+}
+
+func neverUnlockedInOneBranch(c, d bool, s []int) int {
+	if c {
+		mu.Lock()
+		if d {
+			return 0 // REPORT
+		}
+		println()
+	}
+	return 1
+}
+
+func balanced(c bool, s []int) int {
+	mu.Lock()
+	defer mu.Unlock()
+	if c {
+		return 0
+	}
+	return len(s)
+}
+
+func balancedByHand(c bool, s []int) int {
+	mu.Lock()
+	n := len(nums)
+	if c {
+		mu.Unlock()
+		return 0
+	}
+	n += len(s)
+	mu.Unlock()
+	return n
+}
+`
+	wantGuardLines(t, src, advDiagLines(t, src, "SAFE009"))
+}
+
 // TestLockForgottenAtBuiltinOtherPackage: the mutex was given to another package, whose type or
 // function unlocks it.
 func TestLockForgottenAtBuiltinOtherPackage(t *testing.T) {

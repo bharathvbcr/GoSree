@@ -54,6 +54,27 @@ func (st *state) keptAcrossBuiltin(gs *guardState, s lockset) lockset {
 	return kept
 }
 
+// exitLeaksForgetting is exitLeaks with every package mutex forgotten at a builtin. A function that
+// never unlocks what it locked holds it at every return, which exitLeaks takes for a helper that locks
+// for its caller, unless a builtin on the way to one return makes them differ. That is an accident, but
+// what it finds is so: a mutex that is kept is unlocked by no other function.
+func (st *state) exitLeaksForgetting(gs *guardState, fn *ssa.Function, before map[ssa.Instruction]lockset) []exitLeak {
+	kept := false
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+		if c, ok := ins.(*ssa.Call); ok && !kept {
+			if _, ok := c.Call.Value.(*ssa.Builtin); ok {
+				kept = len(st.keptAcrossBuiltin(gs, before[ins])) > 0
+			}
+		}
+	})
+	if !kept {
+		return nil
+	}
+	gs.forget = true
+	defer func() { gs.forget = false }()
+	return st.exitLeaks(gs, fn, st.flow(gs, fn, st.entryLocks(gs, fn)))
+}
+
 // soleNamed reports whether the mutex steps into g is one the comment at the top of this file keeps.
 // One behind a pointer the variable holds is not: the pointer may have been copied. (No such path is
 // held today: stableLoad does not trust a load of a package variable.)
@@ -165,7 +186,7 @@ func mutexMethod(cc *ssa.CallCommon, v ssa.Value) lockOpKind {
 // unlocksOwn marks as loose each mutex that fn unlocks without having locked it itself on every path
 // there, or tests an old TryLock result of (staleTry). A deferred Unlock counts from where it is registered: it must be the last Unlock from there
 // on, and registered on every path to a return at which the mutex is still held, since that is what
-// checkExitLockBalance can tell of it.
+// exitLeaks can tell of it.
 func (st *state) unlocksOwn(u *mutexUses, fn *ssa.Function) {
 	before := st.flowBy(fn, lockset{}, func(s lockset, ins ssa.Instruction) {
 		if _, ok := ins.(*ssa.Call); !ok {
