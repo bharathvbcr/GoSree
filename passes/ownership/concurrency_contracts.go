@@ -29,7 +29,7 @@ const (
 type joinPolicy int
 
 const (
-	joinNone joinPolicy = iota
+	_ joinPolicy = iota // zero value means no fork-join policy
 	// joinReceiverWait: calling waitMethod on the same receiver joins every callback or
 	// field-sink goroutine started on it (errgroup.Group.Go/TryGo, os/exec.Cmd.Start).
 	joinReceiverWait
@@ -307,21 +307,6 @@ var fieldSinkByType = func() map[string]fieldSinkContract {
 	m := make(map[string]fieldSinkContract, len(fieldSinkContracts))
 	for _, c := range fieldSinkContracts {
 		m[c.qualifiedType()] = c
-	}
-	return m
-}()
-
-// invalidatorContracts maps an invalidating method FullName (e.g. "(*time.Timer).Reset") to the
-// call spawner FullNames it invalidates.
-var invalidatorContracts = func() map[string]map[string]bool {
-	m := map[string]map[string]bool{}
-	for name, c := range callSpawnContracts {
-		for _, inv := range c.invalidators {
-			if m[inv] == nil {
-				m[inv] = map[string]bool{}
-			}
-			m[inv][name] = true
-		}
 	}
 	return m
 }()
