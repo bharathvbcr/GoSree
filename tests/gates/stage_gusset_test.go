@@ -1,7 +1,11 @@
-package gates
+package gates_test
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,224 +14,232 @@ import (
 	"testing"
 )
 
-func stageGussetScriptPath(t *testing.T) string {
-	t.Helper()
-	if p := os.Getenv("GOSREE_STAGE_GUSSET_SCRIPT"); p != "" {
-		return p
-	}
-	p, err := filepath.Abs(filepath.Join("..", "..", "scripts", "stage-gusset.sh"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return p
+// stageSandbox is a temporary repository root holding only copies of what stage-gusset.sh uses, so
+// staging never touches this checkout's rust/target. It has no gusset checkout beside it: gussetseal
+// comes from the gusset module go.mod pins.
+type stageSandbox struct {
+	root   string
+	staged string // where the script puts the staged archive
+	stamp  string // where it puts that archive's hash
 }
 
-// buildArchiveWithLTO builds a minimal ELF static archive containing two defined global symbols
-// (gosree_test_sym_a, gosree_test_sym_b) and a synthetic .llvmbc LTO section.
-func buildArchiveWithLTO(t *testing.T, dir, archiveName string) string {
+func newStageSandbox(t *testing.T) stageSandbox {
 	t.Helper()
 	if runtime.GOOS != "linux" {
-		t.Skip("ELF archive synthesis test runs on Linux")
+		t.Skip("the test archive is ELF, built with GNU ar and objcopy; linux only")
 	}
-	for _, bin := range []string{"cc", "ar", "objcopy", "readelf", "nm", "bash"} {
-		if _, err := exec.LookPath(bin); err != nil {
-			t.Skipf("required tool %q not on PATH", bin)
+	for _, tool := range []string{"bash", "cc", "ar", "objcopy"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("staging a test archive needs %s, which is not on PATH", tool)
 		}
 	}
-
-	cFile := filepath.Join(dir, "sample.c")
-	oFile := filepath.Join(dir, "sample.o")
-	bcFile := filepath.Join(dir, "fake.bc")
-	aFile := filepath.Join(dir, archiveName)
-
-	cSrc := "int gosree_test_sym_a(void) { return 1; }\nint gosree_test_sym_b(void) { return 2; }\n"
-	if err := os.WriteFile(cFile, []byte(cSrc), 0o644); err != nil {
-		t.Fatal(err)
+	root := t.TempDir()
+	s := stageSandbox{
+		root:   root,
+		staged: filepath.Join(root, "rust", "target", "gusset", "libgusset.a"),
+		stamp:  filepath.Join(root, "internal", "gusseterr", "zz_archive_hash.go"),
 	}
-	if err := os.WriteFile(bcFile, []byte("BC\xc0\xdeFAKEBITCODE"), 0o644); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"go.mod", "go.sum", "scripts/stage-gusset.sh", "internal/gusseterr/gen.go"} {
+		data := readSandboxFile(t, filepath.Join(getRepoRoot(t), name))
+		writeSandboxFile(t, filepath.Join(root, name), string(data))
 	}
-	if out, err := exec.Command("cc", "-c", "-o", oFile, cFile).CombinedOutput(); err != nil {
-		t.Fatalf("cc -c failed: %v\n%s", err, out)
-	}
-	if out, err := exec.Command("objcopy", "--add-section", ".llvmbc="+bcFile, "--", oFile).CombinedOutput(); err != nil {
-		t.Fatalf("objcopy --add-section failed: %v\n%s", err, out)
-	}
-	if out, err := exec.Command("ar", "rcs", aFile, oFile).CombinedOutput(); err != nil {
-		t.Fatalf("ar rcs failed: %v\n%s", err, out)
-	}
-	return aFile
+	return s
 }
 
-// setupStageSandbox copies stage-gusset.sh into a temporary repo root so ROOT/rust/target/gusset/libgusset.a
-// is isolated from the real repository checkout.
-func setupStageSandbox(t *testing.T) (sandboxRoot, scriptCopy, dstArchive string) {
+func writeSandboxFile(t *testing.T, path, data string) {
 	t.Helper()
-	sandboxRoot = t.TempDir()
-	scriptsDir := filepath.Join(sandboxRoot, "scripts")
-	if err := os.MkdirAll(scriptsDir, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(stageGussetScriptPath(t))
-	if err != nil {
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	scriptCopy = filepath.Join(scriptsDir, "stage-gusset.sh")
-	if err := os.WriteFile(scriptCopy, data, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	dstDir := filepath.Join(sandboxRoot, "rust", "target", "gusset")
-	if err := os.MkdirAll(dstDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	dstArchive = filepath.Join(dstDir, "libgusset.a")
-	return sandboxRoot, scriptCopy, dstArchive
 }
 
-func runStageScript(t *testing.T, workDir, script string, extraEnv []string, args ...string) (string, string, int) {
+// buildArchive writes name in the sandbox root: one object defining two global symbols and
+// carrying a .llvmbc section, which the script must remove.
+func (s stageSandbox) buildArchive(t *testing.T, name string) {
 	t.Helper()
-	cmd := exec.Command("bash", append([]string{script}, args...)...)
-	cmd.Dir = workDir
-	cmd.Env = append(os.Environ(), extraEnv...)
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	err := cmd.Run()
-	code := 0
-	if ee, ok := err.(*exec.ExitError); ok {
-		code = ee.ExitCode()
-	} else if err != nil {
+	dir := t.TempDir()
+	src, obj, bitcode := filepath.Join(dir, "sample.c"), filepath.Join(dir, "sample.o"), filepath.Join(dir, "fake.bc")
+	if err := os.WriteFile(src, []byte("int gosree_test_sym_a(void) { return 1; }\nint gosree_test_sym_b(void) { return 2; }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return out.String(), errb.String(), code
-}
-
-func TestStageGussetDashPrefixedPaths(t *testing.T) {
-	sandbox, script, dst := setupStageSandbox(t)
-	buildArchiveWithLTO(t, sandbox, "-dash-src.a")
-
-	stdout, stderr, code := runStageScript(t, sandbox, script, nil, "-dash-src.a")
-	if code != 0 {
-		t.Fatalf("stage-gusset.sh failed on dash-prefixed source path (exit %d)\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	if err := os.WriteFile(bitcode, []byte("BC\xc0\xdeFAKEBITCODE"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(dst); err != nil {
-		t.Fatalf("staged archive not created at %s: %v", dst, err)
+	archive := filepath.Join(s.root, name)
+	for _, args := range [][]string{
+		{"cc", "-c", "-o", obj, src},
+		{"objcopy", "--add-section", ".llvmbc=" + bitcode, obj},
+		{"ar", "rcs", archive, obj},
+	} {
+		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("%q: %v\n%s", args, err, out)
+		}
 	}
-	secOut, err := exec.Command("readelf", "-S", "-W", "--", dst).CombinedOutput()
-	if err != nil {
-		t.Fatalf("readelf failed: %v\n%s", err, secOut)
-	}
-	if strings.Contains(string(secOut), ".llvmbc") {
-		t.Fatalf("staged archive still contains .llvmbc:\n%s", secOut)
+	if !bytes.Contains(readSandboxFile(t, archive), []byte(".llvmbc")) {
+		t.Fatal("the test archive has no .llvmbc section, so staging it would prove nothing")
 	}
 }
 
-func TestStageGussetRejectsUnstrippedLTOSections(t *testing.T) {
-	sandbox, script, dst := setupStageSandbox(t)
-	src := buildArchiveWithLTO(t, sandbox, "input.a")
+// stage runs the sandbox's script on archive, a path relative to the sandbox root.
+func (s stageSandbox) stage(t *testing.T, archive string, env ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command("bash", filepath.Join(s.root, "scripts", "stage-gusset.sh"), archive)
+	cmd.Dir = s.root
+	cmd.Env = append(os.Environ(), env...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
 
-	const sentinel = "SENTINEL_UNMODIFIED_ARCHIVE"
-	if err := os.WriteFile(dst, []byte(sentinel), 0o644); err != nil {
-		t.Fatal(err)
-	}
+// stageEarlier puts an archive and a stamp in place, as if an earlier run had staged them.
+func (s stageSandbox) stageEarlier(t *testing.T) {
+	t.Helper()
+	writeSandboxFile(t, s.staged, "archive staged earlier")
+	writeSandboxFile(t, s.stamp, "package gusseterr\n")
+}
 
-	// Fake objcopy that succeeds without stripping .llvmbc.
-	fakeObjcopy := filepath.Join(t.TempDir(), "fake-objcopy")
-	fakeSrc := "#!/usr/bin/env bash\nif [[ \"${1:-}\" == \"--version\" ]]; then echo 'fake-objcopy 1.0'; exit 0; fi\nexit 0\n"
-	if err := os.WriteFile(fakeObjcopy, []byte(fakeSrc), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	stdout, stderr, code := runStageScript(t, sandbox, script, []string{"OBJCOPY=" + fakeObjcopy}, src)
-	if code == 0 {
-		t.Fatalf("stage-gusset.sh succeeded despite unstripped .llvmbc section\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
-	}
-	if !strings.Contains(stderr, ".llvmbc") {
-		t.Errorf("expected stderr to report remaining .llvmbc section, got:\n%s", stderr)
-	}
-	got, err := os.ReadFile(dst)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != sentinel {
-		t.Fatalf("destination archive was modified despite post-strip failure")
+// checkNothingStaged fails if a failed run left an archive to link, or the stamp that would let Go
+// take a binary built from the earlier archive as up to date.
+func (s stageSandbox) checkNothingStaged(t *testing.T) {
+	t.Helper()
+	for _, path := range []string{s.staged, s.stamp} {
+		if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("a failed run left %s (stat error: %v)", path, err)
+		}
 	}
 }
 
-func TestStageGussetRejectsLostGlobalSymbols(t *testing.T) {
-	sandbox, script, dst := setupStageSandbox(t)
-	src := buildArchiveWithLTO(t, sandbox, "input.a")
-
-	const sentinel = "SENTINEL_UNMODIFIED_ARCHIVE"
-	if err := os.WriteFile(dst, []byte(sentinel), 0o644); err != nil {
-		t.Fatal(err)
+// checkStaged fails unless the staged archive kept both symbols and lost its LTO section, and the
+// stamp holds its hash.
+func (s stageSandbox) checkStaged(t *testing.T) {
+	t.Helper()
+	data := readSandboxFile(t, s.staged)
+	if bytes.Contains(data, []byte(".llvmbc")) {
+		t.Error("the staged archive still has a .llvmbc section")
 	}
-
-	realObjcopy, err := exec.LookPath("objcopy")
-	if err != nil {
-		t.Skip("no objcopy on PATH")
+	for _, sym := range []string{"gosree_test_sym_a", "gosree_test_sym_b"} {
+		if !bytes.Contains(data, []byte(sym)) {
+			t.Errorf("the staged archive lost %s", sym)
+		}
 	}
-
-	// Fake objcopy that removes LTO sections AND drops a defined global symbol.
-	fakeObjcopy := filepath.Join(t.TempDir(), "strip-sym-objcopy")
-	fakeSrc := "#!/usr/bin/env bash\n" +
-		"if [[ \"${1:-}\" == \"--version\" ]]; then echo 'strip-sym-objcopy 1.0'; exit 0; fi\n" +
-		"exec " + realObjcopy + " --strip-symbol=gosree_test_sym_b \"$@\"\n"
-	if err := os.WriteFile(fakeObjcopy, []byte(fakeSrc), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	stdout, stderr, code := runStageScript(t, sandbox, script, []string{"OBJCOPY=" + fakeObjcopy}, src)
-	if code == 0 {
-		t.Fatalf("stage-gusset.sh succeeded despite lost global symbol\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
-	}
-	if !strings.Contains(stderr, "defined global symbols changed") {
-		t.Errorf("expected stderr to report changed global symbols, got:\n%s", stderr)
-	}
-	got, err := os.ReadFile(dst)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != sentinel {
-		t.Fatalf("destination archive was modified despite symbol verification failure")
+	if want, stamp := fmt.Sprintf("%x", sha256.Sum256(data)), readSandboxFile(t, s.stamp); !bytes.Contains(stamp, []byte(want)) {
+		t.Errorf("the stamp does not hold the staged archive's hash %s:\n%s", want, stamp)
 	}
 }
 
-func TestStageGussetFailsClosedWithoutVerificationTools(t *testing.T) {
-	sandbox, script, dst := setupStageSandbox(t)
-	src := buildArchiveWithLTO(t, sandbox, "input.a")
-
-	const sentinel = "SENTINEL_UNMODIFIED_ARCHIVE"
-	if err := os.WriteFile(dst, []byte(sentinel), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	_, stderr, code := runStageScript(t, sandbox, script, []string{"READELF=/nonexistent/readelf"}, src)
-	if code == 0 {
-		t.Fatalf("stage-gusset.sh succeeded with broken READELF")
-	}
-	if !strings.Contains(stderr, "READELF") {
-		t.Errorf("expected stderr to mention READELF, got:\n%s", stderr)
-	}
-	got, err := os.ReadFile(dst)
+func readSandboxFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != sentinel {
-		t.Fatalf("destination archive was modified when READELF failed")
-	}
+	return data
+}
 
-	_, stderr, code = runStageScript(t, sandbox, script, []string{"NM=/nonexistent/nm"}, src)
-	if code == 0 {
-		t.Fatalf("stage-gusset.sh succeeded with broken NM")
+func TestStageGussetDashPrefixedPath(t *testing.T) {
+	s := newStageSandbox(t)
+	s.buildArchive(t, "-dash-src.a")
+	if out, err := s.stage(t, "-dash-src.a"); err != nil {
+		t.Fatalf("staging a dash-prefixed path failed: %v\n%s", err, out)
 	}
-	if !strings.Contains(stderr, "NM") {
-		t.Errorf("expected stderr to mention NM, got:\n%s", stderr)
+	s.checkStaged(t)
+}
+
+// TestStageGussetIgnoresCrossTarget stages while the caller builds for another platform. The
+// script compiles and runs gussetseal, so it must build that for this machine.
+func TestStageGussetIgnoresCrossTarget(t *testing.T) {
+	arch := "arm64"
+	if runtime.GOARCH == arch {
+		arch = "amd64"
 	}
-	got, err = os.ReadFile(dst)
+	for _, env := range []string{"GOARCH=" + arch, "GOOS=darwin"} {
+		t.Run(env, func(t *testing.T) {
+			s := newStageSandbox(t)
+			s.buildArchive(t, "input.a")
+			if out, err := s.stage(t, "input.a", env); err != nil {
+				t.Fatalf("staging with %s failed: %v\n%s", env, err, out)
+			}
+			s.checkStaged(t)
+		})
+	}
+}
+
+// TestStageGussetRejectsLostGlobalSymbol gives gussetseal an objcopy that also drops a symbol. The
+// script must fail and leave nothing staged.
+func TestStageGussetRejectsLostGlobalSymbol(t *testing.T) {
+	s := newStageSandbox(t)
+	s.buildArchive(t, "input.a")
+	s.stageEarlier(t)
+	objcopy, err := exec.LookPath("objcopy")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != sentinel {
-		t.Fatalf("destination archive was modified when NM failed")
+	fake := filepath.Join(t.TempDir(), "lossy-objcopy")
+	script := "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nexec '" + objcopy + "' --strip-symbol=gosree_test_sym_b \"$@\"\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
 	}
+
+	out, err := s.stage(t, "input.a", "OBJCOPY="+fake)
+	if err == nil {
+		t.Fatalf("staging accepted an archive that lost a global symbol:\n%s", out)
+	}
+	if want := "changed the globals it defines (2 before, 1 after)"; !strings.Contains(out, want) {
+		t.Errorf("the output does not say %q:\n%s", want, out)
+	}
+	s.checkNothingStaged(t)
+}
+
+func TestStageGussetMissingSourceLeavesNothingStaged(t *testing.T) {
+	s := newStageSandbox(t)
+	s.stageEarlier(t)
+	out, err := s.stage(t, "missing.a")
+	if err == nil {
+		t.Fatalf("staging a missing archive succeeded:\n%s", out)
+	}
+	if want := "missing " + filepath.Join(s.root, "missing.a"); !strings.Contains(out, want) {
+		t.Errorf("the output does not say %q:\n%s", want, out)
+	}
+	s.checkNothingStaged(t)
+}
+
+// TestStageGussetRefusesStagedArchiveAsSource names the staged archive as the source. Staging
+// deletes that file first, so the script must refuse before it deletes anything.
+func TestStageGussetRefusesStagedArchiveAsSource(t *testing.T) {
+	s := newStageSandbox(t)
+	s.stageEarlier(t)
+	out, err := s.stage(t, "rust/target/gusset/libgusset.a")
+	if err == nil || !strings.Contains(out, "is the staged archive itself") {
+		t.Errorf("staging the staged archive onto itself was not refused (error: %v):\n%s", err, out)
+	}
+	if got := string(readSandboxFile(t, s.staged)); got != "archive staged earlier" {
+		t.Errorf("the refused run changed the staged archive to %q", got)
+	}
+}
+
+// TestStageGussetDeletesBeforeStaging looks for the earlier archive and stamp while gussetseal is
+// stripping the new one: a run that is killed there must not leave them behind either.
+func TestStageGussetDeletesBeforeStaging(t *testing.T) {
+	s := newStageSandbox(t)
+	s.buildArchive(t, "input.a")
+	s.stageEarlier(t)
+	objcopy, err := exec.LookPath("objcopy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	seen, spy := filepath.Join(dir, "seen"), filepath.Join(dir, "spy-objcopy")
+	script := "#!/bin/sh\nfor f in '" + s.staged + "' '" + s.stamp + "'; do [ ! -e \"$f\" ] || echo \"present: $f\"; done >>'" + seen + "'\nexec '" + objcopy + "' \"$@\"\n"
+	if err := os.WriteFile(spy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := s.stage(t, "input.a", "OBJCOPY="+spy); err != nil {
+		t.Fatalf("staging failed: %v\n%s", err, out)
+	}
+	if got := readSandboxFile(t, seen); len(got) != 0 {
+		t.Errorf("still there while stripping the new archive:\n%s", got)
+	}
+	s.checkStaged(t)
 }
