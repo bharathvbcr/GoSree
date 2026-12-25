@@ -26,8 +26,6 @@ const (
 	// maxSCCRounds caps fixpoint iterations within a cyclic SCC; if exceeded, members widen to
 	// pessimistic summaries.
 	maxSCCRounds = 16
-	// flagExtV2 in FuncFact's flags byte indicates the v2 extended payload follows Acquires (and hasV2 / ChanReleases / FutureInit / FutureWait).
-	flagExtV2 byte = 1 << 7
 )
 
 // CapEdgeKind classifies a directional capability flow edge between two summary endpoints.
@@ -628,7 +626,7 @@ func extractCapEdgesAndFreshProv(fn *ssa.Function, g *graph, s *summary, st *sta
 			hasGlobal := false
 			hasOther := false
 			for c := range g.region(n) {
-				for _, e := range c.events {
+				for _, e := range c.Data {
 					if e.kind == evReturn || e.kind == evWrite || e.kind == evRead || e.kind == evReflectStruct || e.kind == evRelease {
 						continue
 					}

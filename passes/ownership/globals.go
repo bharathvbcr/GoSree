@@ -222,7 +222,7 @@ func (st *state) findEscapedGlobals() map[*ssa.Global]bool {
 			continue
 		}
 		g := st.graphOf(fn)
-		for v, n := range g.nodes {
+		for v, n := range g.alias.Nodes() {
 			glob, ok := v.(*ssa.Global)
 			if !ok || n == nil || glob.Pkg != st.ssa.Pkg || st.mutatedGlobals[glob] || escaped[glob] {
 				continue
@@ -230,7 +230,7 @@ func (st *state) findEscapedGlobals() map[*ssa.Global]bool {
 			region := g.region(n)
 		scan:
 			for c := range region {
-				for _, e := range c.events {
+				for _, e := range c.Data {
 					// An event tied to a variable is the variable's own seed (it is "stored in"
 					// itself), not something done with its memory.
 					if e.global == nil && (e.kind == evEscape || e.kind == evReturn) && !g.formatsOnly(e, region) {
@@ -281,8 +281,8 @@ func (g *graph) formatsOnly(e event, region map[*node]bool) bool {
 		return false
 	}
 	relevant := func(v ssa.Value) bool {
-		n, ok := g.nodes[v]
-		return ok && n != nil && region[n.find()]
+		n := g.alias.Lookup(v)
+		return n != nil && region[n]
 	}
 	for _, a := range call.Common().Args {
 		for _, op := range formatOperands(a, e.instr) {

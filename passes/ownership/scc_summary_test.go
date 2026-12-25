@@ -75,8 +75,8 @@ func TestFuncFactV2GobRoundTripAndDeterminism(t *testing.T) {
 }
 
 func TestFuncFactV2DecodeRejectsCorruptPayloads(t *testing.T) {
-	// Prefix with flagExtV2 set, 5 empty bool slices, 0 links, 0 acquires.
-	v2Head := []byte{flagExtV2, 0, 0, 0, 0, 0, 0, 0}
+	// Prefix with 0 flags, 5 empty bool slices, 0 links, 0 acquires; trailing bytes trigger ExtV2 decoding.
+	v2Head := []byte{0, 0, 0, 0, 0, 0, 0, 0}
 	cat := func(parts ...[]byte) []byte {
 		var out []byte
 		for _, p := range parts {
@@ -88,7 +88,7 @@ func TestFuncFactV2DecodeRejectsCorruptPayloads(t *testing.T) {
 	svar := func(v int64) []byte { return binary.AppendVarint(nil, v) }
 
 	cases := map[string][]byte{
-		"truncated after v2 flag":     v2Head,
+		"truncated after v2 inferred": cat(v2Head, uvar(0)),
 		"huge freshProv count":        cat(v2Head, uvar(0), uvar(1<<20)),
 		"truncated freshProv kind":    cat(v2Head, uvar(0), uvar(1), []byte{1, 0}),
 		"huge capEdges count":         cat(v2Head, uvar(0), uvar(0), uvar(1<<20)),

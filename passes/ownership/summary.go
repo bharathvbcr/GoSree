@@ -52,6 +52,11 @@ type FuncFact struct {
 	ReleasesGlobal bool
 	// Crosses[i]: parameter i (of any type) reaches a goroutine boundary (evTransfer) in the callee.
 	Crosses []bool
+	// Moves[i]: the function starts a goroutine with parameter i itself, by argument or capture, and
+	// may return before that goroutine is done with it (movesParams). Narrower than Crosses, which
+	// also holds for memory that merely shares a region with the parameter, and for a helper that
+	// waits: only Moves makes the argument the goroutine's at the call.
+	Moves []bool
 	// Links are the parameters and results whose memory the function joins, as root.Add(child) or
 	// root.First() do (see Link).
 	Links []Link
@@ -151,8 +156,8 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if f.FutureWait != "" {
 		flags |= 1 << 6
 	}
-	if f.hasExtV2() {
-		flags |= flagExtV2
+	if len(f.Moves) > 0 {
+		flags |= 1 << 7
 	}
 	buf := make([]byte, 0, 20+len(f.Links)*8+len(f.Acquires)*12)
 	buf = append(buf, flags)
@@ -193,6 +198,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if flags&(1<<6) != 0 {
 		buf = binary.AppendUvarint(buf, uint64(len(f.FutureWait)))
 		buf = append(buf, f.FutureWait...)
+	}
+	if flags&(1<<7) != 0 {
+		buf = appendBoolBits(buf, f.Moves)
 	}
 	if f.hasExtV2() {
 		buf = appendExtV2(buf, f)
@@ -336,7 +344,14 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.FutureWait = ""
 	}
-	if (flags & flagExtV2) != 0 {
+	if flags&(1<<7) != 0 {
+		if f.Moves, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+	} else {
+		f.Moves = nil
+	}
+	if len(rest) > 0 {
 		if err := decodeExtV2(f, rest); err != nil {
 			return err
 		}
@@ -542,6 +557,7 @@ type summary struct {
 	spawnParam    []bool
 	syncCallParam []bool
 	crossesParam  []bool
+	movesParam    []bool
 	leakFree      []bool
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
@@ -629,6 +645,7 @@ func (s *summary) chanMayClose(i int) bool {
 }
 
 func (s *summary) crosses(i int) bool { return i < len(s.crossesParam) && s.crossesParam[i] }
+func (s *summary) moves(i int) bool   { return i < len(s.movesParam) && s.movesParam[i] }
 
 func (s *summary) freeLeaks(j int) bool {
 	if s.pessimistic || j >= len(s.leakFree) {
@@ -732,6 +749,7 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		spawnParam:    make([]bool, len(fn.Params)),
 		syncCallParam: make([]bool, len(fn.Params)),
 		crossesParam:  make([]bool, len(fn.Params)),
+		movesParam:    make([]bool, len(fn.Params)),
 		leakFree:      make([]bool, len(fn.FreeVars)),
 
 		writeParam:   make([]bool, len(fn.Params)),
@@ -852,6 +870,7 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		spawnParam:       f.Spawns,
 		syncCallParam:    f.SyncCall,
 		crossesParam:     f.Crosses,
+		movesParam:       f.Moves,
 		writeParam:       f.Writes,
 		readParam:        f.Reads,
 		reflectParam:     f.ReflectsStruct,
@@ -930,6 +949,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		spawnParam:     make([]bool, n),
 		syncCallParam:  make([]bool, n),
 		crossesParam:   make([]bool, n),
+		movesParam:     make([]bool, n),
 		writeParam:     make([]bool, n),
 		readParam:      make([]bool, n),
 		reflectParam:   make([]bool, n),
@@ -951,6 +971,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		s.spawnParam[i] = ms.spawns(i + shift)
 		s.syncCallParam[i] = ms.syncCalls(i + shift)
 		s.crossesParam[i] = ms.crosses(i + shift)
+		s.movesParam[i] = ms.moves(i + shift)
 		s.writeParam[i] = ms.writes(i + shift)
 		s.readParam[i] = ms.reads(i + shift)
 		s.reflectParam[i] = ms.reflectsStruct(i + shift)
@@ -1162,6 +1183,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 		return k == evWrite || k == evRead || k == evReflectStruct || k == evRelease
 	}
 	s.releasesGlobal = g.releasesGlobal
+	st.movesParams(fn, g, s.movesParam)
 	for i, p := range fn.Params {
 		s.releaseParam[i] = i < len(g.releaseParams) && g.releaseParams[i]
 		if n := g.val(p); n != nil {
@@ -1191,7 +1213,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			publishedAt := map[ssa.Instruction]bool{}
 			forwardedAt := map[ssa.Instruction]bool{}
 			for c := range g.region(n) {
-				for _, e := range c.events {
+				for _, e := range c.Data {
 					if e.accountedTo(i) && e.instr != nil {
 						switch e.kind {
 						case evTransfer:
@@ -1217,7 +1239,9 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			s.reflectParam[i] = fwdHas(g, n, isReflect)
 			s.releaseParam[i] = s.releaseParam[i] || fwdHas(g, n, isRelease)
 			hasTransfer := regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
-			s.crossesParam[i] = hasTransfer
+			s.crossesParam[i] = regionHas(g, n, func(e event) bool {
+				return e.kind == evTransfer && !e.accountedTo(i) && !isCapContractTransferWhat(e.desc)
+			})
 			if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
 				s.spawnParam[i] = hasTransfer
 				s.syncCallParam[i] = !s.spawnParam[i] && !s.leakParam[i] && isSyncCallParam(fn, p, st)
@@ -1307,7 +1331,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			hasTransfer := false
 			hasDisqualifier := false
 			for c := range g.region(n) {
-				for _, e := range c.events {
+				for _, e := range c.Data {
 					switch e.kind {
 					case evWrite, evRead, evReflectStruct, evRelease:
 					case evTransfer:
@@ -1473,7 +1497,7 @@ func mergeLinks(a, b []Link) []Link {
 func regionScan(g *graph, n *node, f func(event) bool) bool {
 	found := false
 	for c := range g.region(n) {
-		for _, e := range c.events {
+		for _, e := range c.Data {
 			if f(e) {
 				found = true
 			}
@@ -1484,7 +1508,7 @@ func regionScan(g *graph, n *node, f func(event) bool) bool {
 
 func regionHas(g *graph, n *node, bad func(event) bool) bool {
 	for c := range g.region(n) {
-		for _, e := range c.events {
+		for _, e := range c.Data {
 			if bad(e) {
 				return true
 			}
@@ -1496,7 +1520,7 @@ func regionHas(g *graph, n *node, bad func(event) bool) bool {
 // fwdHas reports whether an event bad lies on n's forward pointee chain (pointsTo).
 func fwdHas(g *graph, n *node, bad func(event) bool) bool {
 	for _, c := range g.pointsTo(n) {
-		for _, e := range c.events {
+		for _, e := range c.Data {
 			if bad(e) {
 				return true
 			}
@@ -1513,7 +1537,7 @@ func sameSummary(a, b *summary) bool {
 		slices.Equal(a.leakParam, b.leakParam) && slices.Equal(a.inferredIso, b.inferredIso) &&
 		slices.Equal(a.spawnParam, b.spawnParam) &&
 		slices.Equal(a.syncCallParam, b.syncCallParam) &&
-		slices.Equal(a.crossesParam, b.crossesParam) &&
+		slices.Equal(a.crossesParam, b.crossesParam) && slices.Equal(a.movesParam, b.movesParam) &&
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
 		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) &&
@@ -1763,6 +1787,7 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.spawnParam = orInto(prev.spawnParam, next.spawnParam)
 	out.syncCallParam = andInto(prev.syncCallParam, next.syncCallParam)
 	out.crossesParam = orInto(prev.crossesParam, next.crossesParam)
+	out.movesParam = orInto(prev.movesParam, next.movesParam)
 	out.leakFree = orInto(prev.leakFree, next.leakFree)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)
@@ -1892,7 +1917,7 @@ func computeChanReleases(fn *ssa.Function, g *graph, st *state) ([]bool, []bool)
 					if op == nil || *op == nil {
 						continue
 					}
-					if n := g.nodes[*op]; n != nil && otherRegion[n.find()] {
+					if n := g.alias.Lookup(*op); n != nil && otherRegion[n] {
 						accesses = append(accesses, ins)
 						if d, ok := ins.(*ssa.Defer); ok {
 							defers = append(defers, d)
