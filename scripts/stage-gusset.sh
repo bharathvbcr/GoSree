@@ -10,7 +10,7 @@
 # links it (matching gusset's internal/ltostrip staging pattern).
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="${1:-$ROOT/rust/target/release/libgusset.a}"
 DST_DIR="$ROOT/rust/target/gusset"
 DST="$DST_DIR/libgusset.a"
@@ -20,55 +20,23 @@ if [[ ! -f "$SRC" ]]; then
   exit 1
 fi
 
-find_objcopy() {
-  if [[ -n "${OBJCOPY:-}" ]]; then
-    "$OBJCOPY" --version >/dev/null 2>&1 || { echo "stage-gusset.sh: \$OBJCOPY=$OBJCOPY does not run" >&2; exit 1; }
-    printf '%s\n' "$OBJCOPY"
-    return 0
-  fi
-  if command -v llvm-objcopy >/dev/null 2>&1 && llvm-objcopy --version >/dev/null 2>&1; then
-    command -v llvm-objcopy
-    return 0
-  fi
-  local sysroot host rust_objcopy
-  sysroot="$(rustc --print sysroot 2>/dev/null || true)"
-  host="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')"
-  rust_objcopy="$sysroot/lib/rustlib/$host/bin/rust-objcopy"
-  if [[ -n "$sysroot" && -n "$host" && -x "$rust_objcopy" ]] && "$rust_objcopy" --version >/dev/null 2>&1; then
-    printf '%s\n' "$rust_objcopy"
-    return 0
-  fi
-  if [[ "$(uname -s)" != "Darwin" ]] && command -v objcopy >/dev/null 2>&1 && objcopy --version >/dev/null 2>&1; then
-    command -v objcopy
-    return 0
-  fi
-  echo "stage-gusset.sh: no objcopy found (install llvm-tools via 'rustup component add llvm-tools' or set OBJCOPY)" >&2
+SRC_ABS="$(cd -- "$(dirname -- "$SRC")" && pwd)/$(basename -- "$SRC")"
+
+find_gusset_dir() {
+  local cand
+  for cand in "${GUSSET_DIR:-}" "$ROOT/third_party/gusset" "$ROOT/../gusset"; do
+    if [[ -n "$cand" && -f "$cand/tools/gussetseal/main.go" ]]; then
+      (cd -- "$cand" && pwd)
+      return 0
+    fi
+  done
+  echo "stage-gusset.sh: cannot find gusset checkout with tools/gussetseal (checked GUSSET_DIR, third_party/gusset, ../gusset)" >&2
   exit 1
 }
 
-TOOL="$(find_objcopy)"
-mkdir -p "$DST_DIR"
-TMP="$(mktemp "$DST_DIR/.libgusset.a.XXXXXX")"
-trap 'rm -f "$TMP"' EXIT
-cp "$SRC" "$TMP"
-
-if [[ "$(uname -s)" == "Darwin" ]]; then
-  "$TOOL" \
-    --remove-section=__LLVM,__bitcode \
-    --remove-section=__LLVM,__cmdline \
-    --remove-section=__LLVM,__asm \
-    "$TMP"
-else
-  "$TOOL" \
-    --remove-section=.llvmbc \
-    --remove-section=.llvmcmd \
-    --remove-section=.gnu.lto_* \
-    --remove-section=.gnu.debuglto_* \
-    --remove-section=.llvm.lto* \
-    "$TMP"
-fi
-
-chmod 0644 "$TMP"
-mv -f "$TMP" "$DST"
-trap - EXIT
-echo "staged stripped archive: $DST (using $(basename "$TOOL"))"
+command -v go >/dev/null 2>&1 || { echo "stage-gusset.sh: go is not on PATH (needed to run gusset's tools/gussetseal)" >&2; exit 1; }
+GUSSET_ROOT="$(find_gusset_dir)"
+mkdir -p -- "$DST_DIR"
+# gussetseal runs on this machine whatever GOOS/GOARCH the caller is building for.
+(cd -- "$GUSSET_ROOT" && GOOS= GOARCH= GOWORK=off CGO_ENABLED=0 go run -buildvcs=false ./tools/gussetseal -strip-lto -o "$DST" -- "$SRC_ABS")
+echo "staged stripped archive: $DST (verified via gussetseal -strip-lto)"
