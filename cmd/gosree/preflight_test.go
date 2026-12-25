@@ -46,7 +46,7 @@ func TestParseCommandLine(t *testing.T) {
 		{name: "tests off", args: []string{"-test=false", "./..."}, want: []string{"-test=false", "./..."}, flagEnd: 1, warnWith: []string{"-test=false"}},
 		{name: "one pass off", args: []string{"-safeunsafe=false", "./..."}, want: []string{"-safeunsafe=false", "./..."}, flagEnd: 1, warnWith: []string{"-safeunsafe (SAFE001"}},
 		{name: "one pass named", args: []string{"-borrow", "./..."}, want: []string{"-borrow", "./..."}, flagEnd: 1, warnWith: []string{"-safeannot"}},
-		{name: "ownership pass off mentions SAFE010", args: []string{"-safeownership=false", "./..."}, want: []string{"-safeownership=false", "./..."}, flagEnd: 1, warnWith: []string{"SAFE010"}},
+		{name: "ownership pass off mentions SAFE011", args: []string{"-safeownership=false", "./..."}, want: []string{"-safeownership=false", "./..."}, flagEnd: 1, warnWith: []string{"SAFE011"}},
 		{name: "pass on", args: allOn, want: allOn, flagEnd: len(testAnalyzers)},
 		{name: "fix off", args: []string{"-fix=false", "./..."}, want: []string{"-fix=false", "./..."}, flagEnd: 1},
 		{name: "flags after the pattern are packages", args: []string{"./...", "-fix"}, want: []string{"./...", "-fix"}, flagEnd: 0},

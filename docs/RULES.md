@@ -24,6 +24,7 @@ This document provides a comprehensive reference for all diagnostic codes emitte
 | **[SAFE008](#safe008-self-racing-handler-writes)** | `passes/ownership` | HTTP handler writes shared receiver or captured memory |
 | **[SAFE009](#safe009-guarded-memory-access-violation)** | `passes/ownership` | Guarded memory accessed without holding required mutex |
 | **[SAFE010](#safe010-atomic-discipline-violation)** | `passes/ownership` | Plain read or write of memory that is also written through `sync/atomic` |
+| **[SAFE011](#safe011-broken-interface-promise)** | `passes/ownership` | A value gets into an interface type with a `//gosree:noescape` or `//gosree:readonly` method, and its own method is not seen to keep that promise |
 | **[BORROW001](#borrow001-second-class-borrow-storage-violation)** | `passes/borrow` | Second-class borrow stored in struct field or package global |
 | **[BORROW002](#borrow002-conflicting-borrows)** | `passes/borrow` | Conflicting simultaneous mutable or aliased borrows (NLL) |
 | **[BORROW003](#borrow003-owner-mutation-during-active-borrow)** | `passes/borrow` | Owner mutated or moved while active borrow exists |
@@ -301,7 +302,7 @@ func Increment() {
 
 ### Semantics
 Emitted when a `//gosree:` directive (see [DIRECTIVES.md](DIRECTIVES.md)) is syntactically invalid, misplaced, or refers to nonexistent symbols. A malformed directive has no effect at all:
-- Unknown verb (`unknown directive //gosree:isoo (known: unsafe, iso, imm, guarded_by, holds, mub, rob, mut, ref)`).
+- Unknown verb (`unknown directive //gosree:isoo (known: unsafe, iso, imm, guarded_by, holds, mub, rob, mut, ref, noescape, readonly)`).
 - Near-miss spelling: a comment whose text after the marker starts with `gosree:` in any letter case but is not a valid directive (`// gosree:iso p`, `//Gosree:holds mu`, `/* gosree:mut */`). The message is `"// gosree:iso p" is not a gosree directive, so it has no effect: write it as //gosree:iso p (no space after the slashes, lower case)`. Prose such as `// gosree: this lock is held` is left alone (`internal/annot/nearmiss.go`).
 - `unsafe` without a reason, or with a reason that has no letter or digit.
 - `iso`/`mub`/`rob` naming a name that is not a parameter, or two conflicting capabilities on one variable.
@@ -487,6 +488,56 @@ func hit() { atomic.AddInt64(&hits, 1) }
 func report() int64 {
     return atomic.LoadInt64(&hits) // OK: every access goes through sync/atomic
 }
+```
+
+---
+
+## SAFE011: Broken Interface Promise
+
+### Semantics
+A call of an interface method may run code gosree does not see, so an argument is taken to be kept and written by it. `//gosree:noescape` and `//gosree:readonly` on a method of a declared interface type (see [DIRECTIVES.md](DIRECTIVES.md)) promise that no method behind it does that, and every call through the type relies on it. `checkPromises` (`passes/ownership/iface.go`) therefore looks at each place where a value gets into the type:
+- A concrete value: its method must be seen not to keep, share, return or start a goroutine with (`noescape`), or not to write (`readonly`), each argument the promise is about. A method that is not known well enough breaks the promise.
+- A value of another interface type, a type assertion (`x.(Logger)`, `case Logger:`) and a value of type parameter type: the source type must make the same promise, because the method behind it is not known. Embedding the interface that promises (`interface{ Logger; Close() error }`) keeps its promises; `type J Logger` does not.
+- Not seen: a value put into the interface by reflection or package `unsafe`, and `x.(T)` in generic code where `T` is the interface.
+- Hatch a reviewed conversion with `//gosree:unsafe(SAFE011) <reason>`. Calls still rely on the promise.
+
+### Failing Example
+```go
+package example
+
+type Event struct{ Name string }
+
+type Logger interface {
+    //gosree:noescape e
+    Info(e *Event)
+}
+
+type history struct{ last *Event }
+
+func (h *history) Info(e *Event) { h.last = e }
+
+func newLogger() Logger {
+    // SAFE011: a value of type *history becomes Logger here, whose method Info is //gosree:noescape, but in (*example.history).Info parameter e may be kept in another argument or returned
+    return &history{}
+}
+```
+
+### Passing Remediation
+```go
+package example
+
+type Event struct{ Name string }
+
+type Logger interface {
+    //gosree:noescape e
+    Info(e *Event)
+}
+
+type history struct{ last Event }
+
+func (h *history) Info(e *Event) { h.last = *e } // OK: keeps a copy
+
+func newLogger() Logger { return &history{} }
 ```
 
 ---

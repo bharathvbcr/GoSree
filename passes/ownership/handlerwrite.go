@@ -172,7 +172,11 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				}
 			}
 			if cc.IsInvoke() {
-				for _, v := range append([]ssa.Value{cc.Value}, cc.Args...) {
+				sum := st.promisedAt(cc)
+				for i, v := range append([]ssa.Value{cc.Value}, cc.Args...) {
+					if !sum.writes(i) {
+						continue
+					}
 					if _, guarded := st.slotOf(v); guarded {
 						continue
 					}
