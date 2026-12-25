@@ -278,7 +278,7 @@ func checkBlock(
 			}
 
 		case StmtReadError:
-			_, _ = requireLive(i, s.SrcVar)
+			requireLive(i, s.SrcVar)
 
 		case StmtMakeCancelFunc:
 			for _, capVar := range s.CaptureVars {
@@ -298,7 +298,7 @@ func checkBlock(
 			}
 
 		case StmtCallCancelFunc:
-			_, _ = requireLive(i, s.SrcVar)
+			requireLive(i, s.SrcVar)
 
 		case StmtLock:
 			heldLocks[s.MutexID] = true

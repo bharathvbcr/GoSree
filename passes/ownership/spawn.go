@@ -278,7 +278,6 @@ func timerResetCalls(call *ssa.Call) []*ssa.Call {
 	seen := map[ssa.Value]bool{}
 	var resets []*ssa.Call
 	var walkVal func(v ssa.Value)
-
 	walkCell := func(cell ssa.Value) {
 		if seen[cell] || cell.Referrers() == nil {
 			return

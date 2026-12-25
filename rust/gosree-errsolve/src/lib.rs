@@ -2125,25 +2125,21 @@ where
     };
 
     let mut steps: usize = 0;
-    loop {
-        let next_bb = match order {
-            WorklistOrder::Fifo => worklist.pop_front(),
-            WorklistOrder::Lifo => worklist.pop_back(),
-            WorklistOrder::Shuffled(_) => {
-                if worklist.is_empty() {
-                    None
-                } else {
-                    prng ^= prng << 13;
-                    prng ^= prng >> 7;
-                    prng ^= prng << 17;
-                    let idx = (prng as usize) % worklist.len();
-                    worklist.swap_remove_back(idx)
-                }
+    while let Some(bb) = match order {
+        WorklistOrder::Fifo => worklist.pop_front(),
+        WorklistOrder::Lifo => worklist.pop_back(),
+        WorklistOrder::Shuffled(_) => {
+            if worklist.is_empty() {
+                None
+            } else {
+                prng ^= prng << 13;
+                prng ^= prng >> 7;
+                prng ^= prng << 17;
+                let idx = (prng as usize) % worklist.len();
+                worklist.swap_remove_back(idx)
             }
-        };
-        let Some(bb) = next_bb else {
-            break;
-        };
+        }
+    } {
         let bb_usize = bb as usize;
         in_queue[bb_usize] = false;
         steps += 1;
