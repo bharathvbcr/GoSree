@@ -14,7 +14,7 @@ name = "gusset"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-gusset_core = { package = "gusset", git = "https://github.com/bharathvbcr/gusset.git", rev = "4bf426aeaa18a3f70908b87f7385835be553bd9a" }
+gusset_core = { package = "gusset", git = "https://github.com/bharathvbcr/gusset.git", rev = "58c8f307428cd2978a1f74fa6383dcd47f78db22" }
 gosree-errsolve = { path = "../gosree-errsolve" }
 
 [lints]
