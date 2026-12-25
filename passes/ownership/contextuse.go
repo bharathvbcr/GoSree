@@ -7,6 +7,8 @@ import (
 	"slices"
 
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/bharathvbcr/gosree/internal/kinds"
 )
 
 // context.WithValue moves the value it stores, as any store into a concurrent container does: whoever
@@ -26,8 +28,11 @@ import (
 const contextUseBudget = 2000
 
 type contextUses struct {
-	st    *state
-	seen  map[ssa.Value]bool
+	st   *state
+	seen map[ssa.Value]bool
+	// value: what is followed is the stored value and not the context. A function may return it: the
+	// result is followed where the function is called.
+	value bool
 	steps int
 }
 
@@ -90,6 +95,8 @@ func (u *contextUses) use(v ssa.Value, r ssa.Instruction, fn *ssa.Function) bool
 	switch x := r.(type) {
 	case *ssa.DebugRef, *ssa.BinOp:
 		return true
+	case *ssa.Return:
+		return u.value
 	case *ssa.FieldAddr:
 		// A request's context is in a field that only package net/http can name.
 		return isRequestPtr(x.X.Type()) || u.stays(x, fn)
@@ -152,8 +159,11 @@ func (u *contextUses) call(v ssa.Value, ins ssa.CallInstruction, result *ssa.Cal
 		return cc.Value != v && isNamedIn(cc.Value.Type(), "net/http", "HandlerFunc") && u.handler(v, cc, fn)
 	}
 	if body := u.body(callee); body != nil {
-		// What the function returns is not followed (use): it returns nothing of the context's.
-		return u.into(v, cc.Args, body, 0)
+		if !u.into(v, cc.Args, body, 0) {
+			return false
+		}
+		// A function that returns something of the context's is not known to be done with it (use).
+		return !u.value || kept()
 	}
 	switch contextFunc(callee) {
 	case "WithValue":
@@ -174,10 +184,27 @@ func (u *contextUses) call(v ssa.Value, ins ssa.CallInstruction, result *ssa.Cal
 		return kept()
 	}
 	if obj, ok := callee.Object().(*types.Func); ok {
+		if obj.Signature().Recv() != nil && v == cc.Args[0] && !passes(cc.Args[1:], v) && isPlainSync(v.Type()) {
+			return true
+		}
 		switch obj.FullName() {
 		case "(*net/http.Request).WithContext", "(*net/http.Request).Clone", "(*net/http.Request).Context":
 			return kept()
 		}
+	}
+	return false
+}
+
+// isPlainSync reports whether t is a pointer to a lock or an atomic number, whose methods keep nothing.
+func isPlainSync(t types.Type) bool {
+	p, ok := types.Unalias(t).(*types.Pointer)
+	if !ok {
+		return false
+	}
+	switch kinds.QualifiedName(p.Elem()) {
+	case "sync.Mutex", "sync.RWMutex", "sync/atomic.Bool", "sync/atomic.Int32", "sync/atomic.Int64",
+		"sync/atomic.Uint32", "sync/atomic.Uint64", "sync/atomic.Uintptr":
+		return true
 	}
 	return false
 }
@@ -321,16 +348,15 @@ func ownHandler(v ssa.Value, seen map[ssa.Value]bool) bool {
 // checkKept checks a value that context.WithValue stores in a context that stays with this goroutine.
 // Uses of the value after that are fine, but not one that lets another goroutine have it, since what
 // has the context may read or write the value at the same time.
-func (st *state) checkKept(g *graph, t transfer, reg map[*node]bool) {
-	leaves := map[ssa.Instruction]event{}
-	for c := range reg {
-		for _, e := range c.Data {
-			if (e.kind == evEscape || e.kind == evTransfer) && e.instr != nil && !g.keptAt[e.instr] {
-				if old, ok := leaves[e.instr]; !ok || e.desc < old.desc {
-					leaves[e.instr] = e
-				}
-			}
+func (st *state) checkKept(g *graph, t transfer, root *node, reg map[*node]bool) {
+	root = root.Find()
+	leaves, ok := g.leaving[root]
+	if !ok {
+		leaves = st.usesThatLeave(g, reg)
+		if g.leaving == nil {
+			g.leaving = map[*node]map[ssa.Instruction]event{}
 		}
+		g.leaving[root] = leaves
 	}
 	if len(leaves) == 0 {
 		return
@@ -346,22 +372,68 @@ func (st *state) checkKept(g *graph, t transfer, reg map[*node]bool) {
 	}
 }
 
-// goesRound reports whether a variable takes some of the memory reg from one round of a loop to the
-// next. What is stored in one round may then be handed on in another, and its context may be in use
-// still: such a value is judged as after any other store.
-func (g *graph) goesRound(reg map[*node]bool) bool {
+// usesThatLeave is the uses of the memory reg after which it is not known to stay with this goroutine. The
+// events of the graph do not tell of all of them: a value of a type that is taken as safe to share, such
+// as an error, is not in reg even if it wraps something that is.
+func (st *state) usesThatLeave(g *graph, reg map[*node]bool) map[ssa.Instruction]event {
+	leaves := map[ssa.Instruction]event{}
+	for c := range reg {
+		for _, e := range c.Data {
+			if (e.kind == evEscape || e.kind == evTransfer) && e.instr != nil && !g.keptAt[e.instr] {
+				if old, ok := leaves[e.instr]; !ok || e.desc < old.desc {
+					leaves[e.instr] = e
+				}
+			}
+		}
+	}
 	classVals := g.ensureClassVals()
 	for c := range reg {
 		for _, v := range classVals[c] {
-			phi, ok := v.(*ssa.Phi)
-			if !ok {
+			if v.Referrers() == nil {
 				continue
 			}
-			after := reached(phi, nil)
-			for _, p := range phi.Block().Preds {
-				if after(lastInstr(p)) {
-					return true
+			for _, r := range *v.Referrers() {
+				if _, ok := leaves[r]; ok || g.keptAt[r] || r.Parent() != g.fn {
+					continue
 				}
+				u := &contextUses{st: st, seen: map[ssa.Value]bool{}, value: true}
+				if !u.use(v, r, g.fn) || !u.runs(g, v, r, reg) {
+					leaves[r] = ev(evEscape, r, "used in a way that may keep it")
+				}
+			}
+		}
+	}
+	return leaves
+}
+
+// runs reports, where ins calls the function literal v, whether what v captured of reg stays with this
+// goroutine. The literal may have been made before the store that reg is checked for.
+func (u *contextUses) runs(g *graph, v ssa.Value, ins ssa.Instruction, reg map[*node]bool) bool {
+	mc, ok := v.(*ssa.MakeClosure)
+	call, isCall := ins.(ssa.CallInstruction)
+	if !ok || !isCall || call.Common().Value != v {
+		return true
+	}
+	f := mc.Fn.(*ssa.Function)
+	for i, b := range mc.Bindings {
+		if n := g.val(b); n != nil && reg[n.Find()] && !u.stays(f.FreeVars[i], f) {
+			return false
+		}
+	}
+	return true
+}
+
+// goesRound reports whether a phi in a loop, one that merges the branches of an if in its body too, holds
+// some of the memory reg. What is stored in one round may then be handed on in another, and its context
+// may be in use still: such a value is judged as after any other store.
+func (g *graph) goesRound(reg map[*node]bool) bool {
+	classVals, cfg := g.ensureClassVals(), g.ensureReach()
+	for c := range reg {
+		for _, v := range classVals[c] {
+			if phi, ok := v.(*ssa.Phi); ok && slices.ContainsFunc(phi.Block().Preds, func(p *ssa.BasicBlock) bool {
+				return cfg.reaches(phi.Block(), p)
+			}) {
+				return true
 			}
 		}
 	}
