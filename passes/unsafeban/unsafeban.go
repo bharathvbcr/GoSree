@@ -229,13 +229,21 @@ func exportReflectValueFacts(pass *analysis.Pass) {
 				tv := pass.TypesInfo.Types[n.Fun]
 				if tv.IsType() && len(n.Args) == 1 {
 					convert(tv.Type, n.Args[0])
-				} else if s, ok := tv.Type.(*types.Signature); ok {
-					for i, arg := range n.Args {
-						if i < s.Params().Len() {
-							convert(s.Params().At(i).Type(), arg)
+				} else if tv.Type != nil {
+					if s, ok := tv.Type.Underlying().(*types.Signature); ok {
+						for i, arg := range n.Args {
+							convert(argParamType(s, i, n.Ellipsis.IsValid()), arg)
 						}
 					}
 				}
+			case *ast.SendStmt:
+				if t := pass.TypesInfo.TypeOf(n.Chan); t != nil {
+					if ch, ok := t.Underlying().(*types.Chan); ok {
+						convert(ch.Elem(), n.Value)
+					}
+				}
+			case *ast.CompositeLit:
+				forEachLitElem(pass.TypesInfo, n, func(dst types.Type, src ast.Expr) { convert(dst, src) })
 			}
 			return true
 		})
@@ -243,6 +251,78 @@ func exportReflectValueFacts(pass *analysis.Pass) {
 	for _, file := range pass.Files {
 		visit(file, nil, nil)
 	}
+}
+
+// argParamType returns the type that argument i of a call to a function with signature sig is
+// converted to, or nil. Without spread (f(s...)), the arguments from the variadic parameter on are
+// converted to its element type.
+func argParamType(sig *types.Signature, i int, spread bool) types.Type {
+	last := sig.Params().Len() - 1
+	if sig.Variadic() && !spread && i >= last {
+		if s, ok := sig.Params().At(last).Type().Underlying().(*types.Slice); ok {
+			return s.Elem()
+		}
+		return nil
+	}
+	if i > last {
+		return nil
+	}
+	return sig.Params().At(i).Type()
+}
+
+// forEachLitElem calls f with each value of the composite literal lit, map keys included, and the
+// type of the field, element or key it is stored in.
+func forEachLitElem(info *types.Info, lit *ast.CompositeLit, f func(dst types.Type, src ast.Expr)) {
+	t := info.TypeOf(lit)
+	if t == nil {
+		return
+	}
+	// The literal {...} inside []*T{{...}} stands for &T{...} and has type *T.
+	if p, ok := t.Underlying().(*types.Pointer); ok {
+		t = p.Elem()
+	}
+	var key, elem types.Type
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		for i, e := range lit.Elts {
+			if kv, ok := e.(*ast.KeyValueExpr); ok {
+				f(litFieldType(info, kv.Key), kv.Value)
+			} else if i < u.NumFields() {
+				f(u.Field(i).Type(), e)
+			}
+		}
+		return
+	case *types.Map:
+		key, elem = u.Key(), u.Elem()
+	case *types.Slice:
+		elem = u.Elem()
+	case *types.Array:
+		elem = u.Elem()
+	default:
+		return
+	}
+	for _, e := range lit.Elts {
+		if kv, ok := e.(*ast.KeyValueExpr); ok {
+			f(key, kv.Key) // key is nil for the index of a slice or array element
+			e = kv.Value
+		}
+		f(elem, e)
+	}
+}
+
+// litFieldType returns the type of the field a struct literal key names, or nil. From Go 1.28 the key
+// may be a selector, a.b, which names the field b.
+func litFieldType(info *types.Info, key ast.Expr) types.Type {
+	key = ast.Unparen(key)
+	if sel, ok := key.(*ast.SelectorExpr); ok {
+		key = sel.Sel
+	}
+	if id, ok := key.(*ast.Ident); ok {
+		if v, ok := info.Uses[id].(*types.Var); ok {
+			return v.Type()
+		}
+	}
+	return nil
 }
 
 // isReflectValue reports whether t is reflect.Value or a pointer to it.
