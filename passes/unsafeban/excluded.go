@@ -15,6 +15,12 @@ import (
 	"github.com/bharathvbcr/gosree/internal/annot"
 )
 
+// fileObject is what the parser resolves a name to within one file. An excluded file may not
+// type-check in this configuration, so there is no types.Object to use instead.
+//
+//lint:ignore SA1019 the replacement, go/types, needs a package that type-checks
+type fileObject = ast.Object
+
 // ExcludedFinding represents a SAFE001 violation discovered by AST scanning a
 // build-excluded .go file (e.g., behind //go:build, GOOS/GOARCH suffixes, or ignore tags).
 type ExcludedFinding struct {
@@ -157,7 +163,7 @@ func scanExcluded(fset *token.FileSet, filename string, src []byte) []analysis.D
 
 	// Track identifiers known to hold reflect.Value (from declarations or ValueOf/New/Indirect/Zero assignments).
 	hasReflect := len(reflectNames) > 0 || dotReflect
-	reflectValIdents := map[*ast.Object]bool{}
+	reflectValIdents := map[*fileObject]bool{}
 	if hasReflect {
 		collectReflectValueIdents(file, reflectNames, dotReflect, reflectValIdents)
 	}
@@ -285,7 +291,7 @@ func isReflectValueConstructorCall(expr ast.Expr, reflectNames map[string]bool, 
 	return false
 }
 
-func isReflectValueExpr(expr ast.Expr, reflectNames map[string]bool, dotReflect bool, valIdents map[*ast.Object]bool) bool {
+func isReflectValueExpr(expr ast.Expr, reflectNames map[string]bool, dotReflect bool, valIdents map[*fileObject]bool) bool {
 	if expr == nil {
 		return false
 	}
@@ -304,7 +310,7 @@ func isReflectValueExpr(expr ast.Expr, reflectNames map[string]bool, dotReflect 
 	return false
 }
 
-func collectReflectValueIdents(file *ast.File, reflectNames map[string]bool, dotReflect bool, out map[*ast.Object]bool) {
+func collectReflectValueIdents(file *ast.File, reflectNames map[string]bool, dotReflect bool, out map[*fileObject]bool) {
 	// The parser resolves names within the file, so two functions' variables of one name stay apart.
 	mark := func(id *ast.Ident) {
 		if id.Obj != nil {

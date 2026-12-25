@@ -178,7 +178,7 @@ import (
 	u "unsafe"
 )
 
-//go:linkname foo runtime.foo
+` + "//go:" + `linkname foo runtime.foo
 func foo()
 
 //go:noescape
