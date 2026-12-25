@@ -2229,6 +2229,14 @@ func (g *graph) builtin(ins ssa.Instruction, b *ssa.Builtin, args []ssa.Value, r
 		if result == nil {
 			return
 		}
+		if copiesInto(args[0], elemType(result.Type())) {
+			// The result has a new array, and nothing in it leads back to what was copied. That is
+			// read (accessesOf).
+			if !hasNoCapacity(args[0]) {
+				g.join(result, args[0])
+			}
+			return
+		}
 		for _, a := range args {
 			g.join(result, a)
 		}
@@ -2249,6 +2257,50 @@ func (g *graph) builtin(ins ssa.Instruction, b *ssa.Builtin, args []ssa.Value, r
 			g.join(result, args[0])
 		}
 	}
+}
+
+// copiesInto reports whether append clones into dst: a new slice, or one cut to no capacity, whose elements
+// of type elem hold no pointers.
+func copiesInto(dst ssa.Value, elem types.Type) bool {
+	if !noPointers(elem) {
+		return false
+	}
+	switch x := dst.(type) {
+	case *ssa.Const, *ssa.MakeSlice:
+		return true
+	case *ssa.Slice:
+		_, literal := x.X.(*ssa.Alloc)
+		return literal || hasNoCapacity(x)
+	}
+	return false
+}
+
+// hasNoCapacity reports whether s is cut to no capacity, as in s[:0:0]: append never writes to its array.
+func hasNoCapacity(s ssa.Value) bool {
+	x, ok := s.(*ssa.Slice)
+	if !ok {
+		return false
+	}
+	c, ok := x.Max.(*ssa.Const)
+	return ok && c.Int64() == 0
+}
+
+// noPointers reports whether a value of type t holds nothing that points elsewhere.
+func noPointers(t types.Type) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		return u.Info()&(types.IsBoolean|types.IsNumeric) != 0
+	case *types.Array:
+		return noPointers(u.Elem())
+	case *types.Struct:
+		for f := range u.Fields() {
+			if !noPointers(f.Type()) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func elemType(t types.Type) types.Type {

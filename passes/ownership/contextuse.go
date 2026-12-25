@@ -346,22 +346,17 @@ func (st *state) checkKept(g *graph, t transfer, reg map[*node]bool) {
 	}
 }
 
-// goesRound reports whether a variable takes some of the memory reg from one round of a loop to the
-// next. What is stored in one round may then be handed on in another, and its context may be in use
-// still: such a value is judged as after any other store.
+// goesRound reports whether a phi in a loop, one that merges the branches of an if in its body too, holds
+// some of the memory reg. What is stored in one round may then be handed on in another, and its context
+// may be in use still: such a value is judged as after any other store.
 func (g *graph) goesRound(reg map[*node]bool) bool {
-	classVals := g.ensureClassVals()
+	classVals, cfg := g.ensureClassVals(), g.ensureReach()
 	for c := range reg {
 		for _, v := range classVals[c] {
-			phi, ok := v.(*ssa.Phi)
-			if !ok {
-				continue
-			}
-			after := reached(phi, nil)
-			for _, p := range phi.Block().Preds {
-				if after(lastInstr(p)) {
-					return true
-				}
+			if phi, ok := v.(*ssa.Phi); ok && slices.ContainsFunc(phi.Block().Preds, func(p *ssa.BasicBlock) bool {
+				return cfg.reaches(phi.Block(), p)
+			}) {
+				return true
 			}
 		}
 	}
