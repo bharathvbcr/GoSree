@@ -10,7 +10,7 @@
 # links it (matching gusset's internal/ltostrip staging pattern).
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="${1:-$ROOT/rust/target/release/libgusset.a}"
 DST_DIR="$ROOT/rust/target/gusset"
 DST="$DST_DIR/libgusset.a"
@@ -20,7 +20,7 @@ if [[ ! -f "$SRC" ]]; then
   echo "stage-gusset.sh: missing $SRC (run: cargo build --manifest-path rust/Cargo.toml --locked --release)" >&2
   exit 1
 fi
-SRC="$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC")"
+SRC="$(cd -- "$(dirname -- "$SRC")" && pwd)/$(basename -- "$SRC")"
 
 find_objcopy() {
   if [[ -n "${OBJCOPY:-}" ]]; then
@@ -49,17 +49,18 @@ find_objcopy() {
   exit 1
 }
 
-mkdir -p "$DST_DIR"
+mkdir -p -- "$DST_DIR"
 # Remove any pre-existing staged archive before staging so failures never leave
 # stale binaries behind for cgo to link.
-rm -f "$DST"
+rm -f -- "$DST"
 
 TMP="$(mktemp "$DST_DIR/.libgusset.a.XXXXXX")"
 HASH_TMP=""
 trap 'rm -f "$TMP" "${HASH_TMP:-}"' EXIT
 cp "$SRC" "$TMP"
 
-SECTIONS_OUT="$(cd "$ROOT" && GOWORK=off go run ./scripts/verifygusset -sections "$SRC")"
+# verifygusset runs on this machine whatever GOOS/GOARCH the caller is building for.
+SECTIONS_OUT="$(cd -- "$ROOT" && GOOS= GOARCH= GOWORK=off CGO_ENABLED=0 go run -buildvcs=false ./scripts/verifygusset -sections "$SRC")"
 REMOVE_ARGS=()
 while IFS= read -r sec; do
   if [[ -n "$sec" ]]; then
@@ -74,7 +75,7 @@ if (( ${#REMOVE_ARGS[@]} > 0 )); then
   "$TOOL" "${REMOVE_ARGS[@]}" "$TMP"
 fi
 
-DIGEST="$(cd "$ROOT" && GOWORK=off go run ./scripts/verifygusset -verify -in "$SRC" -out "$TMP")"
+DIGEST="$(cd -- "$ROOT" && GOOS= GOARCH= GOWORK=off CGO_ENABLED=0 go run -buildvcs=false ./scripts/verifygusset -verify -in "$SRC" -out "$TMP")"
 
 chmod 0644 "$TMP"
 mv -f "$TMP" "$DST"
