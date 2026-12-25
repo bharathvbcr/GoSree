@@ -1535,7 +1535,11 @@ func (st *state) computeSummaries(fns []*ssa.Function) {
 				again := func(reader *ssa.Function) {
 					if !inQueue[reader] && len(reader.Blocks) > 0 {
 						inQueue[reader] = true
-						queue = append(queue, reader)
+						if reader == fn {
+							queue = slices.Insert(queue, 0, reader)
+						} else {
+							queue = append(queue, reader)
+						}
 					}
 				}
 				for _, caller := range callers[fn] {
