@@ -353,3 +353,33 @@ func write(p *int) {
 		t.Errorf("want the SetInt on line 10 and the Syscall on line 11, got %q", got)
 	}
 }
+
+// The Go 1.28 cgo bindings are banned in a file the build excludes, as they are in one it compiles.
+func TestScanExcludedFileCgoBindings(t *testing.T) {
+	got := scanSource(t, `package p
+
+import nat "runtime/cgo"
+
+//cgo:dynload libm.so
+//cgo:func cos
+//cgo:type T
+//cgo:functions are described below
+var lib, _ = nat.Open("libm.so")
+
+type holder struct{ l *nat.Library }
+
+var h nat.Handle
+`)
+	want := []string{"5: SAFE001: //cgo:dynload", "6: SAFE001: //cgo:func ", "9: SAFE001: runtime/cgo.Open", "11: SAFE001: runtime/cgo.Library"}
+	if len(got) != len(want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	for i := range want {
+		if !strings.HasPrefix(got[i], want[i]) {
+			t.Errorf("finding %d = %q, want prefix %q", i, got[i], want[i])
+		}
+	}
+	if got := scanSource(t, "package p\n\nimport . \"runtime/cgo\"\n\nvar lib, _ = Open(\"libm.so\")\n"); len(got) != 1 || !strings.HasPrefix(got[0], "5: SAFE001: runtime/cgo.Open") {
+		t.Errorf("dot import: got %q", got)
+	}
+}

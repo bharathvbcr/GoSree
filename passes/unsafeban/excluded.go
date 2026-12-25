@@ -60,7 +60,7 @@ func checkIgnoredFiles(pass *analysis.Pass) error {
 
 // scanExcluded parses a build-excluded file into fset and inspects its AST for SAFE001 escape
 // hatches not muted by //gosree:unsafe(SAFE001) <reason>: unsafe pointer members, import "C",
-// //go:linkname, //go:noescape, bodyless functions, raw syscall.*Syscall* calls, and banned
+// the Go 1.28 cgo binding pragmas and runtime/cgo members, //go:linkname, //go:noescape, bodyless functions, raw syscall.*Syscall* calls, and banned
 // reflect calls. The file has no type information (it may not even type-check here), so a
 // reflect.Value is recognized only when the file itself shows that a variable holds one.
 func scanExcluded(fset *token.FileSet, filename string, src []byte) []analysis.Diagnostic {
@@ -85,7 +85,8 @@ func scanExcluded(fset *token.FileSet, filename string, src []byte) []analysis.D
 	unsafeNames := map[string]bool{}
 	syscallNames := map[string]bool{}
 	reflectNames := map[string]bool{}
-	var dotUnsafe, dotSyscall, dotReflect bool
+	cgoNames := map[string]bool{}
+	var dotUnsafe, dotSyscall, dotReflect, dotCgo bool
 
 	for _, imp := range file.Imports {
 		path, err := strconv.Unquote(imp.Path.Value)
@@ -129,6 +130,16 @@ func scanExcluded(fset *token.FileSet, filename string, src []byte) []analysis.D
 			default:
 				reflectNames[localName] = true
 			}
+		case "runtime/cgo":
+			switch localName {
+			case "":
+				cgoNames["cgo"] = true
+			case ".":
+				dotCgo = true
+			case "_":
+			default:
+				cgoNames[localName] = true
+			}
 		}
 	}
 
@@ -138,6 +149,8 @@ func scanExcluded(fset *token.FileSet, filename string, src []byte) []analysis.D
 				report(c.Pos(), "//go:linkname reaches unexported symbols and bypasses type safety")
 			} else if strings.HasPrefix(c.Text, "//go:noescape") {
 				report(c.Pos(), "//go:noescape disables escape analysis and bypasses Go's memory safety")
+			} else if d, ok := ast.ParseDirective(c.Pos(), c.Text); ok && d.Tool == "cgo" && cgoPragmas[d.Name] != "" {
+				report(c.Pos(), "//cgo:"+d.Name+" "+cgoPragmas[d.Name]+" and bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 			}
 		}
 	}
@@ -187,6 +200,10 @@ func scanExcluded(fset *token.FileSet, filename string, src []byte) []analysis.D
 					report(x.Sel.Pos(), "unsafe."+x.Sel.Name+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 					return true
 				}
+				if cgoNames[id.Name] && cgoMembers[x.Sel.Name] {
+					report(x.Sel.Pos(), "runtime/cgo."+x.Sel.Name+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
+					return true
+				}
 				if syscallNames[id.Name] && isRawSyscallName(x.Sel.Name) {
 					report(x.Pos(), "syscall."+x.Sel.Name+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 					return true
@@ -205,6 +222,8 @@ func scanExcluded(fset *token.FileSet, filename string, src []byte) []analysis.D
 			}
 			if dotUnsafe && unsafeMembers[x.Name] {
 				report(x.Pos(), "unsafe."+x.Name+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
+			} else if dotCgo && cgoMembers[x.Name] {
+				report(x.Pos(), "runtime/cgo."+x.Name+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 			} else if dotSyscall && isRawSyscallName(x.Name) {
 				report(x.Pos(), "syscall."+x.Name+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 			} else if dotReflect && isBannedReflectPkgSymbol(x.Name) {
