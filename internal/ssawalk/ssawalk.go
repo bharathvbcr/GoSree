@@ -4,9 +4,26 @@ package ssawalk
 
 import (
 	"go/token"
+	"go/types"
 
 	"golang.org/x/tools/go/ssa"
 )
+
+// anyString is the constraint interface{ ~string }.
+var anyString = types.NewInterfaceType(nil, []types.Type{
+	types.NewUnion([]*types.Term{types.NewTerm(true, types.Typ[types.String])}),
+}).Complete()
+
+// ConvertsString reports whether x converts a string, whatever types the
+// function is instantiated with. A string's bytes are immutable, so such a
+// conversion copies them: a write to its result never reaches the operand.
+func ConvertsString(x *ssa.MultiConvert) bool {
+	if x == nil || x.X == nil {
+		return false
+	}
+	t := x.X.Type()
+	return t != nil && types.Satisfies(t, anyString)
+}
 
 // Mask selects which classes of single-operand SSA instructions Step unwraps.
 type Mask uint8
@@ -52,6 +69,9 @@ func ConversionOperand(v ssa.Value) (ssa.Value, bool) {
 	case *ssa.SliceToArrayPointer:
 		return x.X, true
 	case *ssa.MultiConvert:
+		if ConvertsString(x) {
+			return nil, false
+		}
 		return x.X, true
 	}
 	return nil, false

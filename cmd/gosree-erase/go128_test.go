@@ -12,7 +12,7 @@ import (
 	"golang.org/x/tools/go/ast/astutil"
 )
 
-func TestExposesCompositeLitOmittedType(t *testing.T) {
+func TestExposesCompositeLitOmittedTypeExpressions(t *testing.T) {
 	omitted := &ast.CompositeLit{
 		Elts: []ast.Expr{&ast.BasicLit{Kind: token.INT, Value: "1"}},
 	}

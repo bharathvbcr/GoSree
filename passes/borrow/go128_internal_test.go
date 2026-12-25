@@ -38,22 +38,22 @@ func TestResolveStructLitKeyPromotedAndSelector(t *testing.T) {
 	}
 
 	// Promoted *ast.Ident key: Outer{Box: b}
-	name, ft := sc.resolveStructLitKey(outerType, ast.NewIdent("Box"))
+	name, ft := sc.structLitKeyField(outerType, ast.NewIdent("Box"))
 	if name != "Box" || !types.Identical(ft, anyType) {
-		t.Errorf("resolveStructLitKey(Box) = (%q, %v), want (\"Box\", any)", name, ft)
+		t.Errorf("structLitKeyField(Box) = (%q, %v), want (\"Box\", any)", name, ft)
 	}
 
 	// Selector key: Outer{Inner.Box: b}
 	selBox := &ast.SelectorExpr{X: ast.NewIdent("Inner"), Sel: ast.NewIdent("Box")}
-	name, ft = sc.resolveStructLitKey(outerType, selBox)
+	name, ft = sc.structLitKeyField(outerType, selBox)
 	if name != "Box" || !types.Identical(ft, anyType) {
-		t.Errorf("resolveStructLitKey(Inner.Box) = (%q, %v), want (\"Box\", any)", name, ft)
+		t.Errorf("structLitKeyField(Inner.Box) = (%q, %v), want (\"Box\", any)", name, ft)
 	}
 
 	// Selector key: Outer{Inner.Ptr: b}
 	selPtr := &ast.SelectorExpr{X: ast.NewIdent("Inner"), Sel: ast.NewIdent("Ptr")}
-	name, ft = sc.resolveStructLitKey(outerType, selPtr)
+	name, ft = sc.structLitKeyField(outerType, selPtr)
 	if name != "Ptr" || !types.Identical(ft, ptrIntType) {
-		t.Errorf("resolveStructLitKey(Inner.Ptr) = (%q, %v), want (\"Ptr\", *int)", name, ft)
+		t.Errorf("structLitKeyField(Inner.Ptr) = (%q, %v), want (\"Ptr\", *int)", name, ft)
 	}
 }

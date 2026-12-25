@@ -492,7 +492,7 @@ func (sc *storageChecker) findBorrowInExpr(
 			fldName := ""
 			if kve, ok := elt.(*ast.KeyValueExpr); ok {
 				valExpr = kve.Value
-				fldName, _ = sc.resolveStructLitKey(litType, kve.Key)
+				fldName, _ = sc.structLitKeyField(litType, kve.Key)
 			}
 			if f := sc.findBorrowInExpr(valExpr, isBorrowVar, structVarHoldsBorrow); f != "" {
 				if fldName != "" {
@@ -508,72 +508,68 @@ func (sc *storageChecker) findBorrowInExpr(
 	return ""
 }
 
-// resolveStructLitKey resolves a struct composite-literal key (direct field,
-// promoted field, or selector key) to its field name and type.
-func (sc *storageChecker) resolveStructLitKey(structType types.Type, key ast.Expr) (string, types.Type) {
-	k := ast.Unparen(key)
-	switch x := k.(type) {
+// structLitKeyField resolves a struct composite literal key (direct, promoted, or selector path)
+// to its field name and type using pass.TypesInfo and types.LookupFieldOrMethod.
+func (sc *storageChecker) structLitKeyField(structType types.Type, key ast.Expr) (string, types.Type) {
+	key = ast.Unparen(key)
+	switch k := key.(type) {
 	case *ast.Ident:
-		if v, ok := sc.pass.TypesInfo.Uses[x].(*types.Var); ok && v.IsField() {
-			return v.Name(), v.Type()
+		if obj, ok := sc.pass.TypesInfo.Uses[k].(*types.Var); ok && obj.IsField() {
+			return obj.Name(), obj.Type()
 		}
 		if structType != nil {
-			if obj, _, _ := types.LookupFieldOrMethod(structType, true, sc.pass.Pkg, x.Name); obj != nil {
+			if obj, _, _ := types.LookupFieldOrMethod(structType, true, sc.pass.Pkg, k.Name); obj != nil {
 				if v, ok := obj.(*types.Var); ok {
 					return v.Name(), v.Type()
 				}
 			}
 		}
-		return x.Name, nil
+		return k.Name, nil
 	case *ast.SelectorExpr:
-		if v, ok := sc.pass.TypesInfo.Uses[x.Sel].(*types.Var); ok && v.IsField() {
-			return v.Name(), v.Type()
-		}
-		if sel := sc.pass.TypesInfo.Selections[x]; sel != nil {
+		if sel, ok := sc.pass.TypesInfo.Selections[k]; ok && sel != nil {
 			if v, ok := sel.Obj().(*types.Var); ok {
 				return v.Name(), v.Type()
 			}
 		}
+		if obj, ok := sc.pass.TypesInfo.Uses[k.Sel].(*types.Var); ok && obj.IsField() {
+			return obj.Name(), obj.Type()
+		}
 		if structType != nil {
-			if name, ft := sc.lookupSelectorField(structType, x); ft != nil {
-				return name, ft
+			if ft := sc.lookupSelectorFieldType(structType, k); ft != nil {
+				return k.Sel.Name, ft
 			}
 		}
-		return x.Sel.Name, nil
+		return k.Sel.Name, nil
 	}
 	return "", nil
 }
 
-func (sc *storageChecker) lookupSelectorField(structType types.Type, sel *ast.SelectorExpr) (string, types.Type) {
-	var parts []string
-	curExpr := ast.Expr(sel)
-	for {
-		switch e := ast.Unparen(curExpr).(type) {
+func (sc *storageChecker) lookupSelectorFieldType(structType types.Type, sel *ast.SelectorExpr) types.Type {
+	var names []string
+	cur := ast.Expr(sel)
+	for cur != nil {
+		cur = ast.Unparen(cur)
+		switch x := cur.(type) {
 		case *ast.SelectorExpr:
-			parts = append(parts, e.Sel.Name)
-			curExpr = e.X
+			names = append(names, x.Sel.Name)
+			cur = x.X
 		case *ast.Ident:
-			parts = append(parts, e.Name)
-			curExpr = nil
+			names = append(names, x.Name)
+			cur = nil
 		default:
-			return "", nil
-		}
-		if curExpr == nil {
-			break
+			return nil
 		}
 	}
-	curType := structType
-	var lastName string
-	for i := len(parts) - 1; i >= 0; i-- {
-		obj, _, _ := types.LookupFieldOrMethod(curType, true, sc.pass.Pkg, parts[i])
+	t := structType
+	for i := len(names) - 1; i >= 0; i-- {
+		obj, _, _ := types.LookupFieldOrMethod(t, true, sc.pass.Pkg, names[i])
 		v, ok := obj.(*types.Var)
 		if !ok {
-			return "", nil
+			return nil
 		}
-		lastName = v.Name()
-		curType = v.Type()
+		t = v.Type()
 	}
-	return lastName, curType
+	return t
 }
 
 // resolveInstructionPos returns a valid token.Pos for an SSA instruction,
@@ -1127,7 +1123,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 							var fieldType types.Type
 							if kve, ok := elt.(*ast.KeyValueExpr); ok {
 								valExpr = kve.Value
-								_, fieldType = sc.resolveStructLitKey(t, kve.Key)
+								_, fieldType = sc.structLitKeyField(t, kve.Key)
 							} else {
 								if i < st.NumFields() {
 									fieldType = st.Field(i).Type()

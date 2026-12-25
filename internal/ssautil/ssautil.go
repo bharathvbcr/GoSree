@@ -120,6 +120,13 @@ func ReachableAfter(start ssa.Instruction) func(ssa.Instruction) bool {
 	}
 }
 
+// ConvertsString reports whether x converts a string, whatever types the
+// function is instantiated with. A string's bytes are immutable, so such a
+// conversion copies them: a write to its result never reaches the operand.
+func ConvertsString(x *ssa.MultiConvert) bool {
+	return ssawalk.ConvertsString(x)
+}
+
 // GlobalRoot follows field, index, slice, conversion, interface, phi, local
 // cell store, and single-result getter call steps back to a package variable.
 // If budget <= 0, DefaultGlobalWalkBudget is used.

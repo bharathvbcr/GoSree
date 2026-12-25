@@ -15,7 +15,7 @@ import (
 	"github.com/bharathvbcr/gosree/passes/unsafeban"
 )
 
-func TestCgoBindingsDirectives(t *testing.T) {
+func TestCgoBindingsDirectivesAndNoBody(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"cgodir/cgodir.go": `package cgodir
 
@@ -61,7 +61,7 @@ func (s *syntheticCgoImporter) Import(path string) (*types.Package, error) {
 	return nil, nil
 }
 
-func TestRuntimeCgoOpenAndLibrary(t *testing.T) {
+func TestRuntimeCgoOpenAndLibraryStmtMuting(t *testing.T) {
 	cgoPkg := types.NewPackage("runtime/cgo", "cgo")
 	libName := types.NewTypeName(token.NoPos, cgoPkg, "Library", nil)
 	libType := types.NewNamed(libName, types.NewStruct(nil, nil), nil)

@@ -20,43 +20,41 @@ func TestChanShareable(t *testing.T) {
 }
 
 func TestSyncCounterShareable(t *testing.T) {
-	c := NewClassifier(nil)
-
-	// Construct a synthetic generic sync.Counter[T] matching Go 1.28's sync.Counter[T]:
-	// non-copyable after first use (so value sync.Counter[T] is not shareable)
-	// and concurrent-safe through *sync.Counter[T].
-	syncPkg := types.NewPackage("sync", "sync")
-	tParamName := types.NewTypeName(0, syncPkg, "T", nil)
-	tParam := types.NewTypeParam(tParamName, types.Universe.Lookup("any").Type())
-	// Underlying struct contains a non-shareable field (a slice), modeling internal sharded state.
-	underlying := types.NewStruct([]*types.Var{
-		types.NewField(0, syncPkg, "shards", types.NewSlice(tParam), false),
-	}, nil)
-	counterName := types.NewTypeName(0, syncPkg, "Counter", nil)
-	counterType := types.NewNamed(counterName, underlying, nil)
-	counterType.SetTypeParams([]*types.TypeParam{tParam})
-
-	inst, err := types.Instantiate(nil, counterType, []types.Type{types.Typ[types.Int64]}, false)
-	if err != nil {
-		t.Fatalf("instantiating sync.Counter[int64]: %v", err)
+	// Verify sync.Counter is registered as a pointer override.
+	found := false
+	for _, o := range Overrides() {
+		if o.Name == "sync.Counter" {
+			found = true
+			if !o.Pointer {
+				t.Fatalf("expected sync.Counter override to have Pointer: true")
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected sync.Counter in Overrides()")
 	}
 
+	// Construct a synthetic generic sync.Counter[T] with non-shareable internal state
+	// (mirroring Go 1.28's sync.Counter[T], which cannot be copied by value after first use).
+	syncPkg := types.NewPackage("sync", "sync")
+	tParamName := types.NewTypeName(token.NoPos, syncPkg, "T", nil)
+	tParam := types.NewTypeParam(tParamName, types.NewInterfaceType(nil, nil))
+	counterObj := types.NewTypeName(token.NoPos, syncPkg, "Counter", nil)
+	shardsField := types.NewField(token.NoPos, syncPkg, "shards", types.NewSlice(tParam), false)
+	counterNamed := types.NewNamed(counterObj, types.NewStruct([]*types.Var{shardsField}, nil), nil)
+	counterNamed.SetTypeParams([]*types.TypeParam{tParam})
+
+	inst, err := types.Instantiate(nil, counterNamed, []types.Type{types.Typ[types.Int64]}, false)
+	if err != nil {
+		t.Fatalf("types.Instantiate(sync.Counter[int64]): %v", err)
+	}
+
+	c := NewClassifier(nil)
 	if !c.Shareable(types.NewPointer(inst)) {
 		t.Errorf("expected *sync.Counter[int64] to be shareable")
 	}
 	if c.Shareable(inst) {
 		t.Errorf("expected value sync.Counter[int64] not to be shareable")
-	}
-
-	foundOverride := false
-	for _, o := range Overrides() {
-		if o.Name == "sync.Counter" && o.Pointer {
-			foundOverride = true
-			break
-		}
-	}
-	if !foundOverride {
-		t.Errorf("expected Overrides() to contain pointer override for sync.Counter")
 	}
 }
 

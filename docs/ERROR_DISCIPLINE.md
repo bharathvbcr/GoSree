@@ -331,7 +331,7 @@ With the Rust library built (Section 6), both packages pass (`go test -count=1`,
 
 The native engine needs three things to be true at link time.
 
-1. **A sibling Gusset checkout at the pinned commit.** The umbrella crate has a Cargo path dependency on `../../../gusset/crates/gusset` (`rust/gusset-engine/Cargo.toml`), which resolves to a checkout next to this repository's root. The Go half of Gusset comes from the module version in `go.mod` (commit `0ab48ca`), so the sibling must be at that commit. CI asserts that the two match.
+1. **A sibling Gusset checkout at the pinned commit.** The umbrella crate has a Cargo path dependency on `../../../gusset/crates/gusset` (`rust/gusset-engine/Cargo.toml`), which resolves to a checkout next to this repository's root. The Go half of Gusset comes from the module version in `go.mod` (commit `58c8f30`), so the sibling must be at that commit. CI asserts that the two match.
 2. **The Rust static library (built and staged).** From the repository root, run:
 
    ```bash

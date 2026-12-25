@@ -526,7 +526,7 @@ func (bc *borrowChecker) resolveOwner(rhs ast.Expr) (string, *types.Var, ssa.Val
 				}
 			}
 			for _, p := range bc.fn.Params {
-				if p.Pos() == vr.Pos() || (p.Object() != nil && p.Object() == vr) {
+				if p.Pos() == vr.Pos() || p.Object() == vr {
 					return name, vr, p
 				}
 			}
