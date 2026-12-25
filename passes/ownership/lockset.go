@@ -23,7 +23,8 @@ import (
 //
 // "Held" is a forward must-analysis per function over the set of locked guard paths. A guard path is
 // a root SSA value plus field and load steps, so "the same mutex" means the same path from the same
-// value: an alias reached another way is a different path, which over-reports, never under-reports.
+// value. An alias reached another way is a different path: a Lock through it does not count, which
+// over-reports, and an Unlock through it releases every held mutex it may be of (lockalias.go).
 // Lock and RLock add a path, Unlock and RUnlock remove it, a successful TryLock adds it on its branch,
 // a deferred Unlock changes nothing until return. A call may release a lock: a function of this
 // package that unlocks one of its parameters' mutexes (summarised), or any function of another
@@ -622,6 +623,12 @@ type guardState struct {
 	before   map[*ssa.Function]map[ssa.Instruction]lockset
 	initOnly map[*ssa.Function]bool
 	visiting map[*ssa.Function]bool
+	// For unlocks under another name (lockalias.go).
+	fns       []*ssa.Function
+	strays    map[*ssa.Function][]stray
+	stored    map[*ssa.Function][]types.Type
+	addresses *addressUses
+	values    *valueFuncs
 }
 
 // checkGuarded runs SAFE009 over the package's functions.
@@ -1148,6 +1155,7 @@ func (st *state) syncCallEntryLocks(gs *guardState, parent *ssa.Function, c *ssa
 	if at == nil {
 		at = lockset{}
 	}
+	st.releaseStrays(gs, parent, at, c, cc)
 	dropRelease := func(target guardPath, prefix bool) {
 		if !prefix {
 			delete(at, target)
@@ -1253,6 +1261,9 @@ func (st *state) calleeHeldAtSyncParam(gs *guardState, callee *ssa.Function, par
 				calls++
 				mapped := lockset{}
 				for gp, m := range at {
+					if gp.opaque() {
+						continue
+					}
 					switch root := gp.root.(type) {
 					case *ssa.Global:
 						mapped[gp] = max(mapped[gp], m)
@@ -1326,6 +1337,11 @@ func (st *state) locksOf(gs *guardState, fn *ssa.Function) map[ssa.Instruction]l
 // guards and weaken modes but never add: every change is one of finitely many. With a limit (it
 // was 64) a block further than that from the entry kept no set, and what it accessed went unchecked.
 func (st *state) flow(gs *guardState, fn *ssa.Function, entry lockset) map[ssa.Instruction]lockset {
+	return st.flowBy(fn, entry, func(s lockset, ins ssa.Instruction) { st.lockStep(gs, s, ins) })
+}
+
+// flowBy is flow with step as what an instruction does to the held set.
+func (st *state) flowBy(fn *ssa.Function, entry lockset, step func(lockset, ssa.Instruction)) map[ssa.Instruction]lockset {
 	in := make([]lockset, len(fn.Blocks))
 	in[0] = entry
 	for changed := true; changed; {
@@ -1336,7 +1352,7 @@ func (st *state) flow(gs *guardState, fn *ssa.Function, entry lockset) map[ssa.I
 			}
 			out := in[b.Index].clone()
 			for _, ins := range b.Instrs {
-				st.lockStep(gs, out, ins)
+				step(out, ins)
 			}
 			for si, succ := range b.Succs {
 				edge := tryEdge(out, b, si)
@@ -1359,7 +1375,7 @@ func (st *state) flow(gs *guardState, fn *ssa.Function, entry lockset) map[ssa.I
 		cur := in[b.Index].clone()
 		for _, ins := range b.Instrs {
 			before[ins] = cur.clone()
-			st.lockStep(gs, cur, ins)
+			step(cur, ins)
 		}
 	}
 	return before
@@ -1531,7 +1547,7 @@ func (st *state) acquiresOf(gs *guardState, fn *ssa.Function) []acquire {
 	}
 	var out []acquire
 	for p, m := range held {
-		if _, ok := entry[p]; ok {
+		if _, ok := entry[p]; ok || p.opaque() {
 			continue
 		}
 		a := acquire{Param: -1, Free: -1, Steps: p.steps, Mode: m}
@@ -1614,21 +1630,18 @@ func tryEdge(out lockset, b *ssa.BasicBlock, succ int) lockset {
 	if (succ == 0) == negated {
 		return out
 	}
-	p, ok := pathOf(recv)
-	if !ok {
-		return out
-	}
 	edge := out.clone()
 	if k == opTryLock {
-		edge[p] = lockWrite
+		edge.take(recv, "", lockWrite)
 	} else {
-		edge[p] = max(edge[p], lockRead)
+		edge.take(recv, "", lockRead)
 	}
 	return edge
 }
 
 // lockStep applies one instruction to the held set.
 func (st *state) lockStep(gs *guardState, s lockset, ins ssa.Instruction) {
+	forgetStored(s, ins)
 	c, ok := ins.(ssa.CallInstruction)
 	if !ok {
 		return
@@ -1691,17 +1704,17 @@ func lockCallTargets(cc *ssa.CallCommon) []lockTarget {
 // return is applied that way, since it may not have been registered on every path.
 func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ssa.CallCommon, take bool) {
 	if k, recv := lockOp(cc); k != 0 {
-		p, ok := pathOf(recv)
-		if !ok {
-			return
-		}
 		switch {
 		case k == opLock && take:
-			s[p] = lockWrite
+			s.take(recv, "", lockWrite)
 		case k == opRLock && take:
-			s[p] = max(s[p], lockRead)
+			s.take(recv, "", lockRead)
 		case k == opUnlock:
-			delete(s, p)
+			if !s.holds(recv, "") && !lockedAlike(ins, recv) {
+				// Not one this names, so perhaps a held one under another name.
+				st.unlockOther(gs, ins.Parent(), s, recv, "", false)
+			}
+			s.drop(recv, "")
 		}
 		return
 	}
@@ -1724,6 +1737,9 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 		clear(s)
 		return
 	}
+	// An unlock made by the call of a mutex that is held here under another name, and on another
+	// goroutine also one of a package mutex by its own.
+	st.releaseStrays(gs, ins.Parent(), s, ins, cc)
 	if _, isGo := ins.(*ssa.Go); isGo {
 		// The goroutine may unlock what it is handed or captures.
 		for _, a := range cc.Args {
@@ -1797,12 +1813,12 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 			// A mutex method bound to its mutex.
 			if k == opUnlock {
 				releaseAt(t, recv, "", false)
-			} else if p, ok := pathOf(recv); ok {
+			} else {
 				switch k {
 				case opLock:
-					got[p] = lockWrite
+					got.take(recv, "", lockWrite)
 				case opRLock:
-					got[p] = lockRead
+					got.take(recv, "", lockRead)
 				}
 			}
 		case t.fn.Pkg != st.ssa.Pkg:
@@ -1855,10 +1871,7 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 			}
 			for _, a := range sum.acquires {
 				if a.Param >= 0 && a.Param < len(t.args) {
-					if p, ok := pathOf(t.args[a.Param]); ok {
-						k := guardPath{p.root, p.steps + a.Steps}
-						got[k] = max(got[k], a.Mode)
-					}
+					got.take(t.args[a.Param], a.Steps, a.Mode)
 				}
 			}
 		case st.holdsOf(t.fn) == nil:
@@ -1912,10 +1925,7 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 				default:
 					continue
 				}
-				if p, ok := pathOf(base); ok {
-					k := guardPath{p.root, p.steps + a.Steps}
-					got[k] = max(got[k], a.Mode)
-				}
+				got.take(base, a.Steps, a.Mode)
 			}
 		}
 		if held == nil {
@@ -2570,7 +2580,7 @@ func (st *state) checkExitLockBalance(gs *guardState, fn *ssa.Function, before m
 		}
 		post[i] = at
 		for p := range at {
-			if _, inEntry := entry[p]; !inEntry {
+			if _, inEntry := entry[p]; !inEntry && !p.opaque() {
 				anyHeld[p] = true
 			}
 		}
@@ -2582,7 +2592,7 @@ func (st *state) checkExitLockBalance(gs *guardState, fn *ssa.Function, before m
 	for i, ret := range rets {
 		var leaked []guardPath
 		for p := range post[i] {
-			if _, inEntry := entry[p]; inEntry {
+			if _, inEntry := entry[p]; inEntry || p.opaque() {
 				continue
 			}
 			if _, onAll := allHeld[p]; onAll {
