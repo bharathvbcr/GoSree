@@ -533,7 +533,6 @@ type scaleRow struct {
 	gosree, ssa time.Duration // gosree's analyzers; buildssa alone (its prerequisite) on the same packages
 	alloc       uint64
 	diags, cuts int
-	rounds      int
 }
 
 // scaleMeasureShape measures a shape at the given sizes, min of reps runs each.

@@ -24,6 +24,7 @@ func (st *state) checkTransfers(g *graph) {
 			"what this call may run could not be followed to the end (%s), so whether something not reached publishes or keeps an argument passed here is not known",
 			originCutNote()))
 	}
+	reportedBorrows := map[borrowCallKey]bool{}
 	for _, t := range g.transfers {
 		if t.guardedStore && st.isGuardedStoreExempt(g.fn, t) {
 			continue
@@ -31,7 +32,9 @@ func (st *state) checkTransfers(g *graph) {
 		st.stats.Transfers++
 		raised := st.findings
 		st.transferMuted, st.transferAt = false, t.pos
-		st.checkTransfer(g, t)
+		if st.checkTransfer(g, t) && t.instr != nil && t.index >= 0 {
+			reportedBorrows[borrowCallKey{ins: t.instr, argIdx: t.index}] = true
+		}
 		if st.findings > raised {
 			st.stats.FlaggedTransfers++
 		}
@@ -40,7 +43,7 @@ func (st *state) checkTransfers(g *graph) {
 		}
 		st.transferMuted, st.transferAt = false, token.NoPos
 	}
-	st.checkBorrowCalls(g)
+	st.checkBorrowCalls(g, reportedBorrows)
 	// A handler registered by a struct-field store (#104) is checked like one started by a call: its
 	// findings point back at the store, and only a hatch at a finding's own position mutes it (#109).
 	for _, sp := range g.fieldSpawns {
@@ -56,11 +59,11 @@ func (st *state) isGuardedStoreExempt(fn *ssa.Function, t transfer) bool {
 	return st.guardExempt(gs, fn, t.instr, t.guardedSlot)
 }
 
-func (st *state) checkTransfer(g *graph, t transfer) {
+func (st *state) checkTransfer(g *graph, t transfer) bool {
 	if t.guardedStore {
 		n := g.val(t.v)
 		if n == nil {
-			return
+			return false
 		}
 		reach := reachForTransfer(g, t)
 		ptReg := map[*node]bool{}
@@ -68,18 +71,18 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 			ptReg[c] = true
 		}
 		st.checkUseAfter(g, t, n, ptReg, reach)
-		return
+		return false
 	}
 	borrowEscaped := st.checkBorrowEscape(g, t)
 	if sp, ok := st.spawnOf(g.fn, t.instr); ok && sp.Repeated && t.v == sp.fn && !borrowEscaped {
 		st.checkHandlerWrites(sp, t.pos)
 	}
 	if borrowEscaped && t.what != "captured by a goroutine" {
-		return
+		return true
 	}
 	n := g.val(t.v)
 	if n == nil {
-		return
+		return borrowEscaped
 	}
 	reg := g.region(n)
 	st.recordRegionNodes(len(reg))
@@ -88,7 +91,7 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 		st.report(t.pos, TransferCut, fmt.Sprintf(
 			"%s is %s, but its alias region has %d nodes (exceeding budget %d), so exhaustive ownership and use-after-transfer checks were cut short",
 			describe(t.v), t.what, len(reg), regionNodeBudget))
-		return
+		return borrowEscaped
 	}
 	reach := reachForTransfer(g, t)
 
@@ -146,6 +149,7 @@ func (st *state) checkTransfer(g *graph, t transfer) {
 			what, t.what, e.desc, st.at(e.pos)))
 	}
 	st.checkUseAfter(g, t, n, reg, reach)
+	return borrowEscaped
 }
 
 func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]bool, reach transferReach) {
@@ -501,6 +505,13 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 				st.report(t.pos, BorrowEscape, msg)
 				return true
 			}
+		}
+	}
+	if strings.HasSuffix(t.what, ", which passes it to a goroutine") {
+		if vr, name, kindStr := st.borrowFromVal(t.v); vr != nil {
+			msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: %s", name, kindStr, t.what)
+			st.report(t.pos, BorrowEscape, msg)
+			return true
 		}
 	}
 
@@ -1311,14 +1322,22 @@ func (st *state) borrowsInClosureValue(g *graph, v ssa.Value) []capturedBorrow {
 	return out
 }
 
+type borrowCallKey struct {
+	ins    ssa.Instruction
+	argIdx int
+}
+
 // checkBorrowCalls reports CAP003 when a stack-scoped borrow is passed to a callee parameter
 // whose summary indicates the callee transfers that parameter across a goroutine boundary
 // (FuncFact.Crosses), such as unannotated spawning helpers and generic spawning helpers.
-func (st *state) checkBorrowCalls(g *graph) {
+func (st *state) checkBorrowCalls(g *graph, alreadyReported map[borrowCallKey]bool) {
 	if g == nil || g.fn == nil {
 		return
 	}
-	checkArg := func(callIns *ssa.Call, sum *summary, paramIdx int, arg ssa.Value, calleeDesc string) {
+	checkArg := func(callIns *ssa.Call, sum *summary, paramIdx, argIdx int, arg ssa.Value, calleeDesc string) {
+		if alreadyReported[borrowCallKey{ins: callIns, argIdx: argIdx}] {
+			return
+		}
 		if sum == nil || sum.pessimistic || !sum.crosses(paramIdx) || sum.isIso(paramIdx) || sum.spawns(paramIdx) {
 			return
 		}
@@ -1346,7 +1365,7 @@ func (st *state) checkBorrowCalls(g *graph) {
 				for _, mFn := range targets {
 					sum := st.summary(mFn)
 					for i, a := range cc.Args {
-						checkArg(callIns, sum, i+1, a, calleeName(mFn))
+						checkArg(callIns, sum, i+1, i, a, calleeName(mFn))
 					}
 				}
 				continue
@@ -1357,7 +1376,7 @@ func (st *state) checkBorrowCalls(g *graph) {
 			if fn := cc.StaticCallee(); fn != nil {
 				sum := st.summary(fn)
 				for i, a := range cc.Args {
-					checkArg(callIns, sum, i, a, calleeName(fn))
+					checkArg(callIns, sum, i, i, a, calleeName(fn))
 				}
 				continue
 			}
@@ -1365,7 +1384,7 @@ func (st *state) checkBorrowCalls(g *graph) {
 				for _, t := range targets {
 					sum := st.summary(t.fn)
 					for i, a := range cc.Args {
-						checkArg(callIns, sum, i, a, calleeName(t.fn))
+						checkArg(callIns, sum, i, i, a, calleeName(t.fn))
 					}
 				}
 			} else if gf, gv := st.globalFuncFact(cc.Value); gf != nil {
@@ -1376,7 +1395,7 @@ func (st *state) checkBorrowCalls(g *graph) {
 					pessimistic:  gf.Summary.Unknown,
 				}
 				for i, a := range cc.Args {
-					checkArg(callIns, sum, i, a, gv.Name())
+					checkArg(callIns, sum, i, i, a, gv.Name())
 				}
 			}
 		}
