@@ -799,9 +799,7 @@ func (st *state) runMutexDataflow(fn *ssa.Function, seedCallerHolds bool) (inSta
 
 		if outStates[b] == nil || !outStates[b].equal(cur) {
 			outStates[b] = cur
-			for _, succ := range b.Succs {
-				work = append(work, succ)
-			}
+			work = append(work, b.Succs...)
 		}
 	}
 	return inStates, outStates
