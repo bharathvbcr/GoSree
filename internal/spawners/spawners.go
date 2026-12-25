@@ -31,6 +31,15 @@ type Spec struct {
 	// Wait is the receiver method that returns only after every callback started on the same
 	// receiver has returned, or "".
 	Wait string
+	// MinGo is the Go release that introduced this standard-library symbol (e.g. "go1.25"), or ""
+	// for symbols present in all supported Go versions or third-party packages. Future
+	// standard-library additions must set MinGo so analysis on older local Go toolchains skips
+	// unavailable symbols cleanly.
+	MinGo string
+	// Optional marks a third-party symbol added in a newer module version (such as
+	// (*golang.org/x/sync/errgroup.Group).TryGo) that may legitimately be absent when analyzing an
+	// older version of that module. Standard-library entries must never set Optional.
+	Optional bool
 }
 
 // Entry pairs a spawner's types.Func FullName with its Spec.
@@ -68,18 +77,18 @@ func (m Match) HasArg(idx int) bool {
 // the callee, like the type overrides in internal/kinds.
 var table = map[string]Spec{
 	"time.AfterFunc":                            {CallbackArg: 1},
-	"context.AfterFunc":                         {CallbackArg: 1},
-	"(*sync.WaitGroup).Go":                      {CallbackArg: 1, Wait: "(*sync.WaitGroup).Wait"},
+	"context.AfterFunc":                         {CallbackArg: 1, MinGo: "go1.21"},
+	"(*sync.WaitGroup).Go":                      {CallbackArg: 1, Wait: "(*sync.WaitGroup).Wait", MinGo: "go1.25"},
 	"(*golang.org/x/sync/errgroup.Group).Go":    {CallbackArg: 1, Wait: "(*golang.org/x/sync/errgroup.Group).Wait"},
-	"(*golang.org/x/sync/errgroup.Group).TryGo": {CallbackArg: 1, Wait: "(*golang.org/x/sync/errgroup.Group).Wait"},
+	"(*golang.org/x/sync/errgroup.Group).TryGo": {CallbackArg: 1, Wait: "(*golang.org/x/sync/errgroup.Group).Wait", Optional: true},
 	"(*testing.B).RunParallel":                  {CallbackArg: 1, Repeated: true},
 	"net/http.HandleFunc":                       {CallbackArg: 1, Repeated: true},
 	"(*net/http.ServeMux).HandleFunc":           {CallbackArg: 2, Repeated: true},
 	"net/http.Handle":                           {CallbackArg: 1, Repeated: true, HandlerMethod: "ServeHTTP"},
 	"(*net/http.ServeMux).Handle":               {CallbackArg: 2, Repeated: true, HandlerMethod: "ServeHTTP"},
 	"expvar.Publish":                            {CallbackArg: 1, Repeated: true, HandlerMethod: "String"},
-	"log/slog.New":                              {CallbackArg: 0, Repeated: true, HandlerMethod: "Handle"},
-	"runtime.AddCleanup":                        {CallbackArg: 1, PayloadArgs: []int{2}},
+	"log/slog.New":                              {CallbackArg: 0, Repeated: true, HandlerMethod: "Handle", MinGo: "go1.21"},
+	"runtime.AddCleanup":                        {CallbackArg: 1, PayloadArgs: []int{2}, MinGo: "go1.24"},
 	"runtime.SetFinalizer":                      {CallbackArg: 1, Boxed: true, SkipNil: true},
 }
 

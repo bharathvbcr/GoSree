@@ -42,10 +42,11 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"truncated futureInit": []byte{1 << 5, 0, 0, 0, 0, 0, 0, 0, 5, 'a', 'b'},
 		// Flags claim FutureWait (bit 6) with huge length.
 		"truncated futureWait": append([]byte{1 << 6, 0, 0, 0, 0, 0, 0, 0}, huge...),
-		// Flag bit 7 set (hasGlobalResult) with missing GlobalResult bool slice.
-		"truncated global result": {1 << 7, 0, 0, 0, 0, 0, 0, 0},
-		"empty":                   {},
-		"flags only":              {0},
+		// Flag bit 7 set (hasV3) with missing Moves/GlobalResult bool slices.
+		"truncated v3 moves":         {1 << 7, 0, 0, 0, 0, 0, 0, 0},
+		"truncated v3 global result": {1 << 7, 0, 0, 0, 0, 0, 0, 0, 0},
+		"empty":                      {},
+		"flags only":                 {0},
 	}
 	for name, data := range cases {
 		t.Run(name, func(t *testing.T) {
