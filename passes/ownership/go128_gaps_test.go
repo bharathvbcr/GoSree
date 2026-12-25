@@ -76,3 +76,71 @@ func CallMultiConvertPtrOnImm(x *ImmArr) {
 		t.Errorf("lines 28/32 (MultiConvert pointer write to //gosree:imm): expected SAFE005, got %v", byLine)
 	}
 }
+
+// A conversion of a string copies its bytes, so writing the result writes neither the //gosree:imm
+// value nor the package variable the string came from.
+func TestStringMultiConvertIsACopy(t *testing.T) {
+	src := `package p
+
+//gosree:imm
+type Imm struct {
+	str string
+}
+
+var name = "abc"
+
+func OfImm[S string | []byte](x *Imm) {
+	b := []byte(S(x.str))
+	b[0] = 1
+}
+
+func OfGlobal[S string | []byte]() {
+	b := []byte(S(name))
+	b[0] = 1
+}
+
+func copied[S string | []byte](s string) []byte { return []byte(S(s)) }
+
+func ThroughParam() {
+	b := copied[[]byte](name)
+	b[0] = 1
+}
+`
+	pkgs := loadTempModule(t, "1.27", map[string]string{"p/p.go": src})
+	g, err := checker.Analyze([]*analysis.Analyzer{ownership.Analyzer}, pkgs, nil)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	for _, act := range g.Roots {
+		for _, d := range act.Diagnostics {
+			t.Errorf("%s: %s", act.Package.Fset.Position(d.Pos), d.Message)
+		}
+	}
+}
+
+// Converting a slice to an array (not to an array pointer) copies the elements.
+func TestSliceToArrayValueIsACopy(t *testing.T) {
+	src := `package p
+
+//gosree:imm
+type Imm struct {
+	data [4]int
+}
+
+func Direct(x *Imm) int {
+	a := [2]int(x.data[:])
+	a[0] = 1
+	return a[0]
+}
+`
+	pkgs := loadTempModule(t, "1.27", map[string]string{"p/p.go": src})
+	g, err := checker.Analyze([]*analysis.Analyzer{ownership.Analyzer}, pkgs, nil)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	for _, act := range g.Roots {
+		for _, d := range act.Diagnostics {
+			t.Errorf("%s: %s", act.Package.Fset.Position(d.Pos), d.Message)
+		}
+	}
+}

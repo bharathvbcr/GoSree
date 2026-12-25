@@ -2165,6 +2165,9 @@ func isDerivedFrom(v, root ssa.Value) bool {
 		case *ssa.SliceToArrayPointer:
 			v = x.X
 		case *ssa.MultiConvert:
+			if ssautil.ConvertsString(x) {
+				return false
+			}
 			v = x.X
 		case *ssa.MakeInterface:
 			v = x.X

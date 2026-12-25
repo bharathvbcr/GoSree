@@ -4,6 +4,7 @@ package ssautil
 
 import (
 	"go/token"
+	"go/types"
 
 	"golang.org/x/tools/go/ssa"
 )
@@ -118,6 +119,19 @@ func ReachableAfter(start ssa.Instruction) func(ssa.Instruction) bool {
 	}
 }
 
+// anyString is the constraint interface{ ~string }.
+var anyString = types.NewInterfaceType(nil, []types.Type{
+	types.NewUnion([]*types.Term{types.NewTerm(true, types.Typ[types.String])}),
+}).Complete()
+
+// ConvertsString reports whether x converts a string, whatever types the
+// function is instantiated with. A string's bytes are immutable, so such a
+// conversion copies them: a write to its result never reaches the operand.
+func ConvertsString(x *ssa.MultiConvert) bool {
+	t := x.X.Type()
+	return t != nil && types.Satisfies(t, anyString)
+}
+
 // GlobalRoot follows field, index, slice, conversion, interface, phi, local
 // cell store, and single-result getter call steps back to a package variable.
 // If budget <= 0, DefaultGlobalWalkBudget is used.
@@ -179,6 +193,9 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 		case *ssa.SliceToArrayPointer:
 			v = x.X
 		case *ssa.MultiConvert:
+			if ConvertsString(x) {
+				return nil, false
+			}
 			v = x.X
 		case *ssa.Phi:
 			for _, e := range x.Edges {
@@ -274,6 +291,9 @@ func ParamRootIndex(v ssa.Value, callee *ssa.Function) int {
 		case *ssa.SliceToArrayPointer:
 			v = x.X
 		case *ssa.MultiConvert:
+			if ConvertsString(x) {
+				return -1
+			}
 			v = x.X
 		default:
 			return -1

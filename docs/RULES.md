@@ -50,6 +50,7 @@ Every finding makes the `gosree` driver exit with status 3 (`cmd/gosree/prefligh
 - Cross-package `unsafe.Pointer` exposure: exported type aliases of `unsafe.Pointer`, defined types whose underlying type is `unsafe.Pointer`, function parameters or return values carrying `unsafe.Pointer`, package variables exposing `unsafe.Pointer`, and map keys/values or interface method signatures that embed `unsafe.Pointer`.
 - Cgo invocations (`import "C"`). When the package is loaded, cgo has already replaced the import with generated files, so in a run against a cgo package the findings (`//go:linkname`, `//go:noescape`, functions without a body, `unsafe.Pointer`) are reported at positions inside cgo's generated files in the Go build cache, not at the `import "C"` line. The `cgo (import "C") bypasses Go's memory safety` message exists in `passes/unsafeban` but was not observed in this run.
 - Compiler directives that alter linkage or escape analysis (`//go:linkname`, `//go:noescape`).
+- Go 1.28 cgo bindings (`GOEXPERIMENT=cgobindings`): the pragmas `//cgo:dynload`, `//cgo:func` and `//cgo:var`, and uses of `runtime/cgo.Open` and `runtime/cgo.Library`. `runtime/cgo.Handle` stays allowed. As with other cgo code, the go command replaces the file before analysis and drops the pragmas, so a loaded package is reported at `cgo.Open`, `cgo.Library` and the generated files; the pragmas are reported where the source itself is analysed.
 - Assembly functions declared without a Go body (`func asmFunc()`).
 - Reflection that writes or exposes raw memory: `reflect.NewAt`, `Copy`, `Swapper`, `SliceAt`, `SliceHeader`/`StringHeader`, and the `reflect.Value` methods `Set*`, `UnsafeAddr`, `UnsafePointer`, `Pointer`, `Addr`, `Clear`, `Grow`, `Send`, `TrySend`.
 
@@ -911,7 +912,7 @@ func GoodCloseAfterSend() {
 ## SYNC002: Non-Copyable Sync Primitive Overwrite or Copy
 
 ### Semantics
-`SYNC002` (`passes/syncproto`) checks every non-copyable pointer-override `sync` and `sync/atomic` type from `internal/kinds/kinds.go` (`sync.Mutex`, `sync.RWMutex`, `sync.WaitGroup`, `sync.Once`, `sync.Cond`, `sync.Map`, `sync.Pool`, `sync/atomic.Bool`, `Int32`, `Int64`, `Uint32`, `Uint64`, `Uintptr`, `Pointer`, `Value`). It flags:
+`SYNC002` (`passes/syncproto`) checks every non-copyable pointer-override `sync` and `sync/atomic` type from `internal/kinds/kinds.go` (`sync.Mutex`, `sync.RWMutex`, `sync.WaitGroup`, `sync.Once`, `sync.Cond`, `sync.Map`, `sync.Pool`, `sync.Counter`, `sync/atomic.Bool`, `Int32`, `Int64`, `Uint32`, `Uint64`, `Uintptr`, `Pointer`, `Value`). It flags:
 - Overwriting (`*ssa.Store`) an instance that is shared across goroutines (directly or through a helper callee).
 - Copying an instance by value (`*ssa.UnOp` dereference, passing by value to `go f(mu)`, or sending by value over a channel).
 

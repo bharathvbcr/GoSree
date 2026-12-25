@@ -40,6 +40,14 @@ var barVar int
 //gosree:unsafe(SAFE001) intentional cgo func for testing
 //cgo:func barLib barFunc
 func barFunc() {}
+
+//cgo:function and //cgo:variable are not binding pragmas; neither is //cgo:other.
+//cgo:functions x
+//cgo:other x
+var notBound int
+
+// The pragma must start the comment: //cgo:func fooLib myFunc
+var mentioned int
 `,
 	})
 	if err != nil {

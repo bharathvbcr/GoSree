@@ -37,6 +37,15 @@ var cgoMembers = map[string]bool{
 	"Open": true, "Library": true,
 }
 
+// cgoPragmas are the Go 1.28 cgo binding pragmas (GOEXPERIMENT=cgobindings) that link native code
+// or data into the program, and what each does. //cgo:type and //cgo:const only copy a C
+// declaration and are not listed.
+var cgoPragmas = map[string]string{
+	"dynload": "dynamically loads native C libraries",
+	"var":     "binds native C variables",
+	"func":    "binds native C functions",
+}
+
 func run(pass *analysis.Pass) (any, error) {
 	ix := pass.ResultOf[annot.Analyzer].(*annot.Index)
 	report := func(n ast.Node, msg string) {
@@ -57,12 +66,8 @@ func run(pass *analysis.Pass) (any, error) {
 					report(c, "//go:linkname reaches unexported symbols and bypasses type safety")
 				} else if strings.HasPrefix(c.Text, "//go:noescape") {
 					report(c, "//go:noescape disables escape analysis and bypasses Go's memory safety")
-				} else if strings.HasPrefix(c.Text, "//cgo:dynload") {
-					report(c, "//cgo:dynload dynamically loads native C libraries and bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
-				} else if strings.HasPrefix(c.Text, "//cgo:var") {
-					report(c, "//cgo:var binds native C variables and bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
-				} else if strings.HasPrefix(c.Text, "//cgo:func") {
-					report(c, "//cgo:func binds native C functions and bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
+				} else if d, ok := ast.ParseDirective(c.Pos(), c.Text); ok && d.Tool == "cgo" && cgoPragmas[d.Name] != "" {
+					report(c, "//cgo:"+d.Name+" "+cgoPragmas[d.Name]+" and bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 				}
 			}
 		}

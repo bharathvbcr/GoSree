@@ -493,6 +493,9 @@ func (st *state) traceImmAddr(v ssa.Value, seen map[ssa.Value]bool) (types.Type,
 			}
 			x = a.X
 		case *ssa.MultiConvert:
+			if ssautil.ConvertsString(a) {
+				return immType, x, firstPos // the result is a copy: a write to it does not reach the imm value
+			}
 			if t := pointee(a.X.Type()); t != nil && st.isImmNamed(t) && immType == nil {
 				immType = t
 			}
