@@ -428,6 +428,7 @@ flowchart TD
 
     subgraph passes_borrow_internals ["passes/borrow (Internal Modules)"]
         passes_borrow_storage["storage.go (BORROW001)"]
+        passes_borrow_convert["convert.go (what a conversion copies)"]
         passes_borrow_check["check.go (BORROW002-004 NLL)"]
     end
     passes_borrow -.-> passes_borrow_internals

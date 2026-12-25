@@ -194,7 +194,7 @@ A milestone is complete when its check command exits 0. The stress suite takes m
 
 ## Build Prerequisites
 
-With cgo on a unix target, build and stage the Rust archive before the Go binary, with the gusset checkout as a sibling directory (`../gusset`, which `rust/gusset-engine` depends on by path), at the commit `go.mod` pins. `scripts/stage-gusset.sh` runs that checkout's `tools/gussetseal` to strip LTO bitcode, so no `objcopy` is needed:
+With cgo on a unix target, build and stage the Rust archive before the Go binary, with the gusset checkout as a sibling directory (`../gusset`, which `rust/gusset-engine` depends on by path), at the commit `go.mod` pins. `scripts/stage-gusset.sh` strips LTO bitcode with `tools/gussetseal` from the gusset module `go.mod` pins, not from that checkout. `gussetseal` needs an `objcopy`: `$OBJCOPY`, `llvm-objcopy`, rustup's `llvm-tools` component or, on Linux, the system's:
 
 ```bash
 (cd rust && cargo build --release)   # produces rust/target/release/libgusset.a

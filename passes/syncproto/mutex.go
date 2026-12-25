@@ -1,7 +1,6 @@
 package syncproto
 
 import (
-	"cmp"
 	"fmt"
 	"go/token"
 	"go/types"
@@ -106,9 +105,16 @@ type mutexChecker struct {
 	madeBy map[*ssa.Function]*ssa.MakeClosure
 	stable map[ssa.Value]ssa.Value
 	class  map[lockKey]lockClass
-	// deferOrder numbers the defer statements of each function by block, then by place in it.
-	deferOrder map[*ssa.Defer]int
-	freed      classSet // the classes that some function unlocks without having locked them
+	// defers are the defer statements of each function, by block and then by place in it, and deferAt
+	// is the place of each in that list.
+	defers  map[*ssa.Function][]*ssa.Defer
+	deferAt map[*ssa.Defer]int
+	freed   classSet // the classes that some function unlocks without having locked them
+	// panics is whether it matters what is locked when a function panics: some function unlocks a
+	// field or package variable that it has not locked.
+	panics bool
+	// recovers is whether this package calls recover. Only then is a nil pointer taken for a way out.
+	recovers bool
 	// handedOff are the classes that a goroutine or a function value may unlock for another function.
 	handedOff classSet
 	// leftLocked are the classes that may be locked while code runs that did not lock them and is not
@@ -119,7 +125,7 @@ type mutexChecker struct {
 func (st *state) checkMutexes() {
 	m := &mutexChecker{
 		st: st, funcs: map[*ssa.Function]*mutexFunc{}, madeBy: map[*ssa.Function]*ssa.MakeClosure{},
-		stable: map[ssa.Value]ssa.Value{}, class: map[lockKey]lockClass{}, deferOrder: map[*ssa.Defer]int{}, freed: classSet{},
+		stable: map[ssa.Value]ssa.Value{}, class: map[lockKey]lockClass{}, defers: map[*ssa.Function][]*ssa.Defer{}, deferAt: map[*ssa.Defer]int{}, freed: classSet{},
 		handedOff: classSet{}, leftLocked: classSet{},
 	}
 	var add func(fn *ssa.Function)
@@ -160,6 +166,11 @@ func (st *state) checkMutexes() {
 	for _, f := range m.funcs {
 		m.freed.addAll(f.frees)
 	}
+	for c := range m.freed {
+		if _, ok := c.(*types.Var); ok {
+			m.panics = true
+		}
+	}
 	m.findHandOffs()
 	m.findHeldEntries(flows)
 	for _, fn := range m.order {
@@ -180,8 +191,14 @@ func (m *mutexChecker) collectClosures() {
 	for _, fn := range m.order {
 		for _, b := range fn.Blocks {
 			for _, ins := range b.Instrs {
+				if call := callOf(ins); call != nil {
+					if b, ok := call.Value.(*ssa.Builtin); ok && b.Name() == "recover" {
+						m.recovers = true
+					}
+				}
 				if d, ok := ins.(*ssa.Defer); ok {
-					m.deferOrder[d] = len(m.deferOrder)
+					m.deferAt[d] = len(m.defers[fn])
+					m.defers[fn] = append(m.defers[fn], d)
 				}
 				if mc, ok := ins.(*ssa.MakeClosure); ok {
 					f := mc.Fn.(*ssa.Function)
@@ -267,6 +284,9 @@ func (m *mutexChecker) summarise() bool {
 		f := m.funcs[fn]
 		for _, b := range fn.Blocks {
 			for _, ins := range b.Instrs {
+				if waits(ins) {
+					f.unknown = true // other goroutines run meanwhile
+				}
 				call := callOf(ins)
 				if call == nil {
 					continue
@@ -471,6 +491,14 @@ func setWhereDeclared(alloc *ssa.Alloc, set ssa.Value) bool {
 	return false
 }
 
+type deferred uint8
+
+const (
+	notDeferred deferred = iota
+	mayBeDeferred
+	isDeferred
+)
+
 type held struct {
 	write bool
 	read  int // how often, up to maxReads
@@ -489,8 +517,8 @@ type lockState struct {
 	fresh map[ssa.Value]bool
 	// locked are the classes of which this function has locked one and not unlocked one since.
 	locked classSet
-	// defers are the deferred calls that will run (true) or may run (false).
-	defers map[*ssa.Defer]bool
+	// defers says of each of the function's defer statements (mutexChecker.defers) whether it will run.
+	defers []deferred
 	// stuck means that a Lock on some way here blocks forever, so what follows is not worth a report.
 	stuck bool
 	// relocked is where each mutex was locked while locked, the latest on every way here.
@@ -500,14 +528,14 @@ type lockState struct {
 func (s *lockState) clone() *lockState {
 	return &lockState{
 		held: maps.Clone(s.held), may: maps.Clone(s.may), free: maps.Clone(s.free),
-		fresh: maps.Clone(s.fresh), locked: maps.Clone(s.locked), defers: maps.Clone(s.defers), stuck: s.stuck,
+		fresh: maps.Clone(s.fresh), locked: maps.Clone(s.locked), defers: slices.Clone(s.defers), stuck: s.stuck,
 		relocked: maps.Clone(s.relocked),
 	}
 }
 
 func (s *lockState) equal(o *lockState) bool {
 	return maps.Equal(s.held, o.held) && maps.Equal(s.may, o.may) && maps.Equal(s.free, o.free) &&
-		maps.Equal(s.fresh, o.fresh) && maps.Equal(s.locked, o.locked) && maps.Equal(s.defers, o.defers) && s.stuck == o.stuck &&
+		maps.Equal(s.fresh, o.fresh) && maps.Equal(s.locked, o.locked) && slices.Equal(s.defers, o.defers) && s.stuck == o.stuck &&
 		maps.Equal(s.relocked, o.relocked)
 }
 
@@ -531,12 +559,9 @@ func (s *lockState) meet(o *lockState) {
 	maps.DeleteFunc(s.free, func(k lockKey, _ bool) bool { return !o.free[k] })
 	maps.DeleteFunc(s.fresh, func(v ssa.Value, _ bool) bool { return !o.fresh[v] })
 	maps.DeleteFunc(s.locked, func(c lockClass, _ bool) bool { return !o.locked[c] })
-	for d, must := range s.defers {
-		s.defers[d] = must && o.defers[d]
-	}
-	for d := range o.defers {
-		if _, ok := s.defers[d]; !ok {
-			s.defers[d] = false
+	for i, d := range o.defers {
+		if s.defers[i] != d {
+			s.defers[i] = mayBeDeferred
 		}
 	}
 }
@@ -549,6 +574,7 @@ const (
 	evFree                     // an unlock that this function has no lock for
 	evCall                     // a call, or a deferred call that runs
 	evReturn
+	evPanic  // an instruction that may panic, with something locked
 	evRelock // a Lock of what this function may have locked already
 )
 
@@ -569,7 +595,7 @@ type lockEvent struct {
 func (m *mutexChecker) flow(fn *ssa.Function, emit func(lockEvent)) map[*ssa.BasicBlock]*lockState {
 	in := map[*ssa.BasicBlock]*lockState{fn.Blocks[0]: {
 		held: map[lockKey]held{}, may: map[lockKey]held{}, free: map[lockKey]bool{},
-		fresh: map[ssa.Value]bool{}, locked: classSet{}, defers: map[*ssa.Defer]bool{},
+		fresh: map[ssa.Value]bool{}, locked: classSet{}, defers: make([]deferred, len(m.defers[fn])),
 		relocked: map[lockKey]token.Pos{},
 	}}
 	// Each pass can only narrow a state, or widen may, over the locks and defers that fn names, so
@@ -661,6 +687,15 @@ func (m *mutexChecker) step(s *lockState, ins ssa.Instruction, emit func(lockEve
 		maps.DeleteFunc(s.free, func(k lockKey, _ bool) bool { return same(k) })
 		delete(s.fresh, v)
 	}
+	if m.panics && len(s.may) > 0 && m.mayPanic(s, ins) {
+		emit(lockEvent{kind: evPanic, state: s})
+	}
+	if waits(ins) {
+		// Meanwhile another goroutine may lock, or unlock for this one.
+		clear(s.held)
+		clear(s.free)
+		clear(s.fresh)
+	}
 	switch x := ins.(type) {
 	case *ssa.Alloc:
 		if nonCopyableTypeName(x.Type().Underlying().(*types.Pointer).Elem()) != "" {
@@ -676,31 +711,114 @@ func (m *mutexChecker) step(s *lockState, ins ssa.Instruction, emit func(lockEve
 	case *ssa.Go:
 		clear(s.free)
 		clear(s.fresh)
-	case *ssa.Select, *ssa.Send:
-		// While this waits, another goroutine may lock, or unlock for this one.
-		clear(s.held)
-		clear(s.free)
-		clear(s.fresh)
-	case *ssa.UnOp:
-		if x.Op == token.ARROW {
-			clear(s.held)
-			clear(s.free)
-			clear(s.fresh)
-		}
 	case *ssa.Call:
 		m.call(s, x.Common(), x.Pos(), true, emit)
 	case *ssa.Defer:
-		s.defers[x] = true
+		s.defers[m.deferAt[x]] = isDeferred
 	case *ssa.RunDefers:
-		ds := slices.SortedFunc(maps.Keys(s.defers), func(a, b *ssa.Defer) int {
-			return cmp.Compare(m.deferOrder[b], m.deferOrder[a])
-		})
-		for _, d := range ds {
-			m.call(s, d.Common(), d.Pos(), s.defers[d], emit)
+		for i, d := range slices.Backward(m.defers[x.Parent()]) {
+			if s.defers[i] != notDeferred {
+				m.call(s, d.Common(), d.Pos(), s.defers[i] == isDeferred, emit)
+			}
 		}
 	case *ssa.Return:
 		emit(lockEvent{kind: evReturn, state: s})
 	}
+}
+
+// waits reports whether ins may wait for another goroutine at a channel.
+func waits(ins ssa.Instruction) bool {
+	switch x := ins.(type) {
+	case *ssa.Select, *ssa.Send:
+		return true
+	case *ssa.UnOp:
+		return x.Op == token.ARROW
+	}
+	return false
+}
+
+// mayPanic reports whether ins may end the function by a panic. Going through a pointer to what holds a
+// mutex that is locked here does not: locking it went through the same pointer.
+func (m *mutexChecker) mayPanic(s *lockState, ins ssa.Instruction) bool {
+	deref := func(p ssa.Value) bool {
+		if !m.recovers {
+			return false
+		}
+		switch p.(type) {
+		case *ssa.Alloc, *ssa.Global, *ssa.FieldAddr, *ssa.IndexAddr, *ssa.FreeVar:
+			return false
+		}
+		root := m.keyOf(p).root
+		for k := range s.may {
+			if k.root == root {
+				return false
+			}
+		}
+		return true
+	}
+	switch x := ins.(type) {
+	case *ssa.Panic, *ssa.IndexAddr, *ssa.Index, *ssa.Slice, *ssa.SliceToArrayPointer, *ssa.MapUpdate, *ssa.Send,
+		*ssa.Select, *ssa.MakeSlice, *ssa.MakeChan:
+		return true
+	case *ssa.TypeAssert:
+		return !x.CommaOk
+	case *ssa.BinOp:
+		b, basic := x.X.Type().Underlying().(*types.Basic)
+		switch x.Op {
+		case token.QUO, token.REM, token.SHL, token.SHR:
+			_, constant := x.Y.(*ssa.Const)
+			return !constant && (!basic || b.Info()&types.IsInteger != 0)
+		case token.EQL, token.NEQ:
+			return !basic && types.IsInterface(x.X.Type()) // of a type that is not comparable
+		}
+	case *ssa.Lookup:
+		_, isMap := x.X.Type().Underlying().(*types.Map)
+		return !isMap || types.IsInterface(x.Index.Type())
+	case *ssa.FieldAddr:
+		return deref(x.X)
+	case *ssa.UnOp:
+		return x.Op == token.MUL && deref(x.X)
+	case *ssa.Store:
+		return deref(x.Addr)
+	case *ssa.Call:
+		if op, _, _ := mutexCall(x.Common()); op != "" {
+			return false
+		}
+		if b, ok := x.Call.Value.(*ssa.Builtin); ok {
+			return b.Name() == "close" || b.Name() == "delete"
+		}
+		return m.callee(x.Common()) != nil || runsUnknown(x.Common())
+	}
+	return false
+}
+
+// leftByPanic is what may stay locked if the function panics in state s: what no deferred call that is
+// sure to run unlocks.
+func (m *mutexChecker) leftByPanic(fn *ssa.Function, s *lockState) classSet {
+	left := classSet{}
+	for k := range s.may {
+		c := m.class[k]
+		if m.leftLocked[c] || !m.freed[c] {
+			continue
+		}
+		unlocks := func(d *ssa.Defer) bool {
+			if op, recv, _ := mutexCall(d.Common()); op != "" {
+				return (op == "Unlock" || op == "RUnlock") && m.keyOf(recv) == k
+			}
+			g := m.callee(d.Common())
+			return g != nil && g.frees[c]
+		}
+		sure := false
+		for i, d := range m.defers[fn] {
+			if sure = s.defers[i] == isDeferred && unlocks(d); sure {
+				break
+			}
+		}
+		if !sure {
+			left[c] = true
+		}
+	}
+	return left
 }
 
 // call applies a call. sure is false for a deferred call that may not have been deferred.
@@ -768,7 +886,9 @@ func (m *mutexChecker) call(s *lockState, call *ssa.CallCommon, pos token.Pos, s
 			other.read = max(other.read-1, 0)
 		}
 		m.forgetLocked(s, classSet{c: true})
-		dropLock(s.may, k, write)
+		if sure {
+			dropLock(s.may, k, write)
+		}
 		if other != (held{}) {
 			s.held[k] = other // still locked, in the other mode or for another read
 		} else {
@@ -961,6 +1081,9 @@ func (m *mutexChecker) findHeldEntries(flows map[*ssa.Function]map[*ssa.BasicBlo
 				matched[ev.relocked] = true
 			case evRelock:
 				m.leftLocked[ev.class] = true
+			case evPanic:
+				// Whoever recovers may call a function that unlocks it.
+				m.leftLocked.addAll(m.leftByPanic(fn, ev.state))
 			case evReturn:
 				m.leftLocked.addAll(mayClasses(ev.state))
 			case evCall:
@@ -1009,7 +1132,7 @@ func (m *mutexChecker) report(fn *ssa.Function, ev lockEvent) {
 		case ev.relocked.IsValid():
 			if !m.ownsUnlock(ev.class) {
 				m.st.report(ev.relocked, CategoryMutex, "Lock of a mutex that this function has already locked:"+
-					" it blocks forever or, if another goroutine unlocks it, the second Unlock here fails")
+					" it blocks forever or, if another goroutine unlocks it, a second Unlock of it here fails")
 			}
 		case ev.state.stuck, ev.held && !m.ownsUnlock(ev.class):
 		default:

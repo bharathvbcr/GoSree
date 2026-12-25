@@ -141,3 +141,114 @@ func BoundLock() {
 	lock()
 	mu.Unlock()
 }
+
+// keeper's begin unlocks before it returns, or leaves that to end.
+type keeper struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (k *keeper) begin(keep bool) int {
+	k.mu.Lock()
+	if !keep {
+		defer k.mu.Unlock()
+	}
+	k.n++
+	return k.n
+}
+
+func (k *keeper) end() { k.mu.Unlock() }
+
+// table's set may panic with the mutex locked, and recovery unlocks it.
+type table struct {
+	mu sync.Mutex
+	xs []int
+}
+
+func (t *table) set(i int) {
+	t.mu.Lock()
+	t.xs[i]++
+	t.mu.Unlock()
+}
+
+func (t *table) recovery() {
+	if recover() != nil {
+		t.mu.Unlock()
+	}
+}
+
+type checked struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (c *checked) add(n int) {
+	c.mu.Lock()
+	if n < 0 {
+		panic("negative")
+	}
+	c.n += n
+	c.mu.Unlock()
+}
+
+func (c *checked) recovery() {
+	if recover() != nil {
+		c.mu.Unlock()
+	}
+}
+
+// guarded cannot be left locked by a panic, so its Unlock alone is wrong.
+type guarded struct {
+	mu sync.Mutex
+	xs []int
+	n  int
+}
+
+func (g *guarded) set(i int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.xs[i]++
+}
+
+func (g *guarded) inc() {
+	g.mu.Lock()
+	g.n++
+	g.mu.Unlock()
+}
+
+func (g *guarded) wrong() {
+	g.mu.Unlock() // want "SYNC004: Unlock of mu, which is not locked here"
+}
+
+// handoff's producer locks the mutex and signals; the wait for it is in a helper.
+type handoff struct {
+	mu    sync.Mutex
+	ready chan int
+	n     int
+}
+
+func (h *handoff) wait() { <-h.ready }
+
+func (h *handoff) consume() {
+	h.mu.Lock()
+	h.n = 0
+	h.mu.Unlock()
+	h.wait()
+	h.n++
+	h.mu.Unlock()
+}
+
+func (h *handoff) produce() {
+	h.mu.Lock()
+	h.n++
+	h.ready <- 1
+}
+
+func waitVia(h *handoff) { h.wait() }
+
+func (h *handoff) consumeVia() {
+	h.mu.Lock()
+	h.mu.Unlock()
+	waitVia(h)
+	h.mu.Unlock()
+}
