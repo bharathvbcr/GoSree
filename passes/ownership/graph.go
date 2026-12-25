@@ -93,23 +93,23 @@ type transfer struct {
 }
 
 type graph struct {
-	st         *state
-	fn         *ssa.Function
-	alias      *alias.Graph[[]event]
-	transfers  []transfer
+	st                *state
+	fn                *ssa.Function
+	alias             *alias.Graph[[]event]
+	transfers         []transfer
 	final             map[ssa.Value]bool
 	deadCellStores    map[*ssa.Store]bool
 	preOverwriteLoads map[*ssa.UnOp][]*ssa.Store
 	ownedFree         bool
-	rev        map[*node][]*node
-	defers     []*ssa.Defer
-	idx        map[ssa.Instruction]int
-	regions    map[*node]map[*node]bool
-	regionVals map[*node][]ssa.Value
-	classVals  map[*node][]ssa.Value
-	reach      *cfgReach
-	regStack   []*node
-	astIdx     *funcASTIndex
+	rev               map[*node][]*node
+	defers            []*ssa.Defer
+	idx               map[ssa.Instruction]int
+	regions           map[*node]map[*node]bool
+	regionVals        map[*node][]ssa.Value
+	classVals         map[*node][]ssa.Value
+	reach             *cfgReach
+	regStack          []*node
+	astIdx            *funcASTIndex
 	// cutCalls are the calls whose callees could not all be found while they pass an argument one
 	// of them could publish (applyCallContract). checkTransfers reports them (TransferCut).
 	cutCalls []ssa.Instruction
