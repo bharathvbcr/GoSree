@@ -31,7 +31,7 @@ flowchart TD
         Borrow["Second-Class Borrow Checker\n(passes/borrow, borrow)\nBORROW001 - BORROW004"]
         Ownership["Ownership & Capabilities Pass\n(passes/ownership, safeownership)\nSAFE002 - SAFE006, SAFE008 - SAFE010, CAP003"]
         ErrCheck["Error Discipline Pass\n(passes/errcheck, safeerr)\nERR001 - ERR005"]
-        SyncProto["Sync Primitive Protocol Pass\n(passes/syncproto, syncproto)\nSYNC001 - SYNC003"]
+        SyncProto["Sync Primitive Protocol Pass\n(passes/syncproto, syncproto)\nSYNC001 - SYNC004"]
         Stale["Stale Escape-Hatch Pass\n(internal/annot/stale, safestale)\nSAFE007 (stale //gosree:unsafe)"]
     end
 
@@ -146,7 +146,7 @@ sequenceDiagram
     and Sync Primitive Protocols
         Driver->>Sync: Run syncproto (Requires: safeannot, buildssa)
         Sync->>Sync: Interprocedural channel, non-copyable primitive, and WaitGroup protocol checks
-        Sync-->>Driver: Diagnostics (SYNC001-SYNC003) and FuncFacts
+        Sync-->>Driver: Diagnostics (SYNC001-SYNC004) and FuncFacts
     end
 
     Note over Driver: Each pass mutes a finding itself through annot.Index when a //gosree:unsafe scope covers it
