@@ -52,6 +52,7 @@ func (st *state) checkTransfers(g *graph) {
 		st.checkHandlerWrites(fs, pos)
 		st.transferMuted, st.transferAt = false, token.NoPos
 	}
+	st.recordUseAfterSteps(g.bfsSteps)
 }
 
 func (st *state) isGuardedStoreExempt(fn *ssa.Function, t transfer) bool {
@@ -239,8 +240,17 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 				return held >= lockRead
 			}
 		}
-		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, nil, &st.useScratch, skipUse, ignoreUse)
+		u, ok, cut := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, nil, &st.useScratch, skipUse, ignoreUse)
+		if cut {
+			st.budgets.UseAfterStepCuts++
+			st.report(t.pos, UseAfterCut, fmt.Sprintf(
+				"%s is %s, but the use-after-transfer walk for this function reached its %d-step budget before checking all reachable uses",
+				describe(t.v), t.what, useAfterStepBudget))
+		}
 		if !ok {
+			if cut {
+				break
+			}
 			continue
 		}
 		cat := UseAfter
@@ -251,7 +261,11 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		}
 		st.report(u.pos, cat, fmt.Sprintf("%s is used after it was %s%s%s",
 			describe(w), t.what, st.at(t.pos), note))
+		if cut {
+			break
+		}
 	}
+	// These two checks do not walk the CFG, so they run also when the walk above was cut.
 	st.checkSpawnInvalidators(g, t, reach)
 	st.checkDeferredUse(g, t, reg, reach)
 }
