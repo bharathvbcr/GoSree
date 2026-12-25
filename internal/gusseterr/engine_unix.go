@@ -3,10 +3,11 @@
 package gusseterr
 
 /*
+#include <stdint.h>
 #cgo noescape gosree_gusset_init
 #cgo nocallback gosree_gusset_init
 #cgo LDFLAGS: -L${SRCDIR}/../../rust/target/gusset
-int gosree_gusset_init(void);
+int32_t gosree_gusset_init(void);
 */
 import "C"
 

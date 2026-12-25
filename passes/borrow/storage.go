@@ -1408,6 +1408,19 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 		}
 	}
 
+	// carryConversion marks the result of a conversion as its operand x is marked, if it aliases x.
+	carryConversion := func(conv, x ssa.Value) {
+		if !conversionCarry(x.Type(), conv.Type()).alias {
+			return
+		}
+		if isBorrowVal[x] {
+			isBorrowVal[conv] = true
+		}
+		if fld, ok := structHoldsBorrow[x]; ok {
+			structHoldsBorrow[conv] = fld
+		}
+	}
+
 	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		switch ins := ins.(type) {
 		case *ssa.Store:
@@ -1681,6 +1694,9 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				if !canHoldBorrow(ins.Type()) {
 					break
 				}
+				if loadsSliceElements(ins.X) {
+					break // copies of the elements, like a load through s[i]
+				}
 				if isBorrowVal[ins.X] {
 					isBorrowVal[ins] = true
 				}
@@ -1728,12 +1744,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 		default:
 			if val, ok := ins.(ssa.Value); ok {
 				if src, ok := ssawalk.ConversionOperand(val); ok {
-					if isBorrowVal[src] {
-						isBorrowVal[val] = true
-					}
-					if fld, ok := structHoldsBorrow[src]; ok {
-						structHoldsBorrow[val] = fld
-					}
+					carryConversion(val, src)
 				}
 			}
 
@@ -2140,7 +2151,12 @@ func isDerivedFrom(v, root ssa.Value) bool {
 				return false
 			}
 			v = x.X
-		} else if next, ok := ssawalk.Step(v, ssawalk.AllProjections|ssawalk.Interfaces); ok {
+		} else if src, ok := ssawalk.ConversionOperand(v); ok {
+			if conversionCarry(src.Type(), v.Type()) == (carry{}) {
+				return false
+			}
+			v = src
+		} else if next, ok := ssawalk.Step(v, ssawalk.Projections|ssawalk.Interfaces); ok {
 			v = next
 		} else {
 			return v == root
