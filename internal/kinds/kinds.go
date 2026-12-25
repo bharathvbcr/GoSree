@@ -42,6 +42,7 @@ var overrides = []Override{
 	{"error", false, "assumed: error values are not mutated after creation (convention, not checked)"},
 	{"time.Time", false, "value type; its *Location is never mutated after creation"},
 	{"time.Location", true, "never mutated after creation"},
+	{"net/netip.Addr", false, "comparable immutable value type; its unexported unique.Handle[addrDetail] is never mutated"},
 	{"reflect.Type", false, "type descriptors are immutable"},
 	{"regexp.Regexp", true, "documented safe for concurrent use"},
 	{"log.Logger", true, "documented safe for concurrent use"},

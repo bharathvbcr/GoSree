@@ -16,7 +16,7 @@ Done:
 - one `cmd/gosree` driver, whose preflight sets the exit status (0 clean, 1 no verdict, 2 usage,
   3 findings), refuses `-fix` and `-diff`, and hands `-tags` to the go command;
 - standard-library concurrent container capability contracts (`capContracts`: `atomic.Pointer`, `atomic.Value`,
-  `sync.Map`, `sync.Pool`, `context.WithValue`), preventing publication races and torn-header corruption statically;
+  `sync.Map`, `sync.Pool`), preventing publication races and torn-header corruption statically;
 - lockset fixpoint convergence with path-prefix widening and DAG post-order worklist, eliminating self-hosting CPU hangs;
 - alias graph union-by-size and deterministic SSA value tie-breaking (`compareSSAValOrder`), resolving `RB-ORDER`;
 - NLL same-line, loop-carried back-edge, and backward-`goto` borrow tracking;

@@ -186,9 +186,8 @@ var capContracts = map[string]capContract{
 		displayName:      "context.WithoutCancel",
 		minGo:            "go1.21",
 	},
+	// What a context carries is transferred where the context is (carried.go).
 	"context.WithValue": {
-		publishArgs:      []int{1, 2},
-		what:             "stored in shared context.Context via context.WithValue",
 		shareableResults: []int{0},
 		displayName:      "context.WithValue",
 	},
@@ -481,8 +480,7 @@ func capContractFor(fn *ssa.Function) (capContract, bool) {
 
 func isCapContractTransferWhat(what string) bool {
 	return strings.HasPrefix(what, "published via ") ||
-		strings.HasPrefix(what, "returned to ") ||
-		strings.HasPrefix(what, "stored in shared ")
+		strings.HasPrefix(what, "returned to ")
 }
 
 // unwrapPublishedArg strips interface/type wrappers (`any(x)`) so publishing a shareable value

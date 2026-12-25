@@ -72,7 +72,18 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 		st.checkUseAfter(g, t, n, ptReg, reach)
 		return false
 	}
-	borrowEscaped := st.checkBorrowEscape(g, t)
+	if t.via != nil {
+		// Where the closure that captured the context holds the value as well, the value's own
+		// transfer is the closure's.
+		if vn, in := g.val(t.v), g.val(t.via); vn != nil && in != nil && slices.Contains(g.pointsTo(in), vn.Find()) {
+			return false
+		}
+		if vr, name, kindStr := st.borrowFromVal(t.v); vr != nil {
+			st.report(t.pos, BorrowEscape, fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: %s", name, kindStr, t.what))
+			return true
+		}
+	}
+	borrowEscaped := t.via == nil && st.checkBorrowEscape(g, t)
 	if sp, ok := st.spawnOf(g.fn, t.instr); ok && sp.Repeated && t.v == sp.fn && !borrowEscaped {
 		st.checkHandlerWrites(sp, t.pos)
 	}
@@ -106,6 +117,10 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 			case evEscape:
 				// An escape after the move is itself a use after the move; SAFE003 reports it.
 				if e.instr != nil && reach.after(e.instr) {
+					continue
+				}
+				// A context is handed to as many goroutines and functions as want it.
+				if t.via != nil && e.inContext {
 					continue
 				}
 				escape = append(escape, e)
@@ -166,6 +181,20 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			}
 		}
 	}
+	contexts := map[ssa.Value]bool{}
+	if !t.guardedStore && t.via == nil {
+		// A context the same call or go statement hands over is shared, as in a server's loop that
+		// starts each connection's goroutine with its own state and the one context.
+		held := slices.DeleteFunc(g.contextsHolding(reg), func(c ssa.Value) bool {
+			return slices.ContainsFunc(g.transfers, func(o transfer) bool {
+				return o.via != nil && o.instr == t.instr && g.carriedBy(o.via).seen[c]
+			})
+		})
+		for _, c := range held {
+			contexts[c] = true
+		}
+		vals = append(slices.Clip(vals), held...)
+	}
 	var locksBefore map[ssa.Instruction]lockset
 	if t.guardedStore && t.guardedSlot.known {
 		gs := st.ensureGuardSummaries(st.globalFns)
@@ -195,6 +224,12 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			joinsReady = true
 		}
 		var ignoreUse func(ssa.Instruction) bool
+		skip := skipUse
+		if contexts[w] {
+			skip = func(ins ssa.Instruction, w ssa.Value) bool {
+				return contextUseIsShared(ins, w) || (skipUse != nil && skipUse(ins, w))
+			}
+		}
 		if t.guardedStore && locksBefore != nil {
 			muPath := t.guardedSlot.muPath
 			curW := w
@@ -238,7 +273,7 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 				return held >= lockRead
 			}
 		}
-		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, nil, &st.useScratch, skipUse, ignoreUse)
+		u, ok := useAfterForGraph(g, t.instr, t.caseBlock, w, joins, nil, &st.useScratch, skip, ignoreUse)
 		if !ok {
 			continue
 		}
@@ -587,6 +622,27 @@ func (st *state) borrowFromExprInSyntax(expr ast.Expr, syntax ast.Node, resolved
 				}
 				if v, ok := st.pass.TypesInfo.Defs[id].(*types.Var); ok && v != nil {
 					return v, id.Name, kStr
+				}
+			}
+		}
+		if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
+			if fnObj, ok := st.pass.TypesInfo.Uses[sel.Sel].(*types.Func); ok {
+				switch fnObj.Origin().FullName() {
+				case "context.WithValue":
+					if len(call.Args) == 3 {
+						if bVr, bName, kStr := st.borrowFromExprInSyntax(call.Args[2], syntax, resolved); bVr != nil {
+							return bVr, bName, kStr
+						}
+						if bVr, bName, kStr := st.borrowFromExprInSyntax(call.Args[0], syntax, resolved); bVr != nil {
+							return bVr, bName, kStr
+						}
+					}
+				case "(*net/http.Request).WithContext":
+					if len(call.Args) == 1 {
+						if bVr, bName, kStr := st.borrowFromExprInSyntax(call.Args[0], syntax, resolved); bVr != nil {
+							return bVr, bName, kStr
+						}
+					}
 				}
 			}
 		}
@@ -1125,6 +1181,12 @@ func (st *state) findBorrowsInLitInSyntax(fl *ast.FuncLit, outerSyntax ast.Node,
 					res = append(res, capturedBorrow{vr: vr, name: vr.Name(), kindStr: kStr})
 				}
 			} else if outerSyntax != nil {
+				if bVr, bName, bKind := st.resolveBorrowVarInSyntax(vr, outerSyntax, map[*types.Var]bool{}); bVr != nil {
+					if !seen[bVr] {
+						seen[bVr] = true
+						res = append(res, capturedBorrow{vr: bVr, name: bName, kindStr: bKind})
+					}
+				}
 				// vr is bound to a FuncLit in outerSyntax (nested closure capture)
 				for _, innerFl := range st.closureBindings(outerSyntax)[vr] {
 					if innerFl == fl {

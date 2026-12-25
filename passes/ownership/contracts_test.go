@@ -138,9 +138,16 @@ func syncMapAndContextViolations(ctx context.Context, sm *sync.Map) context.Cont
 	sm.Store("k", c1)
 	c1.Limit = 2 // want "SAFE003"
 
+	// Synchronous context.WithValue without goroutine escape is clean.
 	c2 := &Config{Limit: 3}
 	ctx2 := context.WithValue(ctx, ctxKey{}, c2)
-	c2.Limit = 4 // want "SAFE003"
+	c2.Limit = 4
+
+	// Crossing a goroutine boundary with a derived context carrying a mutable value reports SAFE003.
+	c3 := &Config{Limit: 5}
+	ctx3 := context.WithValue(ctx, ctxKey{}, c3)
+	go func() { _ = ctx3.Value(ctxKey{}) }()
+	c3.Limit = 6 // want "SAFE003"
 	return ctx2
 }
 
@@ -418,7 +425,12 @@ func methodValueViolations(ctx context.Context, sm *sync.Map, p *Config) {
 	withVal := context.WithValue
 	c7 := &Config{Limit: 7}
 	_ = withVal(ctx, ctxKey{}, c7)
-	c7.Limit = 8 // want "SAFE003"
+	c7.Limit = 8 // synchronous: no goroutine escape
+
+	c7Esc := &Config{Limit: 7}
+	ctxEsc := withVal(ctx, ctxKey{}, c7Esc)
+	go func() { _ = ctxEsc.Value(ctxKey{}) }()
+	c7Esc.Limit = 8 // want "SAFE003"
 
 	get := bufPool.Get
 	put := bufPool.Put
@@ -497,7 +509,12 @@ func phiAndHigherOrderViolations(ctx context.Context, p1, p2 *Config, cond bool)
 
 	c4 := &Config{Limit: 1}
 	_ = applyCtx(context.WithValue, ctx, ctxKey{}, c4)
-	c4.Limit = 2 // want "SAFE003"
+	c4.Limit = 2 // synchronous: no goroutine escape
+
+	c4Esc := &Config{Limit: 1}
+	ctx4Esc := applyCtx(context.WithValue, ctx, ctxKey{}, c4Esc)
+	go func() { _ = ctx4Esc.Value(ctxKey{}) }() // want "SAFE002" "SAFE004"
+	c4Esc.Limit = 2                             // want "SAFE003"
 }
 
 func interfaceDispatchViolations(sm *sync.Map, p1, p2 *Config, unownedBuf *bytes.Buffer) {
@@ -813,4 +830,167 @@ func userClosuresInHigherOrderAndPhi(unowned1, unowned2 *Config, cond bool) {
 	}
 	defer cleanup()
 	analysistest.Run(t, dir, ownership.Analyzer, "capadv")
+}
+
+func TestContextWithValueEscapeGating(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"ctxescape/ctxescape.go": `package ctxescape
+
+import (
+	"context"
+	"net/http"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+)
+
+type ctxKey struct{ name string }
+
+var (
+	URLFormatCtxKey = &ctxKey{name: "URLFormat"}
+	LogEntryCtxKey  = &ctxKey{name: "LogEntry"}
+	ClientIPCtxKey  = &ctxKey{name: "ClientIP"}
+)
+
+type ReqState struct {
+	Count int
+}
+
+type LogEntry interface {
+	Write(status int)
+}
+
+type defaultLogEntry struct {
+	hits int
+}
+
+func (e *defaultLogEntry) Write(status int) { e.hits += status } // want Write:"ownership summary"
+
+// WithLogEntry mirrors chi's middleware helper.
+func WithLogEntry(r *http.Request, entry LogEntry) *http.Request { // want WithLogEntry:"ownership summary"
+	r = r.WithContext(context.WithValue(r.Context(), LogEntryCtxKey, entry))
+	return r
+}
+
+// Synchronous middleware storing a mutable struct pointer with a pointer key is clean.
+func SyncMiddlewareMutableState(next http.Handler) http.Handler { // want SyncMiddlewareMutableState:"ownership summary"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		v := &ReqState{Count: 1}
+		r2 := r.WithContext(context.WithValue(r.Context(), &ctxKey{name: "state"}, v))
+		v.Count++
+		next.ServeHTTP(w, r2)
+	})
+}
+
+// Synchronous middleware storing a string or netip.Addr with package-level sentinel pointer keys is clean.
+func SyncMiddlewareSentinelKeysAndNetip(next http.Handler, format string, ip netip.Addr) http.Handler { // want SyncMiddlewareSentinelKeysAndNetip:"ownership summary"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := context.WithValue(r.Context(), URLFormatCtxKey, format)
+		ctx = context.WithValue(ctx, ClientIPCtxKey, ip)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// Synchronous middleware using an interprocedural WithLogEntry wrapper is clean.
+func SyncMiddlewareWithLogEntry(next http.Handler) http.Handler { // want SyncMiddlewareWithLogEntry:"ownership summary"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entry := &defaultLogEntry{}
+		r2 := WithLogEntry(r, entry)
+		next.ServeHTTP(w, r2)
+		entry.Write(200)
+	})
+}
+
+// Shareable values (including netip.Addr) carried across a goroutine via context.WithValue are clean.
+func ConcurrentShareableNetipAndSentinelKey(ip netip.Addr) { // want ConcurrentShareableNetipAndSentinelKey:"ownership summary"
+	ctx := context.WithValue(context.Background(), ClientIPCtxKey, ip)
+	ctx = context.WithValue(ctx, URLFormatCtxKey, "json")
+	go func() {
+		<-ctx.Done()
+	}()
+}
+
+// Concurrent goroutine capturing ctx from context.WithValue reports SAFE003 on post-spawn mutation.
+func ConcurrentContextRace() { // want ConcurrentContextRace:"ownership summary"
+	v := &ReqState{Count: 1}
+	ctx := context.WithValue(context.Background(), &ctxKey{name: "state"}, v)
+	go func() {
+		ctx.Value(&ctxKey{name: "state"}).(*ReqState).Count++
+	}()
+	v.Count = 2 // want "SAFE003"
+}
+
+// Concurrent goroutine capturing r.WithContext(ctx) reports SAFE003 on post-spawn mutation.
+func ConcurrentRequestWithContextRace() { // want ConcurrentRequestWithContextRace:"ownership summary"
+	r := &http.Request{}
+	v := &ReqState{Count: 1}
+	ctx := context.WithValue(context.Background(), &ctxKey{name: "state"}, v)
+	r2 := r.WithContext(ctx)
+	go func() {
+		r2.Context().Value(&ctxKey{name: "state"}).(*ReqState).Count++
+	}()
+	v.Count = 2 // want "SAFE003"
+}
+
+// Interprocedural WithLogEntry wrapper still reports SAFE003 if the returned request crosses a goroutine.
+func ConcurrentWithLogEntryRace() { // want ConcurrentWithLogEntryRace:"ownership summary"
+	r := &http.Request{}
+	entry := &defaultLogEntry{}
+	r2 := WithLogEntry(r, entry)
+	go func() {
+		<-r2.Context().Done()
+	}()
+	entry.hits++ // want "SAFE003"
+}
+
+// Chaining a shareable context.WithValue on top of a non-shareable context.WithValue preserves the alias link.
+func ConcurrentChainedWithValueRace() { // want ConcurrentChainedWithValueRace:"ownership summary"
+	v := &ReqState{Count: 1}
+	ctx1 := context.WithValue(context.Background(), &ctxKey{name: "state"}, v)
+	ctx2 := context.WithValue(ctx1, URLFormatCtxKey, "json")
+	go func() {
+		ctx2.Value(&ctxKey{name: "state"}).(*ReqState).Count++
+	}()
+	v.Count = 2 // want "SAFE003"
+}
+
+// Channel send, sync.WaitGroup.Go, sync.Map, and atomic.Value all check derived contexts.
+func ConcurrentBoundariesCheckDerivedContext(ch chan context.Context, sm *sync.Map, av *atomic.Value, unowned *ReqState) { // want ConcurrentBoundariesCheckDerivedContext:"ownership summary"
+	v1 := &ReqState{}
+	ctx1 := context.WithValue(context.Background(), &ctxKey{name: "1"}, v1)
+	ch <- ctx1
+	v1.Count = 1 // want "SAFE003"
+
+	v2 := &ReqState{}
+	ctx2 := context.WithValue(context.Background(), &ctxKey{name: "2"}, v2)
+	var wg sync.WaitGroup
+	wg.Go(func() { _ = ctx2.Value(&ctxKey{name: "2"}) })
+	v2.Count = 2 // want "SAFE003"
+	wg.Wait()
+
+	v3 := &ReqState{}
+	ctx3 := context.WithValue(context.Background(), &ctxKey{name: "3"}, v3)
+	sm.Store("ctx", ctx3)
+	v3.Count = 3 // want "SAFE003"
+
+	v4 := &ReqState{}
+	ctx4 := context.WithValue(context.Background(), &ctxKey{name: "4"}, v4)
+	av.Store(ctx4)
+	v4.Count = 4 // want "SAFE003"
+
+	ctxUnowned := context.WithValue(context.Background(), &ctxKey{name: "u"}, unowned)
+	go func() { _ = ctxUnowned.Value(&ctxKey{name: "u"}) }() // want "SAFE002"
+
+	x := 10
+	b := &x //gosree:mut
+	ctxBorrow := context.WithValue(context.Background(), &ctxKey{name: "b"}, b)
+	go func() { _ = ctxBorrow.Value(&ctxKey{name: "b"}) }() // want "CAP003"
+}
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, ownership.Analyzer, "ctxescape")
 }

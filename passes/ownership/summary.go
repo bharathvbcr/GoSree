@@ -766,6 +766,17 @@ func (st *state) summary(fn *ssa.Function) *summary {
 	if obj.Pkg() == st.pass.Pkg {
 		return pessimistic
 	}
+	if obj.FullName() == "context.WithValue" {
+		// It compares the key and keeps the value in the context it returns (carried.go).
+		return &summary{
+			leakParam:   []bool{false, false, false},
+			writeParam:  []bool{false, false, false},
+			readParam:   []bool{false, true, false},
+			fresh:       true,
+			freshResult: []bool{true},
+			links:       []Link{newLink(2, 0, 3, 1)},
+		}
+	}
 	if o, ok := kinds.FuncOverrideFor(obj.FullName()); ok {
 		// An assumption replaces the computed summary (internal/kinds/funcs.go).
 		reads := make([]bool, len(o.Leaks))
@@ -798,6 +809,16 @@ func (st *state) summary(fn *ssa.Function) *summary {
 				reads[i] = true
 			}
 			return &summary{leakParam: leaks, writeParam: writes, readParam: reads, fresh: true}
+		}
+		if obj.FullName() == "(*net/http.Request).WithContext" {
+			return &summary{
+				leakParam:   []bool{false, false},
+				writeParam:  []bool{false, false},
+				readParam:   []bool{true, false},
+				fresh:       true,
+				freshResult: []bool{true},
+				links:       []Link{newLink(0, 1, 2, 1), newLink(1, 0, 2, 1), newLink(0, 1, 1, 0)},
+			}
 		}
 		if obj.Pkg().Path() == atomicPkg {
 			return atomicSummary(kinds.Params(obj))
@@ -1202,6 +1223,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			continue
 		}
 		for k, r := range ret.Results {
+			links = append(links, g.contextLinks(k, r)...)
 			n := g.val(r)
 			if n == nil {
 				continue
