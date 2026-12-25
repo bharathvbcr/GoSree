@@ -75,8 +75,12 @@ const (
 	// because the trace of a called value was cut (originDepth, originBudget) while it passes an
 	// argument one of them could publish: whether the call gives that argument away is known only
 	// for the callees reached, so the transfer checks (SAFE002, SAFE003, SAFE004) did not run for
-	// the others.
+	// the others. It is also reported at a function whose summary did not settle within
+	// summaryIterBudget: callers then assume the worst of it, and do not see what it gives away.
 	TransferCut = "SAFE002-incomplete"
+	// UseAfterCut is reported, under SAFE003, at a transfer whose use-after-transfer walk
+	// reached useAfterStepBudget before ruling out a subsequent use.
+	UseAfterCut = "SAFE003-incomplete"
 )
 
 // TransferRelated is the message of the related position a finding carries when the transfer that
@@ -221,6 +225,9 @@ type state struct {
 	litBorrows  map[litKey][]capturedBorrow
 	varAssigns  map[ast.Node]map[*types.Var][]ast.Expr
 
+	// budgets tracks walk-budget exhaustion counts and high-water marks for this package.
+	budgets BudgetMetrics
+
 	// useScratch is reused across useAfterForGraph BFS walks to avoid per-call allocations.
 	useScratch useAfterScratch
 
@@ -362,6 +369,7 @@ func run(pass *analysis.Pass) (any, error) {
 	st.checkInitClosures(fns)
 	st.checkGuarded(fns)
 	st.checkAtomicDiscipline(fns)
+	emitBudgetMetrics(st.pass.Pkg, st.budgets)
 	return st.stats, nil
 }
 

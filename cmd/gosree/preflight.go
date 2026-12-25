@@ -261,7 +261,7 @@ var covers = map[string]string{
 	"borrow":        "the borrow rules",
 	"safeerr":       "the error-discipline rules ERR001 to ERR005",
 	"safestale":     "stale escape hatches, SAFE007",
-	"syncproto":     "the sync primitive protocol rules SYNC001 to SYNC003",
+	"syncproto":     "the sync primitive protocol rules SYNC001 to SYNC004",
 }
 
 // usage formats a refusal.
