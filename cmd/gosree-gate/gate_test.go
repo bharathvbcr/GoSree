@@ -834,12 +834,12 @@ func TestIsStdlibPackageHardening(t *testing.T) {
 		{"net", true},
 		{"runtime/cgo", true},
 		{"archive/tar", true},
-		{"archive", false},      // parent directory with no .go files
-		{"container", false},    // parent directory with no .go files
-		{"compress", false},     // parent directory with no .go files
-		{"fmt/../net", false},   // path traversal
-		{"../src/fmt", false},   // path traversal
-		{"/fmt", false},         // leading slash
+		{"archive", false},       // parent directory with no .go files
+		{"container", false},     // parent directory with no .go files
+		{"compress", false},      // parent directory with no .go files
+		{"fmt/../net", false},    // path traversal
+		{"../src/fmt", false},    // path traversal
+		{"/fmt", false},          // leading slash
 		{"example.com/p", false}, // third-party module path
 		{"", false},
 	}

@@ -131,3 +131,46 @@ func TestMovesFactRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// TestFuncFactRoundTripEveryField sets every field to a distinct value, so a decoder that fails to
+// advance past one field, or skips one, shows up as a wrong value in the next.
+func TestFuncFactRoundTripEveryField(t *testing.T) {
+	want := FuncFact{
+		Leaks:          []bool{true},
+		Iso:            []bool{false, true},
+		Spawns:         []bool{true, false, true},
+		Fresh:          true,
+		FreshResult:    []bool{false, false, true},
+		Writes:         []bool{true, true},
+		Reads:          []bool{false, true, true},
+		ReflectsStruct: []bool{true, false},
+		Releases:       []bool{false, false, false, true},
+		ReleasesGlobal: true,
+		Crosses:        []bool{true, false, false, false, true},
+		SyncCall:       []bool{false, true, false, false, false, true},
+		Moves:          []bool{false, true},
+		Links:          []Link{{A: 1, DepthA: 2, B: 3, DepthB: 4}},
+		Acquires:       []acquire{{Param: 1, Free: 2, Steps: "ab", Mode: 1}},
+		ChanReleases:   []bool{true, true, false},
+		FutureInit:     "init",
+		FutureWait:     "wait",
+		Unknown:        true,
+	}
+	v := reflect.ValueOf(want)
+	for i := range v.NumField() {
+		if v.Field(i).IsZero() {
+			t.Errorf("the test leaves FuncFact.%s unset", v.Type().Field(i).Name)
+		}
+	}
+	raw, err := want.GobEncode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got FuncFact
+	if err := got.GobDecode(raw); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+}
