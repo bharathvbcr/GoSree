@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"go/token"
 	"go/types"
 	"slices"
@@ -1583,6 +1584,7 @@ func (st *state) computeSummaries(fns []*ssa.Function) {
 	}
 
 	inQueue := make(map[*ssa.Function]bool, len(order))
+	iters := make(map[*ssa.Function]int, len(order))
 	queue := make([]*ssa.Function, len(order))
 	copy(queue, order)
 	for _, fn := range queue {
@@ -1592,9 +1594,23 @@ func (st *state) computeSummaries(fns []*ssa.Function) {
 		fn := queue[0]
 		queue = queue[1:]
 		delete(inQueue, fn)
-		st.sumFor = fn
-		next := summarise(fn, st.buildGraph(fn), st)
-		st.sumFor = nil
+		if st.sums[fn].pessimistic {
+			continue
+		}
+		iters[fn]++
+		st.recordSummaryIters(iters[fn])
+		var next *summary
+		if iters[fn] > summaryIterBudget {
+			next = pessimistic
+			st.budgets.SummaryIterCuts++
+			st.report(fn.Pos(), TransferCut, fmt.Sprintf(
+				"what %s does with its arguments did not settle in %d rounds, so its callers are checked as if it could do anything with them, and an argument it gives to another goroutine is not reported at the call",
+				calleeName(fn), summaryIterBudget))
+		} else {
+			st.sumFor = fn
+			next = summarise(fn, st.buildGraph(fn), st)
+			st.sumFor = nil
+		}
 		if !sameSummary(st.sums[fn], next) {
 			merged := mergePessimistic(st.sums[fn], next)
 			if !sameSummary(st.sums[fn], merged) {
