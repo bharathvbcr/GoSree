@@ -3,6 +3,7 @@ package ownership
 import (
 	"go/token"
 	"go/types"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -183,7 +184,14 @@ func (u *mutexUses) use(ins ssa.Instruction, g *ssa.Global, v ssa.Value, steps s
 			}
 		}
 	}
-	u.loose[g] = append(u.loose[g], steps)
+	u.setLoose(g, steps)
+}
+
+// setLoose records once that the part steps of g is not known to be used harmlessly.
+func (u *mutexUses) setLoose(g *ssa.Global, steps string) {
+	if !slices.Contains(u.loose[g], steps) {
+		u.loose[g] = append(u.loose[g], steps)
+	}
 }
 
 // mutexMethod returns the mutex operation cc is if it calls one by name on v.
@@ -246,14 +254,14 @@ func (st *state) unlocksOwn(u *mutexUses, fn *ssa.Function) {
 	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		if c := u.ops[ins]; c.kind == opUnlock && !own(ins, c.path) {
 			g := c.path.root.(*ssa.Global)
-			u.loose[g] = append(u.loose[g], c.path.steps)
+			u.setLoose(g, c.path.steps)
 		}
 		if iff, ok := ins.(*ssa.If); ok {
 			cond, _ := unwrapBoolCond(iff.Cond)
 			if c, ok := cond.(*ssa.Call); ok && staleTry(u, iff, c) {
 				p := u.ops[c].path
 				g := p.root.(*ssa.Global)
-				u.loose[g] = append(u.loose[g], p.steps)
+				u.setLoose(g, p.steps)
 			}
 		}
 	})

@@ -77,6 +77,10 @@ func (st *state) lateUses(gs *guardState, fn *ssa.Function) map[ssa.Instruction]
 			st.feeds(vs, func(ins ssa.Instruction) { out[ins] = append(out[ins], u) })
 		}
 	}
+	// What a closure puts into memory it captured is there for the function around it to use later.
+	for _, fv := range fn.FreeVars {
+		add([]ssa.Value{fv}, lateUse{func(guardPath) bool { return true }})
+	}
 	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		switch x := ins.(type) {
 		case *ssa.Defer:
@@ -106,12 +110,15 @@ func (st *state) lateUses(gs *guardState, fn *ssa.Function) map[ssa.Instruction]
 	return out
 }
 
-// unlockedAfter reports whether d may run after an Unlock of mu, which is held where d is registered. A
-// mutex that is kept is unlocked for this function only by itself, by name (unlocksOwn). A deferred
-// Unlock registered after d runs before it.
+// unlockedAfter reports whether d may run without mu: because mu is not held where d is registered, or
+// because an Unlock can come after that. A mutex that is kept is unlocked for this function only by
+// itself, by name (unlocksOwn). A deferred Unlock registered after d runs before it.
 func (st *state) unlockedAfter(gs *guardState, d *ssa.Defer, mu guardPath) bool {
 	if d.DeferStack != nil {
 		return true // the body of a range over a function: d runs when the function around it returns
+	}
+	if _, held := st.locksOf(gs, d.Parent())[d][mu]; !held {
+		return true // after the Unlock: a Lock that follows is for another critical section
 	}
 	after := ssautil.ReachableAfter(d)
 	found := false
@@ -194,7 +201,8 @@ func madeFunc(cc *ssa.CallCommon) ssa.Value {
 }
 
 // touchedArgs returns the arguments of a deferred call or a go statement whose memory it may read or
-// write when it runs, and the function called if another one made it. A mutex method and a sync/atomic write are checked elsewhere.
+// write when it runs, and the function called if another one made it. A mutex method and a sync/atomic
+// write are checked elsewhere.
 func (st *state) touchedArgs(fn *ssa.Function, cc *ssa.CallCommon) []ssa.Value {
 	if b, ok := cc.Value.(*ssa.Builtin); ok {
 		switch b.Name() {
@@ -242,16 +250,17 @@ func (st *state) touchedArgs(fn *ssa.Function, cc *ssa.CallCommon) []ssa.Value {
 }
 
 // feeds calls visit on each instruction that yields memory reachable from one of vs. It follows what
-// slotsOf does and also what was put into a local variable, struct, slice or map. It does not follow a
-// value that holds no reference, since that was copied, nor a function that was read from memory.
+// slotsOf does and also what the function put into that memory, itself or through a call. It does not
+// follow a value that holds no reference, since that was copied, nor a function that was read from
+// memory. The order of the instructions does not count.
 func (st *state) feeds(vs []ssa.Value, visit func(ssa.Instruction)) {
 	seen := map[ssa.Value]bool{}
 	var walk func(v ssa.Value)
 	filled := map[ssa.Value]bool{}
-	// fill walks what is stored in the memory at v.
+	// fill walks what is stored in memory reached through v.
 	var fill func(v ssa.Value)
 	fill = func(v ssa.Value) {
-		if filled[v] || v.Referrers() == nil {
+		if filled[v] || v.Referrers() == nil || !mayReferenceMemory(v.Type()) {
 			return
 		}
 		filled[v] = true
@@ -266,9 +275,14 @@ func (st *state) feeds(vs []ssa.Value, visit func(ssa.Instruction)) {
 					walk(r.Key)
 					walk(r.Value)
 				}
-			case *ssa.FieldAddr:
-				fill(r)
+			case *ssa.FieldAddr, *ssa.Field, *ssa.UnOp, *ssa.Phi, *ssa.Extract, *ssa.ChangeType,
+				*ssa.MakeInterface, *ssa.ChangeInterface, *ssa.TypeAssert:
+				fill(r.(ssa.Value))
 			case *ssa.IndexAddr:
+				if r.X == v {
+					fill(r)
+				}
+			case *ssa.Lookup:
 				if r.X == v {
 					fill(r)
 				}
@@ -276,37 +290,20 @@ func (st *state) feeds(vs []ssa.Value, visit func(ssa.Instruction)) {
 				if r.X == v {
 					fill(r)
 				}
+			case ssa.CallInstruction:
+				for i, a := range callArgs(r.Common()) {
+					if a == v {
+						for _, w := range st.joined(r.Common(), i) {
+							walk(w)
+						}
+					}
+				}
 			}
 		}
 	}
 	result := func(call *ssa.Call, k int) {
-		cc := call.Common()
-		if b, ok := cc.Value.(*ssa.Builtin); ok {
-			// The second argument of append is copied from: what its elements refer to is shared.
-			for i, a := range cc.Args {
-				if i == 0 || b.Name() != "append" || mayReferenceMemory(elemType(a.Type())) {
-					walk(a)
-				}
-			}
-			return
-		}
-		callee := cc.StaticCallee()
-		if callee == nil {
-			if cc.IsInvoke() {
-				walk(cc.Value)
-			}
-			for _, a := range cc.Args {
-				walk(a)
-			}
-			return
-		}
-		for _, l := range st.summary(callee).links {
-			switch n := len(cc.Args); {
-			case l.B == n+k && l.A < n:
-				walk(cc.Args[l.A])
-			case l.A == n+k && l.B < n:
-				walk(cc.Args[l.B])
-			}
+		for _, a := range st.joined(call.Common(), len(callArgs(call.Common()))+k) {
+			walk(a)
 		}
 	}
 	walk = func(v ssa.Value) {
@@ -329,9 +326,8 @@ func (st *state) feeds(vs []ssa.Value, visit func(ssa.Instruction)) {
 		if ins, ok := v.(ssa.Instruction); ok {
 			visit(ins)
 		}
+		fill(v)
 		switch x := v.(type) {
-		case *ssa.Alloc, *ssa.MakeMap, *ssa.MakeSlice:
-			fill(x)
 		case *ssa.FieldAddr:
 			walk(x.X)
 		case *ssa.IndexAddr:
@@ -390,6 +386,60 @@ func (st *state) feeds(vs []ssa.Value, visit func(ssa.Instruction)) {
 	for _, v := range vs {
 		walk(v)
 	}
+}
+
+// callArgs returns the values a call hands over, the receiver of an interface method first.
+func callArgs(cc *ssa.CallCommon) []ssa.Value {
+	if cc.IsInvoke() {
+		return append([]ssa.Value{cc.Value}, cc.Args...)
+	}
+	return cc.Args
+}
+
+// joined returns the arguments whose memory the call cc may join with that at pos, which counts the
+// arguments (callArgs) and then the results (Link). A callee that is not known may join them all.
+func (st *state) joined(cc *ssa.CallCommon, pos int) []ssa.Value {
+	args := callArgs(cc)
+	if b, ok := cc.Value.(*ssa.Builtin); ok {
+		// What append and copy copy from: only what its elements refer to is shared.
+		switch from := len(args) - 1; {
+		case b.Name() == "append" && pos == len(args):
+			if from == 1 && !mayReferenceMemory(elemType(args[1].Type())) {
+				return args[:1]
+			}
+			return args
+		case b.Name() == "append" || b.Name() == "copy":
+			if pos == 0 && mayReferenceMemory(elemType(args[from].Type())) {
+				return args[from:]
+			}
+			return nil
+		}
+		if pos < len(args) {
+			return nil
+		}
+		return args
+	}
+	callee := cc.StaticCallee()
+	if callee == nil {
+		return args
+	}
+	var out []ssa.Value
+	if mc, ok := cc.Value.(*ssa.MakeClosure); ok {
+		out = append(out, mc) // no link says what it does with what it captures
+	}
+	sum := st.summary(callee)
+	if sum.pessimistic {
+		return append(out, args...)
+	}
+	for _, l := range sum.links {
+		switch {
+		case l.B == pos && l.A < len(args):
+			out = append(out, args[l.A])
+		case l.A == pos && l.B < len(args):
+			out = append(out, args[l.B])
+		}
+	}
+	return out
 }
 
 // copies reports whether cc returns a copy that shares nothing with its argument. The summary of such a

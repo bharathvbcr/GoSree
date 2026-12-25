@@ -6,8 +6,9 @@ import (
 )
 
 // lateHead is what each package of TestLateUseAcrossBuiltin starts with, after aliasHead.
-var lateHead = strings.Replace(aliasHead, `"sync"`, "\"sync\"\n\t\"sync/atomic\"", 1) + `
+var lateHead = strings.Replace(aliasHead, `"sync"`, "\"maps\"\n\t\"sync\"\n\t\"sync/atomic\"", 1) + `
 var _ = atomic.AddInt64
+var _ = maps.Keys[map[string]int]
 
 //gosree:guarded_by mu
 var m = map[string]int{}
@@ -29,6 +30,8 @@ type box struct{ p []int }
 func (b *box) fill()        { b.p[0] = 1 }
 func newBox(p []int) *box { return &box{p} }
 func same(p []int) []int  { return p }
+func (b *box) set(p []int) { b.p = p }
+func store(b *box, p []int) { b.p = p }
 
 type putter interface{ Put(map[string]int) }
 
@@ -77,6 +80,24 @@ func TestLateUseAcrossBuiltin(t *testing.T) {
 		"atomic":              "//gosree:guarded_by mu\nvar n int64\nfunc f() { mu.Lock(); println(); defer atomic.AddInt64(&n, 1); mu.Unlock() } // REPORT",
 		"read lock":           "func f() { rw.RLock(); println(); defer slices.Max(append(seen, 0)); defer first(seen); rw.RUnlock() } // REPORT",
 
+		// The deferred call is written after the Unlock.
+		"after the unlock":         "func f() {\n\tmu.Lock()\n\tprintln()\n\tx := nums // REPORT\n\tmu.Unlock()\n\tdefer write(x)\n}",
+		"after the unlock, delete": "func f(k string) {\n\tmu.Lock()\n\tprintln()\n\tx := m // REPORT\n\tmu.Unlock()\n\tdefer delete(x, k)\n}",
+		"after the unlock, locked": "func f() {\n\tmu.Lock()\n\tprintln()\n\tx := nums // REPORT\n\tmu.Unlock()\n\tdefer write(x)\n\tmu.Lock()\n\tdefer mu.Unlock()\n}",
+
+		// What it uses was filled by another call.
+		"set by a method":        "func f() {\n\tb := &box{}\n\tmu.Lock()\n\tprintln()\n\tb.set(nums) // REPORT\n\tdefer b.fill()\n\tmu.Unlock()\n}",
+		"set by a function":      "func f(b *box) {\n\tmu.Lock()\n\tprintln()\n\tstore(b, nums) // REPORT\n\tdefer b.fill()\n\tmu.Unlock()\n}",
+		"set by hand":            "func f(b *box) {\n\tmu.Lock()\n\tprintln()\n\tb.p = nums // REPORT\n\tdefer b.fill()\n\tmu.Unlock()\n}",
+		"set by copy":            "func f(d [][]int) {\n\tmu.Lock()\n\tprintln()\n\tx := nums // REPORT\n\tcopy(d, [][]int{x}) // REPORT\n\tdefer write(d[0])\n\tmu.Unlock()\n}",
+		"set by another package": "func f(d map[string][]int) {\n\tmu.Lock()\n\tprintln()\n\tmaps.Copy(d, lists) // REPORT\n\tdefer write(d[\"a\"])\n\tmu.Unlock()\n}",
+		"set by an unknown":      "func f(b *box, g func(*box, []int)) {\n\tmu.Lock()\n\tprintln()\n\tg(b, nums) // REPORT\n\tdefer b.fill()\n\tmu.Unlock()\n}",
+		"set after the capture":  "func f(k string) {\n\td := map[string][]int{}\n\tmu.Lock()\n\tprintln()\n\td[k] = lists[k] // REPORT\n\tdefer func() { write(d[k]) }()\n\tmu.Unlock()\n}",
+		"set in an element":      "func f(k string, d map[string]*box) {\n\tmu.Lock()\n\tprintln()\n\td[k].set(nums) // REPORT\n\tdefer d[k].fill()\n\tmu.Unlock()\n}",
+		"set in a literal":       "func f(b *box) {\n\tmu.Lock()\n\tprintln()\n\tfunc() { b.set(nums) }() // REPORT\n\tdefer b.fill()\n\tmu.Unlock()\n}",
+		"element in a literal":   "func f(k string) {\n\td := map[string][]int{}\n\tmu.Lock()\n\tprintln()\n\tfunc() { d[k] = lists[k] }() // REPORT\n\tdefer write(d[k])\n\tmu.Unlock()\n}",
+		"result of a literal":    "func f() {\n\tmu.Lock()\n\tprintln()\n\tx := map[int][]int{1: nums} // REPORT\n\tdefer write(func() []int { return x[1] }())\n\tmu.Unlock()\n}",
+
 		// The deferred call runs under the lock.
 		"held at the return":     "func f(k string) { mu.Lock(); defer mu.Unlock(); println(); defer delete(m, k); defer write(nums); defer clear(m) }",
 		"locked again":           "func f() { mu.Lock(); println(); mu.Unlock(); mu.Lock(); defer mu.Unlock(); println(); defer write(nums) }",
@@ -93,6 +114,10 @@ func TestLateUseAcrossBuiltin(t *testing.T) {
 		"copy":         "func f() { mu.Lock(); println(); defer write(append([]int(nil), nums...)); defer write(slices.Clone(nums)); mu.Unlock() }",
 		"function var": "func f() { mu.Lock(); println(); defer hook(); g := hook; mu.Unlock(); g() }",
 		"other memory": "func f(ch chan int, x []int) { mu.Lock(); nums = append(nums, 1); defer close(ch); defer write(x); go write(x[1:1:1]); mu.Unlock() }",
+
+		"other call":   "func (b *box) add(n int) { b.p[0] += n }\nfunc f(b *box) { mu.Lock(); nums = append(nums, 1); b.add(nums[0]); defer b.fill(); mu.Unlock() }",
+		"literal, int": "func f(n int) { mu.Lock(); println(); x := func() int { return nums[n] }(); defer num(x); mu.Unlock() }",
+		"counts":       "func f(k string) {\n\td := map[string]int{}\n\tmu.Lock()\n\tprintln()\n\td[k] = m[k]\n\tfunc() { d[k] += len(lists[k]); println(); d[k] += nums[0] }()\n\tdefer func() { d[k]++ }()\n\tmu.Unlock()\n}",
 
 		// The rest of such a function is judged as usual.
 		"the rest": "func f(k string) {\n\tmu.Lock()\n\tnums = append(nums, 1)\n\tm[k] = len(nums)\n\tdefer delete(m, k) // REPORT\n\tnums = append(nums, 2)\n\tmu.Unlock()\n}",
