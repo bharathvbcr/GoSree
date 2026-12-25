@@ -20,6 +20,7 @@ coverage.*
 /rust/target/
 /rust/*/target/
 /third_party/
+/internal/gusseterr/zz_archive_hash.go
 
 # Lean 4 Lake build artifacts
 .lake/

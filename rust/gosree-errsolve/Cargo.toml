@@ -10,6 +10,10 @@ description = "GoSree abstract-interpretation CFG/SSA solver for error-disciplin
 name = "gosree_errsolve"
 path = "src/lib.rs"
 
+[[test]]
+name = "constants_match"
+path = "tests/constants_match.rs"
+
 [[bench]]
 name = "solver"
 harness = false

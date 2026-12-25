@@ -114,6 +114,9 @@ func TestLintFailsClosedOnMissingAndMismatchedTools(t *testing.T) {
 				t.Errorf("expected %q in lint summary, got:\n%s", step, out)
 			}
 		}
+		if n := strings.Count(out, "is not installed"); n != 3 {
+			t.Errorf("got %d missing-tool messages, want 3:\n%s", n, out)
+		}
 	})
 
 	t.Run("mismatched_tool_versions_fail_closed", func(t *testing.T) {
