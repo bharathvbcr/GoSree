@@ -5,7 +5,8 @@
 # rust/target/gusset/libgusset.a with its LTO sections removed, and write the
 # staged archive's hash to internal/gusseterr/zz_archive_hash.go so Go relinks
 # when it changes. internal/gusseterr/gen.go does all of it and says why. It
-# deletes the old archive first, so a failed stage leaves nothing to link.
+# deletes the old archive first, so a stage that fails after that leaves nothing
+# to link. If go cannot run gen.go at all, the old archive stays.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"

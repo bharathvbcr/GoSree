@@ -14,8 +14,9 @@
 //
 // The old archive and stamp are deleted before staging, and again if staging fails, so a failed
 // stage leaves nothing to link. Only a usage error, or naming the staged archive as the source, is
-// refused before anything is deleted. The stamp has to go too: with it unchanged, Go would call a binary built
-// from the old archive up to date.
+// refused before anything is deleted; if go cannot run this file at all, nothing is deleted either.
+// The stamp has to go too: with it unchanged, Go would call a binary built from the old archive up
+// to date.
 package main
 
 import (
