@@ -147,6 +147,7 @@ var droppedWalkAnswers = map[string]struct {
 	"writtenThroughPointer":    {1, "it reads the functions stored through a pointer anywhere in the package for a variable or field whose address has gone out of sight; its callers have answered incomplete for that reason"},
 	"checkSharedLoadWrites":    {1, "the callees of a dynamic call: a callee that is not in sight is not reported, by the rule in docs/RULES.md (SAFE005-incomplete); a walk that was cut is, through the question's cut, which this call site reads"},
 	"propagateSharedToMethods": {1, "the receivers of an interface call: as for checkSharedLoadWrites, a cut walk is reported through the question's cut and a receiver that is not in sight is not"},
+	"handler":                  {1, "a handler that is not in sight is trusted with a request that carries a value, by the rule in docs/RULES.md (SAFE003); a walk that was cut is not, through the question's cut"},
 	"closureCandidates":        {1, "the helper for a caller that asks what any closure a value may be does; its callers are listed, each with its reason, in anyTargetCallers"},
 	"lockCallTargets":          {1, "the helper for a caller that asks what any function a call may run does to a lock; its callers are listed, each with its reason, in anyTargetCallers"},
 }
@@ -298,6 +299,7 @@ func TestCallersThatAskForAnyTargetAreListed(t *testing.T) {
 // walkBounds lists every fixed number in this package that can end a walk or a fixpoint before it
 // is done, as "function: bound", with what the code does when the number is reached.
 var walkBounds = map[string]string{
+	"stays: contextUseBudget":                          "the context is taken as one that goes somewhere not known, so the value moves where it is stored: errs toward reporting",
 	"follow: originDepth":                              "answers incomplete and marks its question as cut; the checks that asked report SAFE002-incomplete or SAFE005-incomplete",
 	"follow: originBudget":                             "as originDepth",
 	"anotherName: cellViewLimit":                       "the memory is taken as open: the trace answers that what it holds may not be all, and callTargets lists the load among what it could not resolve; the walk is marked cut (restCut): a lock held across a call of the load, or a go of it, is no longer counted on, and a function that makes such a call may release whatever its parameters and free variables reach (callsCutVariable)",
@@ -320,6 +322,8 @@ var walkBounds = map[string]string{
 	"collectParentCellUses: closurePlaceStepLimit":     "returns ok=false so the cell group is excluded from finalCells",
 	"subtreeDisjoint: closurePlaceMaxDepth":            "returns false so the parent use is not skipped and remains checked by checkUseAfter",
 	"subtreeDisjoint: closurePlaceStepLimit":           "returns false so the parent use is not skipped and remains checked by checkUseAfter",
+	"useAfterForGraph: useAfterStepBudget":             "returns cut=true with any use found so far, and checkUseAfter reports SAFE003-incomplete at the transfer",
+	"computeSummaries: summaryIterBudget":              "gives the function the pessimistic summary, re-queues its readers and reports SAFE002-incomplete at the function",
 	"GobDecode: for range 4":                           "not a walk: a function fact holds four lists of bits and each is decoded",
 }
 

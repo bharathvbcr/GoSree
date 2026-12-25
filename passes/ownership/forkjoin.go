@@ -90,9 +90,6 @@ func (js *joinSet) addSkip(ins ssa.Instruction) {
 // joins returns the parent points that end the moves made at t, or an empty joinSet when t is not
 // a spawn or future send that can hand memory back.
 func (st *state) joins(g *graph, t transfer) joinSet {
-	if t.via != nil {
-		t.v = t.via // what a context carries comes back with whatever the context crossed in
-	}
 	key := joinKey{instr: t.instr, v: t.v, caseBlock: t.caseBlock}
 	if j, ok := st.joinCache[key]; ok {
 		return j
@@ -106,7 +103,7 @@ func (st *state) joins(g *graph, t transfer) joinSet {
 		return j
 	}
 	if sp, ok := spawnOfWithState(st, t.instr, t.v); ok {
-		j = st.computeJoins(g, sp, t.via != nil)
+		j = st.computeJoins(g, sp)
 	} else {
 		switch t.instr.(type) {
 		case *ssa.Send, *ssa.Select:
@@ -117,9 +114,7 @@ func (st *state) joins(g *graph, t transfer) joinSet {
 	return j
 }
 
-// computeJoins finds where what sp moved comes back. inContext asks about what the contexts it moved
-// carry: they are then part of the moved memory.
-func (st *state) computeJoins(g *graph, sp spawnSite, inContext bool) joinSet {
+func (st *state) computeJoins(g *graph, sp spawnSite) joinSet {
 	if sp.Repeated {
 		// A handler runs again on the next request: it never hands anything back.
 		return joinSet{}
@@ -132,14 +127,7 @@ func (st *state) computeJoins(g *graph, sp spawnSite, inContext bool) joinSet {
 	// The moved memory as F sees it: every captured variable and argument that carries memory in the
 	// parent. This is wider than any one transfer's region, which only makes the check stricter.
 	var roots []ssa.Value
-	carries := func(v ssa.Value) bool {
-		return inContext && g.val(v) == nil && len(g.carriedBy(v).values) > 0
-	}
 	for j, b := range mc.Bindings {
-		if carries(b) {
-			roots = append(roots, f.FreeVars[j])
-			continue
-		}
 		if g.val(b) == nil || g.closureBindingSkipped(mc, j) {
 			continue
 		}
@@ -158,7 +146,7 @@ func (st *state) computeJoins(g *graph, sp spawnSite, inContext bool) joinSet {
 		roots = append(roots, f.FreeVars[j])
 	}
 	for i, a := range sp.args {
-		if i < len(f.Params) && (g.val(a) != nil || carries(a)) {
+		if i < len(f.Params) && g.val(a) != nil {
 			roots = append(roots, f.Params[i])
 		}
 	}

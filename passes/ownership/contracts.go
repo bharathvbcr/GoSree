@@ -186,8 +186,8 @@ var capContracts = map[string]capContract{
 		displayName:      "context.WithoutCancel",
 		minGo:            "go1.21",
 	},
-	// The value moves only where some use of the context is not accounted for (keptInContext).
-	// Otherwise it is transferred where the context is (carried.go).
+	// The key is only ever compared. The value does not move if the context is known to go nowhere
+	// (keptInContext).
 	"context.WithValue": {
 		publishArgs:      []int{2},
 		what:             "stored in shared context.Context via context.WithValue",
@@ -1099,7 +1099,7 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 					}
 				}
 				if rc, hasContract := st.ask().resolveCallContract(bodyFn, cc); hasContract {
-					if st.contextStaysHere(bodyFn, cIns) {
+					if st.keptInContext(bodyFn, ins, true) {
 						rc.publishArgs = nil
 					}
 					for _, spec := range rc.publishArgs {

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"go/token"
 	"go/types"
 	"slices"
@@ -766,17 +767,6 @@ func (st *state) summary(fn *ssa.Function) *summary {
 	if obj.Pkg() == st.pass.Pkg {
 		return pessimistic
 	}
-	if obj.FullName() == "context.WithValue" {
-		// It compares the key and keeps the value in the context it returns (carried.go).
-		return &summary{
-			leakParam:   []bool{false, false, false},
-			writeParam:  []bool{false, false, false},
-			readParam:   []bool{false, true, false},
-			fresh:       true,
-			freshResult: []bool{true},
-			links:       []Link{newLink(2, 0, 3, 1)},
-		}
-	}
 	if o, ok := kinds.FuncOverrideFor(obj.FullName()); ok {
 		// An assumption replaces the computed summary (internal/kinds/funcs.go).
 		reads := make([]bool, len(o.Leaks))
@@ -809,16 +799,6 @@ func (st *state) summary(fn *ssa.Function) *summary {
 				reads[i] = true
 			}
 			return &summary{leakParam: leaks, writeParam: writes, readParam: reads, fresh: true}
-		}
-		if obj.FullName() == "(*net/http.Request).WithContext" {
-			return &summary{
-				leakParam:   []bool{false, false},
-				writeParam:  []bool{false, false},
-				readParam:   []bool{true, false},
-				fresh:       true,
-				freshResult: []bool{true},
-				links:       []Link{newLink(0, 1, 2, 1), newLink(1, 0, 2, 1), newLink(0, 1, 1, 0)},
-			}
 		}
 		if obj.Pkg().Path() == atomicPkg {
 			return atomicSummary(kinds.Params(obj))
@@ -1223,7 +1203,6 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			continue
 		}
 		for k, r := range ret.Results {
-			links = append(links, g.contextLinks(k, r)...)
 			n := g.val(r)
 			if n == nil {
 				continue
@@ -1522,6 +1501,7 @@ func (st *state) computeSummaries(fns []*ssa.Function) {
 	}
 
 	inQueue := make(map[*ssa.Function]bool, len(order))
+	iters := make(map[*ssa.Function]int, len(order))
 	queue := make([]*ssa.Function, len(order))
 	copy(queue, order)
 	for _, fn := range queue {
@@ -1531,9 +1511,23 @@ func (st *state) computeSummaries(fns []*ssa.Function) {
 		fn := queue[0]
 		queue = queue[1:]
 		delete(inQueue, fn)
-		st.sumFor = fn
-		next := summarise(fn, st.buildGraph(fn), st)
-		st.sumFor = nil
+		if st.sums[fn].pessimistic {
+			continue
+		}
+		iters[fn]++
+		st.recordSummaryIters(iters[fn])
+		var next *summary
+		if iters[fn] > summaryIterBudget {
+			next = pessimistic
+			st.budgets.SummaryIterCuts++
+			st.report(fn.Pos(), TransferCut, fmt.Sprintf(
+				"what %s does with its arguments did not settle in %d rounds, so its callers are checked as if it could do anything with them, and an argument it gives to another goroutine is not reported at the call",
+				calleeName(fn), summaryIterBudget))
+		} else {
+			st.sumFor = fn
+			next = summarise(fn, st.buildGraph(fn), st)
+			st.sumFor = nil
+		}
 		if !sameSummary(st.sums[fn], next) {
 			merged := mergePessimistic(st.sums[fn], next)
 			if !sameSummary(st.sums[fn], merged) {

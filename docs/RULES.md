@@ -56,7 +56,7 @@ Every finding makes the `gosree` driver exit with status 3 (`cmd/gosree/prefligh
 - Calls through reflection, which the other rules cannot follow: the `reflect.Value` methods `Call`, `CallSlice` and `MethodByName`.
 - Reflection that writes or exposes raw memory: `reflect.NewAt`, `Copy`, `Swapper`, `SliceAt`, `Select`, `SliceHeader`/`StringHeader`, and the `reflect.Value` methods `Set*`, `UnsafeAddr`, `UnsafePointer`, `Pointer`, `Addr`, `Clear`, `Grow`, `Send`, `TrySend`.
 
-The `reflect.Value` methods count on an interface receiver too, when `reflect.Value` implements the interface and the package imports `reflect`, or when another package visibly puts a `reflect.Value` there: it declares the interface and converts one to it, or it returns one from a function this package uses.
+The `reflect.Value` methods count on an interface receiver too, when `reflect.Value` implements the interface and the package imports `reflect`, or when another package visibly puts a `reflect.Value` there: it declares the interface and converts one to it (by assigning, returning, passing or sending it, or in a composite literal), or it returns one from a function this package uses.
 
 **Files the build leaves out.** Go files that a `//go:build` line, a `GOOS`/`GOARCH` suffix or a missing cgo keeps out of the package are checked for `SAFE001` as well, by syntax alone, in the standalone driver, `go vet` and `gosree-gate`. No other rule runs on them. A `reflect.Value` is recognized there only when the file itself declares the variable as one or assigns it from a `reflect` constructor. A file that does not parse is itself a finding, because it was not checked. A directory whose files are all left out is not covered: run with the `GOOS` or `-tags` that includes them.
 
@@ -133,7 +133,9 @@ func Forward(ch chan *Job, j *Job) {
 ## SAFE003: Use After Move
 
 ### Semantics
-An owned value transferred to another goroutine (via `go`, channel send, or `//gosree:iso` call) or published into a concurrent standard-library container (`(*sync/atomic.Pointer[T]).Store`, `Swap`, `CompareAndSwap`, `(*sync/atomic.Value).Store`, `(*sync.Map).Store`, `LoadOrStore`, `Swap`, or `(*sync.Pool).Put`) has moved. So has a value stored with `context.WithValue`, from the point where the context is itself transferred, or from where it is stored if some use of the context cannot be followed. Any subsequent read, write, or call on that value in the sender/publisher is rejected as use-after-move.
+An owned value transferred to another goroutine (via `go`, channel send, or `//gosree:iso` call) or published into a concurrent standard-library container (`(*sync/atomic.Pointer[T]).Store`, `Swap`, `CompareAndSwap`, `(*sync/atomic.Value).Store`, `(*sync.Map).Store`, `LoadOrStore`, `Swap`, `(*sync.Pool).Put`, or `context.WithValue`) has moved. Any subsequent read, write, or call on that value in the sender/publisher is rejected as use-after-move.
+
+A value stored with `context.WithValue` has not moved if every use of the context is known to stay with this goroutine: it is in the function that makes the context, or in functions of the same package that the context is passed to, and none of them stores the context, returns it, starts a goroutine with it or passes it to other code. Contexts and requests made from it (`context.WithCancel`, `(*http.Request).WithContext`) are followed too. One thing is taken on trust, so that ordinary middleware is clean: an `http.Handler` that is not known, as in `next.ServeHTTP(w, r.WithContext(ctx))`, is done with the request when it returns. A race with a goroutine that such a handler leaves running with the request's context is not reported.
 
 > [!NOTE]
 > **Diagnostic Category: `SAFE003-forkjoin`**

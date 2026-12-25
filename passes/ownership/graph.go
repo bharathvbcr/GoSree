@@ -66,8 +66,6 @@ type event struct {
 	// argument published treats these as the publish and every other event as something else the
 	// function does with the argument (summary.leaksBesidesContract).
 	byContract int
-	// inContext marks an escape of a value by way of a context that carries it (escapeCarried).
-	inContext bool
 }
 
 func (e event) accountedTo(param int) bool { return e.byContract == param+1 }
@@ -87,8 +85,6 @@ type transfer struct {
 	// closure that captured the variable publishes it (transferHeld). The variable and its
 	// value are one region, so the checks read v's as for any transfer.
 	held bool
-	// via, when set, is what crossed: v is a value that a context in it carries (transferCarried).
-	via ssa.Value
 	// guardedStore: v is a non-shareable value stored into //gosree:guarded_by memory
 	// (guardedSlot). checkTransfer checks post-store uses (SAFE003) that execute without
 	// holding guardedSlot's mutex, skipping exempt stores (guardExempt) and SAFE002/SAFE004.
@@ -103,8 +99,6 @@ type graph struct {
 	transfers  []transfer
 	final      map[ssa.Value]bool
 	ownedFree  bool
-	stored     map[*ssa.Call]bool        // storedForGood
-	contexts   map[ssa.Value][]ssa.Value // contextsHolding
 	rev        map[*node][]*node
 	defers     []*ssa.Defer
 	idx        map[ssa.Instruction]int
@@ -117,6 +111,8 @@ type graph struct {
 	// cutCalls are the calls whose callees could not all be found while they pass an argument one
 	// of them could publish (applyCallContract). checkTransfers reports them (TransferCut).
 	cutCalls []ssa.Instruction
+	// bfsSteps tracks cumulative CFG block visits across useAfterForGraph walks for fn.
+	bfsSteps int
 	// closureSkip records closure bindings that access only read-only Shareable fields (and have
 	// no conflicting post-capture parent write) and are therefore omitted from the closure region.
 	closureSkip map[*ssa.MakeClosure]map[int]bool
@@ -655,7 +651,6 @@ func (g *graph) transferFull(ins ssa.Instruction, cb *ssa.BasicBlock, v ssa.Valu
 	e := ev(evTransfer, ins, what)
 	e.byContract = byContract
 	g.add(g.val(v), e)
-	g.transferCarried(g.transfers[len(g.transfers)-1])
 }
 
 // transferHeld records that ins publishes the value of the variable at cell: a closure called at
@@ -678,7 +673,6 @@ func (g *graph) transferHeld(ins ssa.Instruction, cell ssa.Value, what string, f
 	e := ev(evTransfer, ins, what)
 	e.byContract = g.publishedHeld(cell)
 	g.add(g.pointee(cn), e)
-	g.transferCarried(g.transfers[len(g.transfers)-1])
 }
 
 // publishedHeld is 1 + the index of a parameter that the variable at cell may hold and that the
@@ -1475,7 +1469,7 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 		published = make(map[int]bool, len(rc.publishArgs)+len(rc.transferArgs))
 		for _, spec := range rc.publishArgs {
 			idx := spec.argIdx
-			if idx < 0 || idx >= len(cc.Args) || spec.delegatedToCallers || g.keptInContext(ins) {
+			if idx < 0 || idx >= len(cc.Args) || spec.delegatedToCallers {
 				continue
 			}
 			published[idx] = true
@@ -1484,6 +1478,10 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 				continue
 			}
 			if _, isConst := payload.(*ssa.Const); isConst || g.st.cls.Shareable(payload.Type()) {
+				continue
+			}
+			if g.st.keptInContext(g.fn, ins, false) {
+				g.add(g.val(payload), ev(evEscape, ins, "kept in a context by context.WithValue"))
 				continue
 			}
 			g.transferPublish(ins, payload, idx, spec.what, spec.freezesToImm)
@@ -1561,10 +1559,6 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		wdesc := "passed to interface method " + cc.Method.Name() + ", which may write it"
 		recvLeaks := !complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.leaks(0) })
 		recvWrites := !complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.writes(0) })
-		if isContextType(cc.Value.Type()) && cc.Method.Name() != "Value" {
-			// Asking about cancellation keeps nothing and writes nothing (package context).
-			recvLeaks, recvWrites = false, false
-		}
 		if recvLeaks {
 			g.add(g.val(cc.Value), ev(evEscape, ins, desc))
 		}
@@ -1636,8 +1630,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			default:
 				argLeaks := !complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.leaks(i + 1) })
 				if argLeaks {
-					g.add(g.val(a), escapeOf(a, g.forwardedEscape(ins, cc, i, a, desc)))
-					g.escapeCarried(ins, a, desc)
+					g.add(g.val(a), g.forwardedEscape(ins, cc, i, a, desc))
 				}
 			}
 			argWrites := !complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.writes(i + 1) })
@@ -1694,8 +1687,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		for i, a := range cc.Args {
 			switch {
 			case !published[i]:
-				g.add(g.val(a), escapeOf(a, g.forwardedEscape(ins, cc, i, a, "passed to a dynamic function call")))
-				g.escapeCarried(ins, a, "passed to a dynamic function call")
+				g.add(g.val(a), g.forwardedEscape(ins, cc, i, a, "passed to a dynamic function call"))
 			case rc.alsoEscapes(i):
 				// Published, and a callee does something else with it as well.
 				g.add(g.val(a), ev(evEscape, ins, "passed to a dynamic function call"))
@@ -1760,12 +1752,6 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			g.released(ins, a, "passed to "+name+", which may unlock it")
 		}
 		an := g.val(a)
-		if an == nil && sum.leaks(i) && !sum.moves(i) && contextFunc(fn) == "" && (skipSpawned == nil || !skipSpawned(i)) {
-			g.escapeCarried(ins, a, "passed to "+name+", which may retain or share it"+note)
-		}
-		if an == nil && isContextType(a.Type()) && sum.moves(i) && skipSpawned == nil && !isStdlibFunc(fn) {
-			g.transferWithOp(ins, a, token.NoPos, i, "passed to "+name+", which passes it to a goroutine")
-		}
 		if an == nil || (skipSpawned != nil && skipSpawned(i)) {
 			continue
 		}
@@ -1801,7 +1787,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			if !sum.leaksBesidesContract(i) {
 				e.byContract = g.handedOn(cc, fn, i, a)
 			}
-			g.add(an, escapeOf(a, e))
+			g.add(an, e)
 		}
 		if sum.writes(i) && (!hasContract || !rc.suppressWrite) {
 			g.written(ins, a, "passed to "+name+", which may write it"+note)
@@ -2206,16 +2192,7 @@ func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip fu
 		}
 		return c
 	}
-	isContext := func(pos int) bool {
-		if pos < len(cc.Args) {
-			return isContextType(cc.Args[pos].Type())
-		}
-		return pos < n && isContextType(cc.Signature().Results().At(pos-len(cc.Args)).Type())
-	}
 	for _, l := range sum.links {
-		if l.DepthA == 1 && l.DepthB == 1 && isContext(l.A) && isContext(l.B) {
-			continue // one context made from another (contextLinks): only a carried value is joined
-		}
 		a, b := at(l.A, l.DepthA), at(l.B, l.DepthB)
 		if a != nil && b != nil {
 			g.union(a, b)
