@@ -7,6 +7,7 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 const (
@@ -444,7 +445,7 @@ func (g *graph) canSkipShareableCapture(mc *ssa.MakeClosure, b ssa.Value, proj f
 		return false
 	}
 	alloc, isAlloc := b.(*ssa.Alloc)
-	after := reachableAfter(mc)
+	after := ssautil.ReachableAfter(mc)
 	reachable := func(ins ssa.Instruction) bool {
 		if isAlloc {
 			return reachableWithoutKill(mc, ins, alloc)

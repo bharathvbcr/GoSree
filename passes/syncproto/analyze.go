@@ -11,6 +11,7 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // nonCopyableSyncTypes matches every pointer-override sync and sync/atomic type in
@@ -523,7 +524,7 @@ func (st *state) checkFunction(parent *ssa.Function) {
 		gi := &goroutineInfo{
 			id:     idx + 1,
 			goIns:  g,
-			inLoop: reachableAfter(g)(g),
+			inLoop: ssautil.ReachableAfter(g)(g),
 		}
 		if mc, ok := g.Call.Value.(*ssa.MakeClosure); ok {
 			if cfn, ok := mc.Fn.(*ssa.Function); ok {
@@ -1004,7 +1005,7 @@ func (st *state) chanOpsOrdered(gors []*goroutineInfo, a, b chanOp, wgOps []wgOp
 		}
 		gi := gors[childOp.gorID]
 		// If parentOp cannot be reached after goIns, then parentOp strictly happens-before goIns.
-		if parentOp.ins != nil && gi.goIns != nil && !reachableAfter(gi.goIns)(parentOp.ins) {
+		if parentOp.ins != nil && gi.goIns != nil && !ssautil.ReachableAfter(gi.goIns)(parentOp.ins) {
 			return true
 		}
 		// If child signals a channel after childOp and parent receives on it before parentOp,
@@ -1018,10 +1019,10 @@ func (st *state) chanOpsOrdered(gors []*goroutineInfo, a, b chanOp, wgOps []wgOp
 	// Child vs child: ordered if one child joins in parent before the other child is spawned.
 	gA, gB := gors[a.gorID], gors[b.gorID]
 	if gA.goIns != nil && gB.goIns != nil {
-		if hasChannelBarrier(gA, a.ins, gB.goIns, parentRecvs) && !reachableAfter(gB.goIns)(gA.goIns) {
+		if hasChannelBarrier(gA, a.ins, gB.goIns, parentRecvs) && !ssautil.ReachableAfter(gB.goIns)(gA.goIns) {
 			return true
 		}
-		if hasChannelBarrier(gB, b.ins, gA.goIns, parentRecvs) && !reachableAfter(gA.goIns)(gB.goIns) {
+		if hasChannelBarrier(gB, b.ins, gA.goIns, parentRecvs) && !ssautil.ReachableAfter(gA.goIns)(gB.goIns) {
 			return true
 		}
 	}
@@ -1039,7 +1040,7 @@ func hasWaitGroupBarrier(wgOps []wgOp, firstOp, secondOp chanOp) bool {
 		if waitOp.kind != wgOpWait || waitOp.gorID != secondOp.gorID {
 			continue
 		}
-		if waitOp.ins == nil || secondOp.ins == nil || !dominates(waitOp.ins, secondOp.ins) {
+		if waitOp.ins == nil || secondOp.ins == nil || !ssautil.Dominates(waitOp.ins, secondOp.ins) {
 			continue
 		}
 		// Ensure no racy child Add on this WaitGroup.
@@ -1061,7 +1062,7 @@ func hasWaitGroupBarrier(wgOps []wgOp, firstOp, secondOp chanOp) bool {
 			if _, isDefer := doneOp.ins.(*ssa.Defer); isDefer {
 				return true
 			}
-			if firstOp.ins != nil && doneOp.ins != nil && reachableAfter(firstOp.ins)(doneOp.ins) && !reachableAfter(doneOp.ins)(firstOp.ins) {
+			if firstOp.ins != nil && doneOp.ins != nil && ssautil.ReachableAfter(firstOp.ins)(doneOp.ins) && !ssautil.ReachableAfter(doneOp.ins)(firstOp.ins) {
 				return true
 			}
 		}
@@ -1112,7 +1113,7 @@ func (st *state) checkSyncWrites(parent *ssa.Function, gors []*goroutineInfo, wr
 				if gid == 0 {
 					continue
 				}
-				if gi := gors[gid]; gi.goIns != nil && reachableAfter(gi.goIns)(w.ins) {
+				if gi := gors[gid]; gi.goIns != nil && ssautil.ReachableAfter(gi.goIns)(w.ins) {
 					afterAnySharer = true
 					break
 				}
@@ -1216,7 +1217,7 @@ func (st *state) checkWaitGroups(parent *ssa.Function, gors []*goroutineInfo, op
 				if waitOp.gorID == 0 {
 					// Wait in parent: check if Wait strictly precedes spawn (impossible to race
 					// with a goroutine not yet started).
-					if waitOp.ins != nil && gi.goIns != nil && !reachableAfter(gi.goIns)(waitOp.ins) {
+					if waitOp.ins != nil && gi.goIns != nil && !ssautil.ReachableAfter(gi.goIns)(waitOp.ins) {
 						continue
 					}
 					// Check if a channel handshake orders child's Add before parent's Wait
@@ -1368,11 +1369,11 @@ func hasChannelBarrier(gi *goroutineInfo, childOpIns, parentTargetIns ssa.Instru
 	if gi == nil || gi.goIns == nil || parentTargetIns == nil {
 		return false
 	}
-	afterGo := reachableAfter(gi.goIns)
+	afterGo := ssautil.ReachableAfter(gi.goIns)
 	for _, sig := range gi.chSigs {
 		// In child: childOpIns must precede sig.ins (if both are in child's CFG).
 		if childOpIns != nil && sig.ins != nil && childOpIns.Parent() == sig.ins.Parent() {
-			if !reachableAfter(childOpIns)(sig.ins) {
+			if !ssautil.ReachableAfter(childOpIns)(sig.ins) {
 				continue
 			}
 		}
@@ -1384,7 +1385,7 @@ func hasChannelBarrier(gi *goroutineInfo, childOpIns, parentTargetIns ssa.Instru
 			// Receive must be reachable after goIns, parentTargetIns must be reachable after
 			// receive, and parentTargetIns must NOT dominate receive (which would mean receive
 			// only happens after parentTargetIns, as in TestRaceWaitGroupWrongAdd).
-			if afterGo(recvIns) && reachableAfter(recvIns)(parentTargetIns) && !dominates(parentTargetIns, recvIns) {
+			if afterGo(recvIns) && ssautil.ReachableAfter(recvIns)(parentTargetIns) && !ssautil.Dominates(parentTargetIns, recvIns) {
 				return true
 			}
 		}
@@ -1406,68 +1407,7 @@ func isOuterAlloc(root ssa.Value, goIns *ssa.Go) bool {
 			return true
 		}
 		// If r cannot be reached after goIns, it was allocated before the loop.
-		return !reachableAfter(goIns)(r)
+		return !ssautil.ReachableAfter(goIns)(r)
 	}
 	return false
-}
-
-// dominates reports whether a runs before b on every path to b in the same function.
-func dominates(a, b ssa.Instruction) bool {
-	if a == nil || b == nil || a.Parent() != b.Parent() {
-		return false
-	}
-	if a.Block() == b.Block() {
-		return indexIn(a) < indexIn(b)
-	}
-	return a.Block().Dominates(b.Block())
-}
-
-func indexIn(ins ssa.Instruction) int {
-	for i, x := range ins.Block().Instrs {
-		if x == ins {
-			return i
-		}
-	}
-	return -1
-}
-
-// reachableAfter returns a predicate reporting whether target can execute strictly after start
-// in the same function's CFG.
-func reachableAfter(start ssa.Instruction) func(ssa.Instruction) bool {
-	if start == nil || start.Block() == nil {
-		return func(ssa.Instruction) bool { return false }
-	}
-	sb := start.Block()
-	sIdx := indexIn(start)
-	seen := map[*ssa.BasicBlock]bool{}
-	var work []*ssa.BasicBlock
-	for _, succ := range sb.Succs {
-		if !seen[succ] {
-			seen[succ] = true
-			work = append(work, succ)
-		}
-	}
-	for len(work) > 0 {
-		b := work[len(work)-1]
-		work = work[:len(work)-1]
-		for _, succ := range b.Succs {
-			if !seen[succ] {
-				seen[succ] = true
-				work = append(work, succ)
-			}
-		}
-	}
-	return func(target ssa.Instruction) bool {
-		if target == nil || target.Block() == nil || target.Parent() != start.Parent() {
-			return false
-		}
-		tb := target.Block()
-		if seen[tb] {
-			return true
-		}
-		if tb == sb {
-			return indexIn(target) > sIdx
-		}
-		return false
-	}
 }
