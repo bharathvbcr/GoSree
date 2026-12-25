@@ -321,6 +321,7 @@ func (st *state) feeds(vs []ssa.Value, visit func(ssa.Instruction)) {
 			}
 		}
 		if call, ok := v.(*ssa.Call); ok && copies(call.Common()) {
+			fill(v)
 			return
 		}
 		if ins, ok := v.(ssa.Instruction); ok {

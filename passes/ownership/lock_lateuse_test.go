@@ -89,6 +89,7 @@ func TestLateUseAcrossBuiltin(t *testing.T) {
 		"set by a method":        "func f() {\n\tb := &box{}\n\tmu.Lock()\n\tprintln()\n\tb.set(nums) // REPORT\n\tdefer b.fill()\n\tmu.Unlock()\n}",
 		"set by a function":      "func f(b *box) {\n\tmu.Lock()\n\tprintln()\n\tstore(b, nums) // REPORT\n\tdefer b.fill()\n\tmu.Unlock()\n}",
 		"set by hand":            "func f(b *box) {\n\tmu.Lock()\n\tprintln()\n\tb.p = nums // REPORT\n\tdefer b.fill()\n\tmu.Unlock()\n}",
+		"set in a copy":          "func f(x [][]int) {\n\tmu.Lock()\n\tprintln()\n\ty := slices.Clone(x)\n\tstore2(y, nums) // REPORT\n\tdefer write(y[0])\n\tmu.Unlock()\n}\nfunc store2(d [][]int, p []int) { d[0] = p }",
 		"set by copy":            "func f(d [][]int) {\n\tmu.Lock()\n\tprintln()\n\tx := nums // REPORT\n\tcopy(d, [][]int{x}) // REPORT\n\tdefer write(d[0])\n\tmu.Unlock()\n}",
 		"set by another package": "func f(d map[string][]int) {\n\tmu.Lock()\n\tprintln()\n\tmaps.Copy(d, lists) // REPORT\n\tdefer write(d[\"a\"])\n\tmu.Unlock()\n}",
 		"set by an unknown":      "func f(b *box, g func(*box, []int)) {\n\tmu.Lock()\n\tprintln()\n\tg(b, nums) // REPORT\n\tdefer b.fill()\n\tmu.Unlock()\n}",
@@ -124,12 +125,13 @@ func TestLateUseAcrossBuiltin(t *testing.T) {
 	}), nil)
 }
 
-// TestLateUseWithoutBuiltin: with no builtin before it, a late use is not seen, as before. This is a
-// limit, not a wanted answer.
+// TestLateUseWithoutBuiltin: with no builtin before it, a late use is not seen, as before, nor is a read
+// after the Unlock through another variable. These are limits, not wanted answers.
 func TestLateUseWithoutBuiltin(t *testing.T) {
 	runGuardCases(t, withHead(lateHead, map[string]string{
 		"delete":   "func f(k string) { mu.Lock(); defer delete(m, k); mu.Unlock() }",
 		"function": "func f() { mu.Lock(); defer write(nums); mu.Unlock() }",
+		"read":     "func f() { mu.Lock(); println(); x := nums; mu.Unlock(); for range x { } }",
 		"field":    "type S struct {\n\tmu sync.Mutex\n\t//gosree:guarded_by mu\n\tl []int\n}\nfunc f(s *S) { s.mu.Lock(); println(); defer write(s.l); s.mu.Unlock() }",
 	}), nil)
 }
