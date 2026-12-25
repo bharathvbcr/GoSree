@@ -90,6 +90,9 @@ type transfer struct {
 	// holding guardedSlot's mutex, skipping exempt stores (guardExempt) and SAFE002/SAFE004.
 	guardedStore bool
 	guardedSlot  slot
+	// onlyUse: v is lent to a goroutine that only reads it (the Stdin of an exec.Cmd). What is checked is that it is
+	// not used while that may run (SAFE003); it has no evTransfer, and is not a move for other rules.
+	onlyUse bool
 }
 
 type graph struct {
@@ -1725,7 +1728,13 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			g.written(ins, a, "passed to a goroutine started by "+sp.via+", which may write it")
 		}
 	} else if callIns, ok := ins.(*ssa.Call); ok && isExecCmdStart(callIns) && len(cc.Args) > 0 {
-		if writers := execCmdWriters(cc.Args[0]); len(writers) > 0 {
+		for _, w := range execCmdStreams(cc.Args[0], "Stdin") {
+			g.transfers = append(g.transfers, transfer{
+				instr: ins, v: w.val, pos: ins.Pos(), index: -1, onlyUse: true,
+				what: "assigned to Stdin of os/exec.Cmd started by (*os/exec.Cmd).Start",
+			})
+		}
+		if writers := execCmdStreams(cc.Args[0], "Stdout", "Stderr"); len(writers) > 0 {
 			skipSpawned = func(idx int) bool { return idx == 0 }
 			for _, w := range writers {
 				g.transfer(ins, w.val, "assigned to "+w.field+" of os/exec.Cmd started by (*os/exec.Cmd).Start")

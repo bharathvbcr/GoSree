@@ -73,7 +73,7 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 		st.checkUseAfter(g, t, n, ptReg, reach)
 		return false
 	}
-	borrowEscaped := st.checkBorrowEscape(g, t)
+	borrowEscaped := !t.onlyUse && st.checkBorrowEscape(g, t)
 	if sp, ok := st.spawnOf(g.fn, t.instr); ok && sp.Repeated && t.v == sp.fn && !borrowEscaped {
 		st.checkHandlerWrites(sp, t.pos)
 	}
@@ -86,6 +86,10 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 	}
 	reg := g.region(n)
 	reach := reachForTransfer(g, t)
+	if t.onlyUse {
+		st.checkUseAfter(g, t, n, reg, reach)
+		return borrowEscaped
+	}
 
 	var foreign, escape []event
 	for c := range reg {
@@ -166,6 +170,11 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 				g.regionVals[root] = vals
 			}
 		}
+	}
+	if t.onlyUse {
+		// The command holds the stream, so its memory is in reg. Using the command is fine.
+		own := streamValues(t.v)
+		vals = slices.DeleteFunc(slices.Clone(vals), func(v ssa.Value) bool { return !own[v] })
 	}
 	var locksBefore map[ssa.Instruction]lockset
 	if t.guardedStore && t.guardedSlot.known {
@@ -275,7 +284,9 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			}
 		}
 	}
-	st.checkDeferredUse(g, t, reg, reach)
+	if !t.onlyUse {
+		st.checkDeferredUse(g, t, reg, reach)
+	}
 }
 
 func compareSSAValOrder(g *graph, a, b ssa.Value) int {

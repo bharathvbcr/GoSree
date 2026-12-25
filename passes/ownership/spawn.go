@@ -3,6 +3,8 @@ package ownership
 import (
 	"go/token"
 	"go/types"
+	"maps"
+	"slices"
 
 	"golang.org/x/tools/go/ssa"
 
@@ -412,14 +414,15 @@ func isExecCmdStart(c *ssa.Call) bool {
 	return ok && obj.FullName() == "(*os/exec.Cmd).Start"
 }
 
-type execWriter struct {
+type execStream struct {
 	field string
 	val   ssa.Value
 }
 
-// execCmdWriters returns non-*os.File writers stored into the Stdout or Stderr fields of cmd.
-func execCmdWriters(cmd ssa.Value) []execWriter {
-	var out []execWriter
+// execCmdStreams returns the values stored into the given fields (Stdin, Stdout, Stderr) of cmd that
+// goroutines which Start launches read or write. An *os.File goes to the child itself.
+func execCmdStreams(cmd ssa.Value, fields ...string) []execStream {
+	var out []execStream
 	seen := map[ssa.Value]bool{}
 	var walk func(v ssa.Value)
 	walk = func(v ssa.Value) {
@@ -456,7 +459,7 @@ func execCmdWriters(cmd ssa.Value) []execWriter {
 				continue
 			}
 			fname := stType.Field(fa.Field).Name()
-			if fname != "Stdout" && fname != "Stderr" {
+			if !slices.Contains(fields, fname) {
 				continue
 			}
 			if fa.Referrers() == nil {
@@ -471,18 +474,94 @@ func execCmdWriters(cmd ssa.Value) []execWriter {
 					continue
 				}
 				val := st.Val
+				if ci, ok := val.(*ssa.ChangeInterface); ok {
+					val = ci.X
+				}
 				if mi, ok := val.(*ssa.MakeInterface); ok {
 					val = mi.X
 				}
-				if isOSFilePtr(val.Type()) {
+				if isOSFilePtr(val.Type()) || isParallelStream(val.Type()) {
 					continue
 				}
-				out = append(out, execWriter{field: fname, val: val})
+				out = append(out, execStream{field: fname, val: val})
 			}
 		}
 	}
 	walk(cmd)
 	return out
+}
+
+// streamValues returns the values the stream v is made from (the data of a bytes.Reader) and those made from
+// any of them (a bufio.Reader over it, a closure that captured it).
+func streamValues(v ssa.Value) map[ssa.Value]bool {
+	own := map[ssa.Value]bool{}
+	var from, to func(v ssa.Value)
+	from = func(v ssa.Value) {
+		if own[v] {
+			return
+		}
+		switch x := v.(type) {
+		case *ssa.Const, *ssa.Function, *ssa.Builtin, *ssa.Global:
+			return
+		case *ssa.Call:
+			own[v] = true
+			for _, a := range x.Call.Args {
+				from(a)
+			}
+		case *ssa.UnOp:
+			own[v] = true
+			from(x.X)
+		case *ssa.MakeInterface:
+			own[v] = true
+			from(x.X)
+		case *ssa.ChangeInterface:
+			own[v] = true
+			from(x.X)
+		case *ssa.Slice:
+			own[v] = true
+			from(x.X)
+		case *ssa.Extract:
+			own[v] = true
+			from(x.Tuple)
+		case *ssa.Phi:
+			own[v] = true
+			for _, e := range x.Edges {
+				from(e)
+			}
+		default:
+			own[v] = true
+		}
+	}
+	from(v)
+	to = func(v ssa.Value) {
+		if v.Referrers() == nil {
+			return
+		}
+		for _, r := range *v.Referrers() {
+			if made, ok := r.(ssa.Value); ok && !own[made] {
+				own[made] = true
+				to(made)
+			}
+		}
+	}
+	for _, v := range slices.Collect(maps.Keys(own)) {
+		to(v)
+	}
+	return own
+}
+
+// isParallelStream reports whether t is a stream that is documented as safe to use from several goroutines
+// at once: an end of an io.Pipe or a network connection.
+func isParallelStream(t types.Type) bool {
+	t = types.Unalias(t)
+	if p, ok := t.(*types.Pointer); ok {
+		t = p.Elem()
+	}
+	switch kinds.QualifiedName(t) {
+	case "io.PipeReader", "io.PipeWriter", "net.Conn", "net.TCPConn", "net.UnixConn", "crypto/tls.Conn":
+		return true
+	}
+	return false
 }
 
 func isOSFilePtr(t types.Type) bool {
