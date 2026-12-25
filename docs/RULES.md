@@ -56,7 +56,7 @@ Every finding makes the `gosree` driver exit with status 3 (`cmd/gosree/prefligh
 - Calls through reflection, which the other rules cannot follow: the `reflect.Value` methods `Call`, `CallSlice` and `MethodByName`.
 - Reflection that writes or exposes raw memory: `reflect.NewAt`, `Copy`, `Swapper`, `SliceAt`, `Select`, `SliceHeader`/`StringHeader`, and the `reflect.Value` methods `Set*`, `UnsafeAddr`, `UnsafePointer`, `Pointer`, `Addr`, `Clear`, `Grow`, `Send`, `TrySend`.
 
-The `reflect.Value` methods count on an interface receiver too, when `reflect.Value` implements the interface and the package imports `reflect`, or when another package visibly puts a `reflect.Value` there: it declares the interface and converts one to it, or it returns one from a function this package uses.
+The `reflect.Value` methods count on an interface receiver too, when `reflect.Value` implements the interface and the package imports `reflect`, or when another package visibly puts a `reflect.Value` there: it declares the interface and converts one to it (by assigning, returning, passing or sending it, or in a composite literal), or it returns one from a function this package uses.
 
 **Files the build leaves out.** Go files that a `//go:build` line, a `GOOS`/`GOARCH` suffix or a missing cgo keeps out of the package are checked for `SAFE001` as well, by syntax alone, in the standalone driver, `go vet` and `gosree-gate`. No other rule runs on them. A `reflect.Value` is recognized there only when the file itself declares the variable as one or assigns it from a `reflect` constructor. A file that does not parse is itself a finding, because it was not checked. A directory whose files are all left out is not covered: run with the `GOOS` or `-tags` that includes them.
 
