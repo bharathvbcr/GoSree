@@ -111,6 +111,8 @@ type graph struct {
 	// cutCalls are the calls whose callees could not all be found while they pass an argument one
 	// of them could publish (applyCallContract). checkTransfers reports them (TransferCut).
 	cutCalls []ssa.Instruction
+	// bfsSteps tracks cumulative CFG block visits across useAfterForGraph walks for fn.
+	bfsSteps int
 	// closureSkip records closure bindings that access only read-only Shareable fields (and have
 	// no conflicting post-capture parent write) and are therefore omitted from the closure region.
 	closureSkip map[*ssa.MakeClosure]map[int]bool
@@ -2749,6 +2751,7 @@ func isStdlibPkgPath(pkgPath string) bool {
 	if v, ok := stdlibPkgCache.Load(pkgPath); ok {
 		return v.(bool)
 	}
+	//lint:ignore SA1019 matches the active Go toolchain stdlib root without spawning a subprocess per package
 	root := runtime.GOROOT()
 	isStd := false
 	if root != "" {
