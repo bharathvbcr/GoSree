@@ -346,6 +346,28 @@ func (st *state) checkKept(g *graph, t transfer, reg map[*node]bool) {
 	}
 }
 
+// goesRound reports whether a variable takes some of the memory reg from one round of a loop to the
+// next. What is stored in one round may then be handed on in another, and its context may be in use
+// still: such a value is judged as after any other store.
+func (g *graph) goesRound(reg map[*node]bool) bool {
+	classVals := g.ensureClassVals()
+	for c := range reg {
+		for _, v := range classVals[c] {
+			phi, ok := v.(*ssa.Phi)
+			if !ok {
+				continue
+			}
+			after := reached(phi, nil)
+			for _, p := range phi.Block().Preds {
+				if after(lastInstr(p)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // madeAgainAt is an instruction that every way back to s passes and that makes all of the memory reg
 // anew, or nil: the first of the values of reg, if s and all the others come after it.
 func (g *graph) madeAgainAt(s ssa.Instruction, reg map[*node]bool) ssa.Instruction {

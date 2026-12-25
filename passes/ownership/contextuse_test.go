@@ -13,10 +13,118 @@ import (
 //
 // unseen, callees and callbacks lead the context to a goroutine in some roundabout way; kept is mostly
 // contexts that stay. In owned the value is shared before it is stored, or goes to another goroutine on
-// some other way through the function. The reports in h5, k9 and l6 are false alarms, as they are for
+// some other way through the function, and in rounds the functions loop. The reports in h5, k9 and l6 are false alarms, as they are for
 // any stored value.
 func TestContextUses(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"rounds/rounds.go": `package rounds
+
+import (
+	"context"
+	"net/http"
+)
+
+type T struct {
+	N     int
+	Async bool
+}
+type K struct{}
+type queue struct{}
+
+func (q *queue) next() *T { return &T{} }
+
+func use(ctx context.Context) { ctx.Value(K{}).(*T).N++ }
+func work(t *T)               { t.N++ }
+func try(t *T) error          { t.N++; return nil }
+
+func t1(ctx context.Context, q *queue, ch chan *T) {
+	for j := q.next(); j != nil; j = q.next() {
+		if j.Async {
+			ch <- j
+			continue
+		}
+		use(context.WithValue(ctx, K{}, j))
+	}
+}
+func t2(ctx context.Context, in, ch chan *T) {
+	j, ok := <-in
+	for ok {
+		if j.Async {
+			ch <- j
+		} else {
+			use(context.WithValue(ctx, K{}, j))
+		}
+		j, ok = <-in
+	}
+}
+func t3(w http.ResponseWriter, r *http.Request, next http.Handler, ch chan *T) {
+	b := &T{}
+	for i := range 9 {
+		if i%2 == 0 {
+			ch <- b
+		} else {
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), K{}, b)))
+		}
+		b = &T{}
+	}
+}
+func t4(ctx context.Context) {
+	var seg *T
+	c := ctx
+	for i := range 3 {
+		if seg != nil {
+			go work(seg)
+			use(c)
+		}
+		seg = &T{N: i}
+		c = context.WithValue(ctx, K{}, seg) // want "SAFE003"
+		use(c)
+	}
+}
+func t5(ctx context.Context, ch chan *T) {
+	var prev *T
+	var pc context.Context
+	for i := range 3 {
+		t := &T{N: i}
+		c := context.WithValue(ctx, K{}, t) // want "SAFE003"
+		use(c)
+		if prev != nil { // want "SAFE003"
+			ch <- prev // want "SAFE003"
+			use(pc)
+		}
+		prev, pc = t, c
+	}
+}
+func t6(ctx context.Context) {
+	var seg *T
+	for i := range 3 {
+		if seg != nil {
+			go work(seg)
+			use(ctx)
+		}
+		seg = &T{N: i}
+		ctx = context.WithValue(ctx, K{}, seg) // want "SAFE003"
+		use(ctx)
+	}
+}
+func t7(ctx context.Context, ch chan *T) {
+	t := &T{}
+	if err := try(t); err != nil {
+		ch <- t
+		return
+	}
+	use(context.WithValue(ctx, K{}, t))
+	t.N++
+}
+func t8(ctx context.Context) {
+	for i := range 3 {
+		t := &T{N: i}
+		use(context.WithValue(ctx, K{}, t))
+		t.N++
+		go work(&T{})
+	}
+}
+`,
 		"owned/owned.go": `package owned
 
 import (
@@ -631,7 +739,7 @@ func m8() {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	analysistest.Run(t, dir, ownership.Analyzer, "unseen", "callees", "callbacks", "kept", "owned")
+	analysistest.Run(t, dir, ownership.Analyzer, "unseen", "callees", "callbacks", "kept", "owned", "rounds")
 }
 
 func TestContextWithValueEscapeGating(t *testing.T) {
