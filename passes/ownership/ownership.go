@@ -404,14 +404,8 @@ func (st *state) ensureGuardSummaries(fns []*ssa.Function) *guardState {
 		before:   map[*ssa.Function]map[ssa.Instruction]lockset{},
 		initOnly: st.initFuncs(fns),
 		visiting: map[*ssa.Function]bool{},
-		fns:      fns,
-		stored:   map[*ssa.Function][]types.Type{},
 	}
-	// Which unlocks a function makes of mutexes it does not hold depends on what its callees lock
-	// for it, and that on what may have been unlocked: the first round takes no callee to lock.
-	st.straySummaries(gs)
 	st.acquireSummaries(gs, fns)
-	st.straySummaries(gs)
 	st.guardSums = gs
 	return gs
 }

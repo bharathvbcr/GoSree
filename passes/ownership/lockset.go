@@ -6,6 +6,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,8 +24,7 @@ import (
 //
 // "Held" is a forward must-analysis per function over the set of locked guard paths. A guard path is
 // a root SSA value plus field and load steps, so "the same mutex" means the same path from the same
-// value. An alias reached another way is a different path: a Lock through it does not count, which
-// over-reports, and an Unlock through it releases every held mutex it may be of (lockalias.go).
+// value: an alias reached another way is a different path, which over-reports, never under-reports.
 // Lock and RLock add a path, Unlock and RUnlock remove it, a successful TryLock adds it on its branch,
 // a deferred Unlock changes nothing until return. A call may release a lock: a function of this
 // package that unlocks one of its parameters' mutexes (summarised), or any function of another
@@ -623,12 +623,7 @@ type guardState struct {
 	before   map[*ssa.Function]map[ssa.Instruction]lockset
 	initOnly map[*ssa.Function]bool
 	visiting map[*ssa.Function]bool
-	// For unlocks under another name (lockalias.go).
-	fns       []*ssa.Function
-	strays    map[*ssa.Function][]stray
-	stored    map[*ssa.Function][]types.Type
-	addresses *addressUses
-	values    *valueFuncs
+	uses     *mutexUses // built on first use (lockalias.go)
 }
 
 // checkGuarded runs SAFE009 over the package's functions.
@@ -1155,7 +1150,6 @@ func (st *state) syncCallEntryLocks(gs *guardState, parent *ssa.Function, c *ssa
 	if at == nil {
 		at = lockset{}
 	}
-	st.releaseStrays(gs, parent, at, c, cc)
 	dropRelease := func(target guardPath, prefix bool) {
 		if !prefix {
 			delete(at, target)
@@ -1261,9 +1255,6 @@ func (st *state) calleeHeldAtSyncParam(gs *guardState, callee *ssa.Function, par
 				calls++
 				mapped := lockset{}
 				for gp, m := range at {
-					if gp.opaque() {
-						continue
-					}
 					switch root := gp.root.(type) {
 					case *ssa.Global:
 						mapped[gp] = max(mapped[gp], m)
@@ -1547,7 +1538,7 @@ func (st *state) acquiresOf(gs *guardState, fn *ssa.Function) []acquire {
 	}
 	var out []acquire
 	for p, m := range held {
-		if _, ok := entry[p]; ok || p.opaque() {
+		if _, ok := entry[p]; ok {
 			continue
 		}
 		a := acquire{Param: -1, Free: -1, Steps: p.steps, Mode: m}
@@ -1630,18 +1621,21 @@ func tryEdge(out lockset, b *ssa.BasicBlock, succ int) lockset {
 	if (succ == 0) == negated {
 		return out
 	}
+	p, ok := pathOf(recv)
+	if !ok {
+		return out
+	}
 	edge := out.clone()
 	if k == opTryLock {
-		edge.take(recv, "", lockWrite)
+		edge[p] = lockWrite
 	} else {
-		edge.take(recv, "", lockRead)
+		edge[p] = max(edge[p], lockRead)
 	}
 	return edge
 }
 
 // lockStep applies one instruction to the held set.
 func (st *state) lockStep(gs *guardState, s lockset, ins ssa.Instruction) {
-	forgetStored(s, ins)
 	c, ok := ins.(ssa.CallInstruction)
 	if !ok {
 		return
@@ -1704,29 +1698,17 @@ func lockCallTargets(cc *ssa.CallCommon) []lockTarget {
 // return is applied that way, since it may not have been registered on every path.
 func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ssa.CallCommon, take bool) {
 	if k, recv := lockOp(cc); k != 0 {
+		p, ok := pathOf(recv)
+		if !ok {
+			return
+		}
 		switch {
 		case k == opLock && take:
-			s.take(recv, "", lockWrite)
+			s[p] = lockWrite
 		case k == opRLock && take:
-			s.take(recv, "", lockRead)
+			s[p] = max(s[p], lockRead)
 		case k == opUnlock:
-			if !s.holds(recv, "") && !lockedAlike(ins, recv) {
-				// Not one this names, so perhaps a held one under another name.
-				st.unlockOther(gs, ins.Parent(), s, recv, "", false)
-			}
-			s.drop(recv, "")
-		}
-		return
-	}
-	if b, ok := cc.Value.(*ssa.Builtin); ok {
-		// A builtin runs no function, so it unlocks nothing: a package mutex held before it is held
-		// after it. One that may put an argument in memory or give it back can still hand on a mutex
-		// under a name with no path here (ms = append(ms, &s.mu); ms[0].Unlock()), and an unlock by
-		// that name is not seen. The locks those arguments reach are given up here.
-		if !builtinKeepsNothing(b.Name()) {
-			for _, a := range cc.Args {
-				st.killForRegion(ins.Parent(), s, a)
-			}
+			delete(s, p)
 		}
 		return
 	}
@@ -1737,9 +1719,6 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 		clear(s)
 		return
 	}
-	// An unlock made by the call of a mutex that is held here under another name, and on another
-	// goroutine also one of a package mutex by its own.
-	st.releaseStrays(gs, ins.Parent(), s, ins, cc)
 	if _, isGo := ins.(*ssa.Go); isGo {
 		// The goroutine may unlock what it is handed or captures.
 		for _, a := range cc.Args {
@@ -1758,6 +1737,12 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 	// returns holding it and the list is known to be all of them.
 	targets, all := lockCallTargetsAll(cc)
 	if len(targets) == 0 {
+		// A builtin runs no function, but some reports of an access after an unlock that was not seen
+		// come from forgetting the locks here: only a mutex with no such unlock is kept.
+		var kept lockset
+		if _, ok := cc.Value.(*ssa.Builtin); ok {
+			kept = st.keptAcrossBuiltin(gs, s)
+		}
 		// An interface method, or a called value nothing is known about: anything it receives
 		// may be unlocked, and a package mutex may be unlocked by an opaque implementation/callback.
 		if cc.IsInvoke() {
@@ -1770,6 +1755,7 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 			st.killForRegion(here, s, a)
 		}
 		killGlobals(s)
+		maps.Copy(s, kept)
 		return
 	}
 	dropRelease := func(target guardPath, prefix bool) {
@@ -1813,12 +1799,12 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 			// A mutex method bound to its mutex.
 			if k == opUnlock {
 				releaseAt(t, recv, "", false)
-			} else {
+			} else if p, ok := pathOf(recv); ok {
 				switch k {
 				case opLock:
-					got.take(recv, "", lockWrite)
+					got[p] = lockWrite
 				case opRLock:
-					got.take(recv, "", lockRead)
+					got[p] = lockRead
 				}
 			}
 		case t.fn.Pkg != st.ssa.Pkg:
@@ -1871,7 +1857,10 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 			}
 			for _, a := range sum.acquires {
 				if a.Param >= 0 && a.Param < len(t.args) {
-					got.take(t.args[a.Param], a.Steps, a.Mode)
+					if p, ok := pathOf(t.args[a.Param]); ok {
+						k := guardPath{p.root, p.steps + a.Steps}
+						got[k] = max(got[k], a.Mode)
+					}
 				}
 			}
 		case st.holdsOf(t.fn) == nil:
@@ -1925,7 +1914,10 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 				default:
 					continue
 				}
-				got.take(base, a.Steps, a.Mode)
+				if p, ok := pathOf(base); ok {
+					k := guardPath{p.root, p.steps + a.Steps}
+					got[k] = max(got[k], a.Mode)
+				}
 			}
 		}
 		if held == nil {
@@ -1959,16 +1951,6 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 	for k, m := range held {
 		s[k] = max(s[k], m)
 	}
-}
-
-// builtinKeepsNothing reports whether a builtin neither stores its arguments nor returns memory they
-// reach. The others (append, copy, the unsafe ones, ssa:wrapnilchk) may.
-func builtinKeepsNothing(name string) bool {
-	switch name {
-	case "cap", "clear", "close", "complex", "delete", "imag", "len", "max", "min", "print", "println", "real", "recover":
-		return true
-	}
-	return false
 }
 
 // valuesHere gives the guard paths, in the function here, of what is steps on from a value v that
@@ -2580,7 +2562,7 @@ func (st *state) checkExitLockBalance(gs *guardState, fn *ssa.Function, before m
 		}
 		post[i] = at
 		for p := range at {
-			if _, inEntry := entry[p]; !inEntry && !p.opaque() {
+			if _, inEntry := entry[p]; !inEntry {
 				anyHeld[p] = true
 			}
 		}
@@ -2592,7 +2574,7 @@ func (st *state) checkExitLockBalance(gs *guardState, fn *ssa.Function, before m
 	for i, ret := range rets {
 		var leaked []guardPath
 		for p := range post[i] {
-			if _, inEntry := entry[p]; inEntry || p.opaque() {
+			if _, inEntry := entry[p]; inEntry {
 				continue
 			}
 			if _, onAll := allHeld[p]; onAll {
