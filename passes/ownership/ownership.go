@@ -71,9 +71,10 @@ const (
 	// because the trace of a called value was cut (originDepth, originBudget) while it passes an
 	// argument one of them could publish: whether the call gives that argument away is known only
 	// for the callees reached, so the transfer checks (SAFE002, SAFE003, SAFE004) did not run for
-	// the others. It is also reported at a transfer whose alias region exceeds regionNodeBudget.
+	// the others. It is also reported at a function whose summary did not settle within
+	// summaryIterBudget: callers then assume the worst of it, and do not see what it gives away.
 	TransferCut = "SAFE002-incomplete"
-	// UseAfterCut is reported, under SAFE003, at a transfer whose use-after-transfer BFS walk
+	// UseAfterCut is reported, under SAFE003, at a transfer whose use-after-transfer walk
 	// reached useAfterStepBudget before ruling out a subsequent use.
 	UseAfterCut = "SAFE003-incomplete"
 )

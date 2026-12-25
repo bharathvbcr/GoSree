@@ -85,14 +85,6 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 		return borrowEscaped
 	}
 	reg := g.region(n)
-	st.recordRegionNodes(len(reg))
-	if len(reg) > regionNodeBudget {
-		st.budgets.RegionNodeCuts++
-		st.report(t.pos, TransferCut, fmt.Sprintf(
-			"%s is %s, but its alias region has %d nodes (exceeding budget %d), so exhaustive ownership and use-after-transfer checks were cut short",
-			describe(t.v), t.what, len(reg), regionNodeBudget))
-		return borrowEscaped
-	}
 	reach := reachForTransfer(g, t)
 
 	var foreign, escape []event
@@ -153,13 +145,6 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 }
 
 func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]bool, reach transferReach) {
-	if g.bfsSteps >= useAfterStepBudget {
-		st.budgets.UseAfterStepCuts++
-		st.report(t.pos, UseAfterCut, fmt.Sprintf(
-			"%s is %s, but the use-after-transfer walk for this function reached its %d-step budget before checking all reachable uses",
-			describe(t.v), t.what, useAfterStepBudget))
-		return
-	}
 	root = root.Find()
 	var vals []ssa.Value
 	if t.guardedStore {
@@ -260,9 +245,11 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			st.report(t.pos, UseAfterCut, fmt.Sprintf(
 				"%s is %s, but the use-after-transfer walk for this function reached its %d-step budget before checking all reachable uses",
 				describe(t.v), t.what, useAfterStepBudget))
-			return
 		}
 		if !ok {
+			if cut {
+				break
+			}
 			continue
 		}
 		cat := UseAfter
@@ -273,7 +260,11 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		}
 		st.report(u.pos, cat, fmt.Sprintf("%s is used after it was %s%s%s",
 			describe(w), t.what, st.at(t.pos), note))
+		if cut {
+			break
+		}
 	}
+	// These two checks do not walk the CFG, so they run also when the walk above was cut.
 	if callIns, ok := t.instr.(*ssa.Call); ok {
 		if sp, ok := spawnOf(callIns); ok && sp.via == "time.AfterFunc" && t.v == sp.fn {
 			for _, rc := range timerResetCalls(callIns) {

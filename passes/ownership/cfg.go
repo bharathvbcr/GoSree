@@ -356,6 +356,8 @@ func tier1MayHaveUseAfter(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 // prefers a path with no synchronisation (channel receive, select, WaitGroup.Wait, Lock) between s
 // and the use; if every such use is preceded by synchronisation, the returned use has synced set. A
 // join (see forkjoin.go) hands the moved memory back, so paths stop there like at a redefinition.
+// The walk uses g's caches, the caller's filters and g's step budget. The last result says the budget
+// ended the walk: uses other than the one returned, if any, may exist.
 func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins joinSet, reach *transferReach, sc *useAfterScratch, skipUse func(ssa.Instruction, ssa.Value) bool, ignoreUse func(ssa.Instruction) bool) (use, bool, bool) {
 	def, _ := w.(ssa.Instruction)
 	fn := s.Parent()
@@ -381,15 +383,6 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 		}
 	}
 
-	var localSteps int
-	steps := &localSteps
-	if g != nil {
-		steps = &g.bfsSteps
-	}
-	if *steps >= useAfterStepBudget {
-		return use{}, false, true
-	}
-
 	if sc == nil {
 		sc = &useAfterScratch{}
 	}
@@ -408,10 +401,16 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 		sc.queue = append(sc.queue, useAfterItem{s.Block(), g.idxOf(s) + 1, false})
 	}
 	for head := 0; head < len(sc.queue); head++ {
-		if *steps >= useAfterStepBudget {
-			return use{}, false, true
+		if g != nil {
+			if g.bfsSteps >= useAfterStepBudget {
+				// A use already found behind a synchronisation is still a use.
+				if found != nil {
+					return *found, true, true
+				}
+				return use{}, false, true
+			}
+			g.bfsSteps++
 		}
-		*steps++
 		it := sc.queue[head]
 		synced := it.synced
 		killed := false

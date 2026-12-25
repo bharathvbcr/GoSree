@@ -5,25 +5,20 @@ import (
 	"sync"
 )
 
-// Walk and fixpoint budgets for ownership transfer checking and summary computation.
-// Every budget is a package variable so tests can lower it deterministically; hitting any
-// budget widens soundly to a conservative fallback (pessimistic summary or incomplete-cut
-// diagnostic) and never silently passes unchecked code.
+// Budgets for the use-after-transfer walks and the summary fixpoint. They are variables so tests can
+// lower them. Reaching one is always a finding: what was not checked is never passed as clean.
+// The largest counts seen on the standard library with its tests are 2,803 steps (net/http) and 6
+// rounds (go/parser, go/types).
 var (
-	// useAfterStepBudget caps cumulative CFG block visits across useAfterForGraph walks
-	// within a single function. Exceeding it stops the walk and reports UseAfterCut
-	// (SAFE003-incomplete) at the transfer.
-	useAfterStepBudget = 8192
+	// useAfterStepBudget caps the CFG block visits of all useAfterForGraph walks in one function.
+	// A transfer whose walk it ends is reported (UseAfterCut). A step is cheap (millions a
+	// second with small blocks), and a clean function with 150 loops that each send a new value
+	// takes 113,000 of them, so the limit is about a second's work and not a few milliseconds'.
+	useAfterStepBudget = 1 << 22
 
-	// regionNodeBudget caps the number of Steensgaard equivalence-class nodes in a single
-	// transfer's alias region in checkTransfer. Exceeding it skips exhaustive per-value CFG
-	// walks and reports TransferCut (SAFE002-incomplete) at the transfer.
-	regionNodeBudget = 256
-
-	// summaryIterBudget caps how many times a single function may be re-summarised in
-	// computeSummaries' fixpoint worklist. Exceeding it widens st.sums[fn] directly to
-	// pessimistic so the worklist terminates soundly.
-	summaryIterBudget = 16
+	// summaryIterBudget caps how often one function is summarised in computeSummaries' fixpoint.
+	// A function that needs more gets the pessimistic summary and is reported (TransferCut).
+	summaryIterBudget = 64
 )
 
 // BudgetMetrics records per-package walk-budget exhaustion counts and high-water marks.
@@ -31,17 +26,15 @@ var (
 // true linear scaling from budget-capped widening without changing Stats.
 type BudgetMetrics struct {
 	UseAfterStepCuts int
-	RegionNodeCuts   int
 	SummaryIterCuts  int
 
 	MaxUseAfterSteps int
-	MaxRegionNodes   int
 	MaxSummaryIters  int
 }
 
 // TotalCuts returns the total number of budget cuts recorded for a package.
 func (m BudgetMetrics) TotalCuts() int {
-	return m.UseAfterStepCuts + m.RegionNodeCuts + m.SummaryIterCuts
+	return m.UseAfterStepCuts + m.SummaryIterCuts
 }
 
 var (
@@ -77,12 +70,6 @@ func emitBudgetMetrics(pkg *types.Package, m BudgetMetrics) {
 func (st *state) recordUseAfterSteps(steps int) {
 	if steps > st.budgets.MaxUseAfterSteps {
 		st.budgets.MaxUseAfterSteps = steps
-	}
-}
-
-func (st *state) recordRegionNodes(nodes int) {
-	if nodes > st.budgets.MaxRegionNodes {
-		st.budgets.MaxRegionNodes = nodes
 	}
 }
 
