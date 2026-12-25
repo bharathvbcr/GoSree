@@ -132,12 +132,11 @@ func (u *mutexUses) use(ins ssa.Instruction, g *ssa.Global, v ssa.Value, steps s
 	case ssa.CallInstruction:
 		if k := mutexMethod(x.Common(), v); k != 0 {
 			u.ops[ins] = muCall{guardPath{g, steps}, k}
-			switch d := x.(type) {
+			switch x.(type) {
 			case *ssa.Call:
 				return
 			case *ssa.Defer:
-				// With a DeferStack it runs when another function returns.
-				if k == opUnlock && d.DeferStack == nil {
+				if k == opUnlock {
 					return
 				}
 			}

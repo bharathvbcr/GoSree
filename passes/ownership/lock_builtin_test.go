@@ -2,6 +2,7 @@ package ownership_test
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,6 +32,47 @@ func wantGuardLines(t *testing.T, src string, diags []string) {
 	got = slices.Compact(got)
 	if !slices.Equal(got, want) {
 		t.Errorf("SAFE009 at lines %v, want %v:\n%s\n%s", got, want, strings.Join(diags, "\n"), src)
+	}
+}
+
+// runGuardCases checks each source as a package of its own, all in one module with the packages of
+// extra. A case name may hold any characters but "/".
+func runGuardCases(t *testing.T, cases, extra map[string]string) {
+	t.Helper()
+	files := maps.Clone(extra)
+	if files == nil {
+		files = map[string]string{}
+	}
+	dir := map[string]string{}
+	for i, name := range slices.Sorted(maps.Keys(cases)) {
+		dir["testmod/c"+strconv.Itoa(i)] = name
+		files["c"+strconv.Itoa(i)+"/p.go"] = cases[name]
+	}
+	g, err := checker.Analyze([]*analysis.Analyzer{ownership.Analyzer}, loadTempModule(t, "1.27", files), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diags := map[string][]string{}
+	for _, act := range g.Roots {
+		name, ok := dir[act.Package.PkgPath]
+		if !ok {
+			continue
+		}
+		delete(dir, act.Package.PkgPath)
+		if act.Err != nil {
+			t.Errorf("%s: %v", name, act.Err)
+		}
+		for _, d := range act.Diagnostics {
+			if strings.Contains(d.Message, "SAFE009") {
+				diags[name] = append(diags[name], fmt.Sprintf("%d: %s", act.Package.Fset.Position(d.Pos).Line, d.Message))
+			}
+		}
+	}
+	if len(dir) > 0 {
+		t.Errorf("not analysed: %v", dir)
+	}
+	for name, src := range cases {
+		t.Run(name, func(t *testing.T) { wantGuardLines(t, src, diags[name]) })
 	}
 }
 
@@ -284,7 +326,7 @@ var seen []int
 // Each case is a package of its own, since one use of a mutex that is not simple counts for all of it.
 func TestLockForgottenAtBuiltin(t *testing.T) {
 	const mine = "func f() { mu.Lock(); nums = append(nums, 1); mu.Unlock() }"
-	for name, src := range map[string]string{
+	cases := map[string]string{
 		// A second name.
 		"pointer variable":  "var gmp = &mu\nfunc f() { mu.Lock(); gmp.Unlock(); nums = append(nums, 1) } // REPORT",
 		"set in init":       "var gmp *sync.Mutex\nfunc init() { gmp = &mu }\nfunc f() { mu.Lock(); gmp.Unlock(); nums = append(nums, 1) } // REPORT",
@@ -350,38 +392,32 @@ func TestLockForgottenAtBuiltin(t *testing.T) {
 		"of an element":    "type T struct{ mu sync.Mutex }\nvar ts []*T\nfunc f(i int) { mu.Lock(); defer mu.Unlock(); ts[i].mu.Lock(); nums = append(nums, 1); ts[i].mu.Unlock(); nums = append(nums, 1) }",
 		"cleanup elsewhere": "func call(f func()) { f() }\nvar hook = other.Unlock\n" +
 			"func f() { mu.Lock(); defer mu.Unlock(); func() { println() }(); nums = append(nums, 1) }",
-	} {
-		t.Run(name, func(t *testing.T) {
-			src := aliasHead + src + "\n"
-			wantGuardLines(t, src, advDiagLines(t, src, "SAFE009"))
-		})
 	}
-	t.Run("unsafe", func(t *testing.T) {
-		src := strings.Replace(aliasHead, `"time"`, `"time"
-	"unsafe"`, 1) +
-			"var pair struct{ a int; mu sync.Mutex\n//gosree:guarded_by mu\nl []int }\n" +
-			"func f() { p := &pair.a; pair.mu.Lock(); (*sync.Mutex)(unsafe.Add(unsafe.Pointer(p), 8)).Unlock(); pair.l = append(pair.l, 1) } // REPORT\n"
-		wantGuardLines(t, src, advDiagLines(t, src, "SAFE009"))
-	})
+	for name, src := range cases {
+		cases[name] = aliasHead + src + "\n"
+	}
+	cases["unsafe"] = strings.Replace(aliasHead, `"time"`, "\"time\"\n\t\"unsafe\"", 1) +
+		"var pair struct {\n\ta int\n\tmu sync.Mutex\n\t//gosree:guarded_by mu\n\tl []int\n}\n" +
+		"func f() { p := &pair.a; pair.mu.Lock(); (*sync.Mutex)(unsafe.Add(unsafe.Pointer(p), 8)).Unlock(); pair.l = append(pair.l, 1) } // REPORT\n"
+	runGuardCases(t, cases, nil)
 }
 
 // TestLockAtBuiltinAsBefore: where a mutex is not kept, correct code is still reported after a builtin,
 // and what is not reported without one is not reported because of the check. These are limits, not
 // wanted answers.
 func TestLockAtBuiltinAsBefore(t *testing.T) {
-	for name, src := range map[string]string{
+	cases := map[string]string{
 		"unlock helper":     "func un() { mu.Unlock() }\nfunc f() { mu.Lock(); defer un(); nums = append(nums, 1) } // REPORT",
 		"unlock in closure": "func f() { mu.Lock(); defer func() { mu.Unlock() }(); nums = append(nums, 1) } // REPORT",
 		"unlock as a value": "func acquire() func() { mu.Lock(); return mu.Unlock }\nfunc f() { mu.Lock(); nums = append(nums, 1); mu.Unlock() } // REPORT",
 		"no builtin":        "var gmp = &mu\nfunc f() { mu.Lock(); gmp.Unlock(); nums = nil }",
 		"no builtin, value": "func call(f func()) { f() }\nfunc acquire() func() { mu.Lock(); return mu.Unlock }\nfunc f() { mu.Lock(); defer mu.Unlock(); call(func() { println() }); nums = nil }",
 		"condition twice":   "var gmp = &mu\nfunc f(m *sync.Mutex) { mu.Lock(); if m != nil { m.Lock() }; nums = nil; if m != nil { m.Unlock() }; nums = nil; mu.Unlock() }",
-	} {
-		t.Run(name, func(t *testing.T) {
-			src := aliasHead + src + "\n"
-			wantGuardLines(t, src, advDiagLines(t, src, "SAFE009"))
-		})
 	}
+	for name, src := range cases {
+		cases[name] = aliasHead + src + "\n"
+	}
+	runGuardCases(t, cases, nil)
 }
 
 // TestLeakSeenAcrossBuiltin: the lock a builtin no longer drops is seen to be held at an early return.
@@ -450,41 +486,25 @@ import "sync"
 type W struct{ m *sync.Mutex }
 
 func Wrap(m *sync.Mutex) *W   { return &W{m} }
+func (w *W) Lock()            { w.m.Lock() }
 func (w *W) Unlock()          { w.m.Unlock() }
 func (w *W) Close() error     { w.m.Unlock(); return nil }
 func Un(m *sync.Mutex) func() { return func() { m.Unlock() } }
 func Run(f func())            { f() }
 func Go(f func())             { go f() }
 `
-	for name, body := range map[string]string{
+	cases := map[string]string{
 		"wrapper":       "var w = lib.Wrap(&mu)\nfunc f() { mu.Lock(); w.Unlock(); nums = append(nums, 1) } // REPORT",
 		"closer":        "var c interface{ Close() error } = lib.Wrap(&mu)\nfunc shut(c interface{ Close() error }) { c.Close() }\nfunc f() { mu.Lock(); shut(c); nums = append(nums, 1) } // REPORT",
 		"function":      "var u = lib.Un(&mu)\nfunc call(f func()) { f() }\nfunc f() { mu.Lock(); call(u); nums = append(nums, 1) } // REPORT",
-		"locker":        "var l sync.Locker = lib.Wrap(&mu)\nfunc (x *T) Lock() {}\ntype T struct{}\nfunc rel(l sync.Locker) { l.Unlock() }\nfunc f() { mu.Lock(); rel(l); nums = append(nums, 1) } // REPORT",
+		"locker":        "var l sync.Locker = lib.Wrap(&mu)\nfunc rel(l sync.Locker) { l.Unlock() }\nfunc f() { mu.Lock(); rel(l); nums = append(nums, 1) } // REPORT",
 		"callback":      "func f() { mu.Lock(); lib.Go(func() { mu.Unlock() }); nums = append(nums, 1) } // REPORT",
 		"other wrapped": "var other sync.Mutex\nvar w = lib.Wrap(&other)\nfunc f() { mu.Lock(); w.Unlock(); lib.Run(func() {}); mu.Unlock(); mu.Lock(); nums = append(nums, 1); mu.Unlock() }",
-	} {
-		t.Run(name, func(t *testing.T) {
-			src, lib := head+body+"\n", lib
-			if name == "locker" {
-				lib += "func (w *W) Lock() { w.m.Lock() }\n"
-			}
-			pkgs := loadTempModule(t, "1.27", map[string]string{"p/p.go": src, "lib/l.go": lib})
-			g, err := checker.Analyze([]*analysis.Analyzer{ownership.Analyzer}, pkgs, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var diags []string
-			for _, act := range g.Roots {
-				for _, d := range act.Diagnostics {
-					if strings.Contains(d.Message, "SAFE009") {
-						diags = append(diags, fmt.Sprintf("%d: %s", act.Package.Fset.Position(d.Pos).Line, d.Message))
-					}
-				}
-			}
-			wantGuardLines(t, src, diags)
-		})
 	}
+	for name, body := range cases {
+		cases[name] = head + body + "\n"
+	}
+	runGuardCases(t, cases, map[string]string{"lib/l.go": lib})
 }
 
 // TestFieldLockAtBuiltin: a mutex that is not in a package variable is given up at a builtin only if
