@@ -100,8 +100,7 @@ type graph struct {
 	fn         *ssa.Function
 	alias      *alias.Graph[[]event]
 	transfers  []transfer
-	keptAt     map[ssa.Instruction]bool            // the instructions of the transfers that are kept
-	leaving    map[*node]map[ssa.Instruction]event // usesThatLeave, by the root of the region
+	keptAt     map[ssa.Instruction]bool // the instructions of the transfers that are kept
 	final      map[ssa.Value]bool
 	ownedFree  bool
 	rev        map[*node][]*node
