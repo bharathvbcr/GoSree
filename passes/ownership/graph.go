@@ -2782,6 +2782,7 @@ func isStdlibPkgPath(pkgPath string) bool {
 	if v, ok := stdlibPkgCache.Load(pkgPath); ok {
 		return v.(bool)
 	}
+	//lint:ignore SA1019 matches the active Go toolchain stdlib root without spawning a subprocess per package
 	root := runtime.GOROOT()
 	isStd := false
 	if root != "" {

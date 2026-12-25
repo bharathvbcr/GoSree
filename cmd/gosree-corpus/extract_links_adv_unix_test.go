@@ -12,14 +12,14 @@ import (
 
 // advSkipThen extracts a symlink entry followed by one regular file, so the lookup against a skipped
 // link runs for the file.
-func advSkipThen(t *testing.T, name string) (files, links int, err error, dst string) {
+func advSkipThen(t *testing.T, name string) (files, links int, dst string, err error) {
 	t.Helper()
 	_, dst = advDst(t)
 	files, links, err = advExtract(tarOf(t, []tar.Header{
 		{Name: "svc/l", Typeflag: tar.TypeSymlink, Linkname: "x"},
 		{Name: "svc/" + name, Typeflag: tar.TypeReg, Mode: 0o644},
 	}, []string{"", "x"}), "svc/", dst)
-	return files, links, err, dst
+	return files, links, dst, err
 }
 
 // longComponents returns a cleaned name of exactly n bytes made of components of 200 bytes.
@@ -46,7 +46,7 @@ func TestAdvBreakDeepNameIsQuadratic(t *testing.T) {
 	if len(at) != maxEntryName || len(over) != maxEntryName+1 {
 		t.Fatalf("test names are %d and %d bytes", len(at), len(over))
 	}
-	files, links, err, dst := advSkipThen(t, at)
+	files, links, dst, err := advSkipThen(t, at)
 	if err != nil {
 		t.Fatalf("a %d-byte name at the bound: %v", len(at), err)
 	}
@@ -56,7 +56,7 @@ func TestAdvBreakDeepNameIsQuadratic(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(dst, strings.Repeat("d", 200))); err != nil {
 		t.Errorf("the long-component file was not written: %v", err)
 	}
-	if _, links, err, _ := advSkipThen(t, over); err == nil || !strings.Contains(err.Error(), "over the 4096-byte bound") || links != 1 {
+	if _, links, _, err := advSkipThen(t, over); err == nil || !strings.Contains(err.Error(), "over the 4096-byte bound") || links != 1 {
 		t.Errorf("a %d-byte name: err = %v, links = %d; want the over-the-bound error and links = 1", len(over), err, links)
 	}
 }
@@ -64,14 +64,14 @@ func TestAdvBreakDeepNameIsQuadratic(t *testing.T) {
 // TestAdvDepthBound: depth is bounded apart from length, because os.Root walks the path from the
 // root for every component it creates.
 func TestAdvDepthBound(t *testing.T) {
-	files, links, err, dst := advSkipThen(t, deepComponents(maxEntryDepth))
+	files, links, dst, err := advSkipThen(t, deepComponents(maxEntryDepth))
 	if err != nil || files != 1 || links != 1 {
 		t.Fatalf("depth %d: files = %d, links = %d, err = %v; want 1, 1, nil", maxEntryDepth, files, links, err)
 	}
 	if _, err := os.Lstat(filepath.Join(dst, strings.Repeat("a/", maxEntryDepth-1)+"a")); err != nil {
 		t.Errorf("the file at the depth bound was not written: %v", err)
 	}
-	_, links, err, dst = advSkipThen(t, deepComponents(maxEntryDepth+1))
+	_, links, dst, err = advSkipThen(t, deepComponents(maxEntryDepth+1))
 	if err == nil || !strings.Contains(err.Error(), "components deep") || links != 1 {
 		t.Errorf("depth %d: err = %v, links = %d; want the depth error and links = 1", maxEntryDepth+1, err, links)
 	}

@@ -485,14 +485,13 @@ func (sc *storageChecker) findBorrowInExpr(
 		}
 		return foundFld
 	case *ast.CompositeLit:
+		litType := sc.pass.TypesInfo.TypeOf(e)
 		for _, elt := range e.Elts {
 			valExpr := elt
 			fldName := ""
 			if kve, ok := elt.(*ast.KeyValueExpr); ok {
 				valExpr = kve.Value
-				if fldId, ok := ast.Unparen(kve.Key).(*ast.Ident); ok {
-					fldName = fldId.Name
-				}
+				fldName, _ = sc.structLitKeyField(litType, kve.Key)
 			}
 			if f := sc.findBorrowInExpr(valExpr, isBorrowVar, structVarHoldsBorrow); f != "" {
 				if fldName != "" {
@@ -506,6 +505,70 @@ func (sc *storageChecker) findBorrowInExpr(
 		}
 	}
 	return ""
+}
+
+// structLitKeyField resolves a struct composite literal key (direct, promoted, or selector path)
+// to its field name and type using pass.TypesInfo and types.LookupFieldOrMethod.
+func (sc *storageChecker) structLitKeyField(structType types.Type, key ast.Expr) (string, types.Type) {
+	key = ast.Unparen(key)
+	switch k := key.(type) {
+	case *ast.Ident:
+		if obj, ok := sc.pass.TypesInfo.Uses[k].(*types.Var); ok && obj.IsField() {
+			return obj.Name(), obj.Type()
+		}
+		if structType != nil {
+			if obj, _, _ := types.LookupFieldOrMethod(structType, true, sc.pass.Pkg, k.Name); obj != nil {
+				if v, ok := obj.(*types.Var); ok {
+					return v.Name(), v.Type()
+				}
+			}
+		}
+		return k.Name, nil
+	case *ast.SelectorExpr:
+		if sel, ok := sc.pass.TypesInfo.Selections[k]; ok && sel != nil {
+			if v, ok := sel.Obj().(*types.Var); ok {
+				return v.Name(), v.Type()
+			}
+		}
+		if obj, ok := sc.pass.TypesInfo.Uses[k.Sel].(*types.Var); ok && obj.IsField() {
+			return obj.Name(), obj.Type()
+		}
+		if structType != nil {
+			if ft := sc.lookupSelectorFieldType(structType, k); ft != nil {
+				return k.Sel.Name, ft
+			}
+		}
+		return k.Sel.Name, nil
+	}
+	return "", nil
+}
+
+func (sc *storageChecker) lookupSelectorFieldType(structType types.Type, sel *ast.SelectorExpr) types.Type {
+	var names []string
+	cur := ast.Expr(sel)
+	for cur != nil {
+		cur = ast.Unparen(cur)
+		switch x := cur.(type) {
+		case *ast.SelectorExpr:
+			names = append(names, x.Sel.Name)
+			cur = x.X
+		case *ast.Ident:
+			names = append(names, x.Name)
+			cur = nil
+		default:
+			return nil
+		}
+	}
+	t := structType
+	for i := len(names) - 1; i >= 0; i-- {
+		obj, _, _ := types.LookupFieldOrMethod(t, true, sc.pass.Pkg, names[i])
+		v, ok := obj.(*types.Var)
+		if !ok {
+			return nil
+		}
+		t = v.Type()
+	}
+	return t
 }
 
 // resolveInstructionPos returns a valid token.Pos for an SSA instruction,
@@ -1059,14 +1122,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 							var fieldType types.Type
 							if kve, ok := elt.(*ast.KeyValueExpr); ok {
 								valExpr = kve.Value
-								if id, ok := ast.Unparen(kve.Key).(*ast.Ident); ok {
-									for fi := 0; fi < st.NumFields(); fi++ {
-										if st.Field(fi).Name() == id.Name {
-											fieldType = st.Field(fi).Type()
-											break
-										}
-									}
-								}
+								_, fieldType = sc.structLitKeyField(t, kve.Key)
 							} else {
 								if i < st.NumFields() {
 									fieldType = st.Field(i).Type()
@@ -2105,6 +2161,13 @@ func isDerivedFrom(v, root ssa.Value) bool {
 		case *ssa.ChangeType:
 			v = x.X
 		case *ssa.Convert:
+			v = x.X
+		case *ssa.SliceToArrayPointer:
+			v = x.X
+		case *ssa.MultiConvert:
+			if ssautil.ConvertsString(x) {
+				return false
+			}
 			v = x.X
 		case *ssa.MakeInterface:
 			v = x.X
