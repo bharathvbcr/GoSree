@@ -176,6 +176,10 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 			v = x.X
 		case *ssa.TypeAssert:
 			v = x.X
+		case *ssa.SliceToArrayPointer:
+			v = x.X
+		case *ssa.MultiConvert:
+			v = x.X
 		case *ssa.Phi:
 			for _, e := range x.Edges {
 				if g, ok := w.root(e); ok {
@@ -266,6 +270,10 @@ func ParamRootIndex(v ssa.Value, callee *ssa.Function) int {
 		case *ssa.ChangeType:
 			v = x.X
 		case *ssa.Convert:
+			v = x.X
+		case *ssa.SliceToArrayPointer:
+			v = x.X
+		case *ssa.MultiConvert:
 			v = x.X
 		default:
 			return -1

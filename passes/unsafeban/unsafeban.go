@@ -31,6 +31,12 @@ var unsafeMembers = map[string]bool{
 	"Pointer": true, "Add": true, "Slice": true, "SliceData": true, "String": true, "StringData": true,
 }
 
+// cgoMembers are the runtime/cgo package members (Go 1.28 cgobindings) that dynamically load
+// native C libraries and bypass Go's memory safety.
+var cgoMembers = map[string]bool{
+	"Open": true, "Library": true,
+}
+
 func run(pass *analysis.Pass) (any, error) {
 	ix := pass.ResultOf[annot.Analyzer].(*annot.Index)
 	report := func(n ast.Node, msg string) {
@@ -51,6 +57,12 @@ func run(pass *analysis.Pass) (any, error) {
 					report(c, "//go:linkname reaches unexported symbols and bypasses type safety")
 				} else if strings.HasPrefix(c.Text, "//go:noescape") {
 					report(c, "//go:noescape disables escape analysis and bypasses Go's memory safety")
+				} else if strings.HasPrefix(c.Text, "//cgo:dynload") {
+					report(c, "//cgo:dynload dynamically loads native C libraries and bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
+				} else if strings.HasPrefix(c.Text, "//cgo:var") {
+					report(c, "//cgo:var binds native C variables and bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
+				} else if strings.HasPrefix(c.Text, "//cgo:func") {
+					report(c, "//cgo:func binds native C functions and bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 				}
 			}
 		}
@@ -82,6 +94,8 @@ func run(pass *analysis.Pass) (any, error) {
 				// as well as cross-package aliases/wrappers exposing unsafe.Pointer without importing "unsafe".
 				if obj, ok := pass.TypesInfo.Uses[n]; ok && obj.Pkg() != nil && obj.Pkg().Path() == "unsafe" && unsafeMembers[obj.Name()] {
 					report(n, "unsafe."+obj.Name()+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
+				} else if ok && obj.Pkg() != nil && obj.Pkg().Path() == "runtime/cgo" && cgoMembers[obj.Name()] {
+					report(n, "runtime/cgo."+obj.Name()+" bypasses Go's memory safety; wrap it in //gosree:unsafe(SAFE001) <reason>")
 				} else if msg := unsafeExposure(pass, pass.TypesInfo.Uses[n]); msg != "" {
 					report(n, msg)
 				} else if !handledIdent[n] {
