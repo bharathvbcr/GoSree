@@ -18,16 +18,18 @@ const goListTimeout = 30 * time.Second
 // at least one package; when it cannot answer (an error, a timeout) nothing is reported, since
 // "could not ask" is not "matched nothing".
 func unmatchedWildcards(args []string, matches func(patterns []string) (map[string]bool, error)) []string {
-	positional := args[flagEnd(args):]
-	if len(positional) < 2 { // alone, an empty pattern is the driver's own error
+	if isMetaCommand(args) {
 		return nil
 	}
-	flags, _ := scanFlags(args)
-	for _, f := range flags {
-		switch f.name {
-		case "V", "flags", "help", "h":
-			return nil // answered without analysing anything
-		}
+	return unmatchedPositionalWildcards(args[flagEnd(args):], matches)
+}
+
+func unmatchedPositionalWildcards(positional []string, matches func(patterns []string) (map[string]bool, error)) []string {
+	if len(positional) > 0 && positional[0] == "--" {
+		positional = positional[1:]
+	}
+	if len(positional) < 2 { // alone, an empty pattern is the driver's own error
+		return nil
 	}
 	var wild []string
 	for _, pat := range positional {

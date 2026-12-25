@@ -163,7 +163,7 @@ func (st *state) computeJoins(g *graph, sp spawnSite) joinSet {
 		}
 	}
 	for c := range region {
-		for _, e := range c.events {
+		for _, e := range c.Data {
 			if e.kind == evEscape || e.kind == evTransfer {
 				// Moved on or kept elsewhere: someone still holds it after F's release.
 				return joinSet{}
@@ -180,7 +180,7 @@ func (st *state) computeJoins(g *graph, sp spawnSite) joinSet {
 			if op == nil || *op == nil {
 				continue
 			}
-			if n := fg.nodes[*op]; n != nil && region[n.find()] {
+			if n := fg.alias.Lookup(*op); n != nil && region[n] {
 				accesses = append(accesses, ins)
 				if d, ok := ins.(*ssa.Defer); ok {
 					defers = append(defers, d)
@@ -210,7 +210,7 @@ func (st *state) computeJoins(g *graph, sp spawnSite) joinSet {
 	if start == nil {
 		return out
 	}
-	inLoop := reachableAfter(start)(start)
+	inLoop := ssautil.ReachableAfter(start)(start)
 	if !inLoop {
 		if callIns, ok := sp.ins.(*ssa.Call); ok && (sp.via == "time.AfterFunc" || sp.via == "context.AfterFunc") {
 			for _, iff := range stopIfJoins(g.fn, callIns, sp.via) {
@@ -365,7 +365,7 @@ func releasedClean(rels, accesses []ssa.Instruction, defers []*ssa.Defer) bool {
 	for _, r := range rels {
 		if d, ok := r.(*ssa.Defer); ok {
 			for _, d2 := range defers {
-				if d2 == d || reachableAfter(d2)(d) {
+				if d2 == d || ssautil.ReachableAfter(d2)(d) {
 					return false
 				}
 			}
@@ -374,7 +374,7 @@ func releasedClean(rels, accesses []ssa.Instruction, defers []*ssa.Defer) bool {
 		if len(defers) > 0 {
 			return false
 		}
-		after := reachableAfter(r)
+		after := ssautil.ReachableAfter(r)
 		for _, a := range accesses {
 			if after(a) {
 				return false
@@ -706,7 +706,7 @@ func (so *syncObj) waitGroupOK() bool {
 			return false
 		}
 		for _, a := range rels {
-			after := reachableAfter(a)
+			after := ssautil.ReachableAfter(a)
 			for _, b := range rels {
 				if after(b) {
 					return false
@@ -722,11 +722,11 @@ func (so *syncObj) waitGroupOK() bool {
 			return false
 		}
 		k := c.Int64()
-		if k <= 0 || reachableAfter(a)(a) {
+		if k <= 0 || ssautil.ReachableAfter(a)(a) {
 			return false
 		}
 		for _, s := range starts {
-			if !dominates(a, s) {
+			if !ssautil.Dominates(a, s) {
 				return false
 			}
 		}
@@ -735,25 +735,17 @@ func (so *syncObj) waitGroupOK() bool {
 	return sum == int64(len(starts))
 }
 
-// dominates reports whether a runs before b on every path to b.
-func dominates(a, b ssa.Instruction) bool {
-	if a.Block() == b.Block() {
-		return ssautil.IndexIn(a) < ssautil.IndexIn(b)
-	}
-	return a.Block().Dominates(b.Block())
-}
-
 // loopLocalOK reports whether a channel syncObj is freshly allocated inside the same loop body
 // before start on every iteration (so each iteration's goroutine has its own distinct channel).
 func (so *syncObj) loopLocalOK(start ssa.Instruction) bool {
-	if !so.isChan || so.makeChan == nil || !dominates(so.makeChan, start) {
+	if !so.isChan || so.makeChan == nil || !ssautil.Dominates(so.makeChan, start) {
 		return false
 	}
 	if reachableWithoutKill(start, start, so.makeChan) {
 		return false
 	}
 	if so.cellAlloc != nil {
-		if !dominates(so.cellAlloc, start) || reachableWithoutKill(start, start, so.cellAlloc) {
+		if !ssautil.Dominates(so.cellAlloc, start) || reachableWithoutKill(start, start, so.cellAlloc) {
 			return false
 		}
 	}
@@ -789,12 +781,12 @@ func (so *syncObj) sequentialAcquiresFor(st *state, parent, target *ssa.Function
 			if !so.loopLocalOK(sp) {
 				return nil, nil, false
 			}
-		} else if reachableAfter(sp)(sp) {
+		} else if ssautil.ReachableAfter(sp)(sp) {
 			return nil, nil, false
 		}
 		// Each releasing closure must release at most once per execution.
 		for _, a := range rels {
-			after := reachableAfter(a)
+			after := ssautil.ReachableAfter(a)
 			for _, b := range rels {
 				if after(b) {
 					return nil, nil, false
@@ -804,7 +796,7 @@ func (so *syncObj) sequentialAcquiresFor(st *state, parent, target *ssa.Function
 		turns = append(turns, turn{fn: cf, spawn: sp})
 	}
 	sort.Slice(turns, func(i, j int) bool {
-		return dominates(turns[i].spawn, turns[j].spawn)
+		return ssautil.Dominates(turns[i].spawn, turns[j].spawn)
 	})
 	targetIdx := -1
 	for i := range turns {
@@ -812,7 +804,7 @@ func (so *syncObj) sequentialAcquiresFor(st *state, parent, target *ssa.Function
 			targetIdx = i
 		}
 		if i+1 < len(turns) {
-			if !dominates(turns[i].spawn, turns[i+1].spawn) {
+			if !ssautil.Dominates(turns[i].spawn, turns[i+1].spawn) {
 				return nil, nil, false
 			}
 			// A prior closure that closes the channel would leave it permanently closed for later turns.
@@ -823,7 +815,7 @@ func (so *syncObj) sequentialAcquiresFor(st *state, parent, target *ssa.Function
 			foundBarrier := false
 			for _, a := range so.acquires {
 				if u, ok := a.(*ssa.UnOp); ok && u.Op == token.ARROW {
-					if dominates(turns[i].spawn, a) && dominates(a, turns[i+1].spawn) {
+					if ssautil.Dominates(turns[i].spawn, a) && ssautil.Dominates(a, turns[i+1].spawn) {
 						foundBarrier = true
 						break
 					}
@@ -844,13 +836,13 @@ func (so *syncObj) sequentialAcquiresFor(st *state, parent, target *ssa.Function
 	}
 	var acqInstrs []ssa.Instruction
 	for _, a := range so.acquires {
-		if dominates(mySpawn, a) && (nextSpawn == nil || dominates(a, nextSpawn)) {
+		if ssautil.Dominates(mySpawn, a) && (nextSpawn == nil || ssautil.Dominates(a, nextSpawn)) {
 			acqInstrs = append(acqInstrs, a)
 		}
 	}
 	var acqSels []selectAcquire
 	for _, sa := range so.selectAcquires {
-		if dominates(mySpawn, sa.sel) && (nextSpawn == nil || dominates(sa.sel, nextSpawn)) {
+		if ssautil.Dominates(mySpawn, sa.sel) && (nextSpawn == nil || ssautil.Dominates(sa.sel, nextSpawn)) {
 			acqSels = append(acqSels, sa)
 		}
 	}
@@ -918,8 +910,8 @@ unwrapped:
 		return joinSet{}
 	}
 	// If the send is inside a loop, require a fresh struct allocation per iteration.
-	if reachableAfter(t.instr)(t.instr) {
-		if !dominates(alloc, t.instr) || reachableWithoutKill(t.instr, t.instr, alloc) {
+	if ssautil.ReachableAfter(t.instr)(t.instr) {
+		if !ssautil.Dominates(alloc, t.instr) || reachableWithoutKill(t.instr, t.instr, alloc) {
 			return joinSet{}
 		}
 	}
@@ -943,7 +935,7 @@ unwrapped:
 				if r.Addr == cur {
 					if path, ok := fieldPathFrom(cur, alloc); ok && path != "" {
 						storeCount[path]++
-						if _, isMk := r.Val.(*ssa.MakeChan); isMk && dominates(r, t.instr) {
+						if _, isMk := r.Val.(*ssa.MakeChan); isMk && ssautil.Dominates(r, t.instr) {
 							initPaths = append(initPaths, path)
 						}
 					}
@@ -957,7 +949,7 @@ unwrapped:
 				if callee == nil {
 					continue
 				}
-				if fi := st.summary(callee).futureInit; fi != "" && dominates(r, t.instr) {
+				if fi := st.summary(callee).futureInit; fi != "" && ssautil.Dominates(r, t.instr) {
 					if prefix, ok := fieldPathFrom(cur, alloc); ok {
 						path := joinFieldPath(prefix, fi)
 						initPaths = append(initPaths, path)
@@ -1008,7 +1000,7 @@ unwrapped:
 			switch r := r.(type) {
 			case *ssa.DebugRef:
 			case *ssa.Store:
-				if !dominates(r, t.instr) {
+				if !ssautil.Dominates(r, t.instr) {
 					allSafe = false
 				}
 			case *ssa.UnOp:
@@ -1281,7 +1273,7 @@ func inlineClosureAccessAfterRecv(ic inlineAcquire, g *graph, spawnMC *ssa.MakeC
 			var opBuf [8]*ssa.Value
 			for _, op := range ins.Operands(opBuf[:0]) {
 				if op != nil && *op != nil && movedFVs[*op] {
-					if !dominates(ic.recv, ins) {
+					if !ssautil.Dominates(ic.recv, ins) {
 						return false
 					}
 				}
@@ -1325,7 +1317,7 @@ func (st *state) computeStartBarrier(parent *ssa.Function, mc *ssa.MakeClosure, 
 
 	dominatesAll := func(barrier ssa.Instruction) bool {
 		for _, a := range accesses {
-			if a == barrier || !dominates(barrier, a) {
+			if a == barrier || !ssautil.Dominates(barrier, a) {
 				return false
 			}
 		}
@@ -1411,7 +1403,7 @@ func (st *state) computeStartBarrier(parent *ssa.Function, mc *ssa.MakeClosure, 
 	}
 	preds := make([]func(ssa.Instruction) bool, len(parentOps))
 	for i, op := range parentOps {
-		preds[i] = reachableAfter(op)
+		preds[i] = ssautil.ReachableAfter(op)
 	}
 	return func(ins ssa.Instruction) bool {
 		for _, p := range preds {

@@ -31,7 +31,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
-          ref: 0ab48cae95fe126b94cc02189b88f47f36da19f1
+          ref: 58c8f307428cd2978a1f74fa6383dcd47f78db22
           path: third_party/gusset
           persist-credentials: false
 
@@ -133,6 +133,24 @@ jobs:
           key: cargo-fuzz-corpus-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             cargo-fuzz-corpus-${{ runner.os }}-
+
+      - name: Smoke-check Rust cargo-fuzz targets on non-empty inputs
+        working-directory: rust/fuzz
+        shell: bash
+        run: |
+          set -euo pipefail
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          # Valid 1-function GSE1 frame (1 slot, 0 tuples, 1 block with 1 OP_UNHANDLED_ERR + TERM_STOP)
+          # so decode_solve_frame is guaranteed to execute solver paths under ASan and catch inverted
+          # check_cancel predicates immediately.
+          printf 'GSE1\x01\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x03\x00\x00\x00\x00\x01\x00\x00\x00\x01\x01\x00\x00\x00' > "$smoke_dir/decode_solve_frame.seed"
+          # Non-empty seed for structured_ir (always generates 1..=32 functions).
+          printf '\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\x3e\x3f\x40' > "$smoke_dir/structured_ir.seed"
+          for t in decode_solve_frame structured_ir; do
+            echo "== smoke: $t"
+            cargo "+$RUST_NIGHTLY" fuzz run -O "$t" "$smoke_dir/$t.seed" -- -rss_limit_mb=2048
+          done
 
       - name: Run Rust cargo-fuzz targets
         working-directory: rust/fuzz
