@@ -10,11 +10,13 @@
 # gusset module (honoring $OBJCOPY and ${RUSTC:-rustc}).
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export GOWORK="${GOWORK:-off}"
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+command -v go >/dev/null 2>&1 || { echo "stage-gusset.sh: go is not on PATH (needed to run internal/gusseterr/gen.go)" >&2; exit 1; }
+# gen.go and gussetseal run on this machine whatever GOOS/GOARCH the caller is building for.
+export GOOS= GOARCH= CGO_ENABLED=0 GOWORK="${GOWORK:-off}"
 
 if [[ $# -eq 0 ]]; then
-  cd "$ROOT"
+  cd -- "$ROOT"
   exec go generate ./internal/gusseterr
 fi
 
@@ -22,5 +24,5 @@ SRC="$1"
 if [[ "$SRC" != /* ]]; then
   SRC="$(pwd)/$SRC"
 fi
-cd "$ROOT/internal/gusseterr"
-exec go run gen.go "$SRC"
+cd -- "$ROOT/internal/gusseterr"
+exec go run -buildvcs=false gen.go "$SRC"

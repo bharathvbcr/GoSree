@@ -1,4 +1,4 @@
-//go:generate go run gen.go
+//go:generate go run -buildvcs=false gen.go
 
 package gusseterr
 

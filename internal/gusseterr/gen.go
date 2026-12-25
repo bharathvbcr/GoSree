@@ -65,7 +65,7 @@ func run(args []string) error {
 		return fmt.Errorf("cannot remove the previous %s: %w", absolute(staged), err)
 	}
 
-	cmd := exec.Command("go", "run", "github.com/bharathvbcr/gusset/tools/gussetseal", "-strip-lto", "-o", staged, src)
+	cmd := exec.Command("go", "run", "-buildvcs=false", "github.com/bharathvbcr/gusset/tools/gussetseal", "-strip-lto", "-o", staged, "--", src)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
