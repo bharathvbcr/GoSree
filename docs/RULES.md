@@ -133,7 +133,7 @@ func Forward(ch chan *Job, j *Job) {
 ## SAFE003: Use After Move
 
 ### Semantics
-An owned value transferred to another goroutine (via `go`, channel send, or `//gosree:iso` call) or published into a concurrent standard-library container (`(*sync/atomic.Pointer[T]).Store`, `Swap`, `CompareAndSwap`, `(*sync/atomic.Value).Store`, `(*sync.Map).Store`, `LoadOrStore`, `Swap`, or `(*sync.Pool).Put`) has moved. So has a value stored with `context.WithValue`, from the point where the context is itself transferred. Any subsequent read, write, or call on that value in the sender/publisher is rejected as use-after-move.
+An owned value transferred to another goroutine (via `go`, channel send, or `//gosree:iso` call) or published into a concurrent standard-library container (`(*sync/atomic.Pointer[T]).Store`, `Swap`, `CompareAndSwap`, `(*sync/atomic.Value).Store`, `(*sync.Map).Store`, `LoadOrStore`, `Swap`, or `(*sync.Pool).Put`) has moved. So has a value stored with `context.WithValue`, from the point where the context is itself transferred, or from where it is stored if some use of the context cannot be followed. Any subsequent read, write, or call on that value in the sender/publisher is rejected as use-after-move.
 
 > [!NOTE]
 > **Diagnostic Category: `SAFE003-forkjoin`**

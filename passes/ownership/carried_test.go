@@ -104,3 +104,137 @@ func borrowCancel() {
 	defer cleanup()
 	analysistest.Run(t, dir, ownership.Analyzer, "carried")
 }
+
+// TestContextLostToTheWalkMovesAtTheStore: where some use of a context is not accounted for, the value
+// in it moves where context.WithValue stores it. In each function but a2 the goroutine races with the
+// write to t.N.
+func TestContextLostToTheWalkMovesAtTheStore(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{"unseen/unseen.go": `package unseen
+
+import (
+	"context"
+	"net/http"
+)
+
+type T struct{ N int }
+type K struct{}
+
+var bg = context.Background()
+
+func use(c context.Context) { c.Value(K{}).(*T).N++ }
+
+func start(ctx context.Context) {
+	c, cancel := context.WithCancel(ctx)
+	go func() { defer cancel(); use(c) }()
+}
+func a1()                             { t := &T{}; start(context.WithValue(bg, K{}, t)); t.N = 1 } // want "SAFE003"
+func startDirect(ctx context.Context) { go use(ctx) } // want "SAFE002"
+func a1b()                            { t := &T{}; startDirect(context.WithValue(bg, K{}, t)); t.N = 1 } // want "SAFE003"
+
+//gosree:iso s
+func withSession(p context.Context, s *T) (context.Context, context.CancelFunc) {
+	return context.WithCancel(context.WithValue(p, K{}, s))
+}
+func work(c context.Context) { use(c) }
+func a2(p context.Context) {
+	ctx, cancel := withSession(bg, &T{})
+	defer cancel()
+	go work(ctx)
+}
+
+func a3() {
+	t := &T{}
+	mk := func() context.Context { return context.WithValue(bg, K{}, t) } // want "SAFE002"
+	go use(mk())
+	t.N = 1 // want "SAFE003"
+}
+func a3b() {
+	t := &T{}
+	var ctx context.Context
+	set := func(c context.Context) { ctx = c }
+	set(context.WithValue(bg, K{}, t))
+	go use(ctx) // want "SAFE004"
+	t.N = 1 // want "SAFE003"
+}
+func a4() {
+	t := &T{}
+	var cs []context.Context
+	cs = append(cs, context.WithValue(bg, K{}, t))
+	go func() { use(cs[0]) }()
+	t.N = 1 // want "SAFE003"
+}
+func a4b() {
+	t := &T{}
+	cs := make([]context.Context, 1)
+	copy(cs, []context.Context{context.WithValue(bg, K{}, t)})
+	go func() { use(cs[0]) }()
+	t.N = 1 // want "SAFE003"
+}
+func a4c() {
+	t := &T{}
+	m := map[int]context.Context{0: context.WithValue(bg, K{}, t)}
+	for _, c := range m {
+		go use(c) // want "SAFE003"
+	}
+	t.N = 1 // want "SAFE003"
+}
+func rec(c context.Context, t *T, n int) context.Context {
+	if n == 0 {
+		return context.WithValue(c, K{}, t)
+	}
+	return rec(c, t, n-1)
+}
+func a4d() { t := &T{}; go use(rec(bg, t, 3)); t.N = 1 } // want "SAFE003"
+
+type task struct{ ctx context.Context }
+
+func spawnTask(x *task)        { go func() { use(x.ctx) }() } // want "SAFE002"
+func a5()                      { t := &T{}; spawnTask(&task{context.WithValue(bg, K{}, t)}); t.N = 1 } // want "SAFE003"
+func spawnReq(r *http.Request) { go func() { use(r.Context()) }() } // want "SAFE002"
+func a5b() {
+	t := &T{}
+	r := &http.Request{}
+	spawnReq(r.WithContext(context.WithValue(bg, K{}, t)))
+	t.N = 1 // want "SAFE003"
+}
+func spawnAny(x any) { go func() { use(x.(context.Context)) }() } // want "SAFE002"
+func a5c()           { t := &T{}; spawnAny(context.WithValue(bg, K{}, t)); t.N = 1 } // want "SAFE003"
+
+func keep(p context.Context, t *T) { startDirect(context.WithValue(p, K{}, t)) } // want "SAFE002"
+func a6()                          { t := &T{}; keep(bg, t); t.N = 1 } // want "SAFE003"
+func a6b()                         { t := &T{}; f := keep; f(bg, t); t.N = 1 } // want "SAFE003"
+var reg = map[string]context.Context{} // want "SAFE006"
+
+func put(t *T) { reg["a"] = context.WithValue(bg, K{}, t) } // want "SAFE002"
+func a6c()     { t := &T{}; put(t); t.N = 1 } // want "SAFE003"
+type holder struct{ c context.Context }
+
+func mk(t *T) *holder { return &holder{context.WithValue(bg, K{}, t)} } // want "SAFE002"
+func a6d()            { t := &T{}; h := mk(t); go func() { use(h.c) }(); t.N = 1 } // want "SAFE003"
+func a6e(ch chan context.Context) {
+	t := &T{}
+	func() { ch <- context.WithValue(bg, K{}, t) }() // want "SAFE002"
+	t.N = 1 // want "SAFE003"
+}
+func a6f() { t := &T{}; c := context.WithValue(bg, K{}, t); f := func() { go use(c) }; f(); t.N = 1 } // want "SAFE002" "SAFE003"
+func a6g() {
+	t := &T{}
+	c := context.WithValue(bg, K{}, t)
+	x := c.Value(K{}).(*T)
+	go func() { x.N++ }() // want "SAFE002"
+	t.N = 1 // want "SAFE003"
+}
+func a6h(ch chan *http.Request) {
+	t := &T{}
+	r, _ := http.NewRequestWithContext(context.WithValue(bg, K{}, t), "", "", nil)
+	ch <- r // want "SAFE002"
+	t.N = 1 // want "SAFE003"
+}
+func a6i() { t := &T{}; f := context.WithValue; go use(f(bg, K{}, t)); t.N = 1 } // want "SAFE003"
+`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, ownership.Analyzer, "unseen")
+}

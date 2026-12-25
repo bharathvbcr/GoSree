@@ -159,7 +159,7 @@ closes the first and the last line below; the others are as they were.
 - pointer sent or spawned as `error`: reported now in `sp_w_error`, `mv_w_error`, `sp_launder`
   and `mv_shareable`; `im_w_errfield` is as it was
 - closure over a local as `CancelFunc`: `sp_w_cancelfunc`, `mv_w_cancelfunc`
-- `context.WithValue` carrying a mutable pointer, where the context crosses to a goroutine (since
+- `context.WithValue` carrying a mutable pointer, where the context crosses to a goroutine or cannot be followed (since
   2026-12-25; before that, at the store): reported now in `sp_w_ctxvalue`, `mv_w_ctxvalue`,
   `mv_shareable`, `sp_launder`; custom `context.Context` implementations remain open (`sp_launder`,
   `mv_shareable`)

@@ -509,12 +509,12 @@ func phiAndHigherOrderViolations(ctx context.Context, p1, p2 *Config, cond bool)
 
 	c4 := &Config{Limit: 1}
 	_ = applyCtx(context.WithValue, ctx, ctxKey{}, c4)
-	c4.Limit = 2 // synchronous: no goroutine escape
+	c4.Limit = 2 // want "SAFE003"
 
 	c4Esc := &Config{Limit: 1}
 	ctx4Esc := applyCtx(context.WithValue, ctx, ctxKey{}, c4Esc)
-	go func() { _ = ctx4Esc.Value(ctxKey{}) }() // want "SAFE002" "SAFE004"
-	c4Esc.Limit = 2                             // want "SAFE003"
+	go func() { _ = ctx4Esc.Value(ctxKey{}) }() // want "SAFE002"
+	c4Esc.Limit = 2 // want "SAFE003"
 }
 
 func interfaceDispatchViolations(sm *sync.Map, p1, p2 *Config, unownedBuf *bytes.Buffer) {

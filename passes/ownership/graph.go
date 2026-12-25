@@ -103,6 +103,7 @@ type graph struct {
 	transfers  []transfer
 	final      map[ssa.Value]bool
 	ownedFree  bool
+	stored     map[*ssa.Call]bool        // storedForGood
 	contexts   map[ssa.Value][]ssa.Value // contextsHolding
 	rev        map[*node][]*node
 	defers     []*ssa.Defer
@@ -1474,7 +1475,7 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 		published = make(map[int]bool, len(rc.publishArgs)+len(rc.transferArgs))
 		for _, spec := range rc.publishArgs {
 			idx := spec.argIdx
-			if idx < 0 || idx >= len(cc.Args) || spec.delegatedToCallers {
+			if idx < 0 || idx >= len(cc.Args) || spec.delegatedToCallers || g.keptInContext(ins) {
 				continue
 			}
 			published[idx] = true

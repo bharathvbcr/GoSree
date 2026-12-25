@@ -55,7 +55,7 @@ Standard-library concurrent containers and publication boundaries ([`passes/owne
 - `(*sync/atomic.Value).Store`, `Swap`, `CompareAndSwap` / `Load`: Same affine-store and immutable-load contract as `atomic.Pointer`.
 - `(*sync.Map).Store`, `LoadOrStore`, `Swap`, `CompareAndSwap`: Storing moves non-shareable keys and values into the map.
 - `(*sync.Pool).Put` / `Get`: `Put` consumes ownership; `Get` yields fresh `\iso` unique ownership.
-- `context.WithValue`: Storing a non-shareable pointer in a `Context` moves nothing by itself. Where the context crosses to another goroutine, alone or inside a closure, a struct or an `*http.Request`, the values it carries move with it. The context itself may still be used.
+- `context.WithValue`: Storing a non-shareable pointer in a `Context` moves nothing by itself where every use of the context is accounted for: it stays with this goroutine, or the values it carries move at the point where it crosses to another one, alone or inside a closure, a struct or an `*http.Request`. Where some use is not (a function that it is passed to starts a goroutine with it, or it goes into a map or a package variable), the pointer moves where it is stored. The context itself may still be used.
 
 ---
 

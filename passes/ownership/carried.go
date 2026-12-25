@@ -15,6 +15,7 @@ import (
 // crosses to another goroutine, by itself or inside a closure or a struct, the values it carries are
 // transferred there too (transferCarried). Until then, storing a value in a context is no transfer:
 // middleware that puts its state in the request's context and goes on using it is alone with it.
+// Where that cannot be told for every use of the context, the value moves at the store (storedForGood).
 
 // carriedWalk finds the values that a value carries in contexts, by going back over how it was made.
 // Each value is visited once, so a context wrapped again in a loop ends the walk.
@@ -185,9 +186,14 @@ func (w *carriedWalk) call(c *ssa.Call, k int) {
 	switch name := contextFunc(fn); {
 	case name == "WithValue" && len(cc.Args) == 3:
 		w.from(cc.Args[0])
-		w.carries(cc.Args[2])
+		if !w.g.storedForGood(c) {
+			w.carries(cc.Args[2])
+		}
 		return
 	case strings.HasPrefix(name, "With") && len(cc.Args) > 0:
+		if k > 0 {
+			return // the CancelFunc
+		}
 		w.from(cc.Args[0]) // a context made from another carries what that one does
 		return
 	}

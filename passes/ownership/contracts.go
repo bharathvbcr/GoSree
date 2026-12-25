@@ -186,8 +186,11 @@ var capContracts = map[string]capContract{
 		displayName:      "context.WithoutCancel",
 		minGo:            "go1.21",
 	},
-	// What a context carries is transferred where the context is (carried.go).
+	// The value moves only where some use of the context is not accounted for (keptInContext).
+	// Otherwise it is transferred where the context is (carried.go).
 	"context.WithValue": {
+		publishArgs:      []int{2},
+		what:             "stored in shared context.Context via context.WithValue",
 		shareableResults: []int{0},
 		displayName:      "context.WithValue",
 	},
@@ -480,7 +483,8 @@ func capContractFor(fn *ssa.Function) (capContract, bool) {
 
 func isCapContractTransferWhat(what string) bool {
 	return strings.HasPrefix(what, "published via ") ||
-		strings.HasPrefix(what, "returned to ")
+		strings.HasPrefix(what, "returned to ") ||
+		strings.HasPrefix(what, "stored in shared ")
 }
 
 // unwrapPublishedArg strips interface/type wrappers (`any(x)`) so publishing a shareable value
@@ -1095,6 +1099,9 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 					}
 				}
 				if rc, hasContract := st.ask().resolveCallContract(bodyFn, cc); hasContract {
+					if st.contextStaysHere(bodyFn, cIns) {
+						rc.publishArgs = nil
+					}
 					for _, spec := range rc.publishArgs {
 						if spec.delegatedToCallers || spec.argIdx < 0 || spec.argIdx >= len(cc.Args) {
 							continue
