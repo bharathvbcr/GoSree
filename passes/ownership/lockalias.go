@@ -54,25 +54,41 @@ func (st *state) keptAcrossBuiltin(gs *guardState, s lockset) lockset {
 	return kept
 }
 
-// exitLeaksForgetting is exitLeaks with every package mutex forgotten at a builtin. A function that
-// never unlocks what it locked holds it at every return, which exitLeaks takes for a helper that locks
-// for its caller, unless a builtin on the way to one return makes them differ. That is an accident, but
-// what it finds is so: a mutex that is kept is unlocked by no other function.
+// forgetting returns the locks held before each instruction of fn by the walk that forgets every
+// package mutex at a builtin, in fn and wherever it inherits locks from.
+func (st *state) forgetting(gs *guardState, fn *ssa.Function) map[ssa.Instruction]lockset {
+	defer func(forget bool, visiting map[*ssa.Function]bool) {
+		gs.forget, gs.visiting = forget, visiting
+	}(gs.forget, gs.visiting)
+	gs.forget, gs.visiting = true, map[*ssa.Function]bool{}
+	return st.locksOf(gs, fn)
+}
+
+// exitLeaksForgetting is exitLeaks with every package mutex forgotten at a builtin, called or deferred.
+// A function that never unlocks what it locked holds it at every return, which exitLeaks takes for a
+// helper that locks for its caller, unless a builtin on the way to one return makes them differ. That
+// is an accident, but what it finds is so: a mutex that is kept is unlocked by no other function.
 func (st *state) exitLeaksForgetting(gs *guardState, fn *ssa.Function, before map[ssa.Instruction]lockset) []exitLeak {
-	kept := false
+	// What this walk holds at a return the other one does too, so with nothing kept there it finds
+	// nothing. A deferred builtin counts wherever it is registered: it forgets at the return.
+	builtin, kept := false, false
 	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-		if c, ok := ins.(*ssa.Call); ok && !kept {
-			if _, ok := c.Call.Value.(*ssa.Builtin); ok {
-				kept = len(st.keptAcrossBuiltin(gs, before[ins])) > 0
+		switch x := ins.(type) {
+		case *ssa.Call, *ssa.Defer:
+			if _, ok := x.(ssa.CallInstruction).Common().Value.(*ssa.Builtin); ok {
+				builtin = true
 			}
+		case *ssa.Return:
+			kept = kept || len(st.keptAcrossBuiltin(gs, before[ins])) > 0
 		}
 	})
-	if !kept {
+	if !builtin || !kept {
 		return nil
 	}
+	held := st.forgetting(gs, fn)
 	gs.forget = true
 	defer func() { gs.forget = false }()
-	return st.exitLeaks(gs, fn, st.flow(gs, fn, st.entryLocks(gs, fn)))
+	return st.exitLeaks(gs, fn, held)
 }
 
 // soleNamed reports whether the mutex steps into g is one the comment at the top of this file keeps.

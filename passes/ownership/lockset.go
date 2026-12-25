@@ -624,7 +624,10 @@ type guardState struct {
 	initOnly map[*ssa.Function]bool
 	visiting map[*ssa.Function]bool
 	uses     *mutexUses // built on first use (lockalias.go)
-	forget   bool       // a builtin forgets every package mutex (exitLeaksForgetting)
+	forget   bool       // a builtin forgets every package mutex (forgetting)
+	// forgotten is before in the forgetting walk; late memoises lateUses (lateuse.go).
+	forgotten map[*ssa.Function]map[ssa.Instruction]lockset
+	late      map[*ssa.Function]map[ssa.Instruction][]lateUse
 }
 
 // checkGuarded runs SAFE009 over the package's functions.
@@ -1308,7 +1311,11 @@ func translate(at lockset, mc *ssa.MakeClosure) lockset {
 
 // locksOf runs the must-hold analysis on fn and returns the held guards before each instruction.
 func (st *state) locksOf(gs *guardState, fn *ssa.Function) map[ssa.Instruction]lockset {
-	if r, ok := gs.before[fn]; ok {
+	memo := gs.before
+	if gs.forget {
+		memo = gs.forgotten
+	}
+	if r, ok := memo[fn]; ok {
 		return r
 	}
 	if gs.visiting[fn] {
@@ -1317,7 +1324,7 @@ func (st *state) locksOf(gs *guardState, fn *ssa.Function) map[ssa.Instruction]l
 	gs.visiting[fn] = true
 	defer delete(gs.visiting, fn)
 	before := st.flow(gs, fn, st.entryLocks(gs, fn))
-	gs.before[fn] = before
+	memo[fn] = before
 	return before
 }
 
@@ -2273,7 +2280,9 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 		pos   token.Pos
 		s     slot
 		write bool
+		late  bool // the lock is held here, but not by what uses the memory (lateuse.go)
 	}
+	late := map[ssa.Instruction]bool{}
 	found := map[key]*finding{}
 	var order []key
 	note := func(ins ssa.Instruction, s slot, write bool) {
@@ -2282,16 +2291,21 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 		k := key{p.Line, p.Filename, s.v}
 		if f, ok := found[k]; ok {
 			f.write = f.write || write
+			f.late = f.late && late[ins]
 			return
 		}
-		found[k] = &finding{pos, s, write}
+		found[k] = &finding{pos, s, write, late[ins]}
 		order = append(order, k)
 	}
 	held := func(ins ssa.Instruction, s slot, need lockMode) bool {
-		if !s.known {
+		if !s.known || before[ins][s.muPath] < need {
 			return false
 		}
-		return before[ins][s.muPath] >= need
+		if !st.usedLate(gs, fn, ins, s.muPath, need) {
+			return true
+		}
+		late[ins] = true
+		return false
 	}
 	holdsOwn := st.holdsPaths(fn, firstParam(fn))
 	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
@@ -2464,6 +2478,12 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 	})
 	for _, k := range order {
 		f := found[k]
+		if f.late {
+			st.report(f.pos, GuardViolation, fmt.Sprintf(
+				"%s is guarded by %s, but a deferred call, goroutine or closure uses it from here and may run without %s held (unlock with a defer registered before it, or lock %s again in it)",
+				f.s.name(), f.s.mu.Name(), f.s.mu.Name(), f.s.mu.Name()))
+			continue
+		}
 		verb := "read"
 		if f.write {
 			verb = "written"
