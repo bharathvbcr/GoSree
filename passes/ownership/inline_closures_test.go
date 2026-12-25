@@ -1,7 +1,6 @@
 package ownership_test
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 )
@@ -237,7 +236,7 @@ outer:
 	})
 
 	t.Run("range-over-func dynamic iterator slices.Values reports SAFE003", func(t *testing.T) {
-		src := fmt.Sprintf(`package p
+		src := `package p
 import "slices"
 type Job struct{ ID int }
 func f(ch chan *Job) {
@@ -247,7 +246,7 @@ func f(ch chan *Job) {
 	}
 	own.ID = 4
 }
-`)
+`
 		got := advDiagLines(t, src, "is used after")
 		foundLine9 := false
 		for _, d := range got {
