@@ -238,3 +238,163 @@ func a6i() { t := &T{}; f := context.WithValue; go use(f(bg, K{}, t)); t.N = 1 }
 	defer cleanup()
 	analysistest.Run(t, dir, ownership.Analyzer, "unseen")
 }
+
+// TestContextPassedToCallees: a function that the caller passed in, or a method called through an
+// interface, is taken to be done with the context when it returns. One from a variable, a field or a
+// map is followed, and where it cannot be, the value moves at the store.
+func TestContextPassedToCallees(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"callees/callees.go": `package callees
+
+import (
+	"context"
+	"net/http"
+	"sync"
+)
+
+type T struct{ N int }
+type K struct{}
+
+var bg = context.Background()
+
+func use(c context.Context) { c.Value(K{}).(*T).N++ }
+
+type runner interface{ run(context.Context) }
+type spawner struct{}
+
+func (spawner) run(c context.Context) { go use(c) } // want "SAFE002"
+func f1()                             { t := &T{}; var r runner = spawner{}; r.run(context.WithValue(bg, K{}, t)); t.N = 1 } // want "SAFE003"
+func f2() {
+	t := &T{}
+	f := func(c context.Context) { go use(c) } // want "SAFE002"
+	f(context.WithValue(bg, K{}, t))
+	t.N = 1 // want "SAFE003"
+}
+
+var hook = func(c context.Context) { go use(c) } // want "SAFE002"
+
+func f3() { t := &T{}; hook(context.WithValue(bg, K{}, t)); t.N = 1 } // want "SAFE003"
+func f4() {
+	t := &T{}
+	c := context.WithValue(bg, K{}, t)
+	defer func() { t.N = 1 }() // want "SAFE003"
+	go use(c)
+}
+func f5() {
+	t := &T{}
+	c := context.WithValue(bg, K{}, t)
+	context.AfterFunc(c, func() { use(c) })
+	t.N = 1 // want "SAFE003"
+}
+func f6() {
+	t := &T{}
+	var wg sync.WaitGroup
+	c := context.WithValue(bg, K{}, t)
+	wg.Go(func() { use(c) })
+	t.N = 1 // want "SAFE003"
+	wg.Wait()
+}
+func f7() {
+	t := &T{}
+	p := new(context.Context)
+	*p = context.WithValue(bg, K{}, t)
+	go func(q *context.Context) { use(*q) }(p)
+	t.N = 1 // want "SAFE003"
+}
+func f8(r *http.Request) {
+	t := &T{}
+	*r = *r.WithContext(context.WithValue(bg, K{}, t))
+	go func() { use(r.Context()) }() // want "SAFE002"
+	t.N = 1 // want "SAFE003"
+}
+func each(c context.Context, f func(context.Context)) { f(c) }
+func f9() {
+	t := &T{}
+	each(context.WithValue(bg, K{}, t), func(c context.Context) { go use(c) }) // want "SAFE002"
+	t.N = 1 // want "SAFE003"
+}
+func gen[C context.Context](c C) { go use(c) } // want "SAFE002"
+func g1()                        { t := &T{}; gen(context.WithValue(bg, K{}, t)); t.N = 1 } // want "SAFE003"
+
+type my struct{ context.Context }
+
+func g2() { t := &T{}; m := my{context.WithValue(bg, K{}, t)}; go use(m); t.N = 1 } // want "SAFE003"
+func g3() { t := &T{}; m := &my{context.WithValue(bg, K{}, t)}; go use(m); t.N = 1 } // want "SAFE003"
+func g4(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t := &T{}
+		h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), K{}, t)))
+		t.N = 2
+	})
+}
+func g5(sel chan context.Context) {
+	t := &T{}
+	select {
+	case sel <- context.WithValue(bg, K{}, t):
+	default:
+	}
+	t.N = 1 // want "SAFE003"
+}
+func g6() { t := &T{}; c := context.WithValue(bg, K{}, t); defer func() { go use(c) }(); t.N = 1 } // want "SAFE002" "SAFE003"
+`,
+		"callbacks/callbacks.go": `package callbacks
+
+import (
+	"context"
+	"net/http"
+)
+
+type T struct{ N int }
+type K struct{}
+
+var bg = context.Background()
+
+func use(c context.Context) { c.Value(K{}).(*T).N++ }
+
+type srv struct{ run func(context.Context) }
+
+func h1() {
+	t := &T{}
+	s := srv{run: func(c context.Context) { go use(c) }} // want "SAFE002"
+	s.run(context.WithValue(bg, K{}, t))
+	t.N = 1 // want "SAFE003"
+}
+func newSrv() *srv { return &srv{run: func(c context.Context) { go use(c) }} } // want "SAFE002"
+func h2()          { t := &T{}; s := newSrv(); s.run(context.WithValue(bg, K{}, t)); t.N = 1 } // want "SAFE003"
+
+var table = map[string]func(context.Context){"a": func(c context.Context) { go use(c) }} // want "SAFE002"
+
+func h3() { t := &T{}; table["a"](context.WithValue(bg, K{}, t)); t.N = 1 } // want "SAFE003"
+func h4(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		t := &T{}
+		next(w, r.WithContext(context.WithValue(r.Context(), K{}, t)))
+		t.N = 2
+	}
+}
+func h5(f func(context.Context) error) error {
+	t := &T{}
+	err := f(context.WithValue(bg, K{}, t))
+	t.N = 2
+	return err
+}
+
+type iface interface{ start(context.Context) }
+type impl struct{}
+
+func (*impl) start(c context.Context) { go use(c) } // want "SAFE002"
+
+var global iface = &impl{} // want "SAFE006"
+
+func h6()        { t := &T{}; global.start(context.WithValue(bg, K{}, t)); t.N = 1 } // want "SAFE003"
+func mkI() iface { return &impl{} }
+func h7()        { t := &T{}; mkI().start(context.WithValue(bg, K{}, t)); t.N = 1 } // want "SAFE003"
+func h8(i iface) { t := &T{}; i.start(context.WithValue(bg, K{}, t)); t.N = 1 }
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, ownership.Analyzer, "callees", "callbacks")
+}

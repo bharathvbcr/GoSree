@@ -64,6 +64,9 @@ func (u *contextUses) accounted(v ssa.Value, fn *ssa.Function) bool {
 	if b, ok := v.Type().Underlying().(*types.Basic); ok && b.Kind() != types.UnsafePointer {
 		return true
 	}
+	if types.Identical(v.Type(), types.Universe.Lookup("error").Type()) {
+		return true // an error does not lead to the context of the call that failed
+	}
 	if v.Referrers() == nil {
 		return false
 	}
@@ -161,6 +164,27 @@ func (u *contextUses) call(v ssa.Value, ins ssa.CallInstruction, fn *ssa.Functio
 			}
 		}
 	}
+	if callee == nil && !cc.IsInvoke() && cc.Value != v && !callerSupplied(cc.Value, fn, map[ssa.Value]bool{}) {
+		// A function from a variable, a field or a map is this package's own, and may start a goroutine.
+		if u.early {
+			return false
+		}
+		targets, all := u.g.st.calledFunctions(fn, cc.Value)
+		if !all || len(targets) == 0 {
+			return false
+		}
+		for _, t := range targets {
+			body := canonicalBodyFn(t.fn)
+			if body == nil || len(body.Blocks) == 0 || len(body.Params) != len(cc.Args) {
+				return false
+			}
+			for i, a := range cc.Args {
+				if a == v && !u.accounted(body.Params[i], body) {
+					return false
+				}
+			}
+		}
+	}
 	if _, literal := v.(*ssa.MakeClosure); literal && cc.Value != v && callee == nil {
 		return false // who runs it is not known
 	}
@@ -170,6 +194,89 @@ func (u *contextUses) call(v ssa.Value, ins ssa.CallInstruction, fn *ssa.Functio
 		return true
 	}
 	return u.accounted(res, fn)
+}
+
+// callerSupplied reports whether the function value v, in fn, can only be one that fn's caller, or the
+// caller of the function around it, passed in: a callback, like the next handler of a middleware. It
+// is taken to be done with its arguments when it returns, as a call through an interface is.
+func callerSupplied(v ssa.Value, fn *ssa.Function, seen map[ssa.Value]bool) bool {
+	if seen[v] {
+		return true
+	}
+	seen[v] = true
+	switch x := v.(type) {
+	case *ssa.Parameter:
+		return true
+	case *ssa.ChangeType:
+		return callerSupplied(x.X, fn, seen)
+	case *ssa.Phi:
+		return !slices.ContainsFunc(x.Edges, func(e ssa.Value) bool { return !callerSupplied(e, fn, seen) })
+	case *ssa.FreeVar:
+		b, in := boundIn(x)
+		return b != nil && callerSupplied(b, in, seen)
+	case *ssa.UnOp:
+		if x.Op != token.MUL {
+			return false
+		}
+		cell, in := x.X, fn
+		for {
+			fv, ok := cell.(*ssa.FreeVar)
+			if !ok {
+				break
+			}
+			if cell, in = boundIn(fv); cell == nil {
+				return false
+			}
+		}
+		a, ok := cell.(*ssa.Alloc)
+		return ok && storesCallerSupplied(a, in, seen)
+	}
+	return false
+}
+
+// storesCallerSupplied reports whether every value stored in the variable at addr, in fn, is
+// callerSupplied, and nothing but loads, stores and closures uses its address.
+func storesCallerSupplied(addr ssa.Value, fn *ssa.Function, seen map[ssa.Value]bool) bool {
+	for _, r := range *addr.Referrers() {
+		switch x := r.(type) {
+		case *ssa.UnOp, *ssa.DebugRef:
+		case *ssa.Store:
+			if x.Addr != addr || !callerSupplied(x.Val, fn, seen) {
+				return false
+			}
+		case *ssa.MakeClosure:
+			f := x.Fn.(*ssa.Function)
+			for i, b := range x.Bindings {
+				if b == addr && !storesCallerSupplied(f.FreeVars[i], f, seen) {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// boundIn returns what the one closure made of fv's function binds to fv, and the function that makes it.
+func boundIn(fv *ssa.FreeVar) (ssa.Value, *ssa.Function) {
+	fn := fv.Parent()
+	i := slices.Index(fn.FreeVars, fv)
+	if fn.Parent() == nil || i < 0 || fn.Referrers() == nil {
+		return nil, nil
+	}
+	var bound ssa.Value
+	for _, r := range *fn.Referrers() {
+		mc, ok := r.(*ssa.MakeClosure)
+		if !ok || mc.Fn != fn {
+			continue
+		}
+		if bound != nil {
+			return nil, nil
+		}
+		bound = mc.Bindings[i]
+	}
+	return bound, fn.Parent()
 }
 
 func ssaFuncPkg(fn *ssa.Function) *types.Package {
