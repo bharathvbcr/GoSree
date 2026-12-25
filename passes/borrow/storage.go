@@ -1407,6 +1407,19 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 		}
 	}
 
+	// carryConversion marks the result of a conversion as its operand x is marked, if it aliases x.
+	carryConversion := func(conv, x ssa.Value) {
+		if !conversionCarry(x.Type(), conv.Type()).alias {
+			return
+		}
+		if isBorrowVal[x] {
+			isBorrowVal[conv] = true
+		}
+		if fld, ok := structHoldsBorrow[x]; ok {
+			structHoldsBorrow[conv] = fld
+		}
+	}
+
 	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		switch ins := ins.(type) {
 		case *ssa.Store:
@@ -1680,6 +1693,9 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				if !canHoldBorrow(ins.Type()) {
 					break
 				}
+				if loadsSliceElements(ins.X) {
+					break // copies of the elements, like a load through s[i]
+				}
 				if isBorrowVal[ins.X] {
 					isBorrowVal[ins] = true
 				}
@@ -1689,12 +1705,7 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			}
 
 		case *ssa.ChangeType:
-			if isBorrowVal[ins.X] {
-				isBorrowVal[ins] = true
-			}
-			if fld, ok := structHoldsBorrow[ins.X]; ok {
-				structHoldsBorrow[ins] = fld
-			}
+			carryConversion(ins, ins.X)
 
 		case *ssa.MakeClosure:
 			for _, b := range ins.Bindings {
@@ -1720,12 +1731,19 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 			}
 
 		case *ssa.Convert:
+			carryConversion(ins, ins.X)
+
+		case *ssa.SliceToArrayPointer:
+			// The array pointer shares the slice's memory.
 			if isBorrowVal[ins.X] {
 				isBorrowVal[ins] = true
 			}
 			if fld, ok := structHoldsBorrow[ins.X]; ok {
 				structHoldsBorrow[ins] = fld
 			}
+
+		case *ssa.MultiConvert:
+			carryConversion(ins, ins.X)
 
 		case *ssa.TypeAssert:
 			if isBorrowVal[ins.X] {
@@ -2158,14 +2176,20 @@ func isDerivedFrom(v, root ssa.Value) bool {
 			v = x.X
 		case *ssa.Slice:
 			v = x.X
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.Convert:
-			v = x.X
 		case *ssa.SliceToArrayPointer:
 			v = x.X
+		case *ssa.ChangeType:
+			if conversionCarry(x.X.Type(), x.Type()) == (carry{}) {
+				return false
+			}
+			v = x.X
+		case *ssa.Convert:
+			if conversionCarry(x.X.Type(), x.Type()) == (carry{}) {
+				return false
+			}
+			v = x.X
 		case *ssa.MultiConvert:
-			if ssautil.ConvertsString(x) {
+			if conversionCarry(x.X.Type(), x.Type()) == (carry{}) {
 				return false
 			}
 			v = x.X

@@ -19,8 +19,6 @@ coverage.*
 # Rust build artifacts (gusset engine & solver crates)
 /rust/target/
 /rust/*/target/
-
-# Generated archive hash written by scripts/stage-gusset.sh
 /internal/gusseterr/zz_archive_hash.go
 /internal/gusseterr/.zz_archive_hash.go.*
 
