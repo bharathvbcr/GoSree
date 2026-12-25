@@ -93,6 +93,10 @@ type transfer struct {
 	// kept: context.WithValue stores the value in a context that stays with this goroutine
 	// (keptInContext). If this function owns the value, it may go on using it (checkKept).
 	kept bool
+	// lent: v is a reader that Start lends to a goroutine as the Stdin of a command (lentStdin). All that is
+	// checked is that no method of v is called meanwhile (SAFE003): it has no evTransfer, and is not a
+	// move for other rules.
+	lent *lentReader
 }
 
 type graph struct {
@@ -1736,7 +1740,13 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			g.written(ins, a, "passed to a goroutine started by "+sp.via+", which may write it")
 		}
 	} else if callIns, ok := ins.(*ssa.Call); ok && isExecCmdStart(callIns) && len(cc.Args) > 0 {
-		if writers := execCmdWriters(cc.Args[0]); len(writers) > 0 {
+		if in := lentStdin(callIns); in != nil {
+			g.transfers = append(g.transfers, transfer{
+				instr: ins, v: in.v, pos: ins.Pos(), index: -1, lent: in,
+				what: "assigned to Stdin of os/exec.Cmd started by (*os/exec.Cmd).Start",
+			})
+		}
+		if writers := execCmdStreams(cc.Args[0], "Stdout", "Stderr"); len(writers) > 0 {
 			skipSpawned = func(idx int) bool { return idx == 0 }
 			for _, w := range writers {
 				g.transfer(ins, w.val, "assigned to "+w.field+" of os/exec.Cmd started by (*os/exec.Cmd).Start")
