@@ -2,6 +2,8 @@
 //! chain, per-SCC sweep caps against the Go oracle's numbers, hostile decoder claims at every
 //! bound, and what the decoder's charge means in live heap bytes.
 
+#![allow(clippy::disallowed_methods)]
+
 use gosree_errsolve::*;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};

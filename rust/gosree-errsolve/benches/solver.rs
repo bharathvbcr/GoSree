@@ -26,6 +26,7 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![allow(clippy::disallowed_methods)]
 
 use gosree_errsolve::*;
 use std::hint::black_box;
