@@ -274,7 +274,7 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		if f.Releases, rest, err = readBoolBits(rest); err != nil {
 			return err
 		}
-		if f.Crosses, _, err = readBoolBits(rest); err != nil {
+		if f.Crosses, rest, err = readBoolBits(rest); err != nil {
 			return err
 		}
 		if f.SyncCall, rest, err = readBoolBits(rest); err != nil {
