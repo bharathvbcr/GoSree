@@ -1727,6 +1727,26 @@ func (sc *storageChecker) checkFunctionStorage(fn *ssa.Function) {
 				structHoldsBorrow[ins] = fld
 			}
 
+		case *ssa.SliceToArrayPointer:
+			// The array pointer shares the slice's memory.
+			if isBorrowVal[ins.X] {
+				isBorrowVal[ins] = true
+			}
+			if fld, ok := structHoldsBorrow[ins.X]; ok {
+				structHoldsBorrow[ins] = fld
+			}
+
+		case *ssa.MultiConvert:
+			if ssautil.ConvertsString(ins) {
+				break // a string's bytes are copied
+			}
+			if isBorrowVal[ins.X] {
+				isBorrowVal[ins] = true
+			}
+			if fld, ok := structHoldsBorrow[ins.X]; ok {
+				structHoldsBorrow[ins] = fld
+			}
+
 		case *ssa.TypeAssert:
 			if isBorrowVal[ins.X] {
 				isBorrowVal[ins] = true
