@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"golang.org/x/tools/go/packages"
+
+	"github.com/bharathvbcr/gosree/internal/pipeline"
 )
 
 type ledgerCounts struct {
@@ -34,14 +36,31 @@ var (
 
 	readmeLedgerRE  = regexp.MustCompile(`\*\*(\d+) hits locked\*\*,\s*(\d+) known misses,\s*(\d+) known false positives,\s*and\s*(\d+) crashes across\s*(\d+) fixture packages in\s*(\d+) roots`)
 	readmeWitnessRE = regexp.MustCompile(`Of its\s*(\d+) runtime witnesses,\s*(\d+) are convicted statically`)
+
+	requiredRuleCodes = []string{
+		"SAFE001", "SAFE002", "SAFE003", "SAFE004", "SAFE005",
+		"SAFE006", "SAFE007", "SAFE008", "SAFE009", "SAFE010",
+		"BORROW001", "BORROW002", "BORROW003", "BORROW004",
+		"CAP003",
+		"ERR001", "ERR002", "ERR003", "ERR004", "ERR005",
+		"SYNC001", "SYNC002", "SYNC003",
+	}
+
+	staleSafestaleClaimREs = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\b(?:cmd/)?gosree\b[^\n.]{0,80}\bdoes not register\b[^\n.]{0,40}\bsafestale\b`),
+		regexp.MustCompile(`(?i)\bsafestale\b[^\n.]{0,80}\b(?:cmd/)?gosree\b[^\n.]{0,40}\bdoes not register\b`),
+		regexp.MustCompile(`(?i)stale hatch is never printed by\s+` + "`?gosree`?"),
+	}
 )
 
-// TestDocDrift guards against documentation drift for two deterministic invariants:
+// TestDocDrift guards against documentation drift for three deterministic invariants:
 //  1. Build docs (README.md, PROJECT.md, docs/TOOLING_AND_ERASURE.md, docs/ERROR_DISCIPLINE.md)
 //     must reference scripts/stage-gusset.sh and the -L archive path declared in
 //     internal/gusseterr/engine_unix.go.
 //  2. Headline stress ledger counts in README.md must match tests/stress/FINDINGS.md and the
 //     live fixture markers checked by TestStress.
+//  3. Core pipeline and rules docs must list every registered analyzer from pipeline.Analyzers(),
+//     every required rule code, and must not claim that cmd/gosree omits safestale.
 func TestDocDrift(t *testing.T) {
 	if os.Getenv(rootsEnv) != "" {
 		t.Skip("doc drift check requires the full stress suite (GOSREE_STRESS_ROOTS is set)")
@@ -104,6 +123,133 @@ func TestDocDrift(t *testing.T) {
 		}
 		if readme != findings {
 			t.Errorf("README.md stress ledger drifted from tests/stress/FINDINGS.md:\n  README.md:   %+v\n  FINDINGS.md: %+v", readme, findings)
+		}
+	})
+
+	t.Run("PipelineAndRuleCatalog", func(t *testing.T) {
+		var analyzerNames []string
+		for _, a := range pipeline.Analyzers() {
+			analyzerNames = append(analyzerNames, a.Name)
+		}
+		if len(analyzerNames) == 0 {
+			t.Fatal("pipeline.Analyzers() returned no analyzers")
+		}
+
+		allDocs := []string{
+			"README.md",
+			filepath.Join("docs", "RULES.md"),
+			filepath.Join("docs", "ARCHITECTURE.md"),
+			"PROJECT.md",
+			filepath.Join("tests", "stress", "FINDINGS.md"),
+		}
+		contents := make(map[string]string, len(allDocs))
+		for _, rel := range allDocs {
+			b, err := os.ReadFile(filepath.Join(repoRoot, rel))
+			if err != nil {
+				t.Fatalf("reading %s: %v", rel, err)
+			}
+			contents[rel] = string(b)
+		}
+
+		for _, issue := range checkPipelineAndRuleCatalog(contents, analyzerNames) {
+			t.Error(issue)
+		}
+	})
+}
+
+func checkPipelineAndRuleCatalog(docs map[string]string, analyzerNames []string) []string {
+	var issues []string
+
+	analyzerDocs := []string{
+		"README.md",
+		filepath.Join("docs", "RULES.md"),
+		filepath.Join("docs", "ARCHITECTURE.md"),
+	}
+	for _, rel := range analyzerDocs {
+		content := docs[rel]
+		for _, name := range analyzerNames {
+			re := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`)
+			if !re.MatchString(content) {
+				issues = append(issues, rel+": missing registered analyzer "+strconv.Quote(name)+" from pipeline.Analyzers()")
+			}
+		}
+	}
+
+	ruleDocs := []string{
+		"README.md",
+		filepath.Join("docs", "RULES.md"),
+	}
+	for _, rel := range ruleDocs {
+		content := docs[rel]
+		for _, code := range requiredRuleCodes {
+			re := regexp.MustCompile(`\b` + regexp.QuoteMeta(code) + `\b`)
+			if !re.MatchString(content) {
+				issues = append(issues, rel+": missing required rule code "+strconv.Quote(code))
+			}
+		}
+	}
+
+	staleClaimDocs := []string{
+		"README.md",
+		filepath.Join("docs", "RULES.md"),
+		filepath.Join("docs", "ARCHITECTURE.md"),
+		"PROJECT.md",
+		filepath.Join("tests", "stress", "FINDINGS.md"),
+	}
+	for _, rel := range staleClaimDocs {
+		content := docs[rel]
+		for _, re := range staleSafestaleClaimREs {
+			if match := re.FindString(content); match != "" {
+				issues = append(issues, rel+": contains stale safestale claim "+strconv.Quote(match))
+			}
+		}
+	}
+
+	return issues
+}
+
+func TestDocDriftPipelineAndRuleCatalogDetectsDrift(t *testing.T) {
+	var analyzerNames []string
+	for _, a := range pipeline.Analyzers() {
+		analyzerNames = append(analyzerNames, a.Name)
+	}
+
+	baseDoc := strings.Join(analyzerNames, " ") + "\n" + strings.Join(requiredRuleCodes, " ")
+	makeDocs := func() map[string]string {
+		return map[string]string{
+			"README.md":                                     baseDoc,
+			filepath.Join("docs", "RULES.md"):               baseDoc,
+			filepath.Join("docs", "ARCHITECTURE.md"):        baseDoc,
+			"PROJECT.md":                                    baseDoc,
+			filepath.Join("tests", "stress", "FINDINGS.md"): baseDoc,
+		}
+	}
+
+	if issues := checkPipelineAndRuleCatalog(makeDocs(), analyzerNames); len(issues) != 0 {
+		t.Fatalf("clean baseline reported issues: %v", issues)
+	}
+
+	t.Run("missing analyzer in README", func(t *testing.T) {
+		docs := makeDocs()
+		docs["README.md"] = strings.ReplaceAll(docs["README.md"], "safestale", "")
+		if issues := checkPipelineAndRuleCatalog(docs, analyzerNames); len(issues) == 0 {
+			t.Fatal("expected drift error when safestale is removed from README.md")
+		}
+	})
+
+	t.Run("missing rule code in RULES", func(t *testing.T) {
+		docs := makeDocs()
+		docs[filepath.Join("docs", "RULES.md")] = strings.ReplaceAll(docs[filepath.Join("docs", "RULES.md")], "SAFE010", "")
+		if issues := checkPipelineAndRuleCatalog(docs, analyzerNames); len(issues) == 0 {
+			t.Fatal("expected drift error when SAFE010 is removed from docs/RULES.md")
+		}
+	})
+
+	t.Run("stale safestale claim reintroduced", func(t *testing.T) {
+		docs := makeDocs()
+		docs[filepath.Join("docs", "RULES.md")] += "\ncmd/gosree does not register safestale.\n"
+		if issues := checkPipelineAndRuleCatalog(docs, analyzerNames); len(issues) == 0 {
+			t.Fatal("expected drift error when stale safestale claim is reintroduced")
 		}
 	})
 }

@@ -13,12 +13,19 @@
 package main
 
 import (
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 
 	"lk_w_getter/dep"
 )
+
+const clients = 8
+
+// inHandler holds every request until all of them are in the handler, so no two of the writes behind /locked
+// are ordered and the race detector convicts every run, not only those where requests overlap.
+var inHandler sync.WaitGroup
 
 type handler struct{ gw *dep.Gateway }
 
@@ -38,6 +45,8 @@ func (h *handler) viaPlainGetter(http.ResponseWriter, *http.Request) {
 // hides it too.
 func (h *handler) viaLockedGetter(w http.ResponseWriter, _ *http.Request) {
 	l := h.gw.Locked()
+	inHandler.Done()
+	inHandler.Wait()
 	l.Run() // HIT(SAFE008): the runtime convicts this one
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -123,18 +132,17 @@ func main() {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	url := srv.URL + "/locked"
+	inHandler.Add(clients)
 	var wg sync.WaitGroup
-	for range 8 {
+	for range clients {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for range 10 {
-				resp, err := http.Get(url)
-				if err != nil {
-					return
-				}
-				_ = resp.Body.Close()
+			resp, err := http.Get(url)
+			if err != nil {
+				log.Fatal(err)
 			}
+			_ = resp.Body.Close()
 		}()
 	}
 	wg.Wait()
