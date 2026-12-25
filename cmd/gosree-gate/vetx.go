@@ -34,43 +34,56 @@ const (
 )
 
 type compileArgs struct {
-	pkgPath   string
-	lang      string
-	outFile   string
-	importCfg string
-	buildID   string
-	std       bool
-	goFiles   []string
+	pkgPath      string
+	lang         string
+	outFile      string
+	importCfg    string
+	buildID      string
+	std          bool
+	versionQuery bool
+	goFiles      []string
 }
 
 // compileValueFlags lists cmd/compile flags that consume the following argument
 // when not written in -flag=value form.
 var compileValueFlags = map[string]bool{
-	"-D":             true,
-	"-I":             true,
-	"-asmhdr":        true,
-	"-bench":         true,
-	"-blockprofile":  true,
-	"-buildid":       true,
-	"-c":             true,
-	"-cpuprofile":    true,
-	"-d":             true,
-	"-embedcfg":      true,
-	"-goversion":     true,
-	"-importcfg":     true,
-	"-importmap":     true,
-	"-installsuffix": true,
-	"-lang":          true,
-	"-linkobj":       true,
-	"-memprofile":    true,
-	"-mutexprofile":  true,
-	"-o":             true,
-	"-p":             true,
-	"-pgoprofile":    true,
-	"-spectre":       true,
-	"-symabis":       true,
-	"-traceprofile":  true,
-	"-trimpath":      true,
+	"-D":              true,
+	"-I":              true,
+	"-asmhdr":         true,
+	"-bench":          true,
+	"-blockprofile":   true,
+	"-buildid":        true,
+	"-c":              true,
+	"-coveragecfg":    true,
+	"-cpuprofile":     true,
+	"-d":              true,
+	"-embedcfg":       true,
+	"-env":            true,
+	"-gendwarfinl":    true,
+	"-goversion":      true,
+	"-importcfg":      true,
+	"-importmap":      true,
+	"-installsuffix":  true,
+	"-json":           true,
+	"-lang":           true,
+	"-linkobj":        true,
+	"-memprofile":     true,
+	"-memprofilerate": true,
+	"-mutexprofile":   true,
+	"-o":              true,
+	"-p":              true,
+	"-pgoprofile":     true,
+	"-spectre":        true,
+	"-symabis":        true,
+	"-traceprofile":   true,
+	"-trimpath":       true,
+}
+
+func normalizeFlag(a string) string {
+	if strings.HasPrefix(a, "--") && len(a) > 2 {
+		return a[1:]
+	}
+	return a
 }
 
 func parseCompileArgs(args []string) compileArgs {
@@ -85,15 +98,18 @@ func parseCompileArgs(args []string) compileArgs {
 			}
 			break
 		}
-		if strings.HasPrefix(a, "-") {
-			if a == "-std" {
-				ca.std = true
-				continue
-			}
-			if eq := strings.IndexByte(a, '='); eq >= 0 {
-				flagName := a[:eq]
-				val := a[eq+1:]
+		if strings.HasPrefix(a, "-") && a != "-" {
+			norm := normalizeFlag(a)
+			if eq := strings.IndexByte(norm, '='); eq >= 0 {
+				flagName := norm[:eq]
+				val := norm[eq+1:]
 				switch flagName {
+				case "-V":
+					ca.versionQuery = true
+				case "-std":
+					if b, err := strconv.ParseBool(val); err == nil {
+						ca.std = b
+					}
 				case "-p":
 					ca.pkgPath = val
 				case "-lang":
@@ -107,10 +123,18 @@ func parseCompileArgs(args []string) compileArgs {
 				}
 				continue
 			}
-			if compileValueFlags[a] && i+1 < len(args) {
+			if norm == "-std" {
+				ca.std = true
+				continue
+			}
+			if norm == "-V" {
+				ca.versionQuery = true
+				continue
+			}
+			if compileValueFlags[norm] && i+1 < len(args) {
 				val := args[i+1]
 				i++
-				switch a {
+				switch norm {
 				case "-p":
 					ca.pkgPath = val
 				case "-lang":
@@ -178,6 +202,19 @@ func resolveCacheDir() string {
 	if dir := strings.TrimSpace(os.Getenv(gateCacheEnvVar)); dir != "" {
 		return dir
 	}
+	return defaultCacheDir()
+}
+
+// resolveAttestDir returns the directory for cgo attestations. A relative GOSREE_GATE_CACHE is not
+// used for them: the cgo step would resolve it inside GOROOT, where compile never looks.
+func resolveAttestDir() string {
+	if dir := resolveCacheDir(); filepath.IsAbs(dir) {
+		return dir
+	}
+	return defaultCacheDir()
+}
+
+func defaultCacheDir() string {
 	if gocache := strings.TrimSpace(os.Getenv("GOCACHE")); gocache != "" && gocache != "off" {
 		return filepath.Join(gocache, "gosree-vetx")
 	}
