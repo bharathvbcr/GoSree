@@ -61,7 +61,7 @@ func apply(f func(*Job), j *Job) { f(j) }
 func viaFuncValue() {
 	j := &Job{}
 	apply(take, j)
-	j.ID = 1 // MISS(SAFE003): apply calls take(j), which moves j to a goroutine
+	j.ID = 1 // HIT(SAFE003): apply calls take(j), which moves j to a goroutine
 }
 
 func applyG[T any](f func(T), v T) { f(v) }
@@ -70,7 +70,7 @@ func applyG[T any](f func(T), v T) { f(v) }
 func viaGeneric() {
 	j := &Job{}
 	applyG(take, j)
-	j.ID = 1 // MISS(SAFE003): applyG calls take(j), which moves j to a goroutine
+	j.ID = 1 // HIT(SAFE003): applyG calls take(j), which moves j to a goroutine
 }
 
 //gosree:iso j
