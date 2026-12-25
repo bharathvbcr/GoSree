@@ -814,4 +814,3 @@ func userClosuresInHigherOrderAndPhi(unowned1, unowned2 *Config, cond bool) {
 	defer cleanup()
 	analysistest.Run(t, dir, ownership.Analyzer, "capadv")
 }
-
