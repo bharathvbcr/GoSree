@@ -21,10 +21,17 @@ func sideEffect() {}
 //go:noescape
 //go:readonly
 func SumSlice(s []int, r *Record) int {
-	total := r.Key + s[0]
+	// Same effect epoch: dominated redundant reads of r.Key and s[0] are
+	// sound to CSE and coalesce under -race.
+	total := r.Key + s[0] + r.Key + s[0]
 	sideEffect()
+	// Across sideEffect(): r (pointer) and s (slice header) are passed by value
+	// and never reassigned, so dominated nil/bounds checks are eliminated by prove,
+	// while memory loads are NOT CSE'd across sideEffect() for plain //go:readonly.
 	total += r.Key + s[0]
 	for i := 0; i < len(s); i++ {
+		// r is already proven non-nil before the loop and the loop body has no
+		// writes or calls, so r.Value is sound to hoist.
 		total += r.Value
 	}
 	return total
@@ -93,9 +100,9 @@ func Caller() int {
 	if res.Prove.BoundsChecksEliminated < 1 || res.Prove.NilChecksEliminated < 1 {
 		t.Errorf("expected ssa/prove check eliminations, got %+v", res.Prove)
 	}
-	// 4. -race: write checks elided for 3 verified read-only params + redundant read checks elided.
-	if res.Race.WriteChecksElided != 3 || res.Race.ReadChecksElided < 2 {
-		t.Errorf("expected -race check elisions, got %+v", res.Race)
+	// 4. -race: dominated same-epoch redundant read checks elided.
+	if res.Race.ReadChecksElided < 2 {
+		t.Errorf("expected -race read check elisions >= 2, got %+v", res.Race)
 	}
 }
 
@@ -469,5 +476,415 @@ func TestExportDataFailClosedOnCorruption(t *testing.T) {
 		if _, err := DecodeDirectiveExportData(data); err == nil {
 			t.Errorf("case %d (%q): expected DecodeDirectiveExportData error, got nil", i, string(data))
 		}
+	}
+}
+
+// TestReviewerProbesRejectedFailClosed verifies that every contract-breaking
+// pattern identified in code review probes (composite literals assigned to
+// globals, returning &B{P: p}, writing through b.P after b := B{P: p}, starting
+// a goroutine from a closure variable capturing p, plus related indirect escapes
+// and intra-package callee invalidation) is rejected fail-closed with Verified=false.
+func TestReviewerProbesRejectedFailClosed(t *testing.T) {
+	cases := []struct {
+		name       string
+		src        string
+		wantSubstr string
+	}{
+		{
+			name: "probe1_struct_lit_assigned_to_global",
+			src: `package probe
+type B struct{ P *int }
+var g B
+//go:noescape
+func F(p *int) {
+	g = B{P: p}
+}`,
+			wantSubstr: "escapes to package global g",
+		},
+		{
+			name: "probe1b_slice_lit_assigned_to_global",
+			src: `package probe
+var gs []*int
+//go:noescape
+func F(p *int) {
+	gs = []*int{p}
+}`,
+			wantSubstr: "escapes to package global gs",
+		},
+		{
+			name: "probe1c_map_lit_assigned_to_global",
+			src: `package probe
+var gm map[int]*int
+//go:noescape
+func F(p *int) {
+	gm = map[int]*int{0: p}
+}`,
+			wantSubstr: "escapes to package global gm",
+		},
+		{
+			name: "probe2_return_addr_struct_lit",
+			src: `package probe
+type B struct{ P *int }
+//go:noescape
+func F(p *int) *B {
+	return &B{P: p}
+}`,
+			wantSubstr: "cannot be returned",
+		},
+		{
+			name: "probe2b_return_value_struct_lit",
+			src: `package probe
+type B struct{ P *int }
+//go:noescape
+func F(p *int) B {
+	return B{P: p}
+}`,
+			wantSubstr: "cannot be returned",
+		},
+		{
+			name: "probe2c_naked_named_return",
+			src: `package probe
+//go:noescape
+func F(p *int) (out *int) {
+	out = p
+	return
+}`,
+			wantSubstr: "cannot be returned via named result out",
+		},
+		{
+			name: "probe3_write_through_struct_lit_deref",
+			src: `package probe
+type B struct{ P *int }
+//go:readonly
+func F(p *int) {
+	b := B{P: p}
+	*b.P = 1
+}`,
+			wantSubstr: "cannot mutate read-only //go:readonly parameter",
+		},
+		{
+			name: "probe3b_write_through_struct_lit_nested_field",
+			src: `package probe
+type Inner struct{ X int }
+type B struct{ P *Inner }
+//go:readonly
+func F(p *Inner) {
+	b := B{P: p}
+	b.P.X = 1
+}`,
+			wantSubstr: "cannot mutate read-only //go:readonly parameter",
+		},
+		{
+			name: "probe3c_write_through_local_field_store",
+			src: `package probe
+type B struct{ P *int }
+//go:readonly
+func F(p *int) {
+	var b B
+	b.P = p
+	*b.P = 1
+}`,
+			wantSubstr: "cannot mutate read-only //go:readonly parameter",
+		},
+		{
+			name: "probe3d_write_through_struct_lit_slice_field",
+			src: `package probe
+type B struct{ S []byte }
+//go:readonly
+func F(s []byte) {
+	b := B{S: s}
+	b.S[0] = 'x'
+}`,
+			wantSubstr: "cannot mutate read-only //go:readonly parameter",
+		},
+		{
+			name: "probe4_goroutine_from_closure_var",
+			src: `package probe
+//go:noescape
+func F(p *int) {
+	fn := func() { _ = *p }
+	go fn()
+}`,
+			wantSubstr: "cannot be captured by goroutine closure",
+		},
+		{
+			name: "probe4b_goroutine_from_struct_field_closure",
+			src: `package probe
+type Runner struct{ Fn func() }
+//go:noescape
+func F(p *int) {
+	r := Runner{Fn: func() { _ = *p }}
+	go r.Fn()
+}`,
+			wantSubstr: "cannot be captured by goroutine closure",
+		},
+		{
+			name: "probe4c_return_closure_var",
+			src: `package probe
+//go:noescape
+func F(p *int) func() int {
+	fn := func() int { return *p }
+	return fn
+}`,
+			wantSubstr: "cannot be returned",
+		},
+		{
+			name: "probe4d_global_closure_var",
+			src: `package probe
+var gfn func() int
+//go:noescape
+func F(p *int) {
+	fn := func() int { return *p }
+	gfn = fn
+}`,
+			wantSubstr: "escapes to package global gfn",
+		},
+		{
+			name: "probe5_copy_ptr_slice_elements_escape",
+			src: `package probe
+var globalDst []*int
+//go:noescape
+func F(src []*int) {
+	copy(globalDst, src)
+}`,
+			wantSubstr: "elements escape via copy",
+		},
+		{
+			name: "probe6_intrapkg_caller_invalidated_when_callee_fails",
+			src: `package probe
+//go:readonly
+func Callee(p *int) {
+	*p = 1
+}
+//go:readonly
+func Caller(p *int) {
+	Callee(p)
+}`,
+			wantSubstr: "cannot pass read-only //go:readonly parameter to non-read-only callee Callee",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := CompilePackage("probe", map[string]string{"probe.go": tc.src}, DefaultConfig())
+			if err != nil {
+				t.Fatalf("CompilePackage failed: %v", err)
+			}
+			if !res.HasErrors() {
+				t.Fatalf("FALSE NEGATIVE in %s: expected compile error containing %q, got none", tc.name, tc.wantSubstr)
+			}
+			matched := false
+			for _, e := range res.Errors {
+				if strings.Contains(e.Error(), tc.wantSubstr) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Fatalf("errors %v did not contain %q", res.Errors, tc.wantSubstr)
+			}
+			for _, fn := range res.IR.Funcs {
+				for _, p := range fn.Params {
+					if p.Verified {
+						t.Errorf("%s.%s must remain Verified=false on contract violation", fn.Name, p.Name)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestSoundnessOfLoadProveAndRacePasses verifies that even for functions that
+// strictly satisfy //go:readonly and //go:noescape, backend passes NEVER perform
+// unsound load elimination, loop hoisting, bounds-check elimination, nil-check
+// elimination, or -race read elision.
+func TestSoundnessOfLoadProveAndRacePasses(t *testing.T) {
+	cases := []struct {
+		name           string
+		src            string
+		wantLoadsElim  int
+		wantLoadsHoist int
+		wantBoundsElim int
+		wantNilElim    int
+		wantRaceElided int
+	}{
+		{
+			name: "aliasing_write_blocks_readonly_load_cse",
+			src: `package sound
+//go:readonly p
+func AliasingWrite(p, q *int) int {
+	a := *p
+	*q = 42 // q may alias p!
+	b := *p
+	return a + b
+}`,
+			wantLoadsElim:  0,
+			wantLoadsHoist: 0,
+			wantBoundsElim: 0,
+			wantNilElim:    1, // p itself is passed by value and non-nil from first *p
+			wantRaceElided: 0,
+		},
+		{
+			name: "intervening_call_blocks_readonly_load_cse",
+			src: `package sound
+func external() {}
+//go:readonly
+func InterveningCall(p *int) int {
+	a := *p
+	external() // may mutate *p through a global alias
+	b := *p
+	return a + b
+}`,
+			wantLoadsElim:  0,
+			wantLoadsHoist: 0,
+			wantBoundsElim: 0,
+			wantNilElim:    1,
+			wantRaceElided: 0,
+		},
+		{
+			name: "loop_variant_index_never_hoisted_or_eliminated",
+			src: `package sound
+//go:readonly
+func SumLoop(s []int) int {
+	total := 0
+	for i := 0; i < len(s); i++ {
+		total += s[i]
+	}
+	for i := 0; i < len(s); i++ {
+		total += s[i]
+	}
+	return total
+}`,
+			wantLoadsElim:  0,
+			wantLoadsHoist: 0,
+			wantBoundsElim: 0,
+			wantNilElim:    0,
+			wantRaceElided: 0,
+		},
+		{
+			name: "modified_index_never_eliminates_bounds_check_or_load",
+			src: `package sound
+//go:readonly
+func ModifiedIdx(s []int) int {
+	i := 0
+	a := s[i]
+	i = 100
+	b := s[i]
+	return a + b
+}`,
+			wantLoadsElim:  0,
+			wantLoadsHoist: 0,
+			wantBoundsElim: 0,
+			wantNilElim:    0,
+			wantRaceElided: 0,
+		},
+		{
+			name: "complex_index_expr_never_collides",
+			src: `package sound
+//go:readonly
+func ComplexIdx(s []int, i, j int) int {
+	return s[i+1] + s[j*2]
+}`,
+			wantLoadsElim:  0,
+			wantLoadsHoist: 0,
+			wantBoundsElim: 0,
+			wantNilElim:    0,
+			wantRaceElided: 0,
+		},
+		{
+			name: "reassigned_slice_param_blocks_all_elim",
+			src: `package sound
+//go:readonly
+func ReslicedParam(s []int) int {
+	a := s[0]
+	s = s[1:]
+	b := s[0]
+	return a + b
+}`,
+			wantLoadsElim:  0,
+			wantLoadsHoist: 0,
+			wantBoundsElim: 0,
+			wantNilElim:    0,
+			wantRaceElided: 0,
+		},
+		{
+			name: "non_dominating_if_branch_blocks_elim",
+			src: `package sound
+//go:readonly
+func BranchNonDom(s []int, p *int, cond bool) int {
+	acc := 0
+	if cond {
+		acc += s[0] + *p
+	} else {
+		acc += s[0] + *p
+	}
+	return acc + s[0] + *p
+}`,
+			wantLoadsElim:  0,
+			wantLoadsHoist: 0,
+			wantBoundsElim: 0,
+			wantNilElim:    0,
+			wantRaceElided: 0,
+		},
+		{
+			name: "unguarded_loop_deref_never_hoisted_zero_iter_panic",
+			src: `package sound
+type S struct{ X int }
+//go:readonly
+func ZeroIterLoop(p *S, n int) int {
+	total := 0
+	for i := 0; i < n; i++ {
+		total += p.X // p may be nil when n == 0!
+	}
+	return total
+}`,
+			wantLoadsElim:  0,
+			wantLoadsHoist: 0,
+			wantBoundsElim: 0,
+			wantNilElim:    0,
+			wantRaceElided: 0,
+		},
+		{
+			name: "goto_disables_cross_stmt_optimization",
+			src: `package sound
+//go:readonly
+func WithGoto(p *int) int {
+	goto done
+done:
+	return *p + *p
+}`,
+			wantLoadsElim:  0,
+			wantLoadsHoist: 0,
+			wantBoundsElim: 0,
+			wantNilElim:    0,
+			wantRaceElided: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := CompilePackage("sound", map[string]string{"sound.go": tc.src}, DefaultConfig())
+			if err != nil {
+				t.Fatalf("CompilePackage failed: %v", err)
+			}
+			if res.HasErrors() {
+				t.Fatalf("valid contract function should not produce errors, got: %v", res.Errors)
+			}
+			if res.SSA.LoadsEliminated != tc.wantLoadsElim {
+				t.Errorf("SSA.LoadsEliminated = %d, want %d", res.SSA.LoadsEliminated, tc.wantLoadsElim)
+			}
+			if res.SSA.LoadsHoisted != tc.wantLoadsHoist {
+				t.Errorf("SSA.LoadsHoisted = %d, want %d", res.SSA.LoadsHoisted, tc.wantLoadsHoist)
+			}
+			if res.Prove.BoundsChecksEliminated != tc.wantBoundsElim {
+				t.Errorf("Prove.BoundsChecksEliminated = %d, want %d", res.Prove.BoundsChecksEliminated, tc.wantBoundsElim)
+			}
+			if res.Prove.NilChecksEliminated != tc.wantNilElim {
+				t.Errorf("Prove.NilChecksEliminated = %d, want %d", res.Prove.NilChecksEliminated, tc.wantNilElim)
+			}
+			if res.Race.ReadChecksElided != tc.wantRaceElided {
+				t.Errorf("Race.ReadChecksElided = %d, want %d", res.Race.ReadChecksElided, tc.wantRaceElided)
+			}
+		})
 	}
 }

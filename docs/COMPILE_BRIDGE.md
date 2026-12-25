@@ -16,9 +16,9 @@ go/types (*types.Alias preserved for cap.* and internal/abi.*, gated by GOEXPERI
     -> verify (fail-closed pure-Go body check, incl. imported summaries; preserves legacy assembly //go:noescape stubs)
       -> export data (versioned binary serialization of Verified summaries only: GCAP & compact 2-bit/param GSVD)
         -> escape    (FlagNoEscape -> intra- & cross-package stack retention)
-        -> ssa/cse   (FlagReadOnly -> redundant load elimination & loop hoisting)
-        -> ssa/prove (FlagReadOnly -> redundant bounds-check & nil-check elimination)
-        -> -race     (FlagReadOnly -> write-check & redundant read-check elision)
+        -> ssa/cse   (FlagReadOnly -> dominated same-epoch load elimination & pre-loop-safe hoisting)
+        -> ssa/prove (FlagReadOnly -> dominated invariant bounds-check & nil-check elimination)
+        -> -race     (FlagReadOnly -> dominated same-epoch redundant read-check elision)
 ```
 
 ## Stages and Upstream `cmd/compile` Mapping

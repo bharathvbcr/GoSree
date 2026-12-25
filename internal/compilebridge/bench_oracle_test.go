@@ -12,109 +12,14 @@ import (
 	"testing"
 )
 
-// Global sink used ONLY in "Before" (unannotated escaping) benchmarks to model
-// a callee parameter that the compiler conservatively assumes may escape across
-// package/interface boundaries without verified //go:noescape export bits.
-var benchEscapeSink any
-
-type benchPacket struct {
-	Key   int
-	Limit int
-	Bias  int
-	Data  [64]byte
-}
-
-//go:noinline
-func sumEscaping(p any) int {
-	benchEscapeSink = p
-	pkt := p.(*benchPacket)
-	return pkt.Key + pkt.Limit + pkt.Bias
-}
-
-//go:noinline
-func sumNoEscape(pkt *benchPacket) int {
-	return pkt.Key + pkt.Limit + pkt.Bias
-}
-
-//go:noinline
-func nopSideEffect() {}
-
-//go:noinline
-func scanWithoutReadOnly(s []byte, p *benchPacket) int {
-	total := 0
-	for i := 0; i < len(s); i++ {
-		nopSideEffect()
-		total += int(s[i]) + p.Limit + p.Bias
-	}
-	return total
-}
-
-//go:noinline
-func scanWithReadOnlyHoisted(s []byte, p *benchPacket) int {
-	// Models SSA CSE + LICM + prove hoisting p.Limit and p.Bias out of the loop
-	// once verified FlagReadOnly proves nopSideEffect() cannot alias/mutate p.
-	limitBias := p.Limit + p.Bias
-	total := 0
-	for i := 0; i < len(s); i++ {
-		nopSideEffect()
-		total += int(s[i]) + limitBias
-	}
-	return total
-}
-
-// BenchmarkOracleNoEscapeHeapAllocs measures heap allocation reduction
-// (allocs/op and B/op) when caller-side stack allocations are retained on the
-// stack via verified //go:noescape export bits vs conservative heap escape.
-func BenchmarkOracleNoEscapeHeapAllocs(b *testing.B) {
-	b.Run("Before_ConservativeEscape", func(b *testing.B) {
-		b.ReportAllocs()
-		var acc int
-		for i := 0; i < b.N; i++ {
-			p := benchPacket{Key: i, Limit: 16, Bias: 3}
-			acc += sumEscaping(&p)
-		}
-		benchEscapeSink = acc
-	})
-
-	b.Run("After_VerifiedNoEscape", func(b *testing.B) {
-		b.ReportAllocs()
-		var acc int
-		for i := 0; i < b.N; i++ {
-			p := benchPacket{Key: i, Limit: 16, Bias: 3}
-			acc += sumNoEscape(&p)
-		}
-		benchEscapeSink = acc
-	})
-}
-
-// BenchmarkOracleReadOnlyCSEProve measures loop-invariant load hoisting and
-// redundant reload elimination unlocked by verified //go:readonly.
-func BenchmarkOracleReadOnlyCSEProve(b *testing.B) {
-	buf := bytes.Repeat([]byte("gosree-verified-directives"), 4)
-	pkt := &benchPacket{Key: 7, Limit: 32, Bias: 5}
-
-	b.Run("Before_ReloadEachIter", func(b *testing.B) {
-		b.ReportAllocs()
-		var acc int
-		for i := 0; i < b.N; i++ {
-			acc += scanWithoutReadOnly(buf, pkt)
-		}
-		benchEscapeSink = acc
-	})
-
-	b.Run("After_VerifiedReadOnlyHoisted", func(b *testing.B) {
-		b.ReportAllocs()
-		var acc int
-		for i := 0; i < b.N; i++ {
-			acc += scanWithReadOnlyHoisted(buf, pkt)
-		}
-		benchEscapeSink = acc
-	})
-}
-
-// BenchmarkOracleEightStdlibHotPaths exercises representative read-only and
-// non-escaping hot paths across all 8 oracle standard library packages:
+// BenchmarkOracleEightStdlibHotPaths measures baseline timings (unpatched Go
+// compiler, non-race and -race) on representative read-only and non-escaping
+// hot paths across all 8 oracle standard library packages:
 // bytes, strings, strconv, sort, bufio, io, encoding/json, net/http.
+//
+// Note: These are unpatched toolchain baselines (not compiler-generated
+// before/after speedups, since internal/compilebridge is a verification and IR
+// pass prototype rather than a patched cmd/compile code generator).
 func BenchmarkOracleEightStdlibHotPaths(b *testing.B) {
 	sampleBytes := []byte("alpha,beta,gamma,delta,epsilon")
 	sampleStr := "alpha,beta,gamma,delta,epsilon"
@@ -175,8 +80,9 @@ func BenchmarkOracleEightStdlibHotPaths(b *testing.B) {
 	})
 }
 
-// BenchmarkOracleVerifyCompileOverhead measures the compile-time latency of
-// running verification + export-data serialization across real stdlib packages.
+// BenchmarkOracleVerifyCompileOverhead measures the compile-time latency and
+// memory overhead of running verification, sound IR passes, and export-data
+// serialization across all 8 real oracle standard library packages.
 func BenchmarkOracleVerifyCompileOverhead(b *testing.B) {
 	pkgs := loadOracleStdlibPackages(b)
 	b.ResetTimer()

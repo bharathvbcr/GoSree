@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"sort"
 )
 
 // VerifyContracts implements Stage 3: verifies that every function body
@@ -31,21 +32,48 @@ func VerifyContractsWithExports(fset *token.FileSet, irPkg *IRPackage, info *typ
 }
 
 func verifyContractsWithAllExports(fset *token.FileSet, irPkg *IRPackage, info *types.Info, imports *ExportIndex, dirExports *ExportTable) []CompileError {
+	invalidated := make(map[*IRParam]bool)
 	var allErrs []CompileError
 
-	for _, fn := range irPkg.Funcs {
-		// Emit any directive syntax/target errors collected during noder lowering.
-		if len(fn.Directives.DirectiveErrors) > 0 {
-			allErrs = append(allErrs, fn.Directives.DirectiveErrors...)
+	// Run verification to a fixed point so an intra-package caller cannot be
+	// marked Verified=true when a callee parameter it relies on fails verification.
+	for iter := 0; iter < 16; iter++ {
+		allErrs = nil
+		newlyInvalidated := false
+
+		for _, fn := range irPkg.Funcs {
+			if len(fn.Directives.DirectiveErrors) > 0 {
+				allErrs = append(allErrs, fn.Directives.DirectiveErrors...)
+			}
+			if fn.Decl == nil || fn.Decl.Body == nil {
+				continue
+			}
+			// Reset Verified before each pass so invalidated callees propagate.
+			if fn.Recv != nil {
+				fn.Recv.Verified = false
+			}
+			for _, p := range fn.Params {
+				p.Verified = false
+			}
+
+			fnErrs := verifyFuncWithInvalidated(fset, irPkg, fn, info, imports, dirExports, invalidated)
+			allErrs = append(allErrs, fnErrs...)
+
+			if fn.Recv != nil && fn.Recv.Flags != 0 && !fn.Recv.Verified && !invalidated[fn.Recv] {
+				invalidated[fn.Recv] = true
+				newlyInvalidated = true
+			}
+			for _, p := range fn.Params {
+				if p.Flags != 0 && !p.Verified && !invalidated[p] {
+					invalidated[p] = true
+					newlyInvalidated = true
+				}
+			}
 		}
-		if fn.Decl == nil || fn.Decl.Body == nil {
-			// Bodyless / external declarations cannot be verified locally;
-			// leave Verified = false (fail-closed). Legacy //go:noescape stubs
-			// are preserved without emitting verification errors.
-			continue
+
+		if !newlyInvalidated {
+			break
 		}
-		fnErrs := verifyFunc(fset, irPkg, fn, info, imports, dirExports)
-		allErrs = append(allErrs, fnErrs...)
 	}
 
 	return allErrs
@@ -68,24 +96,58 @@ func paramContractLabel(p *IRParam, flag CapFlags) (capKind CapKind, directive s
 }
 
 func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.Info, imports *ExportIndex, dirExports *ExportTable) []CompileError {
-	// Map local variables derived from an annotated parameter back to that param
-	// (e.g. `q := p`, `q := &p.X`, `sub := s[1:]`, `r = q`) so indirect writes
-	// or escapes are caught across arbitrary local alias chains.
-	derived := make(map[*types.Var]*IRParam)
+	return verifyFuncWithInvalidated(fset, irPkg, fn, info, imports, dirExports, nil)
+}
+
+func verifyFuncWithInvalidated(
+	fset *token.FileSet,
+	irPkg *IRPackage,
+	fn *IRFunc,
+	info *types.Info,
+	imports *ExportIndex,
+	dirExports *ExportTable,
+	invalidated map[*IRParam]bool,
+) []CompileError {
+	// Map local variables derived from one or more annotated parameters back to
+	// those parameters (e.g. `q := p`, `q := &p.X`, `b := B{P: p}`, `fn := func() { _ = *p }`,
+	// `sub := s[1:]`, `r = q`) so indirect writes or escapes are caught across
+	// arbitrary local alias chains, composite literals, and closure variables.
+	derived := make(map[*types.Var]map[*IRParam]bool)
+	paramOrder := make(map[*IRParam]int)
 	allParams := make([]*IRParam, 0, len(fn.Params)+1)
 	if fn.Recv != nil {
 		allParams = append(allParams, fn.Recv)
 	}
 	allParams = append(allParams, fn.Params...)
 
-	for _, p := range allParams {
+	for idx, p := range allParams {
+		paramOrder[p] = idx
 		if p.Flags != 0 && p.Var != nil {
-			derived[p.Var] = p
+			derived[p.Var] = map[*IRParam]bool{p: true}
 		}
 	}
 
 	if len(derived) == 0 {
 		return nil
+	}
+
+	addDerived := func(v *types.Var, ps []*IRParam) bool {
+		if v == nil || len(ps) == 0 {
+			return false
+		}
+		set := derived[v]
+		if set == nil {
+			set = make(map[*IRParam]bool, len(ps))
+			derived[v] = set
+		}
+		changed := false
+		for _, p := range ps {
+			if !set[p] {
+				set[p] = true
+				changed = true
+			}
+		}
+		return changed
 	}
 
 	violated := make(map[*IRParam]bool)
@@ -103,95 +165,201 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 		})
 	}
 
-	// rootParam returns the annotated IRParam that expr derives from (if any).
-	var rootParam func(expr ast.Expr) *IRParam
-	rootParam = func(expr ast.Expr) *IRParam {
+	// exprParams returns all annotated IRParams reachable from expr, including
+	// through composite literals (`B{P: p}`, `&B{P: p}`, slices, arrays, maps),
+	// closure captures (`func() { _ = *p }`), subslices, type conversions, and append.
+	var collectExprParams func(expr ast.Expr, out map[*IRParam]bool)
+	collectExprParams = func(expr ast.Expr, out map[*IRParam]bool) {
 		if expr == nil {
-			return nil
+			return
 		}
 		expr = ast.Unparen(expr)
 		switch e := expr.(type) {
 		case *ast.Ident:
 			if v, ok := info.Uses[e].(*types.Var); ok && v != nil {
-				return derived[v]
+				for p := range derived[v] {
+					out[p] = true
+				}
 			}
 		case *ast.SelectorExpr:
-			return rootParam(e.X)
+			collectExprParams(e.X, out)
 		case *ast.IndexExpr:
-			return rootParam(e.X)
+			collectExprParams(e.X, out)
 		case *ast.SliceExpr:
-			return rootParam(e.X)
+			collectExprParams(e.X, out)
 		case *ast.StarExpr:
-			return rootParam(e.X)
+			collectExprParams(e.X, out)
 		case *ast.TypeAssertExpr:
-			return rootParam(e.X)
+			collectExprParams(e.X, out)
 		case *ast.UnaryExpr:
 			if e.Op == token.AND {
-				return rootParam(e.X)
+				collectExprParams(e.X, out)
+			}
+		case *ast.CompositeLit:
+			for _, elt := range e.Elts {
+				if kv, ok := elt.(*ast.KeyValueExpr); ok {
+					if isPointerBearingExpr(kv.Key, info) {
+						collectExprParams(kv.Key, out)
+					}
+					if isPointerBearingExpr(kv.Value, info) {
+						collectExprParams(kv.Value, out)
+					}
+				} else if isPointerBearingExpr(elt, info) {
+					collectExprParams(elt, out)
+				}
+			}
+		case *ast.FuncLit:
+			if e.Body != nil {
+				ast.Inspect(e.Body, func(inner ast.Node) bool {
+					if id, ok := inner.(*ast.Ident); ok {
+						if v, ok := info.Uses[id].(*types.Var); ok && v != nil {
+							for p := range derived[v] {
+								out[p] = true
+							}
+						}
+					}
+					return true
+				})
 			}
 		case *ast.CallExpr:
-			// Unwrap identity cap helpers (cap.Move(p), cap.Borrow(p), etc.),
-			// type conversions (*T)(p), or append(s, ...).
 			if len(e.Args) == 1 {
 				if tv, ok := info.Types[e.Fun]; ok && tv.IsType() {
-					return rootParam(e.Args[0])
+					collectExprParams(e.Args[0], out)
+					return
 				}
 				if sel, ok := ast.Unparen(e.Fun).(*ast.SelectorExpr); ok {
 					if obj, ok := info.Uses[sel.Sel]; ok && obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == DefaultCapPkgPath {
-						return rootParam(e.Args[0])
+						collectExprParams(e.Args[0], out)
+						return
 					}
 				}
 			}
 			if id, ok := ast.Unparen(e.Fun).(*ast.Ident); ok {
-				if b, ok := info.Uses[id].(*types.Builtin); ok && b.Name() == "append" && len(e.Args) >= 1 {
-					return rootParam(e.Args[0])
+				if b, ok := info.Uses[id].(*types.Builtin); ok && b.Name() == "append" {
+					for _, arg := range e.Args {
+						collectExprParams(arg, out)
+					}
+					return
 				}
 			}
+		}
+	}
+
+	exprParams := func(expr ast.Expr) []*IRParam {
+		found := make(map[*IRParam]bool)
+		collectExprParams(expr, found)
+		if len(found) == 0 {
+			return nil
+		}
+		res := make([]*IRParam, 0, len(found))
+		for p := range found {
+			res = append(res, p)
+		}
+		sort.Slice(res, func(i, j int) bool {
+			return paramOrder[res[i]] < paramOrder[res[j]]
+		})
+		return res
+	}
+
+	// mutatedParams returns all annotated IRParams whose reachable memory is
+	// mutated by writing to lhs (e.g. `*p = v`, `p.X = v`, `b.P.X = v`, `*b.P = v`,
+	// `s[i] = v`, `b.S[i] = v`, `m[k] = v`), while NOT treating writes to a local
+	// value struct's own field (`b.P = nil` where `b` is a local value `B`) as a
+	// mutation of `*p`.
+	var mutatedParams func(lhs ast.Expr) []*IRParam
+	mutatedParams = func(lhs ast.Expr) []*IRParam {
+		if lhs == nil {
+			return nil
+		}
+		lhs = ast.Unparen(lhs)
+		switch e := lhs.(type) {
+		case *ast.StarExpr:
+			return exprParams(e.X)
+		case *ast.IndexExpr:
+			if tv, ok := info.Types[e.X]; ok && tv.Type != nil {
+				switch types.Unalias(tv.Type).Underlying().(type) {
+				case *types.Slice, *types.Map, *types.Pointer:
+					return exprParams(e.X)
+				}
+			}
+			return mutatedParams(e.X)
+		case *ast.SelectorExpr:
+			if tv, ok := info.Types[e.X]; ok && tv.Type != nil {
+				if _, isPtr := types.Unalias(tv.Type).Underlying().(*types.Pointer); isPtr {
+					return exprParams(e.X)
+				}
+			}
+			return mutatedParams(e.X)
 		}
 		return nil
 	}
 
-	// Bounded fixpoint over local variable bindings and range loops so multi-hop
-	// transitive aliases (`a := p; b := &a.X; c := b`) are always captured.
-	for iter := 0; iter < 8; iter++ {
+	// Bounded fixpoint over local variable bindings, composite literals, local
+	// field/element stores, closures, and range loops so multi-hop transitive
+	// aliases (`b := B{P: p}; *b.P = 1`, `fn := func() { _ = *p }; go fn()`)
+	// are always captured.
+	for iter := 0; iter < 32; iter++ {
 		changed := false
 		ast.Inspect(fn.Decl.Body, func(n ast.Node) bool {
 			switch stmt := n.(type) {
 			case *ast.AssignStmt:
 				for i := 0; i < len(stmt.Lhs) && i < len(stmt.Rhs); i++ {
-					if p := rootParam(stmt.Rhs[i]); p != nil {
-						if id, ok := ast.Unparen(stmt.Lhs[i]).(*ast.Ident); ok {
-							if v, ok := info.Defs[id].(*types.Var); ok && v != nil {
-								if derived[v] == nil {
-									derived[v] = p
-									changed = true
-								}
-							} else if v, ok := info.Uses[id].(*types.Var); ok && v != nil && !isPackageGlobal(v) {
-								if derived[v] == nil {
-									derived[v] = p
-									changed = true
-								}
+					if !isPointerBearingExpr(stmt.Rhs[i], info) {
+						continue
+					}
+					ps := exprParams(stmt.Rhs[i])
+					if len(ps) == 0 {
+						continue
+					}
+					if id, ok := ast.Unparen(stmt.Lhs[i]).(*ast.Ident); ok {
+						if v, ok := info.Defs[id].(*types.Var); ok && v != nil {
+							if addDerived(v, ps) {
+								changed = true
 							}
+						} else if v, ok := info.Uses[id].(*types.Var); ok && v != nil && !isPackageGlobal(v) {
+							if addDerived(v, ps) {
+								changed = true
+							}
+						}
+					} else if base := baseLocalVar(stmt.Lhs[i], info); base != nil {
+						if addDerived(base, ps) {
+							changed = true
 						}
 					}
 				}
 			case *ast.ValueSpec:
 				for i := 0; i < len(stmt.Names) && i < len(stmt.Values); i++ {
-					if p := rootParam(stmt.Values[i]); p != nil {
-						if v, ok := info.Defs[stmt.Names[i]].(*types.Var); ok && v != nil {
-							if derived[v] == nil {
-								derived[v] = p
+					if !isPointerBearingExpr(stmt.Values[i], info) {
+						continue
+					}
+					ps := exprParams(stmt.Values[i])
+					if len(ps) == 0 {
+						continue
+					}
+					if v, ok := info.Defs[stmt.Names[i]].(*types.Var); ok && v != nil {
+						if addDerived(v, ps) {
+							changed = true
+						}
+					}
+				}
+			case *ast.RangeStmt:
+				ps := exprParams(stmt.X)
+				if len(ps) == 0 {
+					return true
+				}
+				if stmt.Key != nil {
+					if id, ok := ast.Unparen(stmt.Key).(*ast.Ident); ok {
+						if v := lookupLocalIdentVar(id, info); v != nil && isPointerBearingType(v.Type()) {
+							if addDerived(v, ps) {
 								changed = true
 							}
 						}
 					}
 				}
-			case *ast.RangeStmt:
-				if p := rootParam(stmt.X); p != nil && stmt.Value != nil {
+				if stmt.Value != nil {
 					if id, ok := ast.Unparen(stmt.Value).(*ast.Ident); ok {
-						if v, ok := info.Defs[id].(*types.Var); ok && v != nil && isPointerBearingType(v.Type()) {
-							if derived[v] == nil {
-								derived[v] = p
+						if v := lookupLocalIdentVar(id, info); v != nil && isPointerBearingType(v.Type()) {
+							if addDerived(v, ps) {
 								changed = true
 							}
 						}
@@ -205,22 +373,16 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 		}
 	}
 
-	// Helper: check if a FuncLit captures any FlagNoEscape parameter.
-	checkClosureCapture := func(lit *ast.FuncLit, reason string) {
-		if lit == nil || lit.Body == nil {
-			return
-		}
-		ast.Inspect(lit.Body, func(inner ast.Node) bool {
-			if id, ok := inner.(*ast.Ident); ok {
-				if v, ok := info.Uses[id].(*types.Var); ok {
-					if p, ok := derived[v]; ok && p.Flags.Has(FlagNoEscape) {
-						_, _, lbl := paramContractLabel(p, FlagNoEscape)
-						report(id.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter %s", lbl, reason))
-					}
+	// Collect named result variables so naked `return` statements are checked.
+	var namedResults []*types.Var
+	if fn.Decl.Type != nil && fn.Decl.Type.Results != nil {
+		for _, field := range fn.Decl.Type.Results.List {
+			for _, id := range field.Names {
+				if v, ok := info.Defs[id].(*types.Var); ok && v != nil {
+					namedResults = append(namedResults, v)
 				}
 			}
-			return true
-		})
+		}
 	}
 
 	// Check every statement/expression in the function body for contract violations.
@@ -229,35 +391,40 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 		case *ast.AssignStmt:
 			// 1. Check writes through read-only parameters (`Ref`, `Imm`, `//go:readonly`, `internal/abi.ReadOnly`).
 			for _, lhs := range node.Lhs {
-				if isIndirectWrite(lhs) {
-					if p := rootParam(lhs); p != nil && p.Flags.Has(FlagReadOnly) {
+				for _, p := range mutatedParams(lhs) {
+					if p.Flags.Has(FlagReadOnly) {
 						_, _, lbl := paramContractLabel(p, FlagReadOnly)
 						report(lhs.Pos(), p, FlagReadOnly, fmt.Sprintf("cannot mutate read-only %s parameter", lbl))
 					}
 				}
-				// 2. Check storing a non-escaping parameter into a package global
+				// 2. Check storing a non-escaping parameter (including inside a
+				// composite literal or closure variable) into a package global
 				// or through a pointer/field/index/map.
 				if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
 					if v, ok := info.Uses[id].(*types.Var); ok && isPackageGlobal(v) {
 						for _, rhs := range node.Rhs {
-							if lit, ok := ast.Unparen(rhs).(*ast.FuncLit); ok {
-								checkClosureCapture(lit, fmt.Sprintf("escapes via closure stored in global %s", v.Name()))
-							}
-							if p := rootParam(rhs); p != nil && p.Flags.Has(FlagNoEscape) && isPointerBearingExpr(rhs, info) {
-								_, _, lbl := paramContractLabel(p, FlagNoEscape)
-								report(rhs.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter escapes to package global %s", lbl, v.Name()))
+							for _, p := range exprParams(rhs) {
+								if p.Flags.Has(FlagNoEscape) && isPointerBearingExpr(rhs, info) {
+									_, _, lbl := paramContractLabel(p, FlagNoEscape)
+									if _, isLit := ast.Unparen(rhs).(*ast.FuncLit); isLit {
+										report(rhs.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter escapes via closure stored in global %s", lbl, v.Name()))
+									} else {
+										report(rhs.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter escapes to package global %s", lbl, v.Name()))
+									}
+								}
 							}
 						}
 					}
 				} else if isIndirectWrite(lhs) {
 					for _, rhs := range node.Rhs {
-						if lit, ok := ast.Unparen(rhs).(*ast.FuncLit); ok {
-							checkClosureCapture(lit, "escapes via closure stored in heap/memory")
-						}
-						if p := rootParam(rhs); p != nil && p.Flags.Has(FlagNoEscape) {
-							if isPointerBearingExpr(rhs, info) {
+						for _, p := range exprParams(rhs) {
+							if p.Flags.Has(FlagNoEscape) && isPointerBearingExpr(rhs, info) {
 								_, _, lbl := paramContractLabel(p, FlagNoEscape)
-								report(rhs.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter escapes via heap/memory store", lbl))
+								if _, isLit := ast.Unparen(rhs).(*ast.FuncLit); isLit {
+									report(rhs.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter escapes via closure stored in heap/memory", lbl))
+								} else {
+									report(rhs.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter escapes via heap/memory store", lbl))
+								}
 							}
 						}
 					}
@@ -265,48 +432,88 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 			}
 
 		case *ast.IncDecStmt:
-			if isIndirectWrite(node.X) {
-				if p := rootParam(node.X); p != nil && p.Flags.Has(FlagReadOnly) {
+			for _, p := range mutatedParams(node.X) {
+				if p.Flags.Has(FlagReadOnly) {
 					_, _, lbl := paramContractLabel(p, FlagReadOnly)
 					report(node.Pos(), p, FlagReadOnly, fmt.Sprintf("cannot mutate read-only %s parameter with %s", lbl, node.Tok))
 				}
 			}
 
 		case *ast.ReturnStmt:
-			for _, res := range node.Results {
-				if lit, ok := ast.Unparen(res).(*ast.FuncLit); ok {
-					checkClosureCapture(lit, "cannot escape via returned closure")
+			if len(node.Results) == 0 {
+				// Naked return: check named result variables.
+				for _, rv := range namedResults {
+					if !isPointerBearingType(rv.Type()) {
+						continue
+					}
+					for p := range derived[rv] {
+						if p.Flags.Has(FlagNoEscape) {
+							_, _, lbl := paramContractLabel(p, FlagNoEscape)
+							report(node.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter cannot be returned via named result %s", lbl, rv.Name()))
+						}
+					}
 				}
-				if p := rootParam(res); p != nil && p.Flags.Has(FlagNoEscape) && isPointerBearingExpr(res, info) {
-					_, _, lbl := paramContractLabel(p, FlagNoEscape)
-					report(res.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter cannot be returned", lbl))
+			}
+			for _, res := range node.Results {
+				for _, p := range exprParams(res) {
+					if p.Flags.Has(FlagNoEscape) && isPointerBearingExpr(res, info) {
+						_, _, lbl := paramContractLabel(p, FlagNoEscape)
+						if _, isLit := ast.Unparen(res).(*ast.FuncLit); isLit {
+							report(res.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter cannot escape via returned closure", lbl))
+						} else {
+							report(res.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter cannot be returned", lbl))
+						}
+					}
 				}
 			}
 
 		case *ast.SendStmt:
-			if lit, ok := ast.Unparen(node.Value).(*ast.FuncLit); ok {
-				checkClosureCapture(lit, "cannot escape via closure sent on channel")
-			}
-			if p := rootParam(node.Value); p != nil && p.Flags.Has(FlagNoEscape) && isPointerBearingExpr(node.Value, info) {
-				_, _, lbl := paramContractLabel(p, FlagNoEscape)
-				report(node.Value.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter cannot be sent on channel", lbl))
+			for _, p := range exprParams(node.Value) {
+				if p.Flags.Has(FlagNoEscape) && isPointerBearingExpr(node.Value, info) {
+					_, _, lbl := paramContractLabel(p, FlagNoEscape)
+					if _, isLit := ast.Unparen(node.Value).(*ast.FuncLit); isLit {
+						report(node.Value.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter cannot escape via closure sent on channel", lbl))
+					} else {
+						report(node.Value.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter cannot be sent on channel", lbl))
+					}
+				}
 			}
 
 		case *ast.GoStmt:
-			// Check arguments passed directly to `go f(p)` or captured by `go func() { ... p ... }()`.
+			// Check arguments passed directly (or inside composite literals/closures) to `go f(...)`.
 			for _, arg := range node.Call.Args {
-				if p := rootParam(arg); p != nil && p.Flags.Has(FlagNoEscape) && isPointerBearingExpr(arg, info) {
-					_, _, lbl := paramContractLabel(p, FlagNoEscape)
-					report(arg.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter cannot cross goroutine boundary", lbl))
+				for _, p := range exprParams(arg) {
+					if p.Flags.Has(FlagNoEscape) && isPointerBearingExpr(arg, info) {
+						_, _, lbl := paramContractLabel(p, FlagNoEscape)
+						report(arg.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter cannot cross goroutine boundary", lbl))
+					}
 				}
 			}
-			if lit, ok := ast.Unparen(node.Call.Fun).(*ast.FuncLit); ok {
-				checkClosureCapture(lit, "cannot be captured by goroutine closure")
+			// Check the goroutine function expression itself: inline closure literal,
+			// closure variable (`fn := func() { ... }; go fn()`), struct field closure,
+			// or method value (`go p.Method()`).
+			for _, p := range exprParams(node.Call.Fun) {
+				if p.Flags.Has(FlagNoEscape) {
+					_, _, lbl := paramContractLabel(p, FlagNoEscape)
+					report(node.Call.Fun.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter cannot be captured by goroutine closure", lbl))
+				}
 			}
 
 		case *ast.CallExpr:
-			// Skip type conversions (`*T(x)`, `[]byte(s)`, etc.).
+			// Type conversions (`(*T)(x)`, `[]byte(s)`, `unsafe.Pointer(p)`).
 			if tv, ok := info.Types[node.Fun]; ok && tv.IsType() {
+				if b, isBasic := types.Unalias(tv.Type).Underlying().(*types.Basic); isBasic && b.Kind() == types.UnsafePointer && len(node.Args) == 1 {
+					for _, p := range exprParams(node.Args[0]) {
+						if p.Flags.Has(FlagReadOnly) {
+							_, _, lbl := paramContractLabel(p, FlagReadOnly)
+							report(node.Pos(), p, FlagReadOnly, fmt.Sprintf("cannot convert read-only %s parameter to unsafe.Pointer", lbl))
+						}
+						if p.Flags.Has(FlagNoEscape) {
+							_, _, lbl := paramContractLabel(p, FlagNoEscape)
+							report(node.Pos(), p, FlagNoEscape, fmt.Sprintf("cannot convert non-escaping %s parameter to unsafe.Pointer", lbl))
+						}
+					}
+				}
 				break
 			}
 			// Skip identity cap helpers (`cap.Borrow(p)`, etc.).
@@ -316,8 +523,8 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 				}
 			}
 			// Handle Go builtins precisely:
-			//   - len, cap: pure reads, never mutate or escape.
-			//   - copy(dst, src): mutates dst; does not mutate or escape src.
+			//   - len, cap, min, max, complex, real, imag: pure reads, never mutate or escape.
+			//   - copy(dst, src): mutates dst; escapes src elements if element type is pointer-bearing.
 			//   - clear(x), delete(m, k): mutates x/m; does not escape.
 			//   - append(s, elems...): may mutate s's backing array; elems may escape into s.
 			if id, ok := ast.Unparen(node.Fun).(*ast.Ident); ok {
@@ -327,39 +534,57 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 						return true
 					case "copy":
 						if len(node.Args) >= 1 {
-							if p := rootParam(node.Args[0]); p != nil && p.Flags.Has(FlagReadOnly) {
-								_, _, lbl := paramContractLabel(p, FlagReadOnly)
-								report(node.Args[0].Pos(), p, FlagReadOnly, fmt.Sprintf("cannot mutate read-only %s parameter via copy", lbl))
+							for _, p := range exprParams(node.Args[0]) {
+								if p.Flags.Has(FlagReadOnly) {
+									_, _, lbl := paramContractLabel(p, FlagReadOnly)
+									report(node.Args[0].Pos(), p, FlagReadOnly, fmt.Sprintf("cannot mutate read-only %s parameter via copy", lbl))
+								}
+							}
+						}
+						if len(node.Args) >= 2 && sliceElemIsPointerBearing(node.Args[1], info) {
+							for _, p := range exprParams(node.Args[1]) {
+								if p.Flags.Has(FlagNoEscape) {
+									_, _, lbl := paramContractLabel(p, FlagNoEscape)
+									report(node.Args[1].Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter elements escape via copy", lbl))
+								}
 							}
 						}
 						return true
 					case "clear", "delete":
 						if len(node.Args) >= 1 {
-							if p := rootParam(node.Args[0]); p != nil && p.Flags.Has(FlagReadOnly) {
-								_, _, lbl := paramContractLabel(p, FlagReadOnly)
-								report(node.Args[0].Pos(), p, FlagReadOnly, fmt.Sprintf("cannot mutate read-only %s parameter via %s", lbl, b.Name()))
+							for _, p := range exprParams(node.Args[0]) {
+								if p.Flags.Has(FlagReadOnly) {
+									_, _, lbl := paramContractLabel(p, FlagReadOnly)
+									report(node.Args[0].Pos(), p, FlagReadOnly, fmt.Sprintf("cannot mutate read-only %s parameter via %s", lbl, b.Name()))
+								}
 							}
 						}
 						return true
 					case "append":
 						if len(node.Args) >= 1 {
-							if p := rootParam(node.Args[0]); p != nil && p.Flags.Has(FlagReadOnly) {
-								_, _, lbl := paramContractLabel(p, FlagReadOnly)
-								report(node.Args[0].Pos(), p, FlagReadOnly, fmt.Sprintf("cannot mutate read-only %s parameter via append", lbl))
+							for _, p := range exprParams(node.Args[0]) {
+								if p.Flags.Has(FlagReadOnly) {
+									_, _, lbl := paramContractLabel(p, FlagReadOnly)
+									report(node.Args[0].Pos(), p, FlagReadOnly, fmt.Sprintf("cannot mutate read-only %s parameter via append", lbl))
+								}
 							}
 						}
 						for _, elem := range node.Args[1:] {
-							if p := rootParam(elem); p != nil && p.Flags.Has(FlagNoEscape) && isPointerBearingExpr(elem, info) {
-								_, _, lbl := paramContractLabel(p, FlagNoEscape)
-								report(elem.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter escapes via append", lbl))
+							for _, p := range exprParams(elem) {
+								if p.Flags.Has(FlagNoEscape) && isPointerBearingExpr(elem, info) {
+									_, _, lbl := paramContractLabel(p, FlagNoEscape)
+									report(elem.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter escapes via append", lbl))
+								}
 							}
 						}
 						return true
 					case "panic":
 						for _, arg := range node.Args {
-							if p := rootParam(arg); p != nil && p.Flags.Has(FlagNoEscape) && isPointerBearingExpr(arg, info) {
-								_, _, lbl := paramContractLabel(p, FlagNoEscape)
-								report(arg.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter escapes via panic", lbl))
+							for _, p := range exprParams(arg) {
+								if p.Flags.Has(FlagNoEscape) && isPointerBearingExpr(arg, info) {
+									_, _, lbl := paramContractLabel(p, FlagNoEscape)
+									report(arg.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter escapes via panic", lbl))
+								}
 							}
 						}
 						return true
@@ -381,22 +606,24 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 			// If this is a method call `recv.Method(...)`, also check the receiver!
 			if sel, ok := ast.Unparen(node.Fun).(*ast.SelectorExpr); ok {
 				if selection, ok := info.Selections[sel]; ok && selection.Kind() == types.MethodVal {
-					if p := rootParam(sel.X); p != nil && isPointerBearingExpr(sel.X, info) {
-						recvRO, recvNE := calleeRecvGuarantees(calleeIR, exportedSum, hasExported, isOpaque)
-						if p.Flags.Has(FlagReadOnly) && !recvRO {
-							_, _, lbl := paramContractLabel(p, FlagReadOnly)
-							if isOpaque {
-								report(sel.Pos(), p, FlagReadOnly, fmt.Sprintf("cannot pass read-only %s parameter to opaque interface/dynamic call %s", lbl, calleeName))
-							} else {
-								report(sel.Pos(), p, FlagReadOnly, fmt.Sprintf("cannot pass read-only %s parameter to non-read-only callee %s", lbl, calleeName))
+					if isPointerBearingExpr(sel.X, info) {
+						recvRO, recvNE := calleeRecvGuarantees(calleeIR, exportedSum, hasExported, isOpaque, invalidated)
+						for _, p := range exprParams(sel.X) {
+							if p.Flags.Has(FlagReadOnly) && !recvRO {
+								_, _, lbl := paramContractLabel(p, FlagReadOnly)
+								if isOpaque {
+									report(sel.Pos(), p, FlagReadOnly, fmt.Sprintf("cannot pass read-only %s parameter to opaque interface/dynamic call %s", lbl, calleeName))
+								} else {
+									report(sel.Pos(), p, FlagReadOnly, fmt.Sprintf("cannot pass read-only %s parameter to non-read-only callee %s", lbl, calleeName))
+								}
 							}
-						}
-						if p.Flags.Has(FlagNoEscape) && !recvNE {
-							_, _, lbl := paramContractLabel(p, FlagNoEscape)
-							if isOpaque {
-								report(sel.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter passed to opaque interface/dynamic call %s", lbl, calleeName))
-							} else {
-								report(sel.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter passed to potentially escaping callee %s", lbl, calleeName))
+							if p.Flags.Has(FlagNoEscape) && !recvNE {
+								_, _, lbl := paramContractLabel(p, FlagNoEscape)
+								if isOpaque {
+									report(sel.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter passed to opaque interface/dynamic call %s", lbl, calleeName))
+								} else {
+									report(sel.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter passed to potentially escaping callee %s", lbl, calleeName))
+								}
 							}
 						}
 					}
@@ -404,32 +631,38 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 			}
 
 			for i, arg := range node.Args {
-				if lit, ok := ast.Unparen(arg).(*ast.FuncLit); ok {
-					// Passing a closure capturing a non-escaping param to an unverified/opaque callee escapes it.
-					_, argNE := calleeArgGuarantees(calleeIR, exportedSum, hasExported, imports, calleeObj, isOpaque, i)
-					if !argNE {
-						checkClosureCapture(lit, fmt.Sprintf("escapes via closure passed to %s", calleeName))
-					}
-				}
-				p := rootParam(arg)
-				if p == nil || !isPointerBearingExpr(arg, info) {
+				if !isPointerBearingExpr(arg, info) {
 					continue
 				}
-				argRO, argNE := calleeArgGuarantees(calleeIR, exportedSum, hasExported, imports, calleeObj, isOpaque, i)
-				if p.Flags.Has(FlagReadOnly) && !argRO {
-					_, _, lbl := paramContractLabel(p, FlagReadOnly)
-					if isOpaque {
-						report(arg.Pos(), p, FlagReadOnly, fmt.Sprintf("cannot pass read-only %s parameter to opaque interface/dynamic call %s", lbl, calleeName))
-					} else {
-						report(arg.Pos(), p, FlagReadOnly, fmt.Sprintf("cannot pass read-only %s parameter to non-read-only callee %s", lbl, calleeName))
-					}
+				ps := exprParams(arg)
+				if len(ps) == 0 {
+					continue
 				}
-				if p.Flags.Has(FlagNoEscape) && !argNE {
-					_, _, lbl := paramContractLabel(p, FlagNoEscape)
-					if isOpaque {
-						report(arg.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter passed to opaque interface/dynamic call %s", lbl, calleeName))
-					} else {
-						report(arg.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter passed to potentially escaping callee %s", lbl, calleeName))
+				argRO, argNE := calleeArgGuarantees(calleeIR, exportedSum, hasExported, imports, calleeObj, isOpaque, i, invalidated)
+				_, isFuncLit := ast.Unparen(arg).(*ast.FuncLit)
+				for _, p := range ps {
+					if isFuncLit {
+						if p.Flags.Has(FlagNoEscape) && !argNE {
+							_, _, lbl := paramContractLabel(p, FlagNoEscape)
+							report(arg.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter escapes via closure passed to %s", lbl, calleeName))
+						}
+						continue
+					}
+					if p.Flags.Has(FlagReadOnly) && !argRO {
+						_, _, lbl := paramContractLabel(p, FlagReadOnly)
+						if isOpaque {
+							report(arg.Pos(), p, FlagReadOnly, fmt.Sprintf("cannot pass read-only %s parameter to opaque interface/dynamic call %s", lbl, calleeName))
+						} else {
+							report(arg.Pos(), p, FlagReadOnly, fmt.Sprintf("cannot pass read-only %s parameter to non-read-only callee %s", lbl, calleeName))
+						}
+					}
+					if p.Flags.Has(FlagNoEscape) && !argNE {
+						_, _, lbl := paramContractLabel(p, FlagNoEscape)
+						if isOpaque {
+							report(arg.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter passed to opaque interface/dynamic call %s", lbl, calleeName))
+						} else {
+							report(arg.Pos(), p, FlagNoEscape, fmt.Sprintf("non-escaping %s parameter passed to potentially escaping callee %s", lbl, calleeName))
+						}
 					}
 				}
 			}
@@ -447,6 +680,47 @@ func verifyFunc(fset *token.FileSet, irPkg *IRPackage, fn *IRFunc, info *types.I
 	return errs
 }
 
+func baseLocalVar(expr ast.Expr, info *types.Info) *types.Var {
+	for expr != nil {
+		expr = ast.Unparen(expr)
+		switch e := expr.(type) {
+		case *ast.Ident:
+			return lookupLocalIdentVar(e, info)
+		case *ast.SelectorExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.StarExpr:
+			expr = e.X
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func lookupLocalIdentVar(id *ast.Ident, info *types.Info) *types.Var {
+	if id == nil {
+		return nil
+	}
+	if v, ok := info.Defs[id].(*types.Var); ok && v != nil && !isPackageGlobal(v) {
+		return v
+	}
+	if v, ok := info.Uses[id].(*types.Var); ok && v != nil && !isPackageGlobal(v) {
+		return v
+	}
+	return nil
+}
+
+func sliceElemIsPointerBearing(expr ast.Expr, info *types.Info) bool {
+	if tv, ok := info.Types[expr]; ok && tv.Type != nil {
+		if sl, ok := types.Unalias(tv.Type).Underlying().(*types.Slice); ok {
+			return isPointerBearingType(sl.Elem())
+		}
+	}
+	return false
+}
+
 func isOpaqueCall(fun ast.Expr, calleeObj *types.Func, info *types.Info) bool {
 	if calleeObj == nil {
 		// Dynamic function value call (e.g., fn(p)).
@@ -461,14 +735,27 @@ func isOpaqueCall(fun ast.Expr, calleeObj *types.Func, info *types.Info) bool {
 	return false
 }
 
-func calleeArgGuarantees(calleeIR *IRFunc, exp ExportedFuncSummary, hasExp bool, imports *ExportIndex, calleeObj *types.Func, isOpaque bool, idx int) (readOnly, noEscape bool) {
+func calleeArgGuarantees(
+	calleeIR *IRFunc,
+	exp ExportedFuncSummary,
+	hasExp bool,
+	imports *ExportIndex,
+	calleeObj *types.Func,
+	isOpaque bool,
+	idx int,
+	invalidated map[*IRParam]bool,
+) (readOnly, noEscape bool) {
 	if isOpaque {
 		// Guardrail: exclude opaque interface dispatch and dynamic calls (fail-closed).
 		return false, false
 	}
 	if calleeIR != nil {
 		if idx < len(calleeIR.Params) {
-			f := calleeIR.Params[idx].Flags
+			param := calleeIR.Params[idx]
+			if invalidated[param] {
+				return false, false
+			}
+			f := param.Flags
 			if calleeIR.ExternStub {
 				return false, f.Has(FlagNoEscape)
 			}
@@ -491,11 +778,20 @@ func calleeArgGuarantees(calleeIR *IRFunc, exp ExportedFuncSummary, hasExp bool,
 	return false, false
 }
 
-func calleeRecvGuarantees(calleeIR *IRFunc, exp ExportedFuncSummary, hasExp bool, isOpaque bool) (readOnly, noEscape bool) {
+func calleeRecvGuarantees(
+	calleeIR *IRFunc,
+	exp ExportedFuncSummary,
+	hasExp bool,
+	isOpaque bool,
+	invalidated map[*IRParam]bool,
+) (readOnly, noEscape bool) {
 	if isOpaque {
 		return false, false
 	}
 	if calleeIR != nil && calleeIR.Recv != nil {
+		if invalidated[calleeIR.Recv] {
+			return false, false
+		}
 		f := calleeIR.Recv.Flags
 		if calleeIR.ExternStub {
 			return false, f.Has(FlagNoEscape)

@@ -94,27 +94,30 @@ Every annotated parameter starts with `Verified = false` and `Escapes = true`. O
 1. Emits a compile-time error diagnostic naming the source position, function, parameter, directive, and violation reason.
 2. Keeps `Verified = false` and `Escapes = true` so no downstream optimization pass can act on an unverified bit.
 
-### 4.2 Local Alias Tracking
+### 4.2 Local Alias and Taint Tracking
 
-The verifier computes a bounded intra-procedural fixpoint over local bindings (`:=`, `=`, `var`, `for _, v := range s`, type conversions, address-of-field `&p.X`, subslices `s[lo:hi]`, and `append` results) so transitive alias chains (`a := p; b := &a.X; c := b; *c = 1`) are always attributed back to the annotated parameter.
+The verifier computes a bounded intra-procedural fixpoint (multi-parameter taint map) over local bindings (`:=`, `=`, `var`, `for k, v := range s`, type conversions, address-of-field `&p.X`, subslices `s[lo:hi]`, `append` results, composite literals such as `B{P: p}` / `[]*T{p}` / `map[K]*T{k: p}`, local field/element stores `b.P = p`, and closure literals assigned to local variables `fn := func() { _ = *p }`). Only pointer-bearing expressions propagate taint, so scalar reads (`x := p.Key`) do not falsely taint unrelated variables, while transitive alias chains (`b := B{P: p}; *b.P = 1`, `fn := func() { _ = *p }; go fn()`) are always attributed back to the annotated parameter(s).
+
+Package verification also iterates to a fixed point over intra-package callees: if a callee parameter fails verification, any intra-package caller relying on that parameter is invalidated and re-verified fail-closed.
 
 ### 4.3 `//go:readonly` Verification Rules
 
 A parameter with `FlagReadOnly` fails compilation if the function body performs any of:
-- Direct or indirect writes through the parameter or any derived alias: `*p = ...`, `p.F = ...`, `s[i] = ...`, `m[k] = ...`, or `IncDecStmt` (`*p++`, `p.F++`, `s[i]++`).
+- Direct or indirect writes through the parameter or any derived alias (including fields/elements of composite literals containing `p`, such as `b := B{P: p}; *b.P = 1` or `b.P.X = 1`): `*p = ...`, `p.F = ...`, `s[i] = ...`, `m[k] = ...`, or `IncDecStmt` (`*p++`, `p.F++`, `s[i]++`).
 - Mutating Go builtins targeting the parameter or a derived alias: `copy(dst, ...)` (when `dst` derives from `p`; `src` is permitted), `clear(x)`, `delete(m, k)`, or `append(s, ...)` (which may mutate `s`'s backing array). Pure read builtins (`len`, `cap`, `min`, `max`, `real`, `imag`, `complex`) are permitted.
+- Converting the parameter or a derived alias to `unsafe.Pointer`.
 - Passing the parameter or a derived pointer-bearing alias to any callee (intra-package or cross-package) whose corresponding parameter (or receiver) does not carry a verified `FlagReadOnly` bit.
 - Passing the parameter to any **opaque call** (interface method dispatch or dynamic function value call).
 
 ### 4.4 `//go:noescape` Verification Rules (Pure-Go Bodies)
 
 A parameter with `FlagNoEscape` fails compilation if the function body performs any of:
-- Assigning the parameter or a derived pointer-bearing alias to a package global variable.
+- Assigning the parameter or a derived pointer-bearing alias (including composite literals like `B{P: p}` and closure variables capturing `p`) to a package global variable.
 - Storing a derived pointer-bearing value through a pointer, struct field, slice element, or map value (`*out = p`, `dst.Ptr = p`).
-- Returning a derived pointer-bearing value (`return p`, `return s[1:]`).
-- Sending a derived pointer-bearing value on a channel (`ch <- p`).
-- Passing a derived pointer-bearing value to `go f(p)` or capturing it in a `go func() { ... }()` closure, returned closure, channel-sent closure, or closure passed to an escaping callee.
-- Passing a derived pointer-bearing value as an appended element (`append(dst, p)`) or to `panic(p)`.
+- Returning a derived pointer-bearing value (`return p`, `return s[1:]`, `return &B{P: p}`, `return B{P: p}`, `return fn`, or naked `return` with a tainted named result).
+- Sending a derived pointer-bearing value on a channel (`ch <- p`, `ch <- &B{P: p}`, `ch <- fn`).
+- Passing a derived pointer-bearing value to `go f(p)` or capturing it in a `go func() { ... }()` closure, closure variable (`fn := func() { _ = *p }; go fn()`), struct-field closure (`go r.Fn()`), method value (`go p.Method()`), returned closure, channel-sent closure, or closure passed to an escaping callee.
+- Passing a derived pointer-bearing value as an appended element (`append(dst, p)`), as `src` to `copy(dst, src)` when `src` has pointer-bearing elements, to `panic(p)`, or converting it to `unsafe.Pointer`.
 - Passing a derived pointer-bearing value to any callee whose corresponding parameter (or receiver) does not carry a verified `FlagNoEscape` bit (or legacy assembly stub `//go:noescape`), or to any **opaque call** (interface method or dynamic function value).
 
 ---
@@ -147,14 +150,16 @@ In upstream `cmd/compile`'s unified IR (`pkgbits`), the same 2-bit per-parameter
 
 ---
 
-## 6. Backend Consumption
+## 6. Backend Consumption and Soundness Preconditions
 
-Only parameters with `Verified == true` (plus legacy assembly `//go:noescape` stubs for `escape` only) are consumed by backend passes:
+Only parameters with `Verified == true` (plus legacy assembly `//go:noescape` stubs for `escape` only) are consumed by backend passes, and every optimization enforces strict soundness preconditions:
 
 1. **`cmd/compile/internal/escape`**: Marks verified `FlagNoEscape` parameters non-escaping and propagates cross-package `FlagNoEscape` export bits to call sites, keeping caller-allocated buffers and structs on the stack even when the callee is not inlined.
-2. **`cmd/compile/internal/ssa/cse` (and LICM)**: Treats verified `FlagReadOnly` parameters as immutable through the parameter's pointer chain within the callee, enabling redundant load elimination across intervening calls/writes to unrelated memory and hoisting loop-invariant loads out of loops.
-3. **`cmd/compile/internal/ssa/prove`**: Uses verified `FlagReadOnly` stability to preserve slice length/capacity and non-nil pointer facts across intervening calls and unrelated writes, eliminating redundant bounds checks and nil checks.
-4. **`cmd/compile/internal/walk` (`-race` instrumentation)**: Uses verified `FlagReadOnly` (and `FlagNoEscape`) to elide conservative write instrumentation on read-only paths and coalesce redundant repeated `runtime.raceread` checks on the same read-only field/element.
+2. **`cmd/compile/internal/ssa/cse` (and LICM)**:
+   - Plain `//go:readonly` proves only that *the callee* does not write through `p`; another parameter, global, or callee may still alias `*p`. Redundant load elimination for plain `//go:readonly` therefore requires **strict dominance**, **non-reassigned / non-address-taken parameter**, **constant or unmodified local index** (never complex `"?"` or loop-variant `s[i]`), **no `goto`/labels**, and **no intervening memory write or non-pure call** (same effect epoch). Crossing intervening calls requires an immutability/exclusivity guarantee (`cap.Imm` / `cap.Ref`).
+   - Loop hoisting additionally requires a **loop-invariant index** (defined outside the loop), **no aliasing write/call inside the loop**, and a **dominating pre-loop nil check or bounds check** so hoisting cannot introduce a spurious panic on a 0-iteration loop.
+3. **`cmd/compile/internal/ssa/prove`**: Eliminates redundant nil checks and slice bounds checks only when **strictly dominated**, the parameter is **never reassigned or address-taken**, the index is **constant or an unmodified local variable**, and the function has no `goto`/labels. Because pointer values and slice headers `(ptr, len, cap)` are passed by value in Go, dominated nil and bounds facts remain sound across intervening calls/writes.
+4. **`cmd/compile/internal/walk` (`-race` instrumentation)**: Elides redundant repeated `runtime.raceread` checks only under the same dominance, invariance, and effect-epoch preconditions as CSE.
 
 ---
 
@@ -173,34 +178,26 @@ Measured with `internal/compilebridge` on `go1.27.0` (`linux/amd64`, `Intel(R) X
 
 ### 8.1 Verification Coverage & Compact Export Size (`TestOracleStdlibEightPackagesVerification`)
 
-| Package | Pure-Go Funcs | Ptr-Bearing Params | Verified `noescape` | Verified `readonly` | Verified Both | Export Size | CSE Loads Elim | Loads Hoisted | `prove` Checks Elim | `-race` Checks Elided |
+| Package | Pure-Go Funcs | Ptr-Bearing Params | Verified `noescape` | Verified `readonly` | Verified Both | Export Size | Sound CSE Loads Elim | Sound Loads Hoisted | Sound `prove` Checks Elim | Sound `-race` Reads Elided |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `bytes` | 117 | 165 | 48 (29.1%) | 51 (30.9%) | 37 | 1,110 B | 6 | 4 | 11 | 57 |
-| `strings` | 118 | 72 | 35 (48.6%) | 30 (41.7%) | 23 | 1,116 B | 14 | 14 | 24 | 44 |
-| `strconv` | 52 | 18 | 2 (11.1%) | 4 (22.2%) | 2 | 82 B | 0 | 1 | 0 | 4 |
-| `sort` | 71 | 78 | 41 (52.6%) | 31 (39.7%) | 31 | 890 B | 2 | 0 | 2 | 33 |
-| `bufio` | 51 | 63 | 18 (28.6%) | 22 (34.9%) | 11 | 554 B | 1 | 0 | 4 | 23 |
-| `io` | 52 | 77 | 13 (16.9%) | 18 (23.4%) | 9 | 506 B | 0 | 0 | 3 | 18 |
-| `encoding/json` | 56 | 48 | 6 (12.5%) | 8 (16.7%) | 4 | 416 B | 2 | 1 | 2 | 10 |
-| `net/http` | 674 | 855 | 230 (26.9%) | 259 (30.3%) | 202 | 8,899 B | 53 | 7 | 111 | 312 |
-| **Total (8 pkgs)** | **1,191** | **1,376** | **393 (28.6%)** | **423 (30.7%)** | **319** | **13,573 B** | **78** | **27** | **157** | **501** |
+| `bytes` | 117 | 165 | 45 (27.3%) | 49 (29.7%) | 34 | 1,089 B | 5 | 0 | 10 | 5 |
+| `strings` | 118 | 72 | 35 (48.6%) | 28 (38.9%) | 23 | 1,050 B | 9 | 3 | 21 | 9 |
+| `strconv` | 52 | 18 | 2 (11.1%) | 4 (22.2%) | 2 | 82 B | 0 | 0 | 0 | 0 |
+| `sort` | 71 | 78 | 38 (48.7%) | 29 (37.2%) | 28 | 856 B | 1 | 0 | 2 | 1 |
+| `bufio` | 51 | 63 | 13 (20.6%) | 16 (25.4%) | 6 | 554 B | 1 | 0 | 4 | 1 |
+| `io` | 52 | 77 | 6 (7.8%) | 12 (15.6%) | 2 | 344 B | 0 | 0 | 3 | 0 |
+| `encoding/json` | 56 | 48 | 6 (12.5%) | 6 (12.5%) | 4 | 354 B | 0 | 0 | 0 | 0 |
+| `net/http` | 674 | 855 | 191 (22.3%) | 219 (25.6%) | 166 | 7,969 B | 33 | 0 | 81 | 33 |
+| **Total (8 pkgs)** | **1,191** | **1,376** | **336 (24.4%)** | **363 (26.4%)** | **265** | **12,298 B** | **49** | **3** | **121** | **49** |
 
-- **Zero false negatives**: `TestOracleStdlibZeroFalseNegatives` injects 10 adversarial mutations and heap leaks spanning all 8 oracle packages; 10/10 are rejected at compile time with 0 false negatives.
-- **Compile-time overhead**: `BenchmarkOracleVerifyCompileOverhead` verifies and encodes all 8 packages (1,191 functions / 1,376 pointer-bearing parameters) in **71.4 ms total** (~60 µs/function).
-- **Compact export data**: **13.5 KiB total** across all 8 standard library packages combined.
+- **Zero false negatives**: `TestOracleStdlibZeroFalseNegatives` (14 adversarial cases across all 8 oracle domains) and `TestReviewerProbesRejectedFailClosed` (16 contract-breaking probes including composite literals assigned to globals, returning `&B{P: p}`, writing through `b.P` after `b := B{P: p}`, goroutines from closure variables, `copy` of pointer slices, and intra-package callee invalidation) are all rejected at compile time with 0 false negatives.
+- **Pass soundness**: `TestSoundnessOfLoadProveAndRacePasses` (9 cases) verifies that aliasing writes/calls, loop-variant indices (`s[i]`), modified indices, complex index expressions, reassigned parameters, non-dominating branches, unguarded 0-iteration loops, and `goto` never trigger unsound eliminations or hoists.
+- **Compile-time overhead**: `BenchmarkOracleVerifyCompileOverhead` verifies, runs all sound IR passes, and encodes export data for all 8 packages (1,191 functions / 1,376 pointer-bearing parameters) in **85.1 ms total** (~71 µs/function).
+- **Compact export data**: **12.0 KiB total** (`12,298 B`) across all 8 standard library packages combined.
 
-### 8.2 Runtime Allocation, Load-Hoisting, and `-race` Benchmarks (`bench_oracle_test.go`)
+### 8.2 Runtime Speedup Scope
 
-| Benchmark | Non-Race (`ns/op`) | Non-Race (`B/op`, `allocs/op`) | `-race` (`ns/op`) | Impact |
-|---|---:|---:|---:|---|
-| `NoEscapeHeapAllocs / Before_ConservativeEscape` | 244.4 ns | 96 B, 1 alloc | 195.6 ns | Baseline escaping call |
-| `NoEscapeHeapAllocs / After_VerifiedNoEscape` | **7.53 ns** | **0 B, 0 allocs** | **41.01 ns** | **32.4× faster (4.8× under `-race`), 0 allocs** |
-| `ReadOnlyCSEProve / Before_ReloadEachIter` | 312.3 ns | 0 B, 0 allocs | 3,337 ns | Baseline reload per iteration |
-| `ReadOnlyCSEProve / After_VerifiedReadOnlyHoisted` | **232.2 ns** | **0 B, 0 allocs** | **1,703 ns** | **25.6% faster (1.96× faster under `-race`)** |
-| `sort/IntsAreSorted` (read-only hot path) | 6.12 ns | 0 B, 0 allocs | 234.0 ns | **38.3× `-race` overhead** target for elision |
-| `bufio/Reader_Buffered` (read-only hot path) | 0.43 ns | 0 B, 0 allocs | 21.51 ns | **49.8× `-race` overhead** target for elision |
-| `encoding/json/Valid` (read-only hot path) | 244.6 ns | 0 B, 0 allocs | 4,848 ns | **19.8× `-race` overhead** target for elision |
-| `io/Discard_ReadOnlyWrite` (read-only hot path) | 2.41 ns | 0 B, 0 allocs | 17.01 ns | **7.1× `-race` overhead** target for elision |
+`internal/compilebridge` is a `go/types` + IR verification, export-data, and optimization-opportunity prototype rather than a patched `cmd/compile` machine-code generator. End-to-end runtime speedup figures require wiring these verified bits into upstream `cmd/compile/internal/{escape,ssa,walk}` and benchmarking actual compiler output; no hand-written runtime speedup claims are included here. `BenchmarkOracleEightStdlibHotPaths` in `internal/compilebridge/bench_oracle_test.go` provides unpatched toolchain baselines for future upstream `cmd/compile` comparison.
 
 ---
 

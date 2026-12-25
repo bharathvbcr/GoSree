@@ -331,6 +331,48 @@ func InspectReqLeak(r *Request) {
 	ch <- r
 }`,
 		},
+		{
+			oraclePkg: "bytes",
+			kind:      "noescape_struct_lit_global",
+			src: `package bytes_adv
+type Box struct{ P *int }
+var globalBox Box
+//go:noescape
+func StoreInGlobalStructLit(p *int) {
+	globalBox = Box{P: p}
+}`,
+		},
+		{
+			oraclePkg: "strings",
+			kind:      "noescape_return_addr_struct_lit",
+			src: `package strings_adv
+type Box struct{ P *int }
+//go:noescape
+func ReturnAddrStructLit(p *int) *Box {
+	return &Box{P: p}
+}`,
+		},
+		{
+			oraclePkg: "bufio",
+			kind:      "readonly_write_through_struct_lit_field",
+			src: `package bufio_adv
+type Box struct{ P *int }
+//go:readonly
+func MutateViaStructLitField(p *int) {
+	b := Box{P: p}
+	*b.P = 42
+}`,
+		},
+		{
+			oraclePkg: "io",
+			kind:      "noescape_goroutine_closure_var",
+			src: `package io_adv
+//go:noescape
+func SpawnClosureVar(p *int) {
+	fn := func() { _ = *p }
+	go fn()
+}`,
+		},
 	}
 
 	falseNegatives := 0

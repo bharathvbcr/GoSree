@@ -17,18 +17,21 @@ type IRPackage struct {
 // IRFunc represents a lowered function declaration with parameter capability
 // and directive metadata preserved from go/types and AST doc comments.
 type IRFunc struct {
-	Name       string
-	Obj        *types.Func
-	Decl       *ast.FuncDecl
-	Recv       *IRParam
-	Params     []*IRParam
-	ParamByV   map[*types.Var]*IRParam
-	Directives FuncDirectives
-	ExternStub bool // true for bodyless //go:noescape assembly stubs
-	Loads      []IRLoad
-	Checks     []IRCheck
-	RaceOps    []IRRaceOp
-	CallSites  []IRCallSite
+	Name             string
+	Obj              *types.Func
+	Decl             *ast.FuncDecl
+	Recv             *IRParam
+	Params           []*IRParam
+	ParamByV         map[*types.Var]*IRParam
+	Directives       FuncDirectives
+	ExternStub       bool // true for bodyless //go:noescape assembly stubs
+	HasGoto          bool // true if body contains labels or goto (disables lexical dominance)
+	ReassignedParams map[*IRParam]bool
+	ScopeParents     []int // lexical dominance tree: ScopeParents[0] == -1, isolated closures have -1
+	Loads            []IRLoad
+	Checks           []IRCheck
+	RaceOps          []IRRaceOp
+	CallSites        []IRCallSite
 }
 
 // IRParam mirrors cmd/compile/internal/ir.Name for a function parameter with
@@ -49,15 +52,21 @@ type IRParam struct {
 }
 
 // IRLoad records a memory load rooted at a parameter (e.g. `*p`, `p.X`, `s[i]`),
-// used by RunSSAPass for read-only redundant load elimination and loop hoisting.
+// used by RunSSAPass for sound redundant load elimination and loop hoisting.
 type IRLoad struct {
-	Pos        token.Pos
-	Param      *IRParam
-	FieldPath  string // "" for *p, "X" for p.X, "A.B" for p.A.B, "[i]" for s[i]
-	LoopDepth  int
-	AfterWrite bool // true if an intervening call or write occurred since a prior load
-	Eliminated bool
-	Hoisted    bool
+	Pos            token.Pos
+	Param          *IRParam
+	FieldPath      string // "" for *p, "X" for p.X, "A.B" for p.A.B, "[i]" for s[i]
+	ScopeID        int
+	EffectEpoch    int
+	LoopDepth      int
+	LoopHasEffect  bool // true if enclosing loop contains any memory write or non-pure call
+	IndexInvariant bool // true if non-index, constant index, or unmodified local var index
+	LoopInvariant  bool // true if IndexInvariant and index var (if any) is defined outside the loop
+	IsSliceIndex   bool
+	AfterWrite     bool
+	Eliminated     bool
+	Hoisted        bool
 }
 
 // CheckKind distinguishes nil-pointer checks from slice bounds checks in ssa/prove.
@@ -69,25 +78,31 @@ const (
 )
 
 // IRCheck records a runtime nil or bounds check rooted at a parameter, used by
-// RunProvePass to model ssa/prove check elimination on verified read-only params.
+// RunProvePass to model sound ssa/prove check elimination on verified read-only params.
 type IRCheck struct {
-	Pos        token.Pos
-	Kind       CheckKind
-	Param      *IRParam
-	Key        string // e.g. "" for nil check on p, index ident for s[i]
-	AfterWrite bool
-	Eliminated bool
+	Pos            token.Pos
+	Kind           CheckKind
+	Param          *IRParam
+	Key            string // e.g. "" for nil check on p, index key for s[k]
+	ScopeID        int
+	LoopDepth      int
+	IndexInvariant bool // true for CheckNil, constant index, or unmodified local var index
+	AfterWrite     bool
+	Eliminated     bool
 }
 
 // IRRaceOp records a memory read or write rooted at a parameter that would be
 // instrumented with runtime.raceread / runtime.racewrite under -race.
 type IRRaceOp struct {
-	Pos        token.Pos
-	Param      *IRParam
-	Key        string
-	IsWrite    bool
-	AfterWrite bool
-	Elided     bool
+	Pos            token.Pos
+	Param          *IRParam
+	Key            string
+	ScopeID        int
+	EffectEpoch    int
+	IndexInvariant bool
+	IsWrite        bool
+	AfterWrite     bool
+	Elided         bool
 }
 
 // IRCallSite records a call passing a local stack address (`&local`) to a
@@ -149,11 +164,13 @@ func LowerToIR(
 			fnObj, _ := info.Defs[fnDecl.Name].(*types.Func)
 			dirs := ParseFuncDirectives(fset, fnDecl)
 			irFn := &IRFunc{
-				Name:       fnDecl.Name.Name,
-				Obj:        fnObj,
-				Decl:       fnDecl,
-				ParamByV:   make(map[*types.Var]*IRParam),
-				Directives: dirs,
+				Name:             fnDecl.Name.Name,
+				Obj:              fnObj,
+				Decl:             fnDecl,
+				ParamByV:         make(map[*types.Var]*IRParam),
+				Directives:       dirs,
+				ReassignedParams: make(map[*IRParam]bool),
+				ScopeParents:     []int{-1}, // scope 0 = function top-level
 			}
 
 			// Lower method receiver if present.
@@ -321,59 +338,243 @@ func applyFuncDirectives(fset *token.FileSet, irFn *IRFunc) {
 }
 
 func lowerBodyOps(irFn *IRFunc, body *ast.BlockStmt, info *types.Info) {
-	seenInterveningEffect := false
-	var walk func(n ast.Node, loopDepth int)
-	walk = func(n ast.Node, loopDepth int) {
+	modifiedVars := make(map[*types.Var]bool)
+	varLoopDepth := make(map[*types.Var]int)
+
+	// Pre-pass: detect goto/labels, parameter reassignment/address-taking,
+	// and any modified or address-taken local variables.
+	markVarModified := func(v *types.Var) {
+		if v == nil {
+			return
+		}
+		modifiedVars[v] = true
+		if p, ok := irFn.ParamByV[v]; ok {
+			irFn.ReassignedParams[p] = true
+		}
+	}
+
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.LabeledStmt:
+			irFn.HasGoto = true
+		case *ast.BranchStmt:
+			if node.Tok == token.GOTO {
+				irFn.HasGoto = true
+			}
+		case *ast.UnaryExpr:
+			if node.Op == token.AND {
+				if id, ok := ast.Unparen(node.X).(*ast.Ident); ok {
+					if v, ok := info.Uses[id].(*types.Var); ok {
+						markVarModified(v)
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			for _, lhs := range node.Lhs {
+				if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
+					if node.Tok != token.DEFINE {
+						if v, ok := info.Uses[id].(*types.Var); ok {
+							markVarModified(v)
+						}
+					} else if v, ok := info.Uses[id].(*types.Var); ok {
+						// Reassigned existing variable in multi-var `:=`.
+						markVarModified(v)
+					}
+				}
+			}
+		case *ast.IncDecStmt:
+			if id, ok := ast.Unparen(node.X).(*ast.Ident); ok {
+				if v, ok := info.Uses[id].(*types.Var); ok {
+					markVarModified(v)
+				}
+			}
+		case *ast.RangeStmt:
+			if id, ok := ast.Unparen(node.Key).(*ast.Ident); ok {
+				if v := lookupIdentVar(id, info); v != nil {
+					markVarModified(v)
+				}
+			}
+			if id, ok := ast.Unparen(node.Value).(*ast.Ident); ok {
+				if v := lookupIdentVar(id, info); v != nil {
+					markVarModified(v)
+				}
+			}
+		}
+		return true
+	})
+
+	// Record defining loop depth for local variables so loop-scoped locals
+	// are never mistaken for loop-invariant indices.
+	var recordDefDepth func(n ast.Node, depth int)
+	recordDefDepth = func(n ast.Node, depth int) {
 		if n == nil {
 			return
 		}
 		switch node := n.(type) {
 		case *ast.ForStmt:
-			walk(node.Init, loopDepth)
-			walk(node.Cond, loopDepth+1)
-			walk(node.Body, loopDepth+1)
-			walk(node.Post, loopDepth+1)
+			recordDefDepth(node.Init, depth+1)
+			recordDefDepth(node.Cond, depth+1)
+			recordDefDepth(node.Body, depth+1)
+			recordDefDepth(node.Post, depth+1)
 			return
 		case *ast.RangeStmt:
-			walk(node.X, loopDepth)
-			walk(node.Body, loopDepth+1)
+			recordDefDepth(node.Key, depth+1)
+			recordDefDepth(node.Value, depth+1)
+			recordDefDepth(node.Body, depth+1)
+			return
+		case *ast.AssignStmt:
+			if node.Tok == token.DEFINE {
+				for _, lhs := range node.Lhs {
+					if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
+						if v, ok := info.Defs[id].(*types.Var); ok && v != nil {
+							varLoopDepth[v] = depth
+						}
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for _, id := range node.Names {
+				if v, ok := info.Defs[id].(*types.Var); ok && v != nil {
+					varLoopDepth[v] = depth
+				}
+			}
+		}
+		ast.Inspect(n, func(child ast.Node) bool {
+			if child == nil || child == n {
+				return true
+			}
+			recordDefDepth(child, depth)
+			return false
+		})
+	}
+	recordDefDepth(body, 0)
+
+	newScope := func(parent int) int {
+		id := len(irFn.ScopeParents)
+		irFn.ScopeParents = append(irFn.ScopeParents, parent)
+		return id
+	}
+
+	effectEpoch := 0
+	var walk func(n ast.Node, scopeID int, loopDepth int, loopHasEffect bool)
+	walk = func(n ast.Node, scopeID int, loopDepth int, loopHasEffect bool) {
+		if n == nil {
+			return
+		}
+		switch node := n.(type) {
+		case *ast.IfStmt:
+			walk(node.Init, scopeID, loopDepth, loopHasEffect)
+			walk(node.Cond, scopeID, loopDepth, loopHasEffect)
+			thenScope := newScope(scopeID)
+			walk(node.Body, thenScope, loopDepth, loopHasEffect)
+			if node.Else != nil {
+				elseScope := newScope(scopeID)
+				walk(node.Else, elseScope, loopDepth, loopHasEffect)
+			}
+			return
+		case *ast.SwitchStmt:
+			walk(node.Init, scopeID, loopDepth, loopHasEffect)
+			walk(node.Tag, scopeID, loopDepth, loopHasEffect)
+			if node.Body != nil {
+				for _, stmt := range node.Body.List {
+					caseScope := newScope(scopeID)
+					walk(stmt, caseScope, loopDepth, loopHasEffect)
+				}
+			}
+			return
+		case *ast.TypeSwitchStmt:
+			walk(node.Init, scopeID, loopDepth, loopHasEffect)
+			walk(node.Assign, scopeID, loopDepth, loopHasEffect)
+			if node.Body != nil {
+				for _, stmt := range node.Body.List {
+					caseScope := newScope(scopeID)
+					walk(stmt, caseScope, loopDepth, loopHasEffect)
+				}
+			}
+			return
+		case *ast.SelectStmt:
+			if node.Body != nil {
+				for _, stmt := range node.Body.List {
+					commScope := newScope(scopeID)
+					walk(stmt, commScope, loopDepth, loopHasEffect)
+				}
+			}
+			return
+		case *ast.FuncLit:
+			// Closures execute in an isolated lexical scope; they neither inherit
+			// nor leak dominance facts to/from the enclosing function body.
+			closureScope := newScope(-1)
+			walk(node.Body, closureScope, 0, true)
+			return
+		case *ast.ForStmt:
+			walk(node.Init, scopeID, loopDepth, loopHasEffect)
+			hasEff := loopHasEffect || subtreeHasEffect(node.Cond, info) || subtreeHasEffect(node.Body, info) || subtreeHasEffect(node.Post, info)
+			if hasEff {
+				effectEpoch++
+			}
+			loopScope := newScope(scopeID)
+			walk(node.Cond, loopScope, loopDepth+1, hasEff)
+			walk(node.Body, loopScope, loopDepth+1, hasEff)
+			walk(node.Post, loopScope, loopDepth+1, hasEff)
+			if hasEff {
+				effectEpoch++
+			}
+			return
+		case *ast.RangeStmt:
+			walk(node.X, scopeID, loopDepth, loopHasEffect)
+			hasEff := loopHasEffect || subtreeHasEffect(node.Body, info)
+			if hasEff {
+				effectEpoch++
+			}
+			loopScope := newScope(scopeID)
+			walk(node.Body, loopScope, loopDepth+1, hasEff)
+			if hasEff {
+				effectEpoch++
+			}
 			return
 		case *ast.AssignStmt:
 			// Inspect RHS first (reads), then mark an intervening write effect.
 			for _, rhs := range node.Rhs {
-				walk(rhs, loopDepth)
+				walk(rhs, scopeID, loopDepth, loopHasEffect)
 			}
-			// Record write race ops on LHS targets if rooted at a param.
 			for _, lhs := range node.Lhs {
 				if isMemWriteTarget(lhs) {
-					if p, key, ok := resolveParamAccess(lhs, irFn, info); ok {
+					if p, key, inv, ok := resolveParamAccessWithInv(lhs, irFn, info, modifiedVars); ok {
 						irFn.RaceOps = append(irFn.RaceOps, IRRaceOp{
-							Pos:        lhs.Pos(),
-							Param:      p,
-							Key:        key,
-							IsWrite:    true,
-							AfterWrite: seenInterveningEffect,
+							Pos:            lhs.Pos(),
+							Param:          p,
+							Key:            key,
+							ScopeID:        scopeID,
+							EffectEpoch:    effectEpoch,
+							IndexInvariant: inv,
+							IsWrite:        true,
+							AfterWrite:     effectEpoch > 0,
 						})
 					}
-					seenInterveningEffect = true
+					effectEpoch++
 				}
 			}
 			return
 		case *ast.IncDecStmt:
-			if p, key, ok := resolveParamAccess(node.X, irFn, info); ok {
+			if p, key, inv, ok := resolveParamAccessWithInv(node.X, irFn, info, modifiedVars); ok {
 				irFn.RaceOps = append(irFn.RaceOps, IRRaceOp{
-					Pos:        node.Pos(),
-					Param:      p,
-					Key:        key,
-					IsWrite:    true,
-					AfterWrite: seenInterveningEffect,
+					Pos:            node.Pos(),
+					Param:          p,
+					Key:            key,
+					ScopeID:        scopeID,
+					EffectEpoch:    effectEpoch,
+					IndexInvariant: inv,
+					IsWrite:        true,
+					AfterWrite:     effectEpoch > 0,
 				})
 			}
-			seenInterveningEffect = true
+			if isMemWriteTarget(node.X) {
+				effectEpoch++
+			}
 			return
 		case *ast.CallExpr:
 			for i, arg := range node.Args {
-				walk(arg, loopDepth)
+				walk(arg, scopeID, loopDepth, loopHasEffect)
 				if isLocalAddrExpr(arg, info) {
 					calleeObj, calleeName := resolveCallTarget(node.Fun, info)
 					irFn.CallSites = append(irFn.CallSites, IRCallSite{
@@ -385,85 +586,121 @@ func lowerBodyOps(irFn *IRFunc, body *ast.BlockStmt, info *types.Info) {
 					})
 				}
 			}
-			seenInterveningEffect = true
+			if !isPureCallExpr(node, info) {
+				effectEpoch++
+			}
 			return
 		case *ast.StarExpr:
 			if p, ok := resolveParamRoot(node.X, irFn, info); ok {
 				irFn.Loads = append(irFn.Loads, IRLoad{
-					Pos:        node.Pos(),
-					Param:      p,
-					FieldPath:  "",
-					LoopDepth:  loopDepth,
-					AfterWrite: seenInterveningEffect,
+					Pos:            node.Pos(),
+					Param:          p,
+					FieldPath:      "",
+					ScopeID:        scopeID,
+					EffectEpoch:    effectEpoch,
+					LoopDepth:      loopDepth,
+					LoopHasEffect:  loopHasEffect,
+					IndexInvariant: true,
+					LoopInvariant:  true,
+					AfterWrite:     effectEpoch > 0,
 				})
 				irFn.Checks = append(irFn.Checks, IRCheck{
-					Pos:        node.Pos(),
-					Kind:       CheckNil,
-					Param:      p,
-					Key:        "",
-					AfterWrite: seenInterveningEffect,
+					Pos:            node.Pos(),
+					Kind:           CheckNil,
+					Param:          p,
+					Key:            "",
+					ScopeID:        scopeID,
+					LoopDepth:      loopDepth,
+					IndexInvariant: true,
+					AfterWrite:     effectEpoch > 0,
 				})
 				irFn.RaceOps = append(irFn.RaceOps, IRRaceOp{
-					Pos:        node.Pos(),
-					Param:      p,
-					Key:        "*",
-					IsWrite:    false,
-					AfterWrite: seenInterveningEffect,
+					Pos:            node.Pos(),
+					Param:          p,
+					Key:            "*",
+					ScopeID:        scopeID,
+					EffectEpoch:    effectEpoch,
+					IndexInvariant: true,
+					IsWrite:        false,
+					AfterWrite:     effectEpoch > 0,
 				})
 				return
 			}
 		case *ast.SelectorExpr:
 			if p, path, ok := resolveParamFieldPath(node, irFn, info); ok {
 				irFn.Loads = append(irFn.Loads, IRLoad{
-					Pos:        node.Pos(),
-					Param:      p,
-					FieldPath:  path,
-					LoopDepth:  loopDepth,
-					AfterWrite: seenInterveningEffect,
+					Pos:            node.Pos(),
+					Param:          p,
+					FieldPath:      path,
+					ScopeID:        scopeID,
+					EffectEpoch:    effectEpoch,
+					LoopDepth:      loopDepth,
+					LoopHasEffect:  loopHasEffect,
+					IndexInvariant: true,
+					LoopInvariant:  true,
+					AfterWrite:     effectEpoch > 0,
 				})
 				if isPointerType(p.Type) {
 					irFn.Checks = append(irFn.Checks, IRCheck{
-						Pos:        node.Pos(),
-						Kind:       CheckNil,
-						Param:      p,
-						Key:        "",
-						AfterWrite: seenInterveningEffect,
+						Pos:            node.Pos(),
+						Kind:           CheckNil,
+						Param:          p,
+						Key:            "",
+						ScopeID:        scopeID,
+						LoopDepth:      loopDepth,
+						IndexInvariant: true,
+						AfterWrite:     effectEpoch > 0,
 					})
 				}
 				irFn.RaceOps = append(irFn.RaceOps, IRRaceOp{
-					Pos:        node.Pos(),
-					Param:      p,
-					Key:        path,
-					IsWrite:    false,
-					AfterWrite: seenInterveningEffect,
+					Pos:            node.Pos(),
+					Param:          p,
+					Key:            path,
+					ScopeID:        scopeID,
+					EffectEpoch:    effectEpoch,
+					IndexInvariant: true,
+					IsWrite:        false,
+					AfterWrite:     effectEpoch > 0,
 				})
 				return
 			}
 		case *ast.IndexExpr:
 			if p, ok := resolveParamRoot(node.X, irFn, info); ok {
-				idxKey := indexKeyString(node.Index)
+				idxKey, idxInv, idxLoopInv := indexKeyAndInvariance(node.Index, info, modifiedVars, varLoopDepth)
 				irFn.Loads = append(irFn.Loads, IRLoad{
-					Pos:        node.Pos(),
-					Param:      p,
-					FieldPath:  "[" + idxKey + "]",
-					LoopDepth:  loopDepth,
-					AfterWrite: seenInterveningEffect,
+					Pos:            node.Pos(),
+					Param:          p,
+					FieldPath:      "[" + idxKey + "]",
+					ScopeID:        scopeID,
+					EffectEpoch:    effectEpoch,
+					LoopDepth:      loopDepth,
+					LoopHasEffect:  loopHasEffect,
+					IndexInvariant: idxInv,
+					LoopInvariant:  idxLoopInv,
+					IsSliceIndex:   true,
+					AfterWrite:     effectEpoch > 0,
 				})
 				irFn.Checks = append(irFn.Checks, IRCheck{
-					Pos:        node.Pos(),
-					Kind:       CheckBounds,
-					Param:      p,
-					Key:        idxKey,
-					AfterWrite: seenInterveningEffect,
+					Pos:            node.Pos(),
+					Kind:           CheckBounds,
+					Param:          p,
+					Key:            idxKey,
+					ScopeID:        scopeID,
+					LoopDepth:      loopDepth,
+					IndexInvariant: idxInv,
+					AfterWrite:     effectEpoch > 0,
 				})
 				irFn.RaceOps = append(irFn.RaceOps, IRRaceOp{
-					Pos:        node.Pos(),
-					Param:      p,
-					Key:        "[" + idxKey + "]",
-					IsWrite:    false,
-					AfterWrite: seenInterveningEffect,
+					Pos:            node.Pos(),
+					Param:          p,
+					Key:            "[" + idxKey + "]",
+					ScopeID:        scopeID,
+					EffectEpoch:    effectEpoch,
+					IndexInvariant: idxInv,
+					IsWrite:        false,
+					AfterWrite:     effectEpoch > 0,
 				})
-				walk(node.Index, loopDepth)
+				walk(node.Index, scopeID, loopDepth, loopHasEffect)
 				return
 			}
 		}
@@ -472,40 +709,135 @@ func lowerBodyOps(irFn *IRFunc, body *ast.BlockStmt, info *types.Info) {
 			if child == nil || child == n {
 				return true
 			}
-			walk(child, loopDepth)
+			walk(child, scopeID, loopDepth, loopHasEffect)
 			return false
 		})
 	}
 	for _, stmt := range body.List {
-		walk(stmt, 0)
+		walk(stmt, 0, 0, false)
 	}
 }
 
-func resolveParamAccess(expr ast.Expr, irFn *IRFunc, info *types.Info) (*IRParam, string, bool) {
+func lookupIdentVar(id *ast.Ident, info *types.Info) *types.Var {
+	if id == nil {
+		return nil
+	}
+	if v, ok := info.Defs[id].(*types.Var); ok && v != nil {
+		return v
+	}
+	if v, ok := info.Uses[id].(*types.Var); ok && v != nil {
+		return v
+	}
+	return nil
+}
+
+func isPureCallExpr(call *ast.CallExpr, info *types.Info) bool {
+	if call == nil {
+		return true
+	}
+	if tv, ok := info.Types[call.Fun]; ok && tv.IsType() {
+		return true
+	}
+	if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
+		if obj, ok := info.Uses[sel.Sel]; ok && obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == DefaultCapPkgPath {
+			return true
+		}
+	}
+	if id, ok := ast.Unparen(call.Fun).(*ast.Ident); ok {
+		if b, ok := info.Uses[id].(*types.Builtin); ok {
+			switch b.Name() {
+			case "len", "cap", "min", "max", "complex", "real", "imag":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func subtreeHasEffect(n ast.Node, info *types.Info) bool {
+	if n == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(n, func(node ast.Node) bool {
+		if found || node == nil {
+			return false
+		}
+		switch x := node.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range x.Lhs {
+				if isMemWriteTarget(lhs) {
+					found = true
+					return false
+				}
+			}
+		case *ast.IncDecStmt:
+			if isMemWriteTarget(x.X) {
+				found = true
+				return false
+			}
+		case *ast.SendStmt, *ast.GoStmt:
+			found = true
+			return false
+		case *ast.CallExpr:
+			if !isPureCallExpr(x, info) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func resolveParamAccessWithInv(
+	expr ast.Expr,
+	irFn *IRFunc,
+	info *types.Info,
+	modifiedVars map[*types.Var]bool,
+) (*IRParam, string, bool, bool) {
 	expr = ast.Unparen(expr)
 	switch e := expr.(type) {
 	case *ast.StarExpr:
 		if p, ok := resolveParamRoot(e.X, irFn, info); ok {
-			return p, "*", true
+			return p, "*", true, true
 		}
 	case *ast.SelectorExpr:
-		return resolveParamFieldPath(e, irFn, info)
+		if p, path, ok := resolveParamFieldPath(e, irFn, info); ok {
+			return p, path, true, true
+		}
 	case *ast.IndexExpr:
 		if p, ok := resolveParamRoot(e.X, irFn, info); ok {
-			return p, "[" + indexKeyString(e.Index) + "]", true
+			idxKey, inv, _ := indexKeyAndInvariance(e.Index, info, modifiedVars, nil)
+			return p, "[" + idxKey + "]", inv, true
 		}
 	}
-	return nil, "", false
+	return nil, "", false, false
 }
 
-func indexKeyString(e ast.Expr) string {
+func indexKeyAndInvariance(
+	e ast.Expr,
+	info *types.Info,
+	modifiedVars map[*types.Var]bool,
+	varLoopDepth map[*types.Var]int,
+) (key string, invariant bool, loopInvariant bool) {
 	switch x := ast.Unparen(e).(type) {
-	case *ast.Ident:
-		return x.Name
 	case *ast.BasicLit:
-		return x.Value
+		return x.Value, true, true
+	case *ast.Ident:
+		if c, ok := info.Uses[x].(*types.Const); ok && c != nil {
+			return "const:" + c.Name(), true, true
+		}
+		if v, ok := info.Uses[x].(*types.Var); ok && v != nil {
+			if !isPackageGlobal(v) && !modifiedVars[v] {
+				loopInv := varLoopDepth == nil || varLoopDepth[v] == 0
+				return v.Name(), true, loopInv
+			}
+			return v.Name(), false, false
+		}
+		return x.Name, false, false
 	default:
-		return "?"
+		return "?", false, false
 	}
 }
 

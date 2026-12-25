@@ -18,8 +18,8 @@ type SSAStats struct {
 }
 
 // ProveStats summarizes ssa/prove improvements unlocked by verified read-only
-// parameters (`FlagReadOnly`), where slice lengths and non-nil pointer facts
-// remain invariant across intervening calls or writes to unrelated memory.
+// parameters (`FlagReadOnly`), where non-reassigned slice headers and pointer
+// values preserve dominated bounds and nil facts across intervening calls/writes.
 type ProveStats struct {
 	BoundsChecksEliminated int
 	NilChecksEliminated    int
@@ -30,6 +30,32 @@ type ProveStats struct {
 type RaceStats struct {
 	WriteChecksElided int
 	ReadChecksElided  int
+}
+
+// scopeDominates reports whether lexical scope ancestor dominates scope target.
+// Because operations within a scope are recorded in execution order, an earlier
+// operation in ancestor strictly dominates a later operation in target.
+func scopeDominates(parents []int, ancestor, target int) bool {
+	if ancestor < 0 || target < 0 || ancestor >= len(parents) || target >= len(parents) {
+		return false
+	}
+	for cur := target; cur >= 0; cur = parents[cur] {
+		if cur == ancestor {
+			return true
+		}
+	}
+	return false
+}
+
+// canCrossAliasingEffect reports whether p's contract guarantees no concurrent or
+// aliasing mutable writer during the call (cap.Imm deep immutability or cap.Ref
+// shared-immutable borrow). Plain //go:readonly only proves the callee does not
+// write through p, so intervening writes/calls may still mutate *p via aliases.
+func canCrossAliasingEffect(p *IRParam) bool {
+	if p == nil {
+		return false
+	}
+	return p.Flags.Has(FlagDeepImm) || p.Kind == CapRef
 }
 
 // RunEscapePass models cmd/compile/internal/escape consuming verified
@@ -129,15 +155,21 @@ func runEscapePassWithAllExports(irPkg *IRPackage, imports *ExportIndex, dirExpo
 	return stats
 }
 
-// RunSSAPass models cmd/compile/internal/ssa/cse consuming verified FlagReadOnly
-// parameter flags propagated from noder to perform:
-//  1. Redundant load elimination (CSE) across intervening calls or writes to
-//     unrelated memory.
-//  2. Loop-invariant load hoisting for loads rooted at a verified read-only
-//     parameter inside a loop.
-//
-// Parameters without `p.Verified && p.Flags.Has(FlagReadOnly)` are never
-// optimized.
+// RunSSAPass models sound cmd/compile/internal/ssa/cse and LICM consuming
+// verified FlagReadOnly parameter flags propagated from noder:
+//  1. Redundant load elimination (CSE) requires:
+//     - strict dominance from an earlier load of the same (param, field/index),
+//     - parameter is not reassigned or address-taken,
+//     - index is constant or an unmodified local variable (never "?" or loop-variant),
+//     - same effect epoch (no intervening write/call) for plain //go:readonly;
+//     only deep-immutable / exclusive-borrow capabilities (cap.Imm, cap.Ref)
+//     may cross intervening calls.
+//  2. Loop-invariant load hoisting requires:
+//     - loop-invariant index (defined outside the loop, never modified),
+//     - no aliasing write/call inside the loop (or deep-immutable/borrow cap),
+//     - a dominating pre-loop nil check (for pointer derefs) or bounds check
+//     (for slice indexing) so hoisting cannot introduce a spurious panic on
+//     a 0-iteration loop.
 func RunSSAPass(irPkg *IRPackage) SSAStats {
 	var stats SSAStats
 
@@ -153,56 +185,150 @@ func RunSSAPass(irPkg *IRPackage) SSAStats {
 			}
 		}
 
+		if fn.HasGoto {
+			continue
+		}
+
 		type loadKey struct {
 			param *IRParam
 			field string
 		}
-		seen := make(map[loadKey]bool)
+		type priorLoad struct {
+			scopeID     int
+			effectEpoch int
+			loopDepth   int
+		}
+
+		seen := make(map[loadKey][]priorLoad)
 		hoisted := make(map[loadKey]bool)
+
+		// Track pre-loop dominating safety proofs (non-nil pointer or in-bounds
+		// slice index proven at LoopDepth == 0) so hoisting cannot introduce a
+		// panic when a loop executes 0 times.
+		preLoopNonNil := make(map[*IRParam][]int) // param -> dominating scopeIDs at loopDepth==0
+		preLoopBounds := make(map[loadKey][]int)  // (param, "[k]") -> dominating scopeIDs at loopDepth==0
+		for _, ck := range fn.Checks {
+			if ck.LoopDepth != 0 || ck.Param == nil || fn.ReassignedParams[ck.Param] || !ck.IndexInvariant {
+				continue
+			}
+			if ck.Kind == CheckNil {
+				preLoopNonNil[ck.Param] = append(preLoopNonNil[ck.Param], ck.ScopeID)
+			} else if ck.Kind == CheckBounds {
+				k := loadKey{param: ck.Param, field: "[" + ck.Key + "]"}
+				preLoopBounds[k] = append(preLoopBounds[k], ck.ScopeID)
+			}
+		}
+
+		isPreLoopSafe := func(ld *IRLoad) bool {
+			if ld.IsSliceIndex {
+				k := loadKey{param: ld.Param, field: ld.FieldPath}
+				for _, sc := range preLoopBounds[k] {
+					if scopeDominates(fn.ScopeParents, sc, ld.ScopeID) {
+						return true
+					}
+				}
+				return false
+			}
+			if !isPointerType(ld.Param.Type) {
+				return true
+			}
+			for _, sc := range preLoopNonNil[ld.Param] {
+				if scopeDominates(fn.ScopeParents, sc, ld.ScopeID) {
+					return true
+				}
+			}
+			return false
+		}
 
 		for i := range fn.Loads {
 			ld := &fn.Loads[i]
 			if ld.Param == nil || !ld.Param.Verified || !ld.Param.Flags.Has(FlagReadOnly) {
 				continue
 			}
-			key := loadKey{param: ld.Param, field: ld.FieldPath}
-			if ld.LoopDepth > 0 && !hoisted[key] {
-				ld.Hoisted = true
-				hoisted[key] = true
-				stats.LoadsHoisted++
+			if fn.ReassignedParams[ld.Param] || !ld.IndexInvariant {
+				continue
 			}
-			if seen[key] {
+			key := loadKey{param: ld.Param, field: ld.FieldPath}
+			crossEffect := canCrossAliasingEffect(ld.Param)
+
+			// 1. Check for a dominating prior load (CSE).
+			eliminated := false
+			for _, prev := range seen[key] {
+				if !scopeDominates(fn.ScopeParents, prev.scopeID, ld.ScopeID) {
+					continue
+				}
+				if prev.effectEpoch == ld.EffectEpoch || crossEffect {
+					eliminated = true
+					break
+				}
+			}
+			if eliminated {
 				ld.Eliminated = true
 				stats.LoadsEliminated++
-			} else {
-				seen[key] = true
+				continue
 			}
+
+			// 2. Check for sound loop-invariant hoisting.
+			if ld.LoopDepth > 0 && ld.LoopInvariant && !hoisted[key] {
+				if (!ld.LoopHasEffect || crossEffect) && isPreLoopSafe(ld) {
+					ld.Hoisted = true
+					hoisted[key] = true
+					stats.LoadsHoisted++
+				}
+			}
+
+			seen[key] = append(seen[key], priorLoad{
+				scopeID:     ld.ScopeID,
+				effectEpoch: ld.EffectEpoch,
+				loopDepth:   ld.LoopDepth,
+			})
 		}
 	}
 
 	return stats
 }
 
-// RunProvePass models cmd/compile/internal/ssa/prove consuming verified
-// FlagReadOnly parameter flags to eliminate redundant nil checks and slice
-// bounds checks across intervening calls or writes to unrelated memory.
+// RunProvePass models sound cmd/compile/internal/ssa/prove consuming verified
+// FlagReadOnly parameter flags to eliminate redundant dominated nil checks and
+// slice bounds checks.
+//
+// Because pointer values and slice headers (ptr, len, cap) are passed by value
+// in Go, a dominated nil check or bounds check remains valid across intervening
+// calls/writes as long as:
+//   - the function has no goto/labels breaking lexical dominance,
+//   - the parameter is never reassigned or address-taken,
+//   - the index is constant or an unmodified local variable (never "?" or mutated),
+//   - the earlier check strictly dominates the later check.
 func RunProvePass(irPkg *IRPackage) ProveStats {
 	var stats ProveStats
 
 	for _, fn := range irPkg.Funcs {
+		if fn.HasGoto {
+			continue
+		}
 		type checkKey struct {
 			kind  CheckKind
 			param *IRParam
 			key   string
 		}
-		proven := make(map[checkKey]bool)
+		provenScopes := make(map[checkKey][]int)
 		for i := range fn.Checks {
 			ck := &fn.Checks[i]
 			if ck.Param == nil || !ck.Param.Verified || !ck.Param.Flags.Has(FlagReadOnly) {
 				continue
 			}
+			if fn.ReassignedParams[ck.Param] || !ck.IndexInvariant {
+				continue
+			}
 			k := checkKey{kind: ck.Kind, param: ck.Param, key: ck.Key}
-			if proven[k] {
+			dominated := false
+			for _, prevScope := range provenScopes[k] {
+				if scopeDominates(fn.ScopeParents, prevScope, ck.ScopeID) {
+					dominated = true
+					break
+				}
+			}
+			if dominated {
 				ck.Eliminated = true
 				ck.Param.Optimized = true
 				if ck.Kind == CheckBounds {
@@ -211,7 +337,7 @@ func RunProvePass(irPkg *IRPackage) ProveStats {
 					stats.NilChecksEliminated++
 				}
 			} else {
-				proven[k] = true
+				provenScopes[k] = append(provenScopes[k], ck.ScopeID)
 			}
 		}
 	}
@@ -219,51 +345,56 @@ func RunProvePass(irPkg *IRPackage) ProveStats {
 	return stats
 }
 
-// RunRacePass models cmd/compile/internal/walk -race instrumentation consuming
-// verified FlagReadOnly and FlagNoEscape parameter flags:
-//   - For verified FlagReadOnly parameters, no write instrumentation is needed
-//     (the body is proven write-free), and repeated reads of the same field or
-//     element after an initial raceread can be elided.
-//   - For verified FlagReadOnly && FlagNoEscape parameters, repeated reads
-//     across intervening calls remain safe to coalesce because the parameter
-//     cannot escape to another goroutine inside the callee.
+// RunRacePass models sound cmd/compile/internal/walk -race instrumentation
+// elision for verified FlagReadOnly parameters: repeated dominated reads of
+// the same invariant field/element with no intervening effect (or under deep
+// immutability / exclusive-borrow capabilities) can elide redundant raceread
+// calls.
 func RunRacePass(irPkg *IRPackage) RaceStats {
 	var stats RaceStats
 
 	for _, fn := range irPkg.Funcs {
-		// Verified read-only parameters guarantee zero writes in the callee,
-		// eliding conservative write-barrier/racewrite checks on derived paths.
-		if fn.Recv != nil && fn.Recv.Verified && fn.Recv.Flags.Has(FlagReadOnly) {
-			fn.Recv.Optimized = true
-			stats.WriteChecksElided++
+		if fn.HasGoto {
+			continue
 		}
-		for _, p := range fn.Params {
-			if p.Verified && p.Flags.Has(FlagReadOnly) {
-				p.Optimized = true
-				stats.WriteChecksElided++
-			}
-		}
-
 		type raceKey struct {
 			param *IRParam
 			key   string
 		}
-		checkedRead := make(map[raceKey]bool)
+		type priorRead struct {
+			scopeID     int
+			effectEpoch int
+		}
+		checkedReads := make(map[raceKey][]priorRead)
 		for i := range fn.RaceOps {
 			op := &fn.RaceOps[i]
 			if op.Param == nil || !op.Param.Verified || !op.Param.Flags.Has(FlagReadOnly) {
 				continue
 			}
-			if op.IsWrite {
-				// Unreachable for verified read-only params (fail-closed in VerifyContracts).
+			if op.IsWrite || fn.ReassignedParams[op.Param] || !op.IndexInvariant {
 				continue
 			}
 			k := raceKey{param: op.Param, key: op.Key}
-			if checkedRead[k] {
+			crossEffect := canCrossAliasingEffect(op.Param)
+			elidable := false
+			for _, prev := range checkedReads[k] {
+				if !scopeDominates(fn.ScopeParents, prev.scopeID, op.ScopeID) {
+					continue
+				}
+				if prev.effectEpoch == op.EffectEpoch || crossEffect {
+					elidable = true
+					break
+				}
+			}
+			if elidable {
 				op.Elided = true
+				op.Param.Optimized = true
 				stats.ReadChecksElided++
 			} else {
-				checkedRead[k] = true
+				checkedReads[k] = append(checkedReads[k], priorRead{
+					scopeID:     op.ScopeID,
+					effectEpoch: op.EffectEpoch,
+				})
 			}
 		}
 	}
