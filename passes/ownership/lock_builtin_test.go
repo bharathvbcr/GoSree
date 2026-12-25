@@ -217,6 +217,55 @@ func appendTryOrReturn(x int) {
 	mu.Unlock()
 }
 
+func appendTryOrLock(x int) {
+	ok := mu.TryLock()
+	if !ok {
+		println("contended")
+		mu.Lock()
+	}
+	nums = append(nums, x)
+	mu.Unlock()
+}
+
+func appendTryTestedTwice(x int) {
+	ok := mu.TryLock()
+	if ok {
+		nums = append(nums, x)
+	}
+	println(ok)
+	if ok {
+		nums = append(nums, x)
+		mu.Unlock()
+	}
+}
+
+func appendTryInLoop(x int) {
+	for {
+		ok := mu.TryLock()
+		if ok {
+			nums = append(nums, x)
+		}
+		if ok {
+			nums = append(nums, x)
+			mu.Unlock()
+		}
+	}
+}
+
+func appendTryAfterUnlock(x int) {
+	mu.Lock()
+	nums = append(nums, x)
+	mu.Unlock()
+	if mu.TryLock() {
+		nums = append(nums, x)
+		mu.Unlock()
+	}
+	if ok := mu.TryLock(); ok {
+		nums = append(nums, x)
+		mu.Unlock()
+	}
+}
+
 func appendBranches(c bool, x int) {
 	mu.Lock()
 	nums = append(nums, x)
@@ -366,6 +415,20 @@ func TestLockForgottenAtBuiltin(t *testing.T) {
 		"swapped":           "func swap() { mu.Unlock(); println(); mu.Lock() }\nfunc f() { mu.Lock(); go swap(); nums = append(nums, 1) } // REPORT",
 		"overwritten":       "func f() { mu.Lock(); mu = sync.Mutex{}; nums = append(nums, 1) } // REPORT",
 
+		// The walk takes the lock at each test of a TryLock result, an old one too.
+		"old try":             "func f() { ok := mu.TryLock(); if ok { mu.Unlock() }; if ok { nums = append(nums, 1) } } // REPORT",
+		"old try, len":        "func f() { ok := mu.TryLock(); if ok { mu.Unlock() }; if ok { println(); nums = nil } } // REPORT",
+		"old try, negated":    "func f() { busy := !mu.TryLock(); if busy { return }; mu.Unlock(); if !busy { nums = append(nums, 1) } } // REPORT",
+		"old try, compared":   "func f() { ok := mu.TryLock(); if ok { mu.Unlock() }; if ok == true { nums = append(nums, 1) } } // REPORT",
+		"old try in a loop":   "func f() { ok := mu.TryLock(); for range 2 { if ok { nums = append(nums, 1); mu.Unlock() } } } // REPORT",
+		"old try, tried anew": "func f() { ok := mu.TryLock(); if ok { mu.Unlock() }; if mu.TryLock() { mu.Unlock() }; if ok { nums = append(nums, 1) } } // REPORT",
+		"old try, read":       "func f() { ok := rw.TryRLock(); if ok { rw.RUnlock() }; if ok { println(); _ = seen[0] } } // REPORT",
+		"old try in closure":  "func f() { func() { ok := mu.TryLock(); if ok { mu.Unlock() }; if ok { nums = append(nums, 1) } }() } // REPORT",
+		"old try, one block":  "func f() { ok := mu.TryLock(); if !ok { mu.Lock() }; mu.Unlock(); if ok { nums = append(nums, 1) } } // REPORT",
+		"old try unlocks":     "func un() { ok := mu.TryLock(); if ok { mu.Unlock() }; if ok { mu.Unlock() } }\nfunc f() { mu.Lock(); go un(); nums = append(nums, 1) } // REPORT",
+		"old try, field": "var st struct {\n\tmu sync.Mutex\n\t//gosree:guarded_by mu\n\tl []int\n}\n" +
+			"func f() { ok := st.mu.TryLock(); if ok { st.mu.Unlock() }; if ok { st.l = append(st.l, 1) } } // REPORT",
+
 		// Generic code: here and in another package.
 		"generic locker":   "var gmp = &mu\nfunc rel[L sync.Locker](l L) { l.Unlock() }\nfunc f() { mu.Lock(); rel(gmp); nums = append(nums, 1) } // REPORT",
 		"generic call":     "var gmp = &mu\nfunc do[F ~func()](f F) { f() }\nfunc f() { mu.Lock(); do(gmp.Unlock); nums = append(nums, 1) } // REPORT",
@@ -389,8 +452,9 @@ func TestLockForgottenAtBuiltin(t *testing.T) {
 		"no Go body":      "func unlockMu()\nfunc F() { mu.Lock(); go unlockMu(); nums = append(nums, 1) } // REPORT",
 
 		// None of it holds for another mutex of the package, or for uses that are simple.
-		"of another mutex": "var gmp = &other\nfunc un() { other.Unlock() }\nvar u = un\n" + mine,
-		"of an element":    "type T struct{ mu sync.Mutex }\nvar ts []*T\nfunc f(i int) { mu.Lock(); defer mu.Unlock(); ts[i].mu.Lock(); nums = append(nums, 1); ts[i].mu.Unlock(); nums = append(nums, 1) }",
+		"of another mutex":   "var gmp = &other\nfunc un() { other.Unlock() }\nvar u = un\n" + mine,
+		"old try of another": "func un() { ok := other.TryLock(); if ok { other.Unlock() }; if ok { println() } }\n" + mine,
+		"of an element":      "type T struct{ mu sync.Mutex }\nvar ts []*T\nfunc f(i int) { mu.Lock(); defer mu.Unlock(); ts[i].mu.Lock(); nums = append(nums, 1); ts[i].mu.Unlock(); nums = append(nums, 1) }",
 		"cleanup elsewhere": "func call(f func()) { f() }\nvar hook = other.Unlock\n" +
 			"func f() { mu.Lock(); defer mu.Unlock(); func() { println() }(); nums = append(nums, 1) }",
 	}
@@ -411,9 +475,27 @@ func TestLockAtBuiltinAsBefore(t *testing.T) {
 		"unlock helper":     "func un() { mu.Unlock() }\nfunc f() { mu.Lock(); defer un(); nums = append(nums, 1) } // REPORT",
 		"unlock in closure": "func f() { mu.Lock(); defer func() { mu.Unlock() }(); nums = append(nums, 1) } // REPORT",
 		"unlock as a value": "func acquire() func() { mu.Lock(); return mu.Unlock }\nfunc f() { mu.Lock(); nums = append(nums, 1); mu.Unlock() } // REPORT",
+		"old try elsewhere": "func g() { ok := mu.TryLock(); if ok { mu.Unlock() }; if ok { println() } }\nfunc f() { mu.Lock(); nums = append(nums, 1); mu.Unlock() } // REPORT",
+		"old try, no call":  "func f() { ok := mu.TryLock(); if ok { mu.Unlock() }; if ok { nums = nil } }",
 		"no builtin":        "var gmp = &mu\nfunc f() { mu.Lock(); gmp.Unlock(); nums = nil }",
 		"no builtin, value": "func call(f func()) { f() }\nfunc acquire() func() { mu.Lock(); return mu.Unlock }\nfunc f() { mu.Lock(); defer mu.Unlock(); call(func() { println() }); nums = nil }",
 		"condition twice":   "var gmp = &mu\nfunc f(m *sync.Mutex) { mu.Lock(); if m != nil { m.Lock() }; nums = nil; if m != nil { m.Unlock() }; nums = nil; mu.Unlock() }",
+	}
+	for name, src := range cases {
+		cases[name] = aliasHead + src + "\n"
+	}
+	runGuardCases(t, cases, nil)
+}
+
+// TestOldTryHoldsNothingAtReturn: a return after a second test of a TryLock result, with the mutex
+// unlocked since, was said to still hold it once a builtin no longer dropped it.
+func TestOldTryHoldsNothingAtReturn(t *testing.T) {
+	cases := map[string]string{
+		"len":     "func f(s []string) int { ok := mu.TryLock(); if ok { nums = nil; mu.Unlock() }; if ok { return len(s) }; return 0 }",
+		"println": "func f() int { ok := mu.TryLock(); if ok { nums = nil; mu.Unlock() }; if ok { println(); return 1 }; return 0 }",
+		"negated": "func f(s []string) int { ok := mu.TryLock(); if ok { nums = nil; mu.Unlock() }; if !ok { return 0 }; println(); if s == nil { return 1 }; return 2 }",
+		"read":    "func f(s []string) int { ok := rw.TryRLock(); if ok { rw.RUnlock() }; if ok { return len(s) }; return 0 }",
+		"loop":    "func f(s []string) int { ok := mu.TryLock(); for range s { if ok { println(); if len(s) > 3 { return 1 }; mu.Unlock() } }; return 0 }",
 	}
 	for name, src := range cases {
 		cases[name] = aliasHead + src + "\n"

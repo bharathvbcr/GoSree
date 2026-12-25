@@ -22,7 +22,9 @@ import (
 //   - nothing is done with its address, or that of a struct it is in, but to call its own methods, so
 //     no pointer to it exists that another name could hold; and nothing overwrites it;
 //   - every Unlock of it is in a function that has locked it itself by then, on every path. Whoever
-//     runs that function, it releases its own lock and never that of a caller or another goroutine.
+//     runs that function, it releases its own lock and never that of a caller or another goroutine;
+//   - no test of a TryLock result comes after an Unlock of what that TryLock took. The walk takes the
+//     lock at each such test (tryEdge), also where the result is old and the mutex is free again.
 //
 // Any doubt leaves a mutex out, and it is then forgotten at a builtin as before. That goes for all of
 // them in a package that imports unsafe (which go:linkname and cgo need too) or has a function with no
@@ -161,7 +163,7 @@ func mutexMethod(cc *ssa.CallCommon, v ssa.Value) lockOpKind {
 }
 
 // unlocksOwn marks as loose each mutex that fn unlocks without having locked it itself on every path
-// there. A deferred Unlock counts from where it is registered: it must be the last Unlock from there
+// there, or tests an old TryLock result of (staleTry). A deferred Unlock counts from where it is registered: it must be the last Unlock from there
 // on, and registered on every path to a return at which the mutex is still held, since that is what
 // checkExitLockBalance can tell of it.
 func (st *state) unlocksOwn(u *mutexUses, fn *ssa.Function) {
@@ -209,5 +211,57 @@ func (st *state) unlocksOwn(u *mutexUses, fn *ssa.Function) {
 			g := c.path.root.(*ssa.Global)
 			u.loose[g] = append(u.loose[g], c.path.steps)
 		}
+		if iff, ok := ins.(*ssa.If); ok {
+			cond, _ := unwrapBoolCond(iff.Cond)
+			if c, ok := cond.(*ssa.Call); ok && staleTry(u, iff, c) {
+				p := u.ops[c].path
+				g := p.root.(*ssa.Global)
+				u.loose[g] = append(u.loose[g], p.steps)
+			}
+		}
 	})
+}
+
+// staleTry reports whether iff, which tests the result of try, can run after an Unlock of the mutex
+// with no new try in between. A deferred Unlock runs after every test. Whether the Unlock and the test
+// can really both happen (they may be under opposite conditions) is not asked.
+func staleTry(u *mutexUses, iff *ssa.If, try *ssa.Call) bool {
+	t := u.ops[try]
+	if t.kind != opTryLock && t.kind != opTryRLock {
+		return false
+	}
+	seen := map[*ssa.BasicBlock]bool{}
+	var work []*ssa.BasicBlock
+	for _, b := range iff.Parent().Blocks {
+		// Whether the end of b is reached after an Unlock in b with no try after it.
+		freed := false
+		for _, ins := range b.Instrs {
+			if _, ok := ins.(*ssa.Call); !ok {
+				continue
+			}
+			if c := u.ops[ins]; ins == ssa.Instruction(try) {
+				freed = false
+			} else if c.kind == opUnlock && c.path == t.path {
+				freed = true
+			}
+		}
+		if freed {
+			seen[b] = true
+			work = append(work, b)
+		}
+	}
+	for len(work) > 0 {
+		b := work[len(work)-1]
+		work = work[:len(work)-1]
+		if b == iff.Block() {
+			return true
+		}
+		for _, succ := range b.Succs {
+			if !seen[succ] && succ != try.Block() {
+				seen[succ] = true
+				work = append(work, succ)
+			}
+		}
+	}
+	return false
 }
