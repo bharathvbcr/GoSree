@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"go/token"
 	"go/types"
 	"slices"
@@ -1647,10 +1648,26 @@ func (st *state) computeSummaries(fns []*ssa.Function) {
 		}
 	}
 
+	iters := make(map[*ssa.Function]int, len(fns))
+
 	evalOne := func(fn *ssa.Function) bool {
-		st.sumFor = fn
-		next := summarise(fn, st.buildGraph(fn), st)
-		st.sumFor = nil
+		if st.sums[fn].pessimistic {
+			return false
+		}
+		iters[fn]++
+		st.recordSummaryIters(iters[fn])
+		var next *summary
+		if iters[fn] > summaryIterBudget {
+			next = pessimistic
+			st.budgets.SummaryIterCuts++
+			st.report(fn.Pos(), TransferCut, fmt.Sprintf(
+				"what %s does with its arguments did not settle in %d rounds, so its callers are checked as if it could do anything with them, and an argument it gives to another goroutine is not reported at the call",
+				calleeName(fn), summaryIterBudget))
+		} else {
+			st.sumFor = fn
+			next = summarise(fn, st.buildGraph(fn), st)
+			st.sumFor = nil
+		}
 		prev := st.sums[fn]
 		if !prev.evaluated {
 			st.sums[fn] = next
@@ -1743,8 +1760,12 @@ func (st *state) computeSummaries(fns []*ssa.Function) {
 		// Safety widening if a pathological cyclic SCC did not converge within maxSCCRounds.
 		if len(queue) > 0 {
 			for _, fn := range scc {
-				if len(fn.Blocks) > 0 {
+				if len(fn.Blocks) > 0 && !st.sums[fn].pessimistic {
 					st.sums[fn] = pessimistic
+					st.budgets.SummaryIterCuts++
+					st.report(fn.Pos(), TransferCut, fmt.Sprintf(
+						"what %s does with its arguments did not settle in %d rounds, so its callers are checked as if it could do anything with them, and an argument it gives to another goroutine is not reported at the call",
+						calleeName(fn), maxSCCRounds))
 				}
 			}
 		}

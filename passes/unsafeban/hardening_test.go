@@ -278,6 +278,172 @@ func reset(c declares.Clearer) {
 	analysistest.Run(t, dir, unsafeban.Analyzer, "cache", "declares", "uses")
 }
 
+// TestReflectValueIfaceFactRoutes: a reflect.Value put in an exported interface type by a composite
+// literal, a channel send or a variadic argument is found by an importer that never sees reflect.
+func TestReflectValueIfaceFactRoutes(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"routes/routes.go": `package routes
+
+import "reflect"
+
+type Keyed interface{ SetInt(int64) }     // want Keyed:"reflectValueIface"
+type Positional interface{ SetInt(int64) } // want Positional:"reflectValueIface"
+type InSlice interface{ SetInt(int64) }   // want InSlice:"reflectValueIface"
+type InArray interface{ SetInt(int64) }   // want InArray:"reflectValueIface"
+type MapKey interface{ SetInt(int64) }    // want MapKey:"reflectValueIface"
+type MapElem interface{ SetInt(int64) }   // want MapElem:"reflectValueIface"
+type Elided interface{ SetInt(int64) }    // want Elided:"reflectValueIface"
+type Generic interface{ SetInt(int64) }   // want Generic:"reflectValueIface"
+type Sent interface{ SetInt(int64) }      // want Sent:"reflectValueIface"
+type Variadic interface{ SetInt(int64) }  // want Variadic:"reflectValueIface"
+type FuncType interface{ SetInt(int64) }  // want FuncType:"reflectValueIface"
+type Appended interface{ SetInt(int64) }  // want Appended:"reflectValueIface"
+
+type KeyedBox struct {
+	Name string
+	S    Keyed
+}
+
+type PositionalBox struct {
+	Name string
+	S    Positional
+}
+
+type ElidedBox struct{ S Elided }
+
+type GenericBox[T any] struct{ S T }
+
+func NewKeyed(p *int) *KeyedBox          { return &KeyedBox{S: reflect.ValueOf(p).Elem()} }
+func NewPositional(p *int) PositionalBox { return PositionalBox{"x", reflect.ValueOf(p).Elem()} }
+func NewSlice(p *int) []InSlice          { return []InSlice{0: nil, 1: reflect.ValueOf(p).Elem()} }
+func NewArray(p *int) [1]InArray         { return [...]InArray{reflect.ValueOf(p).Elem()} }
+func NewMapKey(p *int) map[MapKey]int    { return map[MapKey]int{reflect.ValueOf(p).Elem(): 1} }
+func NewMapElem(p *int) map[int]MapElem  { return map[int]MapElem{1: reflect.ValueOf(p).Elem()} }
+func NewElided(p *int) []*ElidedBox      { return []*ElidedBox{{S: reflect.ValueOf(p).Elem()}} }
+
+func NewGeneric(p *int) GenericBox[Generic] {
+	return GenericBox[Generic]{S: reflect.ValueOf(p).Elem()}
+}
+
+func Send(ch chan<- Sent, p *int) { ch <- reflect.ValueOf(p).Elem() }
+
+var held []Variadic
+
+func hold(name string, vs ...Variadic) { held = append(held, vs...) }
+
+// Held passes the reflect.Value as the second variadic argument.
+func Held(p *int) []Variadic {
+	hold("x", nil, reflect.ValueOf(p).Elem())
+	return held
+}
+
+type holdFunc func(...FuncType)
+
+func Via(f holdFunc, p *int) { f(reflect.ValueOf(p).Elem()) }
+
+func Append(vs []Appended, p *int) []Appended { return append(vs, reflect.ValueOf(p).Elem()) }
+`,
+		"user/user.go": `package user
+
+import "routes"
+
+func use(p *int, ch chan routes.Sent) {
+	routes.NewKeyed(p).S.SetInt(1)         // want "SAFE001: reflect.Value.SetInt"
+	routes.NewPositional(p).S.SetInt(1)    // want "SAFE001: reflect.Value.SetInt"
+	routes.NewSlice(p)[1].SetInt(1)        // want "SAFE001: reflect.Value.SetInt"
+	routes.NewArray(p)[0].SetInt(1)        // want "SAFE001: reflect.Value.SetInt"
+	routes.NewMapElem(p)[1].SetInt(1)      // want "SAFE001: reflect.Value.SetInt"
+	routes.NewElided(p)[0].S.SetInt(1)     // want "SAFE001: reflect.Value.SetInt"
+	routes.NewGeneric(p).S.SetInt(1)       // want "SAFE001: reflect.Value.SetInt"
+	routes.Held(p)[1].SetInt(1)            // want "SAFE001: reflect.Value.SetInt"
+	routes.Append(nil, p)[0].SetInt(1)     // want "SAFE001: reflect.Value.SetInt"
+	for k := range routes.NewMapKey(p) {
+		k.SetInt(1) // want "SAFE001: reflect.Value.SetInt"
+	}
+	routes.Send(ch, p)
+	(<-ch).SetInt(1) // want "SAFE001: reflect.Value.SetInt"
+	routes.Via(func(vs ...routes.FuncType) {
+		vs[0].SetInt(1) // want "SAFE001: reflect.Value.SetInt"
+	}, p)
+}
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, unsafeban.Analyzer, "routes", "user")
+}
+
+// TestReflectValueIfaceFactNotExported: a literal, send or variadic call exports no fact for an
+// interface that gets no reflect.Value, although reflect.Value satisfies it and stands next to it.
+func TestReflectValueIfaceFactNotExported(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"clean/clean.go": `package clean
+
+import "reflect"
+
+// analysistest reports a fact that no want comment expects.
+type Setter interface{ SetInt(int64) }
+
+type counter struct{ n int64 }
+
+func (c *counter) SetInt(n int64) { c.n = n }
+
+// Reader has no method that writes or exposes memory.
+type Reader interface{ Int() int64 }
+
+type Box struct {
+	V reflect.Value
+	A any
+	R Reader
+	S Setter
+}
+
+func New(v reflect.Value) []Box {
+	return []Box{{V: v, A: v, R: v, S: &counter{}}, {v, v, v, &counter{}}}
+}
+
+func Values(v reflect.Value) (map[int]reflect.Value, []any, []Setter) {
+	return map[int]reflect.Value{1: v}, []any{v}, []Setter{0: &counter{}}
+}
+
+func Send(ch chan Setter, vs chan reflect.Value, as chan any, v reflect.Value) {
+	ch <- &counter{}
+	vs <- v
+	as <- v
+}
+
+func first(v any, ss ...Setter) Setter { return ss[0] }
+
+func values(s Setter, vs ...reflect.Value) Setter { return s }
+
+func Call(v reflect.Value, vs []reflect.Value, ss []Setter) {
+	first(v, &counter{}).SetInt(1) // want "SAFE001: reflect.Value.SetInt"
+	first(v)
+	first(v, ss...)
+	values(&counter{}, v, v)
+	values(&counter{}, vs...)
+}
+`,
+		"cleanuser/cleanuser.go": `package cleanuser
+
+import "clean"
+
+func use(b clean.Box, s clean.Setter, ch chan clean.Setter) {
+	b.S.SetInt(1)
+	s.SetInt(1)
+	(<-ch).SetInt(1)
+}
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, unsafeban.Analyzer, "clean", "cleanuser")
+}
+
 func scanSource(t *testing.T, src string) []string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "x_windows.go")

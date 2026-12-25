@@ -85,13 +85,13 @@ pub const DECODED_COMPANION_BYTES: u64 = 4;
 /// Fewest wire bytes of each record a count in the frame can claim: a function header, a tuple, a
 /// block (terminator tag, phi count, op count), a phi (slot and arity), a phi edge, an op (kind
 /// and site id) and a companion slot.
-const MIN_FUNC_WIRE_BYTES: usize = 13;
-const TUPLE_WIRE_BYTES: usize = 9;
-const MIN_BLOCK_WIRE_BYTES: usize = 9;
-const MIN_PHI_WIRE_BYTES: usize = 6;
-const PHI_EDGE_WIRE_BYTES: usize = 8;
-const MIN_OP_WIRE_BYTES: usize = 5;
-const COMPANION_WIRE_BYTES: usize = 4;
+pub const MIN_FUNC_WIRE_BYTES: usize = 13;
+pub const TUPLE_WIRE_BYTES: usize = 9;
+pub const MIN_BLOCK_WIRE_BYTES: usize = 9;
+pub const MIN_PHI_WIRE_BYTES: usize = 6;
+pub const PHI_EDGE_WIRE_BYTES: usize = 8;
+pub const MIN_OP_WIRE_BYTES: usize = 5;
+pub const COMPANION_WIRE_BYTES: usize = 4;
 
 /// Largest `GSR1` response either engine returns: 1 GiB, gusset's `MAX_BUFFER_BYTES` (the
 /// native path refuses a larger engine output with `output N bytes exceeds maximum M bytes`).
