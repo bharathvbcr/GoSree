@@ -9,12 +9,13 @@ import (
 )
 
 func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
-	t.Run("roundtrip with CallForwards", func(t *testing.T) {
+	t.Run("roundtrip with Moves and CallForwards", func(t *testing.T) {
 		orig := FuncFact{
 			Leaks:          []bool{false, true},
 			Iso:            []bool{false, false},
 			Spawns:         []bool{false, true},
 			Crosses:        []bool{false, true},
+			Moves:          []bool{false, true},
 			Fresh:          true,
 			FreshResult:    []bool{true},
 			Writes:         []bool{false, true},
@@ -43,7 +44,7 @@ func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
 		if !slices.Equal(got.CallForwards, orig.CallForwards) {
 			t.Fatalf("CallForwards mismatch:\n got: %+v\nwant: %+v", got.CallForwards, orig.CallForwards)
 		}
-		if !slices.Equal(got.Leaks, orig.Leaks) || !slices.Equal(got.Spawns, orig.Spawns) || !slices.Equal(got.Crosses, orig.Crosses) {
+		if !slices.Equal(got.Leaks, orig.Leaks) || !slices.Equal(got.Spawns, orig.Spawns) || !slices.Equal(got.Crosses, orig.Crosses) || !slices.Equal(got.Moves, orig.Moves) {
 			t.Fatalf("transfer/leak flags mismatch: got=%+v orig=%+v", got, orig)
 		}
 	})
@@ -106,9 +107,11 @@ func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
 
 	t.Run("corrupt v3 CallForwards payloads never panic", func(t *testing.T) {
 		// Header with v3 bit set, 5 empty bool slices, 0 links, 0 acquires.
-		base := []byte{1 << 7, 0, 0, 0, 0, 0, 0, 0}
+		baseNoMoves := []byte{1 << 7, 0, 0, 0, 0, 0, 0, 0}
+		// Header with v3 bit set, 5 empty bool slices, 0 links, 0 acquires, 0 moves.
+		base := []byte{1 << 7, 0, 0, 0, 0, 0, 0, 0, 0}
 		corruptCases := map[string][]byte{
-			"empty v3 tail":           base,
+			"empty v3 tail":           baseNoMoves,
 			"huge count":              binary.AppendUvarint(slices.Clone(base), 1<<30),
 			"count exceeds remaining": append(binary.AppendUvarint(slices.Clone(base), 2), 0, 0, 0, 0),
 			"truncated rule":          append(binary.AppendUvarint(slices.Clone(base), 1), 0, 0, 0),

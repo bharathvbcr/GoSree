@@ -1984,11 +1984,15 @@ func (st *question) forwardTargetEffect(caller *ssa.Function, target ssa.Value, 
 					}
 					if mFn := st.ssa.Pkg.Prog.FuncValue(mObj.Origin()); mFn != nil {
 						s := st.summary(mFn)
-						if tk := s.transferKind(slot + 1); tk.emitsTransfer() && transferRank(tk) > transferRank(kind) {
+						tk := s.transferKind(slot + 1)
+						if tk == transferMove && isStdlibFunc(mFn) {
+							tk = transferCrosses
+						}
+						if tk.emitsTransfer() && transferRank(tk) > transferRank(kind) {
 							kind = tk
 							targetName = calleeName(mFn)
 						}
-						if s.leaks(slot+1) || s.transferKind(slot+1).emitsTransfer() {
+						if s.leaks(slot+1) || tk.emitsTransfer() {
 							anyLeaks = true
 						}
 					} else {
@@ -2017,12 +2021,12 @@ func (st *question) forwardTargetEffect(caller *ssa.Function, target ssa.Value, 
 			keeps = true
 			continue
 		}
+		shift := 0
+		if isBoundMethodWrapper(fn) {
+			shift = 1
+		}
 		if obj, ok := fn.Object().(*types.Func); ok {
-			spArg := slot
-			if isBoundMethodWrapper(fn) {
-				spArg = slot + 1
-			}
-			if fullName, sp, isSp := spawners.LookupFunc(obj); isSp && (sp.CallbackArg == spArg || slices.Contains(sp.PayloadArgs, spArg)) {
+			if fullName, sp, isSp := spawners.LookupFunc(obj); isSp && (sp.CallbackArg == slot+shift || slices.Contains(sp.PayloadArgs, slot+shift)) {
 				if transferRank(transferSpawn) > transferRank(kind) {
 					kind = transferSpawn
 					targetName = fullName
@@ -2031,12 +2035,20 @@ func (st *question) forwardTargetEffect(caller *ssa.Function, target ssa.Value, 
 				continue
 			}
 		}
-		s := st.summary(fn)
-		if tk := s.transferKind(slot); tk.emitsTransfer() && transferRank(tk) > transferRank(kind) {
-			kind = tk
-			targetName = calleeName(fn)
+		targetFn := fn
+		if m := methodBehind(fn); m != nil {
+			targetFn = m
 		}
-		if isBoundMethodWrapper(fn) || isMethodThunk(fn) || s.leaks(slot) || s.transferKind(slot).emitsTransfer() {
+		s := st.summary(fn)
+		tk := s.transferKind(slot)
+		if tk == transferMove && isStdlibFunc(fn) {
+			tk = transferCrosses
+		}
+		if tk.emitsTransfer() && transferRank(tk) > transferRank(kind) {
+			kind = tk
+			targetName = calleeName(targetFn)
+		}
+		if isBoundMethodWrapper(fn) || isMethodThunk(fn) || s.leaks(slot) || tk.emitsTransfer() {
 			keeps = true
 		}
 	}
@@ -2148,7 +2160,7 @@ func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, 
 			if delegated {
 				continue
 			}
-			if !publishes {
+			if !publishes && !transferred {
 				fwdKind, fwdTarget, fwdKeeps := st.forwardTargetEffect(caller, callArgs[tIdx], cf.MethodName, cf.Slot)
 				if fwdKind != transferNone {
 					out.transferArgs = append(out.transferArgs, transferArgSpec{

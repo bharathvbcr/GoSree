@@ -6,8 +6,12 @@ import (
 	"go/token"
 	"go/types"
 	"maps"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"golang.org/x/tools/go/ssa"
 
@@ -1474,7 +1478,7 @@ func (g *graph) emitTransferEffect(ins ssa.Instruction, argIdx int, a ssa.Value,
 		}
 		g.transferWithOp(ins, a, token.NoPos, argIdx, what)
 		g.writtenCaptures(ins, a, "captured by a closure passed to "+targetName+", which may write it")
-	case transferSpawn, transferCrosses:
+	case transferSpawn:
 		var what string
 		if _, closure := a.(*ssa.MakeClosure); closure {
 			what = "captured by a goroutine started by " + targetName
@@ -1488,6 +1492,13 @@ func (g *graph) emitTransferEffect(ins ssa.Instruction, argIdx int, a ssa.Value,
 		}
 		g.transferWithOp(ins, a, token.NoPos, argIdx, what)
 		g.writtenCaptures(ins, a, "captured by a callback started by "+targetName+", which may write it")
+	case transferMove:
+		what := "passed to " + targetName + ", which passes it to a goroutine"
+		if viaHelper != "" {
+			what += " via " + viaHelper
+		}
+		g.transferWithOp(ins, a, token.NoPos, argIdx, what)
+		g.writtenCaptures(ins, a, "captured by a closure passed to "+targetName+", which may write it")
 	}
 }
 
@@ -1639,7 +1650,11 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				}
 			}
 			for k, s := range sums {
-				if tk := s.transferKind(i + 1); transferRank(tk) > transferRank(sumKind) {
+				tk := s.transferKind(i + 1)
+				if tk == transferMove && isStdlibFunc(targets[k]) {
+					tk = transferCrosses
+				}
+				if transferRank(tk) > transferRank(sumKind) {
 					sumKind = tk
 					sumName = calleeName(targets[k])
 				}
@@ -1787,11 +1802,15 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				continue
 			}
 		}
+		sumKind := sum.transferKind(i)
+		if sumKind == transferMove && (skipSpawned != nil || isStdlibFunc(fn) || (i == 0 && cc.Signature().Recv() != nil && sum.hasAnySpawn())) {
+			sumKind = transferCrosses
+		}
 		g.applyCallEffects(ins, cc, i, a, an, name, callArgEffect{
 			published:    published[i],
 			rc:           rc,
 			pubEscapeMsg: "passed to " + name + ", which publishes it and may also retain or share it" + note,
-			summaryKind:  sum.transferKind(i),
+			summaryKind:  sumKind,
 			summaryName:  name,
 			summarySlot:  i,
 			leaks:        sum.leaks(i),
@@ -1969,8 +1988,13 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 		}
 		var sumKind transferKind
 		var sumName string
+		allStdlib := allTargetsStdlib(targets)
 		for k, s := range sums {
-			if tk := s.transferKind(i); transferRank(tk) > transferRank(sumKind) {
+			tk := s.transferKind(i)
+			if tk == transferMove && (allStdlib || (i == 0 && cc.Signature().Recv() != nil && s.hasAnySpawn())) {
+				tk = transferCrosses
+			}
+			if transferRank(tk) > transferRank(sumKind) {
 				sumKind = tk
 				sumName = calleeName(targets[k].fn)
 				if len(targets) > 1 {
@@ -2684,11 +2708,15 @@ func (g *graph) callOfGlobalFact(ins ssa.Instruction, cc *ssa.CallCommon, result
 			g.writtenCaptures(ins, a, "captured by a callback started by "+h.name+", which may write it")
 			continue
 		}
+		sumKind := sum.transferKind(i)
+		if sumKind == transferMove && gv.Pkg != nil && gv.Pkg.Pkg != nil && isStdlibPkgPath(gv.Pkg.Pkg.Path()) {
+			sumKind = transferCrosses
+		}
 		g.applyCallEffects(ins, cc, i, a, an, name, callArgEffect{
 			published:    published[i],
 			rc:           rc,
 			pubEscapeMsg: "passed to " + name,
-			summaryKind:  sum.transferKind(i),
+			summaryKind:  sumKind,
 			summaryName:  name,
 			summarySlot:  i,
 			leaks:        sum.leaks(i),
@@ -2709,4 +2737,56 @@ func (g *graph) callOfGlobalFact(ins ssa.Instruction, cc *ssa.CallCommon, result
 			g.add(g.val(result), ev(evForeign, ins, "result of "+name))
 		}
 	}
+}
+
+var stdlibPkgCache sync.Map
+
+// isStdlibPkgPath reports whether pkgPath resolves to a package under GOROOT/src.
+func isStdlibPkgPath(pkgPath string) bool {
+	if pkgPath == "" {
+		return false
+	}
+	if v, ok := stdlibPkgCache.Load(pkgPath); ok {
+		return v.(bool)
+	}
+	root := runtime.GOROOT()
+	isStd := false
+	if root != "" {
+		if info, err := os.Stat(filepath.Join(root, "src", filepath.FromSlash(pkgPath))); err == nil && info.IsDir() {
+			isStd = true
+		}
+	}
+	stdlibPkgCache.Store(pkgPath, isStd)
+	return isStd
+}
+
+func isStdlibFunc(fn *ssa.Function) bool {
+	if fn == nil {
+		return false
+	}
+	if m := methodBehind(fn); m != nil {
+		fn = m
+	}
+	if orig := fn.Origin(); orig != nil {
+		fn = orig
+	}
+	if fn.Pkg != nil && fn.Pkg.Pkg != nil {
+		return isStdlibPkgPath(fn.Pkg.Pkg.Path())
+	}
+	if obj, ok := fn.Object().(*types.Func); ok && obj.Pkg() != nil {
+		return isStdlibPkgPath(obj.Pkg().Path())
+	}
+	return false
+}
+
+func allTargetsStdlib(targets []calledFunc) bool {
+	if len(targets) == 0 {
+		return false
+	}
+	for _, t := range targets {
+		if !isStdlibFunc(t.fn) {
+			return false
+		}
+	}
+	return true
 }

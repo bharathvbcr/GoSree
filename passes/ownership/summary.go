@@ -12,7 +12,6 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
-	"github.com/bharathvbcr/gosree/internal/spawners"
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
@@ -32,16 +31,19 @@ const (
 	transferNone transferKind = iota
 	transferIso
 	transferSpawn
+	transferMove
 	transferCrosses
 )
 
-// transferRank orders transfer kinds from weakest (0) to strongest (3) for monotone merging:
-// transferNone < transferCrosses < transferSpawn < transferIso.
+// transferRank orders transfer kinds from weakest (0) to strongest (4) for monotone merging:
+// transferNone < transferCrosses < transferMove < transferSpawn < transferIso.
 func transferRank(k transferKind) int {
 	switch k {
 	case transferIso:
-		return 3
+		return 4
 	case transferSpawn:
+		return 3
+	case transferMove:
 		return 2
 	case transferCrosses:
 		return 1
@@ -51,11 +53,7 @@ func transferRank(k transferKind) int {
 }
 
 func (k transferKind) emitsTransfer() bool {
-	return k == transferIso || k == transferSpawn
-}
-
-func isSpawnTransferEvent(e event) bool {
-	return e.kind == evTransfer && strings.Contains(e.desc, "goroutine")
+	return k == transferIso || k == transferSpawn || k == transferMove
 }
 
 func isSigSpawnTransferEvent(e event) bool {
@@ -70,7 +68,7 @@ func mergeTransferKind(a, b transferKind) transferKind {
 }
 
 func transferKindsFromFact(f FuncFact) []transferKind {
-	n := max(len(f.Iso), len(f.Spawns), len(f.Crosses))
+	n := max(len(f.Iso), len(f.Spawns), len(f.Moves), len(f.Crosses))
 	if n == 0 {
 		return nil
 	}
@@ -81,6 +79,8 @@ func transferKindsFromFact(f FuncFact) []transferKind {
 			out[i] = transferIso
 		case i < len(f.Spawns) && f.Spawns[i]:
 			out[i] = transferSpawn
+		case i < len(f.Moves) && f.Moves[i]:
+			out[i] = transferMove
 		case i < len(f.Crosses) && f.Crosses[i]:
 			out[i] = transferCrosses
 		}
@@ -125,6 +125,11 @@ type FuncFact struct {
 	ReleasesGlobal bool
 	// Crosses[i]: parameter i (of any type) reaches a goroutine boundary (evTransfer) in the callee.
 	Crosses []bool
+	// Moves[i]: the function starts a goroutine with parameter i itself, by argument or capture, and
+	// may return before that goroutine is done with it (movesParams). Narrower than Crosses, which
+	// also holds for memory that merely shares a region with the parameter, and for a helper that
+	// waits: only Moves makes the argument the goroutine's at the call.
+	Moves []bool
 	// Links are the parameters and results whose memory the function joins, as root.Add(child) or
 	// root.First() do (see Link).
 	Links []Link
@@ -213,7 +218,7 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if f.FutureWait != "" {
 		flags |= 1 << 6
 	}
-	hasV3 := len(f.CallForwards) > 0
+	hasV3 := len(f.Moves) > 0 || len(f.CallForwards) > 0
 	if hasV3 {
 		flags |= 1 << 7
 	}
@@ -258,12 +263,15 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = append(buf, f.FutureWait...)
 	}
 	if hasV3 {
-		buf = binary.AppendUvarint(buf, uint64(len(f.CallForwards)))
-		for _, cf := range f.CallForwards {
-			buf = binary.AppendVarint(buf, int64(cf.TargetParam))
-			buf = appendStringBytes(buf, cf.MethodName)
-			buf = binary.AppendVarint(buf, int64(cf.Slot))
-			buf = binary.AppendVarint(buf, int64(cf.ArgParam))
+		buf = appendBoolBits(buf, f.Moves)
+		if len(f.CallForwards) > 0 {
+			buf = binary.AppendUvarint(buf, uint64(len(f.CallForwards)))
+			for _, cf := range f.CallForwards {
+				buf = binary.AppendVarint(buf, int64(cf.TargetParam))
+				buf = appendStringBytes(buf, cf.MethodName)
+				buf = binary.AppendVarint(buf, int64(cf.Slot))
+				buf = binary.AppendVarint(buf, int64(cf.ArgParam))
+			}
 		}
 	}
 	return buf, nil
@@ -407,46 +415,54 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		f.FutureWait = ""
 	}
 	if hasV3 {
-		// Every CallForwardRule takes at least 4 bytes (TargetParam, MethodName len, Slot, ArgParam).
-		nCF, r := binary.Uvarint(rest)
-		if r <= 0 || nCF > 1<<20 || nCF > uint64(len(rest)-r)/4 {
-			return errors.New("corrupt FuncFact callForwards length")
+		if f.Moves, rest, err = readBoolBits(rest); err != nil {
+			return err
 		}
-		rest = rest[r:]
-		if nCF > 0 {
-			f.CallForwards = make([]CallForwardRule, int(nCF))
-			for i := range f.CallForwards {
-				tp, nr := binary.Varint(rest)
-				if nr <= 0 {
-					return errors.New("truncated FuncFact callForward targetParam")
+		if len(rest) > 0 {
+			// Every CallForwardRule takes at least 4 bytes (TargetParam, MethodName len, Slot, ArgParam).
+			nCF, r := binary.Uvarint(rest)
+			if r <= 0 || nCF > 1<<20 || nCF > uint64(len(rest)-r)/4 {
+				return errors.New("corrupt FuncFact callForwards length")
+			}
+			rest = rest[r:]
+			if nCF > 0 {
+				f.CallForwards = make([]CallForwardRule, int(nCF))
+				for i := range f.CallForwards {
+					tp, nr := binary.Varint(rest)
+					if nr <= 0 {
+						return errors.New("truncated FuncFact callForward targetParam")
+					}
+					rest = rest[nr:]
+					mName, next, err := readStringBytes(rest)
+					if err != nil {
+						return err
+					}
+					rest = next
+					slot, nr := binary.Varint(rest)
+					if nr <= 0 {
+						return errors.New("truncated FuncFact callForward slot")
+					}
+					rest = rest[nr:]
+					ap, nr := binary.Varint(rest)
+					if nr <= 0 {
+						return errors.New("truncated FuncFact callForward argParam")
+					}
+					rest = rest[nr:]
+					f.CallForwards[i] = CallForwardRule{
+						TargetParam: int(tp),
+						MethodName:  mName,
+						Slot:        int(slot),
+						ArgParam:    int(ap),
+					}
 				}
-				rest = rest[nr:]
-				mName, next, err := readStringBytes(rest)
-				if err != nil {
-					return err
-				}
-				rest = next
-				slot, nr := binary.Varint(rest)
-				if nr <= 0 {
-					return errors.New("truncated FuncFact callForward slot")
-				}
-				rest = rest[nr:]
-				ap, nr := binary.Varint(rest)
-				if nr <= 0 {
-					return errors.New("truncated FuncFact callForward argParam")
-				}
-				rest = rest[nr:]
-				f.CallForwards[i] = CallForwardRule{
-					TargetParam: int(tp),
-					MethodName:  mName,
-					Slot:        int(slot),
-					ArgParam:    int(ap),
-				}
+			} else {
+				f.CallForwards = nil
 			}
 		} else {
 			f.CallForwards = nil
 		}
 	} else {
+		f.Moves = nil
 		f.CallForwards = nil
 	}
 	return nil
@@ -702,9 +718,18 @@ func (s *summary) hasAnyTransfer() bool {
 	return false
 }
 
+func (s *summary) hasAnySpawn() bool {
+	if s == nil || s.pessimistic {
+		return false
+	}
+	return slices.Contains(s.transferParam, transferSpawn)
+}
+
 func (s *summary) isIso(i int) bool { return s.transferKind(i) == transferIso }
 
 func (s *summary) spawns(i int) bool { return s.transferKind(i) == transferSpawn }
+
+func (s *summary) moves(i int) bool { return s.transferKind(i) == transferMove }
 
 func (s *summary) syncCalls(i int) bool {
 	if s.pessimistic || i >= len(s.syncCallParam) {
@@ -1230,6 +1255,8 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 		return k == evWrite || k == evRead || k == evReflectStruct || k == evRelease
 	}
 	s.releasesGlobal = g.releasesGlobal
+	moves := make([]bool, len(fn.Params))
+	st.movesParams(fn, g, moves)
 	for i, p := range fn.Params {
 		s.releaseParam[i] = i < len(g.releaseParams) && g.releaseParams[i]
 		if n := g.val(p); n != nil {
@@ -1258,15 +1285,13 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			// argument's event is in this parameter's region.
 			publishedAt := map[ssa.Instruction]bool{}
 			forwardedAt := map[ssa.Instruction]bool{}
-			hasTransfer := false
-			hasSpawnTransfer := false
+			hasCrosses := false
 			hasSigSpawnTransfer := false
 			for c := range g.region(n) {
 				for _, e := range c.Data {
 					if e.kind == evTransfer {
-						hasTransfer = true
-						if isSpawnTransferEvent(e) {
-							hasSpawnTransfer = true
+						if !e.accountedTo(i) && !isCapContractTransferWhat(e.desc) {
+							hasCrosses = true
 						}
 						if isSigSpawnTransferEvent(e) {
 							hasSigSpawnTransfer = true
@@ -1296,19 +1321,14 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			s.readParam[i] = fwdHas(g, n, isRead)
 			s.reflectParam[i] = fwdHas(g, n, isReflect)
 			s.releaseParam[i] = s.releaseParam[i] || fwdHas(g, n, isRelease)
-			isRecv := fn.Signature != nil && fn.Signature.Recv() != nil && i == 0
 			_, isSig := p.Type().Underlying().(*types.Signature)
-			isSpawnerTableFn := false
-			if obj, ok := fn.Object().(*types.Func); ok {
-				_, _, isSpawnerTableFn = spawners.LookupFunc(obj)
-			}
 			if s.transferParam[i] == transferNone {
 				switch {
 				case isSig && hasSigSpawnTransfer:
 					s.transferParam[i] = transferSpawn
-				case !isRecv && !isSpawnerTableFn && hasSpawnTransfer:
-					s.transferParam[i] = transferSpawn
-				case hasTransfer:
+				case moves[i]:
+					s.transferParam[i] = transferMove
+				case hasCrosses:
 					s.transferParam[i] = transferCrosses
 				}
 			}
