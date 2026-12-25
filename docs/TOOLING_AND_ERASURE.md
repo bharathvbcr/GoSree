@@ -16,7 +16,7 @@
 - [`passes/ownership`](../passes/ownership/ownership.go): `SAFE002`-`SAFE006`, `SAFE008`-`SAFE010` and `CAP003` capability and concurrency checks (`safeownership`)
 - [`passes/borrow`](../passes/borrow/borrow.go): `BORROW001`-`BORROW004` second-class borrow & NLL checks (`borrow`)
 - [`passes/errcheck`](../passes/errcheck/errcheck.go): `ERR001`-`ERR005` error-discipline checks (`safeerr`), solved by the Rust engine described in 1.5
-- [`passes/syncproto`](../passes/syncproto/syncproto.go): `SYNC001`-`SYNC003` sync-primitive protocol checks (`syncproto`)
+- [`passes/syncproto`](../passes/syncproto/syncproto.go): `SYNC001`-`SYNC004` sync-primitive protocol checks (`syncproto`)
 - [`internal/annot/stale`](../internal/annot/stale/stale.go): `SAFE007` for escape hatches that mute nothing (`safestale`); it requires the six passes above
 
 `cmd/gosree-gate` (1.6) runs this driver once per compiled package from inside `go build`.

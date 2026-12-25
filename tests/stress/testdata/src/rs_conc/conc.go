@@ -29,7 +29,7 @@ func Transfer(from, to *Acct, n int) {
 // 2. double Lock on a non-reentrant mutex: the lockset knows mu is held at the second Lock.
 func (a *Acct) Double() {
 	a.mu.Lock()
-	a.mu.Lock() // MISS(NORULE): self-deadlock; SAFE009's must-lockset holds a.mu here and says nothing; Rust deadlocks or panics (a draw)
+	a.mu.Lock() // HIT(SYNC004): self-deadlock caught by syncproto
 	a.bal++
 	a.mu.Unlock()
 	a.mu.Unlock()
@@ -37,7 +37,7 @@ func (a *Acct) Double() {
 
 // 3. unlock of an unlocked mutex: a fatal error at run time.
 func (a *Acct) Release() {
-	a.mu.Unlock() // MISS(NORULE): fatal error: sync: unlock of unlocked mutex; Rust has no unlock without a guard
+	a.mu.Unlock() // HIT(SYNC004): unheld unlock caught by syncproto
 }
 
 // 4. WaitGroup negative counter.
@@ -45,7 +45,7 @@ func Spawn(n int) {
 	var wg sync.WaitGroup
 	for range n {
 		go func() {
-			defer wg.Done() // MISS(NORULE): Add was never called: panic: sync: negative WaitGroup counter
+			defer wg.Done() // HIT(SYNC003): Add was never called: negative WaitGroup counter caught by syncproto
 		}()
 	}
 	wg.Wait()

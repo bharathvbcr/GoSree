@@ -1,16 +1,20 @@
 // Package syncproto implements a static synchronization primitive protocol analyzer.
 //
-// It checks three classes of concurrency protocol violations with zero runtime overhead:
+// It checks four classes of concurrency protocol violations with zero runtime overhead:
 //
 //   - SYNC001: Channel lifecycle violations (concurrent send-vs-close or concurrent
 //     close-vs-close across goroutines and helper callees, including select send cases).
 //     Concurrent close with receive, len, or cap is permitted.
 //   - SYNC002: Non-copyable sync and sync/atomic primitive overwrites or by-value copies
-//     after sharing across goroutines (covering all pointer-override sync and sync/atomic
-//     types in internal/kinds). Initial setup before goroutine spawn is permitted.
+//     (including value receivers, value parameters, and shared-primitive overwrites/copies
+//     covering all pointer-override sync and sync/atomic types in internal/kinds).
+//     Initial setup before goroutine spawn is permitted.
 //   - SYNC003: sync.WaitGroup protocol violations where a child goroutine (or helper)
 //     calls Add concurrently with Wait without a synchronization barrier (such as a
-//     channel handshake) ordering Add before Wait.
+//     channel handshake) ordering Add before Wait, or where a local non-escaping WaitGroup
+//     calls Done or Add(-n) and nothing calls Add.
+//   - SYNC004: sync.Mutex and sync.RWMutex: a Lock of what the function itself holds, and an Unlock of
+//     what is certainly not locked (see mutex.go for what counts as certain).
 package syncproto
 
 import (
@@ -32,8 +36,11 @@ const (
 	CategoryChan = "SYNC001"
 	// CategoryCopy flags overwrites or by-value copies of shared non-copyable sync/atomic primitives.
 	CategoryCopy = "SYNC002"
-	// CategoryWaitGroup flags sync.WaitGroup.Add calls that can race with Wait.
+	// CategoryWaitGroup flags sync.WaitGroup.Add calls that can race with Wait
+	// and local WaitGroup.Done/negative-Add calls without any Add.
 	CategoryWaitGroup = "SYNC003"
+	// CategoryMutex flags mutex self-deadlocks (double Lock) and unheld Unlock/RUnlock calls.
+	CategoryMutex = "SYNC004"
 )
 
 // ParamEffect is a bitmask of protocol effects a function may perform on one parameter.
@@ -44,7 +51,7 @@ const (
 	EffChanClose                           // closes channel parameter via builtin close
 	EffSyncWrite                           // overwrites (Store) or copies by value a sync/atomic parameter
 	EffWGAdd                               // calls (*sync.WaitGroup).Add (non-negative or unknown delta)
-	EffWGDone                              // calls (*sync.WaitGroup).Done
+	EffWGDone                              // calls (*sync.WaitGroup).Done or negative constant Add
 	EffWGWait                              // calls (*sync.WaitGroup).Wait
 	EffSpawnsParam                         // spawns a goroutine that receives or captures this parameter
 )
@@ -75,14 +82,15 @@ type Summary struct {
 	ChanViolations      int
 	SyncCopyViolations  int
 	WaitGroupViolations int
+	MutexViolations     int
 	Suppressed          int
 }
 
 // Analyzer checks channel lifecycle, non-copyable sync/atomic primitive overwrite/copy,
-// and sync.WaitGroup Add/Wait ordering protocols.
+// sync.WaitGroup protocols, and sync.Mutex/sync.RWMutex lock/unlock discipline.
 var Analyzer = &analysis.Analyzer{
 	Name:       "syncproto",
-	Doc:        "check sync primitive protocols: channel send/close, non-copyable sync/atomic overwrites, WaitGroup Add/Wait ordering (SYNC001-SYNC003)",
+	Doc:        "check sync primitive protocols: channel send/close, non-copyable sync/atomic copies/overwrites, WaitGroup protocols, mutex lock/unlock discipline (SYNC001-SYNC004)",
 	Run:        run,
 	Requires:   []*analysis.Analyzer{annot.Analyzer, buildssa.Analyzer},
 	FactTypes:  []analysis.Fact{(*FuncFact)(nil)},
@@ -102,6 +110,8 @@ func run(pass *analysis.Pass) (any, error) {
 	st := newState(pass, ix, ssaProg)
 	st.computeSummaries()
 	st.exportFacts()
+	st.checkMutexes()
+	st.checkUnaddedWaitGroups()
 	st.checkAll()
 
 	return st.summary, nil
@@ -189,6 +199,8 @@ func (st *state) report(pos token.Pos, cat, msg string, related ...analysis.Rela
 		st.summary.SyncCopyViolations++
 	case CategoryWaitGroup:
 		st.summary.WaitGroupViolations++
+	case CategoryMutex:
+		st.summary.MutexViolations++
 	}
 	st.pass.Report(analysis.Diagnostic{
 		Pos:      pos,
