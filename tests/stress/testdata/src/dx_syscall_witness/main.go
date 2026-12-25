@@ -31,6 +31,6 @@ func main() {
 	x := 7
 	v := &victim{p: &x}
 	addr := reflect.ValueOf(&v.buf).Pointer()           // HIT(SAFE001): Value.Pointer exposes the raw address
-	syscall.Syscall(syscall.SYS_READ, r.Fd(), addr, 16) // HIT(SAFE001): raw syscall writes 16 bytes at a uintptr address into an 8-byte field
+	syscall.Syscall(syscall.SYS_READ, r.Fd(), addr, 16) // HIT(SAFE001): raw syscall.Syscall bypasses Go's memory safety
 	println(*v.p)
 }

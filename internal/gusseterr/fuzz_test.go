@@ -122,10 +122,6 @@ func (r *irReader) u8() uint8 {
 	return b
 }
 
-func (r *irReader) u32() uint32 {
-	return uint32(r.u8()) | uint32(r.u8())<<8 | uint32(r.u8())<<16 | uint32(r.u8())<<24
-}
-
 func (r *irReader) intN(n int) int {
 	if n <= 1 {
 		return 0
