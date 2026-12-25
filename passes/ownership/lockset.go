@@ -1705,6 +1705,18 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 		}
 		return
 	}
+	if b, ok := cc.Value.(*ssa.Builtin); ok {
+		// A builtin runs no function, so it unlocks nothing: a package mutex held before it is held
+		// after it. One that may put an argument in memory or give it back can still hand on a mutex
+		// under a name with no path here (ms = append(ms, &s.mu); ms[0].Unlock()), and an unlock by
+		// that name is not seen. The locks those arguments reach are given up here.
+		if !builtinKeepsNothing(b.Name()) {
+			for _, a := range cc.Args {
+				st.killForRegion(ins.Parent(), s, a)
+			}
+		}
+		return
+	}
 	if callsCutVariable(cc) {
 		// What the variable may hold includes a closure made here over any of this function's
 		// values, and run here or as a goroutine it may unlock any of them: nothing is known to
@@ -1937,6 +1949,16 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 	for k, m := range held {
 		s[k] = max(s[k], m)
 	}
+}
+
+// builtinKeepsNothing reports whether a builtin neither stores its arguments nor returns memory they
+// reach. The others (append, copy, the unsafe ones, ssa:wrapnilchk) may.
+func builtinKeepsNothing(name string) bool {
+	switch name {
+	case "cap", "clear", "close", "complex", "delete", "imag", "len", "max", "min", "print", "println", "real", "recover":
+		return true
+	}
+	return false
 }
 
 // valuesHere gives the guard paths, in the function here, of what is steps on from a value v that
