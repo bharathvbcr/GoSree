@@ -50,8 +50,9 @@ func (st *state) usedLate(gs *guardState, fn *ssa.Function, ins ssa.Instruction,
 	return false
 }
 
-// runsLate reports whether ins is a deferred call or a go statement that may run without mu, which is held at ins, and the walk that forgets mu at a builtin
-// does not hold it there. It is usedLate for a check that looks at the use and not at what is read.
+// runsLate reports whether ins is a deferred call or a go statement that may run without mu, which is
+// held at ins, and the walk that forgets mu at a builtin does not hold it there. It is usedLate for a
+// check that looks at the use and not at what is read.
 func (st *state) runsLate(gs *guardState, fn *ssa.Function, ins ssa.Instruction, mu guardPath) bool {
 	if g, ok := mu.root.(*ssa.Global); !ok || !st.mutexUses(gs).soleNamed(g, mu.steps) {
 		return false
