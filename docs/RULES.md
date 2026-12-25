@@ -52,7 +52,13 @@ Every finding makes the `gosree` driver exit with status 3 (`cmd/gosree/prefligh
 - Compiler directives that alter linkage or escape analysis (`//go:linkname`, `//go:noescape`).
 - Go 1.28 cgo bindings (`GOEXPERIMENT=cgobindings`): the pragmas `//cgo:dynload`, `//cgo:func` and `//cgo:var`, and uses of `runtime/cgo.Open` and `runtime/cgo.Library`. `runtime/cgo.Handle` stays allowed. As with other cgo code, the go command replaces the file before analysis and drops the pragmas, so a loaded package is reported at `cgo.Open`, `cgo.Library` and the generated files; the pragmas are reported where the source itself is analysed.
 - Assembly functions declared without a Go body (`func asmFunc()`).
-- Reflection that writes or exposes raw memory: `reflect.NewAt`, `Copy`, `Swapper`, `SliceAt`, `SliceHeader`/`StringHeader`, and the `reflect.Value` methods `Set*`, `UnsafeAddr`, `UnsafePointer`, `Pointer`, `Addr`, `Clear`, `Grow`, `Send`, `TrySend`.
+- Raw system calls: `syscall.Syscall*` and `syscall.RawSyscall*`, whose arguments are untyped addresses. The functions of the same names in `golang.org/x/sys` are not recognized.
+- Calls through reflection, which the other rules cannot follow: the `reflect.Value` methods `Call`, `CallSlice` and `MethodByName`.
+- Reflection that writes or exposes raw memory: `reflect.NewAt`, `Copy`, `Swapper`, `SliceAt`, `Select`, `SliceHeader`/`StringHeader`, and the `reflect.Value` methods `Set*`, `UnsafeAddr`, `UnsafePointer`, `Pointer`, `Addr`, `Clear`, `Grow`, `Send`, `TrySend`.
+
+The `reflect.Value` methods count on an interface receiver too, when `reflect.Value` implements the interface and the package imports `reflect`, or when another package visibly puts a `reflect.Value` there: it declares the interface and converts one to it, or it returns one from a function this package uses.
+
+**Files the build leaves out.** Go files that a `//go:build` line, a `GOOS`/`GOARCH` suffix or a missing cgo keeps out of the package are checked for `SAFE001` as well, by syntax alone, in the standalone driver, `go vet` and `gosree-gate`. No other rule runs on them. A `reflect.Value` is recognized there only when the file itself declares the variable as one or assigns it from a `reflect` constructor. A file that does not parse is itself a finding, because it was not checked. A directory whose files are all left out is not covered: run with the `GOOS` or `-tags` that includes them.
 
 Unsafe memory operations bypass static capability guarantees and permit arbitrary memory corruption and type confusion.
 

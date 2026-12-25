@@ -133,6 +133,14 @@ func run(rawArgs []string) int {
 		fmt.Fprintf(os.Stderr, "gosree-gate: %v\n", err)
 		return pipeline.ExitFindings
 	}
+	if !vetxOnly {
+		// The compiler is not given the files a build constraint excludes, so find them here.
+		cfg.IgnoredFiles, err = excludedSiblingFiles(ca)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gosree-gate: looking for build-excluded files: %v\n", err)
+			return pipeline.ExitFindings
+		}
+	}
 	if err := writeUnitcheckerConfig(cfg, cfgPath); err != nil {
 		fmt.Fprintf(os.Stderr, "gosree-gate: failed to write unitchecker config: %v\n", err)
 		return pipeline.ExitFindings
