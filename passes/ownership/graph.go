@@ -90,6 +90,9 @@ type transfer struct {
 	// holding guardedSlot's mutex, skipping exempt stores (guardExempt) and SAFE002/SAFE004.
 	guardedStore bool
 	guardedSlot  slot
+	// kept: context.WithValue stores the value in a context that stays with this goroutine
+	// (keptInContext). If this function owns the value, it may go on using it (checkKept).
+	kept bool
 }
 
 type graph struct {
@@ -97,6 +100,7 @@ type graph struct {
 	fn         *ssa.Function
 	alias      *alias.Graph[[]event]
 	transfers  []transfer
+	keptAt     map[ssa.Instruction]bool // the instructions of the transfers that are kept
 	final      map[ssa.Value]bool
 	ownedFree  bool
 	rev        map[*node][]*node
@@ -1480,11 +1484,14 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 			if _, isConst := payload.(*ssa.Const); isConst || g.st.cls.Shareable(payload.Type()) {
 				continue
 			}
-			if g.st.keptInContext(g.fn, ins, false) {
-				g.add(g.val(payload), ev(evEscape, ins, "kept in a context by context.WithValue"))
-				continue
-			}
 			g.transferPublish(ins, payload, idx, spec.what, spec.freezesToImm)
+			if g.st.keptInContext(g.fn, ins) {
+				g.transfers[len(g.transfers)-1].kept = true
+				if g.keptAt == nil {
+					g.keptAt = map[ssa.Instruction]bool{}
+				}
+				g.keptAt[ins] = true
+			}
 			g.writtenCaptures(ins, payload, "captured by a closure "+spec.what+", which may write it")
 		}
 	}

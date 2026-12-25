@@ -1099,9 +1099,6 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 					}
 				}
 				if rc, hasContract := st.ask().resolveCallContract(bodyFn, cc); hasContract {
-					if st.keptInContext(bodyFn, ins, true) {
-						rc.publishArgs = nil
-					}
 					for _, spec := range rc.publishArgs {
 						if spec.delegatedToCallers || spec.argIdx < 0 || spec.argIdx >= len(cc.Args) {
 							continue

@@ -12,9 +12,209 @@ import (
 // to stay with this goroutine. Every function here that has a race in it is reported.
 //
 // unseen, callees and callbacks lead the context to a goroutine in some roundabout way; kept is mostly
-// contexts that stay. The reports in h5 and k9 are false alarms, as they are for any stored value.
+// contexts that stay. In owned the value is shared before it is stored, or goes to another goroutine on
+// some other way through the function. The reports in h5, k9 and l6 are false alarms, as they are for
+// any stored value.
 func TestContextUses(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"owned/owned.go": `package owned
+
+import (
+	"context"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type T struct{ N int }
+type K struct{}
+
+func use(ctx context.Context) { ctx.Value(K{}).(*T).N++ }
+func work(t *T)               { t.N++ }
+func newT() *T                { return &T{} }
+
+func n1(w http.ResponseWriter, r *http.Request, next http.Handler) {
+	j := &T{}
+	if r.Header.Get("Async") != "" {
+		go work(j)
+		w.WriteHeader(202)
+		return
+	}
+	next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), K{}, j)))
+	j.N++
+}
+func n2(ctx context.Context, ch chan *T, c bool) {
+	t := &T{}
+	if c {
+		ch <- t
+	} else {
+		use(context.WithValue(ctx, K{}, t))
+	}
+}
+func n3(ctx context.Context, ch chan *T, k int) {
+	t := newT()
+	switch k {
+	case 0:
+		ch <- t
+	default:
+		use(context.WithValue(ctx, K{}, t))
+		t.N++
+	}
+}
+func n4(ctx context.Context, ch chan *T) {
+	t := &T{}
+	select {
+	case ch <- t:
+	default:
+		use(context.WithValue(ctx, K{}, t))
+	}
+}
+func n5(ctx context.Context, p *atomic.Pointer[T], c bool) {
+	t := &T{}
+	if c {
+		p.Store(t)
+		return
+	}
+	use(context.WithValue(ctx, K{}, t))
+}
+func n6(ctx context.Context, ch chan *T) {
+	for i := range 9 {
+		t := &T{}
+		if i > 3 {
+			ch <- t
+			continue
+		}
+		use(context.WithValue(ctx, K{}, t))
+		t.N++
+	}
+}
+func n7(ctx context.Context, ch chan *T) {
+	t := &T{}
+	for i := range 9 {
+		if i > 3 {
+			ch <- t // want "SAFE003"
+			continue
+		}
+		use(context.WithValue(ctx, K{}, t))
+	}
+}
+func n8(ctx context.Context, c bool) {
+	n := 0
+	f := func() { n++ }
+	if c {
+		go f()
+		return
+	}
+	ctx = context.WithValue(ctx, K{}, f)
+	_ = ctx.Err()
+}
+func n9(ctx context.Context, ch chan *T) {
+	t := &T{}
+	use(context.WithValue(ctx, K{}, t))
+	defer func() { ch <- t }() // want "SAFE003" "SAFE002"
+}
+func o1(ctx context.Context) {
+	t := &T{}
+	defer func() { go work(t) }() // want "SAFE002" "SAFE003"
+	use(context.WithValue(ctx, K{}, t)) // want "SAFE004"
+}
+
+//gosree:iso t
+func o2(ctx context.Context, ch chan *T, t *T, c bool) {
+	if c {
+		ch <- t
+		return
+	}
+	use(context.WithValue(ctx, K{}, t))
+}
+
+var sink *T // want "SAFE006"
+
+func o3(ctx context.Context) {
+	t := &T{}
+	c := context.WithValue(ctx, K{}, t) // want "SAFE002" "SAFE004"
+	sink = t // want "SAFE003"
+	use(c)
+}
+
+type hold struct{ t *T }
+
+func o4(ctx context.Context, ch chan *hold) {
+	t := &T{}
+	c := context.WithValue(ctx, K{}, t)
+	ch <- &hold{t} // want "SAFE003"
+	use(c)
+}
+
+type S struct {
+	cur atomic.Pointer[T]
+	mu  sync.Mutex
+	m   map[string]*T
+	sm  sync.Map
+	st  *T
+}
+
+func hit(ctx context.Context) {
+	if st, ok := ctx.Value(K{}).(*T); ok {
+		st.N++
+	}
+}
+func (s *S) r1(ctx context.Context) { st := s.cur.Load(); hit(context.WithValue(ctx, K{}, st)) } // want "SAFE002"
+func (s *S) r2(w http.ResponseWriter, r *http.Request, next http.Handler) {
+	s.mu.Lock()
+	st := s.m["a"]
+	s.mu.Unlock()
+	next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), K{}, st))) // want "SAFE002"
+}
+func (s *S) r3(ctx context.Context) { v, _ := s.sm.Load("a"); hit(context.WithValue(ctx, K{}, v)) } // want "SAFE002"
+func r4(mux *http.ServeMux) {
+	st := &T{}
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		hit(context.WithValue(r.Context(), K{}, st)) // want "SAFE002"
+	})
+}
+func r5(next http.Handler) http.Handler {
+	st := &T{}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), K{}, st))) // want "SAFE002"
+	})
+}
+func (s *S) r6(w http.ResponseWriter, r *http.Request, next http.Handler) {
+	next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), K{}, s.st))) // want "SAFE002"
+}
+func bad(w http.ResponseWriter, r *http.Request) { go hit(r.Context()) } // want "SAFE002"
+
+var routes = map[string]http.HandlerFunc{"a": bad}
+var root http.Handler = http.HandlerFunc(bad) // want "SAFE006"
+
+func q1(w http.ResponseWriter, r *http.Request) {
+	t := &T{}
+	routes[r.URL.Path](w, r.WithContext(context.WithValue(r.Context(), K{}, t)))
+	t.N++ // want "SAFE003"
+}
+func q2(w http.ResponseWriter, r *http.Request) {
+	t := &T{}
+	root.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), K{}, t)))
+	t.N++ // want "SAFE003"
+}
+func q3(next http.Handler) http.Handler {
+	h := http.TimeoutHandler(next, time.Second, "")
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t := &T{}
+		h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), K{}, t)))
+		t.N++ // want "SAFE003"
+	})
+}
+
+type mw struct{ next http.Handler }
+
+func (m *mw) ServeHTTP(w http.ResponseWriter, r *http.Request) { // want ServeHTTP:"ownership summary"
+	t := &T{}
+	m.next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), K{}, t)))
+	t.N++
+}
+`,
 		"unseen/unseen.go": `package unseen
 
 import (
@@ -308,8 +508,8 @@ var bg = context.Background()
 var sink any // want "SAFE006"
 
 func use(c context.Context) { c.Value(K{}).(*T).N++ }
-func k1()                   { t := &T{}; c := context.WithValue(bg, K{}, t); use(c); go func() { t.N++ }(); use(c) } // want "SAFE004"
-func k2(ch chan *T)         { t := &T{}; c := context.WithValue(bg, K{}, t); use(c); ch <- t; use(c) } // want "SAFE004"
+func k1()                   { t := &T{}; c := context.WithValue(bg, K{}, t); use(c); go func() { t.N++ }(); use(c) } // want "SAFE003"
+func k2(ch chan *T)         { t := &T{}; c := context.WithValue(bg, K{}, t); use(c); ch <- t; use(c) } // want "SAFE003"
 func k3() {
 	t := &T{}
 	c := context.WithValue(bg, K{}, t)
@@ -318,7 +518,7 @@ func k3() {
 	use(c)
 	t.N++
 }
-func k4(ch chan *T) { t := &T{}; c := context.WithValue(bg, K{}, t); use(c); t.N++; ch <- t } // want "SAFE004"
+func k4(ch chan *T) { t := &T{}; c := context.WithValue(bg, K{}, t); use(c); t.N++; ch <- t } // want "SAFE003"
 func k5() {
 	n := 0
 	t := &T{p: &n}
@@ -372,8 +572,8 @@ func l5(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
 	next(w, r)
 	t.N = 1 // want "SAFE003"
 }
-func put(c context.Context, t *T) { d := context.WithValue(c, K{}, t); use(d) }
-func l6()                         { t := &T{}; put(bg, t); t.N = 1 }
+func put(c context.Context, t *T) { d := context.WithValue(c, K{}, t); use(d) } // want "SAFE002"
+func l6()                         { t := &T{}; put(bg, t); t.N = 1 } // want "SAFE003"
 func l7()                         { t := &T{}; go put(bg, t); t.N = 1 } // want "SAFE002" "SAFE004" "SAFE003"
 func l8() {
 	t := &T{}
@@ -431,7 +631,7 @@ func m8() {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	analysistest.Run(t, dir, ownership.Analyzer, "unseen", "callees", "callbacks", "kept")
+	analysistest.Run(t, dir, ownership.Analyzer, "unseen", "callees", "callbacks", "kept", "owned")
 }
 
 func TestContextWithValueEscapeGating(t *testing.T) {

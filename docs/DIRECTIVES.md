@@ -67,7 +67,7 @@ In addition to function parameter directives, GoSree automatically treats public
 - `(*sync/atomic.Value).Store(x)`, `Swap`, `CompareAndSwap` / `Load()`: Follows the same affine-store and immutable-load capability contract as `atomic.Pointer`.
 - `(*sync.Map).Store(k, v)`, `LoadOrStore`, `Swap`, `CompareAndSwap`: Storing non-shareable keys or values moves ownership into the map (`SAFE003`).
 - `(*sync.Pool).Put(x)` / `Get()`: `Put` moves ownership into the pool (`SAFE003`); `Get` yields fresh, uniquely-owned `\iso` memory.
-- `context.WithValue(ctx, k, v)`: Storing non-shareable pointers into a `Context` moves them into the shared context, unless every use of the context is known to stay with this goroutine: in the same function, or in functions of the same package that neither store it, return it nor start a goroutine with it.
+- `context.WithValue(ctx, k, v)`: Storing non-shareable pointers into a `Context` moves them into the shared context, unless this function owns the value and every use of the context is known to stay with this goroutine: in the same function, in functions of the same package that neither store it, return it nor start a goroutine with it, or in an `http.Handler` that is not known, which is trusted (see [SAFE003](RULES.md#safe003-use-after-move)).
 
 ---
 

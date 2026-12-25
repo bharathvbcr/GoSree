@@ -1,8 +1,10 @@
 package ownership
 
 import (
+	"fmt"
 	"go/token"
 	"go/types"
+	"slices"
 
 	"golang.org/x/tools/go/ssa"
 )
@@ -11,8 +13,11 @@ import (
 // has the context can hand it to another goroutine. contextUses finds the calls for which that is known
 // not to happen, because every use of the context, and of what is read from it, is in the function that
 // makes it or in functions of this package that it is passed to, and none of them stores it, returns it,
-// starts a goroutine with it or passes it to code that is not known. The value is then only kept by the
-// context (keptInContext).
+// starts a goroutine with it or passes it to code that is not known (keptInContext).
+//
+// Only the move is waived. The value still has to be owned where it is stored, since the context of
+// each request may hold one that all of them share. An owner may go on using it, until it hands the
+// value itself to someone else while the context may still lead to it (checkKept).
 //
 // One thing is taken on trust: an http.Handler that is not known is done with the request when it
 // returns. docs/RULES.md says so (SAFE003).
@@ -21,20 +26,18 @@ import (
 const contextUseBudget = 2000
 
 type contextUses struct {
-	st *state
-	// early: the contract index is being built, so the targets of a call cannot be asked for.
-	early bool
+	st    *state
 	seen  map[ssa.Value]bool
 	steps int
 }
 
 // keptInContext reports whether ins, in fn, is a call of context.WithValue that does not move the value.
-func (st *state) keptInContext(fn *ssa.Function, ins ssa.Instruction, early bool) bool {
+func (st *state) keptInContext(fn *ssa.Function, ins ssa.Instruction) bool {
 	c, ok := ins.(*ssa.Call)
 	if !ok || contextFunc(c.Call.StaticCallee()) != "WithValue" {
 		return false
 	}
-	u := &contextUses{st: st, early: early, seen: map[ssa.Value]bool{}}
+	u := &contextUses{st: st, seen: map[ssa.Value]bool{}}
 	return u.stays(c, fn)
 }
 
@@ -217,22 +220,12 @@ func (u *contextUses) body(fn *ssa.Function) *ssa.Function {
 }
 
 // handler reports whether the http.Handler or http.HandlerFunc called by cc is done with the request v
-// when it returns. Those that it is known to be are followed. One that is not known is trusted.
+// when it returns. Those that it is known to be are followed. One that is not known is trusted, unless
+// it comes from a variable, a map or a slice of this package, or is http.TimeoutHandler's, which leaves
+// a goroutine running.
 func (u *contextUses) handler(v ssa.Value, cc *ssa.CallCommon, fn *ssa.Function) bool {
-	if u.early || !isRequestPtr(v.Type()) {
+	if !isRequestPtr(v.Type()) || ownHandler(cc.Value, map[ssa.Value]bool{}) {
 		return false
-	}
-	if cc.IsInvoke() {
-		targets, spawns, complete, cut := u.st.interfaceCallTargets(fn, cc)
-		if cut || len(spawns) > 0 || complete && len(targets) == 0 {
-			return false
-		}
-		for _, t := range targets {
-			if body := u.body(t); body == nil || !u.into(v, cc.Args, body, 1) {
-				return false
-			}
-		}
-		return true
 	}
 	q := u.st.ask()
 	leaves, _ := q.origins(fn, cc.Value)
@@ -240,16 +233,169 @@ func (u *contextUses) handler(v ssa.Value, cc *ssa.CallCommon, fn *ssa.Function)
 		return false
 	}
 	for _, l := range leaves {
-		f, ok := l.v.(*ssa.Function)
-		if mc, isClosure := l.v.(*ssa.MakeClosure); isClosure {
-			f, ok = mc.Fn.(*ssa.Function), true
+		if ownHandler(l.v, map[ssa.Value]bool{}) {
+			return false
 		}
-		if !ok {
-			continue // where the walk ended without a function
+		f, _ := l.v.(*ssa.Function)
+		if mc, ok := l.v.(*ssa.MakeClosure); ok {
+			f = mc.Fn.(*ssa.Function)
+		}
+		if f == nil {
+			continue // boxed, or where the walk ended
 		}
 		if body := u.body(f); body == nil || !u.into(v, cc.Args, body, 0) {
 			return false
 		}
 	}
+	if !cc.IsInvoke() {
+		return true
+	}
+	targets, spawns, complete, cut := u.st.interfaceCallTargets(fn, cc)
+	if cut || len(spawns) > 0 || complete && len(targets) == 0 {
+		return false
+	}
+	for _, t := range targets {
+		if body := u.body(t); body == nil || !u.into(v, cc.Args, body, 1) {
+			return false
+		}
+	}
 	return true
+}
+
+// ownHandler reports whether the handler v comes from a package variable, a map, a slice or
+// http.TimeoutHandler.
+func ownHandler(v ssa.Value, seen map[ssa.Value]bool) bool {
+	if seen[v] {
+		return false
+	}
+	seen[v] = true
+	switch x := v.(type) {
+	case *ssa.Global, *ssa.Lookup, *ssa.Index, *ssa.IndexAddr, *ssa.Next:
+		return true
+	case *ssa.Call:
+		f := x.Call.StaticCallee()
+		if f == nil {
+			return false
+		}
+		obj, ok := f.Object().(*types.Func)
+		return ok && obj.FullName() == "net/http.TimeoutHandler"
+	case *ssa.Extract:
+		return ownHandler(x.Tuple, seen)
+	case *ssa.ChangeType:
+		return ownHandler(x.X, seen)
+	case *ssa.ChangeInterface:
+		return ownHandler(x.X, seen)
+	case *ssa.MakeInterface:
+		return ownHandler(x.X, seen)
+	case *ssa.TypeAssert:
+		return ownHandler(x.X, seen)
+	case *ssa.FieldAddr:
+		return ownHandler(x.X, seen)
+	case *ssa.Field:
+		return ownHandler(x.X, seen)
+	case *ssa.UnOp:
+		return ownHandler(x.X, seen)
+	case *ssa.Phi:
+		return slices.ContainsFunc(x.Edges, func(e ssa.Value) bool { return ownHandler(e, seen) })
+	case *ssa.FreeVar:
+		f := x.Parent()
+		i := slices.Index(f.FreeVars, x)
+		if f.Referrers() == nil {
+			return false
+		}
+		for _, r := range *f.Referrers() {
+			if mc, ok := r.(*ssa.MakeClosure); ok && mc.Fn == f && ownHandler(mc.Bindings[i], seen) {
+				return true
+			}
+		}
+	case *ssa.Alloc:
+		for _, r := range *x.Referrers() {
+			if s, ok := r.(*ssa.Store); ok && s.Addr == x && ownHandler(s.Val, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkKept checks a value that context.WithValue stores in a context that stays with this goroutine.
+// Uses of the value after that are fine, but not one that lets another goroutine have it, since what
+// has the context may read or write the value at the same time.
+func (st *state) checkKept(g *graph, t transfer, reg map[*node]bool) {
+	leaves := map[ssa.Instruction]event{}
+	for c := range reg {
+		for _, e := range c.Data {
+			if (e.kind == evEscape || e.kind == evTransfer) && e.instr != nil && !g.keptAt[e.instr] {
+				if old, ok := leaves[e.instr]; !ok || e.desc < old.desc {
+					leaves[e.instr] = e
+				}
+			}
+		}
+	}
+	if len(leaves) == 0 {
+		return
+	}
+	made := g.madeAgainAt(t.instr, reg)
+	after := reached(t.instr, made)
+	for ins, e := range leaves {
+		_, deferred := ins.(*ssa.Defer)
+		if after(ins) || deferred && reached(ins, made)(t.instr) {
+			st.report(posOfWithGraph(g, ins, t.instr), UseAfter, fmt.Sprintf("%s is used after it was %s%s: it is %s while the context may still lead to it",
+				describe(t.v), t.what, st.at(t.pos), e.desc))
+		}
+	}
+}
+
+// madeAgainAt is an instruction that every way back to s passes and that makes all of the memory reg
+// anew, or nil: the first of the values of reg, if s and all the others come after it.
+func (g *graph) madeAgainAt(s ssa.Instruction, reg map[*node]bool) ssa.Instruction {
+	var first ssa.Instruction
+	var all []ssa.Instruction
+	classVals := g.ensureClassVals()
+	for c := range reg {
+		for _, v := range classVals[c] {
+			def, ok := v.(ssa.Instruction)
+			if !ok {
+				return nil
+			}
+			all = append(all, def)
+			if def != s && g.dominates(def, s) && (first == nil || g.dominates(def, first)) {
+				first = def
+			}
+		}
+	}
+	for _, def := range all {
+		if first == nil || def != first && !g.dominates(first, def) {
+			return nil
+		}
+	}
+	return first
+}
+
+// reached tells which instructions control can get to from just after from without passing stop.
+func reached(from, stop ssa.Instruction) func(ssa.Instruction) bool {
+	seen := map[*ssa.BasicBlock]bool{}
+	got := map[ssa.Instruction]bool{}
+	var work []*ssa.BasicBlock
+	scan := func(b *ssa.BasicBlock, instrs []ssa.Instruction) {
+		for _, ins := range instrs {
+			got[ins] = true
+			if ins == stop {
+				return
+			}
+		}
+		for _, s := range b.Succs {
+			if !seen[s] {
+				seen[s] = true
+				work = append(work, s)
+			}
+		}
+	}
+	b := from.Block()
+	scan(b, b.Instrs[slices.Index(b.Instrs, from)+1:])
+	for len(work) > 0 {
+		b, work = work[len(work)-1], work[:len(work)-1]
+		scan(b, b.Instrs)
+	}
+	return func(ins ssa.Instruction) bool { return got[ins] }
 }
