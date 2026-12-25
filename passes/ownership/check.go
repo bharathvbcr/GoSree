@@ -140,6 +140,10 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 		st.report(t.pos, Escapes, fmt.Sprintf("%s is %s but also escapes: %s%s",
 			what, t.what, e.desc, st.at(e.pos)))
 	}
+	if t.kept && len(foreign) == 0 && len(escape) == 0 && !g.goesRound(reg) {
+		st.checkKept(g, t, reg)
+		return borrowEscaped
+	}
 	st.checkUseAfter(g, t, n, reg, reach)
 	return borrowEscaped
 }
