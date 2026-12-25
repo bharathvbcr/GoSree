@@ -57,7 +57,7 @@ where
 ///
 /// Called from Go via cgo (`#cgo noescape`, `#cgo nocallback`) before the first
 /// `gusset.Open` submission.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gosree_gusset_init() -> i32 {
     run_init_guarded(|| {
         #[cfg(test)]
@@ -133,6 +133,7 @@ mod fault {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use gusset_core::ffi::{gusset_status_free, gusset_take};

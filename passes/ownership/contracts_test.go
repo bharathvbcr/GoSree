@@ -994,4 +994,3 @@ func ConcurrentBoundariesCheckDerivedContext(ch chan context.Context, sm *sync.M
 	defer cleanup()
 	analysistest.Run(t, dir, ownership.Analyzer, "ctxescape")
 }
-
