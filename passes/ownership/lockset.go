@@ -2335,6 +2335,12 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 		}
 		// Accesses via shared accessesOf classifier.
 		for _, acc := range accessesOf(ins) {
+			if acc.copied {
+				// A slice taken out under the lock is often this function's alone by now: the field
+				// was cleared, or a writer always stores a new one. A callee that copies what it is
+				// given is still checked, by its summary (below).
+				continue
+			}
 			need := lockRead
 			isWrite := acc.kind == accessWrite
 			if isWrite {

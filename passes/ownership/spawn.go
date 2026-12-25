@@ -3,7 +3,6 @@ package ownership
 import (
 	"go/token"
 	"go/types"
-	"slices"
 
 	"golang.org/x/tools/go/ssa"
 
@@ -413,15 +412,14 @@ func isExecCmdStart(c *ssa.Call) bool {
 	return ok && obj.FullName() == "(*os/exec.Cmd).Start"
 }
 
-type execStream struct {
+type execWriter struct {
 	field string
 	val   ssa.Value
 }
 
-// execCmdStreams returns the values stored into the given fields (Stdin, Stdout, Stderr) of cmd that
-// goroutines which Start launches read or write. An *os.File goes to the child itself.
-func execCmdStreams(cmd ssa.Value, fields ...string) []execStream {
-	var out []execStream
+// execCmdWriters returns non-*os.File writers stored into the Stdout or Stderr fields of cmd.
+func execCmdWriters(cmd ssa.Value) []execWriter {
+	var out []execWriter
 	seen := map[ssa.Value]bool{}
 	var walk func(v ssa.Value)
 	walk = func(v ssa.Value) {
@@ -458,7 +456,7 @@ func execCmdStreams(cmd ssa.Value, fields ...string) []execStream {
 				continue
 			}
 			fname := stType.Field(fa.Field).Name()
-			if !slices.Contains(fields, fname) {
+			if fname != "Stdout" && fname != "Stderr" {
 				continue
 			}
 			if fa.Referrers() == nil {
@@ -473,92 +471,18 @@ func execCmdStreams(cmd ssa.Value, fields ...string) []execStream {
 					continue
 				}
 				val := st.Val
-				if ci, ok := val.(*ssa.ChangeInterface); ok {
-					val = ci.X
-				}
 				if mi, ok := val.(*ssa.MakeInterface); ok {
 					val = mi.X
 				}
-				if isOSFilePtr(val.Type()) || isParallelStream(val.Type()) {
+				if isOSFilePtr(val.Type()) {
 					continue
 				}
-				out = append(out, execStream{field: fname, val: val})
+				out = append(out, execWriter{field: fname, val: val})
 			}
 		}
 	}
 	walk(cmd)
 	return out
-}
-
-// lentStdin returns the reader that Start lends to a goroutine as the Stdin of cmd, if a use of it before Wait
-// is certain to be a race: it is one of the standard library's that keep a position and have no lock, and
-// nothing but this function has cmd, so no one else can wait for it. Where Start failed there is no race, so
-// what becomes of its error has to be known too.
-func lentStdin(start *ssa.Call) ssa.Value {
-	cmd := start.Call.Args[0]
-	if len(failedEdges(start)) == 0 && slices.ContainsFunc(*start.Referrers(), func(r ssa.Instruction) bool {
-		_, debug := r.(*ssa.DebugRef)
-		return !debug
-	}) {
-		return nil
-	}
-	if _, ok := cmd.(*ssa.UnOp); ok {
-		return nil // read from a variable or a field that something else may have too
-	}
-	in := execCmdStreams(cmd, "Stdin")
-	if len(in) != 1 || !isPlainReader(in[0].val.Type()) || cmd.Referrers() == nil {
-		return nil
-	}
-	for _, r := range *cmd.Referrers() {
-		switch r := r.(type) {
-		case *ssa.FieldAddr, *ssa.DebugRef:
-		case *ssa.Call:
-			f := r.Call.StaticCallee()
-			if f == nil || f.Signature.Recv() == nil || r.Call.Args[0] != cmd {
-				return nil
-			}
-		default:
-			return nil
-		}
-	}
-	return in[0].val
-}
-
-func isPlainReader(t types.Type) bool {
-	p, ok := types.Unalias(t).(*types.Pointer)
-	if !ok {
-		return false
-	}
-	switch kinds.QualifiedName(p.Elem()) {
-	case "bytes.Buffer", "bytes.Reader", "strings.Reader", "bufio.Reader":
-		return true
-	}
-	return false
-}
-
-// readerCall reports whether ins calls a method of the reader v that a read at the same time is a race with. A
-// deferred call runs later, and Size reads only what no read changes.
-func readerCall(ins ssa.Instruction, v ssa.Value) bool {
-	c, ok := ins.(*ssa.Call)
-	if !ok {
-		return false
-	}
-	f := c.Call.StaticCallee()
-	return f != nil && f.Signature.Recv() != nil && c.Call.Args[0] == v && f.Name() != "Size"
-}
-
-// isParallelStream reports whether t is a stream that is documented as safe to use from several goroutines
-// at once: an end of an io.Pipe or a network connection.
-func isParallelStream(t types.Type) bool {
-	t = types.Unalias(t)
-	if p, ok := t.(*types.Pointer); ok {
-		t = p.Elem()
-	}
-	switch kinds.QualifiedName(t) {
-	case "io.PipeReader", "io.PipeWriter", "net.Conn", "net.TCPConn", "net.UnixConn", "crypto/tls.Conn":
-		return true
-	}
-	return false
 }
 
 func isOSFilePtr(t types.Type) bool {

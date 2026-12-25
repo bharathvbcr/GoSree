@@ -591,6 +591,7 @@ type access struct {
 	kind     accessKind
 	wholeObj bool // whole-struct load (*s) or struct comparison (*a == *b)
 	grows    bool // append: writes backing array only when slice has room
+	copied   bool // append: the elements are read, to be copied into the result
 }
 
 func isStructType(t types.Type) bool {
@@ -646,7 +647,7 @@ func accessesOf(ins ssa.Instruction) []access {
 				out := []access{{addr: ins.Call.Args[0], kind: accessWrite, grows: true}}
 				if len(ins.Call.Args) > 1 {
 					if _, ok := ins.Call.Args[1].Type().Underlying().(*types.Slice); ok {
-						out = append(out, access{addr: ins.Call.Args[1], kind: accessRead})
+						out = append(out, access{addr: ins.Call.Args[1], kind: accessRead, copied: true})
 					}
 				}
 				return out

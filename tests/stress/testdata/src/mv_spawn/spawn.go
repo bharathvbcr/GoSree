@@ -31,7 +31,7 @@ func execStdin() {
 	cmd := exec.Command("cat")
 	cmd.Stdin = in
 	_ = cmd.Start()
-	_, _ = in.ReadByte() // HIT(SAFE003): Start lent in to the goroutine that copies it to the child's stdin
+	_, _ = in.ReadByte() // MISS(SAFE003): Start moved in to the goroutine that copies it to the child's stdin
 	_ = cmd.Wait()
 }
 

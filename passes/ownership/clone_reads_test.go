@@ -8,9 +8,10 @@ import (
 	"github.com/bharathvbcr/gosree/passes/ownership"
 )
 
-// TestCloneReads: a clone reads what it copies, so it is reported where that is guarded and the lock is not held.
-// A write through pointers that were copied is one to what they point to; through dup and pack it is missed. The
-// SAFE002 and SAFE003 reports are about users, which every handler here has.
+// TestCloneReads: a function that clones what it is given reads it, so passing it guarded memory without the lock
+// is reported; append itself, in a4, is not. A write through pointers that were copied is one to what they point
+// to; through dup and pack it is missed. The SAFE002 and SAFE003 reports are about users, which every handler
+// here has.
 func TestCloneReads(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"clones/clones.go": `package clones
@@ -34,7 +35,7 @@ type log struct {
 func (l *log) a1() []byte { l.mu.Lock(); d := l.data; l.mu.Unlock(); return bytes.Clone(d) } // want "SAFE009"
 func (l *log) a2() []byte { l.mu.Lock(); d := l.data; l.mu.Unlock(); return slices.Clone(d) } // want "SAFE009" "SAFE009"
 func (l *log) a3() []byte { l.mu.Lock(); d := l.data; l.mu.Unlock(); return frame(1, d) } // want "SAFE009"
-func (l *log) a4() []byte { l.mu.Lock(); d := l.data; l.mu.Unlock(); return append([]byte(nil), d...) } // want "SAFE009"
+func (l *log) a4() []byte { l.mu.Lock(); d := l.data; l.mu.Unlock(); return append([]byte(nil), d...) }
 func (l *log) a5() string {
 	l.mu.Lock()
 	d := l.data
@@ -103,6 +104,35 @@ func c2() {
 		_ = xml.Unmarshal([]byte(tc.in), &v)
 		_ = xml.Unmarshal(tc.b, &v)
 	}
+}
+
+type batches struct {
+	mu      sync.Mutex
+	pending []int //gosree:guarded_by mu
+}
+
+// The slice is this function's alone once the field is cleared.
+func (b *batches) drain(retry []int) []int {
+	b.mu.Lock()
+	batch := b.pending
+	b.pending = nil
+	b.mu.Unlock()
+	return append(retry, batch...)
+}
+
+type hosts struct {
+	mu   sync.RWMutex
+	list []string //gosree:guarded_by mu
+}
+
+func (h *hosts) set(l []string) { h.mu.Lock(); defer h.mu.Unlock(); h.list = slices.Clone(l) }
+
+// set always stores a new slice.
+func (h *hosts) with(extra string) []string {
+	h.mu.RLock()
+	l := h.list
+	h.mu.RUnlock()
+	return append([]string{extra}, l...)
 }
 `,
 	})

@@ -27,7 +27,7 @@ func (st *state) movesParams(fn *ssa.Function, g *graph, out []bool) {
 		first = 1
 	}
 	for _, t := range g.transfers {
-		if t.held || t.guardedStore || t.onlyUse || isCapContractTransferWhat(t.what) {
+		if t.held || t.guardedStore || isCapContractTransferWhat(t.what) {
 			continue
 		}
 		var moved []int

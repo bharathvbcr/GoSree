@@ -73,7 +73,7 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 		st.checkUseAfter(g, t, n, ptReg, reach)
 		return false
 	}
-	borrowEscaped := !t.onlyUse && st.checkBorrowEscape(g, t)
+	borrowEscaped := st.checkBorrowEscape(g, t)
 	if sp, ok := st.spawnOf(g.fn, t.instr); ok && sp.Repeated && t.v == sp.fn && !borrowEscaped {
 		st.checkHandlerWrites(sp, t.pos)
 	}
@@ -86,10 +86,6 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 	}
 	reg := g.region(n)
 	reach := reachForTransfer(g, t)
-	if t.onlyUse {
-		st.checkUseAfter(g, t, n, reg, reach)
-		return borrowEscaped
-	}
 
 	var foreign, escape []event
 	for c := range reg {
@@ -175,9 +171,6 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			}
 		}
 	}
-	if t.onlyUse {
-		vals = []ssa.Value{t.v}
-	}
 	var locksBefore map[ssa.Instruction]lockset
 	if t.guardedStore && t.guardedSlot.known {
 		gs := st.ensureGuardSummaries(st.globalFns)
@@ -207,9 +200,6 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			joinsReady = true
 		}
 		var ignoreUse func(ssa.Instruction) bool
-		if t.onlyUse {
-			ignoreUse = func(ins ssa.Instruction) bool { return !readerCall(ins, t.v) }
-		}
 		if t.guardedStore && locksBefore != nil {
 			muPath := t.guardedSlot.muPath
 			curW := w
@@ -289,9 +279,7 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			}
 		}
 	}
-	if !t.onlyUse {
-		st.checkDeferredUse(g, t, reg, reach)
-	}
+	st.checkDeferredUse(g, t, reg, reach)
 }
 
 func compareSSAValOrder(g *graph, a, b ssa.Value) int {
