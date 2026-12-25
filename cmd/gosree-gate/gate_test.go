@@ -1031,6 +1031,97 @@ func TestParseCompileArgsUnification(t *testing.T) {
 	})
 }
 
+// TestParseCompileArgsPositionals: the compiler stops reading flags at the first positional argument
+// and compiles every argument from there on, whatever its name.
+func TestParseCompileArgsPositionals(t *testing.T) {
+	cases := []struct {
+		name      string
+		args      []string
+		goFiles   []string
+		notSource []string
+	}{
+		{"flag after a source file", []string{"-p", "main", "a.go", "-D", "evil.go"}, []string{"a.go", "evil.go"}, []string{"-D"}},
+		{"-- after a source file", []string{"-p", "main", "a.go", "--", "b.go"}, []string{"a.go", "b.go"}, []string{"--"}},
+		{"other suffix", []string{"-p", "main", "a.go", "evil.txt"}, []string{"a.go"}, []string{"evil.txt"}},
+		{"other suffix first", []string{"-p", "main", "evil.txt", "-std", "a.go"}, []string{"a.go"}, []string{"evil.txt", "-std"}},
+		{"other suffix after --", []string{"-p", "main", "--", "a.go", "evil.txt"}, []string{"a.go"}, []string{"evil.txt"}},
+		{"dash and empty", []string{"-p", "main", "-", "", "a.go"}, []string{"a.go"}, []string{"-", ""}},
+		{"response file", []string{"-p", "main", "@args.go", "a.go"}, []string{"a.go"}, []string{"@args.go"}},
+		{"only source files", []string{"-p", "main", "-pack", "./a.go", "/x/b.go"}, []string{"./a.go", "/x/b.go"}, nil},
+		{"-- then only source files", []string{"-p", "main", "--", "-a.go", "b.go"}, []string{"-a.go", "b.go"}, nil},
+		{"no source files", []string{"-V=full"}, nil, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ca := parseCompileArgs(tc.args)
+			if !slices.Equal(ca.goFiles, tc.goFiles) || !slices.Equal(ca.notSource, tc.notSource) {
+				t.Errorf("goFiles %q, notSource %q; want %q, %q", ca.goFiles, ca.notSource, tc.goFiles, tc.notSource)
+			}
+			if ca.std {
+				t.Error("-std after a positional argument is a file name, not a flag")
+			}
+		})
+	}
+}
+
+// TestGatePositionalWithoutGoSuffixHalt runs the gate on command lines the real compiler accepts and
+// compiles an unsafe file from, although that file's name or place hides it from the analysis.
+func TestGatePositionalWithoutGoSuffixHalt(t *testing.T) {
+	compileTool := getGoCompileTool(t)
+	dir := t.TempDir()
+	clean := "package main\n\nfunc main() {}\n"
+	evil := "package main\n\nimport \"unsafe\"\n\nfunc E(p *int) uintptr { return uintptr(unsafe.Pointer(p)) }\n"
+	for name, src := range map[string]string{
+		"a.go": clean, "evil.go": evil, "evil.txt": evil, "-D": "package main\n", "args": "evil.go", "args.go": "evil.go",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"flag_name_after_source", []string{"a.go", "-D", "evil.go"}},
+		{"other_suffix", []string{"a.go", "evil.txt"}},
+		{"other_suffix_alone", []string{"evil.txt"}},
+		{"other_suffix_after_dashes", []string{"--", "a.go", "evil.txt"}},
+		{"other_suffix_alone_after_dashes", []string{"--", "evil.txt"}},
+		{"response_file", []string{"a.go", "@args"}},
+		{"response_file_go_suffix", []string{"a.go", "@args.go"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// The compiler itself takes the command line: without the gate the unsafe code is built.
+			// It is given an empty importcfg, which is enough for package unsafe.
+			cfg := filepath.Join(dir, "importcfg")
+			if err := os.WriteFile(cfg, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			args := func(out string) []string {
+				return append([]string{"-p", "main", "-importcfg", cfg, "-o", out}, tc.args...)
+			}
+			direct := exec.Command(compileTool, args(filepath.Join(dir, tc.name+"_direct.a"))...)
+			direct.Dir = dir
+			if out, err := direct.CombinedOutput(); err != nil {
+				t.Fatalf("the compiler rejects this command line, so the case tests nothing: %v\n%s", err, out)
+			}
+
+			outObj := filepath.Join(dir, tc.name+".a")
+			_, stderr, code := runGate(t, nil, dir, append([]string{compileTool}, args(outObj)...)...)
+			if code != 3 {
+				t.Errorf("exit code %d, want 3\nstderr:\n%s", code, stderr)
+			}
+			if !strings.Contains(stderr, "source files must be named *.go") {
+				t.Errorf("stderr does not name the refused argument:\n%s", stderr)
+			}
+			if _, err := os.Stat(outObj); !os.IsNotExist(err) {
+				t.Errorf("the gate let the compiler write %s", outObj)
+			}
+		})
+	}
+}
+
 func TestGateVersionFlagValueCollisionHalt(t *testing.T) {
 	compileTool := getGoCompileTool(t)
 	tmpDir := t.TempDir()
