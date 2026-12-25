@@ -1064,6 +1064,50 @@ func TestParseCompileArgsPositionals(t *testing.T) {
 	}
 }
 
+// TestCompileValueFlagsMatchToolchain compares compileValueFlags with the flags this toolchain's
+// compiler lists. A value-taking flag missing from the table makes the gate read its value as the
+// first source file, and one listed there by mistake hides a source file as its value.
+func TestCompileValueFlagsMatchToolchain(t *testing.T) {
+	out, _ := exec.Command(getGoCompileTool(t), "-h").CombinedOutput() // -h exits 2
+	takesValue := toolFlags(string(out))
+	if !takesValue["-o"] || !takesValue["-p"] || !takesValue["-importcfg"] {
+		t.Fatalf("cannot read the flags in the output of compile -h:\n%s", out)
+	}
+	if v, listed := takesValue["-pack"]; !listed || v {
+		t.Fatalf("compile -h should list -pack as a flag without a value:\n%s", out)
+	}
+	for name, value := range takesValue {
+		if value && !compileValueFlags[name] {
+			t.Errorf("the compiler's %s takes a value but is not in compileValueFlags", name)
+		}
+		if !value && compileValueFlags[name] {
+			t.Errorf("compileValueFlags has %s, but the compiler's %s takes no value", name, name)
+		}
+	}
+	// A flag only another Go version has stays in the table: this compiler rejects it anyway.
+	for name := range compileValueFlags {
+		if _, listed := takesValue[name]; !listed {
+			t.Logf("%s is in compileValueFlags but not in this toolchain's compile -h", name)
+		}
+	}
+}
+
+// toolFlags reads the output of a tool's -h, as package flag prints it, and reports for each flag
+// whether it takes a value. A flag with one is "  -name kind"; one without is "  -name" alone, or
+// "  -n<tab>usage" when the name is one letter.
+func toolFlags(help string) map[string]bool {
+	flags := map[string]bool{}
+	for line := range strings.Lines(help) {
+		if !strings.HasPrefix(line, "  -") {
+			continue
+		}
+		head, _, _ := strings.Cut(strings.TrimSpace(line), "\t")
+		name, kind, _ := strings.Cut(head, " ")
+		flags[name] = kind != ""
+	}
+	return flags
+}
+
 // TestGatePositionalWithoutGoSuffixHalt runs the gate on command lines the real compiler accepts and
 // compiles an unsafe file from, although that file's name or place hides it from the analysis.
 func TestGatePositionalWithoutGoSuffixHalt(t *testing.T) {
