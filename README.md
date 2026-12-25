@@ -67,7 +67,7 @@ flowchart TD
         Borrow["Second-Class Borrow Checker (borrow)\n(passes/borrow)\nBORROW001 - BORROW004"]
         Ownership["Ownership & Capabilities Pass (safeownership)\n(passes/ownership)\nSAFE002 - SAFE010, CAP003"]
         Errcheck["Error-Discipline Pass (safeerr)\n(passes/errcheck)\nERR001 - ERR005"]
-        SyncProto["Sync Primitive Protocol Pass (syncproto)\n(passes/syncproto)\nSYNC001 - SYNC003"]
+        SyncProto["Sync Primitive Protocol Pass (syncproto)\n(passes/syncproto)\nSYNC001 - SYNC004"]
         Stale["Stale Escape-Hatch Pass (safestale)\n(internal/annot/stale)\nSAFE007 (stale //gosree:unsafe)"]
     end
 
@@ -137,7 +137,7 @@ flowchart TD
 | `safeownership` | [`passes/ownership`](passes/ownership/ownership.go) | `SAFE002`–`SAFE006`, `SAFE007` (a `holds` function that unlocks its mutex), `SAFE008`, `SAFE009`, `SAFE010`, `CAP003` |
 | `borrow` | [`passes/borrow`](passes/borrow/borrow.go) | `BORROW001`–`BORROW004` |
 | `safeerr` | [`passes/errcheck`](passes/errcheck/errcheck.go) | `ERR001`–`ERR005` |
-| `syncproto` | [`passes/syncproto`](passes/syncproto/syncproto.go) | `SYNC001`–`SYNC003` |
+| `syncproto` | [`passes/syncproto`](passes/syncproto/syncproto.go) | `SYNC001`–`SYNC004` |
 | `safestale` | [`internal/annot/stale`](internal/annot/stale/stale.go) | `SAFE007` for escape hatches that mute nothing; it requires the six above, so it runs after every pass that mutes. `cmd/gosree-corpus` also runs it to count stale hatches (`unsafe_stale`) |
 
 ---
@@ -235,7 +235,7 @@ build/gosree-erase -w ./...        # rewrite files in place atomically
 Comprehensive guides, specifications, and reference manuals are located in [`docs/`](docs/) and [`specs/`](specs/):
 
 - 📘 **[Architecture & Subsystem Design](docs/ARCHITECTURE.md)**: Deep dive into the static analysis pipeline, Steensgaard alias graph with pointer depths, SSA CFG traversal, and module interactions.
-- 📋 **[Rules & Diagnostics Reference](docs/RULES.md)**: Complete catalog of all diagnostic codes (`SAFE001`–`SAFE010`, `BORROW001`–`BORROW004`, `CAP003`, `ERR001`–`ERR005`, `SYNC001`–`SYNC003`) with failing/passing examples and remediation patterns.
+- 📋 **[Rules & Diagnostics Reference](docs/RULES.md)**: Complete catalog of all diagnostic codes (`SAFE001`–`SAFE010`, `BORROW001`–`BORROW004`, `CAP003`, `ERR001`–`ERR005`, `SYNC001`–`SYNC004`) with failing/passing examples and remediation patterns.
 - 🏷️ **[Directives & Capability Markers](docs/DIRECTIVES.md)**: Specification for comment directives (`//gosree:...`), attachment rules, and `cap.*` marker types.
 - ⏳ **[Second-Class Borrows & Non-Lexical Lifetimes (NLL)](docs/BORROW_CHECKING_AND_NLL.md)**: How second-class borrows avoid Rust's explicit lifetime parameters (`'a`), storage constraints, and flow-sensitive SSA conflict resolution.
 - 🔀 **[Concurrency Model & Goroutine Boundaries](docs/CONCURRENCY_MODEL.md)**: Goroutine boundary invariants, spawner taxonomy, fork-join join points, HTTP handler self-races, and mutex locksets.
@@ -272,8 +272,9 @@ Comprehensive guides, specifications, and reference manuals are located in [`doc
 | [**ERR004**](docs/RULES.md#err004-typed-nil-concrete-error-interface-boxing) | `passes/errcheck` + `rust/gosree-errsolve` | Concrete `*T` error pointer that may be `nil` boxed into an `error` interface |
 | [**ERR005**](docs/RULES.md#err005-writable-resource-close-error-discarded) | `passes/errcheck` + `rust/gosree-errsolve` | `Close()` / `defer f.Close()` on writable or written resource discards flush error |
 | [**SYNC001**](docs/RULES.md#sync001-concurrent-channel-send-or-close-violation) | `passes/syncproto` | Concurrent channel send-vs-close or double-close across goroutines or helper callees |
-| [**SYNC002**](docs/RULES.md#sync002-non-copyable-sync-primitive-overwrite-or-copy) | `passes/syncproto` | Overwrite or by-value copy of a shared non-copyable `sync` or `sync/atomic` primitive |
-| [**SYNC003**](docs/RULES.md#sync003-waitgroup-add-racing-with-wait) | `passes/syncproto` | `sync.WaitGroup.Add` called in a child goroutine concurrently with `Wait` without a synchronization barrier |
+| [**SYNC002**](docs/RULES.md#sync002-non-copyable-sync-primitive-overwrite-or-copy) | `passes/syncproto` | Overwrite or by-value copy of a shared non-copyable `sync` or `sync/atomic` primitive, or a receiver or parameter that is one by value |
+| [**SYNC003**](docs/RULES.md#sync003-waitgroup-add-racing-with-wait) | `passes/syncproto` | `sync.WaitGroup.Add` called in a child goroutine concurrently with `Wait` without a synchronization barrier, or `Done` on a local `WaitGroup` that nothing calls `Add` on |
+| [**SYNC004**](docs/RULES.md#sync004-mutex-locked-twice-or-unlocked-when-not-locked) | `passes/syncproto` | `Lock` of a `sync.Mutex` or `sync.RWMutex` that the function already holds, or `Unlock` of one that is certainly not locked |
 
 ---
 
@@ -673,7 +674,7 @@ go test ./tests/stress -short               # markers and harness self-tests onl
 go test ./tests/stress -run TestStress -v   # print the per-rule HIT / MISS / FP ledger
 ```
 
-The stress ledger records **787 hits locked**, 81 known misses, 42 known false positives, and 0 crashes across 149 fixture packages in 138 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-12-25). Of its 58 runtime witnesses, 49 are convicted statically (`HIT` only).
+The stress ledger records **792 hits locked**, 76 known misses, 42 known false positives, and 0 crashes across 149 fixture packages in 138 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-12-25). Of its 58 runtime witnesses, 49 are convicted statically (`HIT` only).
 
 Each rule has `analysistest` cases with `// want` expectations, so a disabled rule fails its test:
 - [`cmd/gosree/`](cmd/gosree/main.go): the multichecker driver for standalone and `go vet -vettool` execution, with the exit-code and flag preflight ([`preflight.go`](cmd/gosree/preflight.go), tested in `cmd/gosree/preflight_test.go` and `cmd/gosree/main_test.go`).
