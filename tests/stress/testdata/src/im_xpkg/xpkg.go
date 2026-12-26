@@ -14,8 +14,8 @@ func promotedMethod(c *sub.Config) {
 	c.SetPort(2)
 }
 
-// Another package's exported variable written here: SAFE006 skips globals of other packages,
-// and sub's own run sees no write.
+// Another package's exported variable written here: SAFE006 is reported at the write, since sub's own
+// run sees none.
 func writeOtherGlobal() {
 	sub.Global = 1 // HIT(SAFE006): writes package variable sub.Global outside init from another package
 }

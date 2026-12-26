@@ -221,7 +221,9 @@ func (st *state) usesForeignGuarded(fns []*ssa.Function) bool {
 	return false
 }
 
-// exportGlobalVarFacts exports the directives on this package's exported variables.
+// exportGlobalVarFacts exports the directives on this package's exported variables. An importer's write
+// that a //gosree:unsafe accepts is not seen from here, so the hatch counts as used (safestale) by being
+// exported.
 func (st *state) exportGlobalVarFacts() {
 	for _, m := range st.ssa.Pkg.Members {
 		g, ok := m.(*ssa.Global)
@@ -232,7 +234,7 @@ func (st *state) exportGlobalVarFacts() {
 		if !ok || v.Pkg() != st.pass.Pkg || !v.Exported() {
 			continue
 		}
-		f := GlobalVarFact{Unsafe: st.ix.Suppressed(v.Pos(), GlobalUse)}
+		f := GlobalVarFact{Unsafe: st.ix.Mute(v.Pos(), GlobalUse)}
 		if mu := st.ix.Guarded[v]; mu != nil {
 			f.Guarded, f.GuardName = true, mu.Name()
 		}
@@ -299,5 +301,5 @@ func (st *state) returnsOpenGlobal(v ssa.Value) bool {
 		return !f.Guarded && !f.Unsafe
 	}
 	gv, ok := o.Global.Object().(*types.Var)
-	return ok && st.ix.Guarded[gv] == nil && !st.ix.Suppressed(gv.Pos(), GlobalUse)
+	return ok && st.ix.Guarded[gv] == nil && !st.ix.Mute(gv.Pos(), GlobalUse)
 }

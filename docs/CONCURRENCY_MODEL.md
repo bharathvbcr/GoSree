@@ -183,6 +183,8 @@ Under `gosree`:
 
 A package variable is touched in place by whichever goroutine reads or writes it, so a write after initialisation is shared mutable state whatever the variable's type. `SAFE006` is reported at the variable's declaration, with each write attached as related information, unless the variable is `//gosree:guarded_by` (then `SAFE009` checks every access) or the declaration carries `//gosree:unsafe` ([`passes/ownership/globals.go`](../passes/ownership/globals.go), `checkGlobals`).
 
+A write to a variable of another package is reported in the package that writes it, at the write ([`passes/ownership/globals_foreign.go`](../passes/ownership/globals_foreign.go)), since the owner is analysed without its importers. `//gosree:guarded_by` and `//gosree:unsafe(SAFE006)` at the declaration hold for importers as well. Code that runs before the package has started a goroutine of its own is left out ([`quiet.go`](../passes/ownership/quiet.go)).
+
 What counts as initialisation is deliberately narrow (`initFuncs` in `globals.go`):
 - top-level `init` functions (not methods named `init`) and the package initialiser;
 - functions and closures whose every caller is a synchronous call or `defer` inside initialisation, and whose value is never spawned or stored.

@@ -310,7 +310,7 @@ func (w *globalWalk) callResult(call *ssa.Call, idx int) (GlobalOrigin, bool) {
 			if g, ok := w.root(ret.Results[idx]); ok {
 				return g, true
 			}
-			if pi := ParamRootIndex(ret.Results[idx], callee); pi >= 0 && pi < len(call.Call.Args) {
+			if pi := elemParamRootIndex(ret.Results[idx], callee); pi >= 0 && pi < len(call.Call.Args) {
 				if g, ok := w.root(call.Call.Args[pi]); ok {
 					return g, true
 				}
@@ -334,38 +334,11 @@ func ParamRootIndex(v ssa.Value, callee *ssa.Function) int {
 			v = x.X
 		case *ssa.IndexAddr:
 			v = x.X
-		case *ssa.Field:
-			v = x.X
-		case *ssa.Index:
-			v = x.X
-		case *ssa.Lookup:
-			v = x.X
-		case *ssa.Extract:
-			switch t := x.Tuple.(type) {
-			case *ssa.Lookup:
-				if x.Index != 0 {
-					return -1
-				}
-				v = t.X
-			case *ssa.TypeAssert:
-				if x.Index != 0 {
-					return -1
-				}
-				v = t.X
-			default:
-				return -1
-			}
 		case *ssa.Slice:
 			v = x.X
 		case *ssa.ChangeType:
 			v = x.X
 		case *ssa.Convert:
-			v = x.X
-		case *ssa.MakeInterface:
-			v = x.X
-		case *ssa.ChangeInterface:
-			v = x.X
-		case *ssa.TypeAssert:
 			v = x.X
 		case *ssa.SliceToArrayPointer:
 			v = x.X
@@ -374,13 +347,22 @@ func ParamRootIndex(v ssa.Value, callee *ssa.Function) int {
 				return -1
 			}
 			v = x.X
-		case *ssa.UnOp:
-			if x.Op != token.MUL {
-				return -1
-			}
-			v = x.X
 		default:
 			return -1
 		}
 	}
+}
+
+// elemParamRootIndex is ParamRootIndex, and also goes from an element a map lookup returns, with or without
+// its ok, to the map: func(m map[K]*V, k K) (*V, bool) { v, ok := m[k]; return v, ok }. The walk back to a
+// package variable asks it. ParamRootIndex must not do so, nor follow loads: those who ask it about borrows
+// mean the parameter itself, and a copy of an element or of a field is not the borrowed memory.
+func elemParamRootIndex(v ssa.Value, callee *ssa.Function) int {
+	if x, ok := v.(*ssa.Extract); ok && x.Index == 0 {
+		v = x.Tuple
+	}
+	if x, ok := v.(*ssa.Lookup); ok {
+		v = x.X
+	}
+	return ParamRootIndex(v, callee)
 }

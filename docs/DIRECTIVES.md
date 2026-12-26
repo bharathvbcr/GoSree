@@ -168,7 +168,7 @@ type SafeCounter struct {
 }
 ```
 
-- **Scope:** Unexported struct fields, unexported package variables, local variables. The mutex must be a sibling field, a package variable, or a local in scope, of type `sync.Mutex`/`sync.RWMutex`. Guarding an exported name, guarding the mutex itself, an embedded field, or a second guard on one variable is `SAFE007`.
+- **Scope:** Unexported struct fields, package variables, local variables. The accesses of an exported package variable are checked in the packages that import it too; they can hold its mutex only if that is exported as well. The mutex must be a sibling field, a package variable, or a local in scope, of type `sync.Mutex`/`sync.RWMutex`. Guarding an exported field, guarding the mutex itself, an embedded field, or a second guard on one variable is `SAFE007`.
 - **Several names on one declaration:** extra names after the mutex (`//gosree:guarded_by mu a`) restrict the guard to those names. Filter matching is **fail-closed**: every listed identifier must match a declared field or variable on that declaration, and at least one variable must be guarded; otherwise `SAFE007` is reported and no partial guard is recorded.
 - **Access Discipline (`SAFE009`):**
   - Read access requires `mu.Lock()` or `mu.RLock()`.
