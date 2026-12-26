@@ -827,8 +827,13 @@ func leadsTo(g *graph, args []ssa.Value, sp spawnSite) bool {
 	seen := map[*ssa.MakeClosure]bool{}
 	var leads func(v ssa.Value, to map[*node]bool) bool
 	leads = func(v ssa.Value, to map[*node]bool) bool {
-		for _, mc := range closureCandidates(v) {
-			if seen[mc] {
+		targets, rest := callTargets(v)
+		if _, isFunc := v.Type().Underlying().(*types.Signature); isFunc && restCut(rest) {
+			return true // it may be any literal of the function
+		}
+		for _, t := range targets {
+			mc := t.mc
+			if mc == nil || seen[mc] {
 				continue
 			}
 			seen[mc] = true
