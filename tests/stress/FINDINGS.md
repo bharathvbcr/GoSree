@@ -355,7 +355,7 @@ reports 80 locks passing.
 
 | Id | Class | Bug |
 |---|---|---|
-| ER-23 | contract drift | Machine code matches after erasure but the binaries differ: with `-trimpath` and line numbers aligned, the annotated build's `__gopclntab` is 8 bytes larger (inlined-helper metadata, inferred by the test's author), so the files are not byte-identical. `main.work` disassembles identically (`go tool objdump`, addresses normalised) and the erased binary names `gosree/cap` zero times |
+| ER-23 | contract drift | Machine code matches after erasure but the binaries differ: with `-trimpath` and line numbers aligned, the annotated build's `__gopclntab` is 8 bytes larger (inlined-helper metadata, inferred by the test's author), so the files are not byte-identical. `main.work` disassembles identically (`go tool objdump`, addresses normalised, and without the position NOPs Go 1.28 keeps for the inlined helpers) and the erased binary names `gosree/cap` zero times |
 
 The registry text of ER-23 cites `PROJECT.md:107` as the place that claims "Bit-for-bit parity". At
 HEAD `PROJECT.md` has no such sentence and line 107 is a different row; the docs that carry the
@@ -1292,7 +1292,7 @@ dependency in `gosree`; and an unknown go version (1.99) is a nonzero exit in bo
 
 `copylocks`, `lostcancel`, `nilness`, `unusedresult` and `unusedwrite` come from
 `golang.org/x/tools` (packages `go/analysis/passes/copylock`, `lostcancel`, `nilness`,
-`unusedresult`, `unusedwrite`; present in v0.52.0, the version `go.mod` requires), which `gosree`
+`unusedresult`, `unusedwrite`; present in v0.54.0, the version `go.mod` requires), which `gosree`
 already depends on.
 
 ## 7. Claims the tool does not yet deliver

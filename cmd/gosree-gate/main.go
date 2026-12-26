@@ -118,7 +118,15 @@ func run(rawArgs []string) int {
 	}
 	mode := pol.ModeFor(pkgPath)
 	if mode == ModeSkip {
-		return runTool(tool, args)
+		code := runTool(tool, args)
+		if code == pipeline.ExitClean && skippedNeedsVetx(ca) {
+			if err := writeSkippedVetx(ca, pol, fingerprint, cacheDir); err != nil {
+				// Only an analyzed package that imports this one needs its types. The gate stops at
+				// that package, so say here why it will.
+				fmt.Fprintf(os.Stderr, "gosree-gate: no type information for skipped package %s: %v\n", pkgPath, err)
+			}
+		}
+		return code
 	}
 
 	// 7. Execute GoSree via unitchecker with sidecar .vetx fact reuse.
@@ -163,16 +171,7 @@ func run(rawArgs []string) int {
 	}
 
 	// 9. Atomically commit exported .vetx facts to the sidecar cache.
-	var archiveKey string
-	if aid := actionIDPrefix(ca.buildID); aid != "" {
-		archiveKey = "bid:" + aid
-	} else if ca.outFile != "" {
-		if k, err := readArchiveKey(ca.outFile); err == nil {
-			archiveKey = k
-		}
-	}
-	if archiveKey != "" {
-		dst := vetxCachePath(cacheDir, fingerprint, pkgPath, archiveKey)
+	if dst := sidecarPath(ca, fingerprint, cacheDir); dst != "" {
 		if err := commitFileAtomic(vetxOut, dst); err != nil {
 			fmt.Fprintf(os.Stderr, "gosree-gate: failed to cache facts for %s: %v\n", pkgPath, err)
 			return pipeline.ExitFindings
