@@ -551,7 +551,7 @@ func literalOnlyWaits() {
 func literalStarts() {
 	var wg sync.WaitGroup
 	n := 0
-	start := func(wg *sync.WaitGroup, f func()) { h.Start(wg, f); n++ }
+	start := func(wg *sync.WaitGroup, f func()) { h.Start(wg, f); n++ } // want ` + "`SAFE003: `" + `
 	start(&wg, func() { n++ })
 	wg.Wait()
 	n++ // want ` + "`SAFE003: `" + `

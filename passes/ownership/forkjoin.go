@@ -1474,9 +1474,9 @@ func inlineClosureAccessAfterRecv(ic inlineAcquire, g *graph, spawnMC *ssa.MakeC
 func (g *graph) runsPast(fn *ssa.Function, ins, at ssa.Instruction, ops []ssa.Instruction, joins joinSet) bool {
 	var spawned, deferred bool
 	seen := map[ssa.Instruction]bool{}
-	// follow looks for what is given the memory that s has, as long as it is that memory and not a copy.
-	var follow func(s ssa.Instruction)
-	follow = func(s ssa.Instruction) {
+	// handTo looks for what s hands the memory that it has to, as long as it is that memory and not a copy.
+	var handTo func(s ssa.Instruction)
+	handTo = func(s ssa.Instruction) {
 		if seen[s] {
 			return
 		}
@@ -1493,11 +1493,11 @@ func (g *graph) runsPast(fn *ssa.Function, ins, at ssa.Instruction, ops []ssa.In
 				return
 			}
 			for _, r := range *v.Referrers() {
-				follow(r)
+				handTo(r)
 			}
 		}
 	}
-	follow(ins)
+	handTo(ins)
 	if !spawned && !deferred {
 		return false
 	}
