@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -458,9 +459,9 @@ func typesEquivalentAcrossPackages(a, b types.Type, pkgPath string, seen map[typ
 // WITHOUT executing untrusted target binaries:
 //  1. Verifies exported package API identity via go/types (`VerifyExportedTypeEquivalence`).
 //  2. Compiles the annotated package against canonical `cap` to a Go package
-//     export/object archive (`go list -trimpath -export`) under a bounded timeout.
+//     archive (`go build -trimpath -o`) under a bounded timeout.
 //  3. Erases all files using `eraseFn` and compiles the pure standard-Go package
-//     WITHOUT `cap` in its module graph to a Go package export/object archive.
+//     WITHOUT `cap` in its module graph to a Go package archive.
 //  4. Disassembles both archives via `go tool objdump` under a bounded timeout,
 //     rejecting any residual `gosree` symbols and asserting identical compiled
 //     `.text` instructions, operands, and relocations across every function.
@@ -547,11 +548,11 @@ func VerifyCompiledTextEquivalenceContext(ctx context.Context, files map[string]
 
 	synthBudgets := computeSyntheticClosureBudgets(files, erasedFiles)
 
-	origMeta, err := buildGoPackageArchive(ctx, origDir, "")
+	origMeta, err := buildGoPackageArchive(ctx, origDir, "", filepath.Join(tmpDir, "orig.a"))
 	if err != nil {
 		return nil, fmt.Errorf("compiling original package archive: %w", err)
 	}
-	erasedMeta, err := buildGoPackageArchive(ctx, erasedDir, "")
+	erasedMeta, err := buildGoPackageArchive(ctx, erasedDir, "", filepath.Join(tmpDir, "erased.a"))
 	if err != nil {
 		return nil, fmt.Errorf("compiling erased package archive: %w", err)
 	}
@@ -575,7 +576,7 @@ func VerifyCompiledTextEquivalenceContext(ctx context.Context, files map[string]
 // mutating workspace files. Build constraints (`//go:build`, OS/arch filename
 // suffixes) are honoured identically to `go build`. Self-contained packages use
 // the hermetic probe module; packages importing sibling or third-party modules
-// inside an enclosing `go.mod` workspace use `go/packages` + `go list -overlay`.
+// inside an enclosing `go.mod` workspace use `go/packages` + `go build -overlay`.
 func VerifyDirectoryEquivalence(dir string, files map[string][]byte, eraseFn func([]byte) ([]byte, error)) (*EquivReport, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultEquivVerifyTimeout)
 	defer cancel()
@@ -768,17 +769,25 @@ func filterActiveGoFiles(absDir string, files map[string][]byte) (map[string][]b
 }
 
 type builtPackageArchive struct {
-	pkgName     string
 	importPath  string
 	archivePath string
 	imports     []string
 }
 
+// symbolPrefix is the start of the names of the package's symbols. The compiler escapes some bytes of
+// an import path there, a dot after the last slash among them (cmd/internal/objabi.PathToPrefix).
 func (b builtPackageArchive) symbolPrefix() string {
-	if b.pkgName == "main" {
-		return "main."
+	slash := strings.LastIndexByte(b.importPath, '/')
+	var sb strings.Builder
+	for i := 0; i < len(b.importPath); i++ {
+		c := b.importPath[i]
+		if c <= ' ' || c == '.' && i > slash || c == '%' || c == '"' || c >= 0x7f {
+			fmt.Fprintf(&sb, "%%%02x", c)
+		} else {
+			sb.WriteByte(c)
+		}
 	}
-	return b.importPath + "."
+	return sb.String() + "."
 }
 
 func verifyWorkspaceOverlayEquivalence(
@@ -835,9 +844,7 @@ func verifyWorkspaceOverlayEquivalence(
 		}
 		replace[fullPath] = dst
 	}
-	overlayJSON, err := json.Marshal(struct {
-		Replace map[string]string `json:"Replace"`
-	}{Replace: replace})
+	overlayJSON, err := json.Marshal(overlayFile{Replace: replace})
 	if err != nil {
 		return nil, err
 	}
@@ -846,11 +853,11 @@ func verifyWorkspaceOverlayEquivalence(
 		return nil, err
 	}
 
-	origMeta, err := buildGoPackageArchive(ctx, absDir, "")
+	origMeta, err := buildGoPackageArchive(ctx, absDir, "", filepath.Join(tmpDir, "orig.a"))
 	if err != nil {
 		return nil, fmt.Errorf("compiling original package archive: %w", err)
 	}
-	erasedMeta, err := buildGoPackageArchive(ctx, absDir, overlayPath)
+	erasedMeta, err := buildGoPackageArchive(ctx, absDir, overlayPath, filepath.Join(tmpDir, "erased.a"))
 	if err != nil {
 		return nil, fmt.Errorf("compiling erased package archive: %w", err)
 	}
@@ -879,7 +886,9 @@ func verifyWorkspaceTypesEquivalence(ctx context.Context, absDir string, overlay
 	loadPkg := func(ov map[string][]byte) (*types.Package, error) {
 		cfg := &packages.Config{
 			Context: ctx,
-			Mode:    packages.NeedName | packages.NeedTypes | packages.NeedImports,
+			// NeedSyntax has both packages type-checked from source. Without it go/packages reads
+			// the types of the original from export data, which lacks its unexported functions.
+			Mode:    packages.NeedName | packages.NeedTypes | packages.NeedImports | packages.NeedSyntax,
 			Dir:     absDir,
 			Env:     append(os.Environ(), "GOWORK=off"),
 			Overlay: ov,
@@ -1010,41 +1019,132 @@ func findEnclosingGoMod(dir string) string {
 	}
 }
 
-func buildGoPackageArchive(ctx context.Context, dir, overlayPath string) (builtPackageArchive, error) {
+// libraryPackageName replaces "main" in the package clauses of a command, see buildGoPackageArchive.
+const libraryPackageName = "gosreemain"
+
+// buildGoPackageArchive compiles the package in dir, with the files of the -overlay file at
+// overlayPath when there is one, and writes the compiler's archive to archivePath.
+//
+// The archive comes from "go build -o", not from "go list -export": from Go 1.28 the file named by
+// the Export field holds type information only and has no machine code. "go build" links a command
+// instead of writing its archive, so a command is compiled as a library, with its package clauses
+// renamed by an overlay. Both sides of a comparison are built the same way.
+func buildGoPackageArchive(ctx context.Context, dir, overlayPath, archivePath string) (builtPackageArchive, error) {
+	runGo := func(args ...string) (string, error) {
+		cmd := exec.CommandContext(ctx, "go", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GOWORK=off")
+		out, err := cmd.CombinedOutput()
+		text := strings.TrimSpace(string(out))
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", fmt.Errorf("go %s timed out or canceled (%w): %s", args[0], ctx.Err(), text)
+			}
+			return "", fmt.Errorf("%w: %s", err, text)
+		}
+		return text, nil
+	}
+
 	args := []string{"list", "-trimpath"}
 	if overlayPath != "" {
 		args = append(args, "-overlay", overlayPath)
 	}
-	args = append(args, "-export", "-f", `{{.Name}}|{{.ImportPath}}|{{.Export}}|{{join .Imports ","}}`, ".")
-	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOWORK=off")
-	out, err := cmd.CombinedOutput()
+	line, err := runGo(append(args, "-f", `{{.Name}}|{{.ImportPath}}|{{join .Imports ","}}|{{join .GoFiles "/"}}|{{join .CgoFiles "/"}}`, ".")...)
 	if err != nil {
-		if ctx.Err() != nil {
-			return builtPackageArchive{}, fmt.Errorf("go list -export timed out or canceled (%w): %s", ctx.Err(), strings.TrimSpace(string(out)))
+		return builtPackageArchive{}, err
+	}
+	parts := strings.SplitN(line, "|", 5)
+	if len(parts) != 5 {
+		return builtPackageArchive{}, fmt.Errorf("unexpected go list output %q", line)
+	}
+	built := builtPackageArchive{importPath: parts[1], archivePath: archivePath}
+	if parts[2] != "" {
+		built.imports = strings.Split(parts[2], ",")
+	}
+
+	buildArgs := []string{"build", "-trimpath", "-o", archivePath}
+	if parts[0] == "main" {
+		// File names cannot contain a slash, so it separates them.
+		names := strings.FieldsFunc(parts[3]+"/"+parts[4], func(r rune) bool { return r == '/' })
+		overlayPath, err = overlayCommandAsLibrary(dir, names, overlayPath, archivePath+".overlay")
+		if err != nil {
+			return builtPackageArchive{}, fmt.Errorf("compiling the command as a library: %w", err)
 		}
-		return builtPackageArchive{}, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+		// By default the go command applies a profile named default.pgo to a command, and to
+		// nothing else, so ask for it.
+		if pgo := filepath.Join(dir, "default.pgo"); isRegularFile(pgo) {
+			buildArgs = append(buildArgs, "-pgo", pgo)
+		}
 	}
-	line := strings.TrimSpace(string(out))
-	parts := strings.SplitN(line, "|", 4)
-	if len(parts) != 4 {
-		return builtPackageArchive{}, fmt.Errorf("unexpected go list -export output %q", line)
+	if overlayPath != "" {
+		buildArgs = append(buildArgs, "-overlay", overlayPath)
 	}
-	archive := strings.TrimSpace(parts[2])
-	if archive == "" {
-		return builtPackageArchive{}, fmt.Errorf("go list -export produced empty archive path for %s", dir)
+	if _, err := runGo(append(buildArgs, ".")...); err != nil {
+		return builtPackageArchive{}, err
 	}
-	var imports []string
-	if parts[3] != "" {
-		imports = strings.Split(parts[3], ",")
+	if _, err := os.Stat(archivePath); err != nil {
+		return builtPackageArchive{}, fmt.Errorf("go build wrote no archive for %s: %w", dir, err)
 	}
-	return builtPackageArchive{
-		pkgName:     parts[0],
-		importPath:  parts[1],
-		archivePath: archive,
-		imports:     imports,
-	}, nil
+	return built, nil
+}
+
+func isRegularFile(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular()
+}
+
+// overlayFile is the JSON file the go command's -overlay flag takes.
+type overlayFile struct {
+	Replace map[string]string `json:"Replace"`
+}
+
+// overlayCommandAsLibrary writes copies of the files names of dir, a command, to outDir with their
+// package clauses naming a library, and returns the path of an overlay file that puts the copies in
+// place of the originals. The replacements of the overlay file basePath, if any, are kept, and the
+// copy of a file it replaces is made from its replacement.
+func overlayCommandAsLibrary(dir string, names []string, basePath, outDir string) (string, error) {
+	ov := overlayFile{Replace: map[string]string{}}
+	if basePath != "" {
+		data, err := os.ReadFile(basePath)
+		if err != nil {
+			return "", err
+		}
+		if err := json.Unmarshal(data, &ov); err != nil {
+			return "", err
+		}
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return "", err
+	}
+	for _, name := range names {
+		path := filepath.Join(dir, name)
+		from := path
+		if repl, ok := ov.Replace[path]; ok {
+			from = repl
+		}
+		src, err := os.ReadFile(from)
+		if err != nil {
+			return "", err
+		}
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, name, src, parser.PackageClauseOnly)
+		if err != nil {
+			return "", err
+		}
+		at := fset.File(f.Package).Offset(f.Name.Pos())
+		renamed := slices.Concat(src[:at], []byte(libraryPackageName), src[at+len(f.Name.Name):])
+		to := filepath.Join(outDir, name)
+		if err := os.WriteFile(to, renamed, 0o644); err != nil {
+			return "", err
+		}
+		ov.Replace[path] = to
+	}
+	data, err := json.Marshal(ov)
+	if err != nil {
+		return "", err
+	}
+	overlayPath := filepath.Join(outDir, "overlay.json")
+	return overlayPath, os.WriteFile(overlayPath, data, 0o644)
 }
 
 // computeSyntheticClosureBudgets bounds, for each top-level AST scope (`FuncDecl`

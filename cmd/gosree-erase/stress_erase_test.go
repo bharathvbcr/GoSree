@@ -1364,7 +1364,11 @@ func main() {
 		knownBug(t, "ER-23", hp != ho, detail)
 	})
 
-	dis := func(bin string) string {
+	// The inliner leaves a NOP where it needs an address for the position of an inlined call. Go 1.28
+	// keeps two of them for the cap helpers here, and earlier versions none, so the instructions that
+	// do something are compared without the NOPs, and the erased function may have no more
+	// instructions than the original one.
+	dis := func(bin string) (working string, total int) {
 		cmd := exec.Command("go", "tool", "objdump", "-s", `^main\.work$`, bin)
 		cmd.Env = goEnv()
 		out, err := cmd.CombinedOutput()
@@ -1373,22 +1377,30 @@ func main() {
 		}
 		var ins []string
 		for _, line := range strings.Split(string(out), "\n") {
-			f := strings.Split(line, "\t")
+			// file:line, address, encoding and text, with empty columns between and after them.
+			f := strings.FieldsFunc(line, func(r rune) bool { return r == '\t' })
 			if len(f) < 4 {
 				continue
 			}
-			ins = append(ins, objAddr.ReplaceAllString(f[len(f)-1], "ADDR"))
+			total++
+			if text := strings.TrimSpace(f[3]); !strings.HasPrefix(text, "NOP") {
+				ins = append(ins, objAddr.ReplaceAllString(text, "ADDR"))
+			}
 		}
-		return strings.Join(ins, "\n")
+		return strings.Join(ins, "\n"), total
 	}
-	do, de := dis(bo), dis(be)
+	do, no := dis(bo)
+	de, ne := dis(be)
 	if do == "" {
 		t.Fatalf("objdump produced no instructions for main.work")
 	}
 	if do != de {
 		t.Errorf("main.work instructions differ after erasure:\n--- original\n%s\n--- erased\n%s", do, de)
 	}
-	t.Logf("main.work: %d instructions, identical (addresses normalised) = %v", strings.Count(do, "\n")+1, do == de)
+	if ne > no {
+		t.Errorf("main.work has %d instructions after erasure, %d before", ne, no)
+	}
+	t.Logf("main.work: %d instructions before erasure and %d after, identical (addresses normalised, NOPs left out) = %v", no, ne, do == de)
 
 	// Symbol-level residue: does the annotated binary carry any cap.* symbol?
 	nm := func(bin string) []string {
