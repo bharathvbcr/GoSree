@@ -628,6 +628,7 @@ type guardState struct {
 	// forgotten is before in the forgetting walk; late memoises lateUses (lateuse.go).
 	forgotten map[*ssa.Function]map[ssa.Instruction]lockset
 	late      map[*ssa.Function]map[ssa.Instruction][]lateUse
+	kept      map[*ssa.Function]map[ssa.Instruction]lockset // keeping
 }
 
 // checkGuarded runs SAFE009 over the package's functions.

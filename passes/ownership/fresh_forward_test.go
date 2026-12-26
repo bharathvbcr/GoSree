@@ -83,6 +83,7 @@ func freshForwardDiags(t *testing.T, params, call string) []string {
 }
 
 func TestForwardedResultIsFreshOnlyWhenEveryReturnIs(t *testing.T) {
+	t.Parallel()
 	const std = "c bool, ch chan any"
 	for _, tc := range []struct{ name, params, call string }{
 		{"two receivers, the second shared", std, "pick(c, &pool, sharedGetter{})"},
@@ -117,6 +118,7 @@ func TestForwardedResultIsFreshOnlyWhenEveryReturnIs(t *testing.T) {
 // What the fix must not take away: when every value the function may return is fresh at the call,
 // its result is still fresh, directly and through a wrapper declared on either side.
 func TestForwardedResultStaysFreshWhenEveryReturnIs(t *testing.T) {
+	t.Parallel()
 	const std = "c bool, ch chan any"
 	for _, call := range []string{
 		"pick(c, &pool, &pool)",

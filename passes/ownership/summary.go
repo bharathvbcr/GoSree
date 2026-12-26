@@ -831,6 +831,8 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		s.chanMayCloseParam = slices.Clone(f.ChanReleases)
 	}
 	if obj.FullName() == "reflect.ValueOf" {
+		// The slices of a fact are shared with the other packages analysed at the same time.
+		s.reflectParam, s.readParam = slices.Clone(s.reflectParam), slices.Clone(s.readParam)
 		if len(s.reflectParam) == 0 {
 			s.reflectParam = []bool{true}
 		} else {

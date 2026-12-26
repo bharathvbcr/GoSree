@@ -581,15 +581,22 @@ func startedAt(start *ssa.Call) (*ssa.BasicBlock, bool) {
 }
 
 // calledBy reports whether ins calls a method of the reader that a read at the same time is a race with, where
-// Start succeeded. A deferred call runs later, no read changes the Size, and what is Buffered is changed only if
-// something was read ahead before Start.
+// Start succeeded. A deferred call runs later, no read changes the Size or what ReadAt
+// reads, and what is Buffered is changed only if something was read ahead before Start.
 func (l *lentReader) calledBy(ins ssa.Instruction) bool {
 	c, ok := ins.(*ssa.Call)
 	if !ok || (l.started != nil && !l.started.Dominates(c.Block())) {
 		return false
 	}
 	f := c.Call.StaticCallee()
-	return f != nil && f.Signature.Recv() != nil && c.Call.Args[0] == l.v && f.Name() != "Size" && f.Name() != "Buffered"
+	if f == nil || f.Signature.Recv() == nil || c.Call.Args[0] != l.v {
+		return false
+	}
+	switch f.Name() {
+	case "Size", "Buffered", "ReadAt":
+		return false
+	}
+	return true
 }
 
 func isPlainReader(t types.Type) bool {

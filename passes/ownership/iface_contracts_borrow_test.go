@@ -397,6 +397,7 @@ func shapeCrossPkgHelper(b *int) {
 }
 
 func TestInterfaceAndGlobalFactsUnitcheckerParity(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping gosree binary build in -short mode")
 	}

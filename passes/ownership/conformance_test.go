@@ -9,6 +9,7 @@ import (
 // the rule must be clean, and one that breaks it must be reported with that rule's code. The
 // expectations are hand-written and describe the analyzer, not the Lean specification.
 func TestOwnershipConformance(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		id   string
 		code string // "" means no diagnostics at all

@@ -183,6 +183,9 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 	if t.guardedStore && t.guardedSlot.known {
 		gs = st.ensureGuardSummaries(st.globalFns)
 		locksBefore = st.locksOf(gs, g.fn)
+		if t.appended {
+			locksBefore = st.keeping(gs, g.fn)
+		}
 	}
 	var joins joinSet
 	var skipUse func(ssa.Instruction, ssa.Value) bool
@@ -231,7 +234,11 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 						if a, ok := x.Addr.(*ssa.Alloc); ok && !a.Heap {
 							return true
 						}
-						if dst2, ok := st.slotOf(x.Addr); ok && dst2.known && dst2.muPath == muPath {
+						dst := x.Addr
+						if c := appendFed(dst); c != nil && st.goesInto(c, muPath) {
+							dst = c.Call.Args[0]
+						}
+						if dst2, ok := st.slotOf(dst); ok && dst2.known && dst2.muPath == muPath {
 							return held >= lockWrite
 						}
 						return false

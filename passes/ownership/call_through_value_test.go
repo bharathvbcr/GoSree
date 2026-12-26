@@ -152,6 +152,7 @@ func callThroughValueDiags(t *testing.T, body, match string) []string {
 }
 
 func TestCallThroughAValueMovesWhatItsTargetMoves(t *testing.T) {
+	t.Parallel()
 	for name, body := range map[string]string{
 		"a callback started by the function a field holds":         "x := &T{}\n\th := holder{run: start}\n\th.run(func() { x.n++ })\n\tx.n++",
 		"a callback started by one of two functions":               "x := &T{}\n\tr := func(f func()) { f() }\n\tif c {\n\t\tr = start\n\t}\n\tr(func() { x.n++ })\n\tx.n++",
@@ -173,6 +174,7 @@ func TestCallThroughAValueMovesWhatItsTargetMoves(t *testing.T) {
 }
 
 func TestCallThroughAValueKeepsWhatItsTargetKeeps(t *testing.T) {
+	t.Parallel()
 	const then = "\n\tgo func() { x.n++ }()"
 	for name, body := range map[string]string{
 		"the function a field holds only reads":        "x := &T{}\n\th := holder{f: reads}\n\th.f(x)" + then,
@@ -246,6 +248,7 @@ func TestHandlerCallingAFunctionVariableIsFollowed(t *testing.T) {
 // The memory a target joins is joined, and a result is fresh when every target says so: memory
 // it allocates, or memory of the arguments it is joined to.
 func TestCallThroughAValueJoinsAndReturnsWhatItsTargetsDo(t *testing.T) {
+	t.Parallel()
 	for name, body := range map[string]string{
 		"joined by the function a field holds":         "x := &T{}\n\tw := &W{}\n\tm := maker{attach: attach}\n\tm.attach(w, x)\n\tgo func() { w.t.n++ }()\n\tx.n++",
 		"control: joined by a function called by name": "x := &T{}\n\tw := &W{}\n\tattach(w, x)\n\tgo func() { w.t.n++ }()\n\tx.n++",
@@ -315,6 +318,7 @@ func TestCallOfAPackageFunctionVariableIsNotAWrite(t *testing.T) {
 // and writes what it is handed, as a call of something unknown does. The standard library does
 // this in every export_test.go (var LstatP = &lstat, hookSetter(&testHookEnterRoundTrip)).
 func TestCallThroughAPackageVariableWhoseAddressIsHandedOn(t *testing.T) {
+	t.Parallel()
 	const use = "\nfunc useProbe() {\n\tx := &T{}\n\tprobe(x)\n\tgo func() { x.n++ }()\n}\n"
 	const match = "also escapes: passed to a dynamic function call"
 	if got := advDiagLinesAfter(t, callThroughValueHead, "\nvar probe = reads\n"+use, match); len(got) != 0 {

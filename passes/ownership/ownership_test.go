@@ -37,12 +37,14 @@ func TestImm(t *testing.T) {
 // TestCallbacks checks that functions which run a callback on another goroutine (time.AfterFunc,
 // WaitGroup.Go, errgroup, net/http handlers) are goroutine boundaries, and that sync.Once.Do is not.
 func TestCallbacks(t *testing.T) {
+	t.Parallel()
 	analysistest.Run(t, analysistest.TestData(), ownership.Analyzer, "callbacks")
 }
 
 // TestHandlerWrites checks SAFE008: writes through memory a handler shares with its other
 // invocations, directly or in functions of this package it calls, and what is not one.
 func TestHandlerWrites(t *testing.T) {
+	t.Parallel()
 	analysistest.Run(t, analysistest.TestData(), ownership.Analyzer, "handlers", "store", "store/inner")
 }
 
@@ -63,6 +65,7 @@ func TestGuardedLocals(t *testing.T) {
 // position (a hatch on a transfer does not mute what the transfer causes elsewhere), and that Stats
 // counts transfers, suppressed transfers and suppressed findings once each.
 func TestSuppression(t *testing.T) {
+	t.Parallel()
 	results := analysistest.Run(t, analysistest.TestData(), ownership.Analyzer, "supp")
 	if len(results) != 1 {
 		t.Fatalf("got %d results, want 1", len(results))
@@ -96,6 +99,7 @@ func TestSuppression(t *testing.T) {
 // TestTransferRelated checks that a finding away from its transfer (a use after the move) points back
 // at the transfer, and that one at the transfer does not point at itself.
 func TestTransferRelated(t *testing.T) {
+	t.Parallel()
 	results := analysistest.Run(t, analysistest.TestData(), ownership.Analyzer, "supp")
 	if len(results) != 1 {
 		t.Fatalf("got %d results, want 1", len(results))
