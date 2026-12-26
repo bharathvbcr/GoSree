@@ -365,7 +365,7 @@ func (st *state) checkAtomicDiscipline(fns []*ssa.Function) {
 			if _, reach := before[aw.ins]; !reach {
 				continue
 			}
-			if s.known && before[aw.ins][s.muPath] >= lockWrite {
+			if s.known && before[aw.ins][s.muPath] >= lockWrite && !st.runsLate(gs, aw.fn, aw.ins, s.muPath) {
 				continue
 			}
 			where := "the function"
