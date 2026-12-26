@@ -516,7 +516,9 @@ type pubArgSpec struct {
 
 type transferArgSpec struct {
 	argIdx             int
-	what               string
+	kind               transferKind
+	slot               int
+	targetName         string
 	delegatedToCallers bool
 }
 
@@ -537,17 +539,21 @@ type resolvedCallContract struct {
 
 func (rc resolvedCallContract) alsoEscapes(i int) bool { return slices.Contains(rc.escapeArgs, i) }
 
+func (rc resolvedCallContract) transferArg(i int) (transferArgSpec, bool) {
+	for _, spec := range rc.transferArgs {
+		if spec.argIdx == i && !spec.delegatedToCallers {
+			return spec, true
+		}
+	}
+	return transferArgSpec{}, false
+}
+
 type indexedCallSite struct {
 	caller *ssa.Function
 	ins    ssa.CallInstruction
 }
 
-type callForwardRule struct {
-	targetParam int
-	methodName  string
-	slot        int
-	argParam    int
-}
+type callForwardRule = CallForwardRule
 
 type retForwardRule struct {
 	targetParam int
@@ -1018,10 +1024,10 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 					for slot, a := range cc.Args {
 						if pArg := paramFlowIndex(a, bodyFn); pArg >= 0 {
 							addCallForward(bodyFn, callForwardRule{
-								targetParam: pRecv,
-								methodName:  mName,
-								slot:        slot,
-								argParam:    pArg,
+								TargetParam: pRecv,
+								MethodName:  mName,
+								Slot:        slot,
+								ArgParam:    pArg,
 							})
 						}
 					}
@@ -1036,10 +1042,10 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 							for slot, a := range cc.Args {
 								if pArg := paramFlowIndex(a, bodyFn); pArg >= 0 {
 									addCallForward(bodyFn, callForwardRule{
-										targetParam: pRecv,
-										methodName:  mName,
-										slot:        slot,
-										argParam:    pArg,
+										TargetParam: pRecv,
+										MethodName:  mName,
+										Slot:        slot,
+										ArgParam:    pArg,
 									})
 								}
 							}
@@ -1052,10 +1058,10 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 				for slot, a := range cc.Args {
 					if pArg := paramFlowIndex(a, bodyFn); pArg >= 0 {
 						addCallForward(bodyFn, callForwardRule{
-							targetParam: pFn,
-							methodName:  "",
-							slot:        slot,
-							argParam:    pArg,
+							TargetParam: pFn,
+							MethodName:  "",
+							Slot:        slot,
+							ArgParam:    pArg,
 						})
 					}
 				}
@@ -1153,18 +1159,22 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 						}
 					}
 				}
-				for _, cf := range ci.callForwards[calleeBody] {
-					if cf.targetParam >= len(cc.Args) || cf.argParam >= len(cc.Args) {
+				calleeForwards := ci.callForwards[calleeBody]
+				if len(calleeForwards) == 0 {
+					calleeForwards = st.importedCallForwards(calleeBody)
+				}
+				for _, cf := range calleeForwards {
+					if cf.TargetParam >= len(cc.Args) || cf.ArgParam >= len(cc.Args) {
 						continue
 					}
-					outerTP := paramFlowIndex(cc.Args[cf.targetParam], bodyFn)
-					outerAP := paramFlowIndex(cc.Args[cf.argParam], bodyFn)
+					outerTP := paramFlowIndex(cc.Args[cf.TargetParam], bodyFn)
+					outerAP := paramFlowIndex(cc.Args[cf.ArgParam], bodyFn)
 					if outerTP >= 0 && outerAP >= 0 {
 						if addCallForward(bodyFn, callForwardRule{
-							targetParam: outerTP,
-							methodName:  cf.methodName,
-							slot:        cf.slot,
-							argParam:    outerAP,
+							TargetParam: outerTP,
+							MethodName:  cf.MethodName,
+							Slot:        cf.Slot,
+							ArgParam:    outerAP,
 						}) {
 							changed = true
 						}
@@ -1666,7 +1676,7 @@ func mergeCandidateOutcomes(cands []candOutcome, incomplete bool) (resolvedCallC
 	pubByIdx := map[int]pubAcc{}
 	var pubOrder []int
 
-	transferByIdx := map[int]string{}
+	transferByIdx := map[int]transferArgSpec{}
 	var transferOrder []int
 
 	for _, c := range cands {
@@ -1703,8 +1713,12 @@ func mergeCandidateOutcomes(cands []candOutcome, incomplete bool) (resolvedCallC
 			}
 		}
 		for _, tr := range c.transferArgs {
-			if _, exists := transferByIdx[tr.argIdx]; !exists {
-				transferByIdx[tr.argIdx] = tr.what
+			if prev, exists := transferByIdx[tr.argIdx]; exists {
+				if transferRank(tr.kind) > transferRank(prev.kind) {
+					transferByIdx[tr.argIdx] = tr
+				}
+			} else {
+				transferByIdx[tr.argIdx] = tr
 				transferOrder = append(transferOrder, tr.argIdx)
 			}
 		}
@@ -1724,16 +1738,13 @@ func mergeCandidateOutcomes(cands []candOutcome, incomplete bool) (resolvedCallC
 		})
 	}
 	sort.Ints(transferOrder)
-	transfers := make([]transferArgSpec, 0, len(transferOrder))
+	trSpecs := make([]transferArgSpec, 0, len(transferOrder))
 	for _, idx := range transferOrder {
-		transfers = append(transfers, transferArgSpec{
-			argIdx: idx,
-			what:   transferByIdx[idx],
-		})
+		trSpecs = append(trSpecs, transferByIdx[idx])
 	}
 	return resolvedCallContract{
 		publishArgs:        specs,
-		transferArgs:       transfers,
+		transferArgs:       trSpecs,
 		freshResult:        allFresh,
 		sharedReadOnlyLoad: sharedLoad,
 		suppressWrite:      allAtomic,
@@ -1893,12 +1904,109 @@ func (st *question) evalValueAsCallable(caller *ssa.Function, fnVal ssa.Value, c
 	return mergeCandidateOutcomes(cands, incomplete)
 }
 
-// forwardEffect reports what the callable target does with an argument handed to it in slot:
-// transferWhat is non-empty when any resolved target moves the argument (via spawners, //gosree:iso,
-// spawning, or crossing a goroutine boundary); keeps is true when any target may retain it or when
-// the target could not be followed to the end. Unknown targets only set keeps and never emit a
-// transfer.
-func (st *question) forwardEffect(caller *ssa.Function, target ssa.Value, slot int) (transferWhat string, keeps bool) {
+// importedCallForwards returns CallForwards imported from another package's FuncFact for fn.
+func (st *state) importedCallForwards(fn *ssa.Function) []CallForwardRule {
+	if st == nil || fn == nil {
+		return nil
+	}
+	bodyFn := canonicalBodyFn(fn)
+	if m := methodBehind(fn); m != nil {
+		bodyFn = canonicalBodyFn(m)
+	}
+	obj, ok := bodyFn.Object().(*types.Func)
+	if !ok || obj == nil {
+		return nil
+	}
+	origObj := obj.Origin()
+	if origObj.Pkg() == nil || origObj.Pkg() == st.pass.Pkg {
+		return nil
+	}
+	if s := st.summary(bodyFn); s != nil && len(s.callForwards) > 0 {
+		return s.callForwards
+	}
+	return nil
+}
+
+// callForwardsOf returns the callForwardRules for fn, consulting local contractIndex first and
+// falling back to imported FuncFact.CallForwards for cross-package helpers.
+func (st *state) callForwardsOf(fn *ssa.Function) []CallForwardRule {
+	if st == nil || fn == nil {
+		return nil
+	}
+	bodyFn := canonicalBodyFn(fn)
+	if m := methodBehind(fn); m != nil {
+		bodyFn = canonicalBodyFn(m)
+	}
+	if st.contracts != nil {
+		if rules := st.contracts.callForwards[bodyFn]; len(rules) > 0 {
+			return rules
+		}
+	}
+	return st.importedCallForwards(bodyFn)
+}
+
+// forwardTargetEffect evaluates what invoking target (or methodName on target) does to the
+// argument passed at slot: whether any resolved callee transfers it (and with what transferKind
+// and target name) and whether any callee may keep/escape it.
+func (st *question) forwardTargetEffect(caller *ssa.Function, target ssa.Value, methodName string, slot int) (kind transferKind, targetName string, keeps bool) {
+	if methodName != "" {
+		keeps = true
+		if target != nil {
+			if imf := st.interfaceMethodContract(target.Type(), methodName); imf != nil {
+				switch {
+				case slot >= 0 && slot < len(imf.Iso) && imf.Iso[slot]:
+					kind = transferIso
+					targetName = methodName
+				case slot >= 0 && slot < len(imf.Spawns) && imf.Spawns[slot]:
+					kind = transferSpawn
+					targetName = methodName
+				}
+			}
+			if st.ssa != nil && st.ssa.Pkg != nil && st.ssa.Pkg.Prog != nil && st.interfaceMethodMayTransfer(target.Type(), methodName) {
+				concretes, incomplete := st.resolveInterfaceTypes(caller, target)
+				allFound := !incomplete && len(concretes) > 0
+				anyLeaks := false
+				for _, ct := range concretes {
+					sel := st.ssa.Pkg.Prog.MethodSets.MethodSet(ct).Lookup(st.pass.Pkg, methodName)
+					if sel == nil {
+						allFound = false
+						continue
+					}
+					mObj, ok := sel.Obj().(*types.Func)
+					if !ok {
+						allFound = false
+						continue
+					}
+					if fullName, sp, isSp := spawners.LookupFunc(mObj); isSp && (sp.CallbackArg-1 == slot || slices.Contains(sp.PayloadArgs, slot+1)) {
+						if transferRank(transferSpawn) > transferRank(kind) {
+							kind = transferSpawn
+							targetName = fullName
+						}
+						anyLeaks = true
+					}
+					if mFn := st.ssa.Pkg.Prog.FuncValue(mObj.Origin()); mFn != nil {
+						s := st.summary(mFn)
+						tk := s.transferKind(slot + 1)
+						if tk == transferMove && isStdlibFunc(mFn) {
+							tk = transferCrosses
+						}
+						if tk.emitsTransfer() && transferRank(tk) > transferRank(kind) {
+							kind = tk
+							targetName = calleeName(mFn)
+						}
+						if s.leaks(slot+1) || tk.emitsTransfer() {
+							anyLeaks = true
+						}
+					} else {
+						allFound = false
+					}
+				}
+				keeps = !allFound || anyLeaks || kind != transferNone
+			}
+		}
+		return kind, targetName, keeps
+	}
+
 	leaves, incomplete := st.origins(caller, target)
 	if incomplete || len(leaves) == 0 {
 		keeps = true
@@ -1920,45 +2028,33 @@ func (st *question) forwardEffect(caller *ssa.Function, target ssa.Value, slot i
 			shift = 1
 		}
 		if obj, ok := fn.Object().(*types.Func); ok {
-			if spName, sp, ok := spawners.LookupFunc(obj); ok {
-				if sp.CallbackArg == slot+shift {
-					if transferWhat == "" {
-						transferWhat = "started on a goroutine by " + spName
-					}
-					continue
+			if fullName, sp, isSp := spawners.LookupFunc(obj); isSp && (sp.CallbackArg == slot+shift || slices.Contains(sp.PayloadArgs, slot+shift)) {
+				if transferRank(transferSpawn) > transferRank(kind) {
+					kind = transferSpawn
+					targetName = fullName
 				}
-				if slices.Contains(sp.PayloadArgs, slot+shift) {
-					if transferWhat == "" {
-						transferWhat = "passed to a goroutine started by " + spName
-					}
-					continue
-				}
+				keeps = true
+				continue
 			}
 		}
 		targetFn := fn
 		if m := methodBehind(fn); m != nil {
 			targetFn = m
 		}
-		name := calleeName(targetFn)
 		s := st.summary(fn)
-		switch {
-		case s.isIso(slot):
-			if transferWhat == "" {
-				transferWhat = fmt.Sprintf("passed to owned parameter %d of %s", slot+shift, name)
-			}
-		case s.spawns(slot):
-			if transferWhat == "" {
-				transferWhat = "started on a goroutine by " + name
-			}
-		case s.moves(slot) && !isStdlibFunc(fn):
-			if transferWhat == "" {
-				transferWhat = "passed to " + name + ", which passes it to a goroutine"
-			}
-		case isBoundMethodWrapper(fn) || isMethodThunk(fn) || s.leaks(slot):
+		tk := s.transferKind(slot)
+		if tk == transferMove && isStdlibFunc(fn) {
+			tk = transferCrosses
+		}
+		if tk.emitsTransfer() && transferRank(tk) > transferRank(kind) {
+			kind = tk
+			targetName = calleeName(targetFn)
+		}
+		if isBoundMethodWrapper(fn) || isMethodThunk(fn) || s.leaks(slot) || tk.emitsTransfer() {
 			keeps = true
 		}
 	}
-	return transferWhat, keeps
+	return kind, targetName, keeps
 }
 
 func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, callArgs []ssa.Value, bound bool, depth int) candOutcome {
@@ -1994,7 +2090,7 @@ func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, 
 	if m := methodBehind(fn); m != nil {
 		bodyFn = canonicalBodyFn(m)
 	}
-	if st.contracts == nil || bodyFn == nil {
+	if bodyFn == nil {
 		return candOutcome{}
 	}
 
@@ -2003,11 +2099,13 @@ func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, 
 	// may return is fresh or a forward's result (retFreshButForwards), and every forward returns
 	// a fresh value at this call. A forward that has no answer here counts against it.
 	forwardsFresh := false
-	// Forwarded higher-order/interface parameter contracts evaluated against caller's actual arguments.
+	// Forwarded higher-order/interface parameter contracts and transfer effects evaluated against
+	// caller's actual arguments (for both local and imported helpers).
 	if len(callArgs) > 0 {
-		for _, cf := range st.contracts.callForwards[bodyFn] {
-			tIdx := cf.targetParam
-			aIdx := cf.argParam
+		cb := canonicalBodyFn(caller)
+		for _, cf := range st.callForwardsOf(bodyFn) {
+			tIdx := cf.TargetParam
+			aIdx := cf.ArgParam
 			if bound {
 				tIdx--
 				aIdx--
@@ -2018,114 +2116,114 @@ func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, 
 				}
 				continue
 			}
-			var inner resolvedCallContract
-			var hasInner bool
-			if cf.methodName != "" {
-				if io, ok := st.evalInterfaceMethodContract(caller, callArgs[tIdx], cf.methodName, nil, 1); ok {
-					inner, hasInner = mergeCandidateOutcomes([]candOutcome{io}, false)
-				}
-			} else {
-				inner, hasInner = st.evalValueAsCallable(caller, callArgs[tIdx], nil, depth+1)
-			}
-			// When the target and the argument are both parameters of caller, and the index holds
-			// the rule that follows for caller, the question is not caller's to answer: each call
-			// of caller answers it for its own target, by that rule.
-			cb := canonicalBodyFn(caller)
+			// When the target and argument are both parameters of caller and caller itself holds
+			// the forwarded rule, delegate resolution to caller's callers.
 			delegated := false
 			if outerT, outerA := paramFlowIndex(callArgs[tIdx], cb), paramFlowIndex(callArgs[aIdx], cb); outerT >= 0 && outerA >= 0 &&
-				slices.Contains(st.contracts.callForwards[cb], callForwardRule{targetParam: outerT, methodName: cf.methodName, slot: cf.slot, argParam: outerA}) {
+				slices.Contains(st.callForwardsOf(cb), callForwardRule{TargetParam: outerT, MethodName: cf.MethodName, Slot: cf.Slot, ArgParam: outerA}) {
 				delegated = true
-			}
-			applyForwardEffect := func() {
-				if delegated {
-					return
-				}
-				if cf.methodName != "" {
-					out.escapeArgs = append(out.escapeArgs, aIdx)
-					return
-				}
-				transferWhat, keeps := st.forwardEffect(caller, callArgs[tIdx], cf.slot)
-				if transferWhat != "" {
-					out.transferArgs = append(out.transferArgs, transferArgSpec{
-						argIdx: aIdx,
-						what:   transferWhat,
-					})
-					out.matched = true
-				} else if keeps {
-					out.escapeArgs = append(out.escapeArgs, aIdx)
-				}
-			}
-			if !hasInner {
-				applyForwardEffect()
-				continue
-			}
-			publishes := false
-			for _, p := range inner.publishArgs {
-				if p.argIdx == cf.slot {
-					out.publishArgs = append(out.publishArgs, pubArgSpec{
-						argIdx:       aIdx,
-						what:         p.what,
-						freezesToImm: p.freezesToImm,
-					})
-					out.matched = true
-					publishes = true
-				}
-			}
-			transfers := false
-			for _, tr := range inner.transferArgs {
-				if tr.argIdx == cf.slot {
-					out.transferArgs = append(out.transferArgs, transferArgSpec{
-						argIdx: aIdx,
-						what:   tr.what,
-					})
-					out.matched = true
-					transfers = true
-				}
-			}
-			if inner.alsoEscapes(cf.slot) {
-				out.escapeArgs = append(out.escapeArgs, aIdx)
-			} else if !publishes && !transfers {
-				applyForwardEffect()
-			}
-		}
-		forwardsFresh = st.contracts.retFreshButForwards[bodyFn] && len(st.contracts.retForwards[bodyFn]) > 0
-		for _, rf := range st.contracts.retForwards[bodyFn] {
-			tIdx := rf.targetParam
-			if bound {
-				tIdx--
-			}
-			if tIdx < 0 || tIdx >= len(callArgs) {
-				forwardsFresh = false
-				continue
 			}
 			var inner resolvedCallContract
 			var hasInner bool
-			if rf.methodName != "" {
-				if io, ok := st.evalInterfaceMethodContract(caller, callArgs[tIdx], rf.methodName, nil, 1); ok {
+			if cf.MethodName != "" {
+				if io, ok := st.evalInterfaceMethodContract(caller, callArgs[tIdx], cf.MethodName, nil, 1); ok {
 					inner, hasInner = mergeCandidateOutcomes([]candOutcome{io}, false)
 				}
 			} else {
 				inner, hasInner = st.evalValueAsCallable(caller, callArgs[tIdx], nil, depth+1)
 			}
-			if !hasInner {
-				forwardsFresh = false
+			publishes := false
+			transferred := false
+			if hasInner {
+				for _, p := range inner.publishArgs {
+					if p.argIdx == cf.Slot {
+						out.publishArgs = append(out.publishArgs, pubArgSpec{
+							argIdx:       aIdx,
+							what:         p.what,
+							freezesToImm: p.freezesToImm,
+						})
+						out.matched = true
+						publishes = true
+					}
+				}
+				for _, tr := range inner.transferArgs {
+					if tr.argIdx == cf.Slot {
+						out.transferArgs = append(out.transferArgs, transferArgSpec{
+							argIdx:     aIdx,
+							kind:       tr.kind,
+							slot:       tr.slot,
+							targetName: tr.targetName,
+						})
+						out.matched = true
+						transferred = true
+					}
+				}
+			}
+			if delegated {
 				continue
 			}
-			if inner.sharedReadOnlyLoad {
-				out.sharedReadOnlyLoad = true
-				if out.displayName == "" {
-					out.displayName = inner.displayName
+			if !publishes && !transferred {
+				fwdKind, fwdTarget, fwdKeeps := st.forwardTargetEffect(caller, callArgs[tIdx], cf.MethodName, cf.Slot)
+				if fwdKind != transferNone {
+					out.transferArgs = append(out.transferArgs, transferArgSpec{
+						argIdx:     aIdx,
+						kind:       fwdKind,
+						slot:       cf.Slot,
+						targetName: fwdTarget,
+					})
+					out.matched = true
+					transferred = true
 				}
-				out.matched = true
+				if !transferred && (fwdKeeps || (hasInner && inner.alsoEscapes(cf.Slot))) {
+					out.escapeArgs = append(out.escapeArgs, aIdx)
+				}
+			} else if hasInner && inner.alsoEscapes(cf.Slot) {
+				out.escapeArgs = append(out.escapeArgs, aIdx)
 			}
-			if !inner.freshResult {
-				forwardsFresh = false
+		}
+		if st.contracts != nil {
+			forwardsFresh = st.contracts.retFreshButForwards[bodyFn] && len(st.contracts.retForwards[bodyFn]) > 0
+			for _, rf := range st.contracts.retForwards[bodyFn] {
+				tIdx := rf.targetParam
+				if bound {
+					tIdx--
+				}
+				if tIdx < 0 || tIdx >= len(callArgs) {
+					forwardsFresh = false
+					continue
+				}
+				var inner resolvedCallContract
+				var hasInner bool
+				if rf.methodName != "" {
+					if io, ok := st.evalInterfaceMethodContract(caller, callArgs[tIdx], rf.methodName, nil, 1); ok {
+						inner, hasInner = mergeCandidateOutcomes([]candOutcome{io}, false)
+					}
+				} else {
+					inner, hasInner = st.evalValueAsCallable(caller, callArgs[tIdx], nil, depth+1)
+				}
+				if !hasInner {
+					forwardsFresh = false
+					continue
+				}
+				if inner.sharedReadOnlyLoad {
+					out.sharedReadOnlyLoad = true
+					if out.displayName == "" {
+						out.displayName = inner.displayName
+					}
+					out.matched = true
+				}
+				if !inner.freshResult {
+					forwardsFresh = false
+				}
 			}
 		}
 	}
 	if forwardsFresh {
 		out.freshResult = true
 		out.matched = true
+	}
+	if st.contracts == nil {
+		return out
 	}
 	for _, dp := range st.contracts.directPublish[bodyFn] {
 		idx := dp.argIdx

@@ -584,7 +584,7 @@ func (g *graph) publishedParam(v ssa.Value) int {
 		return 0
 	}
 	if slices.ContainsFunc(ci.directPublish[body], func(s pubArgSpec) bool { return s.argIdx == p }) ||
-		slices.ContainsFunc(ci.callForwards[body], func(r callForwardRule) bool { return r.argParam == p }) {
+		slices.ContainsFunc(ci.callForwards[body], func(r callForwardRule) bool { return r.ArgParam == p }) {
 		return p + 1
 	}
 	return 0
@@ -605,7 +605,7 @@ func (g *graph) forwardedEscape(ins ssa.Instruction, cc *ssa.CallCommon, slot in
 	if !ok {
 		return e
 	}
-	if p := paramFlowIndex(a, body); p >= 0 && slices.Contains(ci.callForwards[body], callForwardRule{targetParam: target.targetParam, methodName: target.methodName, slot: slot, argParam: p}) {
+	if p := paramFlowIndex(a, body); p >= 0 && slices.Contains(ci.callForwards[body], callForwardRule{TargetParam: target.targetParam, MethodName: target.methodName, Slot: slot, ArgParam: p}) {
 		e.byContract = p + 1
 	}
 	return e
@@ -626,16 +626,16 @@ func (g *graph) handedOn(cc *ssa.CallCommon, callee *ssa.Function, i int, a ssa.
 		return 0
 	}
 	rules := 0
-	for _, cf := range ci.callForwards[canonicalBodyFn(callee)] {
-		if cf.argParam != i {
+	for _, cf := range g.st.callForwardsOf(callee) {
+		if cf.ArgParam != i {
 			continue
 		}
 		rules++
-		if cf.targetParam >= len(cc.Args) {
+		if cf.TargetParam >= len(cc.Args) {
 			return 0
 		}
-		outer := paramFlowIndex(cc.Args[cf.targetParam], body)
-		if outer < 0 || !slices.Contains(ci.callForwards[body], callForwardRule{targetParam: outer, methodName: cf.methodName, slot: cf.slot, argParam: p}) {
+		outer := paramFlowIndex(cc.Args[cf.TargetParam], body)
+		if outer < 0 || !slices.Contains(ci.callForwards[body], callForwardRule{TargetParam: outer, MethodName: cf.MethodName, Slot: cf.Slot, ArgParam: p}) {
 			return 0
 		}
 	}
@@ -1464,6 +1464,90 @@ func (g *graph) goStmt(ins *ssa.Go) {
 	g.writtenCaptures(ins, cc.Value, "captured by a goroutine, which may write it")
 }
 
+type callArgEffect struct {
+	published      bool
+	rc             resolvedCallContract
+	pubEscapeMsg   string
+	summaryKind    transferKind
+	summaryName    string
+	summarySlot    int
+	leaks          bool
+	escapeMsg      string
+	handedOnFn     *ssa.Function
+	leaksExtra     bool
+	checkForwarded bool
+	forwardMsg     string
+}
+
+func (g *graph) emitTransferEffect(ins ssa.Instruction, argIdx int, a ssa.Value, kind transferKind, slot int, targetName string, viaHelper string) {
+	switch kind {
+	case transferIso:
+		what := fmt.Sprintf("passed to owned parameter %d of %s", slot, targetName)
+		if viaHelper != "" {
+			what += " via " + viaHelper
+		}
+		g.transferWithOp(ins, a, token.NoPos, argIdx, what)
+		g.writtenCaptures(ins, a, "captured by a closure passed to "+targetName+", which may write it")
+	case transferSpawn:
+		var what string
+		if _, closure := a.(*ssa.MakeClosure); closure {
+			what = "captured by a goroutine started by " + targetName
+		} else if _, isSig := a.Type().Underlying().(*types.Signature); isSig {
+			what = "started on a goroutine by " + targetName
+		} else {
+			what = "transferred to a goroutine by " + targetName
+		}
+		if viaHelper != "" {
+			what += " via " + viaHelper
+		}
+		g.transferWithOp(ins, a, token.NoPos, argIdx, what)
+		g.writtenCaptures(ins, a, "captured by a callback started by "+targetName+", which may write it")
+	case transferMove:
+		what := "passed to " + targetName + ", which passes it to a goroutine"
+		if viaHelper != "" {
+			what += " via " + viaHelper
+		}
+		g.transferWithOp(ins, a, token.NoPos, argIdx, what)
+		g.writtenCaptures(ins, a, "captured by a closure passed to "+targetName+", which may write it")
+	}
+}
+
+// applyCallEffects applies unified publish, forwarded transfer, summary transfer, and escape
+// effects for one call argument across direct, generic, interface, dynamic, and GlobalFact calls.
+func (g *graph) applyCallEffects(ins ssa.Instruction, cc *ssa.CallCommon, argIdx int, a ssa.Value, an *node, viaHelper string, eff callArgEffect) {
+	if eff.published {
+		if eff.rc.alsoEscapes(argIdx) {
+			g.add(an, ev(evEscape, ins, eff.pubEscapeMsg))
+		}
+		return
+	}
+	if eff.checkForwarded {
+		if e := g.forwardedEscape(ins, cc, argIdx, a, eff.forwardMsg); e.byContract != 0 {
+			g.add(an, e)
+			return
+		}
+	}
+	if tr, ok := eff.rc.transferArg(argIdx); ok && tr.kind.emitsTransfer() {
+		g.emitTransferEffect(ins, argIdx, a, tr.kind, tr.slot, tr.targetName, viaHelper)
+		return
+	}
+	if eff.summaryKind.emitsTransfer() {
+		g.emitTransferEffect(ins, argIdx, a, eff.summaryKind, eff.summarySlot, eff.summaryName, "")
+		return
+	}
+	if eff.leaks {
+		if eff.handedOnFn != nil {
+			e := ev(evEscape, ins, eff.escapeMsg)
+			if !eff.leaksExtra {
+				e.byContract = g.handedOn(cc, eff.handedOnFn, argIdx, a)
+			}
+			g.add(an, e)
+		} else {
+			g.add(an, g.forwardedEscape(ins, cc, argIdx, a, eff.escapeMsg))
+		}
+	}
+}
+
 func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[int]bool, resolvedCallContract, bool) {
 	rc, ok, cut := g.st.resolveCallContractCut(g.fn, cc)
 	if cut && g.couldPublish(cc, rc) {
@@ -1474,7 +1558,7 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 	}
 	var published map[int]bool
 	if len(rc.publishArgs) > 0 {
-		published = make(map[int]bool, len(rc.publishArgs)+len(rc.transferArgs))
+		published = make(map[int]bool, len(rc.publishArgs))
 		for _, spec := range rc.publishArgs {
 			idx := spec.argIdx
 			if idx < 0 || idx >= len(cc.Args) || spec.delegatedToCallers {
@@ -1497,24 +1581,6 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 				g.keptAt[ins] = true
 			}
 			g.writtenCaptures(ins, payload, "captured by a closure "+spec.what+", which may write it")
-		}
-	}
-	if len(rc.transferArgs) > 0 {
-		if published == nil {
-			published = make(map[int]bool, len(rc.transferArgs))
-		}
-		for _, spec := range rc.transferArgs {
-			idx := spec.argIdx
-			if idx < 0 || idx >= len(cc.Args) || spec.delegatedToCallers || published[idx] {
-				continue
-			}
-			published[idx] = true
-			a := cc.Args[idx]
-			if a == nil {
-				continue
-			}
-			g.transferWithOp(ins, a, token.NoPos, idx, spec.what)
-			g.writtenCaptures(ins, a, "captured by a closure "+spec.what+", which may write it")
 		}
 	}
 	return published, rc, true
@@ -1589,60 +1655,41 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				g.writtenCaptures(ins, a, "captured by a callback started by "+h.name+", which may write it")
 				continue
 			}
-			isIso := imf != nil && i < len(imf.Iso) && imf.Iso[i]
-			isoName := cc.Method.Name()
-			if !isIso {
-				for k, s := range sums {
-					if s.isIso(i + 1) {
-						isIso = true
-						isoName = calleeName(targets[k])
-						break
-					}
+			var sumKind transferKind
+			var sumName string
+			if imf != nil {
+				if i < len(imf.Iso) && imf.Iso[i] {
+					sumKind = transferIso
+					sumName = cc.Method.Name()
+				} else if i < len(imf.Spawns) && imf.Spawns[i] {
+					sumKind = transferSpawn
+					sumName = cc.Method.Name()
 				}
 			}
-			isSpawn := imf != nil && i < len(imf.Spawns) && imf.Spawns[i]
-			spawnName := cc.Method.Name()
-			if !isSpawn {
-				for k, s := range sums {
-					if s.spawns(i + 1) {
-						isSpawn = true
-						spawnName = calleeName(targets[k])
-						break
-					}
-				}
-			}
-			isMoves := false
-			movesName := cc.Method.Name()
 			for k, s := range sums {
-				if s.moves(i+1) && !isStdlibFunc(targets[k]) {
-					isMoves = true
-					movesName = calleeName(targets[k])
-					break
+				tk := s.transferKind(i + 1)
+				if tk == transferMove && isStdlibFunc(targets[k]) {
+					tk = transferCrosses
+				}
+				if transferRank(tk) > transferRank(sumKind) {
+					sumKind = tk
+					sumName = calleeName(targets[k])
 				}
 			}
-			switch {
-			case published[i]:
-				if rc.alsoEscapes(i) {
-					g.add(g.val(a), ev(evEscape, ins, desc))
-				}
-			case isIso:
-				g.transferWithOp(ins, a, token.NoPos, i, fmt.Sprintf("passed to owned parameter %d of %s", i, isoName))
-				g.writtenCaptures(ins, a, "captured by a closure passed to "+isoName+", which may write it")
-			case isSpawn:
-				what := "started on a goroutine by " + spawnName
-				if _, closure := a.(*ssa.MakeClosure); closure {
-					what = "captured by a goroutine started by " + spawnName
-				}
-				g.transferWithOp(ins, a, token.NoPos, i, what)
-				g.writtenCaptures(ins, a, "captured by a callback started by "+spawnName+", which may write it")
-			case isMoves:
-				g.transferWithOp(ins, a, token.NoPos, i, "passed to "+movesName+", which passes it to a goroutine")
-				g.writtenCaptures(ins, a, "captured by a closure passed to "+movesName+", which may write it")
-			default:
-				argLeaks := !complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.leaks(i + 1) })
-				if argLeaks {
-					g.add(g.val(a), g.forwardedEscape(ins, cc, i, a, desc))
-				}
+			argLeaks := !complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.leaks(i + 1) })
+			if an := g.val(a); an != nil {
+				g.applyCallEffects(ins, cc, i, a, an, cc.Method.Name(), callArgEffect{
+					published:      published[i],
+					rc:             rc,
+					pubEscapeMsg:   desc,
+					summaryKind:    sumKind,
+					summaryName:    sumName,
+					summarySlot:    i,
+					leaks:          argLeaks,
+					escapeMsg:      desc,
+					checkForwarded: true,
+					forwardMsg:     desc,
+				})
 			}
 			argWrites := !complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.writes(i + 1) })
 			if argWrites && (!hasContract || !rc.suppressWrite) {
@@ -1778,34 +1825,22 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				continue
 			}
 		}
-		switch {
-		case published[i]:
-			// The contract stands for the publish. Whatever else the callee does with the
-			// argument is still an escape: something its body does besides, or a callable it
-			// hands the argument to that may keep it (resolvedCallContract.escapeArgs).
-			if rc.alsoEscapes(i) {
-				g.add(an, ev(evEscape, ins, "passed to "+name+", which publishes it and may also retain or share it"+note))
-			}
-		case sum.isIso(i):
-			g.transferWithOp(ins, a, token.NoPos, i, fmt.Sprintf("passed to owned parameter %d of %s", i, name))
-			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
-		case sum.spawns(i):
-			what := "started on a goroutine by " + name
-			if _, closure := a.(*ssa.MakeClosure); closure {
-				what = "captured by a goroutine started by " + name
-			}
-			g.transferWithOp(ins, a, token.NoPos, i, what)
-			g.writtenCaptures(ins, a, "captured by a callback started by "+name+", which may write it")
-		case skipSpawned == nil && sum.moves(i) && !isStdlibFunc(fn) && !(i == 0 && cc.Signature().Recv() != nil && slices.Contains(sum.spawnParam, true)):
-			g.transferWithOp(ins, a, token.NoPos, i, "passed to "+name+", which passes it to a goroutine")
-			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
-		case sum.leaks(i):
-			e := ev(evEscape, ins, "passed to "+name+", which may retain or share it"+note)
-			if !sum.leaksBesidesContract(i) {
-				e.byContract = g.handedOn(cc, fn, i, a)
-			}
-			g.add(an, e)
+		sumKind := sum.transferKind(i)
+		if sumKind == transferMove && (skipSpawned != nil || isStdlibFunc(fn) || (i == 0 && cc.Signature().Recv() != nil && sum.hasAnySpawn())) {
+			sumKind = transferCrosses
 		}
+		g.applyCallEffects(ins, cc, i, a, an, name, callArgEffect{
+			published:    published[i],
+			rc:           rc,
+			pubEscapeMsg: "passed to " + name + ", which publishes it and may also retain or share it" + note,
+			summaryKind:  sumKind,
+			summaryName:  name,
+			summarySlot:  i,
+			leaks:        sum.leaks(i),
+			escapeMsg:    "passed to " + name + ", which may retain or share it" + note,
+			handedOnFn:   fn,
+			leaksExtra:   sum.leaksBesidesContract(i),
+		})
 		if sum.writes(i) && (!hasContract || !rc.suppressWrite) {
 			g.written(ins, a, "passed to "+name+", which may write it"+note)
 		}
@@ -1974,35 +2009,35 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 				continue
 			}
 		}
-		if published[i] {
-			// The contract stands for the publish; what else a callee does with it is an escape.
-			if rc.alsoEscapes(i) {
-				g.add(an, ev(evEscape, ins, "passed to a dynamic function call"))
+		var sumKind transferKind
+		var sumName string
+		allStdlib := allTargetsStdlib(targets)
+		for k, s := range sums {
+			tk := s.transferKind(i)
+			if tk == transferMove && (allStdlib || (i == 0 && cc.Signature().Recv() != nil && s.hasAnySpawn())) {
+				tk = transferCrosses
 			}
-		} else if e := g.forwardedEscape(ins, cc, i, a, "passed to a dynamic function call"); e.byContract != 0 {
-			// A forward: the called value and the argument are both parameters of this function,
-			// and the index holds the rule for it. What the call does with the argument is
-			// decided at each call of this function, by that rule, and not here: a helper that
-			// hands its parameter to whatever it is given does not itself move or keep it.
-			g.add(an, e)
-		} else if name, ok := which(func(s *summary) bool { return s.isIso(i) }); ok {
-			g.transferWithOp(ins, a, token.NoPos, i, fmt.Sprintf("passed to owned parameter %d of %s", i, name))
-			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
-		} else if name, ok := which(func(s *summary) bool { return s.spawns(i) }); ok {
-			what := "started on a goroutine by " + name
-			if _, closure := a.(*ssa.MakeClosure); closure {
-				what = "captured by a goroutine started by " + name
+			if transferRank(tk) > transferRank(sumKind) {
+				sumKind = tk
+				sumName = calleeName(targets[k].fn)
+				if len(targets) > 1 {
+					sumName += fmt.Sprintf(" (one of %d functions the value called here may be)", len(targets))
+				}
 			}
-			g.transferWithOp(ins, a, token.NoPos, i, what)
-			g.writtenCaptures(ins, a, "captured by a callback started by "+name+", which may write it")
-		} else if name, ok := which(func(s *summary) bool {
-			return s.moves(i) && !(i == 0 && cc.Signature().Recv() != nil && slices.Contains(s.spawnParam, true))
-		}); ok && !allTargetsStdlib(targets) {
-			g.transferWithOp(ins, a, token.NoPos, i, "passed to "+name+", which passes it to a goroutine")
-			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
-		} else if name, ok := which(func(s *summary) bool { return s.leaks(i) }); ok {
-			g.add(an, g.forwardedEscape(ins, cc, i, a, "passed to "+name+", which may retain or share it"))
 		}
+		leakName, leaks := which(func(s *summary) bool { return s.leaks(i) })
+		g.applyCallEffects(ins, cc, i, a, an, "", callArgEffect{
+			published:      published[i],
+			rc:             rc,
+			pubEscapeMsg:   "passed to a dynamic function call",
+			summaryKind:    sumKind,
+			summaryName:    sumName,
+			summarySlot:    i,
+			leaks:          leaks,
+			escapeMsg:      "passed to " + leakName + ", which may retain or share it",
+			checkForwarded: true,
+			forwardMsg:     "passed to a dynamic function call",
+		})
 		if name, ok := which(func(s *summary) bool { return s.writes(i) }); ok && (!hasContract || !rc.suppressWrite) {
 			g.written(ins, a, "passed to "+name+", which may write it")
 		}
@@ -2552,7 +2587,7 @@ func (st *state) checkInterfaceConformance(fn *ssa.Function) {
 			}
 			imf := st.interfaceMethodContract(mi.Type(), im.Name())
 			sum := st.summary(mFn)
-			for p := 1; p < len(sum.isoParam); p++ {
+			for p := 1; p < len(sum.transferParam); p++ {
 				if sum.isIso(p) && (imf == nil || p-1 >= len(imf.Iso) || !imf.Iso[p-1]) {
 					st.report(posOf(mi, mi), annot.CategoryMalformed, fmt.Sprintf(
 						"concrete method %s has //gosree:iso parameter %d, which is not declared on interface %s.%s",
@@ -2634,9 +2669,22 @@ func (st *state) interfaceMethodMayTransfer(recvType types.Type, methodName stri
 		}
 	}
 	if st.contracts != nil {
+		var want *types.Signature
+		if recvType != nil {
+			if iface, ok := recvType.Underlying().(*types.Interface); ok {
+				for i := range iface.NumMethods() {
+					if im := iface.Method(i); im.Name() == methodName {
+						want, _ = im.Type().(*types.Signature)
+					}
+				}
+			}
+		}
 		for _, mFn := range st.contracts.methodsNamed[methodName] {
+			if want != nil && !sameSignature(mFn.Signature, want, mFn.TypeParams().Len() > 0 || mFn.Signature.RecvTypeParams().Len() > 0) {
+				continue
+			}
 			sum := st.summary(mFn)
-			if slices.Contains(sum.isoParam, true) || slices.Contains(sum.spawnParam, true) {
+			if sum.hasAnyTransfer() {
 				return true
 			}
 		}
@@ -2702,16 +2750,14 @@ func (st *state) globalFuncFact(v ssa.Value) (*GlobalFact, *ssa.Global) {
 // package-level function variable (e.g. sub.SubmitFn(j)).
 func (g *graph) callOfGlobalFact(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value, gv *ssa.Global, gf *GlobalFact, published map[int]bool, rc resolvedCallContract, hasContract bool) {
 	sum := &summary{
-		leakParam:    gf.Summary.Leaks,
-		isoParam:     gf.Summary.Iso,
-		spawnParam:   gf.Summary.Spawns,
-		crossesParam: gf.Summary.Crosses,
-		movesParam:   gf.Summary.Moves,
-		writeParam:   gf.Summary.Writes,
-		fresh:        gf.Summary.Fresh,
-		freshResult:  gf.Summary.FreshResult,
-		links:        gf.Summary.Links,
-		pessimistic:  gf.Summary.Unknown,
+		leakParam:     gf.Summary.Leaks,
+		transferParam: transferKindsFromFact(gf.Summary),
+		writeParam:    gf.Summary.Writes,
+		fresh:         gf.Summary.Fresh,
+		freshResult:   gf.Summary.FreshResult,
+		links:         gf.Summary.Links,
+		callForwards:  gf.Summary.CallForwards,
+		pessimistic:   gf.Summary.Unknown,
 	}
 	name := gv.Name()
 	if gv.Pkg != nil && gv.Pkg.Pkg != nil {
@@ -2737,27 +2783,20 @@ func (g *graph) callOfGlobalFact(ins ssa.Instruction, cc *ssa.CallCommon, result
 			g.writtenCaptures(ins, a, "captured by a callback started by "+h.name+", which may write it")
 			continue
 		}
-		switch {
-		case published[i]:
-			if rc.alsoEscapes(i) {
-				g.add(an, ev(evEscape, ins, "passed to "+name))
-			}
-		case sum.isIso(i):
-			g.transferWithOp(ins, a, token.NoPos, i, fmt.Sprintf("passed to owned parameter %d of %s", i, name))
-			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
-		case sum.spawns(i):
-			what := "started on a goroutine by " + name
-			if _, closure := a.(*ssa.MakeClosure); closure {
-				what = "captured by a goroutine started by " + name
-			}
-			g.transferWithOp(ins, a, token.NoPos, i, what)
-			g.writtenCaptures(ins, a, "captured by a callback started by "+name+", which may write it")
-		case sum.moves(i) && !(gv.Pkg != nil && gv.Pkg.Pkg != nil && isStdlibPkgPath(gv.Pkg.Pkg.Path())):
-			g.transferWithOp(ins, a, token.NoPos, i, "passed to "+name+", which passes it to a goroutine")
-			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
-		case sum.leaks(i):
-			g.add(an, g.forwardedEscape(ins, cc, i, a, "passed to "+name+", which may retain or share it"))
+		sumKind := sum.transferKind(i)
+		if sumKind == transferMove && gv.Pkg != nil && gv.Pkg.Pkg != nil && isStdlibPkgPath(gv.Pkg.Pkg.Path()) {
+			sumKind = transferCrosses
 		}
+		g.applyCallEffects(ins, cc, i, a, an, name, callArgEffect{
+			published:    published[i],
+			rc:           rc,
+			pubEscapeMsg: "passed to " + name,
+			summaryKind:  sumKind,
+			summaryName:  name,
+			summarySlot:  i,
+			leaks:        sum.leaks(i),
+			escapeMsg:    "passed to " + name + ", which may retain or share it",
+		})
 		if sum.writes(i) && (!hasContract || !rc.suppressWrite) {
 			g.written(ins, a, "passed to "+name+", which may write it")
 		}
