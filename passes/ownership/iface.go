@@ -230,7 +230,13 @@ func (st *state) convertedAt(ins ssa.Instruction, from, to types.Type) []token.P
 	}
 	fn := ins.Parent()
 	if syntax := fn.Syntax(); syntax != nil {
-		st.givenIn(syntax, fn.Signature.Results(), given)
+		// The body of a range over a function is a function of its own, but a return in it is one of the
+		// function around it.
+		around := fn
+		for _, loop := around.Syntax().(*ast.RangeStmt); loop && around.Parent() != nil; _, loop = around.Syntax().(*ast.RangeStmt) {
+			around = around.Parent()
+		}
+		st.givenIn(syntax, around.Signature.Results(), given)
 	} else {
 		for _, f := range st.pass.Files {
 			for _, d := range f.Decls {

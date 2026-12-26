@@ -299,6 +299,31 @@ func several(m map[string]*keeps, c chan *keeps, x any, all []*keeps, seq func(f
 	return open()                      // want "SAFE011"
 }
 
+func inLoopBody(files func(func(*keeps) bool)) (api.Logger, error) {
+	for f := range files {
+		for range files {
+			return f, nil // want "SAFE011"
+		}
+	}
+	for f := range files {
+		return f, nil // want "SAFE011"
+	}
+	return nil, nil
+}
+
+func inLoopOfLiteral(files func(func(*keeps) bool)) {
+	_ = func() (int, api.Logger) {
+		for f := range files {
+			return 1, f // want "SAFE011"
+		}
+		return 0, nil
+	}
+	for f := range files {
+		_ = f
+		return
+	}
+}
+
 func compared(l api.Logger, k *keeps) bool { return l == k }
 
 // T of the method is string here, which is nothing to keep.
