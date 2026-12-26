@@ -155,6 +155,9 @@ func TestFuncFactRoundTripEveryField(t *testing.T) {
 		FutureInit:     "init",
 		FutureWait:     "wait",
 		Unknown:        true,
+		Starts:         []startEffect{{callback: 1, sync: 0, field: "wg"}},
+		Waits:          []waitEffect{{sync: 0, field: "wg"}},
+		Strict:         []byte{strictSame, strictLinks},
 	}
 	v := reflect.ValueOf(want)
 	for i := range v.NumField() {

@@ -13,6 +13,8 @@
 //	//gosree:rob p, q          on a func: parameters p and q are read-only second-class borrows (\rob / &T)
 //	//gosree:mut               on a local assignment b := &x: marks b as an active mutable borrow
 //	//gosree:rob               on a local assignment b := &x: marks b as an active read-only borrow
+//	//gosree:noescape p, q     on a method of a declared interface type: no method behind it keeps p or q;
+//	                           with no names, it is about the receiver and every parameter
 //
 // The inline block form (/*gosree:mut*/, /*gosree:rob*/) is read the same way.
 // A directive attaches to the declaration whose doc comment it is in, to the statement, spec or
@@ -103,6 +105,8 @@ type Index struct {
 	RobVars map[*types.Var]bool
 	// Borrows maps AST positions of borrow statements/expressions to their BorrowKind.
 	Borrows map[token.Pos]BorrowKind
+	// IfaceEffects maps an interface method to what //gosree:noescape promises for it.
+	IfaceEffects map[*types.Func]*IfaceEffect
 }
 
 // HoldsDirectives counts the //gosree:holds directives.
@@ -252,6 +256,8 @@ func run(pass *analysis.Pass) (any, error) {
 		MubVars:    map[*types.Var]bool{},
 		RobVars:    map[*types.Var]bool{},
 		Borrows:    map[token.Pos]BorrowKind{},
+
+		IfaceEffects: map[*types.Func]*IfaceEffect{},
 	}
 	a := &applier{
 		pass:   pass,
@@ -404,6 +410,12 @@ func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, hasRulePa
 		a.applyBorrow(lead, verb, args, target, BorrowMut)
 	case "rob", "ref":
 		a.applyBorrow(lead, verb, args, target, BorrowRob)
+	case "noescape":
+		if i := strings.Index(a.c.Text[len(Prefix):], "//") + len(Prefix); i > len(Prefix) && strings.HasPrefix(a.c.Text[i:], Prefix) {
+			a.malformed("%s%s has %s after it on the same line, where it is a remark: put it on a line of its own", lead, verb, quoted(a.c.Text[i:]))
+			return
+		}
+		a.applyIfaceEffect(lead, verb, args, target, ifaceOf)
 	default:
 		a.unknown(lead, verb)
 	}

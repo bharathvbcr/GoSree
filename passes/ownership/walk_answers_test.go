@@ -299,6 +299,7 @@ func TestCallersThatAskForAnyTargetAreListed(t *testing.T) {
 // walkBounds lists every fixed number in this package that can end a walk or a fixpoint before it
 // is done, as "function: bound", with what the code does when the number is reached.
 var walkBounds = map[string]string{
+	"handsOut: depth > 3":                              "the function value is taken to hand out what it captured: errs toward reporting a broken promise",
 	"stays: contextUseBudget":                          "the context is taken as one that goes somewhere not known, so the value moves where it is stored: errs toward reporting",
 	"follow: originDepth":                              "answers incomplete and marks its question as cut; the checks that asked report SAFE002-incomplete or SAFE005-incomplete",
 	"follow: originBudget":                             "as originDepth",

@@ -42,9 +42,10 @@ The code stays plain, idiomatic Go: annotations are comments (`//gosree:`) or ze
 | **Read-Only Borrow (`\rob`)** | `//gosree:rob p` · `//gosree:ref p` · `//gosree:rob` on a local binding | `cap.Ref[T]` / `cap.Rob[T]` | Stack-confined shared read-only borrow (`&T`); multiple readers allowed, no concurrent `\mub`, no heap/goroutine escape | `BORROW001`–`004`, `CAP003` |
 | **Guarded Memory** | `//gosree:guarded_by mu [x, y]` | — | Unexported struct field, package global, or local variable accessed only while mutex `mu` is held (`RLock` for reads, `Lock` for writes) | `SAFE009`; `SAFE007` for a malformed declaration |
 | **Lock Precondition** | `//gosree:holds mu` | — | Function or method requires caller to hold `mu` on every incoming CFG path and must not unlock it | `SAFE007` (unlocks `mu`), `SAFE009` (called without `mu`) |
+| **Interface Promise** | `//gosree:noescape [p]` on an interface method | — | No method behind it keeps the parameters named (or the receiver and every parameter), so a caller still owns what it passed | `SAFE011` where a value gets into the interface |
 | **Escape Hatch** | `//gosree:unsafe(RULE[,RULE]) <reason>` | — | Audited, reason-mandatory suppression of the named rules for a declaration, transfer, or statement; mutes only findings at its own position; counted in the module hatch ratio | `SAFE007` (missing rule list, unknown rule or missing reason), `ownership.Stats` |
 
-Those are all the verbs: `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut`, `ref`. The block form `/*gosree:mut*/` reads the same way. A comment that looks like a directive but is not one (`// gosree:iso p`, `//Gosree:holds mu`) is reported as `SAFE007` so it cannot silently do nothing; a comment with any other prefix is plain prose.
+Those are all the verbs: `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut`, `ref`, `noescape`. The block form `/*gosree:mut*/` reads the same way. A comment that looks like a directive but is not one (`// gosree:iso p`, `//Gosree:holds mu`) is reported as `SAFE007` so it cannot silently do nothing; a comment with any other prefix is plain prose.
 
 ---
 
@@ -65,7 +66,7 @@ flowchart TD
     subgraph Passes ["GoSree Static Analysis Passes"]
         UnsafeBan["Unsafe Ban Pass (safeunsafe)\n(passes/unsafeban)\nSAFE001"]
         Borrow["Second-Class Borrow Checker (borrow)\n(passes/borrow)\nBORROW001 - BORROW004"]
-        Ownership["Ownership & Capabilities Pass (safeownership)\n(passes/ownership)\nSAFE002 - SAFE010, CAP003"]
+        Ownership["Ownership & Capabilities Pass (safeownership)\n(passes/ownership)\nSAFE002 - SAFE011, CAP003"]
         Errcheck["Error-Discipline Pass (safeerr)\n(passes/errcheck)\nERR001 - ERR005"]
         SyncProto["Sync Primitive Protocol Pass (syncproto)\n(passes/syncproto)\nSYNC001 - SYNC004"]
         Stale["Stale Escape-Hatch Pass (safestale)\n(internal/annot/stale)\nSAFE007 (stale //gosree:unsafe)"]
@@ -134,7 +135,7 @@ flowchart TD
 |---|---|---|
 | `safeannot` | [`internal/annot`](internal/annot/annot.go) | Directive parsing; `SAFE007` (malformed directives, near misses, bad `guarded_by` declarations, missing hatch reasons) |
 | `safeunsafe` | [`passes/unsafeban`](passes/unsafeban/unsafeban.go) | `SAFE001` |
-| `safeownership` | [`passes/ownership`](passes/ownership/ownership.go) | `SAFE002`–`SAFE006`, `SAFE007` (a `holds` function that unlocks its mutex), `SAFE008`, `SAFE009`, `SAFE010`, `CAP003` |
+| `safeownership` | [`passes/ownership`](passes/ownership/ownership.go) | `SAFE002`–`SAFE006`, `SAFE007` (a `holds` function that unlocks its mutex), `SAFE008`, `SAFE009`, `SAFE010`, `SAFE011`, `CAP003` |
 | `borrow` | [`passes/borrow`](passes/borrow/borrow.go) | `BORROW001`–`BORROW004` |
 | `safeerr` | [`passes/errcheck`](passes/errcheck/errcheck.go) | `ERR001`–`ERR005` |
 | `syncproto` | [`passes/syncproto`](passes/syncproto/syncproto.go) | `SYNC001`–`SYNC004` |
@@ -235,7 +236,7 @@ build/gosree-erase -w ./...        # rewrite files in place atomically
 Comprehensive guides, specifications, and reference manuals are located in [`docs/`](docs/) and [`specs/`](specs/):
 
 - 📘 **[Architecture & Subsystem Design](docs/ARCHITECTURE.md)**: Deep dive into the static analysis pipeline, Steensgaard alias graph with pointer depths, SSA CFG traversal, and module interactions.
-- 📋 **[Rules & Diagnostics Reference](docs/RULES.md)**: Complete catalog of all diagnostic codes (`SAFE001`–`SAFE010`, `BORROW001`–`BORROW004`, `CAP003`, `ERR001`–`ERR005`, `SYNC001`–`SYNC004`) with failing/passing examples and remediation patterns.
+- 📋 **[Rules & Diagnostics Reference](docs/RULES.md)**: Complete catalog of all diagnostic codes (`SAFE001`–`SAFE011`, `BORROW001`–`BORROW004`, `CAP003`, `ERR001`–`ERR005`, `SYNC001`–`SYNC004`) with failing/passing examples and remediation patterns.
 - 🏷️ **[Directives & Capability Markers](docs/DIRECTIVES.md)**: Specification for comment directives (`//gosree:...`), attachment rules, and `cap.*` marker types.
 - ⏳ **[Second-Class Borrows & Non-Lexical Lifetimes (NLL)](docs/BORROW_CHECKING_AND_NLL.md)**: How second-class borrows avoid Rust's explicit lifetime parameters (`'a`), storage constraints, and flow-sensitive SSA conflict resolution.
 - 🔀 **[Concurrency Model & Goroutine Boundaries](docs/CONCURRENCY_MODEL.md)**: Goroutine boundary invariants, spawner taxonomy, fork-join join points, HTTP handler self-races, and mutex locksets.
@@ -261,6 +262,7 @@ Comprehensive guides, specifications, and reference manuals are located in [`doc
 | [**SAFE008**](docs/RULES.md#safe008-self-racing-handler-writes) | `passes/ownership` | A handler (a callback that runs concurrently with itself) writes memory it shares with its other invocations: what it captured, or its receiver |
 | [**SAFE009**](docs/RULES.md#safe009-guarded-memory-access-violation) | `passes/ownership` | `//gosree:guarded_by` memory is accessed without its mutex held, a `//gosree:holds` function is called without it, or a value read from guarded memory leaves the lock |
 | [**SAFE010**](docs/RULES.md#safe010-atomic-discipline-violation) | `passes/ownership` | Plain read or write of memory that is also written through `sync/atomic` outside initialisation |
+| [**SAFE011**](docs/RULES.md#safe011-broken-interface-promise) | `passes/ownership` | A value gets into an interface type with a `//gosree:noescape` method, and its own method is not seen to keep that promise |
 | [**BORROW001**](docs/RULES.md#borrow001-second-class-borrow-storage-violation) | `passes/borrow` | Second-class borrow stored in a struct field, package global variable (including package-level function literals), or sent on a channel (transient stack structs excepted) |
 | [**BORROW002**](docs/RULES.md#borrow002-conflicting-borrows) | `passes/borrow` | Conflicting simultaneous mutable borrows or mutable-immutable aliasing (NLL flow-sensitive across same-line statements, loop back-edges, and backward-goto loops) |
 | [**BORROW003**](docs/RULES.md#borrow003-owner-mutation-during-active-borrow) | `passes/borrow` | Owner variable mutated or moved while an active second-class borrow exists |
@@ -512,11 +514,27 @@ A join needs all of these:
   - **A `sync.WaitGroup` local to the parent**, used only through `Add`, `Done` and `Wait`. Every `Add` is in the parent, adds a positive constant, is not in a loop, and dominates every `go` statement whose goroutine calls `Done`. Each such goroutine is started once and calls `Done` at most once on any path. The `Add`s sum to the number of those goroutines. The join is `Wait` in the parent. Under those conditions `Wait` returns only after every `Done`, `F`'s included.
   - **The receiver of `WaitGroup.Go` or `errgroup.Group.Go`/`TryGo`** that started `F`. The join is `Wait` on that same value in the parent, since `Wait` returns only after every function started on it has returned. No release check is needed (`F` returns after its last touch), and the join holds in a loop too, since one `Wait` covers every function started before it.
 
+A function that starts its callback, and one that waits, count like `WaitGroup.Go` and `Wait` ([`passes/ownership/wrapper.go`](passes/ownership/wrapper.go), carried across packages by `FuncFact`):
+
+```go
+func (s *Server) Go(f func())     { s.wg.Go(f) }
+func (s *Server) Shutdown() error { s.wg.Wait(); return nil }
+
+s.Go(func() { n++ })
+_ = s.Shutdown()
+n++ // accepted
+```
+
+- **The starter** does nothing with the callback but run it on one goroutine, once in a call: it hands it to `WaitGroup.Go`, `errgroup.Group.Go` or another such function, or calls it in a goroutine before that calls `Done`, after an `Add` in the function itself.
+- **The waiter** calls `Wait` before every return. One that waits only on some paths, in a goroutine, or with a deferred call that may recover does not count.
+- **The WaitGroup's count can be relied on.** It is a local of the caller and the rules above hold for it, with the call of a starter as a balanced use; or it is an unexported field, each function of the package that declares it calls `Done` only for its own `Add`, and neither that package nor the caller's overwrites or copies the whole struct (`*s = Server{}`). Both calls are on the same value.
+- **Neither does anything else that could use the moved memory** ([`plain.go`](passes/ownership/plain.go)). With what it is given it only uses the group and locks, values that are safe to share, and unexported fields that hold such a value (a counter, a flag, an `error`, a `chan struct{}`). It calls no other function value and no interface method, so none of a `context.Context`. One that runs a hook it is given, starts a second callback or reads data of its caller counts as neither, and a use after the wait is reported, also where that extra work is harmless. Not looked at is what it reaches otherwise, so a race there is missed: through a package variable, a `sync.Map`, the handler of a logger, an `atomic.Pointer`, or a channel of pointers in a struct; and that another package overwrites the group, as with `clear` or by assigning an `errgroup.Group`.
+
 `F` is started by a `go` statement or by a one-shot callback function (`time.AfterFunc`, `WaitGroup.Go` and the others in `spawn.go`). An HTTP handler never joins.
 
 Accepted shapes (each has an `analysistest` case in `testdata/src/moves/forkjoin.go`): `Done` after the last write, `defer wg.Done()`, one `Add(2)` covering two goroutines, send handshake, `close` with a comma-ok receive, `for range c`, `x = <-c` with the goroutine doing `c <- x`, a `select` send as the release, and a pointer passed as a `go` argument rather than captured. In `testdata/src/callbacks/callbacks.go`: `Wait` after `WaitGroup.Go` and after `errgroup.Group.Go`, and a `time.AfterFunc` callback that closes a channel the parent receives from. Rejected there: `Wait` on a different WaitGroup, and a callback that keeps the memory in a package variable.
 
-Still reported as `SAFE003-forkjoin`. Every item has a case, except `sync.Cond` and channels or WaitGroups held in struct fields:
+Still reported as `SAFE003-forkjoin`. Every item has a case, except `sync.Cond`, channels held in struct fields and WaitGroups in exported ones:
 
 - `Done` before the goroutine's last write, or a write in a defer registered before `defer wg.Done()`
 - `Wait` on a different WaitGroup, `Add` inside the goroutine, `Add` totals that do not match the number of `Done` goroutines, and WaitGroup reuse across several `Add`/`Wait` rounds
@@ -636,6 +654,7 @@ go run ./cmd/gosree-corpus -git ~/src/repo -rev <sha> -subdir backend/svc \
 - **Lock discipline is declared, not inferred.** `SAFE009` checks memory annotated `//gosree:guarded_by` (either guarding all names on a declaration, or selective names via `//gosree:guarded_by mu x, y`). A struct with guarded fields crosses goroutines only if it is also `//gosree:imm`.
 - **SAFE009 tracks lock acquisitions across packages and in-place closures.** Callee lock-acquisition summaries are exported via `FuncFact.Acquires`, and in-place closures inherit locks held by enclosing scopes even without capturing the mutex directly.
 - **Callback goroutine boundaries combine listed standard-library spawners and summary-inferred spawners.** Functions that spawn or transfer a callback parameter (`FuncFact.Spawns`) are treated as goroutine boundaries alongside `spawn.go` entries. External functions whose source is unavailable without `FuncFact` summaries fall back to `spawn.go`.
+- **A callback that a function of the program starts more than once is not checked for SAFE008** (`Workers(n, f)` with `wg.Go(f)` in a loop), and a use after the wait is still reported, also where each run works on a part of its own (`out[i] = i`) or takes a lock. A function that starts its callback and also calls it itself is not recognised as a starter.
 - **SAFE008 reports interface and dynamic calls on shared handler state.** Passing shared non-shareable memory to an interface method (`h.store.Put(...)`) inside a concurrent handler is reported as `SAFE008`, and so is passing it to a function value whose targets are not all in sight. Static calls into other packages are checked through the callee's `writes` summary bit.
 - **Tuple results track per-element links and freshness.** Static multi-return calls create per-index `*ssa.Extract` nodes and per-result freshness bits (`FreshResult`), though Steensgaard unification inside a single equivalence class remains flow-insensitive.
 - **SAFE009 resolves single-store local pointer aliases and stable struct pointer fields to their canonical mutex path.** `TryLock`/`TryRLock` conditions are recognised across boolean negations, single-store local boolean variables (`ok := mu.TryLock(); if ok`), and boolean constant comparisons. Dynamic pointer chains mutated after initialization remain distinct paths.
@@ -676,7 +695,7 @@ go test ./tests/stress -short               # markers and harness self-tests onl
 go test ./tests/stress -run TestStress -v   # print the per-rule HIT / MISS / FP ledger
 ```
 
-The stress ledger records **798 hits locked**, 77 known misses, 42 known false positives, and 0 crashes across 149 fixture packages in 138 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-12-25). Of its 58 runtime witnesses, 49 are convicted statically (`HIT` only).
+The stress ledger records **799 hits locked**, 77 known misses, 42 known false positives, and 0 crashes across 149 fixture packages in 138 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-12-26). Of its 58 runtime witnesses, 49 are convicted statically (`HIT` only).
 
 Each rule has `analysistest` cases with `// want` expectations, so a disabled rule fails its test:
 - [`cmd/gosree/`](cmd/gosree/main.go): the multichecker driver for standalone and `go vet -vettool` execution, with the exit-code and flag preflight ([`preflight.go`](cmd/gosree/preflight.go), tested in `cmd/gosree/preflight_test.go` and `cmd/gosree/main_test.go`).

@@ -18,7 +18,7 @@ All GoSree comment directives adhere to standard Go comment conventions:
 - Directives may appear as line comments (`//gosree:...`) or inline block comments (`/*gosree:...*/`).
 - A trailing `// note` after a directive is commentary, not arguments. The verb ends at any whitespace.
 - The verbs are `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut` and `ref` (`internal/annot/nearmiss.go`, `verbs`).
-- An unknown verb is reported as `SAFE007`: `unknown directive //gosree:frobnicate (known: unsafe, iso, imm, guarded_by, holds, mub, rob, mut, ref)`.
+- An unknown verb is reported as `SAFE007`: `unknown directive //gosree:frobnicate (known: unsafe, iso, imm, guarded_by, holds, mub, rob, mut, ref, noescape)`.
 - A **near miss** is reported as `SAFE007` too. It is a comment whose text, after the comment marker and optional white space, starts with `gosree:` in any letter case but that is not a valid directive: `// gosree:iso p`, `//Gosree:holds mu`, `/* gosree:mut */`. `gofmt` rewrites a bare `//gosree:` to `// gosree:`, which is why the no-space spelling is the one that works. The rule (`internal/annot/nearmiss.go`) is that when a space follows the colon the word must be a verb exactly, so prose such as `// gosree: this lock is held` is left alone. When the word follows the colon directly (`//Gosree:guardedby`) it is a near miss if it is within edit distance 2 of `guarded_by`, 1 of `unsafe` or `holds`, or 0 of the three-letter verbs, ignoring case.
 
 ```mermaid
@@ -27,7 +27,7 @@ flowchart TD
     Scanner --> MatchPrefix{"Prefix Match?\n(//gosree: or /*gosree:)"}
     MatchPrefix -- Matched --> StripLead["Extract Verb & Arguments"]
     MatchPrefix -- "Starts with gosree: in any case, not valid" --> NearMiss["SAFE007 near miss"]
-    StripLead --> ParseVerb["Parse Verb:\nunsafe, iso, imm, guarded_by, holds,\nmub, rob, mut, ref"]
+    StripLead --> ParseVerb["Parse Verb:\nunsafe, iso, imm, guarded_by, holds,\nmub, rob, mut, ref,\nnoescape"]
     ParseVerb --> Attach["Resolve AST Attachment\n(Doc, Preceding Line, Trailing Line,\nParameter List)"]
     Attach --> Index["Populate annot.Index"]
 ```
@@ -203,7 +203,7 @@ Selectively suppresses diagnostics of the listed rule(s) for the attached statem
 externalLibrary.UnsafeCall(ptr)
 ```
 
-- **Requirement:** Every escape hatch must list one or more comma-separated, valid suppressible rule identifiers in parentheses (`SAFE001`-`SAFE006`, `SAFE008`-`SAFE010`, `BORROW001`-`BORROW004`, `CAP003`, `ERR001`-`ERR005`, `SYNC001`-`SYNC004`) followed by whitespace and a reason containing at least one letter or digit.
+- **Requirement:** Every escape hatch must list one or more comma-separated, valid suppressible rule identifiers in parentheses (`SAFE001`-`SAFE006`, `SAFE008`-`SAFE011`, `BORROW001`-`BORROW004`, `CAP003`, `ERR001`-`ERR005`, `SYNC001`-`SYNC004`) followed by whitespace and a reason containing at least one letter or digit.
   - Bare `//gosree:unsafe <reason>` (without a rule list), unknown rule names, duplicate rules within one hatch, and `SAFE007` (which cannot be suppressed) are rejected with `SAFE007` and mute nothing.
   - A missing or invisible-only reason, an unattached hatch, a hatch on the line of a multi-line block's opening brace, or a duplicate hatch covering an overlapping rule on the exact same AST span is `SAFE007`.
   - Multiple hatches on the same AST span are permitted when their rule sets are disjoint (for example, `//gosree:unsafe(SAFE001)` and `//gosree:unsafe(SAFE003)` on the same statement).
@@ -215,6 +215,34 @@ externalLibrary.UnsafeCall(ptr)
 - **Stale Detection:** The `safestale` analyzer (`internal/annot/stale`) is registered in both `cmd/gosree` and `cmd/gosree-gate`. It reports `SAFE007` for every hatch that mutes no finding (`stale escape hatch: ...`) and for every unused rule entry inside a multi-rule hatch (`stale escape hatch rule ...`). `cmd/gosree-corpus` reports their number as `unsafe_stale`.
 
 **Migrating from bare hatches.** A bare `//gosree:unsafe <reason>` is now `SAFE007` and mutes nothing, so each one must be rewritten with the rules it is meant to mute, from the list above: `//gosree:unsafe(SAFE003) <reason>`. A hatch on a `go` statement, a channel send or a handler registration no longer mutes what that transfer causes outside the hatched statement: the `SAFE003` at a later use, the `SAFE008` at a write in a handler declared elsewhere and the `SAFE005` at a write through a shared load are each reported at their own position and each needs its own hatch there. Findings reported inside the hatched statement, such as a write in a function literal passed to the registration, are still covered when the hatch names their rule. After migrating, `safestale` reports every hatch, and every rule entry, that no longer mutes anything.
+
+---
+
+### 2.8 `//gosree:noescape [p, q]` (Promise of an Interface Method)
+
+Says that no method behind an interface method keeps the argument. Without it, an argument of an interface call is taken to be kept. It is taken to be written either way.
+
+```go
+type Logger interface {
+    //gosree:noescape e
+    Info(e *Event)
+}
+
+func handle(l Logger) {
+    e := &Event{}
+    l.Info(e)
+    go send(e) // e is still owned here
+}
+```
+
+- **The promise:** the call does not keep, share or return memory of the parameter, and starts no goroutine with it.
+- **Without names**, the directive is about the receiver and every parameter. A logger that hands itself to another object keeps its receiver, so name the parameters unless the receiver is meant.
+- **Where it attaches:** a method of a declared interface type (`type I interface{ ... }`), generic or not. An embedded interface, an interface type written out in place, a function and anything else are `SAFE007`, and so are a repeated promise and a name that is no parameter.
+- One directive to a line: a second one after it on the same line would be a remark, and is `SAFE007`.
+- A promise about a parameter that is safe to share anyway (a string, a number, a channel, a mutex) says nothing, and is not checked. What is sent on a channel is a move of its own.
+- **What will need a hatch:** a method that hands the argument to code GoSree cannot see through, though it may well keep the promise. A logger that encodes the event with `encoding/json`, or hands the whole event to `fmt`, is one (`fmt.Fprintln(w, e.N)` is seen to be fine), and one that appends a copy of it to a list it keeps is another, if the copy still holds pointers. A function handed both the argument and a callback that gets a part of it (`slices.ContainsFunc(e.Items, func(x *Item) bool { ... })`) is taken to let the callback keep it. A function literal that is only run in the method (`defer func() { l.n += e.N }()`, `once.Do`) is no reason for one, unless it has another literal in it that uses both the argument and the receiver.
+- **Function values:** what an iterator or another function value returns, or passes to a callback, is taken to be memory of whatever it was made from: `for x := range e.All() { l.last = x }` breaks the promise, and `l.n += x.N` in the same loop does not. An error that holds the argument (`l.err = &failed{e}`) is taken to be kept.
+- **Checked by `SAFE011`** where a value gets into the interface type.
 
 ---
 
