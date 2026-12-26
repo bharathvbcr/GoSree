@@ -3,6 +3,7 @@ package ownership
 import (
 	"go/token"
 	"go/types"
+	"slices"
 
 	"golang.org/x/tools/go/ssa"
 
@@ -412,14 +413,15 @@ func isExecCmdStart(c *ssa.Call) bool {
 	return ok && obj.FullName() == "(*os/exec.Cmd).Start"
 }
 
-type execWriter struct {
+type execStream struct {
 	field string
 	val   ssa.Value
 }
 
-// execCmdWriters returns non-*os.File writers stored into the Stdout or Stderr fields of cmd.
-func execCmdWriters(cmd ssa.Value) []execWriter {
-	var out []execWriter
+// execCmdStreams returns the values stored into the given fields (Stdin, Stdout, Stderr) of cmd that
+// goroutines which Start launches read or write. An *os.File goes to the child itself.
+func execCmdStreams(cmd ssa.Value, fields ...string) []execStream {
+	var out []execStream
 	seen := map[ssa.Value]bool{}
 	var walk func(v ssa.Value)
 	walk = func(v ssa.Value) {
@@ -456,7 +458,7 @@ func execCmdWriters(cmd ssa.Value) []execWriter {
 				continue
 			}
 			fname := stType.Field(fa.Field).Name()
-			if fname != "Stdout" && fname != "Stderr" {
+			if !slices.Contains(fields, fname) {
 				continue
 			}
 			if fa.Referrers() == nil {
@@ -471,18 +473,149 @@ func execCmdWriters(cmd ssa.Value) []execWriter {
 					continue
 				}
 				val := st.Val
+				if ci, ok := val.(*ssa.ChangeInterface); ok {
+					val = ci.X
+				}
 				if mi, ok := val.(*ssa.MakeInterface); ok {
 					val = mi.X
 				}
-				if isOSFilePtr(val.Type()) {
+				if isOSFilePtr(val.Type()) || isParallelStream(val.Type()) {
 					continue
 				}
-				out = append(out, execWriter{field: fname, val: val})
+				out = append(out, execStream{field: fname, val: val})
 			}
 		}
 	}
 	walk(cmd)
 	return out
+}
+
+// lentReader is a reader that Start lends to a goroutine as the Stdin of a command.
+type lentReader struct {
+	v ssa.Value
+	// started begins the code that runs only if Start succeeded; nil if its error is ignored.
+	started *ssa.BasicBlock
+}
+
+// lentStdin returns the reader that start lends, if a use of it before Wait is certain to be a race: it is one
+// of the standard library's that keep a position and have no lock, nothing but this function has the
+// command, so no one else can wait for it, and it is plain where Start succeeded.
+func lentStdin(start *ssa.Call) *lentReader {
+	cmd := start.Call.Args[0]
+	if _, ok := cmd.(*ssa.UnOp); ok {
+		return nil // read from a variable or a field that something else may have too
+	}
+	in := execCmdStreams(cmd, "Stdin")
+	if len(in) != 1 || !isPlainReader(in[0].val.Type()) || cmd.Referrers() == nil {
+		return nil
+	}
+	for _, r := range *cmd.Referrers() {
+		switch r := r.(type) {
+		case *ssa.DebugRef:
+		case *ssa.FieldAddr:
+			if asksForNil(r) {
+				return nil // cmd.Process == nil tells whether Start failed too
+			}
+		case *ssa.Call:
+			f := r.Call.StaticCallee()
+			if f == nil || f.Signature.Recv() == nil || r.Call.Args[0] != cmd {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+	started, ok := startedAt(start)
+	if !ok {
+		return nil
+	}
+	return &lentReader{v: in[0].val, started: started}
+}
+
+// asksForNil reports whether a value read from f is compared with nil.
+func asksForNil(f *ssa.FieldAddr) bool {
+	for _, r := range *f.Referrers() {
+		if v, ok := r.(*ssa.UnOp); ok && slices.ContainsFunc(*v.Referrers(), func(r ssa.Instruction) bool {
+			cmp, ok := r.(*ssa.BinOp)
+			return ok && isNilComparison(cmp, v)
+		}) {
+			return true
+		}
+	}
+	return false
+}
+
+// startedAt returns the block that begins the code which runs only if start succeeded, and nil if its error
+// is ignored. It reports false unless the error is compared with nil once, for a branch, and otherwise only
+// used where Start failed: any other use may be a second test.
+func startedAt(start *ssa.Call) (*ssa.BasicBlock, bool) {
+	var uses []ssa.Instruction
+	var test *ssa.If
+	var ok, failed *ssa.BasicBlock
+	for _, r := range *start.Referrers() {
+		if _, debug := r.(*ssa.DebugRef); debug {
+			continue
+		}
+		cmp, isCmp := r.(*ssa.BinOp)
+		if test != nil || !isCmp || !isNilComparison(cmp, start) || len(*cmp.Referrers()) != 1 {
+			uses = append(uses, r)
+			continue
+		}
+		if test, isCmp = (*cmp.Referrers())[0].(*ssa.If); !isCmp {
+			return nil, false
+		}
+		failed, ok = test.Block().Succs[0], test.Block().Succs[1]
+		if cmp.Op == token.EQL {
+			failed, ok = ok, failed
+		}
+	}
+	if test == nil {
+		return nil, len(uses) == 0
+	}
+	for _, u := range uses {
+		if len(failed.Preds) != 1 || !failed.Dominates(u.Block()) {
+			return nil, false
+		}
+	}
+	return ok, len(ok.Preds) == 1
+}
+
+// calledBy reports whether ins calls a method of the reader that a read at the same time is a race with, where
+// Start succeeded. A deferred call runs later, no read changes the Size, and what is Buffered is changed only if
+// something was read ahead before Start.
+func (l *lentReader) calledBy(ins ssa.Instruction) bool {
+	c, ok := ins.(*ssa.Call)
+	if !ok || (l.started != nil && !l.started.Dominates(c.Block())) {
+		return false
+	}
+	f := c.Call.StaticCallee()
+	return f != nil && f.Signature.Recv() != nil && c.Call.Args[0] == l.v && f.Name() != "Size" && f.Name() != "Buffered"
+}
+
+func isPlainReader(t types.Type) bool {
+	p, ok := types.Unalias(t).(*types.Pointer)
+	if !ok {
+		return false
+	}
+	switch kinds.QualifiedName(p.Elem()) {
+	case "bytes.Buffer", "bytes.Reader", "strings.Reader", "bufio.Reader":
+		return true
+	}
+	return false
+}
+
+// isParallelStream reports whether t is a stream that is documented as safe to use from several goroutines
+// at once: an end of an io.Pipe or a network connection.
+func isParallelStream(t types.Type) bool {
+	t = types.Unalias(t)
+	if p, ok := t.(*types.Pointer); ok {
+		t = p.Elem()
+	}
+	switch kinds.QualifiedName(t) {
+	case "io.PipeReader", "io.PipeWriter", "net.Conn", "net.TCPConn", "net.UnixConn", "crypto/tls.Conn":
+		return true
+	}
+	return false
 }
 
 func isOSFilePtr(t types.Type) bool {

@@ -249,9 +249,9 @@ func (m *mutexChecker) callee(call *ssa.CallCommon) *mutexFunc {
 	return m.funcs[fn]
 }
 
-// quietPackages call nothing of this package's that would lock or unlock, and wait for nothing.
+// quietPackages wait for nothing, and run other code only if they are handed it (handsCode).
 var quietPackages = map[string]bool{
-	"bytes": true, "errors": true, "fmt": true, "log": true, "math": true, "math/rand": true,
+	"bytes": true, "errors": true, "math": true, "math/bits": true, "math/rand": true,
 	"math/rand/v2": true, "strconv": true, "strings": true, "unicode": true, "unicode/utf8": true,
 }
 
@@ -262,11 +262,51 @@ func runsUnknown(call *ssa.CallCommon) bool {
 		return false
 	}
 	fn := call.StaticCallee()
-	if fn == nil || fn.Synthetic != "" && fn.Origin() == nil {
-		return true
+	if fn == nil || fn.Pkg == nil && fn.Origin() == nil {
+		return true // a value, or a wrapper
 	}
-	obj := fn.Object()
-	return obj == nil || obj.Pkg() == nil || !quietPackages[obj.Pkg().Path()]
+	obj, ok := fn.Object().(*types.Func)
+	return !ok || obj.Pkg() == nil || !quietPackages[obj.Pkg().Path()] || handsCode(obj.Signature())
+}
+
+// handsCode reports whether a function of a quiet package may be passed code to run: a function, or a
+// value with methods, as errors.Is calls Is. A *rand.Rand has its Source.
+func handsCode(sig *types.Signature) bool {
+	carries := func(t types.Type) bool {
+		for {
+			switch u := t.Underlying().(type) {
+			case *types.Slice:
+				t = u.Elem()
+				continue
+			case *types.Basic:
+				return false
+			case *types.Array:
+				t = u.Elem()
+				continue
+			}
+			return true
+		}
+	}
+	if r := sig.Recv(); r != nil {
+		switch kinds.QualifiedName(derefType(r.Type())) {
+		case "strings.Builder", "bytes.Buffer":
+		default:
+			return true
+		}
+	}
+	for v := range sig.Params().Variables() {
+		if carries(v.Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+func derefType(t types.Type) types.Type {
+	if p, ok := types.Unalias(t).(*types.Pointer); ok {
+		return p.Elem()
+	}
+	return t
 }
 
 func callOf(ins ssa.Instruction) *ssa.CallCommon {
@@ -787,7 +827,7 @@ func (m *mutexChecker) mayPanic(s *lockState, ins ssa.Instruction) bool {
 		if b, ok := x.Call.Value.(*ssa.Builtin); ok {
 			return b.Name() == "close" || b.Name() == "delete"
 		}
-		return m.callee(x.Common()) != nil || runsUnknown(x.Common())
+		return true
 	}
 	return false
 }
