@@ -98,6 +98,8 @@ A value crossing to another goroutine (via `go f(x)`, channel send `ch <- x`, or
 - Aliases a package-level global variable.
 - Aliases a return value that the callee may still reference.
 
+A function literal does not own what it captured, unless it is itself the body of a goroutine. But a literal that is called in one place and otherwise unused (`func() { ch <- j }()`, or `send := func() { ch <- j }; send()`), and the body of a `range` over a function that is known to run it there and then, are checked as part of the function around them: what they move is moved in that function, and a later use is reported there as [`SAFE003`](#safe003-use-after-move). A `Wait` or a receive ends such a move only if the goroutine was started in the same function or literal. A literal that is called in several places, deferred, or called through a variable that another literal captured is checked alone. So is what lies deeper than 16 literals, or beyond 512 blocks of them in one function (`maxInlineDepth`, `maxInlineBlocks`).
+
 Known miss: a goroutine that only uses a channel, `sync` or `sync/atomic` pointer, `testing.TB`, `*log.Logger`, `*slog.Logger` or `*regexp.Regexp` field of memory the function does not own (`go func() { <-p.ch }()`) is not reported, so a caller reassigning that field while the goroutine reads it is missed (pinned in `TestSyncOrChanFieldOfAParameterIsAKnownMiss`).
 
 > [!NOTE]
