@@ -565,6 +565,68 @@ func (g *graph) guardedStoreTransfer(ins ssa.Instruction, dstAddr, val ssa.Value
 	}
 }
 
+// ownerOf reports whether w is the value in whose memory the store ins puts something: h in h.list = append(h.list, c)
+// or h.m[k] = c. That is not moved, though c may lead back to it.
+func (g *graph) ownerOf(ins ssa.Instruction, w ssa.Value) bool {
+	var v ssa.Value
+	switch ins := ins.(type) {
+	case *ssa.Store:
+		v = ins.Addr
+	case *ssa.MapUpdate:
+		v = ins.Map
+	}
+	for {
+		switch x := v.(type) {
+		case *ssa.FieldAddr:
+			v = x.X
+		case *ssa.IndexAddr:
+			v = x.X
+		case *ssa.UnOp:
+			v = x.X
+		default:
+			return v != nil && v == rootOf(w)
+		}
+	}
+}
+
+// rootOf returns the value whose field or element w is the address of, or w.
+func rootOf(w ssa.Value) ssa.Value {
+	for {
+		switch x := w.(type) {
+		case *ssa.FieldAddr:
+			w = x.X
+		case *ssa.IndexAddr:
+			w = x.X
+		default:
+			return w
+		}
+	}
+}
+
+// appendFed returns the append that takes the element at addr as one of its arguments written out, or nil.
+func appendFed(addr ssa.Value) *ssa.Call {
+	at, ok := addr.(*ssa.IndexAddr)
+	if !ok {
+		return nil
+	}
+	array, ok := at.X.(*ssa.Alloc)
+	if !ok || array.Comment != "varargs" {
+		return nil
+	}
+	for _, r := range *array.Referrers() {
+		if list, ok := r.(*ssa.Slice); ok {
+			for _, r := range *list.Referrers() {
+				if c, ok := r.(*ssa.Call); ok && len(c.Call.Args) == 2 && c.Call.Args[1] == list {
+					if b, ok := c.Call.Value.(*ssa.Builtin); ok && b.Name() == "append" {
+						return c
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // appendedTo returns the values that are written out as arguments of the append that made v, and of the appends
 // that made what it appends to: j and k in append(append(s, j), k). A struct or an array is copied into the slice,
 // and may be changed after that: it is left out.

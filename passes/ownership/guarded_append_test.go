@@ -31,6 +31,18 @@ func TestAppendToAGuardedSlice(t *testing.T) {
 		{`r.mu.Lock(); r.list = append(r.list[:0], r.list[1:]...); r.mu.Unlock()`, false},
 		{`r = &R{}; j := &Job{}; r.list = append(r.list, j); j.ID = 1; use(r)`, false},
 
+		// In two places under the one lock.
+		{`j := &Job{}; r.mu.Lock(); r.list = append(r.list, j); r.run = append(r.run, j); r.mu.Unlock()`, false},
+		{`j := &Job{}; r.mu.Lock(); r.list = append(r.list, j); r.m[j.ID] = append(r.m[j.ID], j); r.mu.Unlock()`, false},
+		{`j := &Job{}; r.mu.Lock(); r.one = j; r.list = append(r.list, j); r.mu.Unlock()`, false},
+		{`j := &Job{}; r.mu.Lock(); for range 3 { r.list = append(r.list, j) }; r.mu.Unlock()`, false},
+		{`j := &Job{}; r.mu.Lock(); r.list = append(r.list, j); r.run = append(r.run, j); r.mu.Unlock(); j.ID = 1`, true},
+		{`j := &Job{}; r.mu.Lock(); r.list = append(r.list, j); own = append(own, j); r.mu.Unlock(); own[0].ID = 1`, true},
+
+		// What j is put in is not moved, though j leads back to it.
+		{`j := &Job{Of: r}; r.mu.Lock(); r.byID[1] = j; r.mu.Unlock(); r.mu.Lock(); println(len(r.byID)); r.mu.Unlock()`, false},
+		{`j := &Job{Of: r}; r.mu.Lock(); r.byID[1] = j; r.mu.Unlock(); j.ID = 1`, true},
+
 		// Not seen: the slice js is another one, whose elements are now in r.list too.
 		{`js := []*Job{{}}; r.mu.Lock(); r.list = append(r.list, js...); r.mu.Unlock(); js[0].ID = 1`, false},
 	}
@@ -43,6 +55,7 @@ import "sync"
 type Job struct {
 	ID   int
 	Next *Job
+	Of   *R
 }
 
 type R struct {
@@ -50,6 +63,9 @@ type R struct {
 	list []*Job         //gosree:guarded_by mu
 	m    map[int][]*Job //gosree:guarded_by mu
 	vals []Job          //gosree:guarded_by mu
+	run  []*Job         //gosree:guarded_by mu
+	one  *Job           //gosree:guarded_by mu
+	byID map[int]*Job   //gosree:guarded_by mu
 	fs   []func()       //gosree:guarded_by mu
 }
 
@@ -59,6 +75,8 @@ var list []*Job //gosree:guarded_by mu
 func use(*R) {}
 
 func f(r *R) {
+	var own []*Job
+	_ = own
 	`+c.body+`
 }
 `, "")
