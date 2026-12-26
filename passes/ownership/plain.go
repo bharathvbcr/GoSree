@@ -47,8 +47,7 @@ func (st *state) plainAt(fn *ssa.Function, callback *ssa.Parameter, ins ssa.Inst
 		_, builtin := cc.Value.(*ssa.Builtin)
 		switch {
 		case cc.IsInvoke():
-			// Of a context, only Value leads anywhere.
-			return isContext(cc.Value.Type()) && cc.Method.Name() != "Value"
+			return false
 		case !builtin && cc.StaticCallee() == nil:
 			if root, _ := givenAs(fn, cc.Value); callback == nil || root != callback {
 				return false
@@ -89,9 +88,6 @@ func (st *state) passedOn(ins ssa.Instruction, v ssa.Value) bool {
 		return x.Val == v && setOnce(x.Addr) != nil
 	case ssa.CallInstruction:
 		callee := x.Common().StaticCallee()
-		if isContext(v.Type()) && (callee == nil || isStdlibFunc(callee)) {
-			return true // to the callback, or as in context.WithCancel
-		}
 		if callee == nil {
 			return false
 		}
@@ -172,9 +168,4 @@ func (st *state) leadsNowhere(t types.Type) bool {
 // isGroup reports whether t is a sync.WaitGroup or an errgroup.Group, or a pointer to one.
 func isGroup(t types.Type) bool {
 	return isWaitGroupPtr(t) || isErrgroupPtr(t) || isWaitGroupPtr(types.NewPointer(t)) || isErrgroupPtr(types.NewPointer(t))
-}
-
-func isContext(t types.Type) bool {
-	n, ok := types.Unalias(t).(*types.Named)
-	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "context" && n.Obj().Name() == "Context"
 }

@@ -96,16 +96,16 @@ type Simple struct {
 func (p *Pool2) Go(f func()) { p.wg.Go(f) } // want Go:"ownership summary"
 func (p *Pool2) Wait() { p.wg.Wait() } // want Wait:"ownership summary"
 func (p *Pool2) GoWithProgress(work, progress func()) { p.Go(work); p.Go(progress) } // want GoWithProgress:"ownership summary"
-func (p *Pool2) GoCtx(ctx context.Context, f func(context.Context)) { // want GoCtx:"ownership summary"
-	inner := context.WithoutCancel(ctx)
+// A context can lead to anything.
+func (p *Pool2) GoCtx(ctx context.Context, f func()) { // want GoCtx:"ownership summary"
 	p.wg.Go(func() { // want ` + "`SAFE002: `" + `
-		select {
-		case <-ctx.Done():
-		default:
-			f(inner)
+		if ctx.Err() == nil {
+			f()
 		}
 	})
 }
+
+type Stats struct{ Done int }
 
 type Pool2 struct{ wg sync.WaitGroup }
 
@@ -265,6 +265,8 @@ func (s *Reset) Reset()      { *s = Reset{} } // want Reset:"ownership summary"
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 
@@ -590,25 +592,25 @@ func plain(p *h.Simple) int {
 }
 
 func secondThroughAnother(p *h.Pool2) int {
-	n := 0
-	p.GoWithProgress(func() { n++ }, func() { println(n) })
+	st := &h.Stats{}
+	p.GoWithProgress(func() { st.Done++ }, func() { fmt.Fprintln(io.Discard, st.Done) })
 	p.Wait()
-	return n // want ` + "`SAFE003: `" + `
+	return st.Done // want ` + "`SAFE003: `" + `
 }
 
 func pair() int {
 	var wg sync.WaitGroup
-	n := 0
-	h.Pair(&wg, func() { n++ }, func() { println(n) })
+	st := &h.Stats{}
+	h.Pair(&wg, func() { st.Done++ }, func() { fmt.Fprintln(io.Discard, st.Done) })
 	wg.Wait()
-	return n // want ` + "`SAFE003: `" + `
+	return st.Done // want ` + "`SAFE003: `" + `
 }
 
 func withContext(ctx context.Context, p *h.Pool2) int {
-	n := 0
-	p.GoCtx(ctx, func(context.Context) { n++ })
+	st := &h.Stats{}
+	p.GoCtx(ctx, func() { st.Done++ })
 	p.Wait()
-	return n
+	return st.Done // want ` + "`SAFE003: `" + `
 }
 
 func hookInStruct(p *h.Simple) int {
