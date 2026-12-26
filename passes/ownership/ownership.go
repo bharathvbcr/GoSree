@@ -245,8 +245,12 @@ type state struct {
 	ifaceContracts map[*types.TypeName]*InterfaceFact
 	// ifaceEffects caches the promises of other packages' interface methods; nil for none.
 	ifaceEffects map[*types.Func]*annot.IfaceEffect
-	// apart caches keptApart.
-	apart map[*ssa.Function][]bool
+	// These cache strictSummary, strictGraph, needsStrict and literalEffect.
+	strictSums     map[*ssa.Function]*summary
+	strictGraphs   map[*ssa.Function]*graph
+	strictRound    []*ssa.Function
+	strictNeeds    map[*ssa.Function]bool
+	literalEffects map[*ssa.Function]*literalEffect
 	// wrappers and wgFields cache wrapperOf and wgFieldOK.
 	wrappers map[*ssa.Function]*wrapperEffects
 	wgFields map[*types.Var]bool
@@ -492,7 +496,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.ChanReleases = append([]bool(nil), s.chanReleaseParam...)
 			f.FutureInit = s.futureInit
 			f.FutureWait = s.futureWait
-			f.Apart = st.keptApart(fn, s)
+			f.Strict = st.strictDiff(fn, s)
 			if w := st.wrapperOf(fn); w != nil {
 				f.Starts, f.Waits = w.starts, w.waits
 			}

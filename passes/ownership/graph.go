@@ -100,8 +100,8 @@ type transfer struct {
 }
 
 type graph struct {
-	// apart: what a function literal captures is not joined if the literal is only run (keptApart).
-	apart      bool
+	// strict: the graph is for strictSummary.
+	strict     bool
 	st         *state
 	fn         *ssa.Function
 	alias      *alias.Graph[[]event]
@@ -141,10 +141,10 @@ type graph struct {
 
 func (st *state) buildGraph(fn *ssa.Function) *graph { return st.buildGraphOf(fn, false) }
 
-// buildGraphOf builds the graph of fn. For apart, see graph.apart.
-func (st *state) buildGraphOf(fn *ssa.Function, apart bool) *graph {
+// buildGraphOf builds the graph of fn. For strict, see strictSummary.
+func (st *state) buildGraphOf(fn *ssa.Function, strict bool) *graph {
 	g := &graph{
-		apart:         apart,
+		strict:        strict,
 		st:            st,
 		fn:            fn,
 		idx:           map[ssa.Instruction]int{},
@@ -440,7 +440,7 @@ func (g *graph) closureBindingProj(mc *ssa.MakeClosure, idx int) (freeVarProject
 
 func (g *graph) bindClosureCaptures(mc *ssa.MakeClosure, c *node) {
 	fn, _ := mc.Fn.(*ssa.Function)
-	apart := g.apart && g.onlyRun(mc)
+	run := g.onlyRun(mc) != nil
 	for j, b := range mc.Bindings {
 		bn := g.val(b)
 		if bn == nil || c == nil {
@@ -468,13 +468,18 @@ func (g *graph) bindClosureCaptures(mc *ssa.MakeClosure, c *node) {
 				g.closureProj[mc][j] = proj
 			}
 		}
-		if !apart {
+		if !run {
 			g.union(g.pointee(c), bn)
 		}
 	}
 }
 
 func (g *graph) instr(ins ssa.Instruction) {
+	if g.strict {
+		if x := g.st.hidden(ins); x != nil {
+			g.add(g.val(x), ev(evEscape, ins, "put in an interface value that is taken to be shareable"))
+		}
+	}
 	for _, acc := range accessesOf(ins) {
 		switch acc.kind {
 		case accessWrite:
@@ -1220,12 +1225,15 @@ func (g *graph) closureRetains(mc *ssa.MakeClosure) {
 	if fn != nil {
 		if strings.HasPrefix(fn.Synthetic, "bound method wrapper") {
 			if methodBehind(fn) != nil {
-				leaks = g.st.summary(fn).freeLeaks
+				leaks = g.summary(fn).freeLeaks
 			}
 		} else {
-			s := g.st.summary(fn)
+			s := g.summary(fn)
 			leaks = s.freeLeaks
 		}
+	}
+	if run := g.onlyRun(mc); run != nil {
+		leaks = func(j int) bool { return run.keepsFree[j] }
 	}
 	for j, b := range mc.Bindings {
 		if g.closureBindingSkipped(mc, j) {
@@ -1350,7 +1358,7 @@ func (g *graph) applySyncClosure(ins ssa.Instruction, mc *ssa.MakeClosure) {
 	var sum *summary
 	if fn != nil {
 		if !strings.HasPrefix(fn.Synthetic, "bound method wrapper") || methodBehind(fn) != nil {
-			sum = g.st.summary(fn)
+			sum = g.summary(fn)
 		}
 	}
 	if sum == nil {
@@ -1360,6 +1368,7 @@ func (g *graph) applySyncClosure(ins ssa.Instruction, mc *ssa.MakeClosure) {
 	if fn != nil && g.st.contracts != nil {
 		publishes = g.st.contracts.freePublish[canonicalBodyFn(fn)]
 	}
+	run := g.onlyRun(mc)
 	_, deferred := ins.(*ssa.Defer)
 	for j, b := range mc.Bindings {
 		published := false
@@ -1369,7 +1378,7 @@ func (g *graph) applySyncClosure(ins ssa.Instruction, mc *ssa.MakeClosure) {
 				published = true
 			}
 		}
-		if sum.freeLeaks(j) && !published {
+		if run.keeps(sum, j) && !published {
 			e := ev(evEscape, ins, "captured by a closure that may retain or share it")
 			if slices.ContainsFunc(publishes, func(s pubArgSpec) bool { return s.argIdx == j }) {
 				e.byContract = g.publishedHeld(b)
@@ -1554,6 +1563,9 @@ func (g *graph) couldPublish(cc *ssa.CallCommon, rc resolvedCallContract) bool {
 }
 
 func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) {
+	if g.strict {
+		g.givenOut(ins, cc, result)
+	}
 	if cc.IsInvoke() {
 		published, rc, hasContract := g.applyCallContract(ins, cc)
 		promised := g.st.promisedAt(cc)
@@ -1564,7 +1576,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		imf := g.st.interfaceMethodContract(cc.Value.Type(), cc.Method.Name())
 		sums := make([]*summary, len(targets))
 		for k, mFn := range targets {
-			sums[k] = g.st.summary(mFn)
+			sums[k] = g.summary(mFn)
 		}
 		// Check spawners table hits on resolved concrete receivers (e.g. (*sync.WaitGroup).Go).
 		spawned := map[int]spawnerHit{}
@@ -1672,9 +1684,10 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 	fn := cc.StaticCallee()
 	if fn == nil {
 		if mc := rangeOverFuncClosure(cc); mc != nil && g.isSyncRangeOverFuncIter(cc.Value) {
-			yieldSum := g.st.summary(mc.Fn.(*ssa.Function))
+			yieldSum := g.summary(mc.Fn.(*ssa.Function))
+			run := g.onlyRun(mc)
 			for j, b := range mc.Bindings {
-				if yieldSum.freeLeaks(j) {
+				if run.keeps(yieldSum, j) {
 					g.add(g.val(b), ev(evEscape, ins, "captured by a range-over-func loop body that may retain or share it"))
 				}
 				if yieldSum.writesFree(j) {
@@ -1767,13 +1780,17 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		g.released(ins, recv, "unlocked here")
 	}
 	published, rc, hasContract := g.applyCallContract(ins, cc)
-	sum := g.st.summary(fn)
+	sum := g.summary(fn)
 	name := calleeName(fn)
 	note := sum.unavailable()
 	if sum.releasesGlobal {
 		g.releasesGlobal = true
 	}
 	g.link(cc, sum, result, skipSpawned, published, rc)
+	var ranHere *literalEffect
+	if mc, ok := cc.Value.(*ssa.MakeClosure); ok {
+		ranHere = g.onlyRun(mc)
+	}
 	for i, a := range cc.Args {
 		if (skipSpawned == nil || !skipSpawned(i)) && sum.releases(i) {
 			g.released(ins, a, "passed to "+name+", which may unlock it")
@@ -1809,7 +1826,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		case skipSpawned == nil && sum.moves(i) && !isStdlibFunc(fn) && !(i == 0 && cc.Signature().Recv() != nil && slices.Contains(sum.spawnParam, true)):
 			g.transferWithOp(ins, a, token.NoPos, i, "passed to "+name+", which passes it to a goroutine")
 			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
-		case sum.leaks(i):
+		case sum.leaks(i) && ranHere == nil || ranHere != nil && ranHere.keepsParam[i]:
 			e := ev(evEscape, ins, "passed to "+name+", which may retain or share it"+note)
 			if !sum.leaksBesidesContract(i) {
 				e.byContract = g.handedOn(cc, fn, i, a)
@@ -1836,6 +1853,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		if g.st.contracts != nil {
 			publishes = g.st.contracts.freePublish[canonicalBodyFn(fn)]
 		}
+		run := g.onlyRun(mc)
 		_, deferred := ins.(*ssa.Defer)
 		for j, b := range mc.Bindings {
 			published := false
@@ -1845,7 +1863,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 					published = true
 				}
 			}
-			if sum.freeLeaks(j) && !published {
+			if run.keeps(sum, j) && !published {
 				e := ev(evEscape, ins, "captured by a closure that may retain or share it")
 				if slices.ContainsFunc(publishes, func(s pubArgSpec) bool { return s.argIdx == j }) {
 					e.byContract = g.publishedHeld(b)
@@ -1936,7 +1954,7 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 	sums := make([]*summary, len(targets))
 	spawned := map[int]spawnerHit{}
 	for k, t := range targets {
-		sums[k] = g.st.summary(t.fn)
+		sums[k] = g.summary(t.fn)
 		if sums[k].releasesGlobal {
 			g.releasesGlobal = true
 		}
@@ -2256,6 +2274,9 @@ func (g *graph) builtin(ins ssa.Instruction, b *ssa.Builtin, args []ssa.Value, r
 				g.join(result, args[0])
 			}
 			return
+		}
+		if g.strict && copiesElems(g.st.cls, b, args) {
+			args = args[:1]
 		}
 		for _, a := range args {
 			g.join(result, a)

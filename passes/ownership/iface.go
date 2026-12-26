@@ -185,7 +185,7 @@ func (st *state) checkPromisesOf(ins ssa.Instruction, from, to types.Type) {
 				continue // of no use to a caller; T in a generic method, where it is int here, may be memory
 			}
 			if want.NoEscape[i] {
-				if why := noEscapeViolation(have, i, have.apart); why != "" {
+				if why := noEscapeViolation(have, i); why != "" {
 					st.brokenPromise(ins, to, from, m, impl, "but in %s "+argName(m, i)+" "+why)
 				}
 			}
@@ -443,13 +443,7 @@ func (st *state) methodPromise(from types.Type, m *types.Func) (*summary, *types
 		return promised(embeddedAt(from, sel.Index()), obj), obj
 	}
 	if fn := st.ssa.Pkg.Prog.FuncValue(obj.Origin()); fn != nil {
-		s := st.summary(fn)
-		if apart := st.keptApart(fn, s); apart != nil {
-			c := *s
-			c.apart = apart
-			s = &c
-		}
-		return s, obj
+		return st.strictSummary(fn), obj
 	}
 	return pessimistic, obj
 }
@@ -466,79 +460,13 @@ func embeddedAt(t types.Type, index []int) types.Type {
 	return t
 }
 
-// noEscapeViolation says how a function with summary s, and with the arguments apart (keptApart), may let argument i
-// go, or "".
-func noEscapeViolation(s *summary, i int, apart []bool) string {
+// noEscapeViolation says how a function with strict summary s may let argument i go, or "".
+func noEscapeViolation(s *summary, i int) string {
 	switch {
-	case s.leaks(i) || s.spawns(i) || s.isIso(i):
+	case (i >= len(s.strict) || s.strict[i] != strictLinks) && (s.leaks(i) || s.spawns(i) || s.isIso(i)):
 		return "may be kept or shared"
-	case i < len(apart) && apart[i]:
-	case slices.ContainsFunc(s.links, func(l Link) bool { return (l.A == i) != (l.B == i) }):
+	case i < len(s.strict) && s.strict[i] == strictLinks || slices.ContainsFunc(s.links, func(l Link) bool { return (l.A == i) != (l.B == i) }):
 		return "may be kept in another argument or returned"
 	}
 	return ""
-}
-
-// What a function literal captures counts as one memory in the graph, since whoever has the literal has all of it:
-//
-//	func (l *log) Info(e *Event) { defer func() { l.n += e.N }() }
-//
-// links e to l here, though nothing of e is put in l. That is needed where the literal is stored or returned. Where
-// it is only run, what its body keeps is in its own summary (freeLeaks). A promise asks for no more than that.
-
-// keptApart returns the arguments of method fn, whose summary is s, that are linked to others by nothing but
-// function literals that are only run. nil if there are none.
-func (st *state) keptApart(fn *ssa.Function, s *summary) []bool {
-	if fn.Signature.Recv() == nil || s.pessimistic || !slices.ContainsFunc(s.links, func(l Link) bool { return l.A != l.B }) {
-		return nil
-	}
-	if len(fn.Blocks) == 0 {
-		return s.apart
-	}
-	if a, known := st.apart[fn]; known {
-		return a
-	}
-	if st.apart == nil {
-		st.apart = map[*ssa.Function][]bool{}
-	}
-	st.apart[fn] = nil
-	literals := false
-	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-		_, ok := ins.(*ssa.MakeClosure)
-		literals = literals || ok
-	})
-	if !literals {
-		return nil
-	}
-	alone := summarise(fn, st.buildGraphOf(fn, true), st)
-	out := make([]bool, len(fn.Params))
-	for i := range out {
-		out[i] = noEscapeViolation(s, i, nil) != "" && noEscapeViolation(alone, i, nil) == ""
-	}
-	if slices.Contains(out, true) {
-		st.apart[fn] = out
-	}
-	return st.apart[fn]
-}
-
-// onlyRun reports whether all that is done with the literal mc is to call it in g's function, there or in a function
-// it is given to that only calls it, and it gives nothing back.
-func (g *graph) onlyRun(mc *ssa.MakeClosure) bool {
-	for v := range mc.Fn.(*ssa.Function).Signature.Results().Variables() {
-		if !g.st.cls.Shareable(v.Type()) {
-			return false
-		}
-	}
-	for _, r := range *mc.Referrers() {
-		switch r := r.(type) {
-		case *ssa.DebugRef:
-		case *ssa.Call, *ssa.Defer:
-			if cc := r.(ssa.CallInstruction).Common(); cc.Value != mc && !g.isSyncCallArg(r, cc, mc) {
-				return false
-			}
-		default:
-			return false
-		}
-	}
-	return true
 }

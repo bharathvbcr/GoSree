@@ -79,9 +79,8 @@ type FuncFact struct {
 	// can wait for, and what it waits for (wrapper.go).
 	Starts []startEffect
 	Waits  []waitEffect
-	// Apart are the arguments of a method that a promise of an interface method need not take for kept because
-	// of Links (keptApart).
-	Apart []bool
+	// Strict says, for each argument, where strictSummary differs from what is above (strictSame and so on).
+	Strict []byte
 }
 
 // The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
@@ -89,7 +88,7 @@ type FuncFact struct {
 const (
 	factStarts = 1 << 1
 	factWaits  = 1 << 2
-	factApart  = 1 << 4
+	factStrict = 1 << 4
 )
 
 // AFact marks FuncFact as an analysis fact.
@@ -211,8 +210,8 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if len(f.Waits) > 0 {
 		more |= factWaits
 	}
-	if len(f.Apart) > 0 {
-		more |= factApart
+	if len(f.Strict) > 0 {
+		more |= factStrict
 	}
 	if more != 0 {
 		buf = append(buf, more)
@@ -223,8 +222,8 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if len(f.Waits) > 0 {
 		buf = appendWaits(buf, f.Waits)
 	}
-	if len(f.Apart) > 0 {
-		buf = appendBoolBits(buf, f.Apart)
+	if len(f.Strict) > 0 {
+		buf = append(binary.AppendUvarint(buf, uint64(len(f.Strict))), f.Strict...)
 	}
 	return buf, nil
 }
@@ -372,13 +371,13 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.Moves = nil
 	}
-	f.Starts, f.Waits, f.Apart = nil, nil, nil
+	f.Starts, f.Waits, f.Strict = nil, nil, nil
 	if len(rest) == 0 {
 		return nil
 	}
 	more := rest[0]
 	rest = rest[1:]
-	if more == 0 || more&^(factStarts|factWaits|factApart) != 0 {
+	if more == 0 || more&^(factStarts|factWaits|factStrict) != 0 {
 		return errors.New("unknown FuncFact fields")
 	}
 	if more&factStarts != 0 {
@@ -391,12 +390,15 @@ func (f *FuncFact) GobDecode(data []byte) error {
 			return err
 		}
 	}
-	if more&factApart != 0 {
-		if f.Apart, rest, err = readBoolBits(rest); err != nil {
-			return err
+	if more&factStrict != 0 {
+		n, used := binary.Uvarint(rest)
+		if used <= 0 || n == 0 || n > uint64(len(rest)-used) {
+			return errors.New("corrupt FuncFact Strict length")
 		}
-		if len(f.Apart) == 0 {
-			return errors.New("empty FuncFact Apart")
+		f.Strict = slices.Clone(rest[used : used+int(n)])
+		rest = rest[used+int(n):]
+		if slices.ContainsFunc(f.Strict, func(b byte) bool { return b > strictLinks }) {
+			return errors.New("corrupt FuncFact Strict")
 		}
 	}
 	if len(rest) != 0 {
@@ -602,8 +604,8 @@ type summary struct {
 	// variable j.
 	writeParam []bool
 	writeFree  []bool
-	// apart is FuncFact.Apart, for a function of another package.
-	apart          []bool
+	// strict is FuncFact.Strict, for a function of another package.
+	strict         []byte
 	readParam      []bool
 	readFree       []bool
 	reflectParam   []bool
@@ -882,7 +884,7 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		crossesParam:     f.Crosses,
 		movesParam:       f.Moves,
 		writeParam:       f.Writes,
-		apart:            f.Apart,
+		strict:           f.Strict,
 		readParam:        f.Reads,
 		reflectParam:     f.ReflectsStruct,
 		releaseParam:     f.Releases,

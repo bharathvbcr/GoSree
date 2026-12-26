@@ -44,8 +44,9 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"waits field cut":  append(append([]byte{}, factPrefix...), 0, factWaits, 1, 0, 2, 'w'),
 		"huge waits":       append(append(append([]byte{}, factPrefix...), 0, factWaits), huge...),
 		"left over waits":  append(append([]byte{}, factPrefix...), 0, factWaits, 1, 0, 0, 0),
-		"no apart":         append(append([]byte{}, factPrefix...), 0, factApart, 0),
-		"huge apart":       append(append(append([]byte{}, factPrefix...), 0, factApart), huge...),
+		"no strict":        append(append([]byte{}, factPrefix...), 0, factStrict, 0),
+		"strict value":     append(append([]byte{}, factPrefix...), 0, factStrict, 1, 4),
+		"huge strict":      append(append(append([]byte{}, factPrefix...), 0, factStrict), huge...),
 		"empty":            {},
 		"flags only":       {0},
 	}
