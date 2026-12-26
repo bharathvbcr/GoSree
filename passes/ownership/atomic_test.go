@@ -13,6 +13,7 @@ import (
 // (unguarded sync/atomic writes on //gosree:guarded_by memory), including related positions and
 // //gosree:unsafe suppression.
 func TestAtomicDiscipline(t *testing.T) {
+	t.Parallel()
 	results := analysistest.Run(t, analysistest.TestData(), ownership.Analyzer, "atomicdisc")
 	if len(results) != 1 {
 		t.Fatalf("got %d results, want 1", len(results))
