@@ -50,14 +50,19 @@ func TestFrozenHidesNoRace(t *testing.T) {
 	analysistest.Run(t, analysistest.TestData(), ownership.Analyzer, "frozenattack")
 }
 
+// TestFrozenSharingIsProved checks that the exemption of a frozen value does not rest on a summary that saw no
+// write: there are writes that none sees.
+func TestFrozenSharingIsProved(t *testing.T) {
+	analysistest.Run(t, analysistest.TestData(), ownership.Analyzer, "frozenproof")
+}
+
 func TestFrozenSharedReads(t *testing.T) {
 	analysistest.Run(t, analysistest.TestData(), ownership.Analyzer, "frozenclean")
 }
 
 func TestFrozenFactGobRoundTrip(t *testing.T) {
-	for _, want := range []bool{false, true} {
-		in := &ownership.FrozenFact{Frozen: want}
-		data, err := in.GobEncode()
+	for _, want := range []ownership.FrozenFact{{}, {Frozen: true}, {Frozen: true, Alone: true}} {
+		data, err := want.GobEncode()
 		if err != nil {
 			t.Fatalf("GobEncode(%v): %v", want, err)
 		}
@@ -65,11 +70,11 @@ func TestFrozenFactGobRoundTrip(t *testing.T) {
 		if err := out.GobDecode(data); err != nil {
 			t.Fatalf("GobDecode(%v): %v", want, err)
 		}
-		if out.Frozen != want {
-			t.Errorf("round-trip got %v, want %v", out.Frozen, want)
+		if out != want {
+			t.Errorf("round-trip got %v, want %v", out, want)
 		}
 	}
-	for _, bad := range [][]byte{nil, {}, {0, 1}, {1, 2, 3}} {
+	for _, bad := range [][]byte{nil, {}, {4}, {0, 1}, {1, 2, 3}} {
 		if err := (&ownership.FrozenFact{}).GobDecode(bad); err == nil {
 			t.Errorf("accepted invalid %d-byte FrozenFact payload", len(bad))
 		}

@@ -1553,3 +1553,17 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   pass (`lower.go`, lowered as a stop). Whether that hides a finding was not looked into.
 - Scale shapes for the handler walk and for the borrow pass beyond local borrows.
 - The reference-service hatch ratio and the race corpus were not re-measured against any of this.
+- Reading a `//gosree:frozen` value beside its reader goroutines was allowed on the word of the
+  write summaries, which hold only writes that were seen. A goroutine, a deferred literal, a helper
+  or a constructor that wrote the value through an iterator, an interface call or a function value
+  then raced with no report. So did a freeze that happens again in one variable
+  (`for { c = newT(); go read(c); use(c) }`, with `c` declared outside). All are reported again: the
+  exemption now needs a proof (`readproof.go`; `TestFrozenSharingIsProved` has the programs, each of
+  which the race detector convicts). The other way round, the exemption now also holds in literals called
+  in place and in bodies of ranges over functions. What it still refuses is in
+  `docs/DIRECTIVES.md`, 2.9.
+- The same blind spot of the write summaries is left where no directive is involved, and `main` has it
+  too. A goroutine that reads only fields that are safe to copy (`go func() { use(c.N) }()`) does not
+  take `c` with it if no write after it is seen, and a helper that writes `c` through an iterator
+  (`for y := range slices.Values([]*T{c}) { y.N++ }`) is not seen to: that helper called
+  after the `go` statement races and is not reported.
