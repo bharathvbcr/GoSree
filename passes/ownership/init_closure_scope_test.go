@@ -164,3 +164,36 @@ func main() {
 		t.Fatalf("the miss is closed (good): move this case to a reported test and update tests/stress/FINDINGS.md. Got %v", got)
 	}
 }
+
+// A known miss, pinned so that closing it is a decision and not an accident. A hook reached
+// through a forwarded function parameter and started twice races on n, and no SAFE008 is reported
+// (the go statements still get SAFE002 and SAFE004). concurrentGlobals follows the closures a
+// started value may be and direct global roots (including map lookups, tested in
+// TestHookReachedThroughMapLookupIsReported), and a forwarded parameter has neither in sight, so
+// table is not taken as reachable from concurrent code. Counting every package variable as
+// concurrent whenever such a value is started reports it, and also flags hooks only called
+// synchronously (TestHookCalledOnlySynchronouslyBesideAnUnresolvedCallIsClean), so that rule is
+// not used.
+func TestHookReachedThroughAParameterIsAKnownMiss(t *testing.T) {
+	const src = `package main
+
+var table = map[string]func(){}
+
+func init() {
+	n := 0
+	table["h"] = func() { n++ }
+}
+
+func start(h func()) {
+	go h()
+	go h()
+}
+
+func main() {
+	start(table["h"])
+}
+`
+	if got := advDiagLines(t, src, "SAFE008"); len(got) != 0 {
+		t.Fatalf("the miss is closed (good): move this case to a reported test and update tests/stress/FINDINGS.md. Got %v", got)
+	}
+}

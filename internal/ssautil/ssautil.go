@@ -139,37 +139,55 @@ func ConvertsString(x *ssa.MultiConvert) bool {
 // It returns the resolved global, whether a global was found, and whether the
 // walk exhausted its value budget before finishing.
 func GlobalRoot(v ssa.Value, budget int) (global *ssa.Global, found bool, cut bool) {
+	o, ok, cut := GlobalOriginOf(v, budget, nil)
+	return o.Global, ok, cut
+}
+
+// GlobalOrigin is where a walk back to a package variable ended: at the variable itself, or at a
+// function without a body here that returns memory of one. Exactly one field is set.
+type GlobalOrigin struct {
+	Global *ssa.Global
+	Getter *ssa.Function
+}
+
+// GlobalOriginOf is GlobalRoot for a caller that also knows functions of other packages: returnsGlobal
+// says whether result k of fn, which has no body here, is memory of a package variable. A nil
+// returnsGlobal ends the walk at every such function.
+func GlobalOriginOf(v ssa.Value, budget int, returnsGlobal func(fn *ssa.Function, k int) bool) (origin GlobalOrigin, found bool, cut bool) {
 	if budget <= 0 {
 		budget = DefaultGlobalWalkBudget
 	}
 	w := globalWalk{
-		seen:   map[ssa.Value]bool{},
-		budget: budget,
+		seen:          map[ssa.Value]bool{},
+		budget:        budget,
+		returnsGlobal: returnsGlobal,
 	}
-	g, ok := w.root(v)
-	return g, ok, w.cut
+	o, ok := w.root(v)
+	return o, ok, w.cut
 }
 
 type globalWalk struct {
 	seen   map[ssa.Value]bool
 	budget int
 	cut    bool
+
+	returnsGlobal func(fn *ssa.Function, k int) bool
 }
 
-func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
+func (w *globalWalk) root(v ssa.Value) (GlobalOrigin, bool) {
 	seen := w.seen
 	for {
 		if v == nil || seen[v] {
-			return nil, false
+			return GlobalOrigin{}, false
 		}
 		if len(seen) >= w.budget {
 			w.cut = true
-			return nil, false
+			return GlobalOrigin{}, false
 		}
 		seen[v] = true
 		switch x := v.(type) {
 		case *ssa.Global:
-			return x, true
+			return GlobalOrigin{Global: x}, true
 		case *ssa.FieldAddr:
 			v = x.X
 		case *ssa.IndexAddr:
@@ -186,16 +204,16 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 				return w.callResult(t, x.Index)
 			case *ssa.Lookup:
 				if x.Index != 0 {
-					return nil, false
+					return GlobalOrigin{}, false
 				}
 				v = t.X
 			case *ssa.TypeAssert:
 				if x.Index != 0 {
-					return nil, false
+					return GlobalOrigin{}, false
 				}
 				v = t.X
 			default:
-				return nil, false
+				return GlobalOrigin{}, false
 			}
 		case *ssa.Slice:
 			v = x.X
@@ -213,7 +231,7 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 			v = x.X
 		case *ssa.MultiConvert:
 			if ConvertsString(x) {
-				return nil, false
+				return GlobalOrigin{}, false
 			}
 			v = x.X
 		case *ssa.Phi:
@@ -222,10 +240,10 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 					return g, true
 				}
 			}
-			return nil, false
+			return GlobalOrigin{}, false
 		case *ssa.UnOp:
 			if x.Op != token.MUL {
-				return nil, false
+				return GlobalOrigin{}, false
 			}
 			var alloc *ssa.Alloc
 			if a, ok := x.X.(*ssa.Alloc); ok {
@@ -263,19 +281,25 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 			v = x.X
 		case *ssa.Call:
 			if x.Call.Signature().Results().Len() != 1 {
-				return nil, false
+				return GlobalOrigin{}, false
 			}
 			return w.callResult(x, 0)
 		default:
-			return nil, false
+			return GlobalOrigin{}, false
 		}
 	}
 }
 
-func (w *globalWalk) callResult(call *ssa.Call, idx int) (*ssa.Global, bool) {
+func (w *globalWalk) callResult(call *ssa.Call, idx int) (GlobalOrigin, bool) {
 	callee := call.Call.StaticCallee()
-	if callee == nil || len(callee.Blocks) == 0 {
-		return nil, false
+	if callee == nil {
+		return GlobalOrigin{}, false
+	}
+	if len(callee.Blocks) == 0 {
+		if w.returnsGlobal != nil && w.returnsGlobal(callee, idx) {
+			return GlobalOrigin{Getter: callee}, true
+		}
+		return GlobalOrigin{}, false
 	}
 	for _, b := range callee.Blocks {
 		for _, ins := range b.Instrs {
@@ -293,7 +317,7 @@ func (w *globalWalk) callResult(call *ssa.Call, idx int) (*ssa.Global, bool) {
 			}
 		}
 	}
-	return nil, false
+	return GlobalOrigin{}, false
 }
 
 // ParamRootIndex returns the index of the parameter of callee that v is, or is
