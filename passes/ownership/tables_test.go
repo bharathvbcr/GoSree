@@ -18,19 +18,36 @@ import (
 	"github.com/bharathvbcr/gosree/internal/spawners"
 )
 
-// TestOverrideBudget turns the abandon criterion's cap on assumptions into a failing build.
+// TestOverrideBudget turns the curated registry ceilings into a failing build and verifies
+// registry hygiene (non-empty rationale and matching flag lengths).
 func TestOverrideBudget(t *testing.T) {
 	n := assumptions()
-	t.Logf("assumptions: %d of %d (types %d, functions %d, spawners %d, iterators %d)",
-		n, overrideBudget, len(kinds.Overrides()), len(kinds.FuncOverrides()), spawners.Count(), len(kinds.SyncIterators()))
+	tp := len(kinds.ThirdPartyFuncOverrides())
+	t.Logf("assumptions: %d of %d (types %d, functions %d [third-party %d of %d], spawners %d, iterators %d, registry v%s)",
+		n, overrideBudget, len(kinds.Overrides()), len(kinds.FuncOverrides()), tp, thirdPartyOverrideBudget, spawners.Count(), len(kinds.SyncIterators()), kinds.FuncRegistryVersion)
 	if n > overrideBudget {
 		t.Fatalf("%d assumptions exceed the budget of %d", n, overrideBudget)
+	}
+	if tp > thirdPartyOverrideBudget {
+		t.Fatalf("%d third-party function overrides exceed the budget of %d", tp, thirdPartyOverrideBudget)
+	}
+	for _, o := range kinds.FuncOverrides() {
+		if o.Why == "" {
+			t.Errorf("function override %s is missing a Why rationale", o.Name)
+		}
+		if len(o.Leaks) != len(o.Writes) {
+			t.Errorf("function override %s: %d Leaks flags vs %d Writes flags", o.Name, len(o.Leaks), len(o.Writes))
+		}
 	}
 }
 
 // notInModule names packages call tables refer to that this module does not depend on: their entries
 // are checked only when gosree analyses a program that imports them.
-var notInModule = map[string]bool{"golang.org/x/sync/errgroup": true}
+var notInModule = map[string]bool{
+	"golang.org/x/sync/errgroup":  true,
+	"github.com/gin-gonic/gin":    true,
+	"github.com/gorilla/websocket": true,
+}
 
 // TestCallTablesResolve loads every package a call table names on the current toolchain and checks
 // its entries the way run does, so a function renamed upstream fails here. It also verifies that
@@ -231,11 +248,42 @@ func (*Pool) Get() interface{} { return nil }
 	})
 
 	t.Run("syncIterators_version_gating", func(t *testing.T) {
-		pkgStrings123 := syntheticPackage(t, "strings", "go1.23", "package strings\n")
+		stringsGo123Src := `package strings
+func Clone(string) string { return "" }
+func Contains(string, string) bool { return false }
+func HasPrefix(string, string) bool { return false }
+func HasSuffix(string, string) bool { return false }
+func Index(string, string) int { return 0 }
+func Split(string, string) []string { return nil }
+func Join([]string, string) string { return "" }
+func TrimSpace(string) string { return "" }
+func TrimPrefix(string, string) string { return "" }
+func TrimSuffix(string, string) string { return "" }
+func ToLower(string) string { return "" }
+func ToUpper(string) string { return "" }
+func ReplaceAll(string, string, string) string { return "" }
+func EqualFold(string, string) bool { return false }
+func Cut(string, string) (string, string, bool) { return "", "", false }
+type Builder struct{}
+func (*Builder) Write([]byte) (int, error) { return 0, nil }
+func (*Builder) WriteString(string) (int, error) { return 0, nil }
+func (*Builder) WriteByte(byte) error { return nil }
+func (*Builder) String() string { return "" }
+func (*Builder) Len() int { return 0 }
+func (*Builder) Reset() {}
+func (*Builder) Grow(int) {}
+type Reader struct{}
+func (*Reader) Read([]byte) (int, error) { return 0, nil }
+func (*Reader) ReadByte() (byte, error) { return 0, nil }
+func (*Reader) Len() int { return 0 }
+func (*Reader) Size() int64 { return 0 }
+func (*Reader) Reset(string) {}
+`
+		pkgStrings123 := syntheticPackage(t, "strings", "go1.23", stringsGo123Src)
 		if err := checkCallTables(pkgStrings123); err != nil {
 			t.Fatalf("go1.23 strings should skip go1.24 iterator constructors: %v", err)
 		}
-		pkgStrings124 := syntheticPackage(t, "strings", "go1.24", "package strings\n")
+		pkgStrings124 := syntheticPackage(t, "strings", "go1.24", stringsGo123Src)
 		if err := checkCallTables(pkgStrings124); err == nil || !strings.Contains(err.Error(), "strings.") {
 			t.Fatalf("go1.24 strings missing iterator constructors: got %v, want error", err)
 		}
@@ -251,11 +299,17 @@ func (*Pool) Get() interface{} { return nil }
 
 	t.Run("go1.20_context_skips_go1.21_entries", func(t *testing.T) {
 		ctxGo120Src := `package context
-type Context interface{}
+type Context interface {
+	Deadline() (int64, bool)
+	Done() <-chan struct{}
+	Err() error
+	Value(any) any
+}
 type CancelFunc func()
 type CancelCauseFunc func(error)
 func Background() Context { return nil }
 func TODO() Context { return nil }
+func Cause(Context) error { return nil }
 func WithCancel(Context) (Context, CancelFunc) { return nil, nil }
 func WithCancelCause(Context) (Context, CancelCauseFunc) { return nil, nil }
 func WithTimeout(Context, int64) (Context, CancelFunc) { return nil, nil }

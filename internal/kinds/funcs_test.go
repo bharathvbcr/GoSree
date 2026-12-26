@@ -2,6 +2,7 @@ package kinds
 
 import (
 	"go/ast"
+	"go/importer"
 	"go/parser"
 	"go/token"
 	"go/types"
@@ -57,6 +58,91 @@ func TestCheckFuncOverrides(t *testing.T) {
 		err := CheckFuncOverrides(pkg, []FuncOverride{tc.o})
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: got %v, want an error containing %q", tc.o.Name, err, tc.want)
+		}
+	}
+}
+
+// TestFuncRegistryHygiene checks that the curated registry has a version, no duplicate entries,
+// non-empty rationale strings, matching Leaks/Writes lengths, and valid tiers.
+func TestFuncRegistryHygiene(t *testing.T) {
+	if FuncRegistryVersion == "" {
+		t.Fatal("FuncRegistryVersion must be non-empty")
+	}
+	seen := map[string]bool{}
+	for _, o := range FuncOverrides() {
+		if seen[o.Name] {
+			t.Errorf("duplicate FuncOverride entry %q", o.Name)
+		}
+		seen[o.Name] = true
+		if strings.TrimSpace(o.Why) == "" {
+			t.Errorf("FuncOverride %q has empty Why rationale", o.Name)
+		}
+		if len(o.Leaks) != len(o.Writes) {
+			t.Errorf("FuncOverride %q: len(Leaks)=%d != len(Writes)=%d", o.Name, len(o.Leaks), len(o.Writes))
+		}
+		switch o.EffectiveTier() {
+		case TierStdlib, TierThirdParty:
+		default:
+			t.Errorf("FuncOverride %q has unknown tier %q", o.Name, o.Tier)
+		}
+		if _, ok := FuncOverrideFor(o.Name); !ok {
+			t.Errorf("FuncOverrideFor(%q) returned false", o.Name)
+		}
+	}
+}
+
+// TestThirdPartyOverridesResolveMock verifies that every third-party entry in FuncOverrides
+// resolves cleanly via CheckFuncOverrides against packages matching the upstream gin and
+// gorilla/websocket method signatures.
+func TestThirdPartyOverridesResolveMock(t *testing.T) {
+	mocks := map[string]string{
+		"github.com/gin-gonic/gin": `package gin
+type Error struct{}
+type Context struct{}
+func (c *Context) AbortWithError(code int, err error) *Error { return nil }
+func (c *Context) AbortWithStatus(code int) {}
+func (c *Context) AbortWithStatusJSON(code int, jsonObj any) {}
+func (c *Context) JSON(code int, obj any) {}
+func (c *Context) String(code int, format string, values ...any) {}
+func (c *Context) Status(code int) {}
+func (c *Context) Param(key string) string { return "" }
+func (c *Context) Query(key string) string { return "" }
+func (c *Context) Header(key, value string) {}
+func (c *Context) GetHeader(key string) string { return "" }
+func (c *Context) ShouldBindJSON(obj any) error { return nil }
+func (c *Context) Error(err error) *Error { return nil }
+`,
+		"github.com/gorilla/websocket": `package websocket
+import (
+	"net/http"
+	"time"
+)
+type Upgrader struct{}
+type Conn struct{}
+func (u *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request, responseHeader http.Header) (*Conn, error) { return nil, nil }
+func (c *Conn) ReadMessage() (messageType int, p []byte, err error) { return 0, nil, nil }
+func (c *Conn) WriteMessage(messageType int, data []byte) error { return nil }
+func (c *Conn) WriteJSON(v any) error { return nil }
+func (c *Conn) ReadJSON(v any) error { return nil }
+func (c *Conn) Close() error { return nil }
+func (c *Conn) SetReadDeadline(t time.Time) error { return nil }
+func (c *Conn) SetWriteDeadline(t time.Time) error { return nil }
+func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) error { return nil }
+`,
+	}
+	for pkgPath, src := range mocks {
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "mock.go", src, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", pkgPath, err)
+		}
+		conf := types.Config{Importer: importer.Default()}
+		pkg, err := conf.Check(pkgPath, fset, []*ast.File{f}, nil)
+		if err != nil {
+			t.Fatalf("typecheck %s: %v", pkgPath, err)
+		}
+		if err := CheckFuncOverrides(pkg, FuncOverrides()); err != nil {
+			t.Errorf("CheckFuncOverrides(%s): %v", pkgPath, err)
 		}
 	}
 }

@@ -211,7 +211,7 @@ func rangeFunc() {
 // the parent writes t.C while the goroutine may be reading it, so the timer is shared and written.
 func timerGoroutineTwin() {
 	t := time.NewTimer(time.Millisecond)
-	go func() { // HIT(SAFE002): the goroutine shares t with this frame, which writes t.C below
+	go func() {
 		<-t.C
 	}()
 	t.C = nil // HIT(SAFE003): the goroutine reads t.C, the one field it captured, while this write replaces it

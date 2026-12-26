@@ -13,6 +13,7 @@
 //	SAFE008  a handler writes memory it shares with its other invocations (handlerwrite.go)
 //	SAFE009  an access to //gosree:guarded_by memory without holding its mutex (lockset.go)
 //	SAFE010  a plain access to memory also written via sync/atomic (atomic.go)
+//	SAFE011  a concrete method violating //gosree:readonly or //gosree:noescape on an interface method (iface.go)
 //	CAP003   a stack-scoped borrow (\mub or \rob) crosses a goroutine boundary
 //
 // A value crosses to another goroutine when it is an argument of a go statement, the closure a go
@@ -52,6 +53,9 @@ const (
 	GuardViolation = "SAFE009"
 	// AtomicDiscipline is a plain read or write to memory also written via sync/atomic (atomic.go).
 	AtomicDiscipline = "SAFE010"
+	// IfaceEffect is a concrete method violating a //gosree:readonly or //gosree:noescape contract
+	// declared on an interface method it implements (iface.go).
+	IfaceEffect = "SAFE011"
 	// BorrowEscape is a stack-scoped borrow crossing a goroutine boundary.
 	BorrowEscape = "CAP003"
 	// UseAfterSynced is reported for SAFE003 uses that every path reaches only after a
@@ -86,7 +90,7 @@ const TransferRelated = "the transfer that causes this finding"
 // Analyzer is the ownership checker.
 var Analyzer = &analysis.Analyzer{
 	Name:      "safeownership",
-	Doc:       "check moves of memory between goroutines, package-variable mutation, //gosree:imm types, handler writes, atomic discipline, and borrow escapes (SAFE002-SAFE006, SAFE008-SAFE010, CAP003)",
+	Doc:       "check moves of memory between goroutines, package-variable mutation, //gosree:imm types, handler writes, atomic discipline, interface effect contracts, and borrow escapes (SAFE002-SAFE006, SAFE008-SAFE011, CAP003)",
 	Run:       run,
 	Requires:  []*analysis.Analyzer{annot.Analyzer, buildssa.Analyzer},
 	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(InterfaceFact), new(GlobalFact)},
@@ -349,6 +353,7 @@ func run(pass *analysis.Pass) (any, error) {
 	st.buildLocalInterfaceContracts()
 	st.collectGlobalMutations(fns)
 	st.exportFacts(fns)
+	st.checkIfaceConformance(fns)
 
 	for _, fn := range fns {
 		if len(fn.Blocks) == 0 {
