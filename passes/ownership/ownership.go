@@ -259,6 +259,8 @@ type state struct {
 	globalFacts map[*types.Var]*GlobalFact
 	// ifaceCallCache memoizes interfaceCallTargets per CallCommon.
 	ifaceCallCache map[*ssa.CallCommon]ifaceCallRes
+	// forwardsSeen memoizes importedCallForwards.
+	forwardsSeen map[*ssa.Function][]CallForwardRule
 }
 
 func (st *state) usesOfAddress(addr ssa.Value) cellUses {
@@ -510,8 +512,11 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			if acq != nil {
 				f.Acquires = append([]acquire(nil), acq[fn]...)
 			}
-			if rules := st.callForwardsOf(fn); len(rules) > 0 {
-				f.CallForwards = append([]CallForwardRule(nil), rules...)
+			for _, r := range st.callForwardsOf(fn) {
+				// Nothing is moved with a value that is safe to share, such as the string of io.WriteString.
+				if r.ArgParam < len(fn.Params) && !st.cls.Shareable(fn.Params[r.ArgParam].Type()) {
+					f.CallForwards = append(f.CallForwards, r)
+				}
 			}
 		}
 		st.pass.ExportObjectFact(obj, f)

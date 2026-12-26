@@ -1,8 +1,10 @@
 package ownership
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/analysis/analysistest"
@@ -384,3 +386,84 @@ func UseAfter(t Taker, j *Job) { t.Take(j); j.N = 1 } // want "SAFE002" "SAFE003
 	defer cleanup()
 	analysistest.Run(t, dir, Analyzer, "fwv")
 }
+
+// A helper of another package that hands an argument to a parameter's method is followed, but where the trace
+// of that parameter is cut the argument is only taken as kept: a report would be on every such call.
+func TestImportedForwardCutIsQuiet(t *testing.T) {
+	var many, cases strings.Builder
+	for i := range 100 {
+		fmt.Fprintf(&many, "type w%d struct{}\n\nfunc (w%d) Write(b *fwq.Buf) error { return nil } // want Write:\"ownership summary\"\n\n", i, i)
+		fmt.Fprintf(&cases, "\tcase %d:\n\t\tw = w%d{}\n", i, i)
+	}
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"fwq/q.go": `package fwq
+
+type Buf struct{ N int }
+
+type Writer interface{ Write(b *Buf) error }
+
+func Send(w Writer, b *Buf) error { return w.Write(b) } // want Send:"ownership summary"
+`,
+		"fwp/p.go": `package fwp
+
+import "fwq"
+
+type keeper struct{ ch chan *fwq.Buf }
+
+func (k keeper) Write(b *fwq.Buf) error { // want Write:"ownership summary"
+	go func() { k.ch <- b }() // want "SAFE002"
+	return nil
+}
+
+func send(k int) {
+	var w fwq.Writer
+	switch k {
+` + cases.String() + `	default:
+		w = keeper{make(chan *fwq.Buf)}
+	}
+	b := &fwq.Buf{}
+	_ = fwq.Send(w, b)
+}
+
+` + many.String(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, Analyzer, "fwq", "fwp")
+}
+
+// A rule for an argument that is safe to share says nothing, and io.WriteString has one.
+func TestForwardOfSharedValueIsNotExported(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"fws/s.go": `package fws
+
+type W interface{ Write(n string, b []byte) }
+
+func Both(w W, n string, b []byte) { w.Write(n, b) }
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	var got []CallForwardRule
+	for _, r := range analysistest.Run(quiet{}, dir, Analyzer, "fws") {
+		for obj, facts := range r.Facts {
+			for _, f := range facts {
+				if f, ok := f.(*FuncFact); ok && obj != nil && obj.Name() == "Both" {
+					got = f.CallForwards
+				}
+			}
+		}
+	}
+	if want := []CallForwardRule{{TargetParam: 0, MethodName: "Write", Slot: 1, ArgParam: 2}}; !slices.Equal(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+// quiet takes the complaints about facts that have no want comment.
+type quiet struct{}
+
+func (quiet) Errorf(string, ...any) {}

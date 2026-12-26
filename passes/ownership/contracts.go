@@ -1921,10 +1921,15 @@ func (st *state) importedCallForwards(fn *ssa.Function) []CallForwardRule {
 	if origObj.Pkg() == nil || origObj.Pkg() == st.pass.Pkg {
 		return nil
 	}
-	if s := st.summary(bodyFn); s != nil && len(s.callForwards) > 0 {
-		return s.callForwards
+	rules, known := st.forwardsSeen[bodyFn]
+	if !known {
+		rules = st.summary(bodyFn).callForwards
+		if st.forwardsSeen == nil {
+			st.forwardsSeen = map[*ssa.Function][]CallForwardRule{}
+		}
+		st.forwardsSeen[bodyFn] = rules
 	}
-	return nil
+	return rules
 }
 
 // callForwardsOf returns the callForwardRules for fn, consulting local contractIndex first and
@@ -2152,6 +2157,7 @@ func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, 
 	// caller's actual arguments (for both local and imported helpers).
 	if len(callArgs) > 0 {
 		cb := canonicalBodyFn(caller)
+		imported := st.contracts == nil || len(st.contracts.callForwards[bodyFn]) == 0
 		for _, cf := range st.callForwardsOf(bodyFn) {
 			tIdx := cf.TargetParam
 			aIdx := cf.ArgParam
@@ -2172,14 +2178,20 @@ func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, 
 				slices.Contains(st.callForwardsOf(cb), callForwardRule{TargetParam: outerT, MethodName: cf.MethodName, Slot: cf.Slot, ArgParam: outerA}) {
 				delegated = true
 			}
+			// Where a trace for a helper of another package is cut, the argument is taken as kept, as it
+			// is where a helper has no rules. The cut is no reason for a report of its own.
+			q := st
+			if imported {
+				q = st.ask()
+			}
 			var inner resolvedCallContract
 			var hasInner bool
 			if cf.MethodName != "" {
-				if io, ok := st.evalInterfaceMethodContract(caller, callArgs[tIdx], cf.MethodName, nil, 1); ok {
+				if io, ok := q.evalInterfaceMethodContract(caller, callArgs[tIdx], cf.MethodName, nil, 1); ok {
 					inner, hasInner = mergeCandidateOutcomes([]candOutcome{io}, false)
 				}
 			} else {
-				inner, hasInner = st.evalValueAsCallable(caller, callArgs[tIdx], nil, depth+1)
+				inner, hasInner = q.evalValueAsCallable(caller, callArgs[tIdx], nil, depth+1)
 			}
 			publishes := false
 			transferred := false
@@ -2215,8 +2227,8 @@ func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, 
 				continue
 			}
 			if !publishes && !transferred {
-				fwdKind, fwdTarget, fwdKeeps := st.forwardTargetEffect(caller, callArgs[tIdx], cf.MethodName, cf.Slot)
-				if fwdKind == transferSpawn && (cf.MethodName != "" || bodyFn.Pkg != st.ssa.Pkg) && (st.mayBeWaitedFor(callArgs[tIdx]) || st.mayBeWaitedFor(callArgs[aIdx])) {
+				fwdKind, fwdTarget, fwdKeeps := q.forwardTargetEffect(caller, callArgs[tIdx], cf.MethodName, cf.Slot)
+				if fwdKind == transferSpawn && (cf.MethodName != "" || imported) && (st.mayBeWaitedFor(callArgs[tIdx]) || st.mayBeWaitedFor(callArgs[aIdx])) {
 					// joins does not follow a forward, so it cannot tell whether this goroutine is waited for.
 					fwdKind, fwdKeeps = transferNone, true
 				}
@@ -2233,7 +2245,7 @@ func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, 
 				if !transferred && (fwdKeeps || (hasInner && inner.alsoEscapes(cf.Slot))) {
 					out.escapeArgs = append(out.escapeArgs, aIdx)
 				}
-			} else if hasInner && inner.alsoEscapes(cf.Slot) {
+			} else if (hasInner && inner.alsoEscapes(cf.Slot)) || (imported && q.cut) {
 				out.escapeArgs = append(out.escapeArgs, aIdx)
 			}
 		}
