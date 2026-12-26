@@ -188,7 +188,7 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 	var skipUse func(ssa.Instruction, ssa.Value) bool
 	joinsReady := false
 	for _, w := range vals {
-		if t.guardedStore && w != t.v && g.ownerOf(t.instr, w) {
+		if t.guardedStore && t.owns(w) {
 			continue
 		}
 		if t.freezesToImm && st.directInitOnlyGlobal(w) {

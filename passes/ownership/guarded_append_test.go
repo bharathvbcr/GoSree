@@ -43,6 +43,19 @@ func TestAppendToAGuardedSlice(t *testing.T) {
 		{`j := &Job{Of: r}; r.mu.Lock(); r.byID[1] = j; r.mu.Unlock(); r.mu.Lock(); println(len(r.byID)); r.mu.Unlock()`, false},
 		{`j := &Job{Of: r}; r.mu.Lock(); r.byID[1] = j; r.mu.Unlock(); j.ID = 1`, true},
 
+		{`h := s.r; j := &Job{Of: h}; h.mu.Lock(); h.byID[1] = j; h.mu.Unlock(); use(h)`, false},
+		{`h := s.r; j := &Job{Of: h}; h.mu.Lock(); h.list = append(h.list, j); h.mu.Unlock(); use(h)`, false},
+
+		// What only leads to the owner is moved with j.
+		{`j := &Job{S: s}; s.r.mu.Lock(); s.r.byID[1] = j; s.r.mu.Unlock(); s.n = 1`, true},
+		{`j := &Job{S: s}; s.r.mu.Lock(); s.r.list = append(s.r.list, j); s.r.mu.Unlock(); s.n = 1`, true},
+		{`j := &Job{S: s}; s.r.mu.Lock(); s.r.one = j; s.r.mu.Unlock(); s.n = 1`, true},
+		{`h := s.r; j := &Job{S: s}; h.mu.Lock(); s.r.byID[1] = j; h.mu.Unlock(); s.n = 1`, true},
+		{`s.r.mu.Lock(); s.r.anys[1] = s; s.r.mu.Unlock(); s.n = 1`, true},
+		{`s.r.mu.Lock(); s.r.all = append(s.r.all, s); s.r.mu.Unlock(); s.n = 1`, true},
+		{`s.r.mu.Lock(); s.r.set[s] = true; s.r.mu.Unlock(); s.n = 1`, true},
+		{`r.mu.Lock(); r.anys[1] = r; r.mu.Unlock(); r.n = 1`, true},
+
 		// Not seen: the slice js is another one, whose elements are now in r.list too.
 		{`js := []*Job{{}}; r.mu.Lock(); r.list = append(r.list, js...); r.mu.Unlock(); js[0].ID = 1`, false},
 	}
@@ -56,6 +69,12 @@ type Job struct {
 	ID   int
 	Next *Job
 	Of   *R
+	S    *S
+}
+
+type S struct {
+	r *R
+	n int
 }
 
 type R struct {
@@ -67,6 +86,10 @@ type R struct {
 	one  *Job           //gosree:guarded_by mu
 	byID map[int]*Job   //gosree:guarded_by mu
 	fs   []func()       //gosree:guarded_by mu
+	anys map[int]any    //gosree:guarded_by mu
+	all  []any          //gosree:guarded_by mu
+	set  map[any]bool   //gosree:guarded_by mu
+	n    int
 }
 
 var mu sync.Mutex
@@ -74,13 +97,13 @@ var list []*Job //gosree:guarded_by mu
 
 func use(*R) {}
 
-func f(r *R) {
+func f(r *R, s *S) {
 	var own []*Job
 	_ = own
 	`+c.body+`
 }
 `, "")
-			if c.want && (len(got) == 0 || !strings.Contains(got[0], "SAFE003")) || !c.want && len(got) != 0 {
+			if c.want && !strings.Contains(strings.Join(got, "\n"), "SAFE003") || !c.want && len(got) != 0 {
 				t.Errorf("%s\nwant SAFE003: %v, got %v", c.body, c.want, got)
 			}
 		})

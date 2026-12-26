@@ -565,32 +565,46 @@ func (g *graph) guardedStoreTransfer(ins ssa.Instruction, dstAddr, val ssa.Value
 	}
 }
 
-// ownerOf reports whether w is the value in whose memory the store ins puts something: h in h.list = append(h.list, c)
-// or h.m[k] = c. That is not moved, though c may lead back to it.
-func (g *graph) ownerOf(ins ssa.Instruction, w ssa.Value) bool {
+// owns reports whether w is the object in whose memory transfer t puts something: h in h.list = append(h.list, c)
+// or h.m[k] = c, but not s in s.hub.m[k] = c, which only leads to it. That is not moved, though c may lead back to
+// it; unless it is what is stored.
+func (t *transfer) owns(w ssa.Value) bool {
 	var v ssa.Value
-	switch ins := ins.(type) {
+	switch ins := t.instr.(type) {
 	case *ssa.Store:
 		v = ins.Addr
 	case *ssa.MapUpdate:
 		v = ins.Map
 	}
+	v = holder(v)
+	// The elements of a slice or a map are held by what the slice or the map is in.
+	if load, ok := v.(*ssa.UnOp); ok && load.Op == token.MUL {
+		switch load.Type().Underlying().(type) {
+		case *types.Slice, *types.Map:
+			v = holder(load.X)
+		}
+	}
+	return v != nil && v == holder(w) && v != holder(unconverted(t.v))
+}
+
+// unconverted returns the value that v is a conversion of, or v.
+func unconverted(v ssa.Value) ssa.Value {
 	for {
 		switch x := v.(type) {
-		case *ssa.FieldAddr:
+		case *ssa.MakeInterface:
 			v = x.X
-		case *ssa.IndexAddr:
+		case *ssa.ChangeInterface:
 			v = x.X
-		case *ssa.UnOp:
+		case *ssa.ChangeType:
 			v = x.X
 		default:
-			return v != nil && v == rootOf(w)
+			return v
 		}
 	}
 }
 
-// rootOf returns the value whose field or element w is the address of, or w.
-func rootOf(w ssa.Value) ssa.Value {
+// holder returns the value whose field or element w is the address of, or w.
+func holder(w ssa.Value) ssa.Value {
 	for {
 		switch x := w.(type) {
 		case *ssa.FieldAddr:
