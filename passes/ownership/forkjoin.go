@@ -189,6 +189,17 @@ func readBack(v *ssa.Call) []ssa.Value {
 }
 
 func (st *state) computeJoins(g *graph, sp spawnSite) joinSet {
+	out := st.computeAllJoins(g, sp)
+	// A function that waits is plain, but can use simple fields of what it is given before it waits. What a literal called in place does before it waits was looked at already (skipInstrs).
+	for ins := range out.instrs {
+		if c, ok := ins.(*ssa.Call); ok && !out.skipInstrs[c] && !isGroupMethod(c.Call.StaticCallee()) && leadsTo(g, c.Call.Args, sp) {
+			delete(out.instrs, ins)
+		}
+	}
+	return out
+}
+
+func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 	if sp.Repeated {
 		// A handler runs again on the next request: it never hands anything back.
 		return joinSet{}
@@ -278,6 +289,13 @@ func (st *state) computeJoins(g *graph, sp spawnSite) joinSet {
 			for _, w := range waitCalls(g.fn, recv, sp.Wait) {
 				out.addInstr(w)
 			}
+		}
+	}
+	// The function that starts mc is plain, so what else it is given is at most used for simple fields. Those
+	// can be among what mc captured, if that is the receiver.
+	if _, e, ok := st.wrapperSite(sp.ins, mc); ok && sp.via != "" && !leadsTo(g, givenBeside(sp.ins.(*ssa.Call), mc), sp) {
+		for _, w := range st.wrapperJoins(g.fn, sp, e) {
+			out.addInstr(w)
 		}
 	}
 	start := soleSpawnWithState(st, mc, false)
@@ -731,11 +749,11 @@ func (so *syncObj) call(fn *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommo
 		}
 		return true
 	}
-	if len(cc.Args) == 0 || cc.Args[0] != v || slices.Contains(cc.Args[1:], v) {
-		return false
-	}
 	obj, ok := callee.Object().(*types.Func)
-	if !ok {
+	if !ok || !isGroupMethod(callee) {
+		return so.wrapperCall(ins, cc, v, inParent, deferred)
+	}
+	if len(cc.Args) == 0 || cc.Args[0] != v || slices.Contains(cc.Args[1:], v) {
 		return false
 	}
 	switch obj.FullName() {
@@ -762,6 +780,68 @@ func (so *syncObj) call(fn *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommo
 		return false
 	}
 	return true
+}
+
+// wrapperCall accounts for a call that hands the WaitGroup to a function known to keep its counter right.
+func (so *syncObj) wrapperCall(ins ssa.Instruction, cc *ssa.CallCommon, v ssa.Value, inParent, deferred bool) bool {
+	i := slices.Index(cc.Args, v)
+	if i < 0 || slices.Contains(cc.Args[i+1:], v) || !inParent || deferred {
+		return false
+	}
+	w := so.st.wrapperOf(cc.StaticCallee())
+	if !w.counts(i) {
+		return false
+	}
+	if w.waitsFor(i, "") {
+		so.acquires = append(so.acquires, ins)
+	}
+	return true
+}
+
+// leadsTo reports whether one of args leads to memory that the start at sp moves: what the function literal started
+// captured, and what is passed to it.
+func leadsTo(g *graph, args []ssa.Value, sp spawnSite) bool {
+	moved := map[*node]bool{}
+	move := func(v ssa.Value) {
+		if n := g.val(v); n != nil && !isWaitGroupPtr(v.Type()) {
+			for r := range g.region(n) {
+				moved[r.Find()] = true
+			}
+		}
+	}
+	if mc, ok := sp.fn.(*ssa.MakeClosure); ok {
+		for j, b := range mc.Bindings {
+			if !g.closureBindingSkipped(mc, j) {
+				move(b)
+			}
+		}
+	}
+	for _, a := range sp.args {
+		move(a)
+	}
+	return slices.ContainsFunc(args, func(a ssa.Value) bool {
+		n := g.val(a)
+		if n == nil || isWaitGroupPtr(a.Type()) {
+			return false
+		}
+		for r := range g.region(n) {
+			if moved[r.Find()] {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// givenBeside returns what call c is given besides its argument f.
+func givenBeside(c *ssa.Call, f ssa.Value) []ssa.Value {
+	var out []ssa.Value
+	for _, a := range c.Call.Args {
+		if a != f {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // waitGroupOK checks that Wait returning implies every Done-calling goroutine has called Done:

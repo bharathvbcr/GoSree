@@ -712,6 +712,9 @@ func spawnOfWithState(st *state, ins ssa.Instruction, target ssa.Value) (spawnSi
 	sum := st.summary(callee)
 	for i, a := range cc.Args {
 		if (target == nil || a == target) && sum.spawns(i) {
+			if site, _, ok := st.wrapperSite(ins, a); ok {
+				return site, true
+			}
 			return spawnSite{ins: ins, fn: a, arg: i, via: calleeName(callee)}, true
 		}
 	}
