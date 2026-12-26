@@ -1827,20 +1827,25 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		if result == nil || hasContract && rc.freshResult {
 			return
 		}
-		// As for a call of a known function value, the result is fresh when every target's is; the links above
-		// have joined it to the memory of the arguments. With a promise they have not.
+		// A new result is not taken as the caller's own. One that is memory of the arguments is theirs: the links
+		// above have joined them, unless there is a promise. For what a function keeps of its arguments it does
+		// not matter where a new result comes from either.
 		known := complete && len(spHits) == 0 && len(indirect) == 0 && !slices.ContainsFunc(sums, func(s *summary) bool { return s.pessimistic })
 		for i := range len(cc.Args) + 1 {
 			known = known && promised.leaks(i)
 		}
 		foreign := func(v ssa.Value, k int) {
-			if !known || slices.ContainsFunc(sums, func(s *summary) bool { return !s.isFreshResult(k) }) {
+			pos := len(cc.Args) + 1 + k
+			linked := slices.ContainsFunc(sums, func(s *summary) bool {
+				return slices.ContainsFunc(s.links, func(l Link) bool { return l.A == pos || l.B == pos })
+			})
+			if !known || !g.strict && !linked || slices.ContainsFunc(sums, func(s *summary) bool { return !s.isFreshResult(k) }) {
 				g.add(g.val(v), ev(evForeign, ins, "result of interface method "+cc.Method.Name()))
 			}
 		}
 		if n := cc.Signature().Results().Len(); n > 1 {
 			for k := range n {
-				if x := extractOfResult(result, k); x != nil {
+				if x := extractOfResult(result, k); x != nil && !g.st.cls.Shareable(x.Type()) {
 					foreign(x, k)
 				}
 			}

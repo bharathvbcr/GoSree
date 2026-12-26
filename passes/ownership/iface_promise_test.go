@@ -680,10 +680,12 @@ type R struct{ last *Event }
 
 func (r *R) Put(e *Event)           { r.last = e } // want Put:"ownership summary"
 func (r *R) Get() *Event            { return r.last } // want Get:"ownership summary"
+func (r *R) Load() (*Event, error)  { return r.last, nil } // want Load:"ownership summary"
 func (r *R) Swap() (*Event, *Event) { return r.last, &Event{} } // want Swap:"ownership summary"
 
 type Putter interface{ Put(e *Event) }
 type Getter interface{ Get() *Event }
+type Loader interface{ Load() (*Event, error) }
 type Swapper interface{ Swap() (*Event, *Event) }
 
 type outer struct{ *R }
@@ -709,10 +711,17 @@ func returned() {
 	r.last.N++ // want "SAFE003"
 }
 
+func returnedWithError() {
+	r := &R{last: &Event{}}
+	x, _ := Loader(r).Load()
+	go func() { x.N++ }()
+	r.last.N++ // want "SAFE003"
+}
+
 func returnedTwo() {
 	r := &R{last: &Event{}}
 	x, _ := Swapper(r).Swap()
-	go func() { x.N++ }()
+	go func() { x.N++ }() // want "SAFE002"
 	r.last.N++ // want "SAFE003"
 }
 
