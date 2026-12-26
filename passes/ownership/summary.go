@@ -13,7 +13,6 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
-	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // CallForwardRule says a function forwards argument ArgParam to slot Slot of the callable
@@ -786,6 +785,8 @@ type summary struct {
 	transferParam []transferKind
 	syncCallParam []bool
 	leakFree      []bool
+	// transferFree[j]: the closure moves memory of free variable j, and is not seen to get it back (handsBack).
+	transferFree []bool
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
 	writeParam []bool
@@ -881,6 +882,12 @@ func (s *summary) freeLeaks(j int) bool {
 	return s.leakFree[j]
 }
 
+// transfersFree reports whether a call of the closure is a move of what captured variable j holds. It says less
+// than freeLeaks, and only adds to it: the closure is still checked as one that does not own what it captured.
+func (s *summary) transfersFree(j int) bool {
+	return !s.pessimistic && j < len(s.transferFree) && s.transferFree[j]
+}
+
 // writes reports whether calling the function may write memory reachable from argument i.
 func (s *summary) writes(i int) bool {
 	if s.pessimistic || i >= len(s.writeParam) {
@@ -971,6 +978,7 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		transferParam: make([]transferKind, len(fn.Params)),
 		syncCallParam: make([]bool, len(fn.Params)),
 		leakFree:      make([]bool, len(fn.FreeVars)),
+		transferFree:  make([]bool, len(fn.FreeVars)),
 
 		writeParam:   make([]bool, len(fn.Params)),
 		writeFree:    make([]bool, len(fn.FreeVars)),
@@ -1482,6 +1490,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			s.readFree[j] = fwdHas(g, n, isRead)
 			s.reflectFree[j] = fwdHas(g, n, isReflect)
 			s.releaseFree[j] = s.releaseFree[j] || fwdHas(g, n, isRelease)
+			s.transferFree[j] = regionHas(g, n, func(e event) bool { return e.kind == evTransfer && !st.handsBack(g, e.instr) })
 		}
 	}
 	if obj, ok := fn.Object().(*types.Func); ok {
@@ -1699,6 +1708,7 @@ func sameSummary(a, b *summary) bool {
 		slices.Equal(a.syncCallParam, b.syncCallParam) &&
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
+		slices.Equal(a.transferFree, b.transferFree) &&
 		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) &&
 		slices.Equal(a.readParam, b.readParam) && slices.Equal(a.readFree, b.readFree) &&
 		slices.Equal(a.reflectParam, b.reflectParam) && slices.Equal(a.reflectFree, b.reflectFree) &&
@@ -1888,6 +1898,7 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.transferParam = mergeTransferKinds(prev.transferParam, next.transferParam)
 	out.syncCallParam = andInto(prev.syncCallParam, next.syncCallParam)
 	out.leakFree = orInto(prev.leakFree, next.leakFree)
+	out.transferFree = orInto(prev.transferFree, next.transferFree)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)
 	out.readParam = orInto(prev.readParam, next.readParam)
@@ -2001,29 +2012,8 @@ func computeChanReleases(fn *ssa.Function, g *graph, st *state) ([]bool, []bool)
 				}
 			}
 		}
-		var accesses []ssa.Instruction
-		var defers []*ssa.Defer
-		if len(otherRegion) > 0 {
-			ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-				if _, dbg := ins.(*ssa.DebugRef); dbg {
-					return
-				}
-				var opBuf [8]*ssa.Value
-				for _, op := range ins.Operands(opBuf[:0]) {
-					if op == nil || *op == nil {
-						continue
-					}
-					if n := g.alias.Lookup(*op); n != nil && otherRegion[n] {
-						accesses = append(accesses, ins)
-						if d, ok := ins.(*ssa.Defer); ok {
-							defers = append(defers, d)
-						}
-						return
-					}
-				}
-			})
-		}
-		if !releasedClean(rels, accesses, defers) {
+		accesses, defers, ok := g.accessesTo(otherRegion)
+		if !ok || !releasedClean(rels, accesses, defers) {
 			continue
 		}
 		if releases == nil {

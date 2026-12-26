@@ -2854,7 +2854,11 @@ func (st *state) guardExempt(gs *guardState, fn *ssa.Function, ins ssa.Instructi
 		for _, e := range c.Data {
 			switch e.kind {
 			case evEscape, evTransfer, evReturn:
-				if e.instr == nil || e.instr == ins || ssautil.ReachableAfter(e.instr)(ins) {
+				at := e.instr
+				if at != nil {
+					at = g.siteIn(fn, at) // the event may be in a literal inlined into fn
+				}
+				if at == nil || at == ins || ssautil.ReachableAfter(at)(ins) {
 					return false
 				}
 			}

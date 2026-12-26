@@ -378,12 +378,19 @@ func run(pass *analysis.Pass) (any, error) {
 	st.collectGlobalMutations(fns)
 	st.exportFacts(fns)
 
+	inlined := map[*ssa.Function]bool{}
 	for _, fn := range fns {
 		if len(fn.Blocks) == 0 {
 			continue
 		}
-		g := st.graphOf(fn)
-		st.checkTransfers(g)
+		// A literal inlined into the function around it, which comes first in fns, was checked there.
+		if !inlined[fn] {
+			g := st.graphOf(fn)
+			st.checkTransfers(g)
+			for _, lit := range g.inlinedFuncs {
+				inlined[lit] = true
+			}
+		}
 		st.checkImmStores(fn)
 		st.checkInterfaceConformance(fn)
 		st.checkPromises(fn)
