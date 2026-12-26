@@ -260,6 +260,26 @@ type Reset struct{ wg sync.WaitGroup }
 func (s *Reset) Go(f func()) { s.wg.Go(f) } // want Go:"ownership summary"
 func (s *Reset) Wait()       { s.wg.Wait() } // want Wait:"ownership summary"
 func (s *Reset) Reset()      { *s = Reset{} } // want Reset:"ownership summary"
+
+// Wiped, Over and Set are overwritten too, by a builtin or a generic function.
+type Wiped struct{ wg sync.WaitGroup }
+
+func (s *Wiped) Go(f func()) { s.wg.Go(f) } // want Go:"ownership summary"
+func (s *Wiped) Wait()       { s.wg.Wait() } // want Wait:"ownership summary"
+func Wipe(ss []Wiped)        { clear(ss) } // want Wipe:"ownership summary"
+
+type Over struct{ wg sync.WaitGroup }
+
+func (s *Over) Go(f func()) { s.wg.Go(f) } // want Go:"ownership summary"
+func (s *Over) Wait()       { s.wg.Wait() } // want Wait:"ownership summary"
+func Copy(to, from []Over)  { copy(to, from) } // want Copy:"ownership summary"
+
+type Set struct{ wg sync.WaitGroup }
+
+func (s *Set) Go(f func())  { s.wg.Go(f) } // want Go:"ownership summary"
+func (s *Set) Wait()        { s.wg.Wait() } // want Wait:"ownership summary"
+func set[T any](p *T, v T)  { *p = v }
+func (s *Set) Forget()      { set(s, Set{}) } // want Forget:"ownership summary"
 `,
 		"a/a.go": `package a
 
@@ -363,6 +383,30 @@ func clearedElsewhere(s *h.Cleared) {
 	n := 0
 	s.Go(func() { n++ })
 	clear(s)
+	s.Wait()
+	n++ // want ` + "`SAFE003: `" + `
+}
+
+func wiped() {
+	n := 0
+	ss := make([]h.Wiped, 1)
+	ss[0].Go(func() { n++ })
+	h.Wipe(ss)
+	ss[0].Wait()
+	n++ // want ` + "`SAFE003: `" + `
+}
+
+func over(s *h.Over) {
+	n := 0
+	s.Go(func() { n++ })
+	s.Wait()
+	n++ // want ` + "`SAFE003: `" + `
+}
+
+func forget(s *h.Set) {
+	n := 0
+	s.Go(func() { n++ })
+	s.Forget()
 	s.Wait()
 	n++ // want ` + "`SAFE003: `" + `
 }

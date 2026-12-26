@@ -401,8 +401,22 @@ func (st *state) wgFieldOK(field *types.Var) bool {
 func setsWhole(fn *ssa.Function, field *types.Var) bool {
 	found := false
 	has := func(t types.Type) bool { return holdsField(t, field) }
+	elems := func(v ssa.Value) bool {
+		s, ok := v.Type().Underlying().(*types.Slice)
+		return ok && has(s.Elem())
+	}
 	family(fn, func(_ *ssa.Function, ins ssa.Instruction) {
+		for _, op := range ins.Operands(nil) {
+			// A generic function given the struct as a type argument may set one: set(&s, server{}).
+			if f, ok := (*op).(*ssa.Function); ok && f.Signature.Recv() == nil {
+				found = found || slices.ContainsFunc(f.TypeArgs(), has)
+			}
+		}
 		switch ins := ins.(type) {
+		case ssa.CallInstruction:
+			if _, builtin := ins.Common().Value.(*ssa.Builtin); builtin { // append, clear or copy
+				found = found || slices.ContainsFunc(ins.Common().Args, elems)
+			}
 		case *ssa.UnOp:
 			found = found || ins.Op == token.MUL && has(ins.Type())
 		case *ssa.Store:

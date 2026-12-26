@@ -297,6 +297,15 @@ func (g *graph) dominates(a, b ssa.Instruction) bool {
 
 func (g *graph) val(v ssa.Value) *node { return g.alias.Val(v) }
 
+// valAt returns what is depth pointers below v.
+func (g *graph) valAt(v ssa.Value, depth int) *node {
+	n := g.val(v)
+	for ; n != nil && depth > 0; depth-- {
+		n = g.pointee(n)
+	}
+	return n
+}
+
 func (g *graph) union(a, b *node) { g.alias.Union(a, b) }
 
 func (g *graph) pointee(n *node) *node { return g.alias.Pointee(n) }
@@ -442,7 +451,15 @@ func (g *graph) closureBindingProj(mc *ssa.MakeClosure, idx int) (freeVarProject
 
 func (g *graph) bindClosureCaptures(mc *ssa.MakeClosure, c *node) {
 	fn, _ := mc.Fn.(*ssa.Function)
-	run := g.onlyRun(mc) != nil
+	run := g.onlyRun(mc)
+	if run != nil {
+		// What it joins of the variables it captures is joined wherever it runs.
+		for _, l := range run.joins {
+			if a, b := l.A-len(fn.Params), l.B-len(fn.Params); a >= 0 && b >= 0 {
+				g.union(g.valAt(mc.Bindings[a], l.DepthA), g.valAt(mc.Bindings[b], l.DepthB))
+			}
+		}
+	}
 	for j, b := range mc.Bindings {
 		bn := g.val(b)
 		if bn == nil || c == nil {
@@ -470,7 +487,7 @@ func (g *graph) bindClosureCaptures(mc *ssa.MakeClosure, c *node) {
 				g.closureProj[mc][j] = proj
 			}
 		}
-		if !run {
+		if run == nil {
 			g.union(g.pointee(c), bn)
 		}
 	}
@@ -1797,8 +1814,38 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			}
 			g.read(ins, a, "passed to interface method "+cc.Method.Name()+", which may read it")
 		}
-		if result != nil && (!hasContract || !rc.freshResult) {
-			g.add(g.val(result), ev(evForeign, ins, "result of interface method "+cc.Method.Name()))
+		indirect := g.st.ifaceCallCache[cc].indirect
+		for k, s := range sums {
+			g.linkInvoke(ins, cc, s, indirect[targets[k]], result, desc, func(pos int) bool {
+				if pos == 0 || pos > len(cc.Args) {
+					return pos == 0 && !promised.leaks(0)
+				}
+				_, isSpawned := spawned[pos-1]
+				return isSpawned || !promised.leaks(pos) || published[pos-1] && !rc.alsoEscapes(pos-1)
+			})
+		}
+		if result == nil || hasContract && rc.freshResult {
+			return
+		}
+		// As for a call of a known function value, the result is fresh when every target's is; the links above
+		// have joined it to the memory of the arguments. With a promise they have not.
+		known := complete && len(spHits) == 0 && len(indirect) == 0 && !slices.ContainsFunc(sums, func(s *summary) bool { return s.pessimistic })
+		for i := range len(cc.Args) + 1 {
+			known = known && promised.leaks(i)
+		}
+		foreign := func(v ssa.Value, k int) {
+			if !known || slices.ContainsFunc(sums, func(s *summary) bool { return !s.isFreshResult(k) }) {
+				g.add(g.val(v), ev(evForeign, ins, "result of interface method "+cc.Method.Name()))
+			}
+		}
+		if n := cc.Signature().Results().Len(); n > 1 {
+			for k := range n {
+				if x := extractOfResult(result, k); x != nil {
+					foreign(x, k)
+				}
+			}
+		} else {
+			foreign(result, 0)
 		}
 		return
 	}
@@ -1809,6 +1856,14 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 	fn := cc.StaticCallee()
 	if fn == nil {
 		if mc := rangeOverFuncClosure(cc); mc != nil && g.isSyncRangeOverFuncIter(cc.Value) {
+			if g.strict {
+				targets, _ := g.st.calledFunctions(g.fn, cc.Value)
+				for _, t := range targets {
+					if g.summary(t.fn).leaks(0) {
+						g.add(g.val(mc), ev(evEscape, ins, "what the loop body gives to an iterator may be retained or shared"))
+					}
+				}
+			}
 			yieldSum := g.summary(mc.Fn.(*ssa.Function))
 			run := g.onlyRun(mc)
 			for j, b := range mc.Bindings {
@@ -1905,7 +1960,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		g.released(ins, recv, "unlocked here")
 	}
 	published, rc, hasContract := g.applyCallContract(ins, cc)
-	sum := g.summary(fn)
+	sum := g.onlyRuns(cc, fn, g.summary(fn))
 	name := calleeName(fn)
 	note := sum.unavailable()
 	if sum.releasesGlobal {
@@ -1927,6 +1982,9 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		if sum.syncCalls(i) {
 			if mc := unwrapClosureArg(a); mc != nil {
 				g.applySyncClosure(ins, mc)
+				if g.strict && sum.leaks(i) {
+					g.add(an, ev(evEscape, ins, "passed to "+name+", which may retain or share what it gets of it"))
+				}
 				continue
 			}
 		}
@@ -2078,8 +2136,15 @@ func (st *state) calledFunctions(fn *ssa.Function, v ssa.Value) (targets []calle
 func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value, targets []calledFunc, published map[int]bool, rc resolvedCallContract, hasContract bool) {
 	sums := make([]*summary, len(targets))
 	spawned := map[int]spawnerHit{}
+	ran := g.ranBy(cc)
 	for k, t := range targets {
 		sums[k] = g.summary(t.fn)
+		if ran != nil && !sums[k].pessimistic {
+			// What the literal keeps of what it is given, givenOut has applied.
+			c := *sums[k]
+			c.leakParam = slices.Clone(ran[t.mc].keepsParam)
+			sums[k] = &c
+		}
 		if sums[k].releasesGlobal {
 			g.releasesGlobal = true
 		}
@@ -2124,6 +2189,9 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 		if !slices.ContainsFunc(sums, func(s *summary) bool { return !s.syncCalls(i) }) {
 			if mc := unwrapClosureArg(a); mc != nil {
 				g.applySyncClosure(ins, mc)
+				if g.strict && slices.ContainsFunc(sums, func(s *summary) bool { return s.leaks(i) }) {
+					g.add(an, ev(evEscape, ins, "passed to a dynamic function call, which may retain or share what it gets of it"))
+				}
 				continue
 			}
 		}
@@ -2338,29 +2406,30 @@ func extractOfResult(result ssa.Value, idx int) ssa.Value {
 // skip) is a transfer, not memory joined to the others: a spawner that keeps its callback (a ServeMux
 // storing a handler) owns that link.
 func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip func(int) bool, published map[int]bool, rc resolvedCallContract) {
-	n := len(cc.Args) + cc.Signature().Results().Len()
+	g.linkArgs(cc.Args, cc.Signature().Results().Len(), sum, result, func(pos int) bool {
+		return skip != nil && skip(pos) || pos < len(cc.Args) && published[pos] && !rc.alsoEscapes(pos)
+	})
+}
+
+// linkArgs does what link does for a callee given args, of which it returns result with the given number of
+// results.
+func (g *graph) linkArgs(args []ssa.Value, results int, sum *summary, result ssa.Value, skip func(int) bool) {
 	at := func(pos, depth int) *node {
 		var v ssa.Value
 		switch {
-		case (skip != nil && skip(pos)) || pos >= n || (pos < len(cc.Args) && (sum.spawns(pos) || (published[pos] && !rc.alsoEscapes(pos)))):
+		case skip(pos) || pos >= len(args)+results || pos < len(args) && sum.spawns(pos):
 			return nil
-		case pos < len(cc.Args):
-			v = cc.Args[pos]
+		case pos < len(args):
+			v = args[pos]
+		case results > 1:
+			v = extractOfResult(result, pos-len(args))
 		default:
-			if cc.Signature().Results().Len() > 1 {
-				v = extractOfResult(result, pos-len(cc.Args))
-			} else {
-				v = result
-			}
+			v = result
 		}
 		if v == nil {
 			return nil
 		}
-		c := g.val(v)
-		for i := 0; c != nil && i < depth; i++ {
-			c = g.pointee(c)
-		}
-		return c
+		return g.valAt(v, depth)
 	}
 	for _, l := range sum.links {
 		a, b := at(l.A, l.DepthA), at(l.B, l.DepthB)
@@ -2368,6 +2437,31 @@ func (g *graph) link(cc *ssa.CallCommon, sum *summary, result ssa.Value, skip fu
 			g.union(a, b)
 		}
 	}
+}
+
+// linkInvoke is link for the interface call cc of method target with summary sum. The receiver is argument 0.
+// For an indirect target the depth of the receiver is not known, so what is joined to it escapes.
+func (g *graph) linkInvoke(ins ssa.Instruction, cc *ssa.CallCommon, sum *summary, indirect bool, result ssa.Value, desc string, skip func(int) bool) {
+	args := append([]ssa.Value{cc.Value}, cc.Args...)
+	if indirect {
+		direct := *sum
+		direct.links = nil
+		for _, l := range sum.links {
+			if l.A != 0 || l.B == 0 {
+				direct.links = append(direct.links, l)
+				continue
+			}
+			if skip(0) || skip(l.B) {
+				continue
+			}
+			g.add(g.val(cc.Value), ev(evEscape, ins, desc))
+			if l.B < len(args) {
+				g.add(g.val(args[l.B]), ev(evEscape, ins, desc))
+			}
+		}
+		sum = &direct
+	}
+	g.linkArgs(args, cc.Signature().Results().Len(), sum, result, skip)
 }
 
 // meetDepth returns how many pointers below a and below b their pointee chains first meet, if they
@@ -2621,6 +2715,9 @@ type ifaceCallRes struct {
 	spHits   []spawnerHit
 	complete bool
 	cut      bool
+	// indirect are the targets that may be handed something reached from the value in the interface, and not
+	// that value: a method of an embedded field, or one of T for a *T.
+	indirect map[*ssa.Function]bool
 }
 
 // interfaceCallTargets resolves concrete receiver methods for an interface invoke cc in fn using
@@ -2638,6 +2735,7 @@ func (st *state) interfaceCallTargets(fn *ssa.Function, cc *ssa.CallCommon) (tar
 	concretes, incomplete := q.resolveInterfaceTypes(fn, cc.Value)
 	cut = q.cut
 	allFound := !incomplete && len(concretes) > 0
+	indirect := map[*ssa.Function]bool{}
 	for _, ct := range concretes {
 		sel := st.ssa.Pkg.Prog.MethodSets.MethodSet(ct).Lookup(cc.Method.Pkg(), cc.Method.Name())
 		if sel == nil {
@@ -2659,6 +2757,9 @@ func (st *state) interfaceCallTargets(fn *ssa.Function, cc *ssa.CallCommon) (tar
 			if !slices.Contains(targets, mFn) {
 				targets = append(targets, mFn)
 			}
+			if recv := mObj.Signature().Recv(); recv == nil || len(sel.Index()) != 1 || isPointer(recv.Type()) != isPointer(ct) {
+				indirect[mFn] = true
+			}
 		} else {
 			allFound = false
 		}
@@ -2666,8 +2767,13 @@ func (st *state) interfaceCallTargets(fn *ssa.Function, cc *ssa.CallCommon) (tar
 	if st.ifaceCallCache == nil {
 		st.ifaceCallCache = map[*ssa.CallCommon]ifaceCallRes{}
 	}
-	st.ifaceCallCache[cc] = ifaceCallRes{targets: targets, spHits: spHits, complete: allFound, cut: cut}
+	st.ifaceCallCache[cc] = ifaceCallRes{targets: targets, spHits: spHits, complete: allFound, cut: cut, indirect: indirect}
 	return targets, spHits, allFound, cut
+}
+
+func isPointer(t types.Type) bool {
+	_, ok := t.Underlying().(*types.Pointer)
+	return ok
 }
 
 // checkInterfaceConformance checks that concrete types boxed into an interface from another package

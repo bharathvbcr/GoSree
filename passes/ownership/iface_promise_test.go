@@ -377,6 +377,367 @@ func hatched() {
 	analysistest.Run(t, dir, ownership.Analyzer, "api", "calls", "other", "impl")
 }
 
+// TestInterfacePromiseHandedOn: an argument may get to where it is kept by way of a function literal, an interface or
+// a literal that calls itself, and a function value that hands out no memory keeps nothing.
+func TestInterfacePromiseHandedOn(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"h/h.go": `package h
+
+import "iter"
+
+type Event struct {
+	N    int
+	M    map[string]int
+	Next *Event
+}
+
+type R struct {
+	N      int
+	M      map[string]int
+	Ns     []int
+	Keys   []string
+	Last   *Event
+	Events []*Event
+	F      func(*Event)
+	Cb     func()
+	Seq    iter.Seq[string]
+	In     Putter
+}
+
+func (r *R) Put(e *Event)   { r.Last = e } // want Put:"ownership summary"
+func (r *R) Count(e *Event) { r.N += e.N } // want Count:"ownership summary"
+
+type Putter interface{ Put(e *Event) }
+type Counter interface{ Count(e *Event) }
+type Getter interface{ Get() *Event }
+
+type Holder struct{ X *Event }
+
+func (h *Holder) Get() *Event { return h.X } // want Get:"ownership summary"
+
+var kept *Event // want "SAFE006"
+
+func Run(f func())                          { f() } // want Run:"ownership summary"
+func Filled(f func(**Event)) *Event         { var x *Event; f(&x); return x } // want Filled:"ownership summary"
+func Shared(f func(**Event))                { var x *Event; f(&x); kept = x } // want Shared:"ownership summary"
+func Started(f func(**Event))               { var x *Event; f(&x); go func() { x.N++ }() } // want Started:"ownership summary" "SAFE00[24]"
+func Relay(f func(**Event), g func(*Event)) { var x *Event; f(&x); g(x) } // want Relay:"ownership summary"
+func Changed(f func(*Event)) *Event         { x := &Event{}; f(x); return x } // want Changed:"ownership summary"
+`,
+		"a/a.go": `package a
+
+import (
+	"cmp"
+	"h"
+	"iter"
+	"maps"
+	"slices"
+)
+
+type Event = h.Event
+type R = h.R
+
+type Logger interface {
+	//gosree:noescape e
+	Info(e *Event) // want Info:"interface promise"
+}
+
+func use(Logger) {}
+
+type outer struct{ *R }
+
+var kept *Event // want "SAFE006"
+
+func filled(f func(**Event)) *Event { var x *Event; f(&x); return x }
+func shared(f func(**Event))        { var x *Event; f(&x); kept = x }
+func handTo(p h.Putter, e *Event)   { p.Put(e) }
+func getFrom(g h.Getter) *Event         { return g.Get() }
+
+func sorted[T cmp.Ordered](seq iter.Seq[T]) []T  { s := slices.Collect(seq); slices.Sort(s); return s }
+func same[T cmp.Ordered](seq iter.Seq[T]) iter.Seq[T] { return seq }
+
+type returned struct{ r *R }
+
+func (t returned) Info(e *Event) { r := t.r; r.Last = h.Filled(func(p **Event) { *p = e }) } // want Info:"ownership summary"
+type global struct{ r *R }
+
+func (t global) Info(e *Event) { h.Shared(func(p **Event) { *p = e }) } // want Info:"ownership summary"
+type deferred struct{ r *R }
+
+func (t deferred) Info(e *Event) { defer h.Shared(func(p **Event) { *p = e }) } // want Info:"ownership summary"
+type started struct{ r *R }
+
+func (t started) Info(e *Event) { h.Started(func(p **Event) { *p = e }) } // want Info:"ownership summary"
+type second struct{ r *R }
+
+func (t second) Info(e *Event) { r := t.r; h.Relay(func(p **Event) { *p = e }, func(x *Event) { r.Last = x }) } // want Info:"ownership summary"
+type linked struct{ r *R }
+
+func (t linked) Info(e *Event) { r := t.r; r.Last = h.Changed(func(x *Event) { x.Next = e }) } // want Info:"ownership summary"
+type nested struct{ r *R }
+
+func (t nested) Info(e *Event) { r := t.r; h.Run(func() { r.Last = h.Filled(func(p **Event) { *p = e }) }) } // want Info:"ownership summary"
+type later struct{ r *R }
+
+func (t later) Info(e *Event) { var p **Event; h.Shared(func(q **Event) { p = q }); *p = e } // want Info:"ownership summary"
+type near struct{ r *R }
+
+func (t near) Info(e *Event) { r := t.r; r.Last = filled(func(p **Event) { *p = e }) } // want Info:"ownership summary"
+type nearGlobal struct{ r *R }
+
+func (t nearGlobal) Info(e *Event) { shared(func(p **Event) { *p = e }) } // want Info:"ownership summary"
+type put struct{ r *R }
+
+func (t put) Info(e *Event) { r := t.r; h.Putter(r).Put(e) } // want Info:"ownership summary"
+type putIn struct{ r *R }
+
+func (t putIn) Info(e *Event) { r := t.r; h.Run(func() { h.Putter(r).Put(e) }) } // want Info:"ownership summary"
+type putPart struct{ r *R }
+
+func (t putPart) Info(e *Event) { r := t.r; h.Putter(r).Put(e.Next) } // want Info:"ownership summary"
+type got struct{ r *R }
+
+func (t got) Info(e *Event) { r := t.r; r.Last = h.Getter(&h.Holder{X: e}).Get() } // want Info:"ownership summary"
+type gotFrom struct{ r *R }
+
+func (t gotFrom) Info(e *Event) { r := t.r; r.Last = getFrom(&h.Holder{X: e}) } // want Info:"ownership summary"
+type putBy struct{ r *R }
+
+func (t putBy) Info(e *Event) { r := t.r; handTo(r, e) } // want Info:"ownership summary"
+type embedded struct{ r *R }
+
+func (t embedded) Info(e *Event) { r := t.r; h.Putter(outer{r}).Put(e) } // want Info:"ownership summary"
+type unknown struct{ r *R }
+
+func (t unknown) Info(e *Event) { r := t.r; r.In.Put(e) } // want Info:"ownership summary"
+type walk struct{ r *R }
+
+func (t walk) Info(e *Event) { r := t.r; var walk func(x *Event); walk = func(x *Event) { if x != nil { r.Last = x; walk(x.Next) } }; walk(e) } // want Info:"ownership summary"
+type walkCaptured struct{ r *R }
+
+func (t walkCaptured) Info(e *Event) { r := t.r; var walk func(n int); walk = func(n int) { if n == 0 { r.Last = e; return }; walk(n - 1) }; walk(2) } // want Info:"ownership summary"
+type walkPlace struct{ r *R }
+
+func (t walkPlace) Info(e *Event) { r := t.r; var walk func(n int, p **Event); walk = func(n int, p **Event) { if n == 0 { *p = e; return }; walk(n-1, p) }; walk(2, &r.Last) } // want Info:"ownership summary"
+type walkBoth struct{ r *R }
+
+func (t walkBoth) Info(e *Event) { r := t.r; var odd, even func(x *Event); odd = func(x *Event) { if x != nil { even(x.Next) } }; even = func(x *Event) { r.Last = x; odd(x.Next) }; odd(e) } // want Info:"ownership summary"
+type walkVariable struct{ r *R }
+
+func (t walkVariable) Info(e *Event) { r := t.r; var last *Event; var walk func(x *Event); walk = func(x *Event) { if x != nil { last = x; walk(x.Next) } }; walk(e); r.Last = last } // want Info:"ownership summary"
+type walkStored struct{ r *R }
+
+func (t walkStored) Info(e *Event) { r := t.r; var walk func(x *Event); walk = func(x *Event) { if x != nil { r.N++; walk(x.Next) } }; r.F = walk; r.Cb = func() { walk(e) } } // want Info:"ownership summary"
+type walkStarted struct{ r *R }
+
+func (t walkStarted) Info(e *Event) { r := t.r; var walk func(x *Event); walk = func(x *Event) { if x != nil { r.N++; go walk(x.Next) } }; walk(e) } // want Info:"ownership summary" "SAFE002" "SAFE002"
+type walkSwapped struct{ r *R }
+
+func (t walkSwapped) Info(e *Event) { r := t.r; var walk func(a, b *R, x *Event); walk = func(a, b *R, x *Event) { if x != nil { a.Last = x; walk(b, a, x.Next) } }; walk(&R{}, r, e) } // want Info:"ownership summary"
+type keptKeys struct{ r *R }
+
+func (t keptKeys) Info(e *Event) { r := t.r; r.Events = slices.Collect(maps.Values(map[int]*Event{1: e})) } // want Info:"ownership summary"
+type keptSorted struct{ r *R }
+
+func (t keptSorted) Info(e *Event) { r := t.r; r.Events = slices.SortedFunc(slices.Values([]*Event{e}), func(a, b *Event) int { return a.N - b.N }) } // want Info:"ownership summary"
+type keptSeq struct{ r *R }
+
+func (t keptSeq) Info(e *Event) { r := t.r; r.Seq = maps.Keys(e.M) } // want Info:"ownership summary"
+type keptOwn struct{ r *R }
+
+func (t keptOwn) Info(e *Event) { r := t.r; r.Seq = same(maps.Keys(e.M)) } // want Info:"ownership summary"
+
+type filledCopy struct{ r *R }
+
+func (t filledCopy) Info(e *Event) { r := t.r; r.Last = h.Filled(func(p **Event) { *p = &Event{N: e.N} }) } // want Info:"ownership summary"
+type nearCopy struct{ r *R }
+
+func (t nearCopy) Info(e *Event) { r := t.r; r.Last = filled(func(p **Event) { *p = &Event{N: e.N} }) } // want Info:"ownership summary"
+type count struct{ r *R }
+
+func (t count) Info(e *Event) { r := t.r; h.Counter(r).Count(e) } // want Info:"ownership summary"
+type gotN struct{ r *R }
+
+func (t gotN) Info(e *Event) { r := t.r; r.N += h.Getter(&h.Holder{X: e}).Get().N } // want Info:"ownership summary"
+type keys struct{ r *R }
+
+func (t keys) Info(e *Event) { r := t.r; r.Keys = slices.Sorted(maps.Keys(e.M)) } // want Info:"ownership summary"
+type values struct{ r *R }
+
+func (t values) Info(e *Event) { r := t.r; r.Ns = slices.Collect(maps.Values(e.M)) } // want Info:"ownership summary"
+type byLength struct{ r *R }
+
+func (t byLength) Info(e *Event) { r := t.r; r.Keys = slices.SortedFunc(maps.Keys(e.M), func(a, b string) int { return len(a) - len(b) }) } // want Info:"ownership summary"
+type keysInLoop struct{ r *R }
+
+func (t keysInLoop) Info(e *Event) { r := t.r; for _, k := range slices.Sorted(maps.Keys(e.M)) { r.N += e.M[k] } } // want Info:"ownership summary"
+type collected struct{ r *R }
+
+func (t collected) Info(e *Event) { r := t.r; r.M = maps.Collect(maps.All(e.M)) } // want Info:"ownership summary"
+type ownKeys struct{ r *R }
+
+func (t ownKeys) Info(e *Event) { r := t.r; r.Keys = sorted(maps.Keys(e.M)) } // want Info:"ownership summary"
+type walkCount struct{ r *R }
+
+func (t walkCount) Info(e *Event) { r := t.r; var walk func(x *Event); walk = func(x *Event) { if x != nil { r.N += x.N; walk(x.Next) } }; walk(e) } // want Info:"ownership summary"
+type walkDepth struct{ r *R }
+
+func (t walkDepth) Info(e *Event) { r := t.r; var depth func(x *Event) int; depth = func(x *Event) int { if x == nil { return 0 }; return 1 + depth(x.Next) }; r.N = depth(e) } // want Info:"ownership summary"
+type walkBothCount struct{ r *R }
+
+func (t walkBothCount) Info(e *Event) { r := t.r; var odd, even func(x *Event); odd = func(x *Event) { if x != nil { even(x.Next) } }; even = func(x *Event) { if x != nil { r.N++; odd(x.Next) } }; odd(e) } // want Info:"ownership summary"
+type walkWith struct{ r *R }
+
+func (t walkWith) Info(e *Event) { r := t.r; var walk func(q *R, x *Event); walk = func(q *R, x *Event) { if x != nil { q.N++; walk(q, x.Next) } }; walk(r, e) } // want Info:"ownership summary"
+type walkInRun struct{ r *R }
+
+func (t walkInRun) Info(e *Event) { r := t.r; var walk func(x *Event); walk = func(x *Event) { if x != nil { r.N++; h.Run(func() { walk(x.Next) }) } }; walk(e) } // want Info:"ownership summary"
+
+func handedOn() {
+	use(returned{}) // want "SAFE011"
+	use(global{}) // want "SAFE011"
+	use(deferred{}) // want "SAFE011"
+	use(started{}) // want "SAFE011"
+	use(second{}) // want "SAFE011"
+	use(linked{}) // want "SAFE011"
+	use(nested{}) // want "SAFE011"
+	use(later{}) // want "SAFE011"
+	use(near{}) // want "SAFE011"
+	use(nearGlobal{}) // want "SAFE011"
+	use(put{}) // want "SAFE011"
+	use(putIn{}) // want "SAFE011"
+	use(putPart{}) // want "SAFE011"
+	use(got{}) // want "SAFE011"
+	use(gotFrom{}) // want "SAFE011"
+	use(putBy{}) // want "SAFE011"
+	use(embedded{}) // want "SAFE011"
+	use(unknown{}) // want "SAFE011"
+	use(walk{}) // want "SAFE011"
+	use(walkCaptured{}) // want "SAFE011"
+	use(walkPlace{}) // want "SAFE011"
+	use(walkBoth{}) // want "SAFE011"
+	use(walkVariable{}) // want "SAFE011"
+	use(walkStored{}) // want "SAFE011"
+	use(walkStarted{}) // want "SAFE011"
+	use(walkSwapped{}) // want "SAFE011"
+	use(keptKeys{}) // want "SAFE011"
+	use(keptSorted{}) // want "SAFE011"
+	use(keptSeq{}) // want "SAFE011"
+	use(keptOwn{}) // want "SAFE011"
+}
+
+func keptNothing() {
+	use(filledCopy{})
+	use(nearCopy{})
+	use(count{})
+	use(gotN{})
+	use(keys{})
+	use(values{})
+	use(byLength{})
+	use(keysInLoop{})
+	use(collected{})
+	use(ownKeys{})
+	use(walkCount{})
+	use(walkDepth{})
+	use(walkBothCount{})
+	use(walkWith{})
+	use(walkInRun{})
+}
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, ownership.Analyzer, "h", "a")
+}
+
+// TestInterfaceCallJoins: a call through an interface whose methods are all known joins what the method joins, as a
+// call by name does.
+func TestInterfaceCallJoins(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{"a/a.go": `package a
+
+import (
+	"bytes"
+	"io"
+)
+
+type Event struct{ N int }
+
+type R struct{ last *Event }
+
+func (r *R) Put(e *Event)           { r.last = e } // want Put:"ownership summary"
+func (r *R) Get() *Event            { return r.last } // want Get:"ownership summary"
+func (r *R) Swap() (*Event, *Event) { return r.last, &Event{} } // want Swap:"ownership summary"
+
+type Putter interface{ Put(e *Event) }
+type Getter interface{ Get() *Event }
+type Swapper interface{ Swap() (*Event, *Event) }
+
+type outer struct{ *R }
+
+func stored() {
+	r, e := &R{}, &Event{}
+	Putter(r).Put(e)
+	go func() { e.N++ }()
+	r.last.N++ // want "SAFE003"
+}
+
+func storedInEmbedded() {
+	r, e := &R{}, &Event{}
+	Putter(outer{r}).Put(e)
+	go func() { e.N++ }() // want "SAFE004"
+	r.last.N++
+}
+
+func returned() {
+	r := &R{last: &Event{}}
+	x := Getter(r).Get()
+	go func() { x.N++ }()
+	r.last.N++ // want "SAFE003"
+}
+
+func returnedTwo() {
+	r := &R{last: &Event{}}
+	x, _ := Swapper(r).Swap()
+	go func() { x.N++ }()
+	r.last.N++ // want "SAFE003"
+}
+
+func one(b bool) {
+	r, e := &R{}, &Event{}
+	var p Putter = r
+	if b {
+		p = &R{}
+	}
+	p.Put(e)
+	go func() { e.N++ }()
+	r.last.N++ // want "SAFE003"
+}
+
+func fine() {
+	r, e := &R{}, &Event{}
+	Putter(r).Put(e)
+	x := Getter(r).Get()
+	x.N++
+	go func() { r.last.N++ }()
+}
+
+func fineWriter() {
+	var b bytes.Buffer
+	p := []byte("x")
+	_, _ = io.Writer(&b).Write(p)
+	go func() { p[0] = 'y' }()
+	_ = b.String()
+}
+`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, ownership.Analyzer, "a")
+}
+
 func TestIfaceEffectFactDecode(t *testing.T) {
 	var f ownership.IfaceEffectFact
 	f.NoEscape = []bool{false, true}

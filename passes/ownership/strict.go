@@ -87,7 +87,7 @@ func (st *state) strictSummary(fn *ssa.Function) *summary {
 	if !first {
 		return st.strictSums[fn]
 	}
-	for changed := len(st.strictRound) > 1 || callsItself(fn); changed; {
+	for round, changed := 0, len(st.strictRound) > 1 || callsItself(fn) || len(st.assumedOf) > 0; changed; round++ {
 		changed = false
 		st.strictGraphs, st.literalEffects = nil, nil
 		for i := 0; i < len(st.strictRound); i++ {
@@ -97,10 +97,22 @@ func (st *state) strictSummary(fn *ssa.Function) *summary {
 			changed = changed || !sameSummary(was, is)
 			st.strictSums[f] = is
 		}
+		for i := 0; i < len(st.assumedOf); i++ { // the effects too were taken to be none at first
+			f := st.assumedOf[i]
+			was := st.assumed[f]
+			is := st.literalEffect(f).merge(was)
+			changed = changed || !is.equal(was)
+			st.assumed[f] = is
+		}
+		// What is found only grows, and there is only so much to find. Should it take very long, no literal
+		// counts as only run.
+		st.strictCut = st.strictCut || round > maxStrictRounds
 	}
-	st.strictRound, st.strictGraphs, st.literalEffects = nil, nil, nil
+	st.strictRound, st.strictGraphs, st.literalEffects, st.assumed, st.assumedOf, st.strictCut = nil, nil, nil, nil, nil, false
 	return st.strictSums[fn]
 }
+
+const maxStrictRounds = 50
 
 func callsItself(fn *ssa.Function) bool {
 	found := false
@@ -136,6 +148,10 @@ func (st *state) strictDiff(fn *ssa.Function, s *summary) []byte {
 		return nil
 	}
 	keeps := func(s *summary, i int) bool { return s.leaks(i) || s.spawns(i) || s.isIso(i) }
+	// more: the strict one joins i to something that s does not say.
+	more := func(i int) bool {
+		return slices.ContainsFunc(strict.links, func(l Link) bool { return (l.A == i) != (l.B == i) && !slices.Contains(s.links, l) })
+	}
 	out := make([]byte, len(fn.Params))
 	for i := range out {
 		was, is := noEscapeViolation(s, i), noEscapeViolation(strict, i)
@@ -144,7 +160,7 @@ func (st *state) strictDiff(fn *ssa.Function, s *summary) []byte {
 			out[i] = strictClean
 		case keeps(strict, i) && !keeps(s, i):
 			out[i] = strictLeaks
-		case was == "" && is != "":
+		case !keeps(s, i) && (was == "" && is != "" || more(i)):
 			out[i] = strictLinks
 		}
 	}
@@ -295,13 +311,43 @@ func (e *literalEffect) keeps(sum *summary, j int) bool {
 	return e.keepsFree[j]
 }
 
+// merge returns what either says. nil stands for a literal whose effect is not known.
+func (e *literalEffect) merge(o *literalEffect) *literalEffect {
+	if e == nil || o == nil {
+		return nil
+	}
+	return &literalEffect{orInto(e.keepsParam, o.keepsParam), orInto(e.keepsFree, o.keepsFree), mergeLinks(e.joins, o.joins)}
+}
+
+func (e *literalEffect) equal(o *literalEffect) bool {
+	if e == nil || o == nil {
+		return e == o
+	}
+	return slices.Equal(e.keepsParam, o.keepsParam) && slices.Equal(e.keepsFree, o.keepsFree) && slices.Equal(e.joins, o.joins)
+}
+
+// literalEffect returns the effect of fn, or nil if it is not known. For a literal that calls itself, directly or
+// through others, it is needed for its own graph: then it is what is found so far, which is nothing at first, and
+// strictSummary goes over it all until no more is found.
 func (st *state) literalEffect(fn *ssa.Function) *literalEffect {
 	if e, known := st.literalEffects[fn]; known {
 		return e
 	}
-	g := st.strictGraph(fn)
-	if g == nil || st.summary(fn).pessimistic {
+	if st.strictCut || st.summary(fn).pessimistic {
 		return nil
+	}
+	g := st.strictGraph(fn)
+	if g == nil { // it is being built
+		if e, asked := st.assumed[fn]; asked {
+			return e
+		}
+		if st.assumed == nil {
+			st.assumed = map[*ssa.Function]*literalEffect{}
+		}
+		e := &literalEffect{keepsParam: make([]bool, len(fn.Params)), keepsFree: make([]bool, len(fn.FreeVars))}
+		st.assumed[fn] = e
+		st.assumedOf = append(st.assumedOf, fn)
+		return e
 	}
 	e := &literalEffect{}
 	var nodes []*node
@@ -335,6 +381,7 @@ func (st *state) literalEffect(fn *ssa.Function) *literalEffect {
 			}
 		}
 	}
+	e.joins = mergeLinks(nil, e.joins)
 	if st.literalEffects == nil {
 		st.literalEffects = map[*ssa.Function]*literalEffect{}
 	}
@@ -342,33 +389,175 @@ func (st *state) literalEffect(fn *ssa.Function) *literalEffect {
 	return e
 }
 
-// onlyRun returns the effect of literal mc if g is strict and all that is done with mc is to call it in g's
-// function, there, in a function it is given to that only calls it or as the body of a range over a function, and
-// it returns no memory. Otherwise nil.
+// onlyRun returns the effect of literal mc if g is strict and all that is done with mc is to call it, in a function
+// it is given to that only calls it, as the body of a range over a function, or by way of a local variable, as a
+// literal that calls itself is; and it returns no memory. Otherwise nil.
 func (g *graph) onlyRun(mc *ssa.MakeClosure) *literalEffect {
-	fn, ok := mc.Fn.(*ssa.Function)
-	if !g.strict || !ok || len(fn.Blocks) == 0 || fn.Parent() == nil {
+	if !g.strict || !g.st.onlyCalled(mc, map[ssa.Value]bool{}) {
 		return nil
 	}
+	return g.st.literalEffect(mc.Fn.(*ssa.Function))
+}
+
+// onlyCalled is the question of onlyRun. What is in seen is being asked about: a literal that calls itself is only
+// called if nothing else is done with it.
+func (st *state) onlyCalled(mc *ssa.MakeClosure, seen map[ssa.Value]bool) bool {
+	fn, ok := mc.Fn.(*ssa.Function)
+	if !ok || len(fn.Blocks) == 0 || fn.Parent() == nil {
+		return false
+	}
+	if seen[mc] {
+		return true
+	}
+	seen[mc] = true
 	for v := range fn.Signature.Results().Variables() {
-		if !g.st.cls.Shareable(v.Type()) {
-			return nil
+		if !st.cls.Shareable(v.Type()) {
+			return false
 		}
 	}
+	in := &graph{st: st, fn: mc.Parent()}
 	for _, r := range *mc.Referrers() {
 		switch r := r.(type) {
 		case *ssa.DebugRef:
 		case *ssa.Call, *ssa.Defer:
 			cc := r.(ssa.CallInstruction).Common()
 			// The body of a range over a function panics if it is called after the loop.
-			if cc.Value != mc && !g.isSyncCallArg(r, cc, mc) && !(rangeOverFuncClosure(cc) == mc && fn.Synthetic == "range-over-func yield") {
-				return nil
+			if cc.Value != mc && !in.isSyncCallArg(r, cc, mc) && !(rangeOverFuncClosure(cc) == mc && fn.Synthetic == "range-over-func yield") {
+				return false
+			}
+		case *ssa.Store:
+			if _, local := r.Addr.(*ssa.Alloc); !local || !st.heldToCall(r.Addr, seen) {
+				return false
 			}
 		default:
-			return nil
+			return false
 		}
 	}
-	return g.st.literalEffect(fn)
+	return true
+}
+
+// heldToCall reports whether all that is done with the variable at addr is to set it where it is declared and to call
+// what is in it, there or in literals that are only called themselves.
+func (st *state) heldToCall(addr ssa.Value, seen map[ssa.Value]bool) bool {
+	if seen[addr] {
+		return true
+	}
+	seen[addr] = true
+	for _, r := range *addr.Referrers() {
+		switch r := r.(type) {
+		case *ssa.DebugRef:
+		case *ssa.Store:
+			if _, local := addr.(*ssa.Alloc); !local || r.Addr != addr {
+				return false
+			}
+		case *ssa.UnOp:
+			for _, use := range *r.Referrers() {
+				switch use := use.(type) {
+				case *ssa.DebugRef:
+				case *ssa.BinOp:
+					if !isNilCheck(use, r) {
+						return false
+					}
+				case *ssa.Call, *ssa.Defer:
+					cc := use.(ssa.CallInstruction).Common()
+					if cc.Value != r || slices.Contains(cc.Args, ssa.Value(r)) {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+		case *ssa.MakeClosure:
+			if !st.onlyCalled(r, seen) {
+				return false
+			}
+			for j, b := range r.Bindings {
+				if b == addr && !st.heldToCall(r.Fn.(*ssa.Function).FreeVars[j], seen) {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// ranBy returns the literals that call cc of a function value runs, with their effects, if they are all that it may
+// run and all are only run. Otherwise nil.
+func (g *graph) ranBy(cc *ssa.CallCommon) map[*ssa.MakeClosure]*literalEffect {
+	if !g.strict || cc.IsInvoke() || cc.StaticCallee() != nil {
+		return nil
+	}
+	if _, load := cc.Value.(*ssa.UnOp); !load {
+		return nil
+	}
+	targets, all := g.st.calledFunctions(g.fn, cc.Value)
+	if !all {
+		return nil
+	}
+	ran := map[*ssa.MakeClosure]*literalEffect{}
+	for _, t := range targets {
+		if t.mc == nil {
+			return nil
+		}
+		e := g.onlyRun(t.mc)
+		if e == nil {
+			return nil
+		}
+		ran[t.mc] = e
+	}
+	return ran
+}
+
+// capturedAs returns the value of g's function that is captured variable j of mc, which may be made in another
+// function around the same variables. known is false if there is none.
+func (g *graph) capturedAs(mc *ssa.MakeClosure, j int) (v ssa.Value, known bool) {
+	if mc.Parent() == g.fn {
+		return mc.Bindings[j], true
+	}
+	cell := cellOfFreeVar(mc.Fn.(*ssa.Function).FreeVars[j])
+	if cell == nil {
+		return nil, false
+	}
+	if cell.Parent() == g.fn {
+		return cell, true
+	}
+	for _, fv := range g.fn.FreeVars {
+		if cellOfFreeVar(fv) == cell {
+			return fv, true
+		}
+	}
+	return nil, false
+}
+
+// onlyRuns returns sum, the summary of the callee of static call cc, without what it says of arguments that are
+// functions which the callee only calls, and which take and return no memory. Generic code may be taken to hand
+// out memory of such an argument: slices.Sorted returns what seq yields, which here is strings.
+func (g *graph) onlyRuns(cc *ssa.CallCommon, callee *ssa.Function, sum *summary) *summary {
+	if !g.strict {
+		return sum
+	}
+	var out *summary
+	for i, a := range cc.Args {
+		if _, isFunc := a.Type().Underlying().(*types.Signature); !isFunc || g.st.handsOut(a.Type(), 0) || !g.st.summary(callee).syncCalls(i) {
+			continue
+		}
+		if out == nil {
+			c := *sum
+			out = &c
+			out.leakParam = slices.Clone(sum.leakParam)
+			out.links = slices.Clone(sum.links)
+		}
+		if i < len(out.leakParam) {
+			out.leakParam[i] = false
+		}
+		out.links = slices.DeleteFunc(out.links, func(l Link) bool { return l.A == i || l.B == i })
+	}
+	if out == nil {
+		return sum
+	}
+	return out
 }
 
 // givenOut joins, for a call in a strict graph, what a function value that is called or passed hands out with what
@@ -381,17 +570,11 @@ func (g *graph) givenOut(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Val
 		return
 	}
 	callee := cc.StaticCallee()
-	at := func(v ssa.Value, depth int) *node {
-		n := g.val(v)
-		for ; n != nil && depth > 0; depth-- {
-			n = g.pointee(n)
-		}
-		return n
-	}
 	// from are the function values whose captured memory may be handed out; others all that it, or an argument, may
 	// be handed to.
 	var from, others []ssa.Value
-	if callee == nil && g.st.handsOut(cc.Value.Type(), 0) {
+	called := g.ranBy(cc)
+	if callee == nil && called == nil && g.st.handsOut(cc.Value.Type(), 0) {
 		from = append(from, cc.Value)
 	}
 	ran := map[*ssa.MakeClosure]*literalEffect{}
@@ -413,15 +596,15 @@ func (g *graph) givenOut(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Val
 		}
 	}
 	for _, f := range from {
-		out := at(f, 1)
+		out := g.valAt(f, 1)
 		if out == nil {
 			continue
 		}
 		for _, o := range others {
-			g.union(out, at(o, 1))
+			g.union(out, g.valAt(o, 1))
 		}
 		for _, f2 := range from {
-			g.union(out, at(f2, 1))
+			g.union(out, g.valAt(f2, 1))
 		}
 		if result == nil {
 			continue
@@ -439,38 +622,60 @@ func (g *graph) givenOut(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Val
 	// What a literal is called with comes from the other arguments, or is what an iterator hands out.
 	apply := func(mc *ssa.MakeClosure, e *literalEffect, params func(i int) []*node) {
 		fn := mc.Fn.(*ssa.Function)
-		of := func(pos, depth int) []*node {
-			if pos >= len(fn.Params) {
-				return []*node{at(mc.Bindings[pos-len(fn.Params)], depth)}
+		keep := func(ns []*node) {
+			for _, n := range ns {
+				g.add(n, ev(evEscape, ins, "passed to a function literal that may retain or share it"))
 			}
-			ns := slices.Clone(params(pos))
+		}
+		of := func(pos, depth int) (ns []*node, known bool) {
+			if pos >= len(fn.Params) {
+				v, known := g.capturedAs(mc, pos-len(fn.Params))
+				if !known {
+					return nil, false
+				}
+				return []*node{g.valAt(v, depth)}, true
+			}
+			ns = slices.Clone(params(pos))
 			for i := range ns {
 				for d := depth; d > 0 && ns[i] != nil; d-- {
 					ns[i] = g.pointee(ns[i])
 				}
 			}
-			return ns
+			return ns, true
 		}
 		for _, l := range e.joins {
-			for _, a := range of(l.A, l.DepthA) {
-				for _, b := range of(l.B, l.DepthB) {
+			as, known1 := of(l.A, l.DepthA)
+			bs, known2 := of(l.B, l.DepthB)
+			if !known1 || !known2 {
+				// Joined to a variable that is not one of this function. What two of them have to do with each
+				// other is for the function that makes the literal.
+				if l.A < len(fn.Params) {
+					keep(as)
+				}
+				if l.B < len(fn.Params) {
+					keep(bs)
+				}
+				continue
+			}
+			for _, a := range as {
+				for _, b := range bs {
 					g.union(a, b)
 				}
 			}
 		}
 		for i, keeps := range e.keepsParam {
 			if keeps {
-				for _, n := range params(i) {
-					g.add(n, ev(evEscape, ins, "passed to a function literal that may retain or share it"))
-				}
+				keep(params(i))
 			}
 		}
 	}
 	for mc, e := range ran {
 		apply(mc, e, func(int) []*node {
-			var ns []*node
+			// Or it is memory of the callee's own, which stands below the literal here. What the callee does with
+			// that is what its summary says of the literal.
+			ns := []*node{g.valAt(mc, 1)}
 			for _, v := range append(slices.Clone(from), others...) {
-				ns = append(ns, at(v, 1))
+				ns = append(ns, g.valAt(v, 1))
 			}
 			return ns
 		})
@@ -479,5 +684,8 @@ func (g *graph) givenOut(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Val
 		if e := g.onlyRun(mc); e != nil {
 			apply(mc, e, func(i int) []*node { return []*node{g.val(cc.Args[i])} })
 		}
+	}
+	for mc, e := range called {
+		apply(mc, e, func(i int) []*node { return []*node{g.val(cc.Args[i])} })
 	}
 }
