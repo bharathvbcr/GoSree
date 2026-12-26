@@ -34,7 +34,7 @@ The counts below were re-counted from the fixture markers on 2026-12-26 with wha
 | SAFE003 use after move | 218 | 13 | 11 |
 | SAFE004 moved and escapes | 3 | 0 | 1 |
 | SAFE005 immutability | 58 | 0 | 4 |
-| SAFE006 package variables | 23 | 7 | 0 |
+| SAFE006 package variables | 30 | 0 | 0 |
 | SAFE007 directives | 102 | 0 | 0 |
 | SAFE008 handler writes | 35 | 1 | 2 |
 | SAFE009 lock discipline | 65 | 3 | 7 |
@@ -254,9 +254,9 @@ Reported now, each with a `HIT` lock: the pointer conversion to an unannotated t
 
 ### F. Package-variable writes that are not seen (SAFE006)
 
-- a write from another package: `im_w_xpkg`, `im_xpkg`, `rs_immut`
+None of the fixtures shows one now.
 
-Reported now: code that runs after init counted as init (`im_w_initgo`, `im_globals`), a write
+Reported now: a write from another package, where it is written (`im_w_xpkg`, `im_xpkg`, `rs_immut`; #99 and #105), code that runs after init counted as init (`im_w_initgo`, `im_globals`), a write
 through a pointer-receiver method or a helper taking the address (`im_w_method`), a write through a
 type assertion on a global interface (`im_globals`).
 
@@ -1296,7 +1296,7 @@ dependency in `gosree`; and an unknown go version (1.99) is a nonzero exit in bo
 | RAII | no rule; a return with the lock held is silent | `rs_raii`, `rs_w_lockleak` | report it from the existing lockset; bundle `lostcancel` |
 | Checked arithmetic | no rule | `rs_arith`, `rs_w_overflow` | a rule for size multiplication and narrowing |
 | No mixed atomic and plain access | caught as a `go` argument, missed in a closure | `rs_conc`, `rs_w_mixedatomic` | a per-variable rule |
-| Statics not writable by other crates | SAFE006 is per package | `rs_immut`, `im_w_xpkg` | check stores into another package's variables |
+| Statics not writable by other crates | caught: SAFE006 at the write in the importer | `rs_immut`, `im_w_xpkg` | none |
 | `==` and hashing checked by trait | no rule | `rs_generics`, `rs_w_ifaceeq` | a rule for interface comparison |
 | Deadlock freedom | a second `Lock` in one function caught (SYNC004); lock order has no rule (nor in Rust) | `rs_conc` | a `Lock` in a callee, lock order |
 

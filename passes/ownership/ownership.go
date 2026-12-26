@@ -95,7 +95,7 @@ var Analyzer = &analysis.Analyzer{
 	Doc:       "check moves of memory between goroutines, package-variable mutation, //gosree:imm types, handler writes, atomic discipline, promises of interface methods, and borrow escapes (SAFE002-SAFE006, SAFE008-SAFE011, CAP003)",
 	Run:       run,
 	Requires:  []*analysis.Analyzer{annot.Analyzer, buildssa.Analyzer},
-	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(InterfaceFact), new(GlobalFact), new(IfaceEffectFact)},
+	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(InterfaceFact), new(GlobalFact), new(IfaceEffectFact), new(GlobalVarFact)},
 	// Stats is returned so harnesses can count escape hatches without parsing output.
 	ResultType: reflect.TypeFor[*Stats](),
 }
@@ -202,6 +202,8 @@ type state struct {
 	contracts      *contractIndex
 	globalWrites   map[*ssa.Global][]token.Pos
 	mutatedGlobals map[*ssa.Global]bool
+	foreignWrites  []foreignWrite           // writes to variables of other packages (globals_foreign.go)
+	stores         map[*ssa.Function][]bool // storesTo
 	// globalFns are the functions collectGlobalMutations read; escapedGlobals is built from them
 	// the first time globalEscapes is asked, and is nil until then.
 	globalFns      []*ssa.Function
@@ -527,6 +529,10 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 				}
 			}
 		}
+		f.GlobalResult = st.globalResults(fn)
+		if s := st.storesTo(fn); slices.Contains(s, true) {
+			f.Stores = slices.Clone(s)
+		}
 		st.pass.ExportObjectFact(obj, f)
 	}
 	for tn, ok := range st.imm {
@@ -536,6 +542,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 	}
 	st.exportInterfaceFacts()
 	st.exportIfaceEffects()
+	st.exportGlobalVarFacts()
 	st.exportGlobalFacts()
 }
 

@@ -132,44 +132,80 @@ func ConvertsString(x *ssa.MultiConvert) bool {
 	return t != nil && types.Satisfies(t, anyString)
 }
 
-// GlobalRoot follows field, index, slice, conversion, interface, phi, local
-// cell store, and single-result getter call steps back to a package variable.
+// GlobalRoot follows field, index, map lookup, tuple extract, slice, conversion,
+// interface, phi, local cell store, and getter call steps back to a package variable.
 // If budget <= 0, DefaultGlobalWalkBudget is used.
 //
 // It returns the resolved global, whether a global was found, and whether the
 // walk exhausted its value budget before finishing.
 func GlobalRoot(v ssa.Value, budget int) (global *ssa.Global, found bool, cut bool) {
+	o, ok, cut := GlobalOriginOf(v, budget, nil)
+	return o.Global, ok, cut
+}
+
+// GlobalRootNoElems is GlobalRoot without the steps through map lookups and the results of a call or
+// type assertion with more than one.
+func GlobalRootNoElems(v ssa.Value, budget int) (global *ssa.Global, found bool, cut bool) {
+	if budget <= 0 {
+		budget = DefaultGlobalWalkBudget
+	}
+	w := globalWalk{seen: map[ssa.Value]bool{}, budget: budget, noElems: true}
+	o, ok := w.root(v)
+	return o.Global, ok, w.cut
+}
+
+// GlobalOrigin is where a walk back to a package variable ended: at the variable itself, or at a
+// function without a body here that returns memory of one. Exactly one field is set.
+type GlobalOrigin struct {
+	Global *ssa.Global
+	Getter *ssa.Function
+}
+
+// GlobalOriginOf is GlobalRoot for a caller that also knows functions of other packages: returnsGlobal
+// says whether result k of fn, which has no body here, is memory of a package variable. A nil
+// returnsGlobal ends the walk at every such function.
+func GlobalOriginOf(v ssa.Value, budget int, returnsGlobal func(fn *ssa.Function, k int) bool) (origin GlobalOrigin, found bool, cut bool) {
 	if budget <= 0 {
 		budget = DefaultGlobalWalkBudget
 	}
 	w := globalWalk{
-		seen:   map[ssa.Value]bool{},
-		budget: budget,
+		seen:          map[ssa.Value]bool{},
+		budget:        budget,
+		returnsGlobal: returnsGlobal,
 	}
-	g, ok := w.root(v)
-	return g, ok, w.cut
+	o, ok := w.root(v)
+	return o, ok, w.cut
 }
 
 type globalWalk struct {
 	seen   map[ssa.Value]bool
 	budget int
 	cut    bool
+
+	noElems       bool // GlobalRootNoElems
+	oneOfSeveral  bool // the walk went through one of several results
+	returnsGlobal func(fn *ssa.Function, k int) bool
 }
 
-func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
+func (w *globalWalk) root(v ssa.Value) (GlobalOrigin, bool) {
 	seen := w.seen
 	for {
 		if v == nil || seen[v] {
-			return nil, false
+			return GlobalOrigin{}, false
 		}
 		if len(seen) >= w.budget {
 			w.cut = true
-			return nil, false
+			return GlobalOrigin{}, false
 		}
 		seen[v] = true
 		switch x := v.(type) {
 		case *ssa.Global:
-			return x, true
+			// f returns ErrClosed or a new *PathError, and the caller writes to the error where it
+			// is a *PathError. That is never the sentinel.
+			if w.oneOfSeveral && types.Identical(types.Unalias(x.Type().(*types.Pointer).Elem()), types.Universe.Lookup("error").Type()) {
+				return GlobalOrigin{}, false
+			}
+			return GlobalOrigin{Global: x}, true
 		case *ssa.FieldAddr:
 			v = x.X
 		case *ssa.IndexAddr:
@@ -178,6 +214,32 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 			v = x.X
 		case *ssa.Index:
 			v = x.X
+		case *ssa.Lookup:
+			if w.noElems || isPlain(x.Type()) {
+				return GlobalOrigin{}, false
+			}
+			v = x.X
+		case *ssa.Extract:
+			if w.noElems || isPlain(x.Type()) {
+				return GlobalOrigin{}, false
+			}
+			w.oneOfSeveral = true
+			switch t := x.Tuple.(type) {
+			case *ssa.Call:
+				return w.callResult(t, x.Index)
+			case *ssa.Lookup:
+				if x.Index != 0 {
+					return GlobalOrigin{}, false
+				}
+				v = t.X
+			case *ssa.TypeAssert:
+				if x.Index != 0 {
+					return GlobalOrigin{}, false
+				}
+				v = t.X
+			default:
+				return GlobalOrigin{}, false
+			}
 		case *ssa.Slice:
 			v = x.X
 		case *ssa.ChangeType:
@@ -194,7 +256,7 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 			v = x.X
 		case *ssa.MultiConvert:
 			if ConvertsString(x) {
-				return nil, false
+				return GlobalOrigin{}, false
 			}
 			v = x.X
 		case *ssa.Phi:
@@ -203,16 +265,20 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 					return g, true
 				}
 			}
-			return nil, false
+			return GlobalOrigin{}, false
 		case *ssa.UnOp:
 			if x.Op != token.MUL {
-				return nil, false
+				return GlobalOrigin{}, false
 			}
+			// What a local cell holds is what is stored in it: anywhere in it for a load of all of
+			// it, and in the field or as a whole for a load of one field.
 			var alloc *ssa.Alloc
+			field := -1
 			if a, ok := x.X.(*ssa.Alloc); ok {
 				alloc = a
 			} else if fa, ok := x.X.(*ssa.FieldAddr); ok {
 				alloc, _ = fa.X.(*ssa.Alloc)
+				field = fa.Field
 			}
 			if alloc != nil && alloc.Referrers() != nil {
 				for _, ref := range *alloc.Referrers() {
@@ -221,7 +287,7 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 							return g, true
 						}
 					}
-					if fa, ok := ref.(*ssa.FieldAddr); ok && fa.Referrers() != nil {
+					if fa, ok := ref.(*ssa.FieldAddr); ok && fa.Referrers() != nil && (field < 0 || fa.Field == field) {
 						for _, r2 := range *fa.Referrers() {
 							if st, ok := r2.(*ssa.Store); ok && st.Addr == fa {
 								if g, ok := w.root(st.Val); ok {
@@ -243,29 +309,54 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 			}
 			v = x.X
 		case *ssa.Call:
-			callee := x.Call.StaticCallee()
-			if callee == nil || len(callee.Blocks) == 0 {
-				return nil, false
+			if x.Call.Signature().Results().Len() != 1 {
+				return GlobalOrigin{}, false
 			}
-			for _, b := range callee.Blocks {
-				for _, ins := range b.Instrs {
-					if ret, ok := ins.(*ssa.Return); ok && len(ret.Results) == 1 {
-						if g, ok := w.root(ret.Results[0]); ok {
-							return g, true
-						}
-						if pi := ParamRootIndex(ret.Results[0], callee); pi >= 0 && pi < len(x.Call.Args) {
-							if g, ok := w.root(x.Call.Args[pi]); ok {
-								return g, true
-							}
-						}
-					}
-				}
-			}
-			return nil, false
+			return w.callResult(x, 0)
 		default:
-			return nil, false
+			return GlobalOrigin{}, false
 		}
 	}
+}
+
+// isPlain reports whether a value of type t is a copy that leads to no memory: a number, a string, a bool.
+func isPlain(t types.Type) bool {
+	b, ok := t.Underlying().(*types.Basic)
+	return ok && b.Kind() != types.UnsafePointer
+}
+
+func (w *globalWalk) callResult(call *ssa.Call, idx int) (GlobalOrigin, bool) {
+	callee := call.Call.StaticCallee()
+	if callee == nil {
+		return GlobalOrigin{}, false
+	}
+	if len(callee.Blocks) == 0 {
+		if w.returnsGlobal != nil && w.returnsGlobal(callee, idx) {
+			return GlobalOrigin{Getter: callee}, true
+		}
+		return GlobalOrigin{}, false
+	}
+	for _, b := range callee.Blocks {
+		for _, ins := range b.Instrs {
+			ret, ok := ins.(*ssa.Return)
+			if !ok || idx < 0 || idx >= len(ret.Results) {
+				continue
+			}
+			if g, ok := w.root(ret.Results[idx]); ok {
+				return g, true
+			}
+			index := elemParamRootIndex
+			if w.noElems {
+				index = ParamRootIndex
+			}
+			if pi := index(ret.Results[idx], callee); pi >= 0 && pi < len(call.Call.Args) {
+				if g, ok := w.root(call.Call.Args[pi]); ok {
+					return g, true
+				}
+			}
+		}
+	}
+	return GlobalOrigin{}, false
 }
 
 // ParamRootIndex returns the index of the parameter of callee that v is, or is
@@ -299,4 +390,21 @@ func ParamRootIndex(v ssa.Value, callee *ssa.Function) int {
 			return -1
 		}
 	}
+}
+
+// elemParamRootIndex is ParamRootIndex, and also goes from an element a map lookup returns, with or without
+// its ok, to the map: func(m map[K]*V, k K) (*V, bool) { v, ok := m[k]; return v, ok }. The walk back to a
+// package variable asks it. ParamRootIndex must not do so, nor follow loads: those who ask it about borrows
+// mean the parameter itself, and a copy of an element or of a field is not the borrowed memory.
+func elemParamRootIndex(v ssa.Value, callee *ssa.Function) int {
+	if isPlain(v.Type()) {
+		return -1
+	}
+	if x, ok := v.(*ssa.Extract); ok && x.Index == 0 {
+		v = x.Tuple
+	}
+	if x, ok := v.(*ssa.Lookup); ok {
+		v = x.X
+	}
+	return ParamRootIndex(v, callee)
 }

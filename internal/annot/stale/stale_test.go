@@ -93,3 +93,31 @@ func TestStale(t *testing.T) {
 		t.Errorf("second stale hatch Rule = %q, want SAFE003 (partialStale)", got[1].Rule)
 	}
 }
+
+// TestStaleHatchOnAnExportedVariable: a //gosree:unsafe(SAFE006) at a variable that other packages can
+// write accepts their writes, which its own package does not see. It is stale only where none of them
+// can.
+func TestStaleHatchOnAnExportedVariable(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{"seam/seam.go": `package seam
+
+//gosree:unsafe(SAFE006) a seam for tests
+var Exported = 1
+
+type T struct{ N int }
+
+//gosree:unsafe(SAFE006) a seam for tests
+var returned = &T{}
+
+func Returned() *T { return returned }
+
+//gosree:unsafe(SAFE006) out of reach // want "SAFE007: stale escape hatch"
+var hidden = 1
+
+func Read() int { return hidden }
+`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, stale.Analyzer, "seam")
+}

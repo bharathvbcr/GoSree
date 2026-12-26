@@ -21,6 +21,9 @@ import (
 // here. The writes are attached as related positions, so a reader (or the race-corpus scorer) can
 // see which code makes the variable mutable. A //gosree:unsafe on the declaration accepts it.
 //
+// A write to a variable of another package is reported where it is written, unless it runs before
+// anything else can (globals_foreign.go): the package that declares it sees no write.
+//
 // Initialisation is init, package variable initialisers, and init-only helpers: functions every
 // caller of which is initialisation and whose value is never taken.
 func (st *state) collectGlobalMutations(fns []*ssa.Function) {
@@ -31,6 +34,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 	onceWriters := map[*ssa.Global]map[*ssa.Function]bool{}
 	nonOnceWrite := map[*ssa.Global]bool{}
 	mutated := map[*ssa.Global]bool{}
+	var foreign []foreignWrite
 	recordWrite := func(g *ssa.Global, pos token.Pos, fn *ssa.Function) {
 		if root := onceOwner[fn]; root != nil {
 			if onceWriters[g] == nil {
@@ -50,18 +54,25 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			if w, ok := writeOf(ins); ok {
 				addr := w.addr
-				g, ok := st.globalRoot(addr)
-				if !ok || g.Pkg != st.ssa.Pkg {
+				origin, ok := st.globalOrigin(addr)
+				if !ok {
 					return
 				}
-				mutated[g] = true
-				if w.grows {
+				own := origin.Global != nil && origin.Global.Pkg == st.ssa.Pkg
+				if own {
+					mutated[origin.Global] = true
+				}
+				if w.grows && !growsInPlace(addr) {
 					return // append changes a package variable only through the store of its result
 				}
 				if _, guarded := st.slotOf(addr); guarded {
 					return // SAFE009 checks guarded variables and fields at every access
 				}
-				recordWrite(g, posOf(ins, ins), fn)
+				if !own {
+					foreign = append(foreign, foreignWrite{origin: origin, ins: ins, fn: fn})
+					return
+				}
+				recordWrite(origin.Global, posOf(ins, ins), fn)
 				return
 			}
 			c, ok := ins.(ssa.CallInstruction)
@@ -115,6 +126,13 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 				if g, ok := st.globalMutArg(a); ok {
 					mutated[g] = true
 					recordWrite(g, posOf(ins, ins), fn)
+				} else if origin, ok := st.storedArg(a, callee, i); !ok {
+					continue
+				} else if g := origin.Global; g != nil && g.Pkg == st.ssa.Pkg {
+					mutated[g] = true
+					recordWrite(g, posOf(ins, ins), fn)
+				} else {
+					foreign = append(foreign, foreignWrite{origin: origin, ins: ins, fn: fn})
 				}
 			}
 		})
@@ -187,6 +205,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		}
 	}
 	st.globalWrites = writes
+	st.foreignWrites = foreign
 	st.mutatedGlobals = mutated
 	st.globalFns = fns
 }
@@ -441,6 +460,7 @@ func (st *state) checkGlobals() {
 			"package variable %s is written outside init%s; guard it with //gosree:guarded_by or write it only during initialisation",
 			g.Name(), st.at(ws[0])), related)
 	}
+	st.checkForeignWrites()
 }
 
 // checkInitClosures inspects initOnly functions (including init and package initialisers) for
@@ -1056,7 +1076,10 @@ func (st *state) globalMutArg(v ssa.Value) (*ssa.Global, bool) {
 	if _, guarded := st.slotOf(v); guarded {
 		return nil, false
 	}
-	g, ok := st.globalRoot(v)
+	g, ok, cut := ssautil.GlobalRootNoElems(v, globalWalkBudget)
+	if !ok && cut {
+		st.reportGlobalCut(v)
+	}
 	if !ok || g.Pkg != st.ssa.Pkg || st.cls.Shareable(g.Type()) {
 		return nil, false
 	}
@@ -1069,17 +1092,28 @@ func (st *state) globalMutArg(v ssa.Value) (*ssa.Global, bool) {
 // is reported (GlobalCut) where v is computed: with the budget of 64 values this had, it stopped
 // thousands of times on one service and each time read as "not a package variable".
 func (st *state) globalRoot(v ssa.Value) (*ssa.Global, bool) {
-	g, ok, cut := ssautil.GlobalRoot(v, globalWalkBudget)
+	o, ok := st.globalOrigin(v)
+	return o.Global, ok && o.Global != nil
+}
+
+// globalOrigin is globalRoot, and also ends at a function of another package that returns memory of
+// a package variable there (FuncFact.GlobalResult).
+func (st *state) globalOrigin(v ssa.Value) (ssautil.GlobalOrigin, bool) {
+	g, ok, cut := ssautil.GlobalOriginOf(v, globalWalkBudget, st.returnsGlobal)
 	if !ok && cut {
-		pos := v.Pos()
-		if ins, isIns := v.(ssa.Instruction); isIns {
-			pos = posOf(ins, ins)
-		}
-		st.report(pos, GlobalCut, fmt.Sprintf(
-			"whether the value used here comes from a package variable could not be followed to the end (more than %d values lead to it), so writes and hand-overs of a package variable through it are not checked",
-			globalWalkBudget))
+		st.reportGlobalCut(v)
 	}
 	return g, ok
+}
+
+func (st *state) reportGlobalCut(v ssa.Value) {
+	pos := v.Pos()
+	if ins, isIns := v.(ssa.Instruction); isIns {
+		pos = posOf(ins, ins)
+	}
+	st.report(pos, GlobalCut, fmt.Sprintf(
+		"whether the value used here comes from a package variable could not be followed to the end (more than %d values lead to it), so writes and hand-overs of a package variable through it are not checked",
+		globalWalkBudget))
 }
 
 // globalWalkBudget is the number of values one walk back to a package variable may visit. It is a

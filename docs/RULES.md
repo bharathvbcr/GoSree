@@ -264,6 +264,12 @@ type ServerConfig struct {
 ### Semantics
 Package-level global variables must not be mutated outside package `init()` functions unless protected by a declared mutex guard (`//gosree:guarded_by <mu>`). The diagnostic is reported once at the global variable's declaration, with all mutation sites listed as related positions.
 
+A write to a variable of **another package** (`http.DefaultClient.Timeout = d`, `lib.Table[k] = v`, `lib.Shared().Name = s` where `Shared` returns a package variable) is reported where it is written, because the package that declares the variable is analysed without the ones that import it:
+
+- `//gosree:guarded_by` on an exported variable is checked in importers by `SAFE009`, and `//gosree:unsafe(SAFE006)` at the declaration accepts their writes.
+- A call that is handed the variable counts as a write only if the callee is known and was seen to write it. Interface methods, unknown functions, variables of the standard library, and types that hold a `sync` or `sync/atomic` value are left out.
+- A write that runs before the package has started a goroutine is not reported: `flag.Usage = usage` or `http.DefaultClient.Timeout = t` at the start of `main` or in a function only called from there. In a test file this goes for all code that is not started on another goroutine, up to the first `go` statement or `t.Parallel()`, and a write in a `defer` or `t.Cleanup` counts as made where that is registered. A goroutine that a function of another package starts for itself is not seen, so a write after such a call is not reported either.
+
 A package variable written only during initialisation can be published in a composite literal through a concurrent container (`liveCfg.Store(&Config{Table: routes})`) without `SAFE002`/`SAFE004`. This holds only while the variable stays init-only: if its memory escapes anywhere outside `init` (returned, stored in another package variable, or passed to a callee that may keep it), it is treated as mutable and the publish is reported (`markEscapedGlobals` in `passes/ownership/globals.go`). Passing it to a `fmt` or `log` printing call does not count as an escape, unless a type the call would reach has a `String`, `Error`, `Format`, `GoString` or `Write` method, or is an interface. Fmt could run such a method, and the method could keep the value.
 
 > [!NOTE]
@@ -310,7 +316,7 @@ Emitted when a `//gosree:` directive (see [DIRECTIVES.md](DIRECTIVES.md)) is syn
 - `iso`/`mub`/`rob` naming a name that is not a parameter, or two conflicting capabilities on one variable.
 - A borrow directive attached to something other than a function or assignment (for example a struct field).
 - Stale `//gosree:unsafe` (it mutes no finding): produced by the `safestale` analyzer (`internal/annot/stale`), which requires the six preceding analyzers and is registered and run by default by `cmd/gosree` and `cmd/gosree-gate`.
-- Guarded-by referencing a nonexistent mutex, a non-mutex, or guarding an exported field or variable.
+- Guarded-by referencing a nonexistent mutex, a non-mutex, or guarding an exported field.
 - Guarded-by target variable is not in scope.
 - Directive attached to a node it does not support (`//gosree:iso` above a `var`: `must be in a function's doc comment`; `//gosree:imm` outside a type declaration; `//gosree:unsafe` with nothing to attach to: `is not attached to a statement or declaration`).
 - `//gosree:holds` naming a selector path (`in.mu`): `//gosree:holds needs one mutex name`.

@@ -153,15 +153,25 @@ type FuncFact struct {
 	Waits  []waitEffect
 	// Strict says, for each argument, where strictSummary differs from what is above (strictSame and so on).
 	Strict []byte
+	// GlobalResult[k]: result k may be memory of a package variable that nothing guards and no
+	// //gosree:unsafe accepts, so a write through it in another package is a write to that variable
+	// (globals.go).
+	GlobalResult []bool
+	// Stores[i]: a store in the function, or in one it calls, goes to argument i or to memory reached
+	// from it step by step (storesTo). Where Writes says the function may write what argument i leads to,
+	// this says that it was seen to.
+	Stores []bool
 }
 
 // The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
-// follows in this order. 1 << 3 is kept for GlobalResult, which is not merged yet.
+// follows in this order. 1 << 3 is unused.
 const (
-	factForwards = 1 << 0
-	factStarts   = 1 << 1
-	factWaits    = 1 << 2
-	factStrict   = 1 << 4
+	factForwards     = 1 << 0
+	factStarts       = 1 << 1
+	factWaits        = 1 << 2
+	factStrict       = 1 << 4
+	factGlobalResult = 1 << 5
+	factStores       = 1 << 6
 )
 
 // AFact marks FuncFact as an analysis fact.
@@ -289,6 +299,12 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if len(f.Strict) > 0 {
 		more |= factStrict
 	}
+	if len(f.GlobalResult) > 0 {
+		more |= factGlobalResult
+	}
+	if len(f.Stores) > 0 {
+		more |= factStores
+	}
 	if more != 0 {
 		buf = append(buf, more)
 	}
@@ -303,6 +319,12 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	}
 	if len(f.Strict) > 0 {
 		buf = append(binary.AppendUvarint(buf, uint64(len(f.Strict))), f.Strict...)
+	}
+	if len(f.GlobalResult) > 0 {
+		buf = appendBoolBits(buf, f.GlobalResult)
+	}
+	if len(f.Stores) > 0 {
+		buf = appendBoolBits(buf, f.Stores)
 	}
 	return buf, nil
 }
@@ -451,12 +473,13 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		f.Moves = nil
 	}
 	f.CallForwards, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil
+	f.GlobalResult, f.Stores = nil, nil
 	if len(rest) == 0 {
 		return nil
 	}
 	more := rest[0]
 	rest = rest[1:]
-	if more == 0 || more&^(factForwards|factStarts|factWaits|factStrict) != 0 {
+	if more == 0 || more&^(factForwards|factStarts|factWaits|factStrict|factGlobalResult|factStores) != 0 {
 		return errors.New("unknown FuncFact fields")
 	}
 	if more&factForwards != 0 {
@@ -485,6 +508,22 @@ func (f *FuncFact) GobDecode(data []byte) error {
 			return errors.New("corrupt FuncFact Strict")
 		}
 	}
+	if more&factGlobalResult != 0 {
+		if f.GlobalResult, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if len(f.GlobalResult) == 0 {
+			return errors.New("corrupt FuncFact GlobalResult length")
+		}
+	}
+	if more&factStores != 0 {
+		if f.Stores, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if len(f.Stores) == 0 {
+			return errors.New("corrupt FuncFact Stores length")
+		}
+	}
 	if len(rest) != 0 {
 		return errors.New("bytes left over in FuncFact payload")
 	}
@@ -511,6 +550,49 @@ func (f *ImmFact) GobDecode(data []byte) error {
 		return errors.New("invalid ImmFact payload")
 	}
 	f.Imm = data[0] != 0
+	return nil
+}
+
+// GlobalVarFact carries the directives on an exported package variable to the packages that import
+// it: //gosree:guarded_by, so that SAFE009 checks their accesses, and //gosree:unsafe(SAFE006), so
+// that their writes are accepted as the owner's are.
+type GlobalVarFact struct {
+	Guarded bool
+	Unsafe  bool
+	// GuardName is the package variable of the same package that guards it, or "".
+	GuardName string
+}
+
+// AFact marks GlobalVarFact as an analysis fact.
+func (*GlobalVarFact) AFact() {}
+
+func (f *GlobalVarFact) String() string { return "global var" }
+
+func (f *GlobalVarFact) GobEncode() ([]byte, error) {
+	var flags byte
+	if f.Guarded {
+		flags |= 1 << 0
+	}
+	if f.Unsafe {
+		flags |= 1 << 1
+	}
+	return appendStringBytes([]byte{flags}, f.GuardName), nil
+}
+
+func (f *GlobalVarFact) GobDecode(data []byte) error {
+	if len(data) < 2 {
+		return errors.New("empty GlobalVarFact payload")
+	}
+	flags := data[0]
+	if flags&^3 != 0 {
+		return errors.New("unknown GlobalVarFact flags")
+	}
+	n, r := binary.Uvarint(data[1:])
+	if r <= 0 || n != uint64(len(data)-1-r) {
+		return errors.New("corrupt GlobalVarFact guard name length")
+	}
+	f.Guarded, f.Unsafe = flags&1 != 0, flags&2 != 0
+	f.GuardName = string(data[1+r:])
 	return nil
 }
 

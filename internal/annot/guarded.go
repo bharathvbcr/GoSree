@@ -13,8 +13,9 @@ import (
 // struct (an embedded sync.Mutex is "Mutex"); for a package variable, another package variable; for a
 // local, a variable in scope at its declaration (a local of this or an enclosing function, or a
 // package variable). It must be a sync.Mutex or sync.RWMutex held by value, so "the same mutex" is a
-// question about paths, not about pointers. A guarded field or package variable must be unexported:
-// its accesses are checked in this package only.
+// question about paths, not about pointers. A guarded field must be unexported: its accesses
+// are checked in this package only. Those of an exported package variable are checked in the packages
+// that import this one too (GlobalVarFact in passes/ownership).
 func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string, structOf map[*ast.Field]*ast.StructType, malformed func(string, ...any)) {
 	parts := splitNames(args)
 	if len(parts) == 0 || !isIdent(parts[0]) {
@@ -143,8 +144,8 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 		case v == mu:
 			malformed("//gosree:guarded_by: %s cannot guard itself", v.Name())
 			return
-		case v.Exported() && (v.IsField() || v.Parent() == pass.Pkg.Scope()):
-			malformed("//gosree:guarded_by on exported %s: accesses are checked in this package only, so guard an unexported field or variable", v.Name())
+		case v.Exported() && v.IsField():
+			malformed("//gosree:guarded_by on exported %s: accesses are checked in this package only, so guard an unexported field", v.Name())
 			return
 		case ix.Guarded[v] != nil:
 			malformed("//gosree:guarded_by on %s repeats an earlier guard (by %s): one guard per variable", v.Name(), ix.Guarded[v].Name())
