@@ -126,13 +126,14 @@ func TestLateUseAcrossBuiltin(t *testing.T) {
 }
 
 // TestLateUseWithoutBuiltin: with no builtin before it, a late use is not seen, as before, nor is a read
-// after the Unlock through another variable. These are limits, not wanted answers.
+// after the Unlock through another variable. These are limits, not wanted answers (snapshot is now caught
+// via dereference-depth tracking through MakeMap).
 func TestLateUseWithoutBuiltin(t *testing.T) {
 	runGuardCases(t, withHead(lateHead, map[string]string{
 		"delete":   "func f(k string) { mu.Lock(); defer delete(m, k); mu.Unlock() }",
 		"function": "func f() { mu.Lock(); defer write(nums); mu.Unlock() }",
 		"read":     "func f() { mu.Lock(); println(); x := nums; mu.Unlock(); for range x { } }",
-		"snapshot": "func f() { mu.Lock(); snap := make(map[string][]int, len(lists)); for k, v := range lists { snap[k] = v }; mu.Unlock(); for _, v := range snap { v[0]++ } }",
+		"snapshot": "func f() { mu.Lock(); snap := make(map[string][]int, len(lists)); for k, v := range lists { snap[k] = v }; mu.Unlock(); for _, v := range snap { v[0]++ } } // REPORT",
 		"field":    "type S struct {\n\tmu sync.Mutex\n\t//gosree:guarded_by mu\n\tl []int\n}\nfunc f(s *S) { s.mu.Lock(); println(); defer write(s.l); s.mu.Unlock() }",
 	}), nil)
 }
