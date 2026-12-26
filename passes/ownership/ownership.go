@@ -248,6 +248,9 @@ type state struct {
 	// wrappers and wgFields cache wrapperOf and wgFieldOK.
 	wrappers map[*ssa.Function]*wrapperEffects
 	wgFields map[*types.Var]bool
+	// forwardsAbroad and waiting cache abroadForwards and bodyMayWait.
+	forwardsAbroad map[*ssa.Function][]callForwardRule
+	waiting        map[*ssa.Function]bool
 	// globalFacts caches imported GlobalFact for package-level function variables.
 	globalFacts map[*types.Var]*GlobalFact
 	// ifaceCallCache memoizes interfaceCallTargets per CallCommon.

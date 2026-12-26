@@ -483,7 +483,7 @@ func (st *state) computeWrapper(fn *ssa.Function) *wrapperEffects {
 			continue
 		}
 		e := startEffect{callback: i, sync: -1}
-		e.repeated = sig.Params().Len() == 0 && runsWithItself(fn, sites)
+		e.repeated = sig.Params().Len() == 0 && st.runsWithItself(fn, sites)
 		if all && !e.repeated {
 			for k, s := range sites {
 				j, field, ok := -1, "", false
@@ -718,9 +718,9 @@ func (st *state) doneAfter(s startSite, group func(place) (int, string, bool)) (
 
 // runsWithItself reports whether two goroutines that fn starts at sites may run the callback at the same time.
 // Not where something in between may wait for the first, or where the goroutine itself waits for its turn.
-func runsWithItself(fn *ssa.Function, sites []startSite) bool {
+func (st *state) runsWithItself(fn *ssa.Function, sites []startSite) bool {
 	waits := func(ins ssa.Instruction) bool {
-		return mayWait(ins, ins.Parent(), -1, map[*ssa.Function]bool{ins.Parent(): true}) || isLock(ins)
+		return st.mayWait(ins, ins.Parent(), -1) || isLock(ins)
 	}
 	free := sites[:0:0]
 	for _, s := range sites {

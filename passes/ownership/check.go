@@ -44,6 +44,23 @@ func (st *state) checkTransfers(g *graph) {
 		st.transferMuted, st.transferAt = false, token.NoPos
 	}
 	st.checkBorrowCalls(g, reportedBorrows)
+	for _, t := range st.abroadMoves(g) {
+		n := g.val(t.v)
+		if n == nil {
+			continue
+		}
+		raised := st.findings
+		st.transferMuted, st.transferAt = false, t.pos
+		st.checkUseAfter(g, t, n, g.region(n), reachForTransfer(g, t))
+		if st.findings > raised {
+			st.stats.Transfers++
+			st.stats.FlaggedTransfers++
+		}
+		if st.transferMuted {
+			st.stats.SuppressedTransfers++
+		}
+		st.transferMuted, st.transferAt = false, token.NoPos
+	}
 	// A handler registered by a struct-field store (#104) is checked like one started by a call: its
 	// findings point back at the store, and only a hatch at a finding's own position mutes it (#109).
 	for _, sp := range g.fieldSpawns {
@@ -110,9 +127,6 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 				// An escape after the move is itself a use after the move; SAFE003 reports it.
 				if e.instr != nil && reach.after(e.instr) {
 					continue
-				}
-				if t.abroad && e.instr == t.instr {
-					continue // it is there for later moves
 				}
 				escape = append(escape, e)
 			}
@@ -197,6 +211,9 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			joins = st.joins(g, t)
 			if t.abroad {
 				joins = st.abroadJoins(joins, t)
+				if joins.onlyUse != nil {
+					skipUse = func(ins ssa.Instruction, _ ssa.Value) bool { return !joins.onlyUse(ins) }
+				}
 			}
 			if mc, ok := t.v.(*ssa.MakeClosure); ok && g.closureProj != nil && len(g.closureProj[mc]) > 0 {
 				if disjoint := g.disjointProjectedInstrs(mc); len(disjoint) > 0 {
@@ -264,10 +281,13 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			}
 			continue
 		}
+		if t.abroad && joins.onlyUse != nil && !joins.onlyUse(u.at) {
+			continue
+		}
 		if t.abroad && slices.ContainsFunc(g.transfers, func(o transfer) bool {
 			return o.instr == u.at && o.instr != t.instr && g.val(o.v) != nil && reg[g.val(o.v).Find()]
 		}) {
-			break // the escape at t is reported there (SAFE004)
+			break // the call at t counts as one that keeps v, which is reported there (SAFE004)
 		}
 		cat := UseAfter
 		note := ""
