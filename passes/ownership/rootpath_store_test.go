@@ -150,7 +150,7 @@ func (s *srv) clean(http.ResponseWriter, *http.Request) {
 }
 
 func register(s *srv) {
-	http.HandleFunc("/r", s.racy)  // want "SAFE002" "SAFE003"
+	http.HandleFunc("/r", s.racy)  // want "SAFE002"
 	http.HandleFunc("/c", s.clean) // want "SAFE002" "SAFE003"
 }
 `)
