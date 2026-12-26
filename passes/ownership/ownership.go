@@ -245,16 +245,16 @@ type state struct {
 	// immSeen is a reusable scratch map for checkImmWrite/checkImmStore.
 	immSeen map[ssa.Value]bool
 
-	// frozenFuncs / frozenFuncObjs hold verified //gosree:frozen constructors of this package.
-	frozenFuncs    map[*ssa.Function]bool
+	// frozenFuncObjs holds verified //gosree:frozen constructors of this package.
 	frozenFuncObjs map[*types.Func]bool
 	// frozenGlobals holds verified //gosree:frozen package variables of this package.
 	frozenGlobals map[*ssa.Global]bool
 	// frozenLocalRegions maps each function to the Steensgaard region roots verified frozen at a
 	// local //gosree:frozen freeze point, along with the freeze instruction and its after-mask.
 	frozenLocalRegions map[*ssa.Function]map[*node]*frozenRegion
-	// frozenLocalVals maps each function to local SSA values verified frozen.
-	frozenLocalVals map[*ssa.Function]map[ssa.Value]*frozenRegion
+	// frozenShared holds the regions that goroutines and the function that froze them may read at
+	// the same time (sharedFrozen).
+	frozenShared map[*node]bool
 	// hasImportedFrozen is true when any imported package exported a FrozenFact.
 	hasImportedFrozen bool
 
@@ -392,9 +392,6 @@ func run(pass *analysis.Pass) (any, error) {
 	st.validateFrozenGlobals()
 	st.validateFrozenFuncs(fns)
 	st.exportFacts(fns)
-	if len(st.frozenGlobals) > 0 || len(st.frozenFuncs) > 0 {
-		clear(st.graphs)
-	}
 
 	for _, fn := range fns {
 		if len(fn.Blocks) == 0 {
@@ -402,6 +399,7 @@ func run(pass *analysis.Pass) (any, error) {
 		}
 		g := st.graphOf(fn)
 		st.validateFrozenLocals(g)
+		st.shareFrozenResults(g)
 		st.checkTransfers(g)
 		st.checkImmStores(fn)
 		st.checkInterfaceConformance(fn)
@@ -420,15 +418,13 @@ func run(pass *analysis.Pass) (any, error) {
 }
 
 func (st *state) newClassifier() *kinds.Classifier {
-	cls := kinds.NewClassifier(func(tn *types.TypeName) bool {
+	return kinds.NewClassifier(func(tn *types.TypeName) bool {
 		if tn.Pkg() == st.pass.Pkg {
 			return st.imm[tn]
 		}
 		var f ImmFact
 		return st.pass.ImportObjectFact(tn, &f) && f.Imm
 	})
-	cls.IsFrozenFunc = st.isFrozenFuncObj
-	return cls
 }
 
 func (st *state) isFrozenFuncObj(fn *types.Func) bool {
@@ -569,6 +565,11 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		}
 		if obj, ok := g.Object().(*types.Var); ok && obj.Exported() {
 			st.pass.ExportObjectFact(obj, &FrozenFact{Frozen: true})
+		}
+	}
+	for f := range st.ix.ReadOnlyFields {
+		if f.Exported() {
+			st.pass.ExportObjectFact(f, &FrozenFact{Frozen: true})
 		}
 	}
 	st.exportInterfaceFacts()

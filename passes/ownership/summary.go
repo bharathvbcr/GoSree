@@ -431,7 +431,8 @@ func (f *ImmFact) GobDecode(data []byte) error {
 }
 
 // FrozenFact marks a function (constructor) or package variable whose //gosree:frozen
-// annotation passed verification.
+// annotation passed verification, or an exported //gosree:ro field. Importing packages use it to
+// report writes; it never makes a value shareable.
 type FrozenFact struct{ Frozen bool }
 
 // AFact marks FrozenFact as an analysis fact.

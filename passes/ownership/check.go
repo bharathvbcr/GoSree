@@ -84,7 +84,7 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 	if n == nil {
 		return borrowEscaped
 	}
-	if st.isFrozenLocalTransfer(g, t, n) {
+	if st.frozenShared[n.Find()] {
 		return borrowEscaped
 	}
 	reg := g.region(n)

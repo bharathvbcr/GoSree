@@ -225,6 +225,7 @@ Types declared `//gosree:imm` must be deeply immutable:
 - Field types must be pointer-free primitives, strings, channels of shareable types, or pointers to other verified `//gosree:imm` types.
 - Slices, maps, and interface fields are disallowed unless guarded by `//gosree:guarded_by`.
 - Values of an `imm` type are only written by their composite literal; any other field write is reported as `SAFE005`.
+- A value frozen by [`//gosree:frozen`](DIRECTIVES.md#29-gosreefrozen-frozen-value), or a field marked [`//gosree:ro`](DIRECTIVES.md#210-gosreero-read-only-field), is not written afterwards. Neither makes a type or a value shareable.
 - Memory loaded from concurrent containers (`(*sync/atomic.Pointer[T]).Load`, `(*sync/atomic.Value).Load`, `(*sync.Map).Load`) carries an `\imm` read-only capability: attempting to modify loaded fields, slice elements, or map entries without synchronization is reported as `SAFE005`.
 
 > [!NOTE]
@@ -304,7 +305,7 @@ func Increment() {
 
 ### Semantics
 Emitted when a `//gosree:` directive (see [DIRECTIVES.md](DIRECTIVES.md)) is syntactically invalid, misplaced, or refers to nonexistent symbols. A malformed directive has no effect at all:
-- Unknown verb (`unknown directive //gosree:isoo (known: unsafe, iso, imm, guarded_by, holds, mub, rob, mut, ref, noescape)`).
+- Unknown verb (`unknown directive //gosree:isoo (known: unsafe, iso, imm, guarded_by, holds, mub, rob, mut, ref, noescape, frozen, ro)`).
 - Near-miss spelling: a comment whose text after the marker starts with `gosree:` in any letter case but is not a valid directive (`// gosree:iso p`, `//Gosree:holds mu`, `/* gosree:mut */`). The message is `"// gosree:iso p" is not a gosree directive, so it has no effect: write it as //gosree:iso p (no space after the slashes, lower case)`. Prose such as `// gosree: this lock is held` is left alone (`internal/annot/nearmiss.go`).
 - `unsafe` without a reason, or with a reason that has no letter or digit.
 - `iso`/`mub`/`rob` naming a name that is not a parameter, or two conflicting capabilities on one variable.

@@ -16,8 +16,8 @@
 //	//gosree:noescape p, q     on a method of a declared interface type: no method behind it keeps p or q;
 //	                           with no names, it is about the receiver and every parameter
 //	//gosree:frozen            on a constructor func, local binding/assignment, or package var: value is
-//	                           frozen after the directive point (no post-freeze writes or mutable aliases)
-//	//gosree:ro                on a struct field: field is read-only after construction/freeze
+//	                           not written after the directive point
+//	//gosree:ro                on a struct field: it is written only while the struct is constructed
 //
 // The inline block form (/*gosree:mut*/, /*gosree:rob*/) is read the same way.
 // A directive attaches to the declaration whose doc comment it is in, to the statement, spec or

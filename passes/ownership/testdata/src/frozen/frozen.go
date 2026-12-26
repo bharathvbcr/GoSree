@@ -5,14 +5,12 @@ import (
 	"sync"
 )
 
-// 1. //gosree:imm struct with //gosree:ro exported fields and map/slice fields.
-//
-//gosree:imm
-type ServiceConfig struct { // want ServiceConfig:"imm"
-	Host   string            //gosree:ro
-	Port   int               //gosree:ro
-	Routes map[string]string //gosree:ro
-	Tags   []string          //gosree:ro
+// 1. //gosree:ro exported fields and map/slice fields.
+type ServiceConfig struct {
+	Host   string            /*gosree:ro*/ // want Host:"frozen"
+	Port   int               /*gosree:ro*/ // want Port:"frozen"
+	Routes map[string]string /*gosree:ro*/ // want Routes:"frozen"
+	Tags   []string          /*gosree:ro*/ // want Tags:"frozen"
 }
 
 //gosree:frozen
@@ -127,7 +125,7 @@ func loopSpawnAliasingC1() {
 // C2 guard: channel handoff of local //gosree:frozen value does NOT exempt channel sends from SAFE003.
 func channelHandoffC2(ch chan *LocalCfg) {
 	c := &LocalCfg{Name: "init"}
-	//gosree:frozen
+	//gosree:frozen // want `SAFE005: //gosree:frozen variable frozen cannot be checked`
 	frozen := c
 	ch <- frozen
 	_ = frozen.Name // want `SAFE003:`

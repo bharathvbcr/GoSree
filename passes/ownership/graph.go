@@ -168,7 +168,7 @@ func (st *state) buildGraphOf(fn *ssa.Function, strict bool) *graph {
 			case *ssa.Const, *ssa.Function, *ssa.Builtin:
 				return false
 			case *ssa.Global:
-				return !g.st.isFrozenGlobal(v)
+				return true
 			case *ssa.Alloc:
 				return !g.st.cls.Shareable(v.Type())
 			case *ssa.UnOp:

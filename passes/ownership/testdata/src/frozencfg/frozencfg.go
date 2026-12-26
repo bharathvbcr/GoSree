@@ -1,13 +1,11 @@
 package frozencfg
 
-// ExportedConfig is a //gosree:imm struct with exported //gosree:ro fields and a //gosree:ro map/slice.
-//
-//gosree:imm
-type ExportedConfig struct { // want ExportedConfig:"imm"
-	Host   string            //gosree:ro
-	Port   int               //gosree:ro
-	Routes map[string]string //gosree:ro
-	Tags   []string          //gosree:ro
+// ExportedConfig has exported //gosree:ro fields: importing packages may read them, not write them.
+type ExportedConfig struct {
+	Host   string            /*gosree:ro*/ // want Host:"frozen"
+	Port   int               /*gosree:ro*/ // want Port:"frozen"
+	Routes map[string]string /*gosree:ro*/ // want Routes:"frozen"
+	Tags   []string          /*gosree:ro*/ // want Tags:"frozen"
 }
 
 // PlainConfig is NOT //gosree:imm, but returned from a //gosree:frozen constructor.

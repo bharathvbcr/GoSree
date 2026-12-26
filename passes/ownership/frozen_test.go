@@ -44,6 +44,16 @@ func TestFrozenAndReadOnly(t *testing.T) {
 	}
 }
 
+// TestFrozenHidesNoRace checks that a //gosree:frozen or //gosree:ro claim the verifier passes, or does
+// not see broken, leaves the reports the code has without it.
+func TestFrozenHidesNoRace(t *testing.T) {
+	analysistest.Run(t, analysistest.TestData(), ownership.Analyzer, "frozenattack")
+}
+
+func TestFrozenSharedReads(t *testing.T) {
+	analysistest.Run(t, analysistest.TestData(), ownership.Analyzer, "frozenclean")
+}
+
 func TestFrozenFactGobRoundTrip(t *testing.T) {
 	for _, want := range []bool{false, true} {
 		in := &ownership.FrozenFact{Frozen: want}
