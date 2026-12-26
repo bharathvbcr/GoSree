@@ -32,13 +32,12 @@ import (
 //
 // All of this is read off the bodies, not from the summaries, so it can be asked while those are solved.
 
-// startEffect says how a function starts its parameter callback on a goroutine.
+// startEffect says how a function starts its parameter callback on a goroutine. There is none for a function
+// that may run the callback at the same time as itself.
 type startEffect struct {
 	callback int
-	// repeated: the callback, which takes no arguments, may run at the same time as itself.
-	repeated bool
-	// sync is the parameter with the group whose Wait returns only after the callback has, or -1, and
-	// field the field of it that is the group, or "" for the parameter itself.
+	// sync is the parameter with the group whose Wait returns only after the callback has, and field the
+	// field of it that is the group, or "" for the parameter itself.
 	sync  int
 	field string
 }
@@ -361,12 +360,15 @@ func (st *state) wgFieldOK(field *types.Var) bool {
 		st.wgFields = map[*types.Var]bool{}
 	}
 	st.wgFields[field] = false // while it is computed
+	if field.Exported() {      // any package may use it
+		return false
+	}
 	if field.Pkg() != st.pass.Pkg {
 		// The package that declares it found the count right. This one can only set the whole struct.
 		st.wgFields[field] = !slices.ContainsFunc(sourceFuncs(st.ssa), func(fn *ssa.Function) bool { return setsWhole(fn, field) })
 		return st.wgFields[field]
 	}
-	if field.Exported() || field.Origin() != field || !isWaitGroupPtr(types.NewPointer(field.Type())) {
+	if field.Origin() != field || !isWaitGroupPtr(types.NewPointer(field.Type())) {
 		return false
 	}
 	for _, fn := range sourceFuncs(st.ssa) {
@@ -483,8 +485,8 @@ func (st *state) computeWrapper(fn *ssa.Function) *wrapperEffects {
 			continue
 		}
 		e := startEffect{callback: i, sync: -1}
-		e.repeated = sig.Params().Len() == 0 && st.runsWithItself(fn, sites)
-		if all && !e.repeated {
+		// A callback that takes an argument usually works on a part of its own.
+		if all && (sig.Params().Len() > 0 || !st.runsWithItself(fn, sites)) {
 			for k, s := range sites {
 				j, field, ok := -1, "", false
 				if s.group.root != nil {
@@ -499,7 +501,7 @@ func (st *state) computeWrapper(fn *ssa.Function) *wrapperEffects {
 				e.sync, e.field = j, field
 			}
 		}
-		if e.repeated || e.sync >= 0 {
+		if e.sync >= 0 {
 			w.starts = append(w.starts, e)
 		}
 	}
@@ -674,10 +676,7 @@ func (st *state) startAt(ins ssa.Instruction, f ssa.Value) (startSite, bool) {
 	if !ok {
 		return s, false
 	}
-	s.repeated = e.repeated
-	if e.sync >= 0 {
-		s.group, _ = groupArg(&c.Call, callee, e.sync, e.field)
-	}
+	s.group, _ = groupArg(&c.Call, callee, e.sync, e.field)
 	return s, true
 }
 
@@ -783,54 +782,6 @@ func isLock(ins ssa.Instruction) bool {
 	return callee != nil && callee.Name() == "Lock"
 }
 
-// takesTurns reports whether f, a callback, or a function it calls may take a lock, use a channel or a
-// sync.Once. Two runs of f at the same time may then take turns, which the check of handlers does not see.
-func (st *state) takesTurns(f ssa.Value) bool {
-	seen := map[*ssa.Function]bool{}
-	var in func(fn *ssa.Function) bool
-	in = func(fn *ssa.Function) bool {
-		fn = canonicalBodyFn(fn)
-		if seen[fn] {
-			return false
-		}
-		seen[fn] = true
-		if len(fn.Blocks) == 0 {
-			return !isStdlibFunc(fn)
-		}
-		for _, b := range fn.Blocks {
-			for _, ins := range b.Instrs {
-				if isLock(ins) {
-					return true
-				}
-				switch x := ins.(type) {
-				case *ssa.Send, *ssa.Select:
-					return true
-				case *ssa.UnOp:
-					if x.Op == token.ARROW {
-						return true
-					}
-				}
-				ci, ok := ins.(ssa.CallInstruction)
-				if !ok {
-					continue
-				}
-				if callee := ci.Common().StaticCallee(); callee != nil && callee.Pkg != nil && callee.Pkg.Pkg.Path() == "sync" && !isGroupMethod(callee) {
-					return true
-				}
-				if _, builtin := ci.Common().Value.(*ssa.Builtin); builtin {
-					continue
-				}
-				if callee := ci.Common().StaticCallee(); callee == nil || in(callee) {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	fn := spawnedFunc(st.ssa.Pkg.Prog, f, "")
-	return fn == nil || in(fn)
-}
-
 // mayRecover reports whether fn defers something that may recover, so that fn may return from anywhere.
 func mayRecover(fn *ssa.Function) bool {
 	for _, b := range fn.Blocks {
@@ -874,7 +825,7 @@ func isErrgroupPtr(t types.Type) bool {
 // with effect e has returned.
 func (st *state) wrapperJoins(fn *ssa.Function, sp spawnSite, e startEffect) []ssa.Instruction {
 	start, ok := sp.ins.(*ssa.Call)
-	if !ok || e.sync < 0 {
+	if !ok {
 		return nil
 	}
 	group, ok := groupArg(&start.Call, start.Call.StaticCallee(), e.sync, e.field)
@@ -930,7 +881,7 @@ func (st *state) wrapperSite(ins ssa.Instruction, f ssa.Value) (spawnSite, start
 	}
 	return spawnSite{
 		ins: ins, fn: f, rawFn: f, arg: i, via: calleeName(c.Call.StaticCallee()),
-		again: e.repeated, Spec: spawners.Spec{CallbackArg: i, Repeated: e.repeated},
+		Spec: spawners.Spec{CallbackArg: i},
 	}, e, true
 }
 
@@ -938,12 +889,7 @@ func appendStarts(buf []byte, starts []startEffect) []byte {
 	buf = binary.AppendUvarint(buf, uint64(len(starts)))
 	for _, e := range starts {
 		buf = binary.AppendUvarint(buf, uint64(e.callback))
-		again := uint64(0)
-		if e.repeated {
-			again = 1
-		}
-		buf = binary.AppendUvarint(buf, again)
-		buf = binary.AppendUvarint(buf, uint64(e.sync+1))
+		buf = binary.AppendUvarint(buf, uint64(e.sync))
 		buf = appendText(buf, e.field)
 	}
 	return buf
@@ -990,9 +936,9 @@ func (r *effectReader) text() string {
 
 func readStarts(data []byte) ([]startEffect, []byte, error) {
 	r := &effectReader{data: data}
-	out := make([]startEffect, r.number(uint64(len(data)/4)))
+	out := make([]startEffect, r.number(uint64(len(data)/3)))
 	for i := range out {
-		out[i] = startEffect{callback: r.number(1 << 20), repeated: r.number(1) == 1, sync: r.number(1<<20) - 1, field: r.text()}
+		out[i] = startEffect{callback: r.number(1 << 20), sync: r.number(1 << 20), field: r.text()}
 	}
 	if r.bad || len(out) == 0 {
 		return nil, nil, errors.New("corrupt FuncFact starts")

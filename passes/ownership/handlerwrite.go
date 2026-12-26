@@ -151,8 +151,8 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				}
 				if root, ok := walk.root(acc.addr, r); ok && once(at(ins)) {
 					st.report(at(ins), HandlerWrite, fmt.Sprintf(
-						"%s is written here by %s",
-						r[root], sp.sharedBy(st.at(regPos))))
+						"%s is written here by a handler registered with %s%s, which shares it with every concurrent request",
+						r[root], sp.via, st.at(regPos)))
 				}
 			}
 			if wrote {
@@ -182,8 +182,8 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 					}
 					if root, ok := walk.root(v, r); ok && !st.cls.Shareable(v.Type()) && once(at(ins)) {
 						st.report(at(ins), HandlerWrite, fmt.Sprintf(
-							"%s is passed to interface method %s, which may write it, by %s",
-							r[root], cc.Method.Name(), sp.sharedBy(st.at(regPos))))
+							"%s is passed to interface method %s, which may write it, by a handler registered with %s%s, which shares it with every concurrent request",
+							r[root], cc.Method.Name(), sp.via, st.at(regPos)))
 						return
 					}
 				}
@@ -223,8 +223,8 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 					}
 					if root, ok := walk.root(v, r); ok && !st.cls.Shareable(v.Type()) && once(at(ins)) {
 						st.report(at(ins), HandlerWrite, fmt.Sprintf(
-							"%s is passed to a dynamic function call, which may write it, by %s",
-							r[root], sp.sharedBy(st.at(regPos))))
+							"%s is passed to a dynamic function call, which may write it, by a handler registered with %s%s, which shares it with every concurrent request",
+							r[root], sp.via, st.at(regPos)))
 						return
 					}
 				}
@@ -315,8 +315,8 @@ func (st *state) checkCalleeWrites(pos token.Pos, cc *ssa.CallCommon, callee *ss
 			continue
 		}
 		st.report(pos, HandlerWrite, fmt.Sprintf(
-			"%s is passed to %s, which may write it%s, by %s",
-			r[root], calleeName(callee), sum.unavailable(), sp.sharedBy(st.at(regPos))))
+			"%s is passed to %s, which may write it%s, by a handler registered with %s%s, which shares it with every concurrent request",
+			r[root], calleeName(callee), sum.unavailable(), sp.via, st.at(regPos)))
 		return
 	}
 }

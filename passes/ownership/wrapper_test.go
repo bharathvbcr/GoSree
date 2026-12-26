@@ -94,6 +94,13 @@ func (s *Server) Maybe(b bool) { // want Maybe:"ownership summary"
 
 func (s *Server) Touch() { *s.Last++; s.wg.Wait() } // want Touch:"ownership summary"
 
+type Open struct{ WG sync.WaitGroup }
+
+func (o *Open) Finish() { o.WG.Done() } // want Finish:"ownership summary"
+
+func Start(wg *sync.WaitGroup, f func()) { wg.Go(f) } // want Start:"ownership summary"
+func WaitFor(wg *sync.WaitGroup)         { wg.Wait() } // want WaitFor:"ownership summary"
+
 // Cleared is overwritten by another package.
 type Cleared struct{ wg sync.WaitGroup }
 
@@ -111,6 +118,7 @@ func (s *Reset) Reset()      { *s = Reset{} } // want Reset:"ownership summary"
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"h"
 )
@@ -226,7 +234,44 @@ func touch() {
 
 func workers() {
 	n := 0
-	h.Workers(3, func() { n++ }) // want ` + "`SAFE008: captured variable n is written here by a function that h.Workers .* starts more than once`" + `
+	h.Workers(3, func() { n++ }) // a known miss: many such callbacks take turns in ways that are not seen
+}
+
+func claims() {
+	in, out := make([]string, 9), make([]string, 9)
+	var next atomic.Int64
+	h.Workers(3, func() {
+		for i := int(next.Add(1)) - 1; i < len(in); i = int(next.Add(1)) - 1 {
+			out[i] = in[i]
+		}
+	})
+}
+
+// pool: any package may use an exported field, so its count is not relied on.
+type pool struct{ h.Open }
+
+func openField(p *h.Open) {
+	n := 0
+	h.Start(&p.WG, func() { n++ })
+	p.WG = sync.WaitGroup{}
+	h.WaitFor(&p.WG)
+	n++ // want ` + "`SAFE003: `" + `
+}
+
+func openFinished(p *pool) {
+	n := 0
+	h.Start(&p.WG, func() { n++ })
+	p.Finish()
+	h.WaitFor(&p.WG)
+	n++ // want ` + "`SAFE003: `" + `
+}
+
+func ownGroup() {
+	var wg sync.WaitGroup
+	n := 0
+	h.Start(&wg, func() { n++ })
+	h.WaitFor(&wg)
+	n++
 }
 
 func workersLocked() {
