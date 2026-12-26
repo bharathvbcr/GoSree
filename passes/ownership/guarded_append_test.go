@@ -5,6 +5,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/analysis/checker"
+
+	"github.com/bharathvbcr/gosree/passes/ownership"
 )
 
 // A value appended to a guarded slice is in it, as one stored in a guarded map or field is.
@@ -66,9 +71,10 @@ func TestAppendToAGuardedSlice(t *testing.T) {
 		// Not seen: the slice js is another one, whose elements are now in r.list too.
 		{`js := []*Job{{}}; r.mu.Lock(); r.list = append(r.list, js...); r.mu.Unlock(); js[0].ID = 1`, false},
 	}
+	// One package for each case, all loaded at once.
+	files := map[string]string{}
 	for i, c := range cases {
-		t.Run(fmt.Sprint(i), func(t *testing.T) {
-			got := advDiagLines(t, `package p
+		files[fmt.Sprintf("p%d/p.go", i)] = `package p
 
 import "sync"
 
@@ -112,17 +118,35 @@ func use(*R) {}
 func f(r *R, s *S) {
 	var own []*Job
 	_ = own
-	`+c.body+`
+	` + c.body + `
 }
-`, "")
-			if strings.Contains(c.body, "append(s.r.all, s)") {
-				// The append makes the lockset forget s.r.mu, so SAFE009 is reported at it too.
-				got = slices.DeleteFunc(got, func(d string) bool { return strings.Contains(d, "SAFE009") })
-			}
-			if c.want && !strings.Contains(strings.Join(got, "\n"), "SAFE003") || !c.want && len(got) != 0 {
-				t.Errorf("%s\nwant SAFE003: %v, got %v", c.body, c.want, got)
-			}
-		})
+`
+	}
+	g, err := checker.Analyze([]*analysis.Analyzer{ownership.Analyzer}, loadTempModule(t, "1.27", files), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string][]string{}
+	for _, act := range g.Roots {
+		if act.Err != nil {
+			t.Fatal(act.Err)
+		}
+		for _, d := range act.Diagnostics {
+			got[act.Package.PkgPath] = append(got[act.Package.PkgPath], d.Message)
+		}
+	}
+	if len(g.Roots) != len(cases) {
+		t.Fatalf("analysed %d packages, want %d", len(g.Roots), len(cases))
+	}
+	for i, c := range cases {
+		got := got[fmt.Sprintf("testmod/p%d", i)]
+		if strings.Contains(c.body, "append(s.r.all, s)") {
+			// The append makes the lockset forget s.r.mu, so SAFE009 is reported at it too.
+			got = slices.DeleteFunc(got, func(d string) bool { return strings.Contains(d, "SAFE009") })
+		}
+		if c.want && !strings.Contains(strings.Join(got, "\n"), "SAFE003") || !c.want && len(got) != 0 {
+			t.Errorf("%d: %s\nwant SAFE003: %v, got %v", i, c.body, c.want, got)
+		}
 	}
 }
 
