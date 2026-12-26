@@ -110,7 +110,7 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 				foreign = append(foreign, e)
 			case evEscape:
 				// An escape after the move is itself a use after the move; SAFE003 reports it.
-				if e.instr != nil && reach.after(e.instr) {
+				if e.instr != nil && reach.afterInCall(t, e.instr) {
 					continue
 				}
 				if t.heldMC != nil && e.instr == ssa.Instruction(t.heldMC) {
@@ -365,7 +365,7 @@ func (st *state) checkDeferredUse(g *graph, t transfer, reg map[*node]bool, reac
 	}
 	var opBuf [8]*ssa.Value
 	for _, d := range g.defers {
-		if reach.after(d) {
+		if reach.afterInCall(t, d) {
 			continue
 		}
 		// d runs when the function that registered it returns. For an inlined literal that is before the function

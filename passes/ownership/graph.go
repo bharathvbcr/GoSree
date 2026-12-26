@@ -122,6 +122,7 @@ type inlineSite struct {
 }
 
 type graph struct {
+	localReaches map[*ssa.Function]*cfgReach // see localReach
 	// strict: the graph is for strictSummary.
 	strict     bool
 	st         *state
@@ -390,6 +391,19 @@ func (st *state) buildGraphOf(fn *ssa.Function, strict bool) *graph {
 		}
 	}
 	return g
+}
+
+// localReach returns the reachability of the blocks of fn, a literal inlined into g's function, within one call.
+func (g *graph) localReach(fn *ssa.Function) *cfgReach {
+	if r := g.localReaches[fn]; r != nil {
+		return r
+	}
+	if g.localReaches == nil {
+		g.localReaches = map[*ssa.Function]*cfgReach{}
+	}
+	r := buildCFGReach(fn)
+	g.localReaches[fn] = r
+	return r
 }
 
 func (g *graph) ensureReach() *cfgReach {

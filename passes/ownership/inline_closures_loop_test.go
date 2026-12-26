@@ -42,3 +42,32 @@ func immediate() { t := &T{}; func() { var wg sync.WaitGroup; wg.Go(func() { t.N
 `
 	raceLines(t, src)
 }
+
+// TestInlinedInLoopKeepsOrder: a literal called in a loop makes what it moves anew in each round. A defer or an
+// escape that comes before the move is not after it because the next call comes round to it.
+func TestInlinedInLoopKeepsOrder(t *testing.T) {
+	t.Parallel()
+	const src = `package p
+
+import "sync"
+
+type T struct{ N int }
+type C interface{ Put(*T) }
+
+var ch = make(chan *T, 9)
+var m sync.Map
+
+func use(t *T) { t.N++ }
+func seq(yield func(int) bool) { for i := range 3 { if !yield(i) { return } } }
+func named() { f := func() { c := &T{}; defer use(c); go use(c) }; for range 3 { f() } } // race
+func inPlace() { for range 3 { func() { c := &T{}; defer use(c); go func() { use(c) }() }() } } // race
+func body() { for range seq { c := &T{}; defer use(c); go func() { use(c) }() } } // race
+func bodyInLoop() { for range 3 { for range seq { c := &T{}; defer use(c); go func() { use(c) }() } } } // race
+func inner() { for range 3 { func() { c := &T{}; defer use(c); func() { go use(c) }() }() } } // race
+func escapes(i C) { for range 3 { func() { c := &T{}; i.Put(c); ch <- c }() } } // race
+func onlyDefers() { for range 3 { func() { c := &T{}; defer use(c); c.N = 1 }() } }
+func sentLater() { t := &T{}; for range 3 { func() { defer use(t) }() }; ch <- t }
+func stores() { for range 3 { func() { c := &T{}; v, _ := m.LoadOrStore(1, c); _ = v }() } }
+`
+	raceLines(t, src)
+}

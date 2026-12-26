@@ -450,6 +450,33 @@ func (tr transferReach) after(target ssa.Instruction) bool {
 	return target.Block() == tr.start && tr.g.idxOf(target) > tr.sIdx
 }
 
+// afterInCall reports whether target may run after t in the same run of the innermost inlined literal that both
+// are in. A literal called in a loop makes what it moves anew in each round, so that target comes after t by way
+// of the next call says nothing of the value that this call moved.
+func (tr transferReach) afterInCall(t transfer, target ssa.Instruction) bool {
+	g := tr.g
+	if g == nil || t.instr == nil || !g.hasInlined() {
+		return tr.after(target)
+	}
+	fn := target.Parent()
+	for fn != g.fn && g.siteIn(fn, t.instr) == nil {
+		site := g.inlineCallee[fn]
+		if site == nil {
+			return tr.after(target)
+		}
+		fn = site.call.Parent()
+	}
+	if fn == g.fn {
+		return tr.after(target)
+	}
+	from, to := g.siteIn(fn, t.instr), g.siteIn(fn, target)
+	in := transferReach{cfg: g.localReach(fn), start: from.Block(), startSeg: -1, sIdx: g.idxOf(from), g: g}
+	if from == t.instr {
+		in.caseBlock = t.caseBlock
+	}
+	return in.after(to)
+}
+
 func reachableBlockMask(fn *ssa.Function, roots []*ssa.BasicBlock) []bool {
 	if fn == nil {
 		return nil
