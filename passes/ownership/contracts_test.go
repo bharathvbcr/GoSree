@@ -418,7 +418,12 @@ func methodValueViolations(ctx context.Context, sm *sync.Map, p *Config) {
 	withVal := context.WithValue
 	c7 := &Config{Limit: 7}
 	_ = withVal(ctx, ctxKey{}, c7)
-	c7.Limit = 8 // want "SAFE003"
+	c7.Limit = 8 // the context goes nowhere
+
+	c7Esc := &Config{Limit: 7}
+	ctxEsc := withVal(ctx, ctxKey{}, c7Esc)
+	go func() { _ = ctxEsc.Value(ctxKey{}) }()
+	c7Esc.Limit = 8 // want "SAFE003"
 
 	get := bufPool.Get
 	put := bufPool.Put
