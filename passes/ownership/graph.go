@@ -100,6 +100,8 @@ type transfer struct {
 }
 
 type graph struct {
+	// apart: what a function literal captures is not joined if the literal is only run (keptApart).
+	apart      bool
 	st         *state
 	fn         *ssa.Function
 	alias      *alias.Graph[[]event]
@@ -137,8 +139,12 @@ type graph struct {
 	fieldSpawns []spawnSite
 }
 
-func (st *state) buildGraph(fn *ssa.Function) *graph {
+func (st *state) buildGraph(fn *ssa.Function) *graph { return st.buildGraphOf(fn, false) }
+
+// buildGraphOf builds the graph of fn. For apart, see graph.apart.
+func (st *state) buildGraphOf(fn *ssa.Function, apart bool) *graph {
 	g := &graph{
+		apart:         apart,
 		st:            st,
 		fn:            fn,
 		idx:           map[ssa.Instruction]int{},
@@ -434,6 +440,7 @@ func (g *graph) closureBindingProj(mc *ssa.MakeClosure, idx int) (freeVarProject
 
 func (g *graph) bindClosureCaptures(mc *ssa.MakeClosure, c *node) {
 	fn, _ := mc.Fn.(*ssa.Function)
+	apart := g.apart && g.onlyRun(mc)
 	for j, b := range mc.Bindings {
 		bn := g.val(b)
 		if bn == nil || c == nil {
@@ -461,7 +468,9 @@ func (g *graph) bindClosureCaptures(mc *ssa.MakeClosure, c *node) {
 				g.closureProj[mc][j] = proj
 			}
 		}
-		g.union(g.pointee(c), bn)
+		if !apart {
+			g.union(g.pointee(c), bn)
+		}
 	}
 }
 
@@ -1547,6 +1556,7 @@ func (g *graph) couldPublish(cc *ssa.CallCommon, rc resolvedCallContract) bool {
 func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) {
 	if cc.IsInvoke() {
 		published, rc, hasContract := g.applyCallContract(ins, cc)
+		promised := g.st.promisedAt(cc)
 		targets, spHits, complete, cut := g.st.interfaceCallTargets(g.fn, cc)
 		if cut && g.st.interfaceMethodMayTransfer(cc.Value.Type(), cc.Method.Name()) && g.hasNonShareableArg(cc) && !slices.Contains(g.cutCalls, ins) {
 			g.cutCalls = append(g.cutCalls, ins)
@@ -1568,7 +1578,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		}
 		desc := "passed to interface method " + cc.Method.Name() + " (dynamic dispatch may retain it)"
 		wdesc := "passed to interface method " + cc.Method.Name() + ", which may write it"
-		recvLeaks := !complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.leaks(0) })
+		recvLeaks := promised.leaks(0) && (!complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.leaks(0) }))
 		recvWrites := !complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.writes(0) })
 		if recvLeaks {
 			g.add(g.val(cc.Value), ev(evEscape, ins, desc))
@@ -1639,7 +1649,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				g.transferWithOp(ins, a, token.NoPos, i, "passed to "+movesName+", which passes it to a goroutine")
 				g.writtenCaptures(ins, a, "captured by a closure passed to "+movesName+", which may write it")
 			default:
-				argLeaks := !complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.leaks(i + 1) })
+				argLeaks := promised.leaks(i+1) && (!complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.leaks(i + 1) }))
 				if argLeaks {
 					g.add(g.val(a), g.forwardedEscape(ins, cc, i, a, desc))
 				}

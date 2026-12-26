@@ -7,7 +7,7 @@ import (
 )
 
 // verbs lists every directive verb, in the order the unknown-directive message names them.
-var verbs = []string{"unsafe", "iso", "imm", "guarded_by", "holds", "mub", "rob", "mut", "ref"}
+var verbs = []string{"unsafe", "iso", "imm", "guarded_by", "holds", "mub", "rob", "mut", "ref", "noescape"}
 
 // A comment that parseDirective does not accept but that a reader takes for a directive is a near
 // miss, and it is reported, because a directive that silently does nothing is a check the author
@@ -23,8 +23,8 @@ var verbs = []string{"unsafe", "iso", "imm", "guarded_by", "holds", "mub", "rob"
 //     verb exactly, ignoring case, and is followed by white space or the end of the line. Prose such as
 //     "// gosree: this lock is held" or "// gosree: see docs" is left alone;
 //     - the word follows the colon directly ("//Gosree:guardedby"): a near miss when it is within edit
-//     distance (insertions, deletions, substitutions, transpositions) 2 of guarded_by, 1 of unsafe or
-//     holds, or 0 of the three-letter verbs, ignoring case.
+//     distance (insertions, deletions, substitutions, transpositions) 2 of guarded_by, 1 of unsafe,
+//     holds or noescape, or 0 of the three-letter verbs, ignoring case.
 
 // nearMiss reports whether the comment text raw reads as a gosree directive. It returns the line that
 // does, as written but for a trailing "// note", and the spelling it most likely meant.

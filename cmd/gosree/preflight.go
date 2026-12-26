@@ -257,7 +257,7 @@ func hasFalse(enabled map[string]bool, name string) bool {
 var covers = map[string]string{
 	"safeannot":     "directive parsing, SAFE007",
 	"safeunsafe":    "SAFE001, the unsafe ban",
-	"safeownership": "the ownership and sharing rules SAFE002 to SAFE010 and CAP003",
+	"safeownership": "the ownership and sharing rules SAFE002 to SAFE011 and CAP003",
 	"borrow":        "the borrow rules",
 	"safeerr":       "the error-discipline rules ERR001 to ERR005",
 	"safestale":     "stale escape hatches, SAFE007",

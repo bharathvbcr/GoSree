@@ -280,6 +280,18 @@ func (st *state) computeJoins(g *graph, sp spawnSite) joinSet {
 			}
 		}
 	}
+	if _, e, ok := st.wrapperSite(sp.ins, mc); ok && sp.via != "" {
+		for _, w := range st.wrapperJoins(g.fn, sp, e) {
+			out.addInstr(w)
+		}
+	}
+	// A function that waits may use what it is given before that. Not where it is given nothing that leads
+	// to the memory moved.
+	for ins := range out.instrs {
+		if c, ok := ins.(*ssa.Call); ok && !isGroupMethod(c.Call.StaticCallee()) && st.leadsTo(g, c, mc) {
+			delete(out.instrs, ins)
+		}
+	}
 	start := soleSpawnWithState(st, mc, false)
 	if start == nil {
 		return out
@@ -731,11 +743,11 @@ func (so *syncObj) call(fn *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommo
 		}
 		return true
 	}
-	if len(cc.Args) == 0 || cc.Args[0] != v || slices.Contains(cc.Args[1:], v) {
-		return false
-	}
 	obj, ok := callee.Object().(*types.Func)
-	if !ok {
+	if !ok || !isGroupMethod(callee) {
+		return so.wrapperCall(ins, cc, v, inParent, deferred)
+	}
+	if len(cc.Args) == 0 || cc.Args[0] != v || slices.Contains(cc.Args[1:], v) {
 		return false
 	}
 	switch obj.FullName() {
@@ -762,6 +774,44 @@ func (so *syncObj) call(fn *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommo
 		return false
 	}
 	return true
+}
+
+// wrapperCall accounts for a call that hands the WaitGroup to a function known to keep its counter right.
+func (so *syncObj) wrapperCall(ins ssa.Instruction, cc *ssa.CallCommon, v ssa.Value, inParent, deferred bool) bool {
+	i := slices.Index(cc.Args, v)
+	if i < 0 || slices.Contains(cc.Args[i+1:], v) || !inParent || deferred {
+		return false
+	}
+	w := so.st.wrapperOf(cc.StaticCallee())
+	if !w.counts(i) {
+		return false
+	}
+	if w.waitsFor(i, "") {
+		so.acquires = append(so.acquires, ins)
+	}
+	return true
+}
+
+// leadsTo reports whether an argument of c leads to memory that what mc captured leads to.
+func (st *state) leadsTo(g *graph, c *ssa.Call, mc *ssa.MakeClosure) bool {
+	moved := map[*node]bool{}
+	for j, b := range mc.Bindings {
+		if n := g.val(b); n != nil && !g.closureBindingSkipped(mc, j) && !isWaitGroupPtr(b.Type()) {
+			for r := range g.region(n) {
+				moved[r.Find()] = true
+			}
+		}
+	}
+	for _, a := range c.Call.Args {
+		if n := g.val(a); n != nil {
+			for r := range g.region(n) {
+				if moved[r.Find()] {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // waitGroupOK checks that Wait returning implies every Done-calling goroutine has called Done:

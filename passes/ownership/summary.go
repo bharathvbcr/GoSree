@@ -75,7 +75,22 @@ type FuncFact struct {
 	// Unknown: gosree could not analyse the function (it has no body, or depends on one that could
 	// not be), so Leaks and Writes are all set by assumption, not because it was seen to do either.
 	Unknown bool
+	// Starts and Waits are the callbacks the function starts on a goroutine, once in a call, that a caller
+	// can wait for, and what it waits for (wrapper.go).
+	Starts []startEffect
+	Waits  []waitEffect
+	// Apart are the arguments of a method that a promise of an interface method need not take for kept because
+	// of Links (keptApart).
+	Apart []bool
 }
+
+// The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
+// follows in this order. 1 << 0 and 1 << 3 are taken by work that is not merged yet.
+const (
+	factStarts = 1 << 1
+	factWaits  = 1 << 2
+	factApart  = 1 << 4
+)
 
 // AFact marks FuncFact as an analysis fact.
 func (*FuncFact) AFact() {}
@@ -188,6 +203,28 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	}
 	if flags&(1<<7) != 0 {
 		buf = appendBoolBits(buf, f.Moves)
+	}
+	more := byte(0)
+	if len(f.Starts) > 0 {
+		more |= factStarts
+	}
+	if len(f.Waits) > 0 {
+		more |= factWaits
+	}
+	if len(f.Apart) > 0 {
+		more |= factApart
+	}
+	if more != 0 {
+		buf = append(buf, more)
+	}
+	if len(f.Starts) > 0 {
+		buf = appendStarts(buf, f.Starts)
+	}
+	if len(f.Waits) > 0 {
+		buf = appendWaits(buf, f.Waits)
+	}
+	if len(f.Apart) > 0 {
+		buf = appendBoolBits(buf, f.Apart)
 	}
 	return buf, nil
 }
@@ -329,11 +366,41 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		f.FutureWait = ""
 	}
 	if flags&(1<<7) != 0 {
-		if f.Moves, _, err = readBoolBits(rest); err != nil {
+		if f.Moves, rest, err = readBoolBits(rest); err != nil {
 			return err
 		}
 	} else {
 		f.Moves = nil
+	}
+	f.Starts, f.Waits, f.Apart = nil, nil, nil
+	if len(rest) == 0 {
+		return nil
+	}
+	more := rest[0]
+	rest = rest[1:]
+	if more == 0 || more&^(factStarts|factWaits|factApart) != 0 {
+		return errors.New("unknown FuncFact fields")
+	}
+	if more&factStarts != 0 {
+		if f.Starts, rest, err = readStarts(rest); err != nil {
+			return err
+		}
+	}
+	if more&factWaits != 0 {
+		if f.Waits, rest, err = readWaits(rest); err != nil {
+			return err
+		}
+	}
+	if more&factApart != 0 {
+		if f.Apart, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if len(f.Apart) == 0 {
+			return errors.New("empty FuncFact Apart")
+		}
+	}
+	if len(rest) != 0 {
+		return errors.New("bytes left over in FuncFact payload")
 	}
 	return nil
 }
@@ -533,8 +600,10 @@ type summary struct {
 	leakFree      []bool
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
-	writeParam     []bool
-	writeFree      []bool
+	writeParam []bool
+	writeFree  []bool
+	// apart is FuncFact.Apart, for a function of another package.
+	apart          []bool
 	readParam      []bool
 	readFree       []bool
 	reflectParam   []bool
@@ -813,6 +882,7 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		crossesParam:     f.Crosses,
 		movesParam:       f.Moves,
 		writeParam:       f.Writes,
+		apart:            f.Apart,
 		readParam:        f.Reads,
 		reflectParam:     f.ReflectsStruct,
 		releaseParam:     f.Releases,

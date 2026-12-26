@@ -29,7 +29,7 @@ flowchart TD
     subgraph Passes ["GoSree Static Analysis Passes"]
         UnsafeBan["Unsafe Ban Pass\n(passes/unsafeban, safeunsafe)\nSAFE001"]
         Borrow["Second-Class Borrow Checker\n(passes/borrow, borrow)\nBORROW001 - BORROW004"]
-        Ownership["Ownership & Capabilities Pass\n(passes/ownership, safeownership)\nSAFE002 - SAFE006, SAFE008 - SAFE010, CAP003"]
+        Ownership["Ownership & Capabilities Pass\n(passes/ownership, safeownership)\nSAFE002 - SAFE006, SAFE008 - SAFE011, CAP003"]
         ErrCheck["Error Discipline Pass\n(passes/errcheck, safeerr)\nERR001 - ERR005"]
         SyncProto["Sync Primitive Protocol Pass\n(passes/syncproto, syncproto)\nSYNC001 - SYNC004"]
         Stale["Stale Escape-Hatch Pass\n(internal/annot/stale, safestale)\nSAFE007 (stale //gosree:unsafe)"]
@@ -166,14 +166,15 @@ The directive engine extracts safety claims, capabilities, and suppression scope
 - **Comment Group Parsing:** Traverses `ast.File.Comments` (`annot.go`), mapping comment tokens to AST declarations, statements, and fields.
 - **One directive prefix:** a directive is `//gosree:verb args`, or the block form `/*gosree:verb args*/` (`Prefix` and `parseDirective` in `annot.go`). No other comment is a directive.
 - **Near misses (`SAFE007`):** a comment whose text, after the comment marker and optional white space, starts with `gosree:` in any letter case but is not a valid directive is reported rather than silently ignored. The rule is at the top of `internal/annot/nearmiss.go`.
-- **Verbs:** `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut`, `ref` (`verbs` in `nearmiss.go`).
+- **Verbs:** `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut`, `ref`, `noescape` (`verbs` in `nearmiss.go`).
 - **Parsed Directives:**
   - Capability parameters on a function: `//gosree:iso p, q`, `//gosree:mub p`, `//gosree:rob p`
   - Deep immutability on a type: `//gosree:imm`
   - Concurrency locks: `//gosree:guarded_by <mu>` on a field, package variable or local, and `//gosree:holds <mu>` on a function
   - Local borrow bindings on an assignment: `//gosree:mut`, `//gosree:rob`, or inline `/*gosree:mut*/`, `/*gosree:rob*/`
+  - Promise of an interface method: `//gosree:noescape [p]`
   - Scoped suppressions: `//gosree:unsafe(RULE[,RULE]) <reason>`, local to their own position; a bare `//gosree:unsafe` is `SAFE007` and mutes nothing
-- **Output Data Structure:** Produces an [`*annot.Index`](../internal/annot/annot.go) exported as the `analysis.Pass` result. It holds the `//gosree:unsafe` scopes (with a record of which ones muted a finding), `IsoVars`, `ImmTypes`, `Guarded`, `Holds`, `MubVars`, `RobVars` and `Borrows`.
+- **Output Data Structure:** Produces an [`*annot.Index`](../internal/annot/annot.go) exported as the `analysis.Pass` result. It holds the `//gosree:unsafe` scopes (with a record of which ones muted a finding), `IsoVars`, `ImmTypes`, `Guarded`, `Holds`, `MubVars`, `RobVars`, `Borrows` and `IfaceEffects`.
 
 ### 3.2 Second-Class Borrow Checker ([`passes/borrow`](../passes/borrow/borrow.go))
 
