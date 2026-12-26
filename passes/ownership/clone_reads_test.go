@@ -10,10 +10,9 @@ import (
 
 // TestCloneReads: a function that clones what it is given reads it, so passing it guarded memory without the lock
 // is reported; append itself, in a4, is not. A write through pointers that were copied is one to what they point
-// to; through dup and pack it is missed. The SAFE002 and SAFE003 reports are about users, which every handler
+// to, including through dup and pack. The SAFE002 and SAFE003 reports are about users, which every handler
 // here has.
 func TestCloneReads(t *testing.T) {
-	t.Parallel()
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"clones/clones.go": `package clones
 
@@ -70,7 +69,7 @@ func reg(users []*user, r *R, m *http.ServeMux) {
 	})
 	m.HandleFunc("/2", func(http.ResponseWriter, *http.Request) { // want "SAFE003" "SAFE002"
 		for _, u := range dup(users) {
-			u.Hits++
+			u.Hits++ // want "SAFE008"
 		}
 	})
 	m.HandleFunc("/3", func(http.ResponseWriter, *http.Request) { // want "SAFE003" "SAFE002"
@@ -83,7 +82,7 @@ func reg(users []*user, r *R, m *http.ServeMux) {
 	})
 	m.HandleFunc("/5", func(http.ResponseWriter, *http.Request) { // want "SAFE003" "SAFE002"
 		for _, u := range pack(users[0]) {
-			u.Hits++
+			u.Hits++ // want "SAFE008"
 		}
 	})
 }

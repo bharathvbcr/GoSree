@@ -342,6 +342,50 @@ func (st *state) fieldSlot(s *types.Struct, i int, base ssa.Value) (slot, bool) 
 	return out, true
 }
 
+// writtenSlots returns the guarded slots a write through v may reach: those of slotsOf, and those whose
+// memory v was read from inside new memory: a wrapper, a copy of a guarded list, a range over a map.
+//
+//	mu.Lock(); for _, c := range s.conns { snap = append(snap, c) }; mu.Unlock()
+//	snap[0].n++
+//
+// Only writes ask. A copy made under the lock is the usual way to read what a guarded container holds
+// after the Unlock, and most of that never changes. An object found there that has a mutex of its own is
+// taken to be guarded by that one. cut is set when the walk ran out of its budget.
+func (st *state) writtenSlots(v ssa.Value) (out []slot, cut bool) {
+	if len(st.ix.Guarded) == 0 {
+		return nil, false
+	}
+	out = st.slotsOf(v)
+	if st.slotWalk == nil {
+		st.slotWalk = newRootWalk(st.summary)
+	}
+	pw := st.slotWalk.newWalk(func(v ssa.Value, _ *accessPath) (done, stop bool) {
+		if s, ok := st.guardedAt(v); ok {
+			if !slices.Contains(out, s) {
+				out = append(out, s)
+			}
+			return true, false
+		}
+		return hasOwnMutex(v.Type()), false
+	})
+	pw.walk(v, nil, nil)
+	return out, pw.cutBelow()
+}
+
+// hasOwnMutex reports whether t points to a struct with a sync.Mutex or sync.RWMutex field.
+func hasOwnMutex(t types.Type) bool {
+	s, ok := derefStruct(t)
+	if !ok {
+		return false
+	}
+	for f := range s.Fields() {
+		if annot.IsSyncMutex(f.Type()) {
+			return true
+		}
+	}
+	return false
+}
+
 func derefStruct(t types.Type) (*types.Struct, bool) {
 	p, ok := t.Underlying().(*types.Pointer)
 	if !ok {
@@ -2308,6 +2352,18 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 		late[ins] = true
 		return false
 	}
+	reached := func(ins ssa.Instruction, v ssa.Value, write bool) []slot {
+		if !write {
+			return st.slotsOf(v)
+		}
+		slots, cut := st.writtenSlots(v)
+		if cut {
+			st.report(posOf(ins, ins), GuardCut, fmt.Sprintf(
+				"where the memory written here comes from could not be followed to the end (more than %d values lead to it), so a write to guarded memory without its mutex may be unreported",
+				rootWalkBudget))
+		}
+		return slots
+	}
 	holdsOwn := st.holdsPaths(fn, firstParam(fn))
 	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		if _, ok := before[ins]; !ok {
@@ -2376,7 +2432,7 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 			if isWrite {
 				need = lockWrite
 			}
-			for _, s := range st.slotsOf(acc.addr) {
+			for _, s := range reached(ins, acc.addr, isWrite) {
 				if !st.guardExempt(gs, fn, ins, s) && !held(ins, s, need) {
 					note(ins, s, isWrite)
 				}
@@ -2403,7 +2459,7 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 							if writes {
 								need = lockWrite
 							}
-							for _, s := range st.slotsOf(a) {
+							for _, s := range reached(ins, a, writes) {
 								if !st.guardExempt(gs, fn, ins, s) && (isGo || !held(ins, s, need)) {
 									note(ins, s, writes)
 								}

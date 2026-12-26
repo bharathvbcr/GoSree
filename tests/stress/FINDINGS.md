@@ -36,7 +36,7 @@ The counts below were re-counted from the fixture markers on 2026-12-26 with wha
 | SAFE005 immutability | 58 | 0 | 4 |
 | SAFE006 package variables | 23 | 7 | 0 |
 | SAFE007 directives | 102 | 0 | 0 |
-| SAFE008 handler writes | 34 | 2 | 2 |
+| SAFE008 handler writes | 35 | 1 | 2 |
 | SAFE009 lock discipline | 65 | 3 | 7 |
 | SAFE010 atomic discipline | 4 | 0 | 0 |
 | BORROW001 storage | 39 | 0 | 1 |
@@ -70,10 +70,10 @@ The SAFE003 row changed on 2026-11-12: five known misses are reported and their 
 `sp_table` and `sp_w_methodvalue`. No other marker changed in that day's seven commits.
 
 Runtime witnesses: 58 programs carry a `WITNESS` marker, 45 for the race detector and 13 for a panic
-or fatal error, and `TestWitnesses` passes on all 58 (the runtime convicts every one). For 9 of
-them the checker accepts the program (the file carries a `MISS`); the other 49 carry no `MISS` and
+or fatal error, and `TestWitnesses` passes on all 58 (the runtime convicts every one). For 8 of
+them the checker accepts the program (the file carries a `MISS`); the other 50 carry no `MISS` and
 at least one `HIT`, so the hazard is reported statically. Both numbers were counted from the files
-on 2026-12-25; they were 10 and 48 on 2026-12-24, 11 and 47 on `stack/analysis-2` (2026-12-20), 12 and 46 on `stack/analysis` (2026-12-19), and 33 and 25 at `dcbc28b`. This text said 37 and 21 before; by the same count it was 34 and 24 until
+on 2026-12-26; they were 9 and 49 before #137 the same day, 10 and 48 on 2026-12-24, 11 and 47 on `stack/analysis-2` (2026-12-20), 12 and 46 on `stack/analysis` (2026-12-19), and 33 and 25 at `dcbc28b`. This text said 37 and 21 before; by the same count it was 34 and 24 until
 `sp_w_methodvalue` was promoted on 2026-11-12. Known analyzer crashes: 0.
 
 `lk_w_getter` (2 packages, one race witness) was added on 2026-11-11, after the run described
@@ -202,9 +202,15 @@ parameter through one (`mv_iso`, `mv_marker`, `sp_xpkg`) are reported.
   `passes/ownership/transfer_unification_test.go` has the calls that do wait). What a
   helper hands to a known function is followed otherwise, in the same package (`mv_iso`) and across packages
 - the same helper called through an exported function variable of another package (no fixture)
-- a handler that reaches shared memory through a new wrapper: a call that returns a new struct
-  holding the shared pointer (`gw.Boxed().L.Run()`) is not followed back to it, whether the callee is
-  in this package or another: `lk_w_getter`
+- a handler that puts shared memory in a field of a new struct and passes the struct to a function of
+  another package, or to an interface method, that writes through that field: the summary says that
+  the parameter is written, not through which field, and the struct itself is the request's own. In
+  the same package the write is followed (no fixture)
+- a wrapper made by a function of another package that holds the shared pointer in one of two fields of
+  the same type: the summary does not say which, so neither is taken for shared (no fixture)
+- guarded memory copied out under the lock: a write to an object found in the copy after the Unlock is
+  reported, a read of it is not, nor is a write to an object that has a mutex of its own, or one found
+  in a copy that a function returned (no fixture)
 
 Reported now, each with a `HIT` lock in `lk_w_getter`: a handler that reaches shared memory through
 a call result instead of a field read. SAFE008 ties an argument back to the handler's shared memory
@@ -1404,7 +1410,8 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
     (`TestWriteOfLoadedMemoryThroughACaptureIsAKnownMiss`).
   - The handler write check has the same gap as the shared-load check above: a handler's
     closure that captures the shared value and writes it is not followed
-    (`TestHandlerWriteThroughACaptureIsAKnownMiss`).
+    (`TestHandlerWriteThroughACaptureIsAKnownMiss`). Reported since 2026-12-26, and the test is now
+    `TestHandlerWriteThroughACaptureIsReported`.
   - The goroutine check transfers one of the closures a started variable may hold. Both
     closures' captures are reported all the same, because the values a variable may hold share
     one class (`TestGoOfVariableThatMayBeTwoClosures`); that is the only thing it leans on.
