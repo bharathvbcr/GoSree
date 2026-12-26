@@ -200,7 +200,8 @@ type state struct {
 	contracts      *contractIndex
 	globalWrites   map[*ssa.Global][]token.Pos
 	mutatedGlobals map[*ssa.Global]bool
-	foreignWrites  []foreignWrite // writes to variables of other packages (globals_foreign.go)
+	foreignWrites  []foreignWrite           // writes to variables of other packages (globals_foreign.go)
+	stores         map[*ssa.Function][]bool // storesTo
 	// globalFns are the functions collectGlobalMutations read; escapedGlobals is built from them
 	// the first time globalEscapes is asked, and is nil until then.
 	globalFns      []*ssa.Function
@@ -508,6 +509,9 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			}
 		}
 		f.GlobalResult = st.globalResults(fn)
+		if s := st.storesTo(fn); slices.Contains(s, true) {
+			f.Stores = slices.Clone(s)
+		}
 		st.pass.ExportObjectFact(obj, f)
 	}
 	for tn, ok := range st.imm {

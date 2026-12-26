@@ -126,7 +126,12 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 				if g, ok := st.globalMutArg(a); ok {
 					mutated[g] = true
 					recordWrite(g, posOf(ins, ins), fn)
-				} else if origin, ok := st.foreignMutArg(a, sum); ok {
+				} else if origin, ok := st.storedArg(a, callee, i); !ok {
+					continue
+				} else if g := origin.Global; g != nil && g.Pkg == st.ssa.Pkg {
+					mutated[g] = true
+					recordWrite(g, posOf(ins, ins), fn)
+				} else {
 					foreign = append(foreign, foreignWrite{origin: origin, ins: ins, fn: fn})
 				}
 			}
@@ -1071,7 +1076,10 @@ func (st *state) globalMutArg(v ssa.Value) (*ssa.Global, bool) {
 	if _, guarded := st.slotOf(v); guarded {
 		return nil, false
 	}
-	g, ok := st.globalRoot(v)
+	g, ok, cut := ssautil.GlobalRootNoElems(v, globalWalkBudget)
+	if !ok && cut {
+		st.reportGlobalCut(v)
+	}
 	if !ok || g.Pkg != st.ssa.Pkg || st.cls.Shareable(g.Type()) {
 		return nil, false
 	}
@@ -1093,15 +1101,19 @@ func (st *state) globalRoot(v ssa.Value) (*ssa.Global, bool) {
 func (st *state) globalOrigin(v ssa.Value) (ssautil.GlobalOrigin, bool) {
 	g, ok, cut := ssautil.GlobalOriginOf(v, globalWalkBudget, st.returnsGlobal)
 	if !ok && cut {
-		pos := v.Pos()
-		if ins, isIns := v.(ssa.Instruction); isIns {
-			pos = posOf(ins, ins)
-		}
-		st.report(pos, GlobalCut, fmt.Sprintf(
-			"whether the value used here comes from a package variable could not be followed to the end (more than %d values lead to it), so writes and hand-overs of a package variable through it are not checked",
-			globalWalkBudget))
+		st.reportGlobalCut(v)
 	}
 	return g, ok
+}
+
+func (st *state) reportGlobalCut(v ssa.Value) {
+	pos := v.Pos()
+	if ins, isIns := v.(ssa.Instruction); isIns {
+		pos = posOf(ins, ins)
+	}
+	st.report(pos, GlobalCut, fmt.Sprintf(
+		"whether the value used here comes from a package variable could not be followed to the end (more than %d values lead to it), so writes and hand-overs of a package variable through it are not checked",
+		globalWalkBudget))
 }
 
 // globalWalkBudget is the number of values one walk back to a package variable may visit. It is a

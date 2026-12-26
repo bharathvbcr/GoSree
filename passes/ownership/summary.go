@@ -85,6 +85,10 @@ type FuncFact struct {
 	// //gosree:unsafe accepts, so a write through it in another package is a write to that variable
 	// (globals.go).
 	GlobalResult []bool
+	// Stores[i]: a store in the function, or in one it calls, goes to argument i or to memory reached
+	// from it step by step (storesTo). Where Writes says the function may write what argument i leads to,
+	// this says that it was seen to.
+	Stores []bool
 }
 
 // The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
@@ -94,6 +98,7 @@ const (
 	factWaits        = 1 << 2
 	factStrict       = 1 << 4
 	factGlobalResult = 1 << 5
+	factStores       = 1 << 6
 )
 
 // AFact marks FuncFact as an analysis fact.
@@ -221,6 +226,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if len(f.GlobalResult) > 0 {
 		more |= factGlobalResult
 	}
+	if len(f.Stores) > 0 {
+		more |= factStores
+	}
 	if more != 0 {
 		buf = append(buf, more)
 	}
@@ -235,6 +243,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	}
 	if len(f.GlobalResult) > 0 {
 		buf = appendBoolBits(buf, f.GlobalResult)
+	}
+	if len(f.Stores) > 0 {
+		buf = appendBoolBits(buf, f.Stores)
 	}
 	return buf, nil
 }
@@ -382,13 +393,13 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.Moves = nil
 	}
-	f.Starts, f.Waits, f.Strict, f.GlobalResult = nil, nil, nil, nil
+	f.Starts, f.Waits, f.Strict, f.GlobalResult, f.Stores = nil, nil, nil, nil, nil
 	if len(rest) == 0 {
 		return nil
 	}
 	more := rest[0]
 	rest = rest[1:]
-	if more == 0 || more&^(factStarts|factWaits|factStrict|factGlobalResult) != 0 {
+	if more == 0 || more&^(factStarts|factWaits|factStrict|factGlobalResult|factStores) != 0 {
 		return errors.New("unknown FuncFact fields")
 	}
 	if more&factStarts != 0 {
@@ -418,6 +429,14 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		}
 		if len(f.GlobalResult) == 0 {
 			return errors.New("corrupt FuncFact GlobalResult length")
+		}
+	}
+	if more&factStores != 0 {
+		if f.Stores, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if len(f.Stores) == 0 {
+			return errors.New("corrupt FuncFact Stores length")
 		}
 	}
 	if len(rest) != 0 {

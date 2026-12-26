@@ -20,7 +20,7 @@ import (
 // builtin that writes, through the variable itself or through what an imported function returns of
 // one (FuncFact.GlobalResult), or a call that hands the variable to a function known to write it.
 // What an interface method, an unknown function or the standard library does with a variable of
-// another package is not guessed at (foreignMutArg).
+// another package is not guessed at (storedArg).
 //
 // A program that sets http.DefaultClient.Timeout or flag.Usage at the start of main, or in a test,
 // writes it before anything can read it at the same time. Such writes are not reported (quiet.go).
@@ -100,25 +100,28 @@ func growsInPlace(v ssa.Value) bool {
 	return ok && s.High != nil && s.Max == nil
 }
 
-// foreignMutArg returns the variable of another package that argument v leads to, where the callee,
-// whose summary is sum, writes v. It answers only for what the summary has seen:
-//   - a callee without one is assumed to write all its arguments, and is left out;
-//   - so are the variables of the standard library, which are handed around freely (os.Stdout,
-//     rand.Reader, http.DefaultClient) and are safe to use so. A plain write to one is still seen;
-//   - and memory that brings its own lock or atomics: the callee may well take it.
-func (st *state) foreignMutArg(v ssa.Value, sum *summary) (ssautil.GlobalOrigin, bool) {
-	if v == nil || sum.pessimistic || st.cls.Shareable(v.Type()) {
-		return ssautil.GlobalOrigin{}, false
+// storedArg returns the package variable that argument v leads to, where callee stores to its parameter i.
+// It is asked where globalMutArg found none: for a variable of another package, and for one of this
+// package behind a map lookup or one of several results. The summary's "may write" (summary.writes) is too
+// much to go by there: it takes all that a parameter is ever joined with for one memory. So this answers
+// only for a store that was seen (storesTo), and not for
+//   - the variables of the standard library, which are handed around freely (os.Stdout, rand.Reader,
+//     http.DefaultClient) and are safe to use so. A plain write to one is still seen;
+//   - memory that brings its own lock or atomics: the callee may well take it.
+func (st *state) storedArg(v ssa.Value, callee *ssa.Function, i int) (ssautil.GlobalOrigin, bool) {
+	none := ssautil.GlobalOrigin{}
+	if v == nil || st.cls.Shareable(v.Type()) || !at(st.storesTo(callee), i) {
+		return none, false
 	}
 	if u := unwrapPublishedArg(v); u != nil && st.cls.Shareable(u.Type()) {
-		return ssautil.GlobalOrigin{}, false
+		return none, false
 	}
 	if _, guarded := st.slotOf(v); guarded {
-		return ssautil.GlobalOrigin{}, false
+		return none, false
 	}
 	origin, ok := st.globalOrigin(v)
 	if !ok {
-		return ssautil.GlobalOrigin{}, false
+		return none, false
 	}
 	t := v.Type()
 	var pkg *ssa.Package
@@ -127,13 +130,102 @@ func (st *state) foreignMutArg(v ssa.Value, sum *summary) (ssautil.GlobalOrigin,
 	} else {
 		pkg = origin.Getter.Pkg
 	}
-	if pkg == nil || pkg == st.ssa.Pkg || isStdPath(pkg.Pkg.Path()) || st.cls.Shareable(t) {
-		return ssautil.GlobalOrigin{}, false
+	if pkg == nil || pkg != st.ssa.Pkg && isStdPath(pkg.Pkg.Path()) || st.cls.Shareable(t) {
+		return none, false
 	}
 	if synchronises(t, map[types.Type]bool{}) || synchronises(v.Type(), map[types.Type]bool{}) {
-		return ssautil.GlobalOrigin{}, false
+		return none, false
 	}
 	return origin, true
+}
+
+func at(xs []bool, i int) bool { return i >= 0 && i < len(xs) && xs[i] }
+
+// storesTo is FuncFact.Stores of fn: the parameters that a store in fn, or in a function it calls, goes to
+// or to memory reached from by fields, elements and pointers. A recursive call adds nothing that is not
+// found without it, except where the parameters change places.
+func (st *state) storesTo(fn *ssa.Function) []bool {
+	if o := fn.Origin(); o != nil {
+		fn = o
+	}
+	if s, ok := st.stores[fn]; ok {
+		return s
+	}
+	if st.stores == nil {
+		st.stores = map[*ssa.Function][]bool{}
+	}
+	if len(fn.Blocks) == 0 {
+		var f FuncFact
+		if obj, ok := fn.Object().(*types.Func); ok && obj.Pkg() != nil && obj.Pkg() != st.pass.Pkg {
+			st.pass.ImportObjectFact(obj.Origin(), &f)
+		}
+		st.stores[fn] = f.Stores
+		return f.Stores
+	}
+	out := make([]bool, len(fn.Params))
+	st.stores[fn] = out
+	mark := func(addr ssa.Value) {
+		if i := reachedParam(addr, fn); i >= 0 {
+			if _, guarded := st.slotOf(addr); !guarded {
+				out[i] = true
+			}
+		}
+	}
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+		if w, ok := writeOf(ins); ok {
+			if !w.grows || growsInPlace(w.addr) {
+				mark(w.addr)
+			}
+			return
+		}
+		c, ok := ins.(ssa.CallInstruction)
+		if !ok || c.Common().IsInvoke() {
+			return
+		}
+		callee := c.Common().StaticCallee()
+		if callee == nil {
+			return
+		}
+		for i, s := range st.storesTo(callee) {
+			if s && i < len(c.Common().Args) {
+				mark(c.Common().Args[i])
+			}
+		}
+	})
+	return out
+}
+
+// reachedParam returns the parameter of fn that v is or is memory reached from, or -1. A parameter held in
+// a cell of its own, because its address is taken, is not itself what a store to the cell writes.
+func reachedParam(v ssa.Value, fn *ssa.Function) int {
+	for {
+		switch x := v.(type) {
+		case *ssa.Parameter:
+			for i, p := range fn.Params {
+				if p == x {
+					return i
+				}
+			}
+			return -1
+		case *ssa.UnOp:
+			if x.Op != token.MUL {
+				return -1
+			}
+			v = x.X
+		case *ssa.FieldAddr:
+			v = x.X
+		case *ssa.IndexAddr:
+			v = x.X
+		case *ssa.Lookup:
+			v = x.X
+		case *ssa.Slice:
+			v = x.X
+		case *ssa.ChangeType:
+			v = x.X
+		default:
+			return -1
+		}
+	}
 }
 
 // stdRoots are the first elements of the standard library's import paths. A module path need not have a
@@ -285,8 +377,8 @@ func (st *state) globalResults(fn *ssa.Function) []bool {
 // returnsOpenGlobal reports whether v is memory of a package variable that is not guarded and whose
 // writes no //gosree:unsafe accepts.
 func (st *state) returnsOpenGlobal(v ssa.Value) bool {
-	if st.cls.Shareable(v.Type()) {
-		return false
+	if st.cls.Shareable(v.Type()) || types.Identical(v.Type(), types.Universe.Lookup("error").Type()) {
+		return false // an error that is a package variable is a sentinel, which nobody writes to
 	}
 	if _, guarded := st.slotOf(v); guarded {
 		return false

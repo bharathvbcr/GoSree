@@ -389,3 +389,114 @@ func Send(ch chan int, any_ chan any, b *buf) { // want Send:"ownership summary"
 	defer cleanup()
 	analysistest.Run(t, dir, ownership.Analyzer, "b")
 }
+
+// What the walk back to a package variable goes through more of must not find one that is not there.
+func TestVariablesThatOnlyLookWritten(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"lib/lib.go": `package lib
+
+import "errors"
+
+type Rule struct {
+	Name string
+	Args []int
+}
+
+var rules = map[string]Rule{"a": {Args: []int{1}}}
+
+func Lookup(k string) (Rule, bool) { r, ok := rules[k]; return r, ok }
+
+var ErrGone = errors.New("gone")
+
+type OpError struct{ Op string }
+
+func (e *OpError) Error() string { return e.Op }
+
+func Open(ok bool) error {
+	if ok {
+		return &OpError{}
+	}
+	return ErrGone
+}
+
+var Shared = &Rule{Args: []int{1}}
+
+type Set struct {
+	first *Rule
+	all   []*Rule
+}
+
+func (s *Set) Add(r *Rule) { s.all = append(s.all, r) }
+
+// Count keeps r with s, so what is done with the one may be done with the other. It stores to s only.
+func Count(s *Set, r *Rule) int { s.first = r; s.Add(r); return len(r.Args) }
+
+func Clear(r *Rule) { reset(r, 0) }
+
+func reset(r *Rule, n int) { r.Args[n] = 0 }
+`,
+		"use/use.go": `package use
+
+import (
+	"errors"
+	"lib"
+)
+
+type opError struct{ op string }
+
+func (e *opError) Error() string { return e.op } // want Error:"ownership summary"
+
+var errClosed = errors.New("closed")
+
+func open(ok bool) error {
+	if ok {
+		return &opError{}
+	}
+	return errClosed
+}
+
+func sentinel() error {
+	err := open(true)
+	if e, ok := err.(*opError); ok {
+		e.op = "x"
+	}
+	other := lib.Open(true)
+	if e, ok := other.(*lib.OpError); ok {
+		e.Op = "x"
+	}
+	return err
+}
+
+func first(args []int, s *lib.Set) int { return args[0] }
+
+func readsAnElement(s *lib.Set) int {
+	r, ok := lib.Lookup("a")
+	if !ok {
+		return 0
+	}
+	r.Name = "b"
+	return first(r.Args, s)
+}
+
+func keeps() int { return lib.Count(&lib.Set{}, lib.Shared) }
+
+func clears() { lib.Clear(lib.Shared) } // want "SAFE006: package variable lib.Shared is written outside init"
+
+type env struct {
+	rule *lib.Rule
+	own  *lib.Rule
+}
+
+func otherField() {
+	e := &env{own: &lib.Rule{}}
+	e.rule = lib.Shared
+	e.own.Name = "x"
+	e.rule.Name = "x" // want "SAFE006: package variable lib.Shared is written outside init"
+}
+`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, ownership.Analyzer, "use")
+}

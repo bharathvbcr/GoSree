@@ -143,6 +143,17 @@ func GlobalRoot(v ssa.Value, budget int) (global *ssa.Global, found bool, cut bo
 	return o.Global, ok, cut
 }
 
+// GlobalRootNoElems is GlobalRoot without the steps through map lookups and the results of a call or
+// type assertion with more than one.
+func GlobalRootNoElems(v ssa.Value, budget int) (global *ssa.Global, found bool, cut bool) {
+	if budget <= 0 {
+		budget = DefaultGlobalWalkBudget
+	}
+	w := globalWalk{seen: map[ssa.Value]bool{}, budget: budget, noElems: true}
+	o, ok := w.root(v)
+	return o.Global, ok, w.cut
+}
+
 // GlobalOrigin is where a walk back to a package variable ended: at the variable itself, or at a
 // function without a body here that returns memory of one. Exactly one field is set.
 type GlobalOrigin struct {
@@ -171,6 +182,8 @@ type globalWalk struct {
 	budget int
 	cut    bool
 
+	noElems       bool // GlobalRootNoElems
+	oneOfSeveral  bool // the walk went through one of several results
 	returnsGlobal func(fn *ssa.Function, k int) bool
 }
 
@@ -187,6 +200,11 @@ func (w *globalWalk) root(v ssa.Value) (GlobalOrigin, bool) {
 		seen[v] = true
 		switch x := v.(type) {
 		case *ssa.Global:
+			// f returns ErrClosed or a new *PathError, and the caller writes to the error where it
+			// is a *PathError. That is never the sentinel.
+			if w.oneOfSeveral && types.Identical(types.Unalias(x.Type().(*types.Pointer).Elem()), types.Universe.Lookup("error").Type()) {
+				return GlobalOrigin{}, false
+			}
 			return GlobalOrigin{Global: x}, true
 		case *ssa.FieldAddr:
 			v = x.X
@@ -197,8 +215,15 @@ func (w *globalWalk) root(v ssa.Value) (GlobalOrigin, bool) {
 		case *ssa.Index:
 			v = x.X
 		case *ssa.Lookup:
+			if w.noElems {
+				return GlobalOrigin{}, false
+			}
 			v = x.X
 		case *ssa.Extract:
+			if w.noElems {
+				return GlobalOrigin{}, false
+			}
+			w.oneOfSeveral = true
 			switch t := x.Tuple.(type) {
 			case *ssa.Call:
 				return w.callResult(t, x.Index)
@@ -245,11 +270,15 @@ func (w *globalWalk) root(v ssa.Value) (GlobalOrigin, bool) {
 			if x.Op != token.MUL {
 				return GlobalOrigin{}, false
 			}
+			// What a local cell holds is what is stored in it: anywhere in it for a load of all of
+			// it, and in the field or as a whole for a load of one field.
 			var alloc *ssa.Alloc
+			field := -1
 			if a, ok := x.X.(*ssa.Alloc); ok {
 				alloc = a
 			} else if fa, ok := x.X.(*ssa.FieldAddr); ok {
 				alloc, _ = fa.X.(*ssa.Alloc)
+				field = fa.Field
 			}
 			if alloc != nil && alloc.Referrers() != nil {
 				for _, ref := range *alloc.Referrers() {
@@ -258,7 +287,7 @@ func (w *globalWalk) root(v ssa.Value) (GlobalOrigin, bool) {
 							return g, true
 						}
 					}
-					if fa, ok := ref.(*ssa.FieldAddr); ok && fa.Referrers() != nil {
+					if fa, ok := ref.(*ssa.FieldAddr); ok && fa.Referrers() != nil && (field < 0 || fa.Field == field) {
 						for _, r2 := range *fa.Referrers() {
 							if st, ok := r2.(*ssa.Store); ok && st.Addr == fa {
 								if g, ok := w.root(st.Val); ok {
@@ -310,7 +339,11 @@ func (w *globalWalk) callResult(call *ssa.Call, idx int) (GlobalOrigin, bool) {
 			if g, ok := w.root(ret.Results[idx]); ok {
 				return g, true
 			}
-			if pi := elemParamRootIndex(ret.Results[idx], callee); pi >= 0 && pi < len(call.Call.Args) {
+			index := elemParamRootIndex
+			if w.noElems {
+				index = ParamRootIndex
+			}
+			if pi := index(ret.Results[idx], callee); pi >= 0 && pi < len(call.Call.Args) {
 				if g, ok := w.root(call.Call.Args[pi]); ok {
 					return g, true
 				}
