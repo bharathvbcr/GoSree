@@ -9,14 +9,88 @@ import (
 )
 
 // TestContextUses: context.WithValue moves the value it stores unless every use of the context is known
-// to stay with this goroutine. Every function here that has a race in it is reported.
+// to stay with this goroutine. Every function here that has a race in it is reported,
+// except joined.
 //
 // unseen, callees and callbacks lead the context to a goroutine in some roundabout way; kept is mostly
 // contexts that stay. In owned the value is shared before it is stored, or goes to another goroutine on
-// some other way through the function, and in rounds the functions loop. The reports in h5, k9 and l6 are false alarms, as they are for
-// any stored value.
+// some other way through the function, and in rounds the functions loop. ordinary has middlewares
+// that go on using the value after the handler returned. The reports in h5, k9 and l6 are false alarms,
+// as they are for any stored value.
 func TestContextUses(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"ordinary/ordinary.go": `package ordinary
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+)
+
+type key struct{}
+type stats struct {
+	Start time.Time
+	Tags  map[string]string
+	Steps []string
+}
+
+func Capture(next http.Handler, out io.Writer) http.Handler { // want Capture:"ownership summary"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf := &bytes.Buffer{}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), key{}, buf)))
+		buf.WriteString("end")
+		fmt.Fprintln(out, buf.String())
+	})
+}
+
+func Stats(next http.Handler, out io.Writer) http.Handler { // want Stats:"ownership summary"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		st := &stats{Start: time.Now(), Tags: map[string]string{}}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), key{}, st)))
+		st.Tags["path"] = r.URL.Path
+		st.Steps = append(st.Steps, "end")
+		fmt.Fprintln(out, time.Since(st.Start), strings.Join(st.Steps, ","))
+	})
+}
+
+func Session(next http.Handler, out io.Writer) http.Handler { // want Session:"ownership summary"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sess := map[string][]string{}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), key{}, sess)))
+		delete(sess, "flash")
+		var names []string
+		for k, v := range sess {
+			sort.Strings(v)
+			names = append(names, k)
+		}
+		slices.Sort(names)
+		fmt.Fprintln(out, len(sess), names)
+	})
+}
+
+type tErr struct{ t *stats }
+
+func (e *tErr) Error() string { e.t.Steps = nil; return "" } // want Error:"ownership summary"
+
+func use(c context.Context) { c.Value(key{}).(*stats).Steps = nil }
+func show(e error)          { _ = e.Error() }
+
+// A known miss: an error is taken as safe to share, so what is in it is not followed.
+func joined() {
+	st := &stats{}
+	c := context.WithValue(context.Background(), key{}, st)
+	e := errors.Join(&tErr{st})
+	go show(e)
+	use(c)
+}
+`,
 		"rounds/rounds.go": `package rounds
 
 import (
@@ -739,7 +813,7 @@ func m8() {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	analysistest.Run(t, dir, ownership.Analyzer, "unseen", "callees", "callbacks", "kept", "owned", "rounds")
+	analysistest.Run(t, dir, ownership.Analyzer, "unseen", "callees", "callbacks", "kept", "owned", "rounds", "ordinary")
 }
 
 func TestContextWithValueEscapeGating(t *testing.T) {

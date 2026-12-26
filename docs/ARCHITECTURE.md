@@ -238,6 +238,8 @@ stateDiagram-v2
   - Enforces that memory marked `//gosree:guarded_by mu` is never accessed unless `mu` is held.
   - Verifies that functions annotated `//gosree:holds mu` are invoked with `mu` locked. A `go` call to such a function never counts as holding the lock, and a `defer` counts only if the lock is held at every reachable return and no later-registered `defer` releases it first (`checkGuardedFunc`). A `//gosree:holds` helper that unlocks the mutex directly or through a callee that releases it is reported as malformed (`SAFE007`).
   - Lock and unlock calls made through a bound method value (`f := mu.Lock; f()`) are recognised (`lockOp`).
+  - A call of a builtin forgets the held package mutexes, as a call of something unknown does, except those that have no other name and are only unlocked by functions that locked them, with no `TryLock` result tested after an unlock ([`lockalias.go`](../passes/ownership/lockalias.go)).
+  - Where such a mutex is kept, guarded memory that a deferred call, a `go` statement or a closure uses, and a return that may leave the mutex locked, are also judged by the walk that forgets it ([`lateuse.go`](../passes/ownership/lateuse.go), `exitLeaksForgetting`).
 - **Self-Racing Handler Analysis (`SAFE008`):**
   - HTTP handlers registered with `net/http` execute concurrently across requests ([`passes/ownership/handlerwrite.go`](../passes/ownership/handlerwrite.go)).
   - Flags writes to shared receiver state or captured variables unless protected by `//gosree:guarded_by`.
