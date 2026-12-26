@@ -232,7 +232,7 @@ Types declared `//gosree:imm` must be deeply immutable:
 
 > [!NOTE]
 > **Diagnostic Category: `SAFE005-incomplete`**
-> Emitted with `Diagnostic.Category = "SAFE005-incomplete"` (message prefix `SAFE005: `) where the check gave up before it had an answer: the walk back from a written value to the `Load` it may have come from visited 4096 values without reaching an end. The check found no write through loaded memory there and did not rule one out, and says so at that line instead of passing it. Split the expression, or mark the line `//gosree:unsafe` with the reason it is safe.
+> Emitted with `Diagnostic.Category = "SAFE005-incomplete"` (message prefix `SAFE005: `) where the check gave up before it had an answer: the walk back from a written value to the `Load` it may have come from visited 4096 values, or took 1,048,576 steps through the functions it met, without reaching an end. The check found no write through loaded memory there and did not rule one out, and says so at that line instead of passing it. Split the expression, or mark the line `//gosree:unsafe` with the reason it is safe.
 > The same category is reported at a function whose returns the check could not settle: a function that calls itself with two pointer parameters swapped gives a different answer for "what does it return" on every pass, and after 8 passes the last answer is used. A write to `imm` memory through that function's result may then be missed or reported against the wrong value.
 > And it is reported at a call through a function value that passes shared loaded memory, where the trace of which functions the value may be was cut (it comes through more than 14 steps or from more than 96 values): the ones found are checked for writes, the others are not. A callee the trace cannot find for any other reason is not reported. The same holds for a call of an interface method that passes shared loaded memory, as an argument or as its receiver: the check follows it into the method of each type the receiver may be, reports a trace of the receiver that was cut, and says nothing about types it cannot see (a receiver that comes in from outside the package).
 > The same cut is reported at a call whose result one of the callees not reached may have loaded from a shared container: writes through that result are then not checked. It is reported only where the result is of a type that is not safe to share, and for an interface method only where a loading method of that name and signature exists: a container's, or one of the package under analysis that returns loaded memory (compared under the same condition as for `SAFE002-incomplete`). A method of the package that returns what a container holds makes its result loaded memory when it is called through an interface as when it is called directly.
@@ -368,8 +368,8 @@ The same holds for a slice, map or struct that a getter, constructor or closure 
 
 > [!NOTE]
 > **Diagnostic Category: `SAFE008-incomplete`**
-> Emitted with `Diagnostic.Category = "SAFE008-incomplete"` (message prefix `SAFE008: `) where the handler check reached one of its two bounds before it finished, so a write may be unreported:
-> - at a line of the handler or of a function it calls, when the walk back from a value used there visited 4096 values without reaching an end (`where a value used here comes from could not be followed to the end`);
+> Emitted with `Diagnostic.Category = "SAFE008-incomplete"` (message prefix `SAFE008: `) where the handler check reached one of its bounds before it finished, so a write may be unreported:
+> - at a line of the handler or of a function it calls, when the walk back from a value used there visited 4096 values, or took 1,048,576 steps through the functions it met, without reaching an end (`where a value used here comes from could not be followed to the end`);
 > - at the registration, when the check scanned 10000 function bodies with shared memory still to follow (`the write check of the handler registered with ... stopped after scanning ...`).
 >
 > A check that stopped early is reported, never passed as clean. It is a separate category so it is counted apart from the writes the check did find, and never merged with one of them at the same position.
@@ -436,7 +436,7 @@ Memory marked with `//gosree:guarded_by <mu>` may only be accessed while `<mu>` 
 
 > [!NOTE]
 > **Diagnostic Category: `SAFE009-incomplete`**
-> Emitted with `Diagnostic.Category = "SAFE009-incomplete"` (message prefix `SAFE009: `) at a write where the walk back to the memory written visited 4096 values without reaching an end, so a write to guarded memory without its mutex may be unreported there.
+> Emitted with `Diagnostic.Category = "SAFE009-incomplete"` (message prefix `SAFE009: `) at a write where the walk back to the memory written visited 4096 values, or took 1,048,576 steps through the functions it met, without reaching an end, so a write to guarded memory without its mutex may be unreported there.
 
 ### Failing Example
 ```go
