@@ -99,6 +99,9 @@ func (st *state) joins(g *graph, t transfer) joinSet {
 		for _, w := range waitCalls(g.fn, c.Call.Args[0], "", "(*os/exec.Cmd).Wait", st) {
 			j.addInstr(w)
 		}
+		for _, e := range failedEdges(c) {
+			j.addEdge(e)
+		}
 		st.joinCache[key] = j
 		return j
 	}
@@ -112,6 +115,77 @@ func (st *state) joins(g *graph, t transfer) joinSet {
 	}
 	st.joinCache[key] = j
 	return j
+}
+
+// failedEdges returns the edges taken only where the error that c returned is not nil. A Start that fails has
+// started no goroutine: it starts them last.
+func failedEdges(c *ssa.Call) []cfgEdge {
+	var out []cfgEdge
+	// branch adds the edges that cond, which tells whether there is an error, decides on.
+	branch := func(cond ssa.Value, failed int) {
+		for _, r := range *cond.Referrers() {
+			if br, ok := r.(*ssa.If); ok && br.Block().Succs[0] != br.Block().Succs[1] {
+				out = append(out, cfgEdge{br.Block(), br.Block().Succs[failed]})
+			}
+		}
+	}
+	for _, err := range append(readBack(c), c) {
+		for _, r := range *err.Referrers() {
+			switch r := r.(type) {
+			case *ssa.BinOp:
+				if r.Op == token.NEQ && isNilComparison(r, err) {
+					branch(r, 0)
+				} else if r.Op == token.EQL && isNilComparison(r, err) {
+					branch(r, 1)
+				}
+			case *ssa.Call:
+				if f := r.Call.StaticCallee(); f != nil && r.Call.Args[0] == err {
+					if obj, ok := f.Object().(*types.Func); ok && (obj.FullName() == "errors.As" || obj.FullName() == "errors.Is" && isError(r.Call.Args[1])) {
+						branch(r, 0)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// isError reports whether v is an error for certain, and not nil: errors.Is finds nil in nil. A package's
+// error variable is taken to be set.
+func isError(v ssa.Value) bool {
+	switch v := v.(type) {
+	case *ssa.MakeInterface:
+		return true
+	case *ssa.UnOp:
+		_, global := v.X.(*ssa.Global)
+		return global && v.Op == token.MUL
+	}
+	return false
+}
+
+// readBack returns the reads of v from a variable it was stored in, as far as the end of the block and the
+// next store or call, which may set the variable too.
+func readBack(v *ssa.Call) []ssa.Value {
+	var out []ssa.Value
+	for _, r := range *v.Referrers() {
+		st, ok := r.(*ssa.Store)
+		if !ok || st.Val != v {
+			continue
+		}
+		instrs := st.Block().Instrs
+		for _, ins := range instrs[slices.Index(instrs, ssa.Instruction(st))+1:] {
+			if _, ok := ins.(ssa.CallInstruction); ok {
+				break
+			}
+			if next, ok := ins.(*ssa.Store); ok && next.Addr == st.Addr {
+				break
+			}
+			if u, ok := ins.(*ssa.UnOp); ok && u.Op == token.MUL && u.X == st.Addr {
+				out = append(out, u)
+			}
+		}
+	}
+	return out
 }
 
 func (st *state) computeJoins(g *graph, sp spawnSite) joinSet {
