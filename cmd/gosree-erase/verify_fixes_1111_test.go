@@ -300,3 +300,32 @@ func TestParseObjdumpOutputMethodAndGenericHeaders(t *testing.T) {
 		t.Fatal("expected parseObjdumpOutput to reject a forbidden pointer-receiver cap method")
 	}
 }
+
+// TestVerifyDottedImportPath: the compiler writes the dots after the last slash of an import path as
+// %2e in symbol names, for a command and for a library.
+func TestVerifyDottedImportPath(t *testing.T) {
+	for _, pkg := range []string{"main", "p"} {
+		t.Run(pkg, func(t *testing.T) {
+			dir := t.TempDir()
+			src := "package " + pkg + "\n\nimport (\n\t\"example.com/mod.v2/dep\"\n\t\"github.com/bharathvbcr/gosree/cap\"\n)\n\n" +
+				"func work(p cap.Mut[int]) int { return *cap.Move(p) + dep.N() }\n\nfunc main() { n := 1; println(work(&n)) }\n"
+			for name, data := range map[string]string{
+				"go.mod": "module example.com/mod.v2\n\ngo 1.27\n\nrequire github.com/bharathvbcr/gosree v0.0.0\n\n" +
+					"replace github.com/bharathvbcr/gosree => ./gosree_stub\n",
+				"main.go":                src,
+				"dep/dep.go":             "package dep\n\nfunc N() int { return 1 }\n",
+				"gosree_stub/go.mod":     "module github.com/bharathvbcr/gosree\n\ngo 1.27\n",
+				"gosree_stub/cap/cap.go": canonicalCapSource,
+			} {
+				mustWrite(t, filepath.Join(dir, filepath.FromSlash(name)), data)
+			}
+			rep, err := VerifyDirectoryEquivalence(dir, map[string][]byte{"main.go": []byte(src)}, Erase)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.DisassembledFuncs == 0 {
+				t.Error("no function was compared")
+			}
+		})
+	}
+}
