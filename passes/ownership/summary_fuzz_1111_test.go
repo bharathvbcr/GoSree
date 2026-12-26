@@ -50,6 +50,8 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"waits field cut":    append(append([]byte{}, factPrefix...), 0, factWaits, 1, 0, 2, 'w'),
 		"huge waits":         append(append(append([]byte{}, factPrefix...), 0, factWaits), huge...),
 		"left over waits":    append(append([]byte{}, factPrefix...), 0, factWaits, 1, 0, 0, 0),
+		"no heldWrites":      append(append([]byte{}, factPrefix...), 0, factHeldWrites, 0),
+		"huge heldWrites":    append(append(append([]byte{}, factPrefix...), 0, factHeldWrites), huge...),
 		"empty":              {},
 		"flags only":         {0},
 	}
@@ -81,6 +83,7 @@ func FuzzFuncFactDecode(f *testing.F) {
 		{CallForwards: []callForwardRule{{targetParam: 1, slot: 0, argParam: 0}}},
 		{Starts: []startEffect{{callback: 1, sync: 0, field: "wg"}, {callback: 200, repeated: true, sync: -1}}},
 		{Leaks: []bool{true}, CallForwards: []callForwardRule{{targetParam: 1, slot: 0, argParam: 0}}, Waits: []waitEffect{{sync: 0, field: "wg"}, {sync: 1}}},
+		{Leaks: []bool{true}, CallForwards: []callForwardRule{{targetParam: 1, slot: 0, argParam: 0}}, HeldWrites: []bool{true}},
 	}
 	for _, s := range seeds {
 		raw, err := s.GobEncode()

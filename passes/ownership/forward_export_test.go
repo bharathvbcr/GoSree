@@ -37,6 +37,17 @@ func wait(wg *sync.WaitGroup) { wg.Wait() }
 var kept *int // want "SAFE006"
 
 func Keeps(f func(*int), p *int) { kept = p; f(p) }
+
+func Both(f, g func(*int), p *int) { f(p); g(p) }
+func Retry(n int, f func(*int) error, p *int) error {
+	var err error
+	for range n {
+		if err = f(p); err == nil {
+			return nil
+		}
+	}
+	return err
+}
 `,
 		"middle/middle.go": `package middle
 
@@ -101,7 +112,10 @@ func receives() {
 	*p = 1
 }
 
-type server struct{ wg sync.WaitGroup }
+type server struct {
+	wg   sync.WaitGroup
+	last *int
+}
 
 func (s *server) run(p *int) {
 	s.wg.Add(1)
@@ -112,6 +126,63 @@ func (s *server) run(p *int) {
 func waitsHere(s *server)           { p := new(int); helper.Apply(s.run, p); s.wg.Wait(); *p = 1 }
 func waitsHereLocal(s *server)      { p := new(int); local(s.run, p); s.wg.Wait(); *p = 1 }
 func doesNotWait(s *server)         { p := new(int); helper.Apply(s.run, p); *p = 1 } // want "SAFE003"
+
+// A use after something that may have waited is not reported, but a move is (SAFE004).
+func movedOn(mu *sync.Mutex, out chan *int) {
+	p := new(int)
+	helper.Apply(start, p)
+	mu.Lock()
+	mu.Unlock()
+	out <- p // want "SAFE004"
+}
+
+func (s *server) runErr(p *int) error { s.run(p); return nil } // want "SAFE002"
+func (s *server) keepAndRun(p *int)   { s.last = p; s.run(p) } // want "SAFE002"
+func (s *server) close()              { s.wg.Wait() }
+
+func keptToo(s *server, out chan *int) {
+	p := new(int)
+	helper.Apply(s.keepAndRun, p)
+	s.wg.Wait()
+	out <- p // want "SAFE004"
+}
+
+func oneOfTwo(b bool, mu *sync.Mutex, out chan *int) {
+	p := new(int)
+	f := start
+	if b {
+		f = (&server{}).keepAndRun
+	}
+	helper.Apply(f, p)
+	mu.Lock()
+	mu.Unlock()
+	out <- p // want "SAFE004"
+}
+
+func both(out chan *int) {
+	p := new(int)
+	helper.Both(start, read, p)
+	out <- p // want "SAFE004"
+	q := new(int)
+	helper.Both(read, start, q)
+	out <- q // want "SAFE004"
+}
+
+// close waits, and where the call failed the goroutine may not have been started.
+func closed(s *server) { p := new(int); _ = helper.Retry(3, s.runErr, p); s.close(); *p = 1 }
+func failed(s *server) {
+	p := new(int)
+	if err := helper.Retry(3, s.runErr, p); err != nil {
+		*p = 1
+	}
+}
+func notClosed(s *server) { p := new(int); _ = helper.Retry(3, s.runErr, p); *p = 1 } // want "SAFE003"
+func notFailed(s *server) {
+	p := new(int)
+	if err := helper.Retry(3, s.runErr, p); err == nil {
+		*p = 1 // want "SAFE003"
+	}
+}
 
 // Known misses: a method of an interface, and a helper that also keeps the argument.
 func method() { p := new(int); helper.Method(taker{}, p); *p = 1 }

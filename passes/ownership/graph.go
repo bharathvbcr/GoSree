@@ -94,28 +94,31 @@ type transfer struct {
 	// (keptInContext). If this function owns the value, it may go on using it (checkKept).
 	kept bool
 	// abroad: a function that another package's function was given transfers v (exportedForwards).
-	// That may wait for its goroutine by a WaitGroup or a channel of its own, so a use after a
-	// synchronisation point is not reported.
+	// That may wait for its goroutine by a WaitGroup or a channel of its own, and may have started none
+	// if it returned an error, so a use after something that may wait, or where the call failed, is not
+	// reported (abroadJoins).
 	abroad bool
 }
 
 type graph struct {
-	st         *state
-	fn         *ssa.Function
-	alias      *alias.Graph[[]event]
-	transfers  []transfer
-	keptAt     map[ssa.Instruction]bool // the instructions of the transfers that are kept
-	final      map[ssa.Value]bool
-	ownedFree  bool
-	rev        map[*node][]*node
-	defers     []*ssa.Defer
-	idx        map[ssa.Instruction]int
-	regions    map[*node]map[*node]bool
-	regionVals map[*node][]ssa.Value
-	classVals  map[*node][]ssa.Value
-	reach      *cfgReach
-	regStack   []*node
-	astIdx     *funcASTIndex
+	st        *state
+	fn        *ssa.Function
+	alias     *alias.Graph[[]event]
+	transfers []transfer
+	keptAt    map[ssa.Instruction]bool // the instructions of the transfers that are kept
+	// heldWritten are the arguments of calls for which the callee's heldWrites holds.
+	heldWritten []ssa.Value
+	final       map[ssa.Value]bool
+	ownedFree   bool
+	rev         map[*node][]*node
+	defers      []*ssa.Defer
+	idx         map[ssa.Instruction]int
+	regions     map[*node]map[*node]bool
+	regionVals  map[*node][]ssa.Value
+	classVals   map[*node][]ssa.Value
+	reach       *cfgReach
+	regStack    []*node
+	astIdx      *funcASTIndex
 	// cutCalls are the calls whose callees could not all be found while they pass an argument one
 	// of them could publish (applyCallContract). checkTransfers reports them (TransferCut).
 	cutCalls []ssa.Instruction
@@ -1515,7 +1518,14 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 			}
 			g.transferWithOp(ins, a, token.NoPos, idx, spec.what)
 			if callee := canonicalBodyFn(cc.StaticCallee()); callee != nil {
-				g.transfers[len(g.transfers)-1].abroad = len(callee.Blocks) == 0 || g.st.contracts.forwardsAbroad[callee]
+				if len(callee.Blocks) == 0 || g.st.contracts.forwardsAbroad[callee] {
+					// Not all uses after the call are reported (transfer.abroad), so the argument
+					// stays one that the callee may also have kept: a later move of it is SAFE004.
+					g.transfers[len(g.transfers)-1].abroad = true
+					if !rc.alsoEscapes(idx) {
+						rc.escapeArgs = append(slices.Clip(rc.escapeArgs), idx)
+					}
+				}
 			}
 			g.writtenCaptures(ins, a, "captured by a closure "+spec.what+", which may write it")
 		}
@@ -1647,6 +1657,9 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				if argLeaks {
 					g.add(g.val(a), g.forwardedEscape(ins, cc, i, a, desc))
 				}
+			}
+			if slices.ContainsFunc(sums, func(s *summary) bool { return s.heldWrites(i + 1) }) {
+				g.heldWritten = append(g.heldWritten, a)
 			}
 			argWrites := promised.writes(i+1) && (!complete || len(sums) == 0 || slices.ContainsFunc(sums, func(s *summary) bool { return s.writes(i + 1) }))
 			if argWrites && (!hasContract || !rc.suppressWrite) {
@@ -1803,6 +1816,9 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				e.byContract = g.handedOn(cc, fn, i, a)
 			}
 			g.add(an, e)
+		}
+		if sum.heldWrites(i) {
+			g.heldWritten = append(g.heldWritten, a)
 		}
 		if sum.writes(i) && (!hasContract || !rc.suppressWrite) {
 			g.written(ins, a, "passed to "+name+", which may write it"+note)
@@ -2000,6 +2016,9 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
 		} else if name, ok := which(func(s *summary) bool { return s.leaks(i) }); ok {
 			g.add(an, g.forwardedEscape(ins, cc, i, a, "passed to "+name+", which may retain or share it"))
+		}
+		if _, ok := which(func(s *summary) bool { return s.heldWrites(i) }); ok {
+			g.heldWritten = append(g.heldWritten, a)
 		}
 		if name, ok := which(func(s *summary) bool { return s.writes(i) }); ok && (!hasContract || !rc.suppressWrite) {
 			g.written(ins, a, "passed to "+name+", which may write it")
@@ -2755,6 +2774,9 @@ func (g *graph) callOfGlobalFact(ins ssa.Instruction, cc *ssa.CallCommon, result
 			g.writtenCaptures(ins, a, "captured by a closure passed to "+name+", which may write it")
 		case sum.leaks(i):
 			g.add(an, g.forwardedEscape(ins, cc, i, a, "passed to "+name+", which may retain or share it"))
+		}
+		if sum.heldWrites(i) {
+			g.heldWritten = append(g.heldWritten, a)
 		}
 		if sum.writes(i) && (!hasContract || !rc.suppressWrite) {
 			g.written(ins, a, "passed to "+name+", which may write it")

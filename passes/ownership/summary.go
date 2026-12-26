@@ -83,6 +83,9 @@ type FuncFact struct {
 	// or that may run at the same time as themselves, and what it waits for (wrapper.go).
 	Starts []startEffect
 	Waits  []waitEffect
+	// HeldWrites[i]: the function may write memory reachable from argument i by way of a variable that a
+	// function literal captured. Writes[i] does not say so.
+	HeldWrites []bool
 }
 
 // The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
@@ -91,6 +94,7 @@ const (
 	factCallForwards = 1 << 0
 	factStarts       = 1 << 1
 	factWaits        = 1 << 2
+	factHeldWrites   = 1 << 4 // 1 << 3 is taken by work that is not merged yet
 )
 
 // AFact marks FuncFact as an analysis fact.
@@ -215,6 +219,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if len(f.Waits) > 0 {
 		more |= factWaits
 	}
+	if len(f.HeldWrites) > 0 {
+		more |= factHeldWrites
+	}
 	if more != 0 {
 		buf = append(buf, more)
 	}
@@ -231,6 +238,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	}
 	if len(f.Waits) > 0 {
 		buf = appendWaits(buf, f.Waits)
+	}
+	if len(f.HeldWrites) > 0 {
+		buf = appendBoolBits(buf, f.HeldWrites)
 	}
 	return buf, nil
 }
@@ -406,13 +416,13 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.Moves = nil
 	}
-	f.CallForwards = nil
+	f.CallForwards, f.HeldWrites = nil, nil
 	if len(rest) == 0 {
 		return nil
 	}
 	more := rest[0]
 	rest = rest[1:]
-	if more == 0 || more&^(factCallForwards|factStarts|factWaits) != 0 {
+	if more == 0 || more&^(factCallForwards|factStarts|factWaits|factHeldWrites) != 0 {
 		return errors.New("unknown FuncFact fields")
 	}
 	if more&factCallForwards != 0 {
@@ -428,6 +438,14 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	if more&factWaits != 0 {
 		if f.Waits, rest, err = readWaits(rest); err != nil {
 			return err
+		}
+	}
+	if more&factHeldWrites != 0 {
+		if f.HeldWrites, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if len(f.HeldWrites) == 0 {
+			return errors.New("empty FuncFact HeldWrites")
 		}
 	}
 	if len(rest) != 0 {
@@ -631,8 +649,13 @@ type summary struct {
 	leakFree      []bool
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
-	writeParam     []bool
-	writeFree      []bool
+	writeParam []bool
+	writeFree  []bool
+	// heldWriteParam[i] / heldWriteFree[j]: the function may write memory that parameter i, or the value
+	// of captured variable j, leads to by way of a variable that a function literal captured. writeParam
+	// does not have those writes: they count as writes of the variable (heldwrite.go).
+	heldWriteParam []bool
+	heldWriteFree  []bool
 	readParam      []bool
 	readFree       []bool
 	reflectParam   []bool
@@ -793,16 +816,18 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		movesParam:    make([]bool, len(fn.Params)),
 		leakFree:      make([]bool, len(fn.FreeVars)),
 
-		writeParam:   make([]bool, len(fn.Params)),
-		writeFree:    make([]bool, len(fn.FreeVars)),
-		readParam:    make([]bool, len(fn.Params)),
-		readFree:     make([]bool, len(fn.FreeVars)),
-		reflectParam: make([]bool, len(fn.Params)),
-		reflectFree:  make([]bool, len(fn.FreeVars)),
-		releaseParam: make([]bool, len(fn.Params)),
-		releaseFree:  make([]bool, len(fn.FreeVars)),
-		fresh:        true,
-		freshResult:  fr,
+		writeParam:     make([]bool, len(fn.Params)),
+		writeFree:      make([]bool, len(fn.FreeVars)),
+		heldWriteParam: make([]bool, len(fn.Params)),
+		heldWriteFree:  make([]bool, len(fn.FreeVars)),
+		readParam:      make([]bool, len(fn.Params)),
+		readFree:       make([]bool, len(fn.FreeVars)),
+		reflectParam:   make([]bool, len(fn.Params)),
+		reflectFree:    make([]bool, len(fn.FreeVars)),
+		releaseParam:   make([]bool, len(fn.Params)),
+		releaseFree:    make([]bool, len(fn.FreeVars)),
+		fresh:          true,
+		freshResult:    fr,
 	}
 	for i, p := range fn.Params {
 		s.isoParam[i] = st.isIsoParam(p)
@@ -911,6 +936,7 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		crossesParam:     f.Crosses,
 		movesParam:       f.Moves,
 		writeParam:       f.Writes,
+		heldWriteParam:   f.HeldWrites,
 		readParam:        f.Reads,
 		reflectParam:     f.ReflectsStruct,
 		releaseParam:     f.Releases,
@@ -985,6 +1011,8 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		crossesParam:   make([]bool, n),
 		movesParam:     make([]bool, n),
 		writeParam:     make([]bool, n),
+		heldWriteParam: make([]bool, n),
+		heldWriteFree:  make([]bool, len(w.FreeVars)),
 		readParam:      make([]bool, n),
 		reflectParam:   make([]bool, n),
 		releaseParam:   make([]bool, n),
@@ -1006,6 +1034,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		s.crossesParam[i] = ms.crosses(i + shift)
 		s.movesParam[i] = ms.moves(i + shift)
 		s.writeParam[i] = ms.writes(i + shift)
+		s.heldWriteParam[i] = ms.heldWrites(i + shift)
 		s.readParam[i] = ms.reads(i + shift)
 		s.reflectParam[i] = ms.reflectsStruct(i + shift)
 		s.releaseParam[i] = ms.releases(i + shift)
@@ -1031,6 +1060,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		// called; a captured variable has no such fact, so it is retained.
 		s.leakFree[0] = ms.leaks(0) || ms.isIso(0) || ms.spawns(0)
 		s.writeFree[0] = ms.writes(0)
+		s.heldWriteFree[0] = ms.heldWrites(0)
 		s.readFree[0] = ms.reads(0)
 		s.reflectFree[0] = ms.reflectsStruct(0)
 		s.releaseFree[0] = ms.releases(0)
@@ -1282,6 +1312,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			s.releaseFree[j] = s.releaseFree[j] || fwdHas(g, n, isRelease)
 		}
 	}
+	st.heldWrites(fn, g, s)
 	if obj, ok := fn.Object().(*types.Func); ok {
 		switch obj.FullName() {
 		case "reflect.ValueOf":
@@ -1499,6 +1530,7 @@ func sameSummary(a, b *summary) bool {
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
 		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) &&
+		slices.Equal(a.heldWriteParam, b.heldWriteParam) && slices.Equal(a.heldWriteFree, b.heldWriteFree) &&
 		slices.Equal(a.readParam, b.readParam) && slices.Equal(a.readFree, b.readFree) &&
 		slices.Equal(a.reflectParam, b.reflectParam) && slices.Equal(a.reflectFree, b.reflectFree) &&
 		slices.Equal(a.releaseParam, b.releaseParam) && slices.Equal(a.releaseFree, b.releaseFree) &&
@@ -1676,6 +1708,8 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.leakFree = orInto(prev.leakFree, next.leakFree)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)
+	out.heldWriteParam = orInto(prev.heldWriteParam, next.heldWriteParam)
+	out.heldWriteFree = orInto(prev.heldWriteFree, next.heldWriteFree)
 	out.readParam = orInto(prev.readParam, next.readParam)
 	out.readFree = orInto(prev.readFree, next.readFree)
 	out.reflectParam = orInto(prev.reflectParam, next.reflectParam)

@@ -412,6 +412,10 @@ func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, hasRulePa
 	case "rob", "ref":
 		a.applyBorrow(lead, verb, args, target, BorrowRob)
 	case "noescape", "readonly":
+		if i := strings.Index(a.c.Text[len(Prefix):], "//") + len(Prefix); i > len(Prefix) && strings.HasPrefix(a.c.Text[i:], Prefix) {
+			a.malformed("%s%s has %s after it on the same line, where it is a remark: put it on a line of its own", lead, verb, quoted(a.c.Text[i:]))
+			return
+		}
 		a.applyIfaceEffect(lead, verb, args, target, ifaceOf)
 	default:
 		a.unknown(lead, verb)

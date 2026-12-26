@@ -75,3 +75,8 @@ func local() {
 // gosree: read-only values are fine to share, says this prose.
 
 //gosree:read-only // want `SAFE007: unknown directive //gosree:read-only \(did you mean //gosree:readonly\?`
+
+type TwoOnALine interface {
+	/* want `SAFE007: //gosree:noescape has //gosree:readonly after it on the same line` */ //gosree:noescape //gosree:readonly
+	Neither(e *int)
+}

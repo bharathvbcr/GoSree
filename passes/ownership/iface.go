@@ -132,6 +132,9 @@ func (st *state) checkPromises(fn *ssa.Function) {
 	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		switch x := ins.(type) {
 		case *ssa.MakeInterface:
+			if onlyCompared(x) {
+				return
+			}
 			st.checkPromisesOf(x, x.X.Type(), x.Type())
 		case *ssa.ChangeInterface:
 			st.checkPromisesOf(x, x.X.Type(), x.Type())
@@ -152,6 +155,21 @@ func (st *state) checkPromises(fn *ssa.Function) {
 	})
 }
 
+// onlyCompared reports whether x is made to compare an interface with a concrete value.
+func onlyCompared(x *ssa.MakeInterface) bool {
+	compared := false
+	for _, r := range *x.Referrers() {
+		switch r.(type) {
+		case *ssa.DebugRef:
+		case *ssa.BinOp:
+			compared = true
+		default:
+			return false
+		}
+	}
+	return compared
+}
+
 func (st *state) checkPromisesOf(ins ssa.Instruction, from, to types.Type) {
 	iface, ok := to.Underlying().(*types.Interface)
 	if !ok || types.Identical(from, to) {
@@ -168,12 +186,15 @@ func (st *state) checkPromisesOf(ins ssa.Instruction, from, to types.Type) {
 			continue
 		}
 		for i := range want.NoEscape {
+			if i > 0 && st.cls.Shareable(m.Signature().Params().At(i-1).Type()) {
+				continue // of no use to a caller; T in a generic method, where it is int here, may be memory
+			}
 			if want.NoEscape[i] {
 				if why := noEscapeViolation(have, i); why != "" {
 					st.brokenPromise(ins, to, from, m, impl, "//gosree:noescape", "but in %s "+argName(m, i)+" "+why)
 				}
 			}
-			if want.ReadOnly[i] && have.writes(i) {
+			if want.ReadOnly[i] && (have.writes(i) || have.heldWrites(i)) {
 				st.brokenPromise(ins, to, from, m, impl, "//gosree:readonly", "but in %s "+argName(m, i)+" may be written")
 			}
 		}
@@ -201,10 +222,10 @@ func (st *state) convertedAt(ins ssa.Instruction, from, to types.Type) []token.P
 	if ins.Pos().IsValid() {
 		return []token.Pos{ins.Pos()}
 	}
-	var at []token.Pos
-	given := func(e ast.Expr, t types.Type) {
-		if x := st.pass.TypesInfo.TypeOf(e); x != nil && t != nil && types.Identical(x, from) && types.Identical(t, to) {
-			at = append(at, e.Pos())
+	var at []ast.Expr
+	given := func(e ast.Expr, x, t types.Type) {
+		if x != nil && t != nil && types.Identical(x, from) && types.Identical(t, to) && !slices.Contains(at, e) {
+			at = append(at, e)
 		}
 	}
 	fn := ins.Parent()
@@ -219,19 +240,57 @@ func (st *state) convertedAt(ins ssa.Instruction, from, to types.Type) []token.P
 			}
 		}
 	}
+	// The value converted is often made in the expression: then it is that one.
+	if made := madeAt(ins); made.IsValid() {
+		for _, e := range at {
+			if e.Pos() <= made && made < e.End() {
+				return []token.Pos{e.Pos()}
+			}
+		}
+	}
 	if len(at) == 0 {
 		return []token.Pos{posOf(ins, ins)}
 	}
-	return at
+	out := make([]token.Pos, len(at))
+	for i, e := range at {
+		out[i] = e.Pos()
+	}
+	return out
+}
+
+// madeAt returns the position of the instruction that makes the value which conversion ins is of, or no
+// position.
+func madeAt(ins ssa.Instruction) token.Pos {
+	v := *ins.Operands(nil)[0]
+	if x, ok := v.(*ssa.Extract); ok {
+		v = x.Tuple
+	}
+	if _, ok := v.(ssa.Instruction); !ok {
+		return token.NoPos
+	}
+	return v.Pos()
 }
 
 // givenIn calls given for the expressions under root, except in function literals below it, that are assigned,
-// passed, returned, sent or put in a composite literal, with the type of what they are given to.
-func (st *state) givenIn(root ast.Node, results *types.Tuple, given func(ast.Expr, types.Type)) {
+// passed, returned, sent, ranged over or put in a composite literal, with the type of what is given and of what
+// it is given to. An expression with several values is given with each.
+func (st *state) givenIn(root ast.Node, results *types.Tuple, given func(e ast.Expr, x, t types.Type)) {
 	info := st.pass.TypesInfo
-	list := func(es []ast.Expr, to func(i int) types.Type) {
+	list := func(es []ast.Expr, n int, to func(i int) types.Type) {
+		if len(es) == 1 {
+			if tuple, ok := info.TypeOf(es[0]).(*types.Tuple); ok {
+				for i := range tuple.Len() {
+					given(es[0], tuple.At(i).Type(), to(i))
+				}
+				return
+			}
+			if n == 2 { // v, ok := x.(T), and a receive and an index of a map
+				given(es[0], info.TypeOf(es[0]), to(0))
+				return
+			}
+		}
 		for i, e := range es {
-			given(e, to(i))
+			given(e, info.TypeOf(e), to(i))
 		}
 	}
 	ast.Inspect(root, func(n ast.Node) bool {
@@ -239,20 +298,24 @@ func (st *state) givenIn(root ast.Node, results *types.Tuple, given func(ast.Exp
 		case *ast.FuncLit:
 			return n == root
 		case *ast.AssignStmt:
-			if len(n.Lhs) == len(n.Rhs) {
-				list(n.Rhs, func(i int) types.Type { return info.TypeOf(n.Lhs[i]) })
-			}
+			list(n.Rhs, len(n.Lhs), func(i int) types.Type { return info.TypeOf(n.Lhs[i]) })
 		case *ast.ValueSpec:
-			if len(n.Names) == len(n.Values) {
-				list(n.Values, func(i int) types.Type { return info.TypeOf(n.Names[i]) })
-			}
+			list(n.Values, len(n.Names), func(i int) types.Type { return info.TypeOf(n.Names[i]) })
 		case *ast.ReturnStmt:
-			if results != nil && len(n.Results) == results.Len() {
-				list(n.Results, func(i int) types.Type { return results.At(i).Type() })
+			if results != nil {
+				list(n.Results, results.Len(), func(i int) types.Type { return results.At(i).Type() })
+			}
+		case *ast.RangeStmt:
+			if n.Tok == token.ASSIGN {
+				k, v := rangedOver(info.TypeOf(n.X))
+				given(n.X, k, info.TypeOf(n.Key))
+				if n.Value != nil {
+					given(n.X, v, info.TypeOf(n.Value))
+				}
 			}
 		case *ast.SendStmt:
 			if ch, ok := info.TypeOf(n.Chan).Underlying().(*types.Chan); ok {
-				given(n.Value, ch.Elem())
+				given(n.Value, info.TypeOf(n.Value), ch.Elem())
 			}
 		case *ast.CallExpr:
 			fun := info.TypeOf(n.Fun)
@@ -263,12 +326,9 @@ func (st *state) givenIn(root ast.Node, results *types.Tuple, given func(ast.Exp
 			if !ok {
 				break // a conversion, which has a position
 			}
-			list(n.Args, func(i int) types.Type {
+			list(n.Args, 1, func(i int) types.Type {
 				last := sig.Params().Len() - 1
 				if !sig.Variadic() || i < last || n.Ellipsis.IsValid() {
-					if i > last {
-						return nil // f(g()) with several results
-					}
 					return sig.Params().At(i).Type()
 				}
 				if s, ok := sig.Params().At(last).Type().(*types.Slice); ok {
@@ -283,8 +343,9 @@ func (st *state) givenIn(root ast.Node, results *types.Tuple, given func(ast.Exp
 	})
 }
 
-func (st *state) givenInLiteral(lit *ast.CompositeLit, given func(ast.Expr, types.Type)) {
+func (st *state) givenInLiteral(lit *ast.CompositeLit, givenTo func(e ast.Expr, x, t types.Type)) {
 	info := st.pass.TypesInfo
+	given := func(e ast.Expr, t types.Type) { givenTo(e, info.TypeOf(e), t) }
 	t := info.TypeOf(lit).Underlying()
 	if p, ok := t.(*types.Pointer); ok {
 		t = p.Elem().Underlying() // the &T left out in []*T{{...}}
@@ -308,6 +369,36 @@ func (st *state) givenInLiteral(lit *ast.CompositeLit, given func(ast.Expr, type
 			given(e, t.Elem())
 		}
 	}
+}
+
+// rangedOver returns the types of the key and the value of a range over a value of type t, nil if there is none
+// or it is no use to put it in an interface type with methods.
+func rangedOver(t types.Type) (key, value types.Type) {
+	switch t := t.Underlying().(type) {
+	case *types.Map:
+		return t.Key(), t.Elem()
+	case *types.Chan:
+		return t.Elem(), nil
+	case *types.Pointer:
+		if a, ok := t.Elem().Underlying().(*types.Array); ok {
+			return nil, a.Elem()
+		}
+	case *types.Signature:
+		if t.Params().Len() == 1 {
+			if yield, ok := t.Params().At(0).Type().Underlying().(*types.Signature); ok {
+				at := func(i int) types.Type {
+					if i < yield.Params().Len() {
+						return yield.Params().At(i).Type()
+					}
+					return nil
+				}
+				return at(0), at(1)
+			}
+		}
+	case interface{ Elem() types.Type }: // array or slice
+		return nil, t.Elem()
+	}
+	return nil, nil
 }
 
 // promisesIn writes out which promises eff has.

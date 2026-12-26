@@ -61,6 +61,8 @@ type joinSet struct {
 	edges        map[cfgEdge]bool
 	skipInstrs   map[ssa.Instruction]bool
 	afterBarrier func(ssa.Instruction) bool
+	// quietAfter: uses after an instruction it holds for, other than its own, are not reported.
+	quietAfter func(ssa.Instruction) bool
 }
 
 func (js *joinSet) addInstr(ins ssa.Instruction) {
