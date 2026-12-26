@@ -199,3 +199,24 @@ func startsReadersDeeper() {
 	}()
 	_ = c.N
 }
+
+// So is what a builtin function does that a go or defer statement runs.
+func readsByBuiltin() {
+	c := frozendep.New()
+	out := make([]int, 1)
+	go copy(out, c.S)
+	go println(c.N, len(c.S))
+	defer copy(make([]int, 1), c.S)
+	defer println(c.M)
+	_ = c.S[0]
+}
+
+func readsLocalByBuiltin() {
+	s := []int{1, 2}
+	//gosree:frozen
+	f := s
+	go func() { _ = f[0] }()
+	defer copy(make([]int, 1), f)
+	defer println(f)
+	_ = f[0]
+}

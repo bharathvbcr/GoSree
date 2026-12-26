@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unsafe"
 
 	"frozendep"
 )
@@ -264,6 +265,96 @@ func literalCalledTwice() {
 	go func() { use(x.N) }()
 	f(x) // want `SAFE003:`
 	f(x)
+}
+
+// A builtin function that a go or defer statement runs writes like any other.
+
+func goClear() {
+	x := newT()
+	go clear(x.M)
+	use(x.M["a"]) // want `SAFE003:`
+}
+
+func goDelete() {
+	x := newT()
+	go delete(x.M, "a")
+	use(x.M["a"]) // want `SAFE003:`
+}
+
+func goCopy() {
+	x := newT()
+	go copy(x.S, []int{3})
+	use(x.S[0]) // want `SAFE003:`
+}
+
+func deferClear() {
+	x := newT()
+	go func() { use(x.M["a"]) }()
+	defer clear(x.M) // want `SAFE003:`
+}
+
+func deferDelete() {
+	x := newT()
+	go func() { use(x.M["a"]) }()
+	defer delete(x.M, "a") // want `SAFE003:`
+}
+
+func deferCopyLocal() {
+	x := []int{1, 2}
+	//gosree:frozen
+	y := x
+	go func() { use(y[0]) }()
+	defer copy(y, []int{3}) // want `SAFE003:` `SAFE005:`
+}
+
+func bodyGoClear() {
+	for range once {
+		x := newT()
+		go clear(x.M)
+		use(x.M["a"]) // want `SAFE003:`
+	}
+}
+
+func literalDeferClear() {
+	func() {
+		x := newT()
+		go func() { use(x.M["a"]) }()
+		defer clear(x.M) // want `SAFE003:`
+	}()
+}
+
+func readerBesideGoClear() {
+	x := newT()
+	go func() { use(x.M["a"]) }()
+	go clear(x.M) // want `SAFE003:`
+}
+
+func deferPanic() {
+	x := newT()
+	defer func() { recover().(*T).N = 2 }()
+	go func() { use(x.N) }()
+	defer panic(x) // want `SAFE003:`
+}
+
+func unsafeSlice() {
+	x := newT()
+	go func() { use(x.S[0]) }()
+	unsafe.Slice(unsafe.SliceData(x.S), 2)[0] = 3 // want `SAFE003:`
+}
+
+var kept = make([]*T, 1) // want `SAFE006:`
+
+//gosree:frozen
+func newList() []*T { return []*T{{N: 1}} }
+
+// The goroutine leaves the elements where they are written later.
+func goCopyKept() {
+	x := newList()
+	go copy(kept, x) // want `SAFE002:` `SAFE004:`
+	time.Sleep(time.Millisecond)
+	go func() { use(x[0].N) }() // want `SAFE003:`
+	use(x[0].N)                 // want `SAFE003:`
+	kept[0].N++
 }
 
 // These do not race, and are reported as they are without the directive: that they only read is not proved

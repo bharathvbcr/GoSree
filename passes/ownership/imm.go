@@ -1264,8 +1264,10 @@ func (st *state) validateFrozenLocals(g *graph) {
 			}
 		}
 		// Check deferred calls registered before the freeze point: they run at function exit (after freeze).
+		// A deferred builtin function has no write event, so one registered after it is checked here too.
 		for _, d := range g.defers {
-			if !fr.isAfter(g, d) && st.deferMayWrite(g, d, reg) {
+			_, isBuiltin := d.Call.Value.(*ssa.Builtin)
+			if (isBuiltin || !fr.isAfter(g, d)) && st.deferMayWrite(g, d, reg) {
 				st.report(d.Pos(), Imm, fmt.Sprintf(
 					"deferred write to //gosree:frozen variable %s runs after freeze point%s",
 					fp.Var.Name(), st.at(fp.DirPos)))
@@ -1706,6 +1708,9 @@ func (st *state) callMayWriteOperand(g *graph, cc *ssa.CallCommon, op ssa.Value,
 	}
 	if cc.IsInvoke() {
 		return true
+	}
+	if b, ok := cc.Value.(*ssa.Builtin); ok {
+		return st.builtinEffect(b, cc.Args, func(a ssa.Value) bool { return a == op })&(effectWrite|effectKeep) != 0
 	}
 	if mc, ok := cc.Value.(*ssa.MakeClosure); ok {
 		fn, ok := mc.Fn.(*ssa.Function)

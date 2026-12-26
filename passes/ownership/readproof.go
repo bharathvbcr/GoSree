@@ -484,7 +484,7 @@ func (st *state) callEffect(g *graph, fn *ssa.Function, cc *ssa.CallCommon, reg 
 	known := false
 	switch v := cc.Value.(type) {
 	case *ssa.Builtin:
-		return effectReturn // the graph has what a builtin function does
+		return st.builtinEffect(v, cc.Args, in)
 	case *ssa.Function:
 		targets, known = []*ssa.Function{v}, true
 	case *ssa.MakeClosure:
@@ -527,6 +527,24 @@ func (st *state) callEffect(g *graph, fn *ssa.Function, cc *ssa.CallCommon, reg 
 		}
 	}
 	return e
+}
+
+// builtinEffect returns what the builtin function b, called by itself or by a defer or go statement, may do with
+// memory that in holds for.
+func (st *state) builtinEffect(b *ssa.Builtin, args []ssa.Value, in func(ssa.Value) bool) memEffect {
+	if !slices.ContainsFunc(args, in) {
+		return 0
+	}
+	switch b.Name() {
+	case "append", "len", "cap", "print", "println", "min", "max", "ssa:wrapnilchk":
+		return effectReturn // the graph has the write of append, and what its result leads to
+	case "clear", "copy", "delete":
+		if in(args[0]) {
+			return effectWrite | effectReturn
+		}
+		return effectReturn
+	}
+	return effectAll // panic, whose value recover hands on, and the functions of package unsafe
 }
 
 // closureEffect returns what the literal mc may do, whenever it runs, with what it captured of the memory of reg.
@@ -589,6 +607,9 @@ func (st *state) instrEffect(g *graph, ins ssa.Instruction, reg map[*node]bool) 
 		e := st.callEffect(g, g.fnAt(ins), x.Common(), reg)
 		if _, isGo := ins.(*ssa.Go); isGo && e != 0 {
 			e |= effectStart
+			if b, ok := x.Common().Value.(*ssa.Builtin); ok && b.Name() == "copy" && !st.cls.Shareable(elemType(x.Common().Args[0].Type())) {
+				e |= effectKeep // the graph does not join what this copy puts together
+			}
 		}
 		return e
 	case *ssa.MakeClosure:
