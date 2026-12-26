@@ -482,6 +482,20 @@ func keeps() int { return lib.Count(&lib.Set{}, lib.Shared) }
 
 func clears() { lib.Clear(lib.Shared) } // want "SAFE006: package variable lib.Shared is written outside init"
 
+var names = map[string]string{"a": "b"}
+
+func rename(m map[string]string, s string) string { return m[s] }
+
+func stringsAreCopied() {
+	r := &lib.Rule{Name: rename(names, "a")}
+	c := *r
+	c.Args[0] = 1
+	type box struct{ r *lib.Rule }
+	b := box{}
+	b.r = &c
+	b.r.Name = rename(names, b.r.Name)
+}
+
 type env struct {
 	rule *lib.Rule
 	own  *lib.Rule

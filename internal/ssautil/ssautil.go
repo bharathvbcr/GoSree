@@ -215,12 +215,12 @@ func (w *globalWalk) root(v ssa.Value) (GlobalOrigin, bool) {
 		case *ssa.Index:
 			v = x.X
 		case *ssa.Lookup:
-			if w.noElems {
+			if w.noElems || isPlain(x.Type()) {
 				return GlobalOrigin{}, false
 			}
 			v = x.X
 		case *ssa.Extract:
-			if w.noElems {
+			if w.noElems || isPlain(x.Type()) {
 				return GlobalOrigin{}, false
 			}
 			w.oneOfSeveral = true
@@ -319,6 +319,12 @@ func (w *globalWalk) root(v ssa.Value) (GlobalOrigin, bool) {
 	}
 }
 
+// isPlain reports whether a value of type t is a copy that leads to no memory: a number, a string, a bool.
+func isPlain(t types.Type) bool {
+	b, ok := t.Underlying().(*types.Basic)
+	return ok && b.Kind() != types.UnsafePointer
+}
+
 func (w *globalWalk) callResult(call *ssa.Call, idx int) (GlobalOrigin, bool) {
 	callee := call.Call.StaticCallee()
 	if callee == nil {
@@ -391,6 +397,9 @@ func ParamRootIndex(v ssa.Value, callee *ssa.Function) int {
 // package variable asks it. ParamRootIndex must not do so, nor follow loads: those who ask it about borrows
 // mean the parameter itself, and a copy of an element or of a field is not the borrowed memory.
 func elemParamRootIndex(v ssa.Value, callee *ssa.Function) int {
+	if isPlain(v.Type()) {
+		return -1
+	}
 	if x, ok := v.(*ssa.Extract); ok && x.Index == 0 {
 		v = x.Tuple
 	}
