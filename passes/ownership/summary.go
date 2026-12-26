@@ -79,8 +79,8 @@ type FuncFact struct {
 	// parameter: Apply(f, p) with f(p) in it. What that does with the argument is decided at each
 	// call. exportedForwards says which are left out.
 	CallForwards []callForwardRule
-	// Starts and Waits are the callbacks the function starts on a goroutine that a caller can wait for,
-	// or that may run at the same time as themselves, and what it waits for (wrapper.go).
+	// Starts and Waits are the callbacks the function starts on a goroutine, once in a call, that a caller
+	// can wait for, and what it waits for (wrapper.go).
 	Starts []startEffect
 	Waits  []waitEffect
 	// HeldWrites[i]: the function may write memory reachable from argument i by way of a variable that a

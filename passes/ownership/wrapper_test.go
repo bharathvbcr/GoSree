@@ -9,8 +9,7 @@ import (
 )
 
 // TestWrapperFunctions: what is started by a function that starts its callback is joined by a function that
-// waits, if the count of the WaitGroup can be relied on, and a callback that is started more than once is
-// checked as a handler is (wrapper.go).
+// waits, if the count of the WaitGroup can be relied on and one call starts the callback at most once (wrapper.go).
 func TestWrapperFunctions(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"h/h.go": `package h
@@ -93,6 +92,63 @@ func (s *Server) Maybe(b bool) { // want Maybe:"ownership summary"
 }
 
 func (s *Server) Touch() { *s.Last++; s.wg.Wait() } // want Touch:"ownership summary"
+
+type Log interface{ Info(string) }
+
+// Pool has functions that start a callback more than once in a call.
+type Pool struct {
+	wg    sync.WaitGroup
+	mu    sync.Mutex
+	log   Log
+	ready chan bool
+}
+
+func (p *Pool) Wait() { p.wg.Wait() } // want Wait:"ownership summary"
+
+func (p *Pool) Logged(n int, f func()) { // want Logged:"ownership summary"
+	for range n {
+		p.wg.Go(func() { p.log.Info("started"); f() }) // want ` + "`SAFE002: ` `SAFE003: variable p` `SAFE003: variable f`" + `
+	}
+}
+
+func (p *Pool) Twice(f func()) { // want Twice:"ownership summary"
+	p.wg.Go(f)
+	p.log.Info("started")
+	p.wg.Go(f) // want ` + "`SAFE003: `" + `
+}
+
+func (p *Pool) Released(n int, f func()) { // want Released:"ownership summary"
+	for range n {
+		p.wg.Go(func() { p.mu.Lock(); p.mu.Unlock(); f() }) // want ` + "`SAFE002: ` `SAFE003: `" + `
+	}
+}
+
+func (p *Pool) Gate(n int, f func()) { // want Gate:"ownership summary"
+	for range n {
+		p.wg.Go(func() { <-p.ready; f() }) // want ` + "`SAFE002: ` `SAFE003: `" + `
+	}
+}
+
+func (p *Pool) Again(n int, f func()) { // want Again:"ownership summary"
+	if n > 0 {
+		p.wg.Go(f)
+		p.Again(n-1, f) // want ` + "`SAFE003: `" + `
+	}
+}
+
+func (p *Pool) EachItem(in []string, f func(string)) { // want EachItem:"ownership summary"
+	for _, s := range in {
+		p.wg.Go(func() { f(s) }) // want ` + "`SAFE002: ` `SAFE003: `" + `
+	}
+}
+
+func (p *Pool) Either(b bool, f func()) { // want Either:"ownership summary"
+	if b {
+		p.wg.Go(func() { p.log.Info("started"); f() }) // want ` + "`SAFE002: `" + `
+	} else {
+		p.wg.Go(f) // want ` + "`SAFE002: `" + `
+	}
+}
 
 type Open struct{ WG sync.WaitGroup }
 
@@ -245,6 +301,55 @@ func claims() {
 			out[i] = in[i]
 		}
 	})
+}
+
+func logged(p *h.Pool) {
+	n := 0
+	p.Logged(3, func() { n++ })
+	p.Wait()
+	n++ // want ` + "`SAFE003: `" + `
+}
+
+func twice(p *h.Pool) {
+	n := 0
+	p.Twice(func() { n++ })
+	p.Wait()
+	n++ // want ` + "`SAFE003: `" + `
+}
+
+func released(p *h.Pool) {
+	n := 0
+	p.Released(3, func() { n++ })
+	p.Wait()
+	n++ // want ` + "`SAFE003: `" + `
+}
+
+func gate(p *h.Pool) {
+	n := 0
+	p.Gate(3, func() { n++ })
+	p.Wait()
+	n++ // want ` + "`SAFE003: `" + `
+}
+
+func again(p *h.Pool) {
+	n := 0
+	p.Again(3, func() { n++ })
+	p.Wait()
+	n++ // want ` + "`SAFE003: `" + `
+}
+
+func eachItem(p *h.Pool) {
+	n := 0
+	p.EachItem(make([]string, 3), func(s string) { n += len(s) })
+	p.Wait()
+	n++ // want ` + "`SAFE003: `" + `
+}
+
+func either(p *h.Pool, b bool) {
+	n := 0
+	p.Either(b, func() { n++ })
+	p.Wait()
+	n++
 }
 
 // pool: any package may use an exported field, so its count is not relied on.

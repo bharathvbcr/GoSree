@@ -33,7 +33,8 @@ import (
 // All of this is read off the bodies, not from the summaries, so it can be asked while those are solved.
 
 // startEffect says how a function starts its parameter callback on a goroutine. There is none for a function
-// that may run the callback at the same time as itself.
+// of which one call may start the callback more than once: the runs may race with each other, so that a caller
+// that waits for them is still told of its use after that.
 type startEffect struct {
 	callback int
 	// sync is the parameter with the group whose Wait returns only after the callback has, and field the
@@ -476,8 +477,7 @@ func (st *state) computeWrapper(fn *ssa.Function) *wrapperEffects {
 	}
 
 	for i, p := range fn.Params {
-		sig, ok := p.Type().Underlying().(*types.Signature)
-		if !ok {
+		if _, ok := p.Type().Underlying().(*types.Signature); !ok {
 			continue
 		}
 		sites, all := st.startSites(fn, p)
@@ -485,8 +485,7 @@ func (st *state) computeWrapper(fn *ssa.Function) *wrapperEffects {
 			continue
 		}
 		e := startEffect{callback: i, sync: -1}
-		// A callback that takes an argument usually works on a part of its own.
-		if all && (sig.Params().Len() > 0 || !st.runsWithItself(fn, sites)) {
+		if all && startedOnce(sites) {
 			for k, s := range sites {
 				j, field, ok := -1, "", false
 				if s.group.root != nil {
@@ -715,71 +714,17 @@ func (st *state) doneAfter(s startSite, group func(place) (int, string, bool)) (
 	return -1, "", false
 }
 
-// runsWithItself reports whether two goroutines that fn starts at sites may run the callback at the same time.
-// Not where something in between may wait for the first, or where the goroutine itself waits for its turn.
-func (st *state) runsWithItself(fn *ssa.Function, sites []startSite) bool {
-	waits := func(ins ssa.Instruction) bool {
-		return st.mayWait(ins, ins.Parent(), -1) || isLock(ins)
-	}
-	free := sites[:0:0]
+// startedOnce reports whether one call of a function starts its callback, at sites, at most once: no site is
+// in a loop and none can follow another. What comes between two starts does not matter: the first run need
+// not be over just because the second had to wait for something.
+func startedOnce(sites []startSite) bool {
 	for _, s := range sites {
-		if s.in != nil {
-			waiting := false
-			for _, b := range s.in.Blocks {
-				for _, ins := range b.Instrs {
-					if waits(ins) && !slices.Contains(s.calls, ins) && slices.ContainsFunc(s.calls, ssautil.ReachableAfter(ins)) {
-						waiting = true
-					}
-				}
-			}
-			if waiting {
-				continue
-			}
-		}
-		if s.repeated {
-			return true
-		}
-		free = append(free, s)
-	}
-	for _, s := range free {
-		seen := map[*ssa.BasicBlock]bool{}
-		var from func(b *ssa.BasicBlock, i int) bool
-		from = func(b *ssa.BasicBlock, i int) bool {
-			for _, ins := range b.Instrs[i:] {
-				if slices.ContainsFunc(free, func(o startSite) bool { return o.ins == ins }) {
-					return true
-				}
-				if waits(ins) {
-					return false
-				}
-			}
-			for _, succ := range b.Succs {
-				if !seen[succ] {
-					seen[succ] = true
-					if from(succ, 0) {
-						return true
-					}
-				}
-			}
+		after := ssautil.ReachableAfter(s.ins)
+		if s.repeated || slices.ContainsFunc(sites, func(o startSite) bool { return after(o.ins) }) {
 			return false
 		}
-		if from(s.ins.Block(), slices.Index(s.ins.Block().Instrs, s.ins)+1) {
-			return true
-		}
 	}
-	return false
-}
-
-func isLock(ins ssa.Instruction) bool {
-	c, ok := ins.(*ssa.Call)
-	if !ok {
-		return false
-	}
-	if c.Call.IsInvoke() {
-		return c.Call.Method.Name() == "Lock"
-	}
-	callee := c.Call.StaticCallee()
-	return callee != nil && callee.Name() == "Lock"
+	return true
 }
 
 // mayRecover reports whether fn defers something that may recover, so that fn may return from anywhere.
