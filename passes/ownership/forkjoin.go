@@ -358,12 +358,12 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 		}
 	}
 	if !inLoop && len(accesses) > 0 {
-		if ab := st.computeStartBarrier(fn, mc, f, accesses); ab != nil {
+		if ab, ops := st.computeStartBarrier(fn, mc, f, accesses); ab != nil {
 			out.afterBarrier = func(ins ssa.Instruction) bool {
 				// ab knows the instructions of fn only: what an inlined literal does, its call does, and what is
 				// around fn may run after the barrier.
 				at := g.siteIn(fn, ins)
-				return at == nil || ab(at)
+				return at == nil || ab(at) || g.runsPast(fn, ins, at, ops, out)
 			}
 		}
 	}
@@ -1468,6 +1468,48 @@ func inlineClosureAccessAfterRecv(ic inlineAcquire, g *graph, spawnMC *ssa.MakeC
 	return true
 }
 
+// runsPast reports whether what ins starts before the barrier is released by one of ops may run after it: ins
+// defers a call, or starts a goroutine. A deferred call does so if fn may return after the release without waiting
+// for the goroutine at a join. ins runs in fn at the instruction at.
+func (g *graph) runsPast(fn *ssa.Function, ins, at ssa.Instruction, ops []ssa.Instruction, joins joinSet) bool {
+	var spawned, deferred bool
+	seen := map[ssa.Instruction]bool{}
+	// follow looks for what is given the memory that s has, as long as it is that memory and not a copy.
+	var follow func(s ssa.Instruction)
+	follow = func(s ssa.Instruction) {
+		if seen[s] {
+			return
+		}
+		seen[s] = true
+		switch s := s.(type) {
+		case *ssa.Go:
+			spawned = true
+		case *ssa.Defer:
+			deferred = deferred || g.deferredTo(s) == fn
+		case *ssa.MakeClosure, *ssa.UnOp, *ssa.FieldAddr, *ssa.Field, *ssa.IndexAddr, *ssa.Slice, *ssa.MakeInterface,
+			*ssa.ChangeType, *ssa.ChangeInterface:
+			v := s.(ssa.Value)
+			if _, isClosure := v.(*ssa.MakeClosure); !isClosure && g.val(v) == nil {
+				return
+			}
+			for _, r := range *v.Referrers() {
+				follow(r)
+			}
+		}
+	}
+	follow(ins)
+	if !spawned && !deferred {
+		return false
+	}
+	later := ssautil.ReachableAfter(at)
+	for _, op := range ops {
+		if later(op) && (spawned || returnsUnjoined(op, joins)) {
+			return true
+		}
+	}
+	return false
+}
+
 // computeStartBarrier checks whether goroutine f blocks on a parent-controlled channel barrier
 // before its first access to moved memory:
 //   - Case A: f receives from a parent-local channel (or blocking select of parent-local channels)
@@ -1476,9 +1518,9 @@ func inlineClosureAccessAfterRecv(ic inlineAcquire, g *graph, spawnMC *ssa.MakeC
 //     parent.
 //
 // When this holds, returns a predicate reporting whether an instruction in parent can execute after
-// any of the parent's barrier-releasing operations. Uses where the predicate is false run strictly
-// before f is unblocked and cannot race with f.
-func (st *state) computeStartBarrier(parent *ssa.Function, mc *ssa.MakeClosure, f *ssa.Function, accesses []ssa.Instruction) func(ssa.Instruction) bool {
+// any of the parent's barrier-releasing operations, and those operations. Uses where the predicate is false run strictly
+// before f is unblocked and cannot race with f, but for what they leave to run later (runsPast).
+func (st *state) computeStartBarrier(parent *ssa.Function, mc *ssa.MakeClosure, f *ssa.Function, accesses []ssa.Instruction) (after func(ssa.Instruction) bool, releases []ssa.Instruction) {
 	// Map each channel FreeVar (and its loads) in f to its syncObj in parent.
 	fvSync := map[ssa.Value]*syncObj{}
 	for j, b := range mc.Bindings {
@@ -1497,7 +1539,7 @@ func (st *state) computeStartBarrier(parent *ssa.Function, mc *ssa.MakeClosure, 
 		}
 	}
 	if len(fvSync) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	dominatesAll := func(barrier ssa.Instruction) bool {
@@ -1584,7 +1626,7 @@ func (st *state) computeStartBarrier(parent *ssa.Function, mc *ssa.MakeClosure, 
 		}
 	}
 	if !found || len(parentOps) == 0 {
-		return nil
+		return nil, nil
 	}
 	preds := make([]func(ssa.Instruction) bool, len(parentOps))
 	for i, op := range parentOps {
@@ -1597,7 +1639,7 @@ func (st *state) computeStartBarrier(parent *ssa.Function, mc *ssa.MakeClosure, 
 			}
 		}
 		return false
-	}
+	}, parentOps
 }
 
 // hasFutureWaitMethod reports whether t's method set has a method whose summary waits on chanPath

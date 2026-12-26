@@ -151,3 +151,28 @@ func defersBefore() int { x := &T{}; d := make(chan int); go func() { func() { d
 `
 	raceLines(t, src)
 }
+
+// TestStartBarrierLateUses: a call deferred, or a goroutine started, before the barrier that a goroutine waits at is
+// released may run after it. A deferred one does not if every return after the release waits for the goroutine.
+func TestStartBarrierLateUses(t *testing.T) {
+	t.Parallel()
+	const src = `package p
+
+import "sync"
+
+type T struct{ N int }
+
+func use(t *T) { t.N++ }
+func seq(yield func(int) bool) { for i := range 3 { if !yield(i) { return } } }
+func defers() { t := &T{}; e := make(chan int); go func() { <-e; t.N = 1 }(); defer use(t); close(e) } // race
+func defersLiteral() { t := &T{}; e := make(chan int); go func() { <-e; t.N = 1 }(); defer func() { t.N++ }(); close(e) } // race
+func writesInLiteral() { t := &T{}; e := make(chan int); go func() { <-e; func() { t.N = 1 }() }(); defer use(t); close(e) } // race
+func defersInBody() { t := &T{}; e := make(chan int); go func() { <-e; t.N = 1 }(); for range seq { defer use(t) }; close(e) } // race
+func spawns() { t := &T{}; e := make(chan int); go func() { <-e; t.N = 1 }(); go use(t); close(e) } // race
+func mayNotWait(c bool) { t := &T{}; e, d := make(chan int), make(chan int); go func() { <-e; t.N = 1; close(d) }(); defer use(t); close(e); if c { return }; <-d } // race
+func waits() { var wg sync.WaitGroup; t := &T{}; e := make(chan int); wg.Go(func() { <-e; t.N = 1 }); defer use(t); t.N++; close(e); wg.Wait() }
+func literalDefers() { t := &T{}; e := make(chan int); go func() { <-e; t.N = 1 }(); func() { defer use(t) }(); close(e) }
+func copies() { t := &T{}; e := make(chan int); go func() { <-e; t.N = 1 }(); defer print(t.N); close(e) }
+`
+	raceLines(t, src)
+}
