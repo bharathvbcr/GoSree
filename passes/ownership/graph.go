@@ -104,13 +104,14 @@ type transfer struct {
 }
 
 const (
-	// maxInlineDepth bounds recursive virtual inlining of nested IIFEs and range-over-func bodies.
+	// maxInlineDepth bounds how deep literals called in one place and range-over-func bodies are inlined into
+	// one another.
 	maxInlineDepth = 16
-	// maxInlineBlocks bounds the total number of virtually inlined basic blocks per function graph.
+	// maxInlineBlocks bounds how many blocks are inlined into one function in all.
 	maxInlineBlocks = 512
 )
 
-// inlineSite records a virtually inlined closure call (direct IIFE or range-over-func yield
+// inlineSite records a virtually inlined closure call (the one call of a literal, or a range-over-func yield
 // closure) within an enclosing function's graph.
 type inlineSite struct {
 	call        *ssa.Call
@@ -158,12 +159,13 @@ type graph struct {
 	// fieldSpawns are struct-field stores that register concurrent callbacks/handlers (e.g.
 	// http.Server.Handler, http.Server.ConnState, sync.Pool.New, httptrace.ClientTrace hooks).
 	fieldSpawns []spawnSite
-	// Virtual inlining state for non-escaping IIFEs and range-over-func yield closures.
+	// Virtual inlining state for literals called in one place and range-over-func bodies.
 	inlineSites        map[ssa.Instruction]*inlineSite
 	inlineCallee       map[*ssa.Function]*inlineSite
 	inlinedMCs         map[ssa.Instruction]bool
 	skippedMCs         map[*ssa.MakeClosure]bool
 	inlinedBindings    map[*ssa.FreeVar]ssa.Value
+	inlinedArgs        map[*ssa.Parameter]ssa.Value
 	inlinedFuncs       []*ssa.Function
 	inlineActive       map[*ssa.Function]bool
 	inlineDepth        int
@@ -173,6 +175,115 @@ type graph struct {
 }
 
 func (g *graph) hasInlined() bool { return g != nil && len(g.inlineSites) > 0 }
+
+// fnAt is the function whose body holds ins: g's own, or one inlined into it.
+func (g *graph) fnAt(ins ssa.Instruction) *ssa.Function {
+	if ins != nil && ins.Parent() != nil {
+		return ins.Parent()
+	}
+	return g.fn
+}
+
+// funcs returns g's function and those inlined into it.
+func (g *graph) funcs() []*ssa.Function {
+	return append([]*ssa.Function{g.fn}, g.inlinedFuncs...)
+}
+
+// siteIn returns the instruction of fn that runs ins: ins itself, or the call of the inlined literal that
+// ins is in, however deep. nil if ins is in no literal that fn calls.
+func (g *graph) siteIn(fn *ssa.Function, ins ssa.Instruction) ssa.Instruction {
+	for ins != nil && ins.Parent() != fn {
+		site := g.inlineCallee[ins.Parent()]
+		if site == nil {
+			return nil
+		}
+		ins = site.call
+	}
+	return ins
+}
+
+// samePath reports whether two guard paths, one of a literal inlined into g's function or of that function and
+// one of another, lead to the same mutex.
+func (g *graph) samePath(a, b guardPath) bool {
+	return g.outerPath(a) == g.outerPath(b)
+}
+
+// outerPath gives p as the outermost function has it. A literal that captured a variable starts at the
+// variable; the function may start at the only value that was ever put in it.
+func (g *graph) outerPath(p guardPath) guardPath {
+	for {
+		switch x := p.root.(type) {
+		case *ssa.FreeVar:
+			if b, ok := g.inlinedBindings[x]; ok {
+				p.root = b
+				continue
+			}
+		case *ssa.Parameter:
+			if a, ok := g.inlinedArgs[x]; ok {
+				outer, ok := pathOf(a)
+				if !ok {
+					return p
+				}
+				p = guardPath{outer.root, outer.steps + p.steps}
+				continue
+			}
+		case *ssa.Alloc:
+			steps, loaded := strings.CutPrefix(p.steps, "*")
+			if u := usesOfCell(x); loaded && !u.open && len(u.stores) == 1 && u.stores[0].Addr == x {
+				if outer, ok := pathOf(u.stores[0].Val); ok {
+					p = guardPath{outer.root, outer.steps + steps}
+					continue
+				}
+			}
+		}
+		return p
+	}
+}
+
+// usePos is where the use u after the transfer t is reported. What a literal does that was put in a variable, and
+// called after t, is reported at the call: the literal may be written above t.
+func (g *graph) usePos(u use, t transfer) token.Pos {
+	pos := u.pos
+	for site := g.inlineCallee[u.at.Parent()]; site != nil; site = g.inlineCallee[site.call.Parent()] {
+		if g.siteIn(site.callee, t.instr) != nil {
+			break
+		}
+		lit := site.callee.Syntax()
+		if !site.isRange && lit != nil && site.call.Pos() != lit.End() { // not func() { ... }()
+			pos = site.call.Pos()
+		}
+	}
+	return pos
+}
+
+// deferredTo returns the function at whose return d runs. The body of a range over a function defers to the
+// function the loop is in.
+func (g *graph) deferredTo(d *ssa.Defer) *ssa.Function {
+	fn := d.Parent()
+	for site := g.inlineCallee[fn]; site != nil && site.isRange; site = g.inlineCallee[fn] {
+		fn = site.call.Parent()
+	}
+	return fn
+}
+
+// defOf returns the instruction that makes w. For what an inlined literal captured or was passed that is where
+// the function around it made it: each time round a loop that is a new value.
+func (g *graph) defOf(w ssa.Value) ssa.Instruction {
+	for {
+		var outer ssa.Value
+		switch x := w.(type) {
+		case *ssa.FreeVar:
+			outer = g.inlinedBindings[x]
+		case *ssa.Parameter:
+			outer = g.inlinedArgs[x]
+		}
+		if outer == nil {
+			def, _ := w.(ssa.Instruction)
+			return def
+		}
+		w = outer
+	}
+}
 
 func (st *state) buildGraph(fn *ssa.Function) *graph { return st.buildGraphOf(fn, false) }
 
@@ -326,6 +437,27 @@ func (g *graph) idxOf(ins ssa.Instruction) int {
 }
 
 func (g *graph) dominates(a, b ssa.Instruction) bool {
+	for a.Parent() != b.Parent() && g.hasInlined() {
+		if in := g.siteIn(a.Parent(), b); in != nil {
+			// b runs during the call in; what that call itself yields does not exist yet.
+			return a != in && g.dominates(a, in)
+		}
+		// b runs outside the literal that a is in: a has run before it if a runs on every way out of the literal
+		// and the literal's call has. The body of a range over a function may not run at all.
+		site := g.inlineCallee[a.Parent()]
+		if site == nil || site.isRange {
+			return false
+		}
+		for _, blk := range site.callee.Blocks {
+			if ret, ok := lastInstr(blk).(*ssa.Return); ok && !g.dominates(a, ret) {
+				return false
+			}
+		}
+		a = site.call
+		if a == b {
+			return false
+		}
+	}
 	if a.Block() == b.Block() {
 		return g.idxOf(a) < g.idxOf(b)
 	}
@@ -401,6 +533,10 @@ func (g *graph) released(ins ssa.Instruction, v ssa.Value, desc string) {
 		}
 		switch x := cur.(type) {
 		case *ssa.Parameter:
+			if a, ok := g.inlinedArgs[x]; ok {
+				walk(a)
+				return
+			}
 			if i := slices.Index(g.fn.Params, x); i >= 0 && i < len(g.releaseParams) {
 				g.releaseParams[i] = true
 			}
@@ -536,7 +672,7 @@ func (g *graph) instr(ins ssa.Instruction) {
 	}
 	switch ins := ins.(type) {
 	case *ssa.MakeClosure:
-		if g.willInlineMakeClosure(ins) {
+		if g.inlinedMCs[ins] || g.willInlineMakeClosure(ins) {
 			return
 		}
 		g.recordMakeClosure(ins)
@@ -1519,10 +1655,10 @@ func (g *graph) closureUsedOnlyAtCallSites(mc *ssa.MakeClosure, v ssa.Value) boo
 			if rangeOverFuncClosure(cc) == mc && g.isSyncRangeOverFuncIter(r.Parent(), cc.Value) {
 				continue
 			}
-			if sp, ok := g.st.spawnOf(g.fn, r); ok && sp.isCallbackValue(v) {
+			if sp, ok := g.st.spawnOf(g.fnAt(r), r); ok && sp.isCallbackValue(v) {
 				continue
 			}
-			if !g.isIsoArg(cc, v) && !g.isSyncCallArg(r, cc, v) {
+			if !g.isIsoArg(r, cc, v) && !g.isSyncCallArg(r, cc, v) {
 				return false
 			}
 		case *ssa.DebugRef:
@@ -1539,7 +1675,7 @@ func (g *graph) isSyncCallArg(ins ssa.Instruction, cc *ssa.CallCommon, v ssa.Val
 	if cc.IsInvoke() || cc.Value == v {
 		return false
 	}
-	if _, isSpawn := g.st.spawnOf(g.fn, ins); isSpawn {
+	if _, isSpawn := g.st.spawnOf(g.fnAt(ins), ins); isSpawn {
 		return false
 	}
 	found := false
@@ -1561,7 +1697,7 @@ func (g *graph) isSyncCallArg(ins ssa.Instruction, cc *ssa.CallCommon, v ssa.Val
 		}
 		return true
 	}
-	targets, all := g.st.calledFunctions(g.fn, cc.Value)
+	targets, all := g.st.calledFunctions(g.fnAt(ins), cc.Value)
 	if !all || len(targets) == 0 {
 		return false
 	}
@@ -1645,7 +1781,7 @@ func (g *graph) applySyncClosure(ins ssa.Instruction, mc *ssa.MakeClosure) {
 
 // isIsoArg reports whether v is passed to a //gosree:iso parameter of the callee (static,
 // interface invoke, or dynamic function variable), which owns it.
-func (g *graph) isIsoArg(cc *ssa.CallCommon, v ssa.Value) bool {
+func (g *graph) isIsoArg(ins ssa.Instruction, cc *ssa.CallCommon, v ssa.Value) bool {
 	if cc.IsInvoke() {
 		if imf := g.st.interfaceMethodContract(cc.Value.Type(), cc.Method.Name()); imf != nil {
 			for i, a := range cc.Args {
@@ -1654,7 +1790,7 @@ func (g *graph) isIsoArg(cc *ssa.CallCommon, v ssa.Value) bool {
 				}
 			}
 		}
-		targets, _, _, _ := g.st.interfaceCallTargets(g.fn, cc)
+		targets, _, _, _ := g.st.interfaceCallTargets(g.fnAt(ins), cc)
 		for _, mFn := range targets {
 			sum := g.st.summary(mFn)
 			for i, a := range cc.Args {
@@ -1667,7 +1803,7 @@ func (g *graph) isIsoArg(cc *ssa.CallCommon, v ssa.Value) bool {
 	}
 	fn := cc.StaticCallee()
 	if fn == nil {
-		if targets, all := g.st.calledFunctions(g.fn, cc.Value); all {
+		if targets, all := g.st.calledFunctions(g.fnAt(ins), cc.Value); all {
 			for _, t := range targets {
 				sum := g.st.summary(t.fn)
 				for i, a := range cc.Args {
@@ -1723,7 +1859,7 @@ func (g *graph) goStmt(ins *ssa.Go) {
 }
 
 func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[int]bool, resolvedCallContract, bool) {
-	rc, ok, cut := g.st.resolveCallContractCut(g.fn, cc)
+	rc, ok, cut := g.st.resolveCallContractCut(g.fnAt(ins), cc)
 	if cut && g.couldPublish(cc, rc) {
 		g.cutCalls = append(g.cutCalls, ins)
 	}
@@ -1747,11 +1883,7 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 				continue
 			}
 			g.transferPublish(ins, payload, idx, spec.what, spec.freezesToImm)
-			keptFn := g.fn
-			if ins != nil && ins.Parent() != nil {
-				keptFn = ins.Parent()
-			}
-			if g.st.keptInContext(keptFn, ins) {
+			if g.st.keptInContext(g.fnAt(ins), ins) {
 				g.transfers[len(g.transfers)-1].kept = true
 				if g.keptAt == nil {
 					g.keptAt = map[ssa.Instruction]bool{}
@@ -1813,7 +1945,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 	if cc.IsInvoke() {
 		published, rc, hasContract := g.applyCallContract(ins, cc)
 		promised := g.st.promisedAt(cc)
-		targets, spHits, complete, cut := g.st.interfaceCallTargets(g.fn, cc)
+		targets, spHits, complete, cut := g.st.interfaceCallTargets(g.fnAt(ins), cc)
 		if cut && g.st.interfaceMethodMayTransfer(cc.Value.Type(), cc.Method.Name()) && g.hasNonShareableArg(cc) && !slices.Contains(g.cutCalls, ins) {
 			g.cutCalls = append(g.cutCalls, ins)
 		}
@@ -1986,7 +2118,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 	fn := cc.StaticCallee()
 	if fn == nil {
 		published, rc, hasContract := g.applyCallContract(ins, cc)
-		if targets, all := g.st.calledFunctions(g.fn, cc.Value); all {
+		if targets, all := g.st.calledFunctions(g.fnAt(ins), cc.Value); all {
 			g.callOfKnown(ins, cc, result, targets, published, rc, hasContract)
 			return
 		}
@@ -2131,8 +2263,10 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		}
 		run := g.onlyRun(mc)
 		_, deferred := ins.(*ssa.Defer)
-		callIns, _ := ins.(*ssa.Call)
-		isIIFE := !deferred && isImmediateFuncLitCall(callIns, mc)
+		// A literal past the bounds on inlining. One called in several places moves nothing here: it is checked by
+		// itself, as one that does not own what it captured.
+		_, called := ins.(*ssa.Call)
+		once := called && g.soleCall(mc)
 		for j, b := range mc.Bindings {
 			published := false
 			for _, spec := range publishes {
@@ -2141,7 +2275,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 					published = true
 				}
 			}
-			if !published && isIIFE && !g.strict && sum.transfersFree(j) {
+			if !published && once && !g.strict && sum.transfersFree(j) {
 				g.transferHeldFrom(ins, b, "transferred by a closure", false, mc)
 				published = true
 			}
@@ -2336,7 +2470,7 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 			if sums[k].writesFree(j) {
 				wroteCapture = true
 			}
-			if !deferred && !g.strict && sums[k].transfersFree(j) && t.mc.Parent() == g.fn {
+			if !deferred && !g.strict && sums[k].transfersFree(j) && (t.mc.Parent() == g.fn || g.inlineCallee[t.mc.Parent()] != nil) {
 				g.transferHeldFrom(ins, b, "transferred by a closure", false, t.mc)
 			}
 		}
@@ -2369,6 +2503,24 @@ func (g *graph) recordMakeClosure(mc *ssa.MakeClosure) {
 	g.closureRetains(mc)
 }
 
+// soleCall reports whether the one thing done with mc is to call it, in one place.
+func (g *graph) soleCall(mc *ssa.MakeClosure) bool {
+	calls := 0
+	for _, r := range *mc.Referrers() {
+		switch r := r.(type) {
+		case *ssa.DebugRef:
+		case *ssa.Call:
+			if r.Call.Value != mc {
+				return false
+			}
+			calls++
+		default:
+			return false
+		}
+	}
+	return calls == 1
+}
+
 func (g *graph) willInlineMakeClosure(mc *ssa.MakeClosure) bool {
 	if mc == nil {
 		return false
@@ -2396,7 +2548,7 @@ func (g *graph) willInlineMakeClosure(mc *ssa.MakeClosure) bool {
 		return false
 	}
 	isRange := rangeOverFuncClosure(cc) == mc && g.isSyncRangeOverFuncIter(call.Parent(), cc.Value)
-	if !isRange && (cc.Value != mc || !isImmediateFuncLitCall(call, mc)) {
+	if !isRange && cc.Value != mc {
 		return false
 	}
 	if _, ok := g.canInlineClosure(call, mc, isRange); !ok {
@@ -2409,50 +2561,6 @@ func (g *graph) willInlineMakeClosure(mc *ssa.MakeClosure) bool {
 	return true
 }
 
-// isImmediateFuncLitCall reports whether call directly invokes mc as an immediately-invoked
-// function expression (func(...) { ... }(...)), as opposed to calling a named closure variable.
-func isImmediateFuncLitCall(call *ssa.Call, mc *ssa.MakeClosure) bool {
-	if call == nil || mc == nil {
-		return false
-	}
-	callee, ok := mc.Fn.(*ssa.Function)
-	if !ok || callee == nil {
-		return false
-	}
-	lit, ok := callee.Syntax().(*ast.FuncLit)
-	if !ok || lit == nil {
-		return false
-	}
-	parent := callee.Parent()
-	if parent == nil || parent.Syntax() == nil {
-		return false
-	}
-	found := false
-	ast.Inspect(parent.Syntax(), func(n ast.Node) bool {
-		if found || n == nil {
-			return false
-		}
-		ce, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		fun := ce.Fun
-		for {
-			p, ok := fun.(*ast.ParenExpr)
-			if !ok {
-				break
-			}
-			fun = p.X
-		}
-		if fun == lit {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
-}
-
 func (g *graph) canInlineClosure(call *ssa.Call, mc *ssa.MakeClosure, isRange bool) (*ssa.Function, bool) {
 	// A strict graph takes what a literal does from the literal's own graph (onlyRun).
 	if call == nil || mc == nil || g.strict {
@@ -2463,9 +2571,6 @@ func (g *graph) canInlineClosure(call *ssa.Call, mc *ssa.MakeClosure, isRange bo
 		return nil, false
 	}
 	if isBoundMethodWrapper(callee) || isMethodThunk(callee) {
-		return nil, false
-	}
-	if !isRange && !isImmediateFuncLitCall(call, mc) {
 		return nil, false
 	}
 	if g.inlineDepth >= maxInlineDepth || g.inlineBlocks+len(callee.Blocks) > maxInlineBlocks {
@@ -2504,6 +2609,7 @@ func (g *graph) tryInlineClosure(call *ssa.Call, cc *ssa.CallCommon, result ssa.
 		g.inlineCallee = map[*ssa.Function]*inlineSite{}
 		g.inlinedMCs = map[ssa.Instruction]bool{}
 		g.inlinedBindings = map[*ssa.FreeVar]ssa.Value{}
+		g.inlinedArgs = map[*ssa.Parameter]ssa.Value{}
 		g.inlineActive = map[*ssa.Function]bool{}
 	}
 	site := &inlineSite{
@@ -2527,6 +2633,9 @@ func (g *graph) tryInlineClosure(call *ssa.Call, cc *ssa.CallCommon, result ssa.
 		if j < len(mc.Bindings) {
 			b := mc.Bindings[j]
 			g.alias.Bind(fv, g.val(b))
+			if g.final[b] {
+				g.final[fv] = true
+			}
 			g.inlinedBindings[fv] = b
 		}
 	}
@@ -2534,6 +2643,7 @@ func (g *graph) tryInlineClosure(call *ssa.Call, cc *ssa.CallCommon, result ssa.
 		for i, p := range callee.Params {
 			if i < len(cc.Args) {
 				g.alias.Bind(p, g.val(cc.Args[i]))
+				g.inlinedArgs[p] = cc.Args[i]
 			} else if n := g.val(p); n != nil && !g.st.isIsoParam(p) {
 				n.Data = append(n.Data, event{kind: evForeign, pos: p.Pos(), desc: "parameter " + p.Name(), param: -1, free: -1})
 			}
@@ -2546,6 +2656,7 @@ func (g *graph) tryInlineClosure(call *ssa.Call, cc *ssa.CallCommon, result ssa.
 			}
 		}
 	}
+	maps.Copy(g.final, finalCells(g.st, callee))
 	for _, b := range callee.Blocks {
 		for i, ins := range b.Instrs {
 			g.idx[ins] = i
@@ -2571,9 +2682,6 @@ func (g *graph) tryInlineClosure(call *ssa.Call, cc *ssa.CallCommon, result ssa.
 	g.inlineDepth--
 	delete(g.inlineActive, callee)
 
-	if g.st != nil && g.st.sumFor == nil && g.st.inlinedFns != nil && !g.st.inlinedFns[g.fn] {
-		g.st.inlinedFns[callee] = true
-	}
 	return true
 }
 
@@ -2590,7 +2698,7 @@ func rangeFuncReturnExit(callee *ssa.Function, rb *ssa.BasicBlock) (retTrue bool
 	if c, ok := ret.Results[0].(*ssa.Const); ok && c.Value != nil && c.Value.Kind() == constant.Bool {
 		retTrue = constant.BoolVal(c.Value)
 	}
-	if len(callee.FreeVars) == 0 {
+	if len(callee.FreeVars) == 0 || !strings.HasPrefix(callee.FreeVars[0].Name(), "jump$") {
 		return retTrue, 0, false
 	}
 	jumpFV := callee.FreeVars[0]

@@ -191,9 +191,8 @@ type state struct {
 	transferAt token.Pos
 	// graphs caches the alias graph of each function once summaries are final; the fork-join rule
 	// reads a goroutine body's graph while checking its parent.
-	graphs     map[*ssa.Function]*graph
-	inlinedFns map[*ssa.Function]bool
-	joinCache  map[joinKey]joinSet
+	graphs    map[*ssa.Function]*graph
+	joinCache map[joinKey]joinSet
 	// localGuards maps the cells of guarded local variables (their Alloc, and the free variables of
 	// closures that capture them) to their guard.
 	localGuards    map[ssa.Value]localGuard
@@ -341,9 +340,8 @@ func run(pass *analysis.Pass) (any, error) {
 
 		suppressed: map[reportKey]bool{},
 
-		graphs:     map[*ssa.Function]*graph{},
-		inlinedFns: map[*ssa.Function]bool{},
-		joinCache:  map[joinKey]joinSet{},
+		graphs:    map[*ssa.Function]*graph{},
+		joinCache: map[joinKey]joinSet{},
 	}
 	if err := checkCallTablesAt(pass.Pkg, passGoVersion(pass)); err != nil {
 		return nil, err
@@ -368,13 +366,18 @@ func run(pass *analysis.Pass) (any, error) {
 	st.collectGlobalMutations(fns)
 	st.exportFacts(fns)
 
+	inlined := map[*ssa.Function]bool{}
 	for _, fn := range fns {
 		if len(fn.Blocks) == 0 {
 			continue
 		}
-		if !st.inlinedFns[fn] {
+		// A literal inlined into the function around it, which comes first in fns, was checked there.
+		if !inlined[fn] {
 			g := st.graphOf(fn)
 			st.checkTransfers(g)
+			for _, lit := range g.inlinedFuncs {
+				inlined[lit] = true
+			}
 		}
 		st.checkImmStores(fn)
 		st.checkInterfaceConformance(fn)

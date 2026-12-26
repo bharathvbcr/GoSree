@@ -96,7 +96,7 @@ func (st *state) joins(g *graph, t transfer) joinSet {
 	}
 	var j joinSet
 	if c, ok := t.instr.(*ssa.Call); ok && isExecCmdStart(c) && len(c.Call.Args) > 0 {
-		for _, w := range waitCalls(g.fn, c.Call.Args[0], "(*os/exec.Cmd).Wait") {
+		for _, w := range waitCalls(g.fnAt(c), c.Call.Args[0], "(*os/exec.Cmd).Wait") {
 			j.addInstr(w)
 		}
 		for _, e := range failedEdges(c) {
@@ -209,6 +209,9 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 		return joinSet{}
 	}
 	f := mc.Fn.(*ssa.Function)
+	// The function that starts f, a literal inlined into g's function or that function itself. What the functions
+	// around such a literal wait for is not looked at.
+	fn := g.fnAt(sp.ins)
 	// The moved memory as F sees it: every captured variable and argument that carries memory in the
 	// parent. This is wider than any one transfer's region, which only makes the check stricter.
 	var roots []ssa.Value
@@ -279,14 +282,14 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 	if recv := sp.receiver(); recv != nil {
 		if sp.via == "(*sync.WaitGroup).Go" {
 			// Validate counter balance and absence of stray Done/Add(-1)/escapes on the WaitGroup.
-			if so := syncObject(st, g.fn, recv); so != nil {
+			if so := syncObject(st, fn, recv); so != nil {
 				for _, w := range so.acquires {
 					out.addInstr(w)
 				}
 			}
 		} else {
 			// Every access of F happens before F returns, so no release check is needed.
-			for _, w := range waitCalls(g.fn, recv, sp.Wait) {
+			for _, w := range waitCalls(fn, recv, sp.Wait) {
 				out.addInstr(w)
 			}
 		}
@@ -294,7 +297,7 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 	// The function that starts mc is plain, so what else it is given is at most used for simple fields. Those
 	// can be among what mc captured, if that is the receiver.
 	if _, e, ok := st.wrapperSite(sp.ins, mc); ok && sp.via != "" && !leadsTo(g, givenBeside(sp.ins.(*ssa.Call), mc), sp) {
-		for _, w := range st.wrapperJoins(g.fn, sp, e) {
+		for _, w := range st.wrapperJoins(fn, sp, e) {
 			out.addInstr(w)
 		}
 	}
@@ -305,7 +308,7 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 	inLoop := ssautil.ReachableAfter(start)(start)
 	if !inLoop {
 		if callIns, ok := sp.ins.(*ssa.Call); ok && (sp.via == "time.AfterFunc" || sp.via == "context.AfterFunc") {
-			for _, iff := range stopIfJoins(g.fn, callIns, sp.via) {
+			for _, iff := range stopIfJoins(fn, callIns, sp.via) {
 				out.addInstr(iff)
 			}
 		}
@@ -319,7 +322,7 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 				if state.Dir != types.SendOnly {
 					continue
 				}
-				if deadUnbufferedSendChan(st, g.fn, state.Chan) {
+				if deadUnbufferedSendChan(st, fn, state.Chan) {
 					if e, ok := selectCaseEdge(sa.sel, idx); ok {
 						out.addEdge(e)
 					}
@@ -328,7 +331,7 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 		}
 	}
 	for _, b := range mc.Bindings {
-		so := syncObject(st, g.fn, b)
+		so := syncObject(st, fn, b)
 		if so == nil {
 			continue
 		}
@@ -343,7 +346,7 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 			continue
 		}
 		if so.isChan && len(so.releases) != 1 {
-			acqInstrs, acqSels, ok := so.sequentialAcquiresFor(st, g.fn, f, inLoop)
+			acqInstrs, acqSels, ok := so.sequentialAcquiresFor(st, fn, f, inLoop)
 			if !ok {
 				continue
 			}
@@ -370,8 +373,13 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 		}
 	}
 	if !inLoop && len(accesses) > 0 {
-		if ab := st.computeStartBarrier(g.fn, mc, f, accesses); ab != nil {
-			out.afterBarrier = ab
+		if ab := st.computeStartBarrier(fn, mc, f, accesses); ab != nil {
+			out.afterBarrier = func(ins ssa.Instruction) bool {
+				// ab knows the instructions of fn only: what an inlined literal does, its call does, and what is
+				// around fn may run after the barrier.
+				at := g.siteIn(fn, ins)
+				return at == nil || ab(at)
+			}
 		}
 	}
 	return out
@@ -1053,7 +1061,7 @@ func (st *state) computeFutureJoins(g *graph, t transfer) joinSet {
 	}
 unwrapped:
 	alloc, ok := v.(*ssa.Alloc)
-	if !ok || alloc.Parent() != g.fn {
+	if !ok || alloc.Parent() != g.fnAt(t.instr) {
 		return joinSet{}
 	}
 	ptr, ok := alloc.Type().Underlying().(*types.Pointer)

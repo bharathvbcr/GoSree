@@ -30,8 +30,8 @@ The counts below were re-counted from the fixture markers on 2026-12-26 with fun
 | Rule | Hits locked | Known misses | Known false positives |
 |---|---|---|---|
 | SAFE001 unsafe ban | 67 | 0 | 0 |
-| SAFE002 not owned | 35 | 0 | 5 |
-| SAFE003 use after move | 218 | 13 | 11 |
+| SAFE002 not owned | 28 | 0 | 3 |
+| SAFE003 use after move | 228 | 5 | 10 |
 | SAFE004 moved and escapes | 3 | 0 | 1 |
 | SAFE005 immutability | 58 | 0 | 4 |
 | SAFE006 package variables | 23 | 7 | 0 |
@@ -53,7 +53,7 @@ The counts below were re-counted from the fixture markers on 2026-12-26 with fun
 | SYNC003 WaitGroup | 1 | 0 | 0 |
 | SYNC004 mutex | 2 | 0 | 0 |
 | NORULE (no rule claims it) | 0 | 52 | 0 |
-| **Total** | **799** | **77** | **42** |
+| **Total** | **802** | **69** | **39** |
 
 The ERR005 row changed again on 2026-11-13 by 4 hits and -4 misses, all in `er_closureclose` (card ft-fe6e): a closure writes and its creator defers the Close; the creator writes and a closure closes; a closure defers the Close and its creator runs it after writing; a range-over-func body writes and a closure in it closes. A closure called once, on every path to a return, whose value is not stored, passed, deferred, started or returned, is replayed at its call: its writes mark the captured variable written and its discarded Closes, deferred or not, close it there. A captured variable the closure stores to or leaks is not replayed, and a Close of a variable the closure itself writes stays with the closure's own flow, so no Close is reported twice. The ten markers left are a closure that is deferred, escapes or is a range-over-func body, and a resource reached through a field or a pointer.
 
@@ -63,6 +63,15 @@ The ERR005 row changed on 2026-11-13 by 13 hits, all in the new root `er_exitdef
 - One false positive: a captured resource reassigned by another closure (`replacedByCall`). The written flag is not reset across that call.
 
 The fixes that day touched errcheck, ownership, borrow and the corpus tools. No existing marker changed.
+
+The SAFE002 and SAFE003 rows changed on 2026-12-26 by -7 and 10 hits, -8 SAFE003 misses and -3 false positives, in
+`rb_closures`, `rb_rangefunc` and `mv_flow`: a function literal that is called in one place, and the body of a range
+over a function, are looked at as part of the function around them. What they send or hand to a goroutine is moved in
+that function: the use after the call or the loop is reported (SAFE003) and not the send (SAFE002), and with no such
+use nothing is. A literal called in several places, deferred, or reached through a variable that another literal
+captured is still judged alone, as one that does not own what it captured (`closureTwice`). A WaitGroup or channel
+that the function around a literal waits on ends no move that the literal made: that was reported under SAFE002
+and is now under SAFE003.
 
 The SAFE003 row changed on 2026-11-12: five known misses are reported and their markers are now
 `HIT`. Each is a use after a call through a method value (section 5): of an iso parameter in

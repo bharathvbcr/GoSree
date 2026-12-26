@@ -600,7 +600,8 @@ type summary struct {
 	crossesParam  []bool
 	movesParam    []bool
 	leakFree      []bool
-	transferFree  []bool
+	// transferFree[j]: the closure moves memory of free variable j, and is not seen to get it back (handsBack).
+	transferFree []bool
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
 	writeParam []bool
@@ -672,6 +673,8 @@ func (s *summary) freeLeaks(j int) bool {
 	return s.leakFree[j]
 }
 
+// transfersFree reports whether a call of the closure is a move of what captured variable j holds. It says less
+// than freeLeaks, and only adds to it: the closure is still checked as one that does not own what it captured.
 func (s *summary) transfersFree(j int) bool {
 	return !s.pessimistic && j < len(s.transferFree) && s.transferFree[j]
 }
@@ -1262,7 +1265,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			s.readFree[j] = fwdHas(g, n, isRead)
 			s.reflectFree[j] = fwdHas(g, n, isReflect)
 			s.releaseFree[j] = s.releaseFree[j] || fwdHas(g, n, isRelease)
-			s.transferFree[j] = regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
+			s.transferFree[j] = regionHas(g, n, func(e event) bool { return e.kind == evTransfer && !st.handsBack(g, e.instr) })
 		}
 	}
 	if obj, ok := fn.Object().(*types.Func); ok {

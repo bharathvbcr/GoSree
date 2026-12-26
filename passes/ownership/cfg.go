@@ -3,9 +3,11 @@ package ownership
 import (
 	"go/token"
 	"go/types"
+	"slices"
 
 	"golang.org/x/tools/go/ssa"
 
+	"github.com/bharathvbcr/gosree/internal/kinds"
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
@@ -165,6 +167,16 @@ func buildVirtualCFGReach(g *graph) *cfgReach {
 				}
 			}
 		default:
+			if _, ok := lastInstr(seg.b).(*ssa.Panic); ok {
+				// The panic ends at the first call around it, of an inlined literal, that has a deferred call and so
+				// may recover. The function around that call goes on after it.
+				for fn := seg.b.Parent(); g.inlineCallee[fn] != nil; fn = g.inlineCallee[fn].call.Parent() {
+					if fn.Recover != nil {
+						addEdge(id, blockSegs[fn.Recover][0])
+						break
+					}
+				}
+			}
 			for _, succ := range seg.b.Succs {
 				if succIDs := blockSegs[succ]; len(succIDs) > 0 {
 					addEdge(id, succIDs[0])
@@ -692,7 +704,7 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 		sc = &useAfterScratch{}
 	}
 	if g != nil && g.hasInlined() {
-		return useAfterVirtual(g, s, cb, w, def, joins, sc, skipUse, ignoreUse)
+		return useAfterVirtual(g, s, cb, w, g.defOf(w), joins, sc, skipUse, ignoreUse)
 	}
 	nBlocks := 0
 	if fn != nil {
@@ -883,6 +895,14 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 			continue
 		}
 		if seg.site == nil && seg.retSite == nil {
+			if _, panics := lastInstr(seg.b).(*ssa.Panic); panics {
+				for _, succSeg := range cfg.segSuccs[it.seg] {
+					if sc.markVisitedIdx(succSeg, synced) {
+						sc.queue = append(sc.queue, useAfterItem{seg: succSeg, from: cfg.segs[succSeg].from, synced: synced})
+					}
+				}
+				continue
+			}
 			for si, succ := range seg.b.Succs {
 				if iff, ok := lastInstr(seg.b).(*ssa.If); ok && joins.instrs[iff] {
 					_, negated := unwrapBoolCond(iff.Cond)
@@ -1283,6 +1303,45 @@ func storesNotReachableAfterCaptures(captures []*ssa.MakeClosure, stores []*ssa.
 	return true
 }
 
+// handedOnInPlace reports whether v is captured by a literal that is called in place, or by the body of a range
+// over a function, and there by a literal that is not. That one may be a goroutine, and what runs beside it in the
+// literal around it, or in the next round of the loop, is no use of v in this function. If all that any of them
+// do is read simple fields of v, that does no harm. inside says that v is what a literal called in place captured,
+// and written that such a literal does more than read it.
+func handedOnInPlace(cls *kinds.Classifier, v ssa.Value, inside, written bool) bool {
+	for _, r := range *v.Referrers() {
+		mc, ok := r.(*ssa.MakeClosure)
+		if !ok {
+			continue
+		}
+		for j, b := range mc.Bindings {
+			if b != v {
+				continue
+			}
+			fv := mc.Fn.(*ssa.Function).FreeVars[j]
+			writes := written || !extractFreeVarPlaces(cls, fv).isAllReadOnlyShareableFields()
+			if calledInPlace(mc) {
+				if handedOnInPlace(cls, fv, true, writes) {
+					return true
+				}
+			} else if inside && writes {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// calledInPlace reports whether mc is called where it is made, or is the body of a range over a function.
+func calledInPlace(mc *ssa.MakeClosure) bool {
+	for _, r := range *mc.Referrers() {
+		if c, ok := r.(*ssa.Call); ok && (c.Call.Value == mc || rangeOverFuncClosure(c.Common()) == mc) {
+			return true
+		}
+	}
+	return false
+}
+
 func structCellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bool) bool {
 	ptr, ok := comp[0].Type().Underlying().(*types.Pointer)
 	if !ok {
@@ -1291,6 +1350,11 @@ func structCellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bo
 	elem := ptr.Elem()
 	u, ok := collectParentCellUses(st.cls, comp, inComp)
 	if !ok || len(u.captures) == 0 {
+		return false
+	}
+	// A capture by a literal that is called in place, or by a loop body, is not the last thing done with the
+	// variable: what happens in there is.
+	if slices.ContainsFunc(comp, func(v ssa.Value) bool { return handedOnInPlace(st.cls, v, false, false) }) {
 		return false
 	}
 
