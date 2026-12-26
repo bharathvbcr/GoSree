@@ -13,7 +13,6 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
-	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // FuncFact summarises how a function treats its arguments, so callers in other packages can check
@@ -1775,29 +1774,8 @@ func computeChanReleases(fn *ssa.Function, g *graph, st *state) ([]bool, []bool)
 				}
 			}
 		}
-		var accesses []ssa.Instruction
-		var defers []*ssa.Defer
-		if len(otherRegion) > 0 {
-			ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-				if _, dbg := ins.(*ssa.DebugRef); dbg {
-					return
-				}
-				var opBuf [8]*ssa.Value
-				for _, op := range ins.Operands(opBuf[:0]) {
-					if op == nil || *op == nil {
-						continue
-					}
-					if n := g.alias.Lookup(*op); n != nil && otherRegion[n] {
-						accesses = append(accesses, ins)
-						if d, ok := ins.(*ssa.Defer); ok {
-							defers = append(defers, d)
-						}
-						return
-					}
-				}
-			})
-		}
-		if !releasedClean(rels, accesses, defers) {
+		accesses, defers, ok := g.accessesTo(otherRegion)
+		if !ok || !releasedClean(rels, accesses, defers) {
 			continue
 		}
 		if releases == nil {

@@ -258,25 +258,10 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 			}
 		}
 	}
-	var accesses []ssa.Instruction
-	var defers []*ssa.Defer
-	ssautil.ForEachInstr(f, func(ins ssa.Instruction) {
-		if _, dbg := ins.(*ssa.DebugRef); dbg {
-			return
-		}
-		for _, op := range ins.Operands(nil) {
-			if op == nil || *op == nil {
-				continue
-			}
-			if n := fg.alias.Lookup(*op); n != nil && region[n] {
-				accesses = append(accesses, ins)
-				if d, ok := ins.(*ssa.Defer); ok {
-					defers = append(defers, d)
-				}
-				return
-			}
-		}
-	})
+	accesses, defers, ok := fg.accessesTo(region)
+	if !ok {
+		return joinSet{}
+	}
 
 	var out joinSet
 	if recv := sp.receiver(); recv != nil {
@@ -456,6 +441,44 @@ func stopIfJoins(fn *ssa.Function, spawnCall *ssa.Call, via string) []*ssa.If {
 		}
 	}
 	return out
+}
+
+// accessesTo returns the instructions of g's function that touch memory of region, and which of them are deferred
+// calls. What an inlined literal does, the function does at the literal's call. ok is false if the body of a
+// range over a function defers a call that touches it: that runs when the function returns.
+func (g *graph) accessesTo(region map[*node]bool) (accesses []ssa.Instruction, defers []*ssa.Defer, ok bool) {
+	touches := func(ins ssa.Instruction) bool {
+		if _, dbg := ins.(*ssa.DebugRef); dbg {
+			return false
+		}
+		var opBuf [8]*ssa.Value
+		for _, op := range ins.Operands(opBuf[:0]) {
+			if op == nil || *op == nil {
+				continue
+			}
+			if n := g.alias.Lookup(*op); n != nil && region[n] {
+				return true
+			}
+		}
+		return false
+	}
+	ok = true
+	for _, fn := range g.funcs() {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			if !touches(ins) {
+				return
+			}
+			if d, isDefer := ins.(*ssa.Defer); isDefer {
+				if fn == g.fn {
+					defers = append(defers, d)
+				} else if g.deferredTo(d) == g.fn {
+					ok = false
+				}
+			}
+			accesses = append(accesses, g.siteIn(g.fn, ins))
+		})
+	}
+	return accesses, defers, ok
 }
 
 // releasedClean reports whether no access to the moved memory can run after any release. A plain

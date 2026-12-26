@@ -128,3 +128,26 @@ func (g *G) again() { t := &T{}; func() { g.mu.Lock(); defer g.mu.Unlock(); g.m[
 func (g *G) unlocked() { func() { t := &T{}; g.mu.Lock(); g.m["a"] = t; g.mu.Unlock(); t.N++ }() } // race
 `)
 }
+
+// TestInlinedAccessAfterDone: a goroutine that calls a literal after it has signalled is still using what the literal
+// captured, so the wait for the signal does not end the move.
+func TestInlinedAccessAfterDone(t *testing.T) {
+	t.Parallel()
+	const src = `package p
+
+import "sync"
+
+type T struct{ N int }
+
+func use(t *T) { t.N++ }
+func seq(yield func(int) bool) { for i := range 3 { if !yield(i) { return } } }
+func named() int { x := 0; var wg sync.WaitGroup; wg.Add(1); go func() { set := func() { x = 1 }; wg.Done(); set() }(); wg.Wait(); return x } // race
+func inPlace() int { x := 0; d := make(chan int); go func() { close(d); func() { x = 1 }() }(); <-d; return x } // race
+func body() int { x := 0; d := make(chan int); go func() { close(d); for range seq { x = 1 } }(); <-d; return x } // race
+func bodyDefers() int { x := &T{}; d := make(chan int); go func() { for range seq { defer use(x) }; close(d) }(); <-d; return x.N } // race
+func before() int { x := 0; d := make(chan int); go func() { set := func() { x = 1 }; set(); close(d) }(); <-d; return x }
+func bodyBefore() int { x := 0; d := make(chan int); go func() { defer close(d); for range seq { x = 1 } }(); <-d; return x }
+func defersBefore() int { x := &T{}; d := make(chan int); go func() { func() { defer use(x) }(); close(d) }(); <-d; return x.N }
+`
+	raceLines(t, src)
+}

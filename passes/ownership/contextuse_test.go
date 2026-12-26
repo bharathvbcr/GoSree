@@ -433,7 +433,7 @@ func a2(p context.Context) {
 
 func a3() {
 	t := &T{}
-	mk := func() context.Context { return context.WithValue(bg, K{}, t) } // want "SAFE002"
+	mk := func() context.Context { return context.WithValue(bg, K{}, t) }
 	go use(mk())
 	t.N = 1 // want "SAFE003"
 }
@@ -442,7 +442,7 @@ func a3b() {
 	var ctx context.Context
 	set := func(c context.Context) { ctx = c }
 	set(context.WithValue(bg, K{}, t))
-	go use(ctx) // want "SAFE004"
+	go use(ctx)
 	t.N = 1 // want "SAFE003"
 }
 func a4() {
@@ -507,7 +507,7 @@ func a6e(ch chan context.Context) {
 	func() { ch <- context.WithValue(bg, K{}, t) }()
 	t.N = 1 // want "SAFE003"
 }
-func a6f() { t := &T{}; c := context.WithValue(bg, K{}, t); f := func() { go use(c) }; f(); t.N = 1 } // want "SAFE002" "SAFE003"
+func a6f() { t := &T{}; c := context.WithValue(bg, K{}, t); f := func() { go use(c) }; f(); t.N = 1 } // want "SAFE003"
 func a6g() {
 	t := &T{}
 	c := context.WithValue(bg, K{}, t)
@@ -771,7 +771,7 @@ func m2() { t := &T{}; c := context.WithValue(bg, K{}, t); func() { c = bg; use(
 func m3() {
 	t := &T{}
 	var c context.Context
-	f := func() { go use(c) } // want "SAFE002"
+	f := func() { go use(c) }
 	c = context.WithValue(bg, K{}, t)
 	f()
 	t.N = 1 // want "SAFE003"
