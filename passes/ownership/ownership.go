@@ -63,7 +63,8 @@ const (
 	// channel, a select, a mutex or cond, or a join shape the rule does not accept. The separate
 	// category keeps that class measurable.
 	UseAfterSynced = "SAFE003-forkjoin"
-	// HandlerWriteCut, ImmCut and GlobalCut are reported, under SAFE008, SAFE005 and SAFE006, where
+	// HandlerWriteCut, ImmCut, GlobalCut and GuardCut are reported, under SAFE008, SAFE005, SAFE006 and
+	// SAFE009, where
 	// the check reached one of its bounds before it finished (handlerStepLimit, rootWalkBudget,
 	// immMaxRounds, globalWalkBudget): it found nothing there and did not rule anything out. A check
 	// that stopped early must not read as one that passed. The separate categories keep these apart
@@ -71,6 +72,7 @@ const (
 	HandlerWriteCut = "SAFE008-incomplete"
 	ImmCut          = "SAFE005-incomplete"
 	GlobalCut       = "SAFE006-incomplete"
+	GuardCut        = "SAFE009-incomplete"
 	// TransferCut is reported, under SAFE002, at a call whose callees could not all be found
 	// because the trace of a called value was cut (originDepth, originBudget) while it passes an
 	// argument one of them could publish: whether the call gives that argument away is known only
@@ -216,7 +218,9 @@ type state struct {
 	immIn map[types.Type]types.Type
 	// loadWalk is the walk the shared-load check follows values back with, and forwardedCalls are
 	// the calls inside synthesised wrappers that it checked at the calls entering them (forward.go).
-	loadWalk       *rootWalk
+	loadWalk *rootWalk
+	// slotWalk is the walk writtenSlots asks: it reads summaries, which loadWalk does not.
+	slotWalk       *rootWalk
 	forwardedCalls map[ssa.Instruction]bool
 
 	// litBindings and litBorrows memoise the closure lookups of findBorrowsInLitInSyntax, so the

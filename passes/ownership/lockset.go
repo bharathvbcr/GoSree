@@ -342,6 +342,47 @@ func (st *state) fieldSlot(s *types.Struct, i int, base ssa.Value) (slot, bool) 
 	return out, true
 }
 
+// writtenSlots returns the guarded slots a write through v may reach: those of slotsOf, and those whose
+// memory v was read from inside new memory: a wrapper, a copy of a guarded list, a range over a map.
+//
+//	mu.Lock(); for _, c := range s.conns { snap = append(snap, c) }; mu.Unlock()
+//	snap[0].n++
+//
+// Only writes ask. A copy made under the lock is the usual way to read what a guarded container holds
+// after the Unlock, and most of that never changes. An object found there that has a mutex of its own is
+// taken to be guarded by that one. cut is set when the walk ran out of its budget.
+func (st *state) writtenSlots(v ssa.Value) (out []slot, cut bool) {
+	out = st.slotsOf(v)
+	if st.slotWalk == nil {
+		st.slotWalk = newRootWalk(st.summary)
+	}
+	pw := st.slotWalk.newWalk(func(v ssa.Value, _ *accessPath) (done, stop bool) {
+		if s, ok := st.guardedAt(v); ok {
+			if !slices.Contains(out, s) {
+				out = append(out, s)
+			}
+			return true, false
+		}
+		return hasOwnMutex(v.Type()), false
+	})
+	pw.walk(v, nil, nil)
+	return out, pw.cutBelow()
+}
+
+// hasOwnMutex reports whether t points to a struct with a sync.Mutex or sync.RWMutex field.
+func hasOwnMutex(t types.Type) bool {
+	s, ok := derefStruct(t)
+	if !ok {
+		return false
+	}
+	for f := range s.Fields() {
+		if annot.IsSyncMutex(f.Type()) {
+			return true
+		}
+	}
+	return false
+}
+
 func derefStruct(t types.Type) (*types.Struct, bool) {
 	p, ok := t.Underlying().(*types.Pointer)
 	if !ok {
@@ -362,11 +403,10 @@ func (st *state) slotOf(v ssa.Value) (slot, bool) {
 }
 
 // slotsOf returns every guarded memory slot that v may derive from, tracing through derivations,
-// loads, ssa.Phi merges, ssa.Call results (via FuncFact/summary Links), and container alloc stores
-// while tracking dereference depth.
+// loads, ssa.Phi merges, ssa.Call results (via FuncFact/summary Links), and local alloc stores.
 func (st *state) slotsOf(v ssa.Value) []slot {
 	var out []slot
-	seen := map[ssa.Value]int{}
+	seen := map[ssa.Value]bool{}
 	seenSlot := map[slot]bool{}
 	addSlot := func(s slot) {
 		if !seenSlot[s] {
@@ -374,53 +414,12 @@ func (st *state) slotsOf(v ssa.Value) []slot {
 			out = append(out, s)
 		}
 	}
-	var walk func(cur ssa.Value, depth int)
-	var walkAlloc func(addr ssa.Value, wantField int, depth int)
-	walkAlloc = func(addr ssa.Value, wantField int, depth int) {
-		refs := addr.Referrers()
-		if refs == nil {
-			return
-		}
-		for _, ref := range *refs {
-			switch r := ref.(type) {
-			case *ssa.Store:
-				if r.Addr == addr {
-					walk(r.Val, depth)
-				}
-			case *ssa.FieldAddr:
-				if r.X == addr && (wantField < 0 || r.Field == wantField) {
-					walkAlloc(r, -1, depth)
-				}
-			case *ssa.IndexAddr:
-				if r.X == addr && wantField < 0 {
-					walkAlloc(r, -1, depth)
-				}
-			}
-		}
-	}
-	incDepth := func(d int) int {
-		if d < rootWalkDepth {
-			return d + 1
-		}
-		return d
-	}
-	callResult := func(call *ssa.Call, resIdx int, depth int) {
+	var walk func(cur ssa.Value)
+	callResult := func(call *ssa.Call, resIdx int) {
 		cc := call.Common()
 		if b, ok := cc.Value.(*ssa.Builtin); ok {
-			switch b.Name() {
-			case "append":
-				if len(cc.Args) > 0 {
-					walk(cc.Args[0], depth)
-				}
-				if depth > 0 {
-					for _, a := range cc.Args[1:] {
-						walk(a, depth)
-					}
-				}
-			case "ssa:wrapnilchk":
-				if len(cc.Args) > 0 {
-					walk(cc.Args[0], depth)
-				}
+			if (b.Name() == "append" || b.Name() == "ssa:wrapnilchk") && len(cc.Args) > 0 {
+				walk(cc.Args[0])
 			}
 			return
 		}
@@ -434,120 +433,78 @@ func (st *state) slotsOf(v ssa.Value) []slot {
 		}
 		nArgs := len(cc.Args)
 		for _, l := range sum.links {
-			if l.B == nArgs+resIdx && l.DepthB <= depth && l.A < nArgs {
-				walk(cc.Args[l.A], depth-l.DepthB)
+			if l.B == nArgs+resIdx && l.DepthB == 0 && l.A < nArgs {
+				walk(cc.Args[l.A])
 			}
 		}
 	}
-	walk = func(cur ssa.Value, depth int) {
-		if cur == nil {
+	walk = func(cur ssa.Value) {
+		if cur == nil || seen[cur] {
 			return
 		}
-		if prev, ok := seen[cur]; ok && prev >= depth {
-			return
-		}
-		seen[cur] = depth
+		seen[cur] = true
 		if s, ok := st.guardedAt(cur); ok {
 			addSlot(s)
 			return
 		}
 		switch x := cur.(type) {
 		case *ssa.FieldAddr:
-			walk(x.X, depth)
+			walk(x.X)
 		case *ssa.IndexAddr:
-			walk(x.X, depth)
+			walk(x.X)
 		case *ssa.Field:
-			walk(x.X, depth)
+			walk(x.X)
 		case *ssa.Index:
-			walk(x.X, depth)
-		case *ssa.Range:
-			walk(x.X, depth)
+			walk(x.X)
 		case *ssa.Lookup:
-			walk(x.X, incDepth(depth))
-		case *ssa.Next:
-			walk(x.Iter, incDepth(depth))
+			walk(x.X)
 		case *ssa.Extract:
 			if call, ok := x.Tuple.(*ssa.Call); ok {
-				callResult(call, x.Index, depth)
+				callResult(call, x.Index)
 				return
 			}
-			walk(x.Tuple, depth)
+			walk(x.Tuple)
 		case *ssa.Slice:
-			walk(x.X, depth)
+			walk(x.X)
 		case *ssa.SliceToArrayPointer:
-			walk(x.X, depth)
+			walk(x.X)
 		case *ssa.ChangeType:
-			walk(x.X, depth)
+			walk(x.X)
 		case *ssa.Convert:
-			walk(x.X, depth)
+			walk(x.X)
 		case *ssa.MultiConvert:
-			walk(x.X, depth)
+			walk(x.X)
 		case *ssa.MakeInterface:
-			walk(x.X, depth)
+			walk(x.X)
 		case *ssa.ChangeInterface:
-			walk(x.X, depth)
+			walk(x.X)
 		case *ssa.TypeAssert:
-			walk(x.X, depth)
+			walk(x.X)
 		case *ssa.Phi:
 			for _, e := range x.Edges {
-				walk(e, depth)
+				walk(e)
 			}
 		case *ssa.Call:
 			if x.Call.Signature().Results().Len() == 1 {
-				callResult(x, 0, depth)
+				callResult(x, 0)
 			}
 		case *ssa.UnOp:
 			if x.Op != token.MUL {
 				return
 			}
-			var alloc *ssa.Alloc
-			wantField := -1
-			switch base := x.X.(type) {
-			case *ssa.Alloc:
-				alloc = base
-			case *ssa.FieldAddr:
-				if a, ok := base.X.(*ssa.Alloc); ok {
-					alloc = a
-					wantField = base.Field
-				}
-			case *ssa.IndexAddr:
-				if a, ok := base.X.(*ssa.Alloc); ok {
-					alloc = a
+			if a, ok := x.X.(*ssa.Alloc); ok && a.Referrers() != nil {
+				if _, isLocalGuard := st.localGuards[a]; !isLocalGuard {
+					for _, ref := range *a.Referrers() {
+						if store, ok := ref.(*ssa.Store); ok && store.Addr == a {
+							walk(store.Val)
+						}
+					}
 				}
 			}
-			if alloc != nil {
-				if s, ok := st.guardedAt(x.X); ok {
-					addSlot(s)
-					return
-				}
-				if _, isLocalGuard := st.localGuards[alloc]; isLocalGuard {
-					walk(x.X, incDepth(depth))
-					return
-				}
-				walkAlloc(alloc, wantField, depth)
-				return
-			}
-			walk(x.X, incDepth(depth))
-		case *ssa.Alloc:
-			if depth <= 0 {
-				return
-			}
-			if _, isLocalGuard := st.localGuards[x]; !isLocalGuard {
-				walkAlloc(x, -1, depth-1)
-			}
-		case *ssa.MakeMap:
-			if depth <= 0 || x.Referrers() == nil {
-				return
-			}
-			for _, ref := range *x.Referrers() {
-				if mu, ok := ref.(*ssa.MapUpdate); ok && mu.Map == x {
-					walk(mu.Value, depth-1)
-					walk(mu.Key, depth-1)
-				}
-			}
+			walk(x.X)
 		}
 	}
-	walk(v, 0)
+	walk(v)
 	return out
 }
 
@@ -2392,6 +2349,18 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 		late[ins] = true
 		return false
 	}
+	reached := func(ins ssa.Instruction, v ssa.Value, write bool) []slot {
+		if !write {
+			return st.slotsOf(v)
+		}
+		slots, cut := st.writtenSlots(v)
+		if cut {
+			st.report(posOf(ins, ins), GuardCut, fmt.Sprintf(
+				"where the memory written here comes from could not be followed to the end (more than %d values lead to it), so a write to guarded memory without its mutex may be unreported",
+				rootWalkBudget))
+		}
+		return slots
+	}
 	holdsOwn := st.holdsPaths(fn, firstParam(fn))
 	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		if _, ok := before[ins]; !ok {
@@ -2460,7 +2429,7 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 			if isWrite {
 				need = lockWrite
 			}
-			for _, s := range st.slotsOf(acc.addr) {
+			for _, s := range reached(ins, acc.addr, isWrite) {
 				if !st.guardExempt(gs, fn, ins, s) && !held(ins, s, need) {
 					note(ins, s, isWrite)
 				}
@@ -2487,7 +2456,7 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 							if writes {
 								need = lockWrite
 							}
-							for _, s := range st.slotsOf(a) {
+							for _, s := range reached(ins, a, writes) {
 								if !st.guardExempt(gs, fn, ins, s) && (isGo || !held(ins, s, need)) {
 									note(ins, s, writes)
 								}

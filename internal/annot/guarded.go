@@ -293,12 +293,12 @@ func fieldOf(t types.Type, name string) *types.Var {
 func notValueMutex(t types.Type) string {
 	t = types.Unalias(t)
 	if p, ok := t.(*types.Pointer); ok {
-		if isSyncMutex(p.Elem()) {
+		if IsSyncMutex(p.Elem()) {
 			return "is a pointer to a mutex; use a mutex held by value"
 		}
 		return "is not a sync.Mutex or sync.RWMutex"
 	}
-	if isSyncMutex(t) {
+	if IsSyncMutex(t) {
 		return ""
 	}
 	if n, ok := t.(*types.Named); ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "sync" && n.Obj().Name() == "Locker" {
@@ -307,7 +307,8 @@ func notValueMutex(t types.Type) string {
 	return "is not a sync.Mutex or sync.RWMutex"
 }
 
-func isSyncMutex(t types.Type) bool {
+// IsSyncMutex reports whether t is a sync.Mutex or a sync.RWMutex.
+func IsSyncMutex(t types.Type) bool {
 	n, ok := types.Unalias(t).(*types.Named)
 	if !ok || n.Obj().Pkg() == nil || n.Obj().Pkg().Path() != "sync" {
 		return false

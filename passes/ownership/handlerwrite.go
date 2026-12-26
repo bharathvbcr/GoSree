@@ -1,9 +1,11 @@
 package ownership
 
 import (
+	"cmp"
 	"fmt"
 	"go/token"
 	"go/types"
+	"maps"
 	"slices"
 	"strings"
 
@@ -40,9 +42,9 @@ var (
 	// rootWalkBudget is how many values one walk back from a value to shared memory visits. The
 	// largest walk in the standard library and the reference service visits 110.
 	rootWalkBudget = 4096
-	// rootWalkDepth caps the dereference depth tracked in rootWalk and slotsOf so cyclic Phi
-	// chains (such as linked-list loops) and recursive container wrappers always terminate.
-	rootWalkDepth = 8
+	// rootWalkLoads and rootWalkSteps are how much of an access path a walk back keeps (accessPath).
+	rootWalkLoads = 3
+	rootWalkSteps = 16
 )
 
 // A frame is a function the check follows the shared memory into. A function go/ssa synthesises (a
@@ -76,10 +78,68 @@ func (fr frame) into(callee *ssa.Function, ins ssa.Instruction, last token.Pos) 
 	return frame{fn: callee, site: fr.at(ins, last)}
 }
 
+// heldAt is a value of frame fr that the call at site hands to a function: new memory that holds
+// shared memory. What the function reaches through its parameter is looked up from the value.
+type heldAt struct {
+	fr   frame
+	v    ssa.Value
+	site ssa.Instruction
+}
+
+type heldVisit struct {
+	fr   frame
+	v    ssa.Value
+	path string
+}
+
+// rootIn follows path p into v, a value of frame fr, back to memory every request shares, and
+// returns its description. A parameter that holds shared memory is followed to the calls that hand
+// it over; seen ends that in a recursive function. The walk does not go on from a value ends says yes
+// to.
+func (w *rootWalk) rootIn(fr frame, v ssa.Value, p *accessPath, by ssa.Instruction, ends func(ssa.Value) bool, shared map[frame]map[ssa.Value]string, held map[frame]map[ssa.Value]map[heldAt]int, seen map[heldVisit]bool) (desc string, ok bool) {
+	pw := w.newWalk(func(v ssa.Value, p *accessPath) (done, stop bool) {
+		if ends(v) {
+			return true, false
+		}
+		if d, ok := shared[fr][v]; ok {
+			desc = d
+			return true, true
+		}
+		calls := held[fr][v]
+		if visit := (heldVisit{fr, v, p.keyOf()}); len(calls) == 0 || seen[visit] {
+			return false, false
+		} else {
+			seen[visit] = true
+		}
+		// In source order, so that the same root is named on every run.
+		for _, c := range slices.SortedFunc(maps.Keys(calls), func(a, b heldAt) int {
+			return cmp.Or(cmp.Compare(a.site.Pos(), b.site.Pos()), cmp.Compare(a.v.Name(), b.v.Name()), cmp.Compare(a.fr.site, b.fr.site))
+		}) {
+			if d, ok := w.rootIn(c.fr, c.v, p, c.site, ends, shared, held, seen); ok {
+				desc = d
+				return true, true
+			}
+		}
+		return false, false
+	})
+	ok = pw.walk(v, p, by)
+	if !ok && pw.cutBelow() {
+		w.cut = true
+	}
+	return desc, ok
+}
+
+// holdsMemory reports whether a value of type t can lead to other memory.
+func holdsMemory(t types.Type) bool {
+	_, basic := t.Underlying().(*types.Basic)
+	return !basic
+}
+
 // checkHandlerWrites reports SAFE008 for the handler registered at sp.
 func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 	walk := newRootWalk(st.summary)
 	shared := map[frame]map[ssa.Value]string{}
+	held := map[frame]map[ssa.Value]map[heldAt]int{}
 	// A frame waits in the queue once however many values are added to it meanwhile: queueing it
 	// per value scanned a function with a hundred shared parameters a hundred times.
 	var queue []frame
@@ -107,6 +167,25 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 			queue = append(queue, fr)
 		}
 	}
+	know := func(fr frame) int { return len(shared[fr]) + len(held[fr]) }
+	// hold records that param of fr is v at a call in from, and scans fr again when from knows more
+	// than it did the last time.
+	hold := func(fr frame, param ssa.Value, from heldAt) {
+		if held[fr] == nil {
+			held[fr] = map[ssa.Value]map[heldAt]int{}
+		}
+		if held[fr][param] == nil {
+			held[fr][param] = map[heldAt]int{}
+		}
+		if was, ok := held[fr][param][from]; ok && was >= know(from.fr) {
+			return
+		}
+		held[fr][param][from] = know(from.fr)
+		if !queued[fr] {
+			queued[fr] = true
+			queue = append(queue, fr)
+		}
+	}
 	// One finding per source line: `t = append(t, x)` is an append into t and a store back to it.
 	type line struct {
 		file string
@@ -126,9 +205,69 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 		cur := queue[0]
 		queue = queue[1:]
 		queued[cur] = false
-		fn, r := cur.fn, shared[cur]
+		fn := cur.fn
 		at := func(ins ssa.Instruction) token.Pos { return cur.at(ins, regPos) }
 		into := func(callee *ssa.Function, ins ssa.Instruction) frame { return cur.into(callee, ins, regPos) }
+		// Guarded memory found inside new memory (a copy of a guarded list, say) is left to SAFE009.
+		// Where v itself is guarded memory the caller has decided that already.
+		guardEnds := func(v ssa.Value) func(ssa.Value) bool {
+			if _, guarded := st.slotOf(v); guarded {
+				return func(ssa.Value) bool { return false }
+			}
+			return func(v ssa.Value) bool {
+				_, guarded := st.guardedAt(v)
+				return guarded
+			}
+		}
+		root := func(v ssa.Value) (string, bool) {
+			return walk.rootIn(cur, v, nil, nil, guardEnds(v), shared, held, map[heldVisit]bool{})
+		}
+		// given is root for a value handed to a call: a struct handed over by value gives the callee
+		// the shared memory its fields point to. Shareable memory is left out.
+		given := func(v ssa.Value, ins ssa.Instruction) (string, bool) {
+			for {
+				if m, ok := v.(*ssa.MakeInterface); ok {
+					v = m.X
+				} else if c, ok := v.(*ssa.ChangeInterface); ok {
+					v = c.X
+				} else {
+					break
+				}
+			}
+			if st.cls.Shareable(v.Type()) {
+				return "", false
+			}
+			ends := guardEnds(v)
+			for _, part := range valueParts(v.Type()) {
+				if st.cls.Shareable(part.t) {
+					continue
+				}
+				if desc, ok := walk.rootIn(cur, v, part.path, ins, ends, shared, held, map[heldVisit]bool{}); ok {
+					return desc, true
+				}
+			}
+			return "", false
+		}
+		// pass hands v, an argument or a captured value at ins, to param of callee.
+		pass := func(callee *ssa.Function, param, v ssa.Value, ins ssa.Instruction) {
+			if desc, ok := root(v); ok {
+				add(into(callee, ins), param, desc)
+				return
+			}
+			if !holdsMemory(v.Type()) {
+				return
+			}
+			// v is new memory. It may hold shared memory, so many loads into it.
+			var inside *accessPath
+			ends := guardEnds(v)
+			for range rootWalkLoads {
+				inside = inside.before(stepSome, 0, nil)
+				if _, ok := walk.rootIn(cur, v, inside, ins, ends, shared, held, map[heldVisit]bool{}); ok {
+					hold(into(callee, ins), param, heldAt{cur, v, ins})
+					return
+				}
+			}
+		}
 		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			// A walk back from a value this instruction uses that ran out of budget did not find
 			// shared memory and did not rule it out: say so here, where it gave up.
@@ -152,10 +291,10 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				if _, guarded := st.slotOf(acc.addr); guarded {
 					return // SAFE009 checks guarded memory at every access
 				}
-				if root, ok := walk.root(acc.addr, r); ok && once(at(ins)) {
+				if desc, ok := root(acc.addr); ok && once(at(ins)) {
 					st.report(at(ins), HandlerWrite, fmt.Sprintf(
 						"%s is written here by a handler registered with %s%s, which shares it with every concurrent request",
-						r[root], sp.via, st.at(regPos)))
+						desc, sp.via, st.at(regPos)))
 				}
 			}
 			if wrote {
@@ -179,10 +318,10 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 					if _, guarded := st.slotOf(v); guarded {
 						continue
 					}
-					if root, ok := walk.root(v, r); ok && !st.cls.Shareable(v.Type()) && once(at(ins)) {
+					if desc, ok := given(v, ins); ok && !st.cls.Shareable(v.Type()) && once(at(ins)) {
 						st.report(at(ins), HandlerWrite, fmt.Sprintf(
 							"%s is passed to interface method %s, which may write it, by a handler registered with %s%s, which shares it with every concurrent request",
-							r[root], cc.Method.Name(), sp.via, st.at(regPos)))
+							desc, cc.Method.Name(), sp.via, st.at(regPos)))
 						return
 					}
 				}
@@ -203,7 +342,7 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				// value of this function: when the called value is itself read from shared
 				// memory, a closure that writes what it captured may be writing that memory, and
 				// the call stays reported.
-				if known, all := st.calledFunctions(fn, cc.Value); all && !st.sharedClosureWrites(known, rest, r, walk) {
+				if known, all := st.calledFunctions(fn, cc.Value); all && !st.sharedClosureWrites(known, rest, root) {
 					targets, rest = targets[:0], nil
 					for _, k := range known {
 						t := callTarget{fn: k.fn}
@@ -220,10 +359,10 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 					if _, guarded := st.slotOf(v); guarded {
 						continue
 					}
-					if root, ok := walk.root(v, r); ok && !st.cls.Shareable(v.Type()) && once(at(ins)) {
+					if desc, ok := given(v, ins); ok && !st.cls.Shareable(v.Type()) && once(at(ins)) {
 						st.report(at(ins), HandlerWrite, fmt.Sprintf(
 							"%s is passed to a dynamic function call, which may write it, by a handler registered with %s%s, which shares it with every concurrent request",
-							r[root], sp.via, st.at(regPos)))
+							desc, sp.via, st.at(regPos)))
 						return
 					}
 				}
@@ -237,8 +376,8 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 				for _, mc := range closureCandidates(a) {
 					if argFn, ok := mc.Fn.(*ssa.Function); ok && len(argFn.Blocks) > 0 && st.followable(argFn) {
 						for j, b := range mc.Bindings {
-							if root, ok := walk.root(b, r); ok && j < len(argFn.FreeVars) {
-								add(into(argFn, ins), argFn.FreeVars[j], r[root])
+							if j < len(argFn.FreeVars) {
+								pass(argFn, argFn.FreeVars[j], b, ins)
 							}
 						}
 					}
@@ -247,23 +386,21 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 			for _, t := range targets {
 				callee := t.fn
 				if len(callee.Blocks) == 0 || !st.followable(callee) {
-					st.checkCalleeWrites(at(ins), cc, callee, r, walk, sp, regPos, once)
+					st.checkCalleeWrites(at(ins), cc, callee, func(v ssa.Value) (string, bool) { return given(v, ins) }, sp, regPos, once)
 					continue
 				}
 				for i, a := range cc.Args {
 					if i >= len(callee.Params) {
 						break
 					}
-					if root, ok := walk.root(a, r); ok {
-						add(into(callee, ins), callee.Params[i], r[root])
-					}
+					pass(callee, callee.Params[i], a, ins)
 				}
 				if t.mc == nil {
 					continue
 				}
 				for j, b := range t.mc.Bindings {
-					if root, ok := walk.root(b, r); ok && j < len(callee.FreeVars) {
-						add(into(callee, ins), callee.FreeVars[j], r[root])
+					if j < len(callee.FreeVars) {
+						pass(callee, callee.FreeVars[j], b, ins)
 					}
 				}
 			}
@@ -279,9 +416,9 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 // sharedClosureWrites reports whether a called value that leads back to shared memory (one of
 // rest does) may be a closure that writes something it captured: such a closure, stored in the
 // memory every request shares, may have captured that memory where it was made.
-func (st *state) sharedClosureWrites(known []calledFunc, rest []ssa.Value, r map[ssa.Value]string, walk *rootWalk) bool {
+func (st *state) sharedClosureWrites(known []calledFunc, rest []ssa.Value, root func(ssa.Value) (string, bool)) bool {
 	fromShared := slices.ContainsFunc(rest, func(v ssa.Value) bool {
-		_, ok := walk.root(v, r)
+		_, ok := root(v)
 		return ok
 	})
 	if !fromShared {
@@ -306,16 +443,16 @@ func (st *state) sharedClosureWrites(known []calledFunc, rest []ssa.Value, r map
 // the callee's summary says it may write that parameter. Shareable arguments (a mutex, an atomic, an
 // imm value) are exempt: their methods synchronise or never write. pos is where the call is
 // reported, which is not the call's own position when it sits in a synthesised function.
-func (st *state) checkCalleeWrites(pos token.Pos, cc *ssa.CallCommon, callee *ssa.Function, r map[ssa.Value]string, walk *rootWalk, sp spawnSite, regPos token.Pos, once func(token.Pos) bool) {
+func (st *state) checkCalleeWrites(pos token.Pos, cc *ssa.CallCommon, callee *ssa.Function, root func(ssa.Value) (string, bool), sp spawnSite, regPos token.Pos, once func(token.Pos) bool) {
 	sum := st.summary(callee)
 	for i, a := range cc.Args {
-		root, ok := walk.root(a, r)
+		desc, ok := root(a)
 		if !ok || !sum.writes(i) || st.cls.Shareable(a.Type()) || !once(pos) {
 			continue
 		}
 		st.report(pos, HandlerWrite, fmt.Sprintf(
 			"%s is passed to %s, which may write it%s, by a handler registered with %s%s, which shares it with every concurrent request",
-			r[root], calleeName(callee), sum.unavailable(), sp.via, st.at(regPos)))
+			desc, calleeName(callee), sum.unavailable(), sp.via, st.at(regPos)))
 		return
 	}
 }
@@ -681,396 +818,28 @@ func writeOf(ins ssa.Instruction) (write, bool) {
 	return write{}, false
 }
 
-// paramDepth records a parameter reachable from a function's result and the minimum dereference
-// depth required to reach it (0 for the result value itself, 1 for one container/pointer layer).
-type paramDepth struct {
-	param int
-	depth int
-}
-
 // rootWalk is what a walk back to shared memory reads besides the value: the summaries of callees
-// whose bodies are not here, and a memo of which parameters each result of a function leads back
-// to (with the minimum dereference depth required). The memo makes a chain of getters cost one
-// walk per function instead of one per path: without it a chain of N functions with two returns
-// each is walked 2^N times when it leads nowhere.
+// whose bodies are not here, and the answers about results of functions whose bodies are, by access
+// path (rootpath.go). Keeping those makes a chain of getters cost one walk per function instead of
+// one per path: without it a chain of N functions with two returns each is walked 2^N times when it
+// leads nowhere.
 type rootWalk struct {
 	// sums returns a callee's summary; nil for a walk that reads none, where the result of a call
 	// into another package ends the walk.
-	sums func(*ssa.Function) *summary
-	// derive[fn, k] are the parameters result k of fn may reach, with minimum dereference depth.
-	derive map[resultKey][]paramDepth
-	// busy holds, for each result being computed, the parameters found for it so far: what a
-	// recursive call to the function is taken to return until the computation settles.
-	busy map[resultKey][]paramDepth
-	// met are the busy results a walk read since the set was last cleared. A result computed from
-	// another's unsettled answer is not kept.
-	met map[resultKey]bool
+	sums    func(*ssa.Function) *summary
+	results map[resultKey]*resultQuery
+	// solving is set while a question about a result is being answered; waited are the questions
+	// asked meanwhile.
+	solving bool
+	waited  []*resultQuery
 	// cut is set when a walk stopped on its budget (rootWalkBudget) instead of at an answer: its
 	// "no" then means "not found", not "not there". The caller clears it before the walks it asks
-	// about and reads it after. cutResults are the memoised results a cut walk went into, so reading
-	// one of them later sets cut again.
-	cut        bool
-	cutResults map[resultKey]bool
-}
-
-type resultKey struct {
-	fn *ssa.Function
-	k  int
+	// about and reads it after.
+	cut bool
 }
 
 // newRootWalk returns a walk that reads callee summaries from sums; with nil it reads none, and the
 // result of a call into another package ends the walk.
 func newRootWalk(sums func(*ssa.Function) *summary) *rootWalk {
-	return &rootWalk{
-		sums:       sums,
-		derive:     map[resultKey][]paramDepth{},
-		busy:       map[resultKey][]paramDepth{},
-		met:        map[resultKey]bool{},
-		cutResults: map[resultKey]bool{},
-	}
-}
-
-// root follows v back through derivations, loads and call results to one of roots.
-func (w *rootWalk) root(v ssa.Value, roots map[ssa.Value]string) (ssa.Value, bool) {
-	return sharedRootSeen(v, roots, 0, map[ssa.Value]int{}, w)
-}
-
-func (w *rootWalk) rootAtDepth(v ssa.Value, roots map[ssa.Value]string, depth int) (ssa.Value, bool) {
-	return sharedRootSeen(v, roots, depth, map[ssa.Value]int{}, w)
-}
-
-func sortedParamDepths(found map[int]int) []paramDepth {
-	out := make([]paramDepth, 0, len(found))
-	for p, d := range found {
-		out = append(out, paramDepth{param: p, depth: d})
-	}
-	slices.SortFunc(out, func(a, b paramDepth) int {
-		if a.param != b.param {
-			return a.param - b.param
-		}
-		return a.depth - b.depth
-	})
-	return out
-}
-
-// resultParams returns the parameters of fn that its result k may reach, together with the minimum
-// dereference depth required (0 for memory of the parameter itself, >0 for a container holding it),
-// by following every return of its body.
-//
-// A recursive function is solved as a fixpoint: while its result is being computed, a call to it
-// returns the parameters and minimum depths found so far, and the returns are walked again until
-// that map stops improving (each parameter's depth only decreases, bounded by [0, rootWalkDepth]).
-// A result computed while another function's result was still unsettled is returned to that
-// computation and not kept, since the other may yet improve.
-func (w *rootWalk) resultParams(fn *ssa.Function, k int) []paramDepth {
-	key := resultKey{fn, k}
-	if out, ok := w.derive[key]; ok {
-		if w.cutResults[key] {
-			w.cut = true
-		}
-		return out
-	}
-	if out, ok := w.busy[key]; ok {
-		w.met[key] = true
-		return out
-	}
-	w.busy[key] = nil
-	outer := w.met
-	w.met = map[resultKey]bool{}
-	// Whether this result's own walks were cut is kept with it (cutResults); the caller's flag is
-	// put back, and set as well if they were.
-	cutBefore := w.cut
-	w.cut = false
-	defer func() {
-		if w.cut {
-			w.cutResults[key] = true
-		}
-		w.cut = w.cut || cutBefore
-	}()
-	index := make(map[ssa.Value]int, len(fn.Params))
-	for i, p := range fn.Params {
-		index[p] = i
-	}
-	found := map[int]int{}
-	var out []paramDepth
-	for {
-		delete(w.met, key)
-		changed := false
-		for d := 0; d <= rootWalkDepth; d++ {
-			params := make(map[ssa.Value]string, len(fn.Params))
-			for _, p := range fn.Params {
-				idx := index[p]
-				if prev, ok := found[idx]; !ok || prev > d {
-					params[p] = ""
-				}
-			}
-			if len(params) == 0 {
-				break
-			}
-			for _, b := range fn.Blocks {
-				for _, ins := range b.Instrs {
-					ret, ok := ins.(*ssa.Return)
-					if !ok || k >= len(ret.Results) {
-						continue
-					}
-					// A walk stops at the first parameter it reaches, and a Phi may reach several:
-					// walk again without the ones found until none is left at depth d.
-					for len(params) > 0 {
-						p, ok := w.rootAtDepth(ret.Results[k], params, d)
-						if !ok {
-							break
-						}
-						idx := index[p]
-						if prev, exists := found[idx]; !exists || d < prev {
-							found[idx] = d
-							changed = true
-						}
-						delete(params, p)
-					}
-				}
-			}
-		}
-		if !changed || !w.met[key] {
-			break // nothing improved, or nothing read the unsettled set: settled
-		}
-		out = sortedParamDepths(found)
-		w.busy[key] = out
-	}
-	out = sortedParamDepths(found)
-	delete(w.busy, key)
-	delete(w.met, key)
-	if len(w.met) == 0 {
-		w.derive[key] = out
-	}
-	for other := range w.met {
-		outer[other] = true
-	}
-	w.met = outer
-	return out
-}
-
-// callResultRoot reports whether result k of call (accessed at dereference depth) reaches one of
-// roots: the callee returns memory of an argument (directly or inside depth container layers) that
-// leads back to a root. With the callee's body it asks resultParams. Without it (a function of
-// another package) it reads the callee's summary, when the walk has summaries: a link joining
-// result k at DepthB <= depth to an argument continues the walk on that argument with depth-DepthB.
-func callResultRoot(call *ssa.Call, k int, depth int, roots map[ssa.Value]string, seen map[ssa.Value]int, w *rootWalk) (ssa.Value, bool) {
-	callee := call.Call.StaticCallee()
-	if callee == nil {
-		return nil, false
-	}
-	var from []paramDepth
-	if len(callee.Blocks) > 0 {
-		for _, pd := range w.resultParams(callee, k) {
-			if pd.depth <= depth {
-				from = append(from, pd)
-			}
-		}
-	} else if w.sums != nil {
-		if sum := w.sums(callee); sum != nil {
-			nArgs := len(call.Call.Args)
-			for _, l := range sum.links {
-				// Positions index the arguments, then the results, and A is the smaller: a link
-				// between an argument and a result has the argument at A.
-				if l.B == nArgs+k && l.DepthB <= depth && l.A < nArgs {
-					from = append(from, paramDepth{param: l.A, depth: l.DepthB})
-				}
-			}
-		}
-	}
-	for _, pd := range from {
-		if pd.param >= len(call.Call.Args) {
-			continue
-		}
-		if r, ok := sharedRootSeen(call.Call.Args[pd.param], roots, depth-pd.depth, seen, w); ok {
-			return r, true
-		}
-	}
-	return nil, false
-}
-
-// walkAllocStoreVals follows values stored into addr (an *ssa.Alloc or a field/index address inside
-// one) via Store, FieldAddr, and IndexAddr referrers. When wantField >= 0, only FieldAddr referrers
-// matching wantField (plus whole-struct Stores to addr) are followed, preserving field-level
-// discrimination between sibling pointer fields of the same allocation.
-func walkAllocStoreVals(addr ssa.Value, wantField int, depth int, roots map[ssa.Value]string, seen map[ssa.Value]int, w *rootWalk) (ssa.Value, bool) {
-	refs := addr.Referrers()
-	if refs == nil {
-		return nil, false
-	}
-	for _, ref := range *refs {
-		switch r := ref.(type) {
-		case *ssa.Store:
-			if r.Addr == addr {
-				if root, ok := sharedRootSeen(r.Val, roots, depth, seen, w); ok {
-					return root, true
-				}
-			}
-		case *ssa.FieldAddr:
-			if r.X == addr && (wantField < 0 || r.Field == wantField) {
-				if root, ok := walkAllocStoreVals(r, -1, depth, roots, seen, w); ok {
-					return root, true
-				}
-			}
-		case *ssa.IndexAddr:
-			if r.X == addr && wantField < 0 {
-				if root, ok := walkAllocStoreVals(r, -1, depth, roots, seen, w); ok {
-					return root, true
-				}
-			}
-		}
-	}
-	return nil, false
-}
-
-// sharedRootSeen is one walk: seen records the maximum dereference depth at which each value has
-// been visited. Depth increments (capped at rootWalkDepth) across memory loads (*ssa.UnOp MUL,
-// *ssa.Lookup, *ssa.Next) and decrements when stepping into container allocations (*ssa.Alloc,
-// *ssa.MakeMap) or matching summary/result links. rootWalkBudget bounds how many distinct values
-// one walk visits, and a walk that reaches it sets w.cut instead of answering no in silence.
-func sharedRootSeen(v ssa.Value, roots map[ssa.Value]string, depth int, seen map[ssa.Value]int, w *rootWalk) (ssa.Value, bool) {
-	for {
-		if _, ok := roots[v]; ok {
-			return v, true
-		}
-		if v == nil {
-			return nil, false
-		}
-		if prev, ok := seen[v]; ok && prev >= depth {
-			return nil, false
-		}
-		if _, ok := seen[v]; !ok && len(seen) >= rootWalkBudget {
-			w.cut = true
-			return nil, false
-		}
-		seen[v] = depth
-		switch x := v.(type) {
-		case *ssa.FieldAddr:
-			v = x.X
-		case *ssa.IndexAddr:
-			v = x.X
-		case *ssa.Field:
-			v = x.X
-		case *ssa.Index:
-			v = x.X
-		case *ssa.Range:
-			v = x.X
-		case *ssa.Lookup:
-			v = x.X
-			if depth < rootWalkDepth {
-				depth++
-			}
-		case *ssa.Next:
-			v = x.Iter
-			if depth < rootWalkDepth {
-				depth++
-			}
-		case *ssa.Extract:
-			if call, ok := x.Tuple.(*ssa.Call); ok {
-				return callResultRoot(call, x.Index, depth, roots, seen, w)
-			}
-			v = x.Tuple
-		case *ssa.Slice:
-			v = x.X
-		case *ssa.SliceToArrayPointer:
-			v = x.X
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.Convert:
-			v = x.X
-		case *ssa.MultiConvert:
-			v = x.X
-		case *ssa.MakeInterface:
-			v = x.X
-		case *ssa.ChangeInterface:
-			v = x.X
-		case *ssa.TypeAssert:
-			v = x.X
-		case *ssa.UnOp:
-			if x.Op != token.MUL {
-				return nil, false
-			}
-			var alloc *ssa.Alloc
-			wantField := -1
-			switch base := x.X.(type) {
-			case *ssa.Alloc:
-				alloc = base
-			case *ssa.FieldAddr:
-				if a, ok := base.X.(*ssa.Alloc); ok {
-					alloc = a
-					wantField = base.Field
-				}
-			case *ssa.IndexAddr:
-				if a, ok := base.X.(*ssa.Alloc); ok {
-					alloc = a
-				}
-			}
-			if alloc != nil {
-				if _, ok := roots[alloc]; ok {
-					return alloc, true
-				}
-				return walkAllocStoreVals(alloc, wantField, depth, roots, seen, w)
-			}
-			v = x.X
-			if depth < rootWalkDepth {
-				depth++
-			}
-		case *ssa.Alloc:
-			if depth <= 0 {
-				return nil, false
-			}
-			return walkAllocStoreVals(x, -1, depth-1, roots, seen, w)
-		case *ssa.MakeMap:
-			if depth <= 0 || x.Referrers() == nil {
-				return nil, false
-			}
-			for _, ref := range *x.Referrers() {
-				if mu, ok := ref.(*ssa.MapUpdate); ok && mu.Map == x {
-					if r, ok := sharedRootSeen(mu.Value, roots, depth-1, seen, w); ok {
-						return r, true
-					}
-					if r, ok := sharedRootSeen(mu.Key, roots, depth-1, seen, w); ok {
-						return r, true
-					}
-				}
-			}
-			return nil, false
-		case *ssa.Call:
-			if b, ok := x.Call.Value.(*ssa.Builtin); ok {
-				switch b.Name() {
-				case "append":
-					if len(x.Call.Args) > 0 {
-						if r, ok := sharedRootSeen(x.Call.Args[0], roots, depth, seen, w); ok {
-							return r, true
-						}
-					}
-					if depth > 0 {
-						for _, a := range x.Call.Args[1:] {
-							if r, ok := sharedRootSeen(a, roots, depth, seen, w); ok {
-								return r, true
-							}
-						}
-					}
-				case "ssa:wrapnilchk":
-					if len(x.Call.Args) > 0 {
-						return sharedRootSeen(x.Call.Args[0], roots, depth, seen, w)
-					}
-				}
-				return nil, false
-			}
-			if x.Call.Signature().Results().Len() != 1 {
-				return nil, false // a tuple is not memory; its elements are reached through Extract
-			}
-			return callResultRoot(x, 0, depth, roots, seen, w)
-		case *ssa.Phi:
-			for _, e := range x.Edges {
-				if r, ok := sharedRootSeen(e, roots, depth, seen, w); ok {
-					return r, true
-				}
-			}
-			return nil, false
-		default:
-			return nil, false
-		}
-	}
+	return &rootWalk{sums: sums, results: map[resultKey]*resultQuery{}}
 }
