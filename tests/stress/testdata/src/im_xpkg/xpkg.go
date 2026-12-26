@@ -17,9 +17,9 @@ func promotedMethod(c *sub.Config) {
 // Another package's exported variable written here: SAFE006 skips globals of other packages,
 // and sub's own run sees no write.
 func writeOtherGlobal() {
-	sub.Global = 1 // MISS(SAFE006): writes package variable sub.Global outside init; globals.go only reports g.Pkg == this package
+	sub.Global = 1 // HIT(SAFE006): writes package variable sub.Global outside init from another package
 }
 
 func writeOtherMap() {
-	sub.Table["b"] = 2 // MISS(SAFE006): writes sub.Table outside init from another package
+	sub.Table["b"] = 2 // HIT(SAFE006): writes sub.Table outside init from another package
 }

@@ -6,6 +6,7 @@ import (
 	"go/types"
 	"slices"
 	"sort"
+	"strings"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
@@ -51,7 +52,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 			if w, ok := writeOf(ins); ok {
 				addr := w.addr
 				g, ok := st.globalRoot(addr)
-				if !ok || g.Pkg != st.ssa.Pkg {
+				if !ok {
 					return
 				}
 				mutated[g] = true
@@ -428,19 +429,71 @@ func (st *state) checkGlobals() {
 	for g := range writes {
 		globals = append(globals, g)
 	}
+	globalPkgPath := func(g *ssa.Global) string {
+		if g.Pkg != nil && g.Pkg.Pkg != nil {
+			return g.Pkg.Pkg.Path()
+		}
+		return ""
+	}
 	// Source order, not the order of token.Pos (comparePos): the message names the first write.
-	sort.Slice(globals, func(i, j int) bool { return st.comparePos(globals[i].Pos(), globals[j].Pos()) < 0 })
+	sort.Slice(globals, func(i, j int) bool {
+		if c := st.comparePos(globals[i].Pos(), globals[j].Pos()); c != 0 {
+			return c < 0
+		}
+		if p := strings.Compare(globalPkgPath(globals[i]), globalPkgPath(globals[j])); p != 0 {
+			return p < 0
+		}
+		return globals[i].Name() < globals[j].Name()
+	})
 	for _, g := range globals {
 		ws := writes[g]
 		sort.Slice(ws, func(i, j int) bool { return st.comparePos(ws[i], ws[j]) < 0 })
-		related := make([]analysis.RelatedInformation, 0, len(ws))
-		for _, w := range ws {
-			related = append(related, analysis.RelatedInformation{Pos: w, Message: "written here"})
+		if g.Pkg == st.ssa.Pkg {
+			related := make([]analysis.RelatedInformation, 0, len(ws))
+			for _, w := range ws {
+				related = append(related, analysis.RelatedInformation{Pos: w, Message: "written here"})
+			}
+			st.reportRelated(g.Pos(), GlobalUse, fmt.Sprintf(
+				"package variable %s is written outside init%s; guard it with //gosree:guarded_by or write it only during initialisation",
+				g.Name(), st.at(ws[0])), related)
+			continue
 		}
-		st.reportRelated(g.Pos(), GlobalUse, fmt.Sprintf(
-			"package variable %s is written outside init%s; guard it with //gosree:guarded_by or write it only during initialisation",
-			g.Name(), st.at(ws[0])), related)
+		name := g.Name()
+		if g.Pkg != nil && g.Pkg.Pkg != nil && g.Pkg.Pkg.Name() != "" {
+			name = g.Pkg.Pkg.Name() + "." + name
+		}
+		type lineKey struct {
+			file string
+			line int
+		}
+		seenLine := map[lineKey]bool{}
+		for _, w := range ws {
+			if !st.posInPassFiles(w) {
+				continue
+			}
+			p := st.pass.Fset.PositionFor(w, false)
+			lk := lineKey{file: p.Filename, line: p.Line}
+			if seenLine[lk] {
+				continue
+			}
+			seenLine[lk] = true
+			st.report(w, GlobalUse, fmt.Sprintf(
+				"package variable %s is written outside init; guard it with //gosree:guarded_by or write it only during initialisation",
+				name))
+		}
 	}
+}
+
+func (st *state) posInPassFiles(pos token.Pos) bool {
+	if !pos.IsValid() {
+		return false
+	}
+	for _, f := range st.pass.Files {
+		if pos >= f.FileStart && pos <= f.FileEnd {
+			return true
+		}
+	}
+	return false
 }
 
 // checkInitClosures inspects initOnly functions (including init and package initialisers) for
@@ -1057,10 +1110,29 @@ func (st *state) globalMutArg(v ssa.Value) (*ssa.Global, bool) {
 		return nil, false
 	}
 	g, ok := st.globalRoot(v)
-	if !ok || g.Pkg != st.ssa.Pkg || st.cls.Shareable(g.Type()) {
+	if !ok || st.cls.Shareable(g.Type()) || concurrencySafeStdGlobal(g) {
 		return nil, false
 	}
 	return g, true
+}
+
+// concurrencySafeStdGlobal reports whether g is a standard-library package variable whose value
+// (an OS standard stream or io.Discard) is safe to pass to writers/readers concurrently. Direct
+// reassignment of the variable itself (e.g. os.Stdout = ...) is still caught via writeOf.
+func concurrencySafeStdGlobal(g *ssa.Global) bool {
+	if g == nil || g.Pkg == nil || g.Pkg.Pkg == nil {
+		return false
+	}
+	switch g.Pkg.Pkg.Path() {
+	case "os":
+		switch g.Name() {
+		case "Stdin", "Stdout", "Stderr":
+			return true
+		}
+	case "io":
+		return g.Name() == "Discard"
+	}
+	return false
 }
 
 // globalRoot follows field, index, slice, phi, local cell store, and getter call steps back to a
