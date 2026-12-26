@@ -132,8 +132,8 @@ func ConvertsString(x *ssa.MultiConvert) bool {
 	return t != nil && types.Satisfies(t, anyString)
 }
 
-// GlobalRoot follows field, index, slice, conversion, interface, phi, local
-// cell store, and single-result getter call steps back to a package variable.
+// GlobalRoot follows field, index, map lookup, tuple extract, slice, conversion,
+// interface, phi, local cell store, and getter call steps back to a package variable.
 // If budget <= 0, DefaultGlobalWalkBudget is used.
 //
 // It returns the resolved global, whether a global was found, and whether the
@@ -178,6 +178,25 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 			v = x.X
 		case *ssa.Index:
 			v = x.X
+		case *ssa.Lookup:
+			v = x.X
+		case *ssa.Extract:
+			switch t := x.Tuple.(type) {
+			case *ssa.Call:
+				return w.callResult(t, x.Index)
+			case *ssa.Lookup:
+				if x.Index != 0 {
+					return nil, false
+				}
+				v = t.X
+			case *ssa.TypeAssert:
+				if x.Index != 0 {
+					return nil, false
+				}
+				v = t.X
+			default:
+				return nil, false
+			}
 		case *ssa.Slice:
 			v = x.X
 		case *ssa.ChangeType:
@@ -243,29 +262,38 @@ func (w *globalWalk) root(v ssa.Value) (*ssa.Global, bool) {
 			}
 			v = x.X
 		case *ssa.Call:
-			callee := x.Call.StaticCallee()
-			if callee == nil || len(callee.Blocks) == 0 {
+			if x.Call.Signature().Results().Len() != 1 {
 				return nil, false
 			}
-			for _, b := range callee.Blocks {
-				for _, ins := range b.Instrs {
-					if ret, ok := ins.(*ssa.Return); ok && len(ret.Results) == 1 {
-						if g, ok := w.root(ret.Results[0]); ok {
-							return g, true
-						}
-						if pi := ParamRootIndex(ret.Results[0], callee); pi >= 0 && pi < len(x.Call.Args) {
-							if g, ok := w.root(x.Call.Args[pi]); ok {
-								return g, true
-							}
-						}
-					}
-				}
-			}
-			return nil, false
+			return w.callResult(x, 0)
 		default:
 			return nil, false
 		}
 	}
+}
+
+func (w *globalWalk) callResult(call *ssa.Call, idx int) (*ssa.Global, bool) {
+	callee := call.Call.StaticCallee()
+	if callee == nil || len(callee.Blocks) == 0 {
+		return nil, false
+	}
+	for _, b := range callee.Blocks {
+		for _, ins := range b.Instrs {
+			ret, ok := ins.(*ssa.Return)
+			if !ok || idx < 0 || idx >= len(ret.Results) {
+				continue
+			}
+			if g, ok := w.root(ret.Results[idx]); ok {
+				return g, true
+			}
+			if pi := ParamRootIndex(ret.Results[idx], callee); pi >= 0 && pi < len(call.Call.Args) {
+				if g, ok := w.root(call.Call.Args[pi]); ok {
+					return g, true
+				}
+			}
+		}
+	}
+	return nil, false
 }
 
 // ParamRootIndex returns the index of the parameter of callee that v is, or is
@@ -282,16 +310,48 @@ func ParamRootIndex(v ssa.Value, callee *ssa.Function) int {
 			v = x.X
 		case *ssa.IndexAddr:
 			v = x.X
+		case *ssa.Field:
+			v = x.X
+		case *ssa.Index:
+			v = x.X
+		case *ssa.Lookup:
+			v = x.X
+		case *ssa.Extract:
+			switch t := x.Tuple.(type) {
+			case *ssa.Lookup:
+				if x.Index != 0 {
+					return -1
+				}
+				v = t.X
+			case *ssa.TypeAssert:
+				if x.Index != 0 {
+					return -1
+				}
+				v = t.X
+			default:
+				return -1
+			}
 		case *ssa.Slice:
 			v = x.X
 		case *ssa.ChangeType:
 			v = x.X
 		case *ssa.Convert:
 			v = x.X
+		case *ssa.MakeInterface:
+			v = x.X
+		case *ssa.ChangeInterface:
+			v = x.X
+		case *ssa.TypeAssert:
+			v = x.X
 		case *ssa.SliceToArrayPointer:
 			v = x.X
 		case *ssa.MultiConvert:
 			if ConvertsString(x) {
+				return -1
+			}
+			v = x.X
+		case *ssa.UnOp:
+			if x.Op != token.MUL {
 				return -1
 			}
 			v = x.X

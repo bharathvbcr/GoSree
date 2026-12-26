@@ -10,16 +10,16 @@ import "rs_immut/tables"
 
 // 1. an importer writes an element of another package's "constant" table.
 func Patch() {
-	tables.Primes[0] = 4 // MISS(SAFE006): a write to a package variable outside initialisation, from another package
+	tables.Primes[0] = 4 // HIT(SAFE006): a write to a package variable outside initialisation, from another package
 }
 
 // 2. an importer writes a map entry of another package's table.
 func Rename() {
-	tables.Names[1] = "uno" // MISS(SAFE006): the same, through a map update
+	tables.Names[1] = "uno" // HIT(SAFE006): the same, through a map update
 }
 
 // 3. an importer mutates exported fields of a shared default.
 func Tune() {
-	tables.Default.Limit = 0                                 // MISS(SAFE006): a write through a package variable's pointee
-	tables.Default.Hosts = append(tables.Default.Hosts, "b") // MISS(SAFE006): the same
+	tables.Default.Limit = 0                                 // HIT(SAFE006): a write through a package variable's pointee
+	tables.Default.Hosts = append(tables.Default.Hosts, "b") // HIT(SAFE006): the same
 }
