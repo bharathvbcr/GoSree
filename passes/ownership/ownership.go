@@ -434,6 +434,7 @@ func (st *state) ensureGuardSummaries(fns []*ssa.Function) *guardState {
 		visiting: map[*ssa.Function]bool{},
 
 		forgotten: map[*ssa.Function]map[ssa.Instruction]lockset{},
+		kept:      map[*ssa.Function]map[ssa.Instruction]lockset{},
 		late:      map[*ssa.Function]map[ssa.Instruction][]lateUse{},
 	}
 	st.acquireSummaries(gs, fns)

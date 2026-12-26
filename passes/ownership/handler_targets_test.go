@@ -37,6 +37,7 @@ func handlerTargetsDiags(t *testing.T, body string) []string {
 }
 
 func TestHandlerCallsOneOfSeveralFunctions(t *testing.T) {
+	t.Parallel()
 	for name, body := range map[string]string{
 		"reads, or writes": "k := 1\n\tf := func(x *H) { _ = x.n + k }\n\tif c {\n\t\tf = func(x *H) { x.n += k }\n\t}\n\tf(h)",
 		"writes, or reads": "k := 1\n\tf := func(x *H) { x.n += k }\n\tif c {\n\t\tf = func(x *H) { _ = x.n + k }\n\t}\n\tf(h)",

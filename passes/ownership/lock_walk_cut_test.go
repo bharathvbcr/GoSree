@@ -80,6 +80,7 @@ func cutShape(shape string, n int) string {
 // walk was not cut at these sizes and each was reported; from 0ce4de8 on, each went silent from
 // six layers.
 func TestWalkCutShortLosesWhatIsHeld(t *testing.T) {
+	t.Parallel()
 	for _, shape := range []string{"call", "go", "helper", "closure"} {
 		for _, n := range []int{2, 6, 8} {
 			src := cutShape(shape, n)

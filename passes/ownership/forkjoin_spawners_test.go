@@ -180,6 +180,7 @@ func f(out chan *Job) {
 
 func TestExpandedSpawnersAndHandlers(t *testing.T) {
 	t.Run("runtimeAddCleanup", func(t *testing.T) {
+		t.Parallel()
 		const src = `package p
 
 import "runtime"

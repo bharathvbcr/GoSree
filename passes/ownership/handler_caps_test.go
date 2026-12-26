@@ -35,6 +35,7 @@ func analyseHandler(t *testing.T, src string) {
 // 10000 scans before it reached the last method. A function is now on the worklist once however many
 // values are added to it.
 func TestHandlerWriteManySharedParams(t *testing.T) {
+	t.Parallel()
 	const fns, params = 105, 100
 	var names, fields, args []string
 	for i := range params {
@@ -58,6 +59,7 @@ func TestHandlerWriteManySharedParams(t *testing.T) {
 // the second only on the second pass. The function is being scanned when that value is added to it,
 // and must be scanned again: it waits in the worklist once at a time, not once ever.
 func TestHandlerWriteRequeuesItsOwnFrame(t *testing.T) {
+	t.Parallel()
 	analyseHandler(t, `package caps
 
 import "net/http"
@@ -102,9 +104,11 @@ func widePhi(cases int, last, want string) string {
 // used to give up after 64 values, before it reached that one.
 func TestHandlerWriteThroughWidePhi(t *testing.T) {
 	t.Run("the last choice is shared", func(t *testing.T) {
+		t.Parallel()
 		analyseHandler(t, widePhi(70, "h.l", ` // want "is written here by a handler"`))
 	})
 	t.Run("every choice is new", func(t *testing.T) {
+		t.Parallel()
 		analyseHandler(t, widePhi(70, "&loop{}", ""))
 	})
 }
@@ -118,9 +122,11 @@ func TestHandlerWriteThroughLongChain(t *testing.T) {
 			"func register(mux *http.ServeMux) {\n\tmux.HandleFunc(\"/\", (&handler{n: &node{}}).serve)\n}\n"
 	}
 	t.Run("from the receiver", func(t *testing.T) {
+		t.Parallel()
 		analyseHandler(t, src("h.n", ` // want "is written here by a handler"`))
 	})
 	t.Run("from a new node", func(t *testing.T) {
+		t.Parallel()
 		analyseHandler(t, src("&node{}", ""))
 	})
 }
@@ -129,6 +135,7 @@ func TestHandlerWriteThroughLongChain(t *testing.T) {
 // each returning what the one before returns. Finding the handler's body used to give up after 16
 // steps, and a handler whose body is not found is not checked at all.
 func TestHandlerWriteThroughLongConstructorChain(t *testing.T) {
+	t.Parallel()
 	const depth = 20
 	var b strings.Builder
 	b.WriteString("package caps\n\nimport \"net/http\"\n\ntype handler struct{ runs int }\n\n")
@@ -144,6 +151,7 @@ func TestHandlerWriteThroughLongConstructorChain(t *testing.T) {
 // TestHandlerWriteThroughRecursiveConstructor: a constructor that only ever returns its own result
 // builds no handler. Finding the body ends there, where it used to count 16 turns of the cycle.
 func TestHandlerWriteThroughRecursiveConstructor(t *testing.T) {
+	t.Parallel()
 	analyseHandler(t, `package caps
 
 import "net/http"
@@ -179,7 +187,10 @@ func TestHandlerWriteThroughManyConversions(t *testing.T) {
 		"boxed as a handler":       `mux.Handle("/", http.HandlerFunc(` + conv + `))`,
 		"handed to a wrapper":      `mux.Handle("/", dep.Wrap(` + conv + `))`,
 	} {
-		t.Run(name, func(t *testing.T) { analyseHandler(t, manyConversions(register)) })
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			analyseHandler(t, manyConversions(register))
+		})
 	}
 }
 

@@ -407,6 +407,7 @@ func read() { fmt.Println(g); keep = g }
 func TestAdv2FormatProbes(t *testing.T) {
 	for _, c := range adv2Cases {
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			hits := adv2Hits(t, c.src)
 			t.Logf("NHITS=%d", len(hits))
 			if c.leak && len(hits) == 0 {

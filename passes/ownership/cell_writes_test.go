@@ -50,6 +50,7 @@ func cellWritesDiags(t *testing.T, body string) []string {
 }
 
 func TestCellWrittenByAClosure(t *testing.T) {
+	t.Parallel()
 	for name, body := range map[string]string{
 		"a closure overwrites the variable":               "f := noop\n\tset := func() { f = p.Store }\n\tset()\n\tf(x)",
 		"a closure inside a closure overwrites it":        "f := noop\n\tset := func() {\n\t\tin := func() { f = p.Store }\n\t\tin()\n\t}\n\tset()\n\tf(x)",
@@ -88,6 +89,7 @@ func TestCellWrittenByAClosure(t *testing.T) {
 // rest. A helper that stores something else is read as that, and not as what another helper
 // stores to the same field.
 func TestCellWrittenThroughItsAddress(t *testing.T) {
+	t.Parallel()
 	for name, body := range map[string]string{
 		"a function variable, set by a helper":             "f := noop\n\tset(&f)\n\tf(x)",
 		"a function variable, a closure hands it on":       "f := noop\n\tw := func() { set(&f) }\n\tw()\n\tf(x)",

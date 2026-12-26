@@ -144,6 +144,7 @@ func TestImmStoreFoundBehindManyFieldTypes(t *testing.T) {
 // A handler factory with an early return that gives no handler still builds one further down; the
 // roots come from every return, not the first.
 func TestHandlerFactoryWithEarlyNilReturn(t *testing.T) {
+	t.Parallel()
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"p/p.go": `package p
 
