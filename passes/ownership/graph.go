@@ -786,7 +786,7 @@ func (g *graph) guardedStoreTransfer(ins ssa.Instruction, dstAddr, val ssa.Value
 			instr:        ins,
 			v:            v,
 			pos:          posOf(ins, ins),
-			what:         fmt.Sprintf("%s %s (guarded by %s)", how, dst.name(), dst.mu.Name()),
+			what:         fmt.Sprintf("%s %s (guarded by %s)", how, dst.name(), dst.guardName()),
 			index:        -1,
 			guardedStore: true,
 			guardedSlot:  dst,

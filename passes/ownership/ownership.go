@@ -95,7 +95,7 @@ var Analyzer = &analysis.Analyzer{
 	Doc:       "check moves of memory between goroutines, package-variable mutation, //gosree:imm types, handler writes, atomic discipline, promises of interface methods, and borrow escapes (SAFE002-SAFE006, SAFE008-SAFE011, CAP003)",
 	Run:       run,
 	Requires:  []*analysis.Analyzer{annot.Analyzer, buildssa.Analyzer},
-	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(InterfaceFact), new(GlobalFact), new(IfaceEffectFact), new(GlobalVarFact)},
+	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(FrozenFact), new(InterfaceFact), new(GlobalFact), new(IfaceEffectFact), new(GlobalVarFact)},
 	// Stats is returned so harnesses can count escape hatches without parsing output.
 	ResultType: reflect.TypeFor[*Stats](),
 }
@@ -133,6 +133,10 @@ type Stats struct {
 	// named by //gosree:iso. Both are checked claims too.
 	Imm int `json:"imm_types"`
 	Iso int `json:"iso_params"`
+	// Frozen counts //gosree:frozen directives (constructors, local bindings, and package variables)
+	// and ReadOnly counts //gosree:ro struct fields. Both are checked claims, not escape hatches.
+	Frozen   int `json:"frozen_directives"`
+	ReadOnly int `json:"readonly_directives"`
 }
 
 // observeRelease, when set (by tests only), receives the metrics of each package's release
@@ -246,6 +250,21 @@ type state struct {
 
 	// immSeen is a reusable scratch map for checkImmWrite/checkImmStore.
 	immSeen map[ssa.Value]bool
+
+	// frozenFuncObjs holds verified //gosree:frozen constructors of this package.
+	frozenFuncObjs map[*types.Func]bool
+	// frozenGlobals holds verified //gosree:frozen package variables of this package.
+	frozenGlobals map[*ssa.Global]bool
+	// frozenLocalRegions maps each function to the Steensgaard region roots verified frozen at a
+	// local //gosree:frozen freeze point, along with the freeze instruction and its after-mask.
+	frozenLocalRegions map[*ssa.Function]map[*node]*frozenRegion
+	// foreignGuarded: the package names a guarded variable of another package (usesForeignGuarded).
+	foreignGuarded bool
+	// frozenShared holds the regions that goroutines and the function that froze them may read at
+	// the same time (sharedFrozen).
+	frozenShared map[*node]bool
+	// hasImportedFrozen is true when any imported package exported a FrozenFact.
+	hasImportedFrozen bool
 
 	// ifaceContracts caches InterfaceFact for local and imported named interfaces.
 	ifaceContracts map[*types.TypeName]*InterfaceFact
@@ -362,6 +381,8 @@ func run(pass *analysis.Pass) (any, error) {
 	st.stats.Guarded = len(st.ix.Guarded)
 	st.stats.Holds = st.ix.HoldsDirectives()
 	st.stats.Iso = len(st.ix.IsoVars)
+	st.stats.Frozen = st.ix.FrozenDirectives()
+	st.stats.ReadOnly = st.ix.ReadOnlyDirectives()
 	st.validateImm()
 	for _, ok := range st.imm {
 		if ok {
@@ -369,6 +390,12 @@ func run(pass *analysis.Pass) (any, error) {
 		}
 	}
 	st.cls = st.newClassifier()
+	for _, f := range pass.AllObjectFacts() {
+		if _, ok := f.Fact.(*FrozenFact); ok {
+			st.hasImportedFrozen = true
+			break
+		}
+	}
 
 	fns := sourceFuncs(st.ssa)
 	st.localGuards = st.guardedCells(fns)
@@ -376,6 +403,8 @@ func run(pass *analysis.Pass) (any, error) {
 	st.computeSummaries(fns)
 	st.buildLocalInterfaceContracts()
 	st.collectGlobalMutations(fns)
+	st.validateFrozenGlobals()
+	st.validateFrozenFuncs(fns)
 	st.exportFacts(fns)
 
 	inlined := map[*ssa.Function]bool{}
@@ -386,10 +415,14 @@ func run(pass *analysis.Pass) (any, error) {
 		// A literal inlined into the function around it, which comes first in fns, was checked there.
 		if !inlined[fn] {
 			g := st.graphOf(fn)
+			st.validateFrozenLocals(g)
+			st.shareFrozenResults(g)
 			st.checkTransfers(g)
 			for _, lit := range g.inlinedFuncs {
 				inlined[lit] = true
 			}
+		} else if len(st.ix.FrozenLocals) > 0 {
+			st.validateFrozenLocals(st.graphOf(fn)) // the function around it leaves these to the literal
 		}
 		st.checkImmStores(fn)
 		st.checkInterfaceConformance(fn)
@@ -415,6 +448,18 @@ func (st *state) newClassifier() *kinds.Classifier {
 		var f ImmFact
 		return st.pass.ImportObjectFact(tn, &f) && f.Imm
 	})
+}
+
+func (st *state) isFrozenFuncObj(fn *types.Func) bool {
+	if fn == nil {
+		return false
+	}
+	fn = fn.Origin()
+	if fn.Pkg() == st.pass.Pkg {
+		return st.frozenFuncObjs[fn]
+	}
+	var f FrozenFact
+	return st.pass.ImportObjectFact(fn, &f) && f.Frozen
 }
 
 func sourceFuncs(ssaRes *buildssa.SSA) []*ssa.Function {
@@ -545,6 +590,24 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 	for tn, ok := range st.imm {
 		if ok && tn.Exported() {
 			st.pass.ExportObjectFact(tn, &ImmFact{Imm: true})
+		}
+	}
+	for fnObj, ok := range st.frozenFuncObjs {
+		if ok && fnObj.Exported() {
+			st.pass.ExportObjectFact(fnObj, &FrozenFact{Frozen: true})
+		}
+	}
+	for g, ok := range st.frozenGlobals {
+		if !ok {
+			continue
+		}
+		if obj, ok := g.Object().(*types.Var); ok && obj.Exported() {
+			st.pass.ExportObjectFact(obj, &FrozenFact{Frozen: true})
+		}
+	}
+	for f := range st.ix.ReadOnlyFields {
+		if f.Exported() {
+			st.pass.ExportObjectFact(f, &FrozenFact{Frozen: true})
 		}
 	}
 	st.exportInterfaceFacts()

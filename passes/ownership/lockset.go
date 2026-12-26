@@ -377,10 +377,10 @@ func (st *state) fieldSlot(s *types.Struct, i int, base ssa.Value) (slot, bool) 
 // after the Unlock, and most of that never changes. An object found there that has a mutex of its own is
 // taken to be guarded by that one. cut is set when the walk ran out of its budget.
 func (st *state) writtenSlots(v ssa.Value) (out []slot, cut bool) {
-	if len(st.ix.Guarded) == 0 {
-		return nil, false
-	}
 	out = st.slotsOf(v)
+	if len(st.ix.Guarded) == 0 && !st.foreignGuarded {
+		return out, false
+	}
 	if st.slotWalk == nil {
 		st.slotWalk = newRootWalk(st.summary)
 	}
@@ -702,7 +702,8 @@ type guardState struct {
 
 // checkGuarded runs SAFE009 over the package's functions.
 func (st *state) checkGuarded(fns []*ssa.Function) {
-	if len(st.ix.Guarded) == 0 && len(st.ix.Holds) == 0 && len(st.ix.IfaceHolds) == 0 && !st.hasInterfaceHoldsInvoke(fns) && !st.usesForeignGuarded(fns) {
+	st.foreignGuarded = st.usesForeignGuarded(fns)
+	if len(st.ix.Guarded) == 0 && len(st.ix.Holds) == 0 && len(st.ix.IfaceHolds) == 0 && !st.hasInterfaceHoldsInvoke(fns) && !st.foreignGuarded {
 		return
 	}
 	gs := st.ensureGuardSummaries(fns)
@@ -2569,7 +2570,7 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 		if f.late {
 			st.report(f.pos, GuardViolation, fmt.Sprintf(
 				"%s is guarded by %s, but a deferred call, goroutine or closure uses it from here and may run without %s held (unlock with a defer registered before it, or lock %s again in it)",
-				f.s.name(), f.s.mu.Name(), f.s.mu.Name(), f.s.mu.Name()))
+				f.s.name(), f.s.guardName(), f.s.guardName(), f.s.guardName()))
 			continue
 		}
 		verb := "read"

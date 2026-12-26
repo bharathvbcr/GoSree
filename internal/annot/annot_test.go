@@ -169,3 +169,30 @@ func TestBorrowDirectives(t *testing.T) {
 		t.Errorf("UnsafeScopes: got %d, want 1", got)
 	}
 }
+
+func TestFrozenAndReadOnlyDirectives(t *testing.T) {
+	results := analysistest.Run(t, analysistest.TestData(), annot.Analyzer, "f")
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
+	}
+	ix := results[0].Result.(*annot.Index)
+	// Valid frozen funcs: NewConfig, DupCtor (first directive only).
+	if got := len(ix.FrozenFuncs); got != 2 {
+		t.Errorf("FrozenFuncs: got %d, want 2", got)
+	}
+	// Valid frozen vars: GlobalTable, dupGlobal (first), frozenThenGuarded (first), frozen (local).
+	if got := len(ix.FrozenVars); got != 4 {
+		t.Errorf("FrozenVars: got %d, want 4", got)
+	}
+	// Valid local freeze points: frozen.
+	if got := len(ix.FrozenLocals); got != 1 {
+		t.Errorf("FrozenLocals: got %d, want 1", got)
+	}
+	// Valid ro fields: Host, Port, Routes, a, b, conflict1 (first), dupField (first).
+	if got := ix.ReadOnlyDirectives(); got != 7 {
+		t.Errorf("ReadOnlyDirectives: got %d, want 7", got)
+	}
+	if got := ix.FrozenDirectives(); got != 6 {
+		t.Errorf("FrozenDirectives: got %d, want 6", got)
+	}
+}

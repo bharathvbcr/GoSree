@@ -18,7 +18,7 @@ All GoSree comment directives adhere to standard Go comment conventions:
 - Directives may appear as line comments (`//gosree:...`) or inline block comments (`/*gosree:...*/`).
 - A trailing `// note` after a directive is commentary, not arguments. The verb ends at any whitespace.
 - The verbs are `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut` and `ref` (`internal/annot/nearmiss.go`, `verbs`).
-- An unknown verb is reported as `SAFE007`: `unknown directive //gosree:frobnicate (known: unsafe, iso, imm, guarded_by, holds, mub, rob, mut, ref, noescape)`.
+- An unknown verb is reported as `SAFE007`: `unknown directive //gosree:frobnicate (known: unsafe, iso, imm, guarded_by, holds, mub, rob, mut, ref, noescape, frozen, ro)`.
 - A **near miss** is reported as `SAFE007` too. It is a comment whose text, after the comment marker and optional white space, starts with `gosree:` in any letter case but that is not a valid directive: `// gosree:iso p`, `//Gosree:holds mu`, `/* gosree:mut */`. `gofmt` rewrites a bare `//gosree:` to `// gosree:`, which is why the no-space spelling is the one that works. The rule (`internal/annot/nearmiss.go`) is that when a space follows the colon the word must be a verb exactly, so prose such as `// gosree: this lock is held` is left alone. When the word follows the colon directly (`//Gosree:guardedby`) it is a near miss if it is within edit distance 2 of `guarded_by`, 1 of `unsafe` or `holds`, or 0 of the three-letter verbs, ignoring case.
 
 ```mermaid
@@ -27,7 +27,7 @@ flowchart TD
     Scanner --> MatchPrefix{"Prefix Match?\n(//gosree: or /*gosree:)"}
     MatchPrefix -- Matched --> StripLead["Extract Verb & Arguments"]
     MatchPrefix -- "Starts with gosree: in any case, not valid" --> NearMiss["SAFE007 near miss"]
-    StripLead --> ParseVerb["Parse Verb:\nunsafe, iso, imm, guarded_by, holds,\nmub, rob, mut, ref,\nnoescape"]
+    StripLead --> ParseVerb["Parse Verb:\nunsafe, iso, imm, guarded_by, holds,\nmub, rob, mut, ref,\nnoescape, frozen, ro"]
     ParseVerb --> Attach["Resolve AST Attachment\n(Doc, Preceding Line, Trailing Line,\nParameter List)"]
     Attach --> Index["Populate annot.Index"]
 ```
@@ -243,6 +243,60 @@ func handle(l Logger) {
 - **What will need a hatch:** a method that hands the argument to code GoSree cannot see through, though it may well keep the promise. A logger that encodes the event with `encoding/json`, or hands the whole event to `fmt`, is one (`fmt.Fprintln(w, e.N)` is seen to be fine), and one that appends a copy of it to a list it keeps is another, if the copy still holds pointers. A function handed both the argument and a callback that gets a part of it (`slices.ContainsFunc(e.Items, func(x *Item) bool { ... })`) is taken to let the callback keep it. So is one that hands a callback memory of its own, which the callback puts the argument in (`load(func(p **Event) { *p = e })`), if it returns, keeps or passes on that memory in any way. A function literal that is only run in the method (`defer func() { l.n += e.N }()`, `once.Do`, or a local `walk` that calls itself) is no reason for one, unless it has another literal in it that uses both the argument and the receiver, or is passed on by the name of a variable (`slices.All(e.Items)(walk)`). Nor is a function value that takes and returns no memory: `slices.Sorted(maps.Keys(e.M))` keeps strings.
 - **Function values:** what an iterator or another function value returns, or passes to a callback, is taken to be memory of whatever it was made from: `for x := range e.All() { l.last = x }` breaks the promise, and `l.n += x.N` in the same loop does not. An error that holds the argument (`l.err = &failed{e}`) is taken to be kept.
 - **Checked by `SAFE011`** where a value gets into the interface type.
+
+---
+
+### 2.9 `//gosree:frozen` (Frozen Value)
+
+Declares that a value is not written after a point in the program.
+
+```go
+//gosree:frozen
+func NewConfig() *Config {   // what it returns is new, and frozen when it returns
+    c := &Config{}
+    c.Routes = map[string]string{"/": "home"}
+    return c
+}
+
+//gosree:frozen
+var table = map[string]int{"a": 1}   // written only in init
+
+func serve() {
+    c := &Config{Host: "a"}
+    c.Host = "b"
+    //gosree:frozen
+    f := c                   // neither f nor c is written from here on
+    go func() { use(f.Host) }()
+    use(f.Host)              // not a use after a move: both only read
+}
+```
+
+- **Scope:** A function with a result, a package variable, or a local assignment or `var` statement (`//gosree:frozen a, b` names some of its variables). Anywhere else is `SAFE007`, and so is a variable that is also `//gosree:guarded_by`.
+- **Verification (`SAFE005`, and `SAFE006` for a package variable):**
+  - A constructor must return new memory: not a parameter's, not kept anywhere else, not written by a deferred call or handed to a goroutine that writes it.
+  - A direct write to a constructor's result is reported in every package that calls it, and so is passing the result to a function of the calling package that may write it.
+  - A frozen local must not alias memory from elsewhere, escape, or be written after the freeze point through any name in the function, by a deferred call, or by a goroutine.
+  - A local that is only another name for a value made earlier, and is never captured by a closure, has no place in the compiled form where it is frozen. That is reported (`cannot be checked`), not passed.
+  - Aliasing is tracked per value and not per field, as everywhere in GoSree: a write to a struct copied out of a frozen value (`d := *f; d.Host = "x"`) is reported.
+- **Effect:** The claim is checked and not trusted. It makes no type, result or package variable shareable, so a value that leaves the function is checked as if the directive were not there. The one thing it allows is in the function that froze the value (a frozen local, or the result of a frozen constructor): reading it while goroutines read it, which is otherwise `SAFE003`. That needs every goroutine that gets the value to start after the freeze and only read it, and the value not to be sent on a channel, stored, returned, or handed to reflection.
+- **Limits:** A write the checks do not follow (through an interface value, or after the result came back out of another function) is not reported as `SAFE005`. If it races, `SAFE003` reports it as it does without the directive.
+
+---
+
+### 2.10 `//gosree:ro` (Read-Only Field)
+
+Declares that a struct field, and what a map or slice in it holds, is written only while the struct is constructed.
+
+```go
+type Config struct {
+    Host   string            //gosree:ro
+    Routes map[string]string //gosree:ro
+}
+```
+
+- **Scope:** A named struct field, with no arguments. An embedded field, or one that is also `//gosree:guarded_by`, is `SAFE007`.
+- **Verification (`SAFE005`):** A field is written by a composite literal, in a `//gosree:frozen` constructor, or before the `//gosree:frozen` assignment of a local. Any other direct write is reported, for an exported field also in importing packages.
+- **Effect:** None on other rules. In particular an exported field, or a map or slice, still cannot be in a `//gosree:imm` type: whoever passed the map to a constructor may still hold it, and a decoder such as `encoding/json` writes exported fields without a write the checker can see.
 
 ---
 
