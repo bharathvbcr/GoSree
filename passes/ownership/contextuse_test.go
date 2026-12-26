@@ -294,11 +294,11 @@ func n8(ctx context.Context, c bool) {
 func n9(ctx context.Context, ch chan *T) {
 	t := &T{}
 	use(context.WithValue(ctx, K{}, t))
-	defer func() { ch <- t }() // want "SAFE003" "SAFE002"
+	defer func() { ch <- t }() // want "SAFE003"
 }
 func o1(ctx context.Context) {
 	t := &T{}
-	defer func() { go work(t) }() // want "SAFE002" "SAFE003"
+	defer func() { go work(t) }() // want "SAFE003"
 	use(context.WithValue(ctx, K{}, t)) // want "SAFE004"
 }
 
@@ -432,7 +432,7 @@ func a2(p context.Context) {
 
 func a3() {
 	t := &T{}
-	mk := func() context.Context { return context.WithValue(bg, K{}, t) } // want "SAFE002"
+	mk := func() context.Context { return context.WithValue(bg, K{}, t) }
 	go use(mk())
 	t.N = 1 // want "SAFE003"
 }
@@ -503,7 +503,7 @@ func mk(t *T) *holder { return &holder{context.WithValue(bg, K{}, t)} } // want 
 func a6d()            { t := &T{}; h := mk(t); go func() { use(h.c) }(); t.N = 1 } // want "SAFE003"
 func a6e(ch chan context.Context) {
 	t := &T{}
-	func() { ch <- context.WithValue(bg, K{}, t) }() // want "SAFE002"
+	func() { ch <- context.WithValue(bg, K{}, t) }()
 	t.N = 1 // want "SAFE003"
 }
 func a6f() { t := &T{}; c := context.WithValue(bg, K{}, t); f := func() { go use(c) }; f(); t.N = 1 } // want "SAFE002" "SAFE003"
@@ -792,7 +792,7 @@ func m6() {
 func m7() {
 	t := &T{}
 	var c context.Context
-	func() { c = context.WithValue(bg, K{}, t) }() // want "SAFE002"
+	func() { c = context.WithValue(bg, K{}, t) }()
 	go use(c) // want "SAFE003"
 	t.N = 1 // want "SAFE003"
 }

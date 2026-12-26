@@ -30,8 +30,8 @@ The counts below were re-counted from the fixture markers on 2026-12-25 with the
 | Rule | Hits locked | Known misses | Known false positives |
 |---|---|---|---|
 | SAFE001 unsafe ban | 67 | 0 | 0 |
-| SAFE002 not owned | 34 | 0 | 5 |
-| SAFE003 use after move | 218 | 13 | 11 |
+| SAFE002 not owned | 26 | 0 | 3 |
+| SAFE003 use after move | 228 | 5 | 10 |
 | SAFE004 moved and escapes | 3 | 0 | 1 |
 | SAFE005 immutability | 58 | 0 | 4 |
 | SAFE006 package variables | 23 | 7 | 0 |
@@ -53,7 +53,7 @@ The counts below were re-counted from the fixture markers on 2026-12-25 with the
 | SYNC003 WaitGroup | 1 | 0 | 0 |
 | SYNC004 mutex | 2 | 0 | 0 |
 | NORULE (no rule claims it) | 0 | 52 | 0 |
-| **Total** | **798** | **77** | **42** |
+| **Total** | **800** | **69** | **39** |
 
 The ERR005 row changed again on 2026-11-13 by 4 hits and -4 misses, all in `er_closureclose` (card ft-fe6e): a closure writes and its creator defers the Close; the creator writes and a closure closes; a closure defers the Close and its creator runs it after writing; a range-over-func body writes and a closure in it closes. A closure called once, on every path to a return, whose value is not stored, passed, deferred, started or returned, is replayed at its call: its writes mark the captured variable written and its discarded Closes, deferred or not, close it there. A captured variable the closure stores to or leaks is not replayed, and a Close of a variable the closure itself writes stays with the closure's own flow, so no Close is reported twice. The ten markers left are a closure that is deferred, escapes or is a range-over-func body, and a resource reached through a field or a pointer.
 

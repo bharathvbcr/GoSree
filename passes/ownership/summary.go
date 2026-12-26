@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"go/constant"
 	"go/token"
 	"go/types"
 	"slices"
@@ -531,6 +532,14 @@ type summary struct {
 	crossesParam  []bool
 	movesParam    []bool
 	leakFree      []bool
+	// transferFree[j]: free variable j reaches an evTransfer event in the closure.
+	transferFree []bool
+	// transferFreeWhat[j]: description of the transfer for free variable j (not part of equality).
+	transferFreeWhat []string
+	// transferFreeExits[j]: for a synthetic range-over-func yield closure, if every evTransfer of
+	// free variable j only exits via return false with known positive jump$ codes, this holds the
+	// sorted deduplicated codes; nil means the transfer may continue or exit normally.
+	transferFreeExits [][]int
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
 	writeParam     []bool
@@ -598,6 +607,24 @@ func (s *summary) freeLeaks(j int) bool {
 		return true
 	}
 	return s.leakFree[j]
+}
+
+func (s *summary) transfersFree(j int) bool {
+	return !s.pessimistic && j < len(s.transferFree) && s.transferFree[j]
+}
+
+func (s *summary) transferFreeDesc(j int) string {
+	if j < len(s.transferFreeWhat) && s.transferFreeWhat[j] != "" {
+		return s.transferFreeWhat[j]
+	}
+	return "transferred by a closure"
+}
+
+func (s *summary) transferFreeJumpCodes(j int) []int {
+	if s.pessimistic || j >= len(s.transferFreeExits) {
+		return nil
+	}
+	return s.transferFreeExits[j]
 }
 
 // writes reports whether calling the function may write memory reachable from argument i.
@@ -688,12 +715,15 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		leakParam: make([]bool, len(fn.Params)),
 		isoParam:  make([]bool, len(fn.Params)),
 
-		leakBesides:   make([]bool, len(fn.Params)),
-		spawnParam:    make([]bool, len(fn.Params)),
-		syncCallParam: make([]bool, len(fn.Params)),
-		crossesParam:  make([]bool, len(fn.Params)),
-		movesParam:    make([]bool, len(fn.Params)),
-		leakFree:      make([]bool, len(fn.FreeVars)),
+		leakBesides:       make([]bool, len(fn.Params)),
+		spawnParam:        make([]bool, len(fn.Params)),
+		syncCallParam:     make([]bool, len(fn.Params)),
+		crossesParam:      make([]bool, len(fn.Params)),
+		movesParam:        make([]bool, len(fn.Params)),
+		leakFree:          make([]bool, len(fn.FreeVars)),
+		transferFree:      make([]bool, len(fn.FreeVars)),
+		transferFreeWhat:  make([]string, len(fn.FreeVars)),
+		transferFreeExits: make([][]int, len(fn.FreeVars)),
 
 		writeParam:   make([]bool, len(fn.Params)),
 		writeFree:    make([]bool, len(fn.FreeVars)),
@@ -879,25 +909,28 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 	}
 	n := len(w.Params)
 	s := &summary{
-		leakParam:      make([]bool, n),
-		leakBesides:    make([]bool, n),
-		isoParam:       make([]bool, n),
-		spawnParam:     make([]bool, n),
-		syncCallParam:  make([]bool, n),
-		crossesParam:   make([]bool, n),
-		movesParam:     make([]bool, n),
-		writeParam:     make([]bool, n),
-		readParam:      make([]bool, n),
-		reflectParam:   make([]bool, n),
-		releaseParam:   make([]bool, n),
-		leakFree:       make([]bool, len(w.FreeVars)),
-		writeFree:      make([]bool, len(w.FreeVars)),
-		readFree:       make([]bool, len(w.FreeVars)),
-		reflectFree:    make([]bool, len(w.FreeVars)),
-		releaseFree:    make([]bool, len(w.FreeVars)),
-		releasesGlobal: ms.releasesGlobal,
-		fresh:          ms.fresh,
-		freshResult:    slices.Clone(ms.freshResult),
+		leakParam:         make([]bool, n),
+		leakBesides:       make([]bool, n),
+		isoParam:          make([]bool, n),
+		spawnParam:        make([]bool, n),
+		syncCallParam:     make([]bool, n),
+		crossesParam:      make([]bool, n),
+		movesParam:        make([]bool, n),
+		writeParam:        make([]bool, n),
+		readParam:         make([]bool, n),
+		reflectParam:      make([]bool, n),
+		releaseParam:      make([]bool, n),
+		leakFree:          make([]bool, len(w.FreeVars)),
+		transferFree:      make([]bool, len(w.FreeVars)),
+		transferFreeWhat:  make([]string, len(w.FreeVars)),
+		transferFreeExits: make([][]int, len(w.FreeVars)),
+		writeFree:         make([]bool, len(w.FreeVars)),
+		readFree:          make([]bool, len(w.FreeVars)),
+		reflectFree:       make([]bool, len(w.FreeVars)),
+		releaseFree:       make([]bool, len(w.FreeVars)),
+		releasesGlobal:    ms.releasesGlobal,
+		fresh:             ms.fresh,
+		freshResult:       slices.Clone(ms.freshResult),
 	}
 	for i := range n {
 		s.leakParam[i] = ms.leaks(i + shift)
@@ -1182,6 +1215,19 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			s.readFree[j] = fwdHas(g, n, isRead)
 			s.reflectFree[j] = fwdHas(g, n, isReflect)
 			s.releaseFree[j] = s.releaseFree[j] || fwdHas(g, n, isRelease)
+			var xfers []event
+			regionScan(g, n, func(e event) bool {
+				if e.kind == evTransfer {
+					xfers = append(xfers, e)
+					return true
+				}
+				return false
+			})
+			if len(xfers) > 0 {
+				s.transferFree[j] = true
+				s.transferFreeWhat[j] = st.earliest(xfers).desc
+				s.transferFreeExits[j] = rangeOverFuncTransferExits(fn, g, xfers)
+			}
 		}
 	}
 	if obj, ok := fn.Object().(*types.Func); ok {
@@ -1400,6 +1446,8 @@ func sameSummary(a, b *summary) bool {
 		slices.Equal(a.crossesParam, b.crossesParam) && slices.Equal(a.movesParam, b.movesParam) &&
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
+		slices.Equal(a.transferFree, b.transferFree) &&
+		sameExitSlices(a.transferFreeExits, b.transferFreeExits) &&
 		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) &&
 		slices.Equal(a.readParam, b.readParam) && slices.Equal(a.readFree, b.readFree) &&
 		slices.Equal(a.reflectParam, b.reflectParam) && slices.Equal(a.reflectFree, b.reflectFree) &&
@@ -1407,6 +1455,121 @@ func sameSummary(a, b *summary) bool {
 		slices.Equal(a.links, b.links) &&
 		slices.Equal(a.chanReleaseParam, b.chanReleaseParam) && slices.Equal(a.chanMayCloseParam, b.chanMayCloseParam) &&
 		a.futureInit == b.futureInit && a.futureWait == b.futureWait
+}
+
+func sameExitSlices(a, b [][]int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !slices.Equal(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// rangeOverFuncTransferExits returns the sorted positive jump$ exit codes reachable from xfers
+// inside a synthetic range-over-func yield closure when every path from every transfer exits via
+// `return false` with a known positive constant stored into the jump$ free variable. Returning nil
+// means a transfer may continue the loop (return true) or exit in an unknown way.
+func rangeOverFuncTransferExits(fn *ssa.Function, g *graph, xfers []event) []int {
+	if fn == nil || !strings.HasPrefix(fn.Synthetic, "range-over-func") || len(fn.FreeVars) == 0 {
+		return nil
+	}
+	jumpVar := fn.FreeVars[0]
+	if !strings.HasPrefix(jumpVar.Name(), "jump$") {
+		return nil
+	}
+	ptr, ok := jumpVar.Type().Underlying().(*types.Pointer)
+	if !ok || ptr.Elem().Underlying() != types.Typ[types.Int] {
+		return nil
+	}
+	codes := map[int]bool{}
+	type stateKey struct {
+		b       *ssa.BasicBlock
+		hasCode bool
+		code    int
+	}
+	for _, e := range xfers {
+		if e.instr == nil {
+			return nil
+		}
+		var startBlock *ssa.BasicBlock
+		var startIdx int
+		if e.caseBlock != nil {
+			startBlock = e.caseBlock
+			startIdx = 0
+		} else {
+			startBlock = e.instr.Block()
+			startIdx = g.idxOf(e.instr) + 1
+		}
+		if startBlock == nil {
+			return nil
+		}
+		type item struct {
+			b       *ssa.BasicBlock
+			from    int
+			hasCode bool
+			code    int
+		}
+		queue := []item{{b: startBlock, from: startIdx}}
+		seen := map[stateKey]bool{}
+		for head := 0; head < len(queue); head++ {
+			cur := queue[head]
+			hasCode, code := cur.hasCode, cur.code
+			for i := cur.from; i < len(cur.b.Instrs); i++ {
+				switch ins := cur.b.Instrs[i].(type) {
+				case *ssa.Store:
+					if ins.Addr == jumpVar {
+						if k, ok := constInt(ins.Val); ok {
+							hasCode, code = true, k
+						} else {
+							hasCode, code = false, 0
+						}
+					}
+				case *ssa.Return:
+					if len(ins.Results) != 1 || !isConstFalse(ins.Results[0]) {
+						return nil
+					}
+					if !hasCode || code <= 0 {
+						return nil
+					}
+					codes[code] = true
+				}
+			}
+			for _, succ := range cur.b.Succs {
+				k := stateKey{b: succ, hasCode: hasCode, code: code}
+				if !seen[k] {
+					seen[k] = true
+					queue = append(queue, item{b: succ, from: 0, hasCode: hasCode, code: code})
+				}
+			}
+		}
+	}
+	if len(codes) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(codes))
+	for c := range codes {
+		out = append(out, c)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func constInt(v ssa.Value) (int, bool) {
+	c, ok := v.(*ssa.Const)
+	if !ok || c.Value == nil || c.Value.Kind() != constant.Int {
+		return 0, false
+	}
+	n, ok := constant.Int64Val(c.Value)
+	return int(n), ok
+}
+
+func isConstFalse(v ssa.Value) bool {
+	c, ok := v.(*ssa.Const)
+	return ok && c.Value != nil && c.Value.Kind() == constant.Bool && !constant.BoolVal(c.Value)
 }
 
 // orInto returns next with every flag prev set also set.
@@ -1576,6 +1739,9 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.crossesParam = orInto(prev.crossesParam, next.crossesParam)
 	out.movesParam = orInto(prev.movesParam, next.movesParam)
 	out.leakFree = orInto(prev.leakFree, next.leakFree)
+	out.transferFree = orInto(prev.transferFree, next.transferFree)
+	out.transferFreeWhat = mergeTransferWhat(prev.transferFreeWhat, next.transferFreeWhat)
+	out.transferFreeExits = mergeTransferExits(prev.transferFree, prev.transferFreeExits, next.transferFree, next.transferFreeExits)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)
 	out.readParam = orInto(prev.readParam, next.readParam)
@@ -1600,6 +1766,48 @@ func mergePessimistic(prev, next *summary) *summary {
 		out.futureWait = ""
 	}
 	return &out
+}
+
+func mergeTransferWhat(prev, next []string) []string {
+	out := append([]string(nil), next...)
+	for i := range out {
+		if out[i] == "" && i < len(prev) {
+			out[i] = prev[i]
+		}
+	}
+	return out
+}
+
+func mergeTransferExits(prevHas []bool, prevExits [][]int, nextHas []bool, nextExits [][]int) [][]int {
+	out := make([][]int, len(nextExits))
+	for i := range out {
+		pHas := i < len(prevHas) && prevHas[i]
+		nHas := i < len(nextHas) && nextHas[i]
+		if !pHas && !nHas {
+			continue
+		}
+		var pe, ne []int
+		if i < len(prevExits) {
+			pe = prevExits[i]
+		}
+		if i < len(nextExits) {
+			ne = nextExits[i]
+		}
+		switch {
+		case pHas && !nHas:
+			out[i] = slices.Clone(pe)
+		case !pHas && nHas:
+			out[i] = slices.Clone(ne)
+		case len(pe) == 0 || len(ne) == 0:
+			// Either side may continue or exit in an unknown way -> top of lattice (nil).
+			out[i] = nil
+		default:
+			merged := slices.Concat(pe, ne)
+			slices.Sort(merged)
+			out[i] = slices.Compact(merged)
+		}
+	}
+	return out
 }
 
 // computeChanReleases finds channel parameters of fn that fn cleanly releases (sends or closes

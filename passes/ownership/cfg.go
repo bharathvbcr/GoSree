@@ -3,6 +3,7 @@ package ownership
 import (
 	"go/token"
 	"go/types"
+	"slices"
 
 	"golang.org/x/tools/go/ssa"
 
@@ -434,7 +435,13 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 					if ignoreUse != nil && ignoreUse(ins) {
 						goto afterUseCheck
 					}
-					u := use{at: ins, pos: posOfWithGraph(g, ins, s), synced: synced}
+					pos := posOfWithGraph(g, ins, s)
+					if mc, ok := ins.(*ssa.MakeClosure); ok && !mc.Pos().IsValid() {
+						if p := closureFreeVarUsePos(mc, w, nil); p.IsValid() {
+							pos = p
+						}
+					}
+					u := use{at: ins, pos: pos, synced: synced}
 					if !synced {
 						return u, true, false
 					}
@@ -515,6 +522,58 @@ func posOfWithGraph(g *graph, ins ssa.Instruction, fallback ssa.Instruction) tok
 // else fallback's.
 func posOf(ins ssa.Instruction, fallback ssa.Instruction) token.Pos {
 	return posOfWithGraph(nil, ins, fallback)
+}
+
+// closureFreeVarUsePos resolves the source position of a post-transfer use that landed on a NoPos
+// synthetic MakeClosure (such as a Go 1.23 range-over-func yield closure) to the first positioned
+// instruction in the closure body that uses the captured FreeVar corresponding to w.
+func closureFreeVarUsePos(mc *ssa.MakeClosure, w ssa.Value, seen map[*ssa.Function]bool) token.Pos {
+	fn, ok := mc.Fn.(*ssa.Function)
+	if !ok || fn == nil || fn.Synthetic == "" {
+		return token.NoPos
+	}
+	if seen[fn] {
+		return token.NoPos
+	}
+	if seen == nil {
+		seen = map[*ssa.Function]bool{fn: true}
+	} else {
+		seen[fn] = true
+	}
+	var fvs []*ssa.FreeVar
+	for j, b := range mc.Bindings {
+		if b == w && j < len(fn.FreeVars) {
+			fvs = append(fvs, fn.FreeVars[j])
+		}
+	}
+	if len(fvs) == 0 {
+		return token.NoPos
+	}
+	var opBuf [8]*ssa.Value
+	for _, b := range fn.Blocks {
+		for _, ins := range b.Instrs {
+			if _, dbg := ins.(*ssa.DebugRef); dbg {
+				continue
+			}
+			for _, fv := range fvs {
+				if !usesValueWithBuf(ins, fv, opBuf[:0]) {
+					continue
+				}
+				if p := ins.Pos(); p.IsValid() {
+					return p
+				}
+				if innerMC, ok := ins.(*ssa.MakeClosure); ok {
+					if p := closureFreeVarUsePos(innerMC, fv, seen); p.IsValid() {
+						return p
+					}
+				}
+				if p := posOf(ins, ins); p.IsValid() {
+					return p
+				}
+			}
+		}
+	}
+	return token.NoPos
 }
 
 // reachableWithoutKill reports whether target can execute after start along some CFG path that
@@ -1100,4 +1159,148 @@ func closureIsGoroutineBody(fn *ssa.Function) bool {
 		}
 	}
 	return seen
+}
+
+// closureIsSameGoroutine reports whether fn is an anonymous function whose every closure value in
+// its parent is invoked directly on the same goroutine (an IIFE, a direct call/defer of the
+// MakeClosure, or a Go 1.23 range-over-func yield closure) and never escapes.
+func closureIsSameGoroutine(st *state, fn *ssa.Function) bool {
+	parent := fn.Parent()
+	if parent == nil || len(fn.FreeVars) == 0 {
+		return false
+	}
+	seen := false
+	for _, b := range parent.Blocks {
+		for _, ins := range b.Instrs {
+			mc, ok := ins.(*ssa.MakeClosure)
+			if !ok || mc.Fn != fn {
+				continue
+			}
+			seen = true
+			refs := mc.Referrers()
+			if refs == nil || len(*refs) == 0 {
+				return false
+			}
+			for _, r := range *refs {
+				if _, dbg := r.(*ssa.DebugRef); dbg {
+					continue
+				}
+				callIns, ok := r.(ssa.CallInstruction)
+				if !ok {
+					return false
+				}
+				if _, isGo := callIns.(*ssa.Go); isGo {
+					return false
+				}
+				cc := callIns.Common()
+				if cc.Value == mc {
+					continue
+				}
+				if rangeOverFuncClosure(cc) == mc && st.isSyncRangeOverFuncIter(parent, cc.Value) {
+					continue
+				}
+				return false
+			}
+		}
+	}
+	return seen
+}
+
+// freeVarOwnedInParent reports whether fn.FreeVars[freeIdx] of a same-goroutine closure traces
+// exclusively to a locally allocated, locally owned variable cell in an enclosing function (never
+// a non-owned parameter, global, or escaping cell).
+func freeVarOwnedInParent(st *state, fn *ssa.Function, freeIdx int) bool {
+	if fn == nil || freeIdx < 0 || freeIdx >= len(fn.FreeVars) {
+		return false
+	}
+	parent := fn.Parent()
+	if parent == nil {
+		return false
+	}
+	seen := false
+	for _, b := range parent.Blocks {
+		for _, ins := range b.Instrs {
+			mc, ok := ins.(*ssa.MakeClosure)
+			if !ok || mc.Fn != fn {
+				continue
+			}
+			if freeIdx >= len(mc.Bindings) {
+				return false
+			}
+			seen = true
+			switch bnd := mc.Bindings[freeIdx].(type) {
+			case *ssa.FreeVar:
+				if closureIsGoroutineBody(parent) {
+					continue
+				}
+				if !closureIsSameGoroutine(st, parent) {
+					return false
+				}
+				pIdx := slices.Index(parent.FreeVars, bnd)
+				if pIdx < 0 || !freeVarOwnedInParent(st, parent, pIdx) {
+					return false
+				}
+			case *ssa.Alloc:
+				if !isLocalOwnedCell(bnd) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return seen
+}
+
+// isLocalOwnedCell reports whether a heap-allocated variable cell holds only freshly allocated
+// local values and is never written with a parameter, global, or foreign value.
+func isLocalOwnedCell(alloc *ssa.Alloc) bool {
+	if alloc == nil || !alloc.Heap {
+		return false
+	}
+	refs := alloc.Referrers()
+	if refs == nil {
+		return false
+	}
+	hasStore := false
+	for _, r := range *refs {
+		switch r := r.(type) {
+		case *ssa.DebugRef:
+		case *ssa.UnOp:
+			if r.Op != token.MUL {
+				return false
+			}
+		case *ssa.MakeClosure:
+			fn, ok := r.Fn.(*ssa.Function)
+			if !ok || fn == nil {
+				return false
+			}
+			for j, b := range r.Bindings {
+				if b == alloc && (j >= len(fn.FreeVars) || freeVarWritten(fn.FreeVars[j])) {
+					return false
+				}
+			}
+		case *ssa.Store:
+			if r.Addr != alloc {
+				return false
+			}
+			if !isFreshLocalValue(r.Val) {
+				return false
+			}
+			hasStore = true
+		default:
+			return false
+		}
+	}
+	return hasStore
+}
+
+func isFreshLocalValue(v ssa.Value) bool {
+	switch x := v.(type) {
+	case *ssa.Alloc, *ssa.MakeSlice, *ssa.MakeMap, *ssa.MakeChan:
+		return true
+	case *ssa.Const:
+		return x.IsNil()
+	}
+	return false
 }
