@@ -82,7 +82,7 @@ func fieldListsOf(file *ast.File, dirs []*ast.Comment) map[*ast.Comment]*fieldLi
 func (a *applier) applyInField(c *ast.Comment, lead, verb, args string, l *fieldList) {
 	switch verb {
 	case "mub", "mut", "rob", "ref", "iso":
-	case "unsafe", "imm", "guarded_by", "holds":
+	case "unsafe", "imm", "guarded_by", "holds", "frozen", "ro":
 		a.malformed("%s%s cannot be written inside a %s list", lead, verb, l.role)
 		return
 	default:

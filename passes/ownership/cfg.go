@@ -592,13 +592,50 @@ func isStructOrStructPtr(elem types.Type) bool {
 // same cell instance after a closure captures them.
 func finalCells(st *state, fn *ssa.Function) map[ssa.Value]bool {
 	out := map[ssa.Value]bool{}
+	// Exclude local variables explicitly annotated //gosree:frozen so their alias
+	// graph is built in full and validateFrozenLocals can enforce post-freeze
+	// write/escape/alias checks rather than having finalCells bypass the graph.
+	var frozenCells map[ssa.Value]bool
+	var frozenNames map[string]bool
+	if st != nil && st.ix != nil && len(st.ix.FrozenLocals) > 0 {
+		if syn := fn.Syntax(); syn != nil {
+			fnStart, fnEnd := syn.Pos(), syn.End()
+			for v, pts := range st.ix.FrozenLocals {
+				for _, fp := range pts {
+					if fp.StmtPos >= fnStart && fp.StmtPos <= fnEnd {
+						if frozenNames == nil {
+							frozenNames = map[string]bool{}
+						}
+						frozenNames[v.Name()] = true
+						break
+					}
+				}
+			}
+		}
+		if len(frozenNames) > 0 {
+			for _, b := range fn.Blocks {
+				for _, ins := range b.Instrs {
+					dr, ok := ins.(*ssa.DebugRef)
+					if !ok || dr.X == nil {
+						continue
+					}
+					if v, ok := dr.Object().(*types.Var); ok && len(st.ix.FrozenLocals[v]) > 0 {
+						if frozenCells == nil {
+							frozenCells = map[ssa.Value]bool{}
+						}
+						frozenCells[dr.X] = true
+					}
+				}
+			}
+		}
+	}
 	cand := map[ssa.Value]bool{}
 	var phis []*ssa.Phi
 	for _, b := range fn.Blocks {
 		for _, ins := range b.Instrs {
 			switch x := ins.(type) {
 			case *ssa.Alloc:
-				if !x.Heap {
+				if !x.Heap || frozenCells[x] || (x.Comment != "" && frozenNames[x.Comment]) {
 					continue
 				}
 				if _, ok := x.Type().Underlying().(*types.Pointer); ok {

@@ -13,6 +13,9 @@
 //	//gosree:rob p, q          on a func: parameters p and q are read-only second-class borrows (\rob / &T)
 //	//gosree:mut               on a local assignment b := &x: marks b as an active mutable borrow
 //	//gosree:rob               on a local assignment b := &x: marks b as an active read-only borrow
+//	//gosree:frozen            on a constructor func, local binding/assignment, or package var: value is
+//	                           frozen after the directive point (no post-freeze writes or mutable aliases)
+//	//gosree:ro                on a struct field: field is read-only after construction/freeze
 //
 // The inline block form (/*gosree:mut*/, /*gosree:rob*/) is read the same way.
 // A directive attaches to the declaration whose doc comment it is in, to the statement, spec or
@@ -74,6 +77,14 @@ const CategoryMalformed = "SAFE007"
 
 type span struct{ start, end token.Pos }
 
+// FrozenPoint records a local //gosree:frozen directive attached to an assignment or var statement.
+type FrozenPoint struct {
+	Var     *types.Var
+	DirPos  token.Pos
+	StmtPos token.Pos
+	StmtEnd token.Pos
+}
+
 // Index holds the directives of one package.
 type Index struct {
 	// hatches are the //gosree:unsafe scopes, in source order.
@@ -103,6 +114,14 @@ type Index struct {
 	RobVars map[*types.Var]bool
 	// Borrows maps AST positions of borrow statements/expressions to their BorrowKind.
 	Borrows map[token.Pos]BorrowKind
+	// FrozenFuncs holds functions/constructors annotated //gosree:frozen.
+	FrozenFuncs map[*types.Func]token.Pos
+	// FrozenVars holds package variables and local variables annotated //gosree:frozen.
+	FrozenVars map[*types.Var]token.Pos
+	// FrozenLocals maps local variables annotated //gosree:frozen to their freeze statement spans.
+	FrozenLocals map[*types.Var][]FrozenPoint
+	// ReadOnlyFields holds struct fields annotated //gosree:ro.
+	ReadOnlyFields map[*types.Var]token.Pos
 }
 
 // HoldsDirectives counts the //gosree:holds directives.
@@ -115,6 +134,40 @@ func (ix *Index) HoldsDirectives() int {
 		n += len(mus)
 	}
 	return n
+}
+
+// IsFrozenFunc reports whether fn is annotated //gosree:frozen.
+func (ix *Index) IsFrozenFunc(fn *types.Func) bool {
+	if fn == nil || ix.FrozenFuncs == nil {
+		return false
+	}
+	return ix.FrozenFuncs[fn].IsValid() || ix.FrozenFuncs[fn.Origin()].IsValid()
+}
+
+// IsFrozenVar reports whether v is annotated //gosree:frozen.
+func (ix *Index) IsFrozenVar(v *types.Var) bool {
+	if v == nil || ix.FrozenVars == nil {
+		return false
+	}
+	return ix.FrozenVars[v].IsValid() || ix.FrozenVars[v.Origin()].IsValid()
+}
+
+// IsReadOnlyField reports whether f is annotated //gosree:ro.
+func (ix *Index) IsReadOnlyField(f *types.Var) bool {
+	if f == nil || ix.ReadOnlyFields == nil {
+		return false
+	}
+	return ix.ReadOnlyFields[f].IsValid() || ix.ReadOnlyFields[f.Origin()].IsValid()
+}
+
+// FrozenDirectives counts the //gosree:frozen directives applied in the package.
+func (ix *Index) FrozenDirectives() int {
+	return len(ix.FrozenFuncs) + len(ix.FrozenVars)
+}
+
+// ReadOnlyDirectives counts the //gosree:ro fields applied in the package.
+func (ix *Index) ReadOnlyDirectives() int {
+	return len(ix.ReadOnlyFields)
 }
 
 // IsMub reports whether v is marked as a mutable borrow variable.
@@ -243,15 +296,19 @@ var Analyzer = &analysis.Analyzer{
 
 func run(pass *analysis.Pass) (any, error) {
 	ix := &Index{
-		IsoVars:    map[*types.Var]bool{},
-		ImmVars:    map[*types.Var]bool{},
-		ImmTypes:   map[*types.TypeName]token.Pos{},
-		Guarded:    map[*types.Var]*types.Var{},
-		Holds:      map[*types.Func][]*types.Var{},
-		IfaceHolds: map[*types.Func][]string{},
-		MubVars:    map[*types.Var]bool{},
-		RobVars:    map[*types.Var]bool{},
-		Borrows:    map[token.Pos]BorrowKind{},
+		IsoVars:        map[*types.Var]bool{},
+		ImmVars:        map[*types.Var]bool{},
+		ImmTypes:       map[*types.TypeName]token.Pos{},
+		Guarded:        map[*types.Var]*types.Var{},
+		Holds:          map[*types.Func][]*types.Var{},
+		IfaceHolds:     map[*types.Func][]string{},
+		MubVars:        map[*types.Var]bool{},
+		RobVars:        map[*types.Var]bool{},
+		Borrows:        map[token.Pos]BorrowKind{},
+		FrozenFuncs:    map[*types.Func]token.Pos{},
+		FrozenVars:     map[*types.Var]token.Pos{},
+		FrozenLocals:   map[*types.Var][]FrozenPoint{},
+		ReadOnlyFields: map[*types.Var]token.Pos{},
 	}
 	a := &applier{
 		pass:   pass,
@@ -404,8 +461,193 @@ func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, hasRulePa
 		a.applyBorrow(lead, verb, args, target, BorrowMut)
 	case "rob", "ref":
 		a.applyBorrow(lead, verb, args, target, BorrowRob)
+	case "frozen":
+		a.applyFrozen(lead, verb, args, target)
+	case "ro":
+		a.applyReadOnly(lead, verb, args, target, structOf)
 	default:
 		a.unknown(lead, verb)
+	}
+}
+
+// applyFrozen applies //gosree:frozen to a constructor function, a package variable declaration,
+// or a local variable declaration/assignment.
+func (a *applier) applyFrozen(lead, verb, args string, target ast.Node) {
+	pass, ix := a.pass, a.ix
+	if target == nil {
+		a.malformed("%s%s is not attached to a function, variable declaration, or assignment", lead, verb)
+		return
+	}
+	if fd, ok := target.(*ast.FuncDecl); ok {
+		if args != "" {
+			a.malformed("%s%s on a function takes no arguments", lead, verb)
+			return
+		}
+		fn, ok := pass.TypesInfo.Defs[fd.Name].(*types.Func)
+		if !ok || fn == nil {
+			return
+		}
+		if fn.Signature().Results().Len() == 0 {
+			a.malformed("%s%s on function %s requires at least one return value", lead, verb, fn.Name())
+			return
+		}
+		if ix.FrozenFuncs[fn].IsValid() {
+			a.malformed("%s%s repeats the %s already on %s", lead, verb, verb, fn.Name())
+			return
+		}
+		ix.FrozenFuncs[fn] = a.c.Pos()
+		return
+	}
+
+	// Variable declaration (package-level or local) or local assignment.
+	var filter map[string]bool
+	if args != "" {
+		names := splitNames(args)
+		filter = make(map[string]bool, len(names))
+		for _, name := range names {
+			if !isIdent(name) {
+				a.malformed("%s%s has invalid variable name %q", lead, verb, name)
+				return
+			}
+			filter[name] = true
+		}
+	}
+
+	var idents []*ast.Ident
+	isLocalStmt := false
+	switch n := target.(type) {
+	case *ast.AssignStmt:
+		isLocalStmt = true
+		for _, e := range n.Lhs {
+			if id, ok := ast.Unparen(e).(*ast.Ident); ok {
+				idents = append(idents, id)
+			}
+		}
+	case *ast.DeclStmt:
+		isLocalStmt = true
+		vs := valueSpec(n.Decl)
+		if vs == nil {
+			a.malformed("%s%s must be on a function declaration, variable declaration, or assignment statement", lead, verb)
+			return
+		}
+		idents = vs.Names
+	default:
+		vs := valueSpec(target)
+		if vs == nil {
+			a.malformed("%s%s must be on a function declaration, variable declaration, or assignment statement", lead, verb)
+			return
+		}
+		idents = vs.Names
+	}
+
+	if filter != nil {
+		for name := range filter {
+			found := false
+			for _, id := range idents {
+				if id.Name == name {
+					found = true
+					break
+				}
+			}
+			if !found {
+				a.malformed("%s%s names %q, which does not match any variable declared or assigned here", lead, verb, name)
+				return
+			}
+		}
+	}
+
+	var vars []*types.Var
+	for _, id := range idents {
+		if id.Name == "_" {
+			continue
+		}
+		if filter != nil && !filter[id.Name] {
+			continue
+		}
+		v, _ := pass.TypesInfo.Defs[id].(*types.Var)
+		if v == nil {
+			v, _ = pass.TypesInfo.Uses[id].(*types.Var)
+		}
+		if v == nil {
+			continue
+		}
+		vars = append(vars, v)
+	}
+	if len(vars) == 0 {
+		a.malformed("%s%s does not name any variable declared or assigned here", lead, verb)
+		return
+	}
+	for _, v := range vars {
+		if ix.Guarded[v] != nil {
+			a.malformed("%s%s on %s conflicts with an earlier //gosree:guarded_by: a variable is either guarded or frozen, not both", lead, verb, v.Name())
+			return
+		}
+		if have := a.capOf(v); have != "" {
+			a.malformed("%s%s on %s conflicts with an earlier %s capability annotation", lead, verb, v.Name(), have)
+			return
+		}
+		if !isLocalStmt && ix.FrozenVars[v].IsValid() {
+			a.malformed("%s%s repeats the %s already on %s", lead, verb, verb, v.Name())
+			return
+		}
+		if isLocalStmt {
+			for _, fp := range ix.FrozenLocals[v] {
+				if fp.StmtPos == target.Pos() {
+					a.malformed("%s%s repeats the %s already on this statement", lead, verb, verb)
+					return
+				}
+			}
+		}
+	}
+	for _, v := range vars {
+		if !ix.FrozenVars[v].IsValid() {
+			ix.FrozenVars[v] = a.c.Pos()
+		}
+		if isLocalStmt {
+			ix.FrozenLocals[v] = append(ix.FrozenLocals[v], FrozenPoint{
+				Var:     v,
+				DirPos:  a.c.Pos(),
+				StmtPos: target.Pos(),
+				StmtEnd: target.End(),
+			})
+		}
+	}
+}
+
+// applyReadOnly applies //gosree:ro to a struct field.
+func (a *applier) applyReadOnly(lead, verb, args string, target ast.Node, structOf map[*ast.Field]*ast.StructType) {
+	pass, ix := a.pass, a.ix
+	if args != "" {
+		a.malformed("%s%s takes no arguments", lead, verb)
+		return
+	}
+	f, ok := target.(*ast.Field)
+	if !ok || structOf[f] == nil {
+		a.malformed("%s%s must be on a struct field", lead, verb)
+		return
+	}
+	if len(f.Names) == 0 {
+		a.malformed("%s%s cannot annotate an embedded field", lead, verb)
+		return
+	}
+	var fields []*types.Var
+	for _, id := range f.Names {
+		v, ok := pass.TypesInfo.Defs[id].(*types.Var)
+		if !ok || v == nil {
+			continue
+		}
+		if ix.ReadOnlyFields[v].IsValid() {
+			a.malformed("%s%s repeats the %s already on field %s", lead, verb, verb, v.Name())
+			return
+		}
+		if ix.Guarded[v] != nil {
+			a.malformed("%s%s on field %s conflicts with an earlier //gosree:guarded_by: a field is either guarded or read-only, not both", lead, verb, v.Name())
+			return
+		}
+		fields = append(fields, v)
+	}
+	for _, v := range fields {
+		ix.ReadOnlyFields[v] = a.c.Pos()
 	}
 }
 

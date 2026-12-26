@@ -149,6 +149,12 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 		case ix.Guarded[v] != nil:
 			malformed("//gosree:guarded_by on %s repeats an earlier guard (by %s): one guard per variable", v.Name(), ix.Guarded[v].Name())
 			return
+		case ix.ReadOnlyFields[v].IsValid():
+			malformed("//gosree:guarded_by on %s conflicts with an earlier //gosree:ro: a field is either guarded or read-only, not both", v.Name())
+			return
+		case ix.FrozenVars[v].IsValid():
+			malformed("//gosree:guarded_by on %s conflicts with an earlier //gosree:frozen: a variable is either guarded or frozen, not both", v.Name())
+			return
 		}
 	}
 	for _, v := range guarded {

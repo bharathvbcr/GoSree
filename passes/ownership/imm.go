@@ -43,7 +43,7 @@ func (st *state) validateImm() {
 			if !st.imm[tn] {
 				continue
 			}
-			if msg := immShapeProblem(tn, cls, st.ix.Guarded); msg != "" {
+			if msg := immShapeProblem(tn, cls, st.ix.Guarded, st.ix.ReadOnlyFields); msg != "" {
 				st.imm[tn] = false
 				problems[tn] = msg
 				changed = true
@@ -59,7 +59,7 @@ func (st *state) validateImm() {
 	}
 }
 
-func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type, embedded bool, cls *kinds.Classifier, seen map[types.Type]bool) string {
+func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type, embedded bool, cls *kinds.Classifier, readOnly map[*types.Var]token.Pos, seen map[types.Type]bool) string {
 	cur := types.Unalias(curType)
 	if seen[cur] {
 		return ""
@@ -71,7 +71,7 @@ func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type
 	switch u := cur.Underlying().(type) {
 	case *types.Pointer:
 		if embedded {
-			if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, true, cls, seen); prob != "" {
+			if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, true, cls, readOnly, seen); prob != "" {
 				return prob
 			}
 		}
@@ -79,20 +79,20 @@ func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type
 		if !cls.Shareable(u.Elem()) {
 			return fmt.Sprintf("field %s has type %s", fieldPath, fieldType)
 		}
-		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, false, cls, seen); prob != "" {
+		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, false, cls, readOnly, seen); prob != "" {
 			return prob
 		}
 	case *types.Array:
-		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, false, cls, seen); prob != "" {
+		if prob := immNestedProblem(fieldPath, fieldType, u.Elem(), rootNamed, false, cls, readOnly, seen); prob != "" {
 			return prob
 		}
 	case *types.Struct:
 		for sf := range u.Fields() {
 			subPath := fieldPath + "." + sf.Name()
-			if sf.Exported() {
+			if sf.Exported() && !readOnly[sf.Origin()].IsValid() {
 				return fmt.Sprintf("field %s is exported, so other packages could write it", subPath)
 			}
-			if prob := immNestedProblem(subPath, sf.Type(), sf.Type(), rootNamed, embedded && sf.Embedded(), cls, seen); prob != "" {
+			if prob := immNestedProblem(subPath, sf.Type(), sf.Type(), rootNamed, embedded && sf.Embedded(), cls, readOnly, seen); prob != "" {
 				return prob
 			}
 		}
@@ -100,7 +100,30 @@ func immNestedProblem(fieldPath string, fieldType, curType, rootNamed types.Type
 	return ""
 }
 
-func immShapeProblem(tn *types.TypeName, cls *kinds.Classifier, guarded map[*types.Var]*types.Var) string {
+// roFieldShareable reports whether a //gosree:ro field of type t qualifies in a //gosree:imm struct:
+// any Shareable type, or a slice/map whose element (and key) types are shareable or recursively
+// ro-shareable.
+func roFieldShareable(t types.Type, cls *kinds.Classifier, seen map[types.Type]bool) bool {
+	if cls.Shareable(t) {
+		return true
+	}
+	cur := types.Unalias(t)
+	if seen[cur] {
+		return true
+	}
+	seen[cur] = true
+	switch u := cur.Underlying().(type) {
+	case *types.Slice:
+		return roFieldShareable(u.Elem(), cls, seen)
+	case *types.Map:
+		return roFieldShareable(u.Key(), cls, seen) && roFieldShareable(u.Elem(), cls, seen)
+	case *types.Array:
+		return roFieldShareable(u.Elem(), cls, seen)
+	}
+	return false
+}
+
+func immShapeProblem(tn *types.TypeName, cls *kinds.Classifier, guarded map[*types.Var]*types.Var, readOnly map[*types.Var]token.Pos) string {
 	if _, isNamed := tn.Type().(*types.Named); !isNamed {
 		return "it must be a defined struct type"
 	}
@@ -109,16 +132,20 @@ func immShapeProblem(tn *types.TypeName, cls *kinds.Classifier, guarded map[*typ
 		return "it must be a struct type"
 	}
 	for f := range s.Fields() {
-		if f.Exported() {
+		isRO := readOnly != nil && (readOnly[f].IsValid() || readOnly[f.Origin()].IsValid())
+		if f.Exported() && !isRO {
 			return fmt.Sprintf("field %s is exported, so other packages could write it", f.Name())
 		}
 		if guarded[f.Origin()] != nil {
 			continue
 		}
-		if prob := immNestedProblem(f.Name(), f.Type(), f.Type(), tn.Type(), f.Embedded(), cls, map[types.Type]bool{}); prob != "" {
+		if prob := immNestedProblem(f.Name(), f.Type(), f.Type(), tn.Type(), f.Embedded(), cls, readOnly, map[types.Type]bool{}); prob != "" {
 			return prob
 		}
 		if !cls.Shareable(f.Type()) {
+			if isRO && roFieldShareable(f.Type(), cls, map[types.Type]bool{}) {
+				continue
+			}
 			return fmt.Sprintf("field %s has type %s, which can hold shared mutable memory (imm fields may be pointer-free values, strings, pointers to imm types, or shared-by-design types)", f.Name(), f.Type())
 		}
 	}
@@ -231,9 +258,13 @@ func (st *state) checkImmWrite(ins ssa.Instruction, addr ssa.Value) {
 		}
 	}
 	if immType == nil {
+		st.checkRoOrFrozenWrite(ins, addr)
 		return
 	}
 	if a, ok := x.(*ssa.Alloc); ok && a.Comment == "complit" && st.inComplit(a, firstPos) {
+		return
+	}
+	if st.inPreFreezeInit(ins, x) {
 		return
 	}
 	pos := ins.Pos()
@@ -583,6 +614,9 @@ func (st *state) checkImmFieldCall(fa *ssa.FieldAddr) {
 	if a, ok := fa.X.(*ssa.Alloc); ok && a.Comment == "complit" && st.inComplit(a, fa.Pos()) {
 		return
 	}
+	if st.inPreFreezeInit(fa, fa.X) {
+		return
+	}
 	st.checkImmDerivedCalls(fa.Pos(), immType, fa, false, map[ssa.Value]bool{})
 }
 
@@ -705,9 +739,13 @@ func (st *state) checkImmStore(s *ssa.Store, final map[ssa.Value]bool) {
 	}
 	immType, x, firstPos := st.traceImmAddr(s.Addr, st.immSeen)
 	if immType == nil {
+		st.checkRoOrFrozenWrite(s, s.Addr)
 		return
 	}
 	if a, ok := x.(*ssa.Alloc); ok && a.Comment == "complit" && st.inComplit(a, firstPos) {
+		return
+	}
+	if st.inPreFreezeInit(s, x) {
 		return
 	}
 	pos := s.Pos()
@@ -990,4 +1028,670 @@ func (st *state) complitAt(lbrace token.Pos) *ast.CompositeLit {
 		return found
 	}
 	return nil
+}
+
+// frozenRegion records a verified local //gosree:frozen phase transition in a function.
+type frozenRegion struct {
+	freezeIns ssa.Instruction
+	dirPos    token.Pos
+	afterMask []bool
+	region    map[*node]bool
+}
+
+func (fr *frozenRegion) isAfter(g *graph, ins ssa.Instruction) bool {
+	if fr == nil || ins == nil || ins.Block() == nil {
+		return false
+	}
+	if blockInMask(fr.afterMask, ins.Block()) {
+		return true
+	}
+	return ins.Block() == fr.freezeIns.Block() && g.idxOf(ins) > g.idxOf(fr.freezeIns)
+}
+
+// isFrozenCallResult reports whether call invokes a verified //gosree:frozen constructor whose
+// single result is shareable.
+func (st *state) isFrozenCallResult(call *ssa.Call) bool {
+	if call == nil || st.cls == nil || call.Call.IsInvoke() {
+		return false
+	}
+	callee := call.Call.StaticCallee()
+	if callee == nil {
+		return false
+	}
+	obj, ok := callee.Object().(*types.Func)
+	if !ok || obj == nil {
+		return false
+	}
+	return st.cls.IsFrozenFunc != nil && st.cls.IsFrozenFunc(obj.Origin())
+}
+
+// isFrozenExtractResult reports whether ext extracts a result from a verified //gosree:frozen
+// constructor call.
+func (st *state) isFrozenExtractResult(ext *ssa.Extract) bool {
+	if ext == nil {
+		return false
+	}
+	call, ok := ext.Tuple.(*ssa.Call)
+	if !ok {
+		return false
+	}
+	return st.isFrozenCallResult(call)
+}
+
+// allocStoresOnlyFrozen reports whether a heap Alloc has at least one store and every store into
+// it writes a verified frozen constructor result or a verified frozen package variable.
+func (st *state) allocStoresOnlyFrozen(a *ssa.Alloc) bool {
+	if a == nil || a.Referrers() == nil {
+		return false
+	}
+	if len(st.frozenFuncs) == 0 && len(st.frozenGlobals) == 0 && !st.hasImportedFrozen {
+		return false
+	}
+	stores := 0
+	for _, ref := range *a.Referrers() {
+		s, ok := ref.(*ssa.Store)
+		if !ok || s.Addr != a {
+			continue
+		}
+		stores++
+		if !st.isFrozenSSAValue(s.Val) {
+			return false
+		}
+	}
+	return stores > 0
+}
+
+func (st *state) isFrozenSSAValue(v ssa.Value) bool {
+	if v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case *ssa.Call:
+		return st.isFrozenCallResult(x)
+	case *ssa.Extract:
+		return st.isFrozenExtractResult(x)
+	case *ssa.Global:
+		return st.isFrozenGlobal(x)
+	case *ssa.UnOp:
+		if x.Op == token.MUL {
+			if g, ok := x.X.(*ssa.Global); ok {
+				return st.isFrozenGlobal(g)
+			}
+		}
+	}
+	return false
+}
+
+// validateFrozenFuncs checks every function annotated //gosree:frozen. A frozen constructor must
+// return freshly constructed memory (no unverified foreign aliases, no mutable escapes, no
+// deferred writes to the return value, and no spawning of writing goroutines over it).
+func (st *state) validateFrozenFuncs(fns []*ssa.Function) {
+	if len(st.ix.FrozenFuncs) == 0 {
+		return
+	}
+	if st.frozenFuncs == nil {
+		st.frozenFuncs = map[*ssa.Function]bool{}
+		st.frozenFuncObjs = map[*types.Func]bool{}
+	}
+	for _, fn := range fns {
+		if len(fn.Blocks) == 0 {
+			continue
+		}
+		obj, ok := fn.Object().(*types.Func)
+		if !ok || obj == nil || !st.ix.IsFrozenFunc(obj) {
+			continue
+		}
+		g := st.graphOf(fn)
+		valid := true
+		for _, b := range fn.Blocks {
+			for _, ins := range b.Instrs {
+				ret, ok := ins.(*ssa.Return)
+				if !ok {
+					continue
+				}
+				for _, r := range ret.Results {
+					n := g.val(r)
+					if n == nil {
+						continue
+					}
+					reg := g.region(n)
+					for c := range reg {
+						for _, e := range c.Data {
+							if e.global != nil && st.isFrozenGlobal(e.global) {
+								continue
+							}
+							switch e.kind {
+							case evForeign:
+								st.report(fn.Pos(), Imm, fmt.Sprintf(
+									"//gosree:frozen constructor %s returns a value that may alias %s%s; frozen constructors must return freshly constructed memory",
+									fn.Name(), e.desc, st.at(e.pos)))
+								valid = false
+							case evEscape:
+								st.report(fn.Pos(), Imm, fmt.Sprintf(
+									"//gosree:frozen constructor %s leaks a mutable alias to its return value: %s%s",
+									fn.Name(), e.desc, st.at(e.pos)))
+								valid = false
+							}
+						}
+					}
+					// Check deferred calls that may write the return value after return.
+					var opBuf [8]*ssa.Value
+					for _, d := range g.defers {
+						for _, op := range d.Operands(opBuf[:0]) {
+							if op == nil || *op == nil {
+								continue
+							}
+							if on := g.alias.Lookup(*op); on != nil && reg[on] {
+								if st.callMayWriteOperand(d.Common(), *op, reg) {
+									st.report(d.Pos(), Imm, fmt.Sprintf(
+										"//gosree:frozen constructor %s has a deferred write to its return value",
+										fn.Name()))
+									valid = false
+								}
+							}
+						}
+					}
+					// Check transfers inside the constructor (e.g. spawned goroutine writing the result).
+					for _, t := range g.transfers {
+						tn := g.val(t.v)
+						if tn == nil || !reg[tn.Find()] {
+							continue
+						}
+						if isChannelSendInstr(t.instr) || !st.transferIsReadOnly(t, reg) {
+							st.report(t.pos, Imm, fmt.Sprintf(
+								"//gosree:frozen constructor %s hands its return value to a mutable transfer (%s)",
+								fn.Name(), t.what))
+							valid = false
+						}
+					}
+				}
+			}
+		}
+		if valid {
+			st.frozenFuncs[fn] = true
+			st.frozenFuncObjs[obj.Origin()] = true
+		}
+	}
+}
+
+// validateFrozenLocals verifies local //gosree:frozen bindings in g.fn using O(V + E) forward
+// reachability (dominance + exit-liveness): no foreign mutable alias, no mutable escape, no
+// reachable post-freeze write (including loop back-edges, guarding C1), and no deferred write.
+func (st *state) validateFrozenLocals(g *graph) {
+	if len(st.ix.FrozenLocals) == 0 || g == nil || g.fn == nil || len(g.fn.Blocks) == 0 {
+		return
+	}
+	syn := g.fn.Syntax()
+	if syn == nil {
+		return
+	}
+	fnStart, fnEnd := syn.Pos(), syn.End()
+	var points []annot.FrozenPoint
+	for _, pts := range st.ix.FrozenLocals {
+		for _, fp := range pts {
+			if fp.StmtPos >= fnStart && fp.StmtPos <= fnEnd {
+				points = append(points, fp)
+			}
+		}
+	}
+	if len(points) == 0 {
+		return
+	}
+	slices.SortFunc(points, func(a, b annot.FrozenPoint) int {
+		return cmp.Or(st.comparePos(a.StmtPos, b.StmtPos), strings.Compare(a.Var.Name(), b.Var.Name()))
+	})
+
+	// Single O(|Instrs|) pass over fn to match every FrozenPoint to its last SSA instruction and
+	// SSA value, and build a node -> transfers index in O(|transfers|).
+	freezeInstrs, frozenVals := findAllLocalFreezePoints(g.fn, points)
+	transfersByNode := make(map[*node][]transfer, len(g.transfers))
+	for _, t := range g.transfers {
+		if tn := g.val(t.v); tn != nil {
+			root := tn.Find()
+			transfersByNode[root] = append(transfersByNode[root], t)
+		}
+	}
+
+	for pi, fp := range points {
+		freezeIns, frozenVal := freezeInstrs[pi], frozenVals[pi]
+		if freezeIns == nil || frozenVal == nil {
+			continue
+		}
+		var afterMask []bool
+		if len(freezeIns.Block().Succs) > 0 {
+			afterMask = reachableBlockMask(g.fn, freezeIns.Block().Succs)
+		}
+		fr := &frozenRegion{
+			freezeIns: freezeIns,
+			dirPos:    fp.DirPos,
+			afterMask: afterMask,
+		}
+		n := g.val(frozenVal)
+		if n == nil {
+			// Already shareable (e.g. primitive, verified imm, verified frozen constructor).
+			st.recordFrozenLocal(g.fn, frozenVal, nil, fr)
+			continue
+		}
+		reg := g.region(n)
+		fr.region = reg
+		valid := true
+
+		// Identify the allocating instruction if frozenVal is a fresh local Alloc (for loop-iteration kill).
+		var allocKill *ssa.Alloc
+		if a, ok := frozenVal.(*ssa.Alloc); ok {
+			allocKill = a
+		}
+
+		for c := range reg {
+			for _, e := range c.Data {
+				if e.global != nil && st.isFrozenGlobal(e.global) {
+					continue
+				}
+				switch e.kind {
+				case evForeign:
+					st.report(fp.DirPos, Imm, fmt.Sprintf(
+						"//gosree:frozen variable %s may alias external mutable memory (%s%s)",
+						fp.Var.Name(), e.desc, st.at(e.pos)))
+					valid = false
+				case evEscape:
+					st.report(e.pos, Imm, fmt.Sprintf(
+						"//gosree:frozen variable %s escapes mutably (%s)",
+						fp.Var.Name(), e.desc))
+					valid = false
+				case evWrite:
+					if e.instr != nil && fr.isAfter(g, e.instr) {
+						// go statements attach a conservative evWrite to every capture/arg; the
+						// transfer loop below checks each transfer accurately via callee summaries.
+						if _, isGo := e.instr.(*ssa.Go); isGo {
+							continue
+						}
+						// If the write is only reachable on a subsequent loop iteration AFTER
+						// re-allocating a fresh local cell, it mutates the new iteration's object,
+						// not the frozen one. Otherwise (including C1 loop-spawn aliasing where the
+						// cell was allocated outside the loop), it is a post-freeze write!
+						if allocKill != nil && !reachableWithoutKill(freezeIns, e.instr, allocKill) {
+							continue
+						}
+						st.report(posOf(e.instr, e.instr), Imm, fmt.Sprintf(
+							"write to //gosree:frozen variable %s after freeze point%s",
+							fp.Var.Name(), st.at(fp.DirPos)))
+						valid = false
+					}
+				}
+			}
+		}
+		// Check deferred calls registered before the freeze point: they run at function exit (after freeze).
+		var opBuf [8]*ssa.Value
+		for _, d := range g.defers {
+			if fr.isAfter(g, d) {
+				continue
+			}
+			for _, op := range d.Operands(opBuf[:0]) {
+				if op == nil || *op == nil {
+					continue
+				}
+				if on := g.alias.Lookup(*op); on != nil && reg[on] {
+					if st.callMayWriteOperand(d.Common(), *op, reg) {
+						st.report(d.Pos(), Imm, fmt.Sprintf(
+							"deferred write to //gosree:frozen variable %s runs after freeze point%s",
+							fp.Var.Name(), st.at(fp.DirPos)))
+						valid = false
+					}
+				}
+			}
+		}
+		// Check goroutines/closures started after freeze: any writing/leaking goroutine violates freeze.
+		for c := range reg {
+			for _, t := range transfersByNode[c.Find()] {
+				if !fr.isAfter(g, t.instr) {
+					continue
+				}
+				if isChannelSendInstr(t.instr) {
+					// C2 guard: channel handoff to an unknown receiver may write; do not mark frozen for channel sends
+					// (checkTransfers will enforce affine move / SAFE003 on the channel send).
+					continue
+				}
+				if !st.transferIsReadOnly(t, reg) {
+					st.report(t.pos, Imm, fmt.Sprintf(
+						"//gosree:frozen variable %s is handed to a mutable transfer (%s)",
+						fp.Var.Name(), t.what))
+					valid = false
+				}
+			}
+		}
+
+		if valid {
+			st.recordFrozenLocal(g.fn, frozenVal, reg, fr)
+		}
+	}
+}
+
+func (st *state) recordFrozenLocal(fn *ssa.Function, val ssa.Value, reg map[*node]bool, fr *frozenRegion) {
+	if st.frozenLocalVals == nil {
+		st.frozenLocalVals = map[*ssa.Function]map[ssa.Value]*frozenRegion{}
+	}
+	if st.frozenLocalVals[fn] == nil {
+		st.frozenLocalVals[fn] = map[ssa.Value]*frozenRegion{}
+	}
+	st.frozenLocalVals[fn][val] = fr
+	if reg != nil {
+		if st.frozenLocalRegions == nil {
+			st.frozenLocalRegions = map[*ssa.Function]map[*node]*frozenRegion{}
+		}
+		if st.frozenLocalRegions[fn] == nil {
+			st.frozenLocalRegions[fn] = map[*node]*frozenRegion{}
+		}
+		for c := range reg {
+			st.frozenLocalRegions[fn][c.Find()] = fr
+		}
+	}
+}
+
+// findAllLocalFreezePoints matches every FrozenPoint in points (sorted by StmtPos) to its last
+// SSA instruction and SSA value in a single O(|Instrs| log |points|) pass over fn.
+func findAllLocalFreezePoints(fn *ssa.Function, points []annot.FrozenPoint) ([]ssa.Instruction, []ssa.Value) {
+	lastInstrs := make([]ssa.Instruction, len(points))
+	vals := make([]ssa.Value, len(points))
+	allocByName := map[string]*ssa.Alloc{}
+	for _, b := range fn.Blocks {
+		for _, ins := range b.Instrs {
+			if a, ok := ins.(*ssa.Alloc); ok && a.Comment != "" {
+				if _, exists := allocByName[a.Comment]; !exists {
+					allocByName[a.Comment] = a
+				}
+			}
+			p := ins.Pos()
+			if !p.IsValid() {
+				continue
+			}
+			// Binary search for the rightmost point with StmtPos <= p.
+			idx, found := slices.BinarySearchFunc(points, p, func(fp annot.FrozenPoint, pos token.Pos) int {
+				return cmp.Compare(fp.StmtPos, pos)
+			})
+			if !found {
+				idx--
+			}
+			for i := idx; i >= 0 && points[i].StmtEnd >= p; i-- {
+				fp := points[i]
+				if p < fp.StmtPos || p > fp.StmtEnd {
+					continue
+				}
+				if dr, dbg := ins.(*ssa.DebugRef); dbg {
+					if dr.Object() == fp.Var && dr.X != nil {
+						vals[i] = dr.X
+					}
+					continue
+				}
+				lastInstrs[i] = ins
+				switch x := ins.(type) {
+				case *ssa.Store:
+					if a, ok := x.Addr.(*ssa.Alloc); ok && a.Comment == fp.Var.Name() {
+						vals[i] = a
+					}
+				case *ssa.Alloc:
+					if x.Comment == fp.Var.Name() {
+						vals[i] = x
+					}
+				}
+			}
+		}
+	}
+	for i, fp := range points {
+		if vals[i] == nil && lastInstrs[i] != nil {
+			if v, ok := lastInstrs[i].(ssa.Value); ok {
+				vals[i] = v
+			} else if s, ok := lastInstrs[i].(*ssa.Store); ok {
+				vals[i] = s.Addr
+			}
+		}
+		if vals[i] == nil {
+			if a := allocByName[fp.Var.Name()]; a != nil {
+				vals[i] = a
+			}
+		}
+	}
+	return lastInstrs, vals
+}
+
+func isChannelSendInstr(ins ssa.Instruction) bool {
+	switch ins.(type) {
+	case *ssa.Send, *ssa.Select:
+		return true
+	}
+	return false
+}
+
+// isFrozenLocalTransfer reports whether t transfers a verified local //gosree:frozen value after
+// its freeze point to a provably read-only consumer (never a channel send — C2 guard).
+func (st *state) isFrozenLocalTransfer(g *graph, t transfer, n *node) bool {
+	if st.frozenLocalRegions == nil || g == nil || n == nil {
+		return false
+	}
+	fr := st.frozenLocalRegions[g.fn][n.Find()]
+	if fr == nil {
+		return false
+	}
+	if !fr.isAfter(g, t.instr) {
+		return false
+	}
+	// C2 guard: channel sends hand the value to an unknown receiver that could mutate it.
+	if isChannelSendInstr(t.instr) {
+		return false
+	}
+	return st.transferIsReadOnly(t, fr.region)
+}
+
+// transferIsReadOnly reports whether the consumer of transfer t only reads values in reg
+// (never writes or leaks them).
+func (st *state) transferIsReadOnly(t transfer, reg map[*node]bool) bool {
+	if mc, ok := t.v.(*ssa.MakeClosure); ok {
+		fn, ok := mc.Fn.(*ssa.Function)
+		if !ok || fn == nil || len(fn.Blocks) == 0 {
+			return false
+		}
+		sum := st.summary(fn)
+		if sum.pessimistic {
+			return false
+		}
+		for j, bnd := range mc.Bindings {
+			if bn := st.graphOf(t.instr.Parent()).val(bnd); bn != nil && reg[bn.Find()] {
+				if sum.writesFree(j) || sum.freeLeaks(j) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	if ci, ok := t.instr.(ssa.CallInstruction); ok {
+		cc := ci.Common()
+		if cc.IsInvoke() {
+			return false
+		}
+		callee := cc.StaticCallee()
+		if callee == nil {
+			return false
+		}
+		sum := st.summary(callee)
+		if sum.pessimistic {
+			return false
+		}
+		if t.index >= 0 && t.index < len(cc.Args) {
+			return !sum.writes(t.index) && !sum.leaks(t.index)
+		}
+	}
+	return false
+}
+
+func (st *state) callMayWriteOperand(cc *ssa.CallCommon, op ssa.Value, reg map[*node]bool) bool {
+	if cc == nil {
+		return true
+	}
+	if cc.IsInvoke() {
+		return true
+	}
+	if mc, ok := cc.Value.(*ssa.MakeClosure); ok {
+		fn, ok := mc.Fn.(*ssa.Function)
+		if !ok || fn == nil {
+			return true
+		}
+		sum := st.summary(fn)
+		if sum.pessimistic {
+			return true
+		}
+		for j, bnd := range mc.Bindings {
+			if bnd == op && (sum.writesFree(j) || sum.freeLeaks(j)) {
+				return true
+			}
+		}
+		return false
+	}
+	callee := cc.StaticCallee()
+	if callee == nil {
+		return true
+	}
+	sum := st.summary(callee)
+	if sum.pessimistic {
+		return true
+	}
+	for i, a := range cc.Args {
+		if a == op && (sum.writes(i) || sum.leaks(i)) {
+			return true
+		}
+	}
+	return false
+}
+
+// inPreFreezeInit reports whether ins writes to x during a verified pre-freeze initialization
+// phase: either inside a //gosree:frozen constructor on a fresh local Alloc (outside defer), or
+// before a verified local //gosree:frozen freeze point covering x.
+func (st *state) inPreFreezeInit(ins ssa.Instruction, x ssa.Value) bool {
+	if ins == nil || ins.Parent() == nil {
+		return false
+	}
+	fn := ins.Parent()
+	// 1. Inside a //gosree:frozen constructor on a fresh local Alloc.
+	if obj, ok := fn.Object().(*types.Func); ok && st.ix.IsFrozenFunc(obj) {
+		if _, isAlloc := x.(*ssa.Alloc); isAlloc {
+			return true
+		}
+	}
+	// 2. Before a verified local //gosree:frozen freeze point in fn.
+	if st.frozenLocalRegions != nil && st.frozenLocalRegions[fn] != nil {
+		g := st.graphOf(fn)
+		if n := g.val(x); n != nil {
+			if fr := st.frozenLocalRegions[fn][n.Find()]; fr != nil && !fr.isAfter(g, ins) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkRoOrFrozenWrite reports SAFE005 if addr writes to a //gosree:ro struct field (or its
+// map/slice contents) or to a value returned by a verified //gosree:frozen constructor.
+func (st *state) checkRoOrFrozenWrite(ins ssa.Instruction, addr ssa.Value) {
+	if len(st.ix.ReadOnlyFields) == 0 && len(st.frozenFuncs) == 0 && !st.hasImportedFrozen {
+		return
+	}
+	var roField *types.Var
+	var frozenCtor string
+	var root ssa.Value
+	seen := map[ssa.Value]bool{}
+	x := addr
+	for x != nil && !seen[x] {
+		seen[x] = true
+		root = x
+		switch a := x.(type) {
+		case *ssa.FieldAddr:
+			if _, guarded := st.guardedAt(a); guarded {
+				return
+			}
+			if roField == nil {
+				if pt := pointee(a.X.Type()); pt != nil {
+					if s, ok := pt.Underlying().(*types.Struct); ok && a.Field >= 0 && a.Field < s.NumFields() {
+						f := s.Field(a.Field)
+						if st.ix.IsReadOnlyField(f) {
+							roField = f
+						}
+					}
+				}
+			}
+			x = a.X
+		case *ssa.IndexAddr:
+			x = a.X
+		case *ssa.Slice:
+			x = a.X
+		case *ssa.ChangeType:
+			x = a.X
+		case *ssa.Convert:
+			x = a.X
+		case *ssa.UnOp:
+			if a.Op == token.MUL && a.X != nil {
+				if _, isFA := a.X.(*ssa.FieldAddr); isFA {
+					x = a.X
+					continue
+				}
+				if _, isIA := a.X.(*ssa.IndexAddr); isIA {
+					x = a.X
+					continue
+				}
+				if fv, isFV := a.X.(*ssa.FreeVar); isFV {
+					if cell := cellOfFreeVar(fv); cell != nil && cell.Referrers() != nil {
+						for _, ref := range *cell.Referrers() {
+							if s, ok := ref.(*ssa.Store); ok && s.Addr == cell {
+								if c, ok := s.Val.(*ssa.Call); ok && st.isFrozenCallResult(c) {
+									frozenCtor = c.Call.StaticCallee().Name()
+								} else if ext, ok := s.Val.(*ssa.Extract); ok && st.isFrozenExtractResult(ext) {
+									frozenCtor = ext.Tuple.(*ssa.Call).Call.StaticCallee().Name()
+								}
+							}
+						}
+					}
+					x = nil
+					continue
+				}
+				if a.X.Referrers() != nil {
+					found := false
+					for _, ref := range *a.X.Referrers() {
+						if s, ok := ref.(*ssa.Store); ok && s.Addr == a.X {
+							x = s.Val
+							found = true
+							break
+						}
+					}
+					if found {
+						continue
+					}
+				}
+			}
+			x = nil
+		case *ssa.Call:
+			if st.isFrozenCallResult(a) {
+				frozenCtor = a.Call.StaticCallee().Name()
+			}
+			x = nil
+		case *ssa.Extract:
+			if st.isFrozenExtractResult(a) {
+				frozenCtor = a.Tuple.(*ssa.Call).Call.StaticCallee().Name()
+			}
+			x = nil
+		default:
+			x = nil
+		}
+	}
+	if roField == nil && frozenCtor == "" {
+		return
+	}
+	if a, ok := root.(*ssa.Alloc); ok && a.Comment == "complit" && st.inComplit(a, ins.Pos()) {
+		return
+	}
+	if st.inPreFreezeInit(ins, root) {
+		return
+	}
+	pos := posOf(ins, ins)
+	if frozenCtor != "" {
+		st.report(pos, Imm, fmt.Sprintf("write to value returned by //gosree:frozen constructor %s", frozenCtor))
+		return
+	}
+	st.report(pos, Imm, fmt.Sprintf("write to //gosree:ro field %s outside construction or pre-freeze initialization", roField.Name()))
 }

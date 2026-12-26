@@ -361,6 +361,30 @@ func (f *ImmFact) GobDecode(data []byte) error {
 	return nil
 }
 
+// FrozenFact marks a function (constructor) or package variable whose //gosree:frozen
+// annotation passed verification.
+type FrozenFact struct{ Frozen bool }
+
+// AFact marks FrozenFact as an analysis fact.
+func (*FrozenFact) AFact() {}
+
+func (f *FrozenFact) String() string { return "frozen" }
+
+func (f *FrozenFact) GobEncode() ([]byte, error) {
+	if f.Frozen {
+		return []byte{1}, nil
+	}
+	return []byte{0}, nil
+}
+
+func (f *FrozenFact) GobDecode(data []byte) error {
+	if len(data) != 1 {
+		return errors.New("invalid FrozenFact payload")
+	}
+	f.Frozen = data[0] != 0
+	return nil
+}
+
 // InterfaceMethodFact summarizes ownership and lock contracts on one interface method.
 // Parameter indices are 0-based (excluding the receiver).
 type InterfaceMethodFact struct {

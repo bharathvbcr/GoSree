@@ -252,6 +252,8 @@ func (ps *PackageStats) add(s ownership.Stats) {
 	t.Holds += s.Holds
 	t.Imm += s.Imm
 	t.Iso += s.Iso
+	t.Frozen += s.Frozen
+	t.ReadOnly += s.ReadOnly
 }
 
 // checkApplied fails unless every table row took effect: no directive is malformed (SAFE007), and the
@@ -263,7 +265,7 @@ func checkApplied(rows []annotation, t PackageStats, tests bool) error {
 		rows = slices.DeleteFunc(slices.Clone(rows), func(a annotation) bool { return strings.HasSuffix(a.file, "_test.go") })
 	}
 	want := directiveCounts(rows)
-	got := map[string]int{"unsafe": t.UnsafeScope, "guarded_by": t.Guarded, "holds": t.Holds, "iso": t.Iso, "imm": t.Imm}
+	got := map[string]int{"unsafe": t.UnsafeScope, "guarded_by": t.Guarded, "holds": t.Holds, "iso": t.Iso, "imm": t.Imm, "frozen": t.Frozen, "ro": t.ReadOnly}
 	var bad []string
 	for verb := range want {
 		if _, ok := got[verb]; !ok {

@@ -238,6 +238,9 @@ func isProvenShareableSeen(st *state, v ssa.Value, seen map[ssa.Value]bool) bool
 			return true
 		}
 	case *ssa.Call:
+		if st != nil && st.isFrozenCallResult(x) {
+			return true
+		}
 		cc := x.Common()
 		if !cc.IsInvoke() && cc.Signature().Results().Len() == 1 {
 			if callee := cc.StaticCallee(); callee != nil {
@@ -247,6 +250,9 @@ func isProvenShareableSeen(st *state, v ssa.Value, seen map[ssa.Value]bool) bool
 			}
 		}
 	case *ssa.Extract:
+		if st != nil && st.isFrozenExtractResult(x) {
+			return true
+		}
 		if call, ok := x.Tuple.(*ssa.Call); ok {
 			cc := call.Common()
 			if !cc.IsInvoke() {
@@ -255,6 +261,16 @@ func isProvenShareableSeen(st *state, v ssa.Value, seen map[ssa.Value]bool) bool
 						return true
 					}
 				}
+			}
+		}
+	case *ssa.Global:
+		if st != nil && st.isFrozenGlobal(x) {
+			return true
+		}
+	case *ssa.UnOp:
+		if x.Op == token.MUL {
+			if g, ok := x.X.(*ssa.Global); ok && st != nil && st.isFrozenGlobal(g) {
+				return true
 			}
 		}
 	case *ssa.Phi:
