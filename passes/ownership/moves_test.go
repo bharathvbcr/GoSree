@@ -149,6 +149,7 @@ func TestFuncFactRoundTripEveryField(t *testing.T) {
 		Crosses:        []bool{true, false, false, false, true},
 		SyncCall:       []bool{false, true, false, false, false, true},
 		Moves:          []bool{false, true},
+		GlobalResult:   []bool{true, false, true, false},
 		Links:          []Link{{A: 1, DepthA: 2, B: 3, DepthB: 4}},
 		Acquires:       []acquire{{Param: 1, Free: 2, Steps: "ab", Mode: 1}},
 		ChanReleases:   []bool{true, true, false},

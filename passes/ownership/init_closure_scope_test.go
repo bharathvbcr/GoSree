@@ -88,15 +88,10 @@ func main() {
 	}
 }
 
-// A known miss, pinned so that closing it is a decision and not an accident. A hook reached
-// through a map lookup held in a local and started twice races on n, and no SAFE008 is reported
-// (the go statements still get SAFE002 and SAFE004; main, before #132, gives no SAFE008 either).
-// The same hook called inside the goroutines is reported. concurrentGlobals follows the closures
-// a started value may be, and the map lookup has none in sight, so table is not taken as
-// reachable from concurrent code. Counting every package variable as concurrent whenever such a
-// value is started reports it, and also flags hooks only called synchronously
-// (TestHookCalledOnlySynchronouslyBesideAnUnresolvedCallIsClean), so that rule is not used.
-func TestHookReachedThroughAnUnresolvedValueIsAKnownMiss(t *testing.T) {
+// A hook read out of a package map into a local and started twice races on n.
+// globalWalk.root follows *ssa.Lookup back to table, so concurrentGlobals marks table
+// concurrent and SAFE008 is reported both when called inside a goroutine and when held in a local.
+func TestHookReachedThroughMapLookupIsReported(t *testing.T) {
 	const head = `package main
 
 var table = map[string]func(){}
@@ -106,21 +101,63 @@ func init() {
 	table["h"] = func() { n++ }
 }
 `
-	if got := advDiagLines(t, head+`
+	for name, body := range map[string]string{
+		"called inside goroutines": `
 func main() {
 	go func() { table["h"]() }()
 	go func() { table["h"]() }()
 }
-`, "SAFE008"); len(got) == 0 {
-		t.Fatal("the hook called inside the goroutines is no longer reported: that one was a hit")
-	}
-	if got := advDiagLines(t, head+`
+`,
+		"held in local before go": `
 func main() {
 	h := table["h"]
 	go h()
 	go h()
 }
-`, "SAFE008"); len(got) != 0 {
+`,
+	} {
+		got := advDiagLines(t, head+body, "SAFE008")
+		found := false
+		for _, d := range got {
+			if strings.Contains(d, "captured variable n") {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s: want SAFE008 on captured variable n, got %v", name, got)
+		}
+	}
+}
+
+// A known miss, pinned so that closing it is a decision and not an accident. A hook reached
+// through a forwarded function parameter and started twice races on n, and no SAFE008 is reported
+// (the go statements still get SAFE002 and SAFE004). concurrentGlobals follows the closures a
+// started value may be and direct global roots (including map lookups, tested in
+// TestHookReachedThroughMapLookupIsReported), and a forwarded parameter has neither in sight, so
+// table is not taken as reachable from concurrent code. Counting every package variable as
+// concurrent whenever such a value is started reports it, and also flags hooks only called
+// synchronously (TestHookCalledOnlySynchronouslyBesideAnUnresolvedCallIsClean), so that rule is
+// not used.
+func TestHookReachedThroughAnUnresolvedValueIsAKnownMiss(t *testing.T) {
+	const src = `package main
+
+var table = map[string]func(){}
+
+func init() {
+	n := 0
+	table["h"] = func() { n++ }
+}
+
+func start(h func()) {
+	go h()
+	go h()
+}
+
+func main() {
+	start(table["h"])
+}
+`
+	if got := advDiagLines(t, src, "SAFE008"); len(got) != 0 {
 		t.Fatalf("the miss is closed (good): move this case to a reported test and update tests/stress/FINDINGS.md. Got %v", got)
 	}
 }

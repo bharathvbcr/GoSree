@@ -89,7 +89,7 @@ var Analyzer = &analysis.Analyzer{
 	Doc:       "check moves of memory between goroutines, package-variable mutation, //gosree:imm types, handler writes, atomic discipline, and borrow escapes (SAFE002-SAFE006, SAFE008-SAFE010, CAP003)",
 	Run:       run,
 	Requires:  []*analysis.Analyzer{annot.Analyzer, buildssa.Analyzer},
-	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(InterfaceFact), new(GlobalFact)},
+	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(InterfaceFact), new(GlobalFact), new(GlobalVarFact), new(GlobalPkgFact)},
 	// Stats is returned so harnesses can count escape hatches without parsing output.
 	ResultType: reflect.TypeFor[*Stats](),
 }
@@ -191,11 +191,13 @@ type state struct {
 	joinCache map[joinKey]joinSet
 	// localGuards maps the cells of guarded local variables (their Alloc, and the free variables of
 	// closures that capture them) to their guard.
-	localGuards    map[ssa.Value]localGuard
-	guardSums      *guardState
-	contracts      *contractIndex
-	globalWrites   map[*ssa.Global][]token.Pos
-	mutatedGlobals map[*ssa.Global]bool
+	localGuards         map[ssa.Value]localGuard
+	guardSums           *guardState
+	contracts           *contractIndex
+	globalWrites        map[*ssa.Global][]token.Pos
+	foreignGlobalWrites []foreignGlobalWrite
+	mutatedGlobals      map[*ssa.Global]bool
+	leaksMutableGlobals bool
 	// globalFns are the functions collectGlobalMutations read; escapedGlobals is built from them
 	// the first time globalEscapes is asked, and is nil until then.
 	globalFns      []*ssa.Function
@@ -481,12 +483,38 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 				f.Acquires = append([]acquire(nil), acq[fn]...)
 			}
 		}
+		if gr := st.globalResultsOf(fn); len(gr) > 0 {
+			f.GlobalResult = gr
+		}
 		st.pass.ExportObjectFact(obj, f)
 	}
 	for tn, ok := range st.imm {
 		if ok && tn.Exported() {
 			st.pass.ExportObjectFact(tn, &ImmFact{Imm: true})
 		}
+	}
+	for _, mem := range st.ssa.Pkg.Members {
+		g, ok := mem.(*ssa.Global)
+		if !ok {
+			continue
+		}
+		gv, ok := g.Object().(*types.Var)
+		if !ok || gv.Pkg() != st.pass.Pkg || !gv.Exported() {
+			continue
+		}
+		mu := st.ix.Guarded[gv]
+		unsafe := st.ix.Suppressed(g.Pos(), GlobalUse) || st.ix.Suppressed(gv.Pos(), GlobalUse)
+		if mu == nil && !unsafe {
+			continue
+		}
+		vf := &GlobalVarFact{Guarded: mu != nil, Unsafe: unsafe}
+		if mu != nil {
+			vf.GuardName = mu.Name()
+		}
+		st.pass.ExportObjectFact(gv, vf)
+	}
+	if st.pass.Pkg != nil && st.pass.Pkg.Name() != "main" && st.leaksMutableGlobals {
+		st.pass.ExportPackageFact(&GlobalPkgFact{LeaksMutableGlobals: true})
 	}
 	st.exportInterfaceFacts()
 	st.exportGlobalFacts()

@@ -34,7 +34,7 @@ The counts below were re-counted from the fixture markers on 2026-12-25 with the
 | SAFE003 use after move | 218 | 13 | 11 |
 | SAFE004 moved and escapes | 3 | 0 | 1 |
 | SAFE005 immutability | 58 | 0 | 4 |
-| SAFE006 package variables | 23 | 7 | 0 |
+| SAFE006 package variables | 30 | 0 | 0 |
 | SAFE007 directives | 102 | 0 | 0 |
 | SAFE008 handler writes | 34 | 2 | 2 |
 | SAFE009 lock discipline | 65 | 3 | 7 |
@@ -53,7 +53,7 @@ The counts below were re-counted from the fixture markers on 2026-12-25 with the
 | SYNC003 WaitGroup | 1 | 0 | 0 |
 | SYNC004 mutex | 2 | 0 | 0 |
 | NORULE (no rule claims it) | 0 | 52 | 0 |
-| **Total** | **798** | **77** | **42** |
+| **Total** | **805** | **70** | **42** |
 
 The ERR005 row changed again on 2026-11-13 by 4 hits and -4 misses, all in `er_closureclose` (card ft-fe6e): a closure writes and its creator defers the Close; the creator writes and a closure closes; a closure defers the Close and its creator runs it after writing; a range-over-func body writes and a closure in it closes. A closure called once, on every path to a return, whose value is not stored, passed, deferred, started or returned, is replayed at its call: its writes mark the captured variable written and its discarded Closes, deferred or not, close it there. A captured variable the closure stores to or leaks is not replayed, and a Close of a variable the closure itself writes stays with the closure's own flow, so no Close is reported twice. The ten markers left are a closure that is deferred, escapes or is a range-over-func body, and a resource reached through a field or a pointer.
 
@@ -70,8 +70,8 @@ The SAFE003 row changed on 2026-11-12: five known misses are reported and their 
 `sp_table` and `sp_w_methodvalue`. No other marker changed in that day's seven commits.
 
 Runtime witnesses: 58 programs carry a `WITNESS` marker, 45 for the race detector and 13 for a panic
-or fatal error, and `TestWitnesses` passes on all 58 (the runtime convicts every one). For 9 of
-them the checker accepts the program (the file carries a `MISS`); the other 49 carry no `MISS` and
+or fatal error, and `TestWitnesses` passes on all 58 (the runtime convicts every one). For 8 of
+them the checker accepts the program (the file carries a `MISS`); the other 50 carry no `MISS` and
 at least one `HIT`, so the hazard is reported statically. Both numbers were counted from the files
 on 2026-12-25; they were 10 and 48 on 2026-12-24, 11 and 47 on `stack/analysis-2` (2026-12-20), 12 and 46 on `stack/analysis` (2026-12-19), and 33 and 25 at `dcbc28b`. This text said 37 and 21 before; by the same count it was 34 and 24 until
 `sp_w_methodvalue` was promoted on 2026-11-12. Known analyzer crashes: 0.
