@@ -503,7 +503,7 @@ func mk(t *T) *holder { return &holder{context.WithValue(bg, K{}, t)} } // want 
 func a6d()            { t := &T{}; h := mk(t); go func() { use(h.c) }(); t.N = 1 } // want "SAFE003"
 func a6e(ch chan context.Context) {
 	t := &T{}
-	func() { ch <- context.WithValue(bg, K{}, t) }() // want "SAFE002"
+	func() { ch <- context.WithValue(bg, K{}, t) }()
 	t.N = 1 // want "SAFE003"
 }
 func a6f() { t := &T{}; c := context.WithValue(bg, K{}, t); f := func() { go use(c) }; f(); t.N = 1 } // want "SAFE002" "SAFE003"
@@ -792,8 +792,8 @@ func m6() {
 func m7() {
 	t := &T{}
 	var c context.Context
-	func() { c = context.WithValue(bg, K{}, t) }() // want "SAFE002"
-	go use(c) // want "SAFE003"
+	func() { c = context.WithValue(bg, K{}, t) }()
+	go use(c)
 	t.N = 1 // want "SAFE003"
 }
 func m8() {

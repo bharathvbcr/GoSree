@@ -74,7 +74,11 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 		return false
 	}
 	borrowEscaped := t.lent == nil && st.checkBorrowEscape(g, t)
-	if sp, ok := st.spawnOf(g.fn, t.instr); ok && sp.Repeated && t.v == sp.fn && !borrowEscaped {
+	spawnFn := g.fn
+	if t.instr != nil && t.instr.Parent() != nil {
+		spawnFn = t.instr.Parent()
+	}
+	if sp, ok := st.spawnOf(spawnFn, t.instr); ok && sp.Repeated && t.v == sp.fn && !borrowEscaped {
 		st.checkHandlerWrites(sp, t.pos)
 	}
 	if borrowEscaped && t.what != "captured by a goroutine" {
@@ -111,6 +115,9 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 			case evEscape:
 				// An escape after the move is itself a use after the move; SAFE003 reports it.
 				if e.instr != nil && reach.after(e.instr) {
+					continue
+				}
+				if t.heldMC != nil && e.instr == ssa.Instruction(t.heldMC) {
 					continue
 				}
 				escape = append(escape, e)
@@ -471,7 +478,11 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 	}
 
 	// 2. Goroutine closure capture (go statement or spawner callback)
-	if sp, ok := st.spawnOf(g.fn, t.instr); ok {
+	spawnFn := g.fn
+	if t.instr != nil && t.instr.Parent() != nil {
+		spawnFn = t.instr.Parent()
+	}
+	if sp, ok := st.spawnOf(spawnFn, t.instr); ok {
 		isCallback := t.index == sp.arg || t.v == sp.fn
 		if isCallback && (t.what == "captured by a goroutine" || t.what == "started as a goroutine" || sp.via != "") {
 			borrows := st.identifyCapturedBorrowsSpawn(g, sp)

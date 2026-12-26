@@ -29,10 +29,10 @@ func seq2(yield func(int, *Job) bool) {
 func sendInBody(ch chan *Job) {
 	j := &Job{}
 	for range seq {
-		ch <- j // HIT(SAFE002): the hazard with the write after the loop is real; it is reported here under SAFE002
+		ch <- j
 		break
 	}
-	j.ID = 1 // MISS(SAFE003): the send happened inside the range-over-func body (a synthetic closure); the move does not survive the loop
+	j.ID = 1 // HIT(SAFE003)
 }
 
 // sendInBodyPlain is the plain-for twin.
@@ -48,9 +48,9 @@ func sendInBodyPlain(ch chan *Job) {
 // sendBeforeUseInBody: sent before the loop, used inside the synthetic body.
 func sendBeforeUseInBody(ch chan *Job) {
 	j := &Job{}
-	ch <- j // FP(SAFE003): the use inside the range-over-func body (line 53) is reported at the send line instead
+	ch <- j
 	for x := range seq {
-		j.ID = x // MISS(SAFE003): reported at the send (line 51) rather than here
+		j.ID = x // HIT(SAFE003)
 	}
 }
 
@@ -78,7 +78,7 @@ func controlFlow(ch chan *Job) int {
 			goto out
 		}
 		if i == 2 {
-			ch <- j // FP(SAFE002): a captured variable sent inside a range-over-func body is treated as a parameter of the synthetic yield closure, though the body runs on this goroutine and j is owned here and never used after the send
+			ch <- j
 			return n
 		}
 		if i > 2 {
@@ -100,12 +100,12 @@ outer:
 				continue outer
 			}
 			if k > i {
-				ch <- j // HIT(SAFE002): the hazard with the write after the loop is real; it is reported here under SAFE002
+				ch <- j
 				break outer
 			}
 		}
 	}
-	j.ID = 3 // MISS(SAFE003): the send happened inside the range-over-func body (a synthetic closure); the move does not survive the loop
+	j.ID = 3 // HIT(SAFE003)
 }
 
 // pull: iter.Pull drives the iterator from a separate coroutine.
@@ -129,9 +129,9 @@ func slicesAll(ch chan *Job, js []*Job) {
 	}
 	own := &Job{}
 	for range slices.Values([]int{1}) {
-		ch <- own // HIT(SAFE002): the hazard with the write after the loop is real; it is reported here under SAFE002
+		ch <- own // HIT(SAFE003)
 	}
-	own.ID = 4 // MISS(SAFE003): the send happened inside the range-over-func body (a synthetic closure); the move does not survive the loop
+	own.ID = 4 // HIT(SAFE003)
 }
 
 // rangeIntSend: range over int, the send in the last iteration.
@@ -149,10 +149,10 @@ func rangeIntSend(ch chan *Job) {
 func goInBody() {
 	j := &Job{}
 	for range seq {
-		go func() { j.ID = 1 }() // HIT(SAFE002): the race with line 155 is real; it is reported here under SAFE002
+		go func() { j.ID = 1 }()
 		break
 	}
-	j.ID = 2 // MISS(SAFE003): j was captured by a goroutine started inside the range-over-func body; the plain-for twin reports this line
+	j.ID = 2 // HIT(SAFE003)
 }
 
 // goInBodyPlain is its twin.
