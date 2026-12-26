@@ -340,6 +340,7 @@ type handlerBody struct {
 // Handlers that do not resolve to a function body of this program give nothing. A factory is
 // followed through every one of its returns, so an early `return nil` guard does not hide the
 // handler it builds further down; a result that is not a function (nil, an error) adds nothing.
+// A handler read from a map, a slice or a local variable is any of those stored there.
 // Each value is looked at once, so the walk ends without a count: a constructor that leads back
 // to a value already visited (one that only ever returns its own result) builds no handler.
 func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
@@ -405,6 +406,60 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 			}
 		}
 	}
+	// resolveReturns resolves result i of every return of callee, and reports whether there is one.
+	resolveReturns := func(callee *ssa.Function, i int) bool {
+		returned := false
+		for _, b := range callee.Blocks {
+			if ret, ok := lastInstr(b).(*ssa.Return); ok && i < len(ret.Results) {
+				returned = true
+				resolve(ret.Results[i])
+			}
+		}
+		return returned
+	}
+	// resolveStores resolves what is stored at addr.
+	resolveStores := func(addr ssa.Value, resolve func(ssa.Value)) {
+		for _, ref := range *addr.Referrers() {
+			if st, ok := ref.(*ssa.Store); ok && st.Addr == addr {
+				resolve(st.Val)
+			}
+		}
+	}
+	// resolveElems resolves the elements stored into s: a slice, an array, or the address of either.
+	var resolveElems func(s ssa.Value)
+	resolveElems = func(s ssa.Value) {
+		if s == nil || seen[s] {
+			return
+		}
+		seen[s] = true
+		if s.Referrers() != nil {
+			for _, ref := range *s.Referrers() {
+				if ia, ok := ref.(*ssa.IndexAddr); ok && ia.X == s {
+					resolveStores(ia, resolve)
+				}
+			}
+		}
+		switch x := s.(type) {
+		case *ssa.Slice:
+			resolveElems(x.X)
+		case *ssa.Phi:
+			for _, e := range x.Edges {
+				resolveElems(e)
+			}
+		case *ssa.UnOp:
+			if cell, ok := x.X.(*ssa.Alloc); ok && x.Op == token.MUL {
+				resolveElems(cell)
+			}
+		case *ssa.Alloc:
+			resolveStores(x, resolveElems) // the whole array, or a slice kept in a variable
+		case *ssa.Call:
+			if b, ok := x.Call.Value.(*ssa.Builtin); ok && b.Name() == "append" {
+				for _, a := range x.Call.Args {
+					resolveElems(a)
+				}
+			}
+		}
+	}
 	resolve = func(v ssa.Value) {
 		if v == nil || seen[v] {
 			return
@@ -431,21 +486,26 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 				if x.Index == 0 {
 					resolveMap(tup.X)
 				}
+			case *ssa.Call:
+				if callee := tup.Call.StaticCallee(); callee != nil {
+					resolveReturns(callee, x.Index)
+				}
+			}
+		case *ssa.Index:
+			resolveElems(x.X)
+		case *ssa.UnOp:
+			if x.Op != token.MUL {
+				return
+			}
+			switch addr := x.X.(type) {
+			case *ssa.IndexAddr:
+				resolveElems(addr.X)
+			case *ssa.Alloc:
+				resolveStores(addr, resolve)
 			}
 		case *ssa.Call:
-			if callee := x.Call.StaticCallee(); callee != nil && len(callee.Blocks) > 0 {
-				returned := false
-				for _, b := range callee.Blocks {
-					for _, ins := range b.Instrs {
-						if ret, ok := ins.(*ssa.Return); ok && len(ret.Results) == 1 {
-							returned = true
-							resolve(ret.Results[0])
-						}
-					}
-				}
-				if returned {
-					return
-				}
+			if callee := x.Call.StaticCallee(); callee != nil && resolveReturns(callee, 0) {
+				return
 			}
 			for _, a := range x.Call.Args {
 				if spawnedFunc(prog, a, sp.HandlerMethod) != nil {
@@ -534,6 +594,7 @@ type access struct {
 	kind     accessKind
 	wholeObj bool // whole-struct load (*s) or struct comparison (*a == *b)
 	grows    bool // append: writes backing array only when slice has room
+	copied   bool // append: the elements are read, to be copied into the result
 }
 
 func isStructType(t types.Type) bool {
@@ -586,7 +647,13 @@ func accessesOf(ins ssa.Instruction) []access {
 				}
 				return []access{{addr: ins.Call.Args[0], kind: accessWrite}}
 			case "append":
-				return []access{{addr: ins.Call.Args[0], kind: accessWrite, grows: true}}
+				out := []access{{addr: ins.Call.Args[0], kind: accessWrite, grows: true}}
+				if len(ins.Call.Args) > 1 {
+					if _, ok := ins.Call.Args[1].Type().Underlying().(*types.Slice); ok {
+						out = append(out, access{addr: ins.Call.Args[1], kind: accessRead, copied: true})
+					}
+				}
+				return out
 			}
 		}
 	}

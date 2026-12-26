@@ -6,6 +6,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -706,6 +707,11 @@ type guardState struct {
 	before   map[*ssa.Function]map[ssa.Instruction]lockset
 	initOnly map[*ssa.Function]bool
 	visiting map[*ssa.Function]bool
+	uses     *mutexUses // built on first use (lockalias.go)
+	forget   bool       // a builtin forgets every package mutex (forgetting)
+	// forgotten is before in the forgetting walk; late memoises lateUses (lateuse.go).
+	forgotten map[*ssa.Function]map[ssa.Instruction]lockset
+	late      map[*ssa.Function]map[ssa.Instruction][]lateUse
 }
 
 // checkGuarded runs SAFE009 over the package's functions.
@@ -1389,7 +1395,11 @@ func translate(at lockset, mc *ssa.MakeClosure) lockset {
 
 // locksOf runs the must-hold analysis on fn and returns the held guards before each instruction.
 func (st *state) locksOf(gs *guardState, fn *ssa.Function) map[ssa.Instruction]lockset {
-	if r, ok := gs.before[fn]; ok {
+	memo := gs.before
+	if gs.forget {
+		memo = gs.forgotten
+	}
+	if r, ok := memo[fn]; ok {
 		return r
 	}
 	if gs.visiting[fn] {
@@ -1398,7 +1408,7 @@ func (st *state) locksOf(gs *guardState, fn *ssa.Function) map[ssa.Instruction]l
 	gs.visiting[fn] = true
 	defer delete(gs.visiting, fn)
 	before := st.flow(gs, fn, st.entryLocks(gs, fn))
-	gs.before[fn] = before
+	memo[fn] = before
 	return before
 }
 
@@ -1410,6 +1420,11 @@ func (st *state) locksOf(gs *guardState, fn *ssa.Function) map[ssa.Instruction]l
 // guards and weaken modes but never add: every change is one of finitely many. With a limit (it
 // was 64) a block further than that from the entry kept no set, and what it accessed went unchecked.
 func (st *state) flow(gs *guardState, fn *ssa.Function, entry lockset) map[ssa.Instruction]lockset {
+	return st.flowBy(fn, entry, func(s lockset, ins ssa.Instruction) { st.lockStep(gs, s, ins) })
+}
+
+// flowBy is flow with step as what an instruction does to the held set.
+func (st *state) flowBy(fn *ssa.Function, entry lockset, step func(lockset, ssa.Instruction)) map[ssa.Instruction]lockset {
 	in := make([]lockset, len(fn.Blocks))
 	in[0] = entry
 	for changed := true; changed; {
@@ -1420,7 +1435,7 @@ func (st *state) flow(gs *guardState, fn *ssa.Function, entry lockset) map[ssa.I
 			}
 			out := in[b.Index].clone()
 			for _, ins := range b.Instrs {
-				st.lockStep(gs, out, ins)
+				step(out, ins)
 			}
 			for si, succ := range b.Succs {
 				edge := tryEdge(out, b, si)
@@ -1443,7 +1458,7 @@ func (st *state) flow(gs *guardState, fn *ssa.Function, entry lockset) map[ssa.I
 		cur := in[b.Index].clone()
 		for _, ins := range b.Instrs {
 			before[ins] = cur.clone()
-			st.lockStep(gs, cur, ins)
+			step(cur, ins)
 		}
 	}
 	return before
@@ -1814,6 +1829,12 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 	// returns holding it and the list is known to be all of them.
 	targets, all := lockCallTargetsAll(cc)
 	if len(targets) == 0 {
+		// A builtin runs no function, but some reports of an access after an unlock that was not seen
+		// come from forgetting the locks here: only a mutex with no such unlock is kept.
+		var kept lockset
+		if _, ok := cc.Value.(*ssa.Builtin); ok && !gs.forget {
+			kept = st.keptAcrossBuiltin(gs, s)
+		}
 		// An interface method, or a called value nothing is known about: anything it receives
 		// may be unlocked, and a package mutex may be unlocked by an opaque implementation/callback.
 		if cc.IsInvoke() {
@@ -1826,6 +1847,7 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 			st.killForRegion(here, s, a)
 		}
 		killGlobals(s)
+		maps.Copy(s, kept)
 		return
 	}
 	dropRelease := func(target guardPath, prefix bool) {
@@ -2342,7 +2364,9 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 		pos   token.Pos
 		s     slot
 		write bool
+		late  bool // the lock is held here, but not by what uses the memory (lateuse.go)
 	}
+	late := map[ssa.Instruction]bool{}
 	found := map[key]*finding{}
 	var order []key
 	note := func(ins ssa.Instruction, s slot, write bool) {
@@ -2351,16 +2375,21 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 		k := key{p.Line, p.Filename, s.v}
 		if f, ok := found[k]; ok {
 			f.write = f.write || write
+			f.late = f.late && late[ins]
 			return
 		}
-		found[k] = &finding{pos, s, write}
+		found[k] = &finding{pos, s, write, late[ins]}
 		order = append(order, k)
 	}
 	held := func(ins ssa.Instruction, s slot, need lockMode) bool {
-		if !s.known {
+		if !s.known || before[ins][s.muPath] < need {
 			return false
 		}
-		return before[ins][s.muPath] >= need
+		if !st.usedLate(gs, fn, ins, s.muPath, need) {
+			return true
+		}
+		late[ins] = true
+		return false
 	}
 	holdsOwn := st.holdsPaths(fn, firstParam(fn))
 	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
@@ -2419,6 +2448,12 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 		}
 		// Accesses via shared accessesOf classifier.
 		for _, acc := range accessesOf(ins) {
+			if acc.copied {
+				// A slice taken out under the lock is often this function's alone by now: the field
+				// was cleared, or a writer always stores a new one. A callee that copies what it is
+				// given is still checked, by its summary (below).
+				continue
+			}
 			need := lockRead
 			isWrite := acc.kind == accessWrite
 			if isWrite {
@@ -2533,6 +2568,12 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 	})
 	for _, k := range order {
 		f := found[k]
+		if f.late {
+			st.report(f.pos, GuardViolation, fmt.Sprintf(
+				"%s is guarded by %s, but a deferred call, goroutine or closure uses it from here and may run without %s held (unlock with a defer registered before it, or lock %s again in it)",
+				f.s.name(), f.s.mu.Name(), f.s.mu.Name(), f.s.mu.Name()))
+			continue
+		}
 		verb := "read"
 		if f.write {
 			verb = "written"
@@ -2579,11 +2620,35 @@ func mayReferenceMemory(t types.Type) bool {
 	return check(t)
 }
 
-// checkExitLockBalance compares post-defer locksets across all reachable ssa.Return instructions
-// in fn and reports asymmetric early-return lock leaks (where one return path still holds a mutex
+// checkExitLockBalance reports the returns of fn that exitLeaks finds to hold a mutex.
+func (st *state) checkExitLockBalance(gs *guardState, fn *ssa.Function, before map[ssa.Instruction]lockset) {
+	seen := map[exitLeak]bool{}
+	for _, l := range st.exitLeaks(gs, fn, before) {
+		seen[l] = true
+		st.report(posOf(l.ret, l.ret), GuardViolation, fmt.Sprintf(
+			"early return still holds %s while other return paths release it (unlock before returning or use defer)",
+			guardPathLabel(l.mu)))
+	}
+	for _, l := range st.exitLeaksForgetting(gs, fn, before) {
+		if !seen[l] {
+			st.report(posOf(l.ret, l.ret), GuardViolation, fmt.Sprintf(
+				"early return still holds %s and nothing unlocks it later (unlock before returning or use defer)",
+				guardPathLabel(l.mu)))
+		}
+	}
+}
+
+// exitLeak is a return and a mutex still held after it.
+type exitLeak struct {
+	ret *ssa.Return
+	mu  guardPath
+}
+
+// exitLeaks compares post-defer locksets across all reachable ssa.Return instructions
+// in fn and returns asymmetric early-return lock leaks (where one return path still holds a mutex
 // acquired in fn while another return path releases it). Functions that return holding a mutex on
 // every path (intentional lock-acquiring helpers) are accepted.
-func (st *state) checkExitLockBalance(gs *guardState, fn *ssa.Function, before map[ssa.Instruction]lockset) {
+func (st *state) exitLeaks(gs *guardState, fn *ssa.Function, before map[ssa.Instruction]lockset) []exitLeak {
 	entry := st.entryLocks(gs, fn)
 	var defers []*ssa.Defer
 	var rets []*ssa.Return
@@ -2612,7 +2677,7 @@ func (st *state) checkExitLockBalance(gs *guardState, fn *ssa.Function, before m
 		}
 	})
 	if len(rets) < 2 {
-		return
+		return nil
 	}
 	post := make([]lockset, len(rets))
 	anyHeld := map[guardPath]bool{}
@@ -2639,8 +2704,9 @@ func (st *state) checkExitLockBalance(gs *guardState, fn *ssa.Function, before m
 		allHeld = meet(allHeld, at)
 	}
 	if len(anyHeld) == 0 {
-		return
+		return nil
 	}
+	var leaks []exitLeak
 	for i, ret := range rets {
 		var leaked []guardPath
 		for p := range post[i] {
@@ -2662,11 +2728,10 @@ func (st *state) checkExitLockBalance(gs *guardState, fn *ssa.Function, before m
 			return cmp.Or(strings.Compare(guardPathLabel(a), guardPathLabel(b)), strings.Compare(a.steps, b.steps))
 		})
 		for _, p := range leaked {
-			st.report(posOf(ret, ret), GuardViolation, fmt.Sprintf(
-				"early return still holds %s while other return paths release it (unlock before returning or use defer)",
-				guardPathLabel(p)))
+			leaks = append(leaks, exitLeak{ret, p})
 		}
 	}
+	return leaks
 }
 
 func guardPathLabel(p guardPath) string {

@@ -186,8 +186,10 @@ var capContracts = map[string]capContract{
 		displayName:      "context.WithoutCancel",
 		minGo:            "go1.21",
 	},
+	// The key is only ever compared. The value does not move if the context is known to go nowhere
+	// (keptInContext).
 	"context.WithValue": {
-		publishArgs:      []int{1, 2},
+		publishArgs:      []int{2},
 		what:             "stored in shared context.Context via context.WithValue",
 		shareableResults: []int{0},
 		displayName:      "context.WithValue",
