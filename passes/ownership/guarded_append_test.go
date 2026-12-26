@@ -1,0 +1,70 @@
+package ownership_test
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+// A value appended to a guarded slice is in it, as one stored in a guarded map or field is.
+func TestAppendToAGuardedSlice(t *testing.T) {
+	cases := []struct {
+		body string
+		want bool // SAFE003
+	}{
+		{`j := &Job{}; r.mu.Lock(); r.list = append(r.list, j); r.mu.Unlock(); j.ID = 1`, true},
+		{`j := &Job{}; mu.Lock(); list = append(list, j); mu.Unlock(); j.ID = 1`, true},
+		{`j, k := &Job{}, &Job{}; r.mu.Lock(); r.list = append(r.list, j, k); r.mu.Unlock(); k.ID = 1`, true},
+		{`j := &Job{}; r.mu.Lock(); r.list = append(append(r.list, j), &Job{}); r.mu.Unlock(); j.ID = 1`, true},
+		{`j := &Job{}; r.mu.Lock(); r.m[1] = append(r.m[1], j); r.mu.Unlock(); j.ID = 1`, true},
+		{`j := &Job{}; r.mu.Lock(); l := append(r.list, j); r.list = l; r.mu.Unlock(); j.ID = 1`, true},
+		{`j := &Job{}; r.mu.Lock(); r.list = append(r.list, &Job{Next: j}); r.mu.Unlock(); j.ID = 1`, true},
+		{`n := 0; r.mu.Lock(); r.fs = append(r.fs, func() { n++ }); r.mu.Unlock(); n++`, true},
+		{`j := &Job{}; for range 3 { r.mu.Lock(); r.list = append(r.list, j); r.mu.Unlock(); j.ID++ }`, true},
+
+		{`r.mu.Lock(); r.list = append(r.list, &Job{}); r.mu.Unlock()`, false},
+		{`j := &Job{}; r.mu.Lock(); defer r.mu.Unlock(); r.list = append(r.list, j); j.ID = 1`, false},
+		{`j := &Job{}; r.mu.Lock(); r.list = append(r.list, j); r.mu.Unlock(); r.mu.Lock(); j.ID = 1; r.mu.Unlock()`, false},
+		{`j := &Job{}; r.mu.Lock(); r.list = append(r.list, j); r.mu.Unlock(); j = &Job{}; j.ID = 1`, false},
+		{`for i := range 3 { j := &Job{ID: i}; r.mu.Lock(); r.list = append(r.list, j); r.mu.Unlock() }`, false},
+		{`j := Job{}; r.mu.Lock(); r.vals = append(r.vals, j); r.mu.Unlock(); j.ID = 1`, false}, // a copy
+		{`r.mu.Lock(); r.list = append(r.list[:0], r.list[1:]...); r.mu.Unlock()`, false},
+		{`r = &R{}; j := &Job{}; r.list = append(r.list, j); j.ID = 1; use(r)`, false},
+
+		// Not seen: the slice js is another one, whose elements are now in r.list too.
+		{`js := []*Job{{}}; r.mu.Lock(); r.list = append(r.list, js...); r.mu.Unlock(); js[0].ID = 1`, false},
+	}
+	for i, c := range cases {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			got := advDiagLines(t, `package p
+
+import "sync"
+
+type Job struct {
+	ID   int
+	Next *Job
+}
+
+type R struct {
+	mu   sync.Mutex
+	list []*Job         //gosree:guarded_by mu
+	m    map[int][]*Job //gosree:guarded_by mu
+	vals []Job          //gosree:guarded_by mu
+	fs   []func()       //gosree:guarded_by mu
+}
+
+var mu sync.Mutex
+var list []*Job //gosree:guarded_by mu
+
+func use(*R) {}
+
+func f(r *R) {
+	`+c.body+`
+}
+`, "")
+			if c.want && (len(got) == 0 || !strings.Contains(got[0], "SAFE003")) || !c.want && len(got) != 0 {
+				t.Errorf("%s\nwant SAFE003: %v, got %v", c.body, c.want, got)
+			}
+		})
+	}
+}
