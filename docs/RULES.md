@@ -100,6 +100,10 @@ A value crossing to another goroutine (via `go f(x)`, channel send `ch <- x`, or
 
 A function literal does not own what it captured, unless it is itself the body of a goroutine. But a literal that is called in one place and otherwise unused (`func() { ch <- j }()`, or `send := func() { ch <- j }; send()`), and the body of a `range` over a function that is known to run it there and then, are checked as part of the function around them: what they move is moved in that function, and a later use is reported there as [`SAFE003`](#safe003-use-after-move). A `Wait` or a receive ends such a move only if the goroutine was started in the same function or literal. A literal that is called in several places, deferred, or called through a variable that another literal captured is checked alone. So is what lies deeper than 16 literals, or beyond 512 blocks of them in one function (`maxInlineDepth`, `maxInlineBlocks`).
 
+The function around such a literal owns what the literal captured for one goroutine only. A call in the literal that starts a function literal which may write that memory, or uses it while the call also runs something that writes it, is still `SAFE002` unless the call is seen to start it once and to hand the memory to nothing else (`func() { each(8, func(int) { x.N++ }) }()`). So is the registration of a handler that may write it where `SAFE008` finds no write to report. A callback that uses only the element of a captured slice whose index is its own parameter shares nothing.
+
+A `range` over a function also does what the iterator does to what it captured, which for `range t.each` is `t`: what the iterator writes, reads, keeps, unlocks or moves counts as done by the loop. If the body moves `t` and leaves the loop, the iterator may still use `t` before it returns, and that is `SAFE003` at the `range`.
+
 Known miss: a goroutine that only uses a channel, `sync` or `sync/atomic` pointer, `testing.TB`, `*log.Logger`, `*slog.Logger` or `*regexp.Regexp` field of memory the function does not own (`go func() { <-p.ch }()`) is not reported, so a caller reassigning that field while the goroutine reads it is missed (pinned in `TestSyncOrChanFieldOfAParameterIsAKnownMiss`).
 
 > [!NOTE]
@@ -185,6 +189,7 @@ A value moved to another goroutine must not simultaneously escape through other 
 - Stored into a package global variable.
 - Retained by a callee function.
 - Returned to the caller.
+- Used by another function literal that the same call runs at the same time, where one of the two writes it: `par(func() { x.N++ }, func() { x.N++ })`, with a `par` that starts both. It is reported only if it is seen to race: both reach the same field, constant element or variable by the same path from the same captured variable, neither literal takes a lock, uses a channel or calls a function value, and `par` waits for nothing between the two. A helper that starts one literal several times is reported in the helper, or under `SAFE002` where the call is in a literal, and not at a call written directly.
 
 ### Failing Example
 ```go
@@ -354,7 +359,7 @@ type Store struct {
 ## SAFE008: Self-Racing Handler Writes
 
 ### Semantics
-HTTP request handlers run concurrently across incoming requests. The check fires at the handler's **registration** (`http.Handle`, `http.HandleFunc`, `(*ServeMux).Handle/HandleFunc`, ...), not at a `ServeHTTP` declaration with no registration. It also finds a handler that is registered from a map, a slice, an array or a local variable, or that a function returned together with an error. A write to memory shared across invocations (the receiver, or variables the handler closure captured) is flagged as `SAFE008` unless the field is `//gosree:guarded_by` (then `SAFE009` governs). Passing shared memory to an interface method or a dynamic call is reported too (`captured variable count is passed to a dynamic function call, which may write it, by a handler registered with ...`). A write to a package variable is `SAFE006`, not `SAFE008`; an atomic update through a captured `atomic.Int64` is not flagged.
+HTTP request handlers run concurrently across incoming requests. The check fires at the handler's **registration** (`http.Handle`, `http.HandleFunc`, `(*ServeMux).Handle/HandleFunc`, ...), not at a `ServeHTTP` declaration with no registration. It also finds a handler that is registered from a map, a slice, an array or a local variable, or that a function returned together with an error, and one that a function literal registers which captured it or is called with it (`reg := func(p string, h http.HandlerFunc) { mux.HandleFunc(p, h) }`). A write to memory shared across invocations (the receiver, or variables the handler closure captured) is flagged as `SAFE008` unless the field is `//gosree:guarded_by` (then `SAFE009` governs). Passing shared memory to an interface method or a dynamic call is reported too (`captured variable count is passed to a dynamic function call, which may write it, by a handler registered with ...`). A write to a package variable is `SAFE006`, not `SAFE008`; an atomic update through a captured `atomic.Int64` is not flagged.
 
 Shared memory is followed by the fields it goes through. A struct the handler makes for the request is its own, and so are its other fields; what one of its fields points to is still shared:
 

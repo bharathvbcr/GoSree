@@ -135,8 +135,10 @@ func holdsMemory(t types.Type) bool {
 	return !basic
 }
 
-// checkHandlerWrites reports SAFE008 for the handler registered at sp.
-func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
+// checkHandlerWrites reports SAFE008 for the handler registered at sp. It returns whether the handler was seen to
+// write no memory that it shares: each function it may be was found, and none of their summaries says that it writes
+// what this check found no write of.
+func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool) {
 	walk := newRootWalk(st.summary)
 	shared := map[frame]map[ssa.Value]string{}
 	held := map[frame]map[ssa.Value]map[heldAt]int{}
@@ -144,7 +146,17 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 	// per value scanned a function with a hundred shared parameters a hundred times.
 	var queue []frame
 	queued := map[frame]bool{}
-	for _, h := range handlerRoots(st.ssa.Pkg.Prog, sp) {
+	bodies, proven := st.handlerRoots(sp)
+	for _, h := range bodies {
+		sum := st.summary(h.fn)
+		for v := range h.roots {
+			if i := slices.IndexFunc(h.fn.Params, func(p *ssa.Parameter) bool { return p == v }); i >= 0 && sum.writes(i) {
+				proven = false
+			}
+			if j := slices.IndexFunc(h.fn.FreeVars, func(fv *ssa.FreeVar) bool { return fv == v }); j >= 0 && sum.writesFree(j) {
+				proven = false
+			}
+		}
 		if start := (frame{fn: h.fn}); len(h.roots) > 0 {
 			shared[start] = h.roots
 			queue = append(queue, start)
@@ -152,7 +164,7 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 		}
 	}
 	if len(queue) == 0 {
-		return
+		return proven
 	}
 	add := func(fr frame, v ssa.Value, desc string) {
 		if shared[fr] == nil {
@@ -411,6 +423,7 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 			"the write check of the handler registered with %s stopped after scanning %d function bodies with shared memory still to follow, so a write to memory the handler shares with every concurrent request may be unreported",
 			sp.via, steps))
 	}
+	return proven
 }
 
 // sharedClosureWrites reports whether a called value that leads back to shared memory (one of
@@ -474,17 +487,19 @@ type handlerBody struct {
 }
 
 // handlerRoots returns the functions a repeated spawner may run, each with its shared roots.
-// Handlers that do not resolve to a function body of this program give nothing. A factory is
+// Handlers that do not resolve to a function body of this program give nothing, and then all is false. A factory is
 // followed through every one of its returns, so an early `return nil` guard does not hide the
 // handler it builds further down; a result that is not a function (nil, an error) adds nothing.
-// A handler read from a map, a slice or a local variable is any of those stored there.
+// A handler read from a map, a slice or a local variable is any of those stored there, also where a function
+// literal that captured the variable stores or reads it. One that a literal is passed is what its calls pass.
 // Each value is looked at once, so the walk ends without a count: a constructor that leads back
 // to a value already visited (one that only ever returns its own result) builds no handler.
-func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
+func (st *state) handlerRoots(sp spawnSite) (out []handlerBody, all bool) {
 	if !sp.Repeated {
-		return nil
+		return nil, true
 	}
-	var out []handlerBody
+	prog := st.ssa.Pkg.Prog
+	all = true
 	index := map[*ssa.Function]int{}
 	add := func(fn *ssa.Function, roots map[ssa.Value]string) {
 		if i, ok := index[fn]; ok {
@@ -501,6 +516,39 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 	seen := map[ssa.Value]bool{}
 	var resolve func(v ssa.Value)
 	var resolveMap func(m ssa.Value)
+	// cellAt returns the uses of the local variable at addr, or of the one a literal captured there.
+	cellAt := func(addr ssa.Value) (cell *ssa.Alloc, uses cellUses) {
+		switch x := addr.(type) {
+		case *ssa.Alloc:
+			cell = x
+		case *ssa.FreeVar:
+			cell = cellOfFreeVar(x)
+		}
+		if cell != nil && cell.Referrers() != nil {
+			uses = usesOfCell(cell)
+		}
+		if uses.open || len(uses.stores) == 0 {
+			all = false
+		}
+		return cell, uses
+	}
+	// resolvePassed resolves what the calls of a literal pass for its parameter p.
+	resolvePassed := func(p *ssa.Parameter, resolve func(ssa.Value)) {
+		fn := p.Parent()
+		i := slices.Index(fn.Params, p)
+		if fn.Parent() == nil || st.contracts == nil || i < 0 {
+			all = false
+			return
+		}
+		if len(st.contracts.callSitesOf[fn]) == 0 || st.contracts.openCallers[fn] {
+			all = false
+		}
+		for _, site := range st.contracts.callSitesOf[fn] {
+			if args := site.ins.Common().Args; i < len(args) {
+				resolve(args[i])
+			}
+		}
+	}
 	resolveMap = func(m ssa.Value) {
 		if m == nil || seen[m] {
 			return
@@ -517,30 +565,28 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 			}
 		case *ssa.UnOp:
 			if mv.Op == token.MUL {
-				if alloc, ok := mv.X.(*ssa.Alloc); ok && !seen[alloc] && alloc.Referrers() != nil {
-					seen[alloc] = true
-					for _, ref := range *alloc.Referrers() {
-						switch r := ref.(type) {
-						case *ssa.Store:
-							if r.Addr == alloc {
-								resolveMap(r.Val)
-							}
-						case *ssa.UnOp:
-							if r.Op == token.MUL && r.Referrers() != nil {
-								for _, r2 := range *r.Referrers() {
-									if mu, ok := r2.(*ssa.MapUpdate); ok && mu.Map == r {
-										resolve(mu.Value)
-									}
-								}
+				if cell, uses := cellAt(mv.X); cell != nil && !seen[cell] {
+					seen[cell] = true
+					for _, st := range uses.stores {
+						resolveMap(st.Val)
+					}
+					for _, load := range uses.loads {
+						for _, ref := range *load.Referrers() {
+							if mu, ok := ref.(*ssa.MapUpdate); ok && mu.Map == load {
+								resolve(mu.Value)
 							}
 						}
 					}
 				}
 			}
+		case *ssa.Parameter:
+			resolvePassed(mv, resolveMap)
 		case *ssa.Phi:
 			for _, e := range mv.Edges {
 				resolveMap(e)
 			}
+		default:
+			all = false
 		}
 	}
 	// resolveReturns resolves result i of every return of callee, and reports whether there is one.
@@ -584,9 +630,17 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 				resolveElems(e)
 			}
 		case *ssa.UnOp:
-			if cell, ok := x.X.(*ssa.Alloc); ok && x.Op == token.MUL {
+			if cell, uses := cellAt(x.X); cell != nil && x.Op == token.MUL {
 				resolveElems(cell)
+				for _, st := range uses.stores {
+					resolveElems(st.Val)
+				}
+				for _, load := range uses.loads {
+					resolveElems(load)
+				}
 			}
+		case *ssa.Parameter:
+			resolvePassed(x, resolveElems)
 		case *ssa.Alloc:
 			resolveStores(x, resolveElems) // the whole array, or a slice kept in a variable
 		case *ssa.Call:
@@ -594,7 +648,12 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 				for _, a := range x.Call.Args {
 					resolveElems(a)
 				}
+			} else {
+				all = false
 			}
+		case *ssa.Const:
+		default:
+			all = false
 		}
 	}
 	resolve = func(v ssa.Value) {
@@ -603,6 +662,7 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 		}
 		seen[v] = true
 		switch x := v.(type) {
+		case *ssa.Function, *ssa.Const:
 		case *ssa.ChangeType:
 			resolve(x.X)
 		case *ssa.Phi:
@@ -624,28 +684,53 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 					resolveMap(tup.X)
 				}
 			case *ssa.Call:
-				if callee := tup.Call.StaticCallee(); callee != nil {
-					resolveReturns(callee, x.Index)
+				if callee := tup.Call.StaticCallee(); callee == nil || !resolveReturns(callee, x.Index) {
+					all = false
 				}
+			default:
+				all = false
 			}
 		case *ssa.Index:
 			resolveElems(x.X)
 		case *ssa.UnOp:
 			if x.Op != token.MUL {
+				all = false
 				return
 			}
 			switch addr := x.X.(type) {
 			case *ssa.IndexAddr:
 				resolveElems(addr.X)
-			case *ssa.Alloc:
-				resolveStores(addr, resolve)
+			case *ssa.Alloc, *ssa.FreeVar:
+				_, uses := cellAt(addr)
+				for _, st := range uses.stores {
+					resolve(st.Val)
+				}
+			default:
+				// A field, say. What another value stands for is only taken from an answer that is complete.
+				leaves, incomplete := st.ask().origins(x.Parent(), x)
+				if incomplete || len(leaves) == 0 {
+					all = false
+					return
+				}
+				for _, lf := range leaves {
+					resolve(lf.v)
+				}
 			}
+		case *ssa.Parameter:
+			resolvePassed(x, resolve)
 		case *ssa.Call:
 			if callee := x.Call.StaticCallee(); callee != nil && resolveReturns(callee, 0) {
 				return
 			}
+			all = false // what else the callee puts in the handler is not known
 			for _, a := range x.Call.Args {
 				if spawnedFunc(prog, a, sp.HandlerMethod) != nil {
+					resolve(a)
+					return
+				}
+			}
+			for _, a := range x.Call.Args {
+				if holdsHandler(a, sp.HandlerMethod) {
 					resolve(a)
 					return
 				}
@@ -672,10 +757,31 @@ func handlerRoots(prog *ssa.Program, sp spawnSite) []handlerBody {
 				}
 			}
 			add(fn, roots)
+		default:
+			all = false
 		}
 	}
 	resolve(sp.fn)
-	return out
+	return out, all
+}
+
+// holdsHandler reports whether v is a handler that spawnedFunc cannot name, because it is read from a variable: a
+// function, converted to a handler or not, or an interface value with the handler's method.
+func holdsHandler(v ssa.Value, handlerMethod string) bool {
+	if mi, ok := v.(*ssa.MakeInterface); ok {
+		v = mi.X
+	}
+	if _, isFunc := v.Type().Underlying().(*types.Signature); isFunc {
+		return true
+	}
+	if iface, ok := v.Type().Underlying().(*types.Interface); ok && handlerMethod != "" {
+		for m := range iface.Methods() {
+			if m.Name() == handlerMethod {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // unwrapToClosure reports whether a boxed handler is a converted function value (http.HandlerFunc).

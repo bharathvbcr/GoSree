@@ -1,6 +1,7 @@
 package ownership
 
 import (
+	"go/ast"
 	"go/token"
 	"go/types"
 	"slices"
@@ -652,13 +653,20 @@ func tier1MayHaveUseAfter(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 	if len(*refs) == 0 {
 		return false
 	}
+	if g != nil {
+		for site := g.inlineCallee[fn]; site != nil; site = g.inlineCallee[site.call.Parent()] {
+			if g.usedOnStop(site, w) {
+				return true
+			}
+		}
+	}
 	sBlock := s.Block()
 	sIdx := reach.sIdx
 	for _, ref := range *refs {
 		if _, dbg := ref.(*ssa.DebugRef); dbg {
 			continue
 		}
-		if g != nil && (g.inlinedMCs[ref] || g.inlineSites[ref] != nil) {
+		if g != nil && (g.inlinedMCs[ref] || g.inlineSites[ref] != nil && !g.inlineSites[ref].iterates(w)) {
 			continue
 		}
 		if phi, ok := ref.(*ssa.Phi); ok {
@@ -895,7 +903,7 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 				}
 			}
 			if _, isPhi := ins.(*ssa.Phi); !isPhi {
-				if _, dbg := ins.(*ssa.DebugRef); !dbg && !g.inlinedMCs[ins] && g.inlineSites[ins] == nil && !joins.skipInstrs[ins] && (joins.afterBarrier == nil || joins.afterBarrier(ins)) && usesValueWithBuf(ins, w, sc.opBuf) {
+				if _, dbg := ins.(*ssa.DebugRef); !dbg && !g.inlinedMCs[ins] && (g.inlineSites[ins] == nil || g.inlineSites[ins].iterates(w)) && !joins.skipInstrs[ins] && (joins.afterBarrier == nil || joins.afterBarrier(ins)) && usesValueWithBuf(ins, w, sc.opBuf) {
 					if skipUse != nil && skipUse(ins, w) {
 						continue
 					}
@@ -969,6 +977,18 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 			}
 			continue
 		}
+		if seg.retSite != nil && seg.retSite.isRange {
+			if goesOn, _, _ := rangeFuncReturnExit(seg.retSite.callee, seg.b); !goesOn && g.usedOnStop(seg.retSite, w) {
+				u := use{at: seg.retSite.call, pos: posOfWithGraph(g, seg.retSite.call, s), synced: synced}
+				if !synced {
+					return u, true, false
+				}
+				if found == nil {
+					found = &u
+				}
+				continue
+			}
+		}
 		for _, succSeg := range cfg.segSuccs[it.seg] {
 			if seg.retSite != nil && seg.retSite.isRange {
 				if p, isParam := w.(*ssa.Parameter); isParam && p.Parent() == seg.retSite.callee {
@@ -994,6 +1014,11 @@ func lastInstr(b *ssa.BasicBlock) ssa.Instruction { return b.Instrs[len(b.Instrs
 func posOfWithGraph(g *graph, ins ssa.Instruction, fallback ssa.Instruction) token.Pos {
 	if p := ins.Pos(); p.IsValid() {
 		return p
+	}
+	if g != nil && g.inlineSites[ins] != nil {
+		if loop, ok := g.inlineSites[ins].callee.Syntax().(*ast.RangeStmt); ok {
+			return loop.X.Pos() // the call of the iterator has no position
+		}
 	}
 	if b := ins.Block(); b != nil {
 		for _, x := range b.Instrs[g.idxOf(ins)+1:] {

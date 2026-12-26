@@ -74,8 +74,11 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 		return false
 	}
 	borrowEscaped := t.lent == nil && st.checkBorrowEscape(g, t)
+	// unproven: t registers a handler that may write what it shares, and SAFE008 says nothing of it.
+	unproven := false
 	if sp, ok := st.spawnOf(g.fnAt(t.instr), t.instr); ok && sp.Repeated && t.v == sp.fn && !borrowEscaped {
-		st.checkHandlerWrites(sp, t.pos)
+		before := st.findings
+		unproven = !st.checkHandlerWrites(sp, t.pos) && st.findings == before
 	}
 	if borrowEscaped && t.what != "captured by a goroutine" {
 		return true
@@ -149,6 +152,15 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 		e := st.earliest(escape)
 		st.report(t.pos, Escapes, fmt.Sprintf("%s is %s but also escapes: %s%s",
 			what, t.what, e.desc, st.at(e.pos)))
+	}
+	if !borrowEscaped && len(foreign) == 0 && len(escape) == 0 {
+		st.checkSharedStart(g, t)
+		if v := g.capturedAround(t.instr, t.v); unproven && v != nil {
+			// As in a literal that is not inlined. The function around it owns the variable, and a handler shares
+			// it with every request.
+			st.report(t.pos, NotOwned, fmt.Sprintf("%s is %s but is not owned here: it may alias %s%s, which the handler may write",
+				what, t.what, describe(v), st.at(v.Pos())))
+		}
 	}
 	if t.kept && len(foreign) == 0 && len(escape) == 0 && !g.goesRound(reg) {
 		st.checkKept(g, t, reg)

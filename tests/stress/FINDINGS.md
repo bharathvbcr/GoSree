@@ -73,6 +73,25 @@ captured is still judged alone, as one that does not own what it captured (`clos
 that the function around a literal waits on ends no move that the literal made: that was reported under SAFE002
 and is now under SAFE003.
 
+Looking at literals in place had also lost reports of races that `go run -race` shows, all of them found by comparing
+builds and none by a marker here, so no count changed when they came back. The tests are in
+`passes/ownership/range_iterator_captures_test.go` and `handler_in_literal_test.go`:
+
+- what the iterator of `range t.each` does to `t` was dropped, here and in the facts (SAFE003, SAFE004, SAFE006,
+  SAFE008), and so was a use of `t` by the iterator after the body had sent it and left the loop;
+- a `//gosree:noescape` method that keeps its argument in the body of a range was not reported if the iterator calls
+  the body from a literal (SAFE011);
+- a racy handler that a literal registers, having captured it or been passed it, was not found (SAFE008);
+- one call that starts two goroutines sharing memory was reported in a literal as SAFE002, by chance, and is now
+  SAFE004 there and where it is written directly, which was missed before.
+
+Known misses that remain, none of them reported at the call by an earlier version where it is written directly: a call
+that starts one literal several times (`each(8, func(int) { x.N++ })`; the helper is reported, if it is checked); two
+literals started by one call of an interface method or of a function value; two that share memory by way of a method or
+function they call (`par(func() { x.Inc() }, func() { x.Inc() })`). In a literal checked in place all three are SAFE002.
+What a deferred literal writes through a captured parameter does not count as a write by the function for its callers:
+`defer func() { p.N++ }()` in a function that takes `p` is no write of a package variable passed as `p` (SAFE006).
+
 The SAFE003 row changed on 2026-11-12: five known misses are reported and their markers are now
 `HIT`. Each is a use after a call through a method value (section 5): of an iso parameter in
 `mv_iso`, `mv_marker` and, for a method of another package, `sp_xpkg`; and of `WaitGroup.Go` in
