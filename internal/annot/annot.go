@@ -39,6 +39,8 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"maps"
+	"slices"
 	"reflect"
 	"strings"
 	"sync"
@@ -551,19 +553,10 @@ func (a *applier) applyFrozen(lead, verb, args string, target ast.Node) {
 		idents = vs.Names
 	}
 
-	if filter != nil {
-		for name := range filter {
-			found := false
-			for _, id := range idents {
-				if id.Name == name {
-					found = true
-					break
-				}
-			}
-			if !found {
-				a.malformed("%s%s names %q, which does not match any variable declared or assigned here", lead, verb, name)
-				return
-			}
+	for _, name := range slices.Sorted(maps.Keys(filter)) {
+		if !slices.ContainsFunc(idents, func(id *ast.Ident) bool { return id.Name == name }) {
+			a.malformed("%s%s names %q, which does not match any variable declared or assigned here", lead, verb, name)
+			return
 		}
 	}
 
