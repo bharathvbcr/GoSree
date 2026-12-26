@@ -693,10 +693,8 @@ type contractIndex struct {
 	allocsCache       map[ssa.Value]allocsCacheEntry
 	allocsSeen        map[ssa.Value]bool
 	callForwards      map[*ssa.Function][]callForwardRule
-	// forwardsAbroad holds the functions with a rule that follows from one of another package's.
-	forwardsAbroad map[*ssa.Function]bool
-	retForwards    map[*ssa.Function][]retForwardRule
-	directPublish  map[*ssa.Function][]pubArgSpec
+	retForwards       map[*ssa.Function][]retForwardRule
+	directPublish     map[*ssa.Function][]pubArgSpec
 	// freePublish holds, for a closure, the captured variables whose value it publishes when it
 	// is called, by itself or through a closure it makes and calls. argIdx is the index of the
 	// free variable. A call of the closure is a publish of the variable, in the function that
@@ -764,26 +762,6 @@ func (ci *contractIndex) convertedWith(typ string) []string {
 	return out
 }
 
-// callForwardsOf returns the callForwards rules of fn, a canonicalBodyFn. Those of another package's function
-// come from its fact, which is read once.
-func (st *state) callForwardsOf(fn *ssa.Function) []callForwardRule {
-	if st.contracts == nil || fn == nil {
-		return nil
-	}
-	rules, known := st.contracts.callForwards[fn]
-	if known || len(fn.Blocks) > 0 || st.pass == nil {
-		return rules
-	}
-	if obj, ok := fn.Object().(*types.Func); ok && !isBoundMethodWrapper(fn) && !isMethodThunk(fn) && obj.Pkg() != nil && obj.Pkg() != st.pass.Pkg {
-		var f FuncFact
-		if st.pass.ImportObjectFact(obj.Origin(), &f) && !f.Unknown {
-			rules = f.CallForwards
-		}
-	}
-	st.contracts.callForwards[fn] = rules
-	return rules
-}
-
 func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 	ci := &contractIndex{
 		closuresOf:        map[*ssa.Function][]*ssa.MakeClosure{},
@@ -796,7 +774,6 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 		structFieldStores: map[structFieldKey][]indexedValue{},
 		structConv:        map[string][]string{},
 		callForwards:      map[*ssa.Function][]callForwardRule{},
-		forwardsAbroad:    map[*ssa.Function]bool{},
 		retForwards:       map[*ssa.Function][]retForwardRule{},
 		directPublish:     map[*ssa.Function][]pubArgSpec{},
 		freePublish:       map[*ssa.Function][]pubArgSpec{},
@@ -1178,7 +1155,7 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 						}
 					}
 				}
-				for _, cf := range st.callForwardsOf(calleeBody) {
+				for _, cf := range ci.callForwards[calleeBody] {
 					if cf.targetParam >= len(cc.Args) || cf.argParam >= len(cc.Args) {
 						continue
 					}
@@ -1192,9 +1169,6 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 							argParam:    outerAP,
 						}) {
 							changed = true
-							if len(calleeBody.Blocks) == 0 || ci.forwardsAbroad[calleeBody] {
-								ci.forwardsAbroad[bodyFn] = true
-							}
 						}
 					}
 				}
@@ -2033,7 +2007,7 @@ func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, 
 	forwardsFresh := false
 	// Forwarded higher-order/interface parameter contracts evaluated against caller's actual arguments.
 	if len(callArgs) > 0 {
-		for _, cf := range st.callForwardsOf(bodyFn) {
+		for _, cf := range st.contracts.callForwards[bodyFn] {
 			tIdx := cf.targetParam
 			aIdx := cf.argParam
 			if bound {

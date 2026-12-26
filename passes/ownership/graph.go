@@ -93,10 +93,8 @@ type transfer struct {
 	// kept: context.WithValue stores the value in a context that stays with this goroutine
 	// (keptInContext). If this function owns the value, it may go on using it (checkKept).
 	kept bool
-	// abroad: a function that another package's function was given transfers v (exportedForwards).
-	// That may wait for its goroutine by a WaitGroup or a channel of its own, and may have started none
-	// if it returned an error, so a use after something that may wait, or where the call failed, is not
-	// reported (abroadJoins).
+	// abroad: a function that a helper of another package is given moves v (abroadMoves). Only uses after
+	// that which are sure to be after a move are reported (abroadJoins).
 	abroad bool
 }
 
@@ -629,7 +627,7 @@ func (g *graph) handedOn(cc *ssa.CallCommon, callee *ssa.Function, i int, a ssa.
 		return 0
 	}
 	rules := 0
-	for _, cf := range g.st.callForwardsOf(canonicalBodyFn(callee)) {
+	for _, cf := range ci.callForwards[canonicalBodyFn(callee)] {
 		if cf.argParam != i {
 			continue
 		}
@@ -1517,16 +1515,6 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 				continue
 			}
 			g.transferWithOp(ins, a, token.NoPos, idx, spec.what)
-			if callee := canonicalBodyFn(cc.StaticCallee()); callee != nil {
-				if len(callee.Blocks) == 0 || g.st.contracts.forwardsAbroad[callee] {
-					// Not all uses after the call are reported (transfer.abroad), so the argument
-					// stays one that the callee may also have kept: a later move of it is SAFE004.
-					g.transfers[len(g.transfers)-1].abroad = true
-					if !rc.alsoEscapes(idx) {
-						rc.escapeArgs = append(slices.Clip(rc.escapeArgs), idx)
-					}
-				}
-			}
 			g.writtenCaptures(ins, a, "captured by a closure "+spec.what+", which may write it")
 		}
 	}

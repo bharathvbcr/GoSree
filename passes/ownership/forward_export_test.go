@@ -38,6 +38,7 @@ var kept *int // want "SAFE006"
 
 func Keeps(f func(*int), p *int) { kept = p; f(p) }
 
+func Tell(f func(*int) bool, p *int) bool { return f(p) }
 func Both(f, g func(*int), p *int) { f(p); g(p) }
 func Retry(n int, f func(*int) error, p *int) error {
 	var err error
@@ -58,10 +59,13 @@ func Apply(f func(*int), p *int) { helper.Apply(f, p) }
 		"user/user.go": `package user
 
 import (
+	"bufio"
 	"helper"
+	"io"
 	"middle"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 func start(p *int) { go func() { *p++ }() } // want "SAFE002"
@@ -79,9 +83,7 @@ func apply()    { p := new(int); helper.Apply(start, p); *p = 1 }    // want "SA
 func applyTo()  { p := new(int); helper.ApplyTo(p, start); *p = 1 }  // want "SAFE003"
 func generic()  { p := new(int); helper.Generic(start, p); *p = 1 }  // want "SAFE003"
 func twice()    { p := new(int); helper.Twice(start, p); *p = 1 }    // want "SAFE003"
-func through()  { p := new(int); middle.Apply(start, p); *p = 1 }    // want "SAFE003"
 func try() error { p := new(int); err := helper.Try(startErr, p); *p = 1; return err } // want "SAFE003"
-func publish()  { p := new(int); helper.Apply(current.Store, p); *p = 1 } // want "SAFE003"
 func locked(mu *sync.Mutex) { p := new(int); helper.Locked(mu, start, p); *p = 1 } // want "SAFE003"
 
 func local(f func(*int), p *int) { helper.Apply(f, p) }
@@ -177,6 +179,80 @@ func failed(s *server) {
 	}
 }
 func notClosed(s *server) { p := new(int); _ = helper.Retry(3, s.runErr, p); *p = 1 } // want "SAFE003"
+func harmlessFirst(s *server) error {
+	p := new(int)
+	if err := helper.Retry(3, readErr, p); err != nil {
+		return err
+	}
+	if err := localRetry(readErr, p); err != nil {
+		return err
+	}
+	return helper.Retry(3, s.runErr, p)
+}
+func readErr(p *int) error                       { _ = *p; return nil }
+func localRetry(f func(*int) error, p *int) error { return helper.Retry(3, f, p) }
+func namedResult(s *server) (err error) {
+	defer func() {
+		if err != nil {
+			println("failed")
+		}
+	}()
+	p := new(int)
+	if err = helper.Retry(3, s.runErr, p); err != nil {
+		*p = 1
+	}
+	return err
+}
+func collected(s *server) {
+	failed := map[int]*int{}
+	for i := range 3 {
+		p := new(int)
+		if err := helper.Retry(3, s.runErr, p); err != nil {
+			failed[i] = p
+		}
+	}
+	for _, p := range failed {
+		*p = 1
+	}
+}
+func inLoop(s *server) {
+	var err error
+	p := new(int)
+	for range 3 {
+		if err = helper.Try(s.runErr, p); err == nil {
+			break
+		}
+	}
+	if err != nil {
+		*p = 1
+	}
+}
+func refused() {
+	p := new(int)
+	if !helper.Tell(func(p *int) bool { start(p); return true }, p) { // want "SAFE002"
+		*p = 1
+	}
+}
+func recursive(s *server, n int) {
+	s.wg.Wait()
+	if n > 0 {
+		p := new(int)
+		helper.Apply(s.run, p)
+		recursive(s, n-1)
+		*p = 1
+	}
+}
+func scans() {
+	r, w := io.Pipe()
+	p := new(int)
+	helper.Apply(func(p *int) {
+		go func() { *p++; w.Close() }() // want "SAFE002"
+	}, p)
+	bufio.NewScanner(r).Scan()
+	*p = 1
+}
+func slept() { p := new(int); helper.Apply(start, p); time.Sleep(1); *p = 1 } // want "SAFE003"
+func returned(s *server) error { p := new(int); err := localRetry(s.runErr, p); *p = 1; return err } // want "SAFE003"
 func notFailed(s *server) {
 	p := new(int)
 	if err := helper.Retry(3, s.runErr, p); err == nil {
@@ -184,7 +260,10 @@ func notFailed(s *server) {
 	}
 }
 
-// Known misses: a method of an interface, and a helper that also keeps the argument.
+// Known misses: a method of an interface, a helper that also keeps the argument, a helper that hands it to
+// one of a third package, and a function that publishes it.
+func through() { p := new(int); middle.Apply(start, p); *p = 1 }
+func publish() { p := new(int); helper.Apply(current.Store, p); *p = 1 }
 func method() { p := new(int); helper.Method(taker{}, p); *p = 1 }
 func keeps()  { p := new(int); helper.Keeps(start, p); *p = 1 }
 `,

@@ -245,6 +245,9 @@ type state struct {
 	ifaceContracts map[*types.TypeName]*InterfaceFact
 	// ifaceEffects caches the promises of other packages' interface methods; nil for none.
 	ifaceEffects map[*types.Func]*annot.IfaceEffect
+	// forwardsAbroad and waiting cache abroadForwards and bodyMayWait.
+	forwardsAbroad map[*ssa.Function][]callForwardRule
+	waiting        map[*ssa.Function]bool
 	// globalFacts caches imported GlobalFact for package-level function variables.
 	globalFacts map[*types.Var]*GlobalFact
 	// ifaceCallCache memoizes interfaceCallTargets per CallCommon.
