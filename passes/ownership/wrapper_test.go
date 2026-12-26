@@ -427,6 +427,86 @@ func thenApart() {
 	n += m
 }
 
+type stats struct {
+	done int
+	err  error
+}
+
+// One callback only reads what the other writes.
+func twoReadOnly() {
+	var wg sync.WaitGroup
+	st := &stats{}
+	h.Two(&wg, func() { st.done++ }, func() { println(st.done) })
+	wg.Wait()
+	st.done++ // want ` + "`SAFE003: `" + `
+}
+
+func twoReadOnlyFirst() {
+	var wg sync.WaitGroup
+	st := &stats{}
+	h.Two(&wg, func() { println(st.done) }, func() { st.done++ })
+	wg.Wait()
+	st.done++ // want ` + "`SAFE003: `" + `
+}
+
+func bothReadOnly() {
+	var wg sync.WaitGroup
+	st, conf := &stats{}, &stats{done: 3}
+	h.Two(&wg, func() { println(conf.done) }, func() { st.done = conf.done })
+	wg.Wait()
+	st.done += conf.done
+}
+
+// A literal of the function has what it captured.
+func literalWaits() {
+	var wg sync.WaitGroup
+	n := 0
+	finish := func(wg *sync.WaitGroup) { println(n); h.WaitFor(wg) }
+	h.Start(&wg, func() { n++ })
+	finish(&wg) // want ` + "`SAFE003: `" + `
+}
+
+func literalOnlyWaits() {
+	var wg sync.WaitGroup
+	n := 0
+	finish := func(wg *sync.WaitGroup) { h.WaitFor(wg) }
+	h.Start(&wg, func() { n++ })
+	finish(&wg)
+	n++
+}
+
+func literalStarts() {
+	var wg sync.WaitGroup
+	n := 0
+	start := func(wg *sync.WaitGroup, f func()) { h.Start(wg, f); n++ }
+	start(&wg, func() { n++ })
+	wg.Wait()
+	n++ // want ` + "`SAFE003: `" + `
+}
+
+func literalOnlyStarts() {
+	var wg sync.WaitGroup
+	n, m := 0, 0
+	start := func(wg *sync.WaitGroup, f func()) { h.Start(wg, f); m++ }
+	start(&wg, func() { n++ })
+	wg.Wait()
+	n += m
+}
+
+// What a literal called in place does before it waits is looked at in it.
+func inPlace() int {
+	var st stats
+	done := make(chan struct{})
+	go func() { defer close(done); st.done = 3 }()
+	func(st *stats) {
+		<-done
+		if st.err != nil {
+			st.done = 0
+		}
+	}(&st)
+	return st.done
+}
+
 func ownGroup() {
 	var wg sync.WaitGroup
 	n := 0
