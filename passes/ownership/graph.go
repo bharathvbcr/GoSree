@@ -90,6 +90,13 @@ type transfer struct {
 	// holding guardedSlot's mutex, skipping exempt stores (guardExempt) and SAFE002/SAFE004.
 	guardedStore bool
 	guardedSlot  slot
+	// kept: context.WithValue stores the value in a context that stays with this goroutine
+	// (keptInContext). If this function owns the value, it may go on using it (checkKept).
+	kept bool
+	// lent: v is a reader that Start lends to a goroutine as the Stdin of a command (lentStdin). All that is
+	// checked is that no method of v is called meanwhile (SAFE003): it has no evTransfer, and is not a
+	// move for other rules.
+	lent *lentReader
 }
 
 type graph struct {
@@ -97,6 +104,7 @@ type graph struct {
 	fn         *ssa.Function
 	alias      *alias.Graph[[]event]
 	transfers  []transfer
+	keptAt     map[ssa.Instruction]bool // the instructions of the transfers that are kept
 	final      map[ssa.Value]bool
 	ownedFree  bool
 	rev        map[*node][]*node
@@ -1481,6 +1489,13 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 				continue
 			}
 			g.transferPublish(ins, payload, idx, spec.what, spec.freezesToImm)
+			if g.st.keptInContext(g.fn, ins) {
+				g.transfers[len(g.transfers)-1].kept = true
+				if g.keptAt == nil {
+					g.keptAt = map[ssa.Instruction]bool{}
+				}
+				g.keptAt[ins] = true
+			}
 			g.writtenCaptures(ins, payload, "captured by a closure "+spec.what+", which may write it")
 		}
 	}
@@ -1726,7 +1741,13 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			g.written(ins, a, "passed to a goroutine started by "+sp.via+", which may write it")
 		}
 	} else if callIns, ok := ins.(*ssa.Call); ok && isExecCmdStart(callIns) && len(cc.Args) > 0 {
-		if writers := execCmdWriters(cc.Args[0]); len(writers) > 0 {
+		if in := lentStdin(callIns); in != nil {
+			g.transfers = append(g.transfers, transfer{
+				instr: ins, v: in.v, pos: ins.Pos(), index: -1, lent: in,
+				what: "assigned to Stdin of os/exec.Cmd started by (*os/exec.Cmd).Start",
+			})
+		}
+		if writers := execCmdStreams(cc.Args[0], "Stdout", "Stderr"); len(writers) > 0 {
 			skipSpawned = func(idx int) bool { return idx == 0 }
 			for _, w := range writers {
 				g.transfer(ins, w.val, "assigned to "+w.field+" of os/exec.Cmd started by (*os/exec.Cmd).Start")
@@ -2219,6 +2240,14 @@ func (g *graph) builtin(ins ssa.Instruction, b *ssa.Builtin, args []ssa.Value, r
 		if result == nil {
 			return
 		}
+		if copiesInto(args[0], elemType(result.Type())) {
+			// The result has a new array, and nothing in it leads back to what was copied. That is
+			// read (accessesOf).
+			if !hasNoCapacity(args[0]) {
+				g.join(result, args[0])
+			}
+			return
+		}
 		for _, a := range args {
 			g.join(result, a)
 		}
@@ -2239,6 +2268,50 @@ func (g *graph) builtin(ins ssa.Instruction, b *ssa.Builtin, args []ssa.Value, r
 			g.join(result, args[0])
 		}
 	}
+}
+
+// copiesInto reports whether append clones into dst: a new slice, or one cut to no capacity, whose elements
+// of type elem hold no pointers.
+func copiesInto(dst ssa.Value, elem types.Type) bool {
+	if !noPointers(elem) {
+		return false
+	}
+	switch x := dst.(type) {
+	case *ssa.Const, *ssa.MakeSlice:
+		return true
+	case *ssa.Slice:
+		_, literal := x.X.(*ssa.Alloc)
+		return literal || hasNoCapacity(x)
+	}
+	return false
+}
+
+// hasNoCapacity reports whether s is cut to no capacity, as in s[:0:0]: append never writes to its array.
+func hasNoCapacity(s ssa.Value) bool {
+	x, ok := s.(*ssa.Slice)
+	if !ok {
+		return false
+	}
+	c, ok := x.Max.(*ssa.Const)
+	return ok && c.Int64() == 0
+}
+
+// noPointers reports whether a value of type t holds nothing that points elsewhere.
+func noPointers(t types.Type) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		return u.Info()&(types.IsBoolean|types.IsNumeric) != 0
+	case *types.Array:
+		return noPointers(u.Elem())
+	case *types.Struct:
+		for f := range u.Fields() {
+			if !noPointers(f.Type()) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func elemType(t types.Type) types.Type {

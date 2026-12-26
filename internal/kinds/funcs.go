@@ -1049,14 +1049,10 @@ var funcOverrides = []FuncOverride{
 		Why:    "allocates a fresh *http.Request retaining the body io.Reader",
 		Tier:   TierStdlib,
 	},
-	{
-		Name:   "net/http.NewRequestWithContext",
-		Leaks:  []bool{true, false, false, true},
-		Writes: []bool{false, false, false, false},
-		Fresh:  true,
-		Why:    "allocates a fresh *http.Request retaining ctx and body",
-		Tier:   TierStdlib,
-	},
+	// Note: net/http.NewRequestWithContext, (*net/http.Request).Context, and
+	// (*net/http.Request).WithContext are intentionally omitted so GoSree
+	// preserves its inferred FuncFact with ctx-to-result links used by
+	// context.WithValue ownership tracking (passes/ownership/contextuse.go).
 	{
 		Name:   "net/http.Error",
 		Leaks:  []bool{false, false, false},
@@ -1159,22 +1155,6 @@ var funcOverrides = []FuncOverride{
 		Writes: []bool{false},
 		Fresh:  true,
 		Why:    "returns a freshly allocated deep copy of Header",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "(*net/http.Request).Context",
-		Leaks:  []bool{false},
-		Writes: []bool{false},
-		Fresh:  true,
-		Why:    "returns the request's concurrent-safe context.Context without mutating or retaining Request",
-		Tier:   TierStdlib,
-	},
-	{
-		Name:   "(*net/http.Request).WithContext",
-		Leaks:  []bool{true, true},
-		Writes: []bool{false, false},
-		Fresh:  false,
-		Why:    "returns a shallow copy of Request sharing fields with r and retaining ctx",
 		Tier:   TierStdlib,
 	},
 	{
