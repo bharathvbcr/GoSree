@@ -552,18 +552,73 @@ func (g *graph) guardedStoreTransfer(ins ssa.Instruction, dstAddr, val ssa.Value
 	if !ok {
 		return
 	}
-	if src, ok := g.st.slotOf(val); ok && src.known && dst.known && src.muPath == dst.muPath {
+	inSlot := func(v ssa.Value) bool {
+		src, ok := g.st.slotOf(v)
+		return ok && src.known && dst.known && src.muPath == dst.muPath
+	}
+	moved := func(v ssa.Value, how string) {
+		g.transfers = append(g.transfers, transfer{
+			instr:        ins,
+			v:            v,
+			pos:          posOf(ins, ins),
+			what:         fmt.Sprintf("%s %s (guarded by %s)", how, dst.name(), dst.mu.Name()),
+			index:        -1,
+			guardedStore: true,
+			guardedSlot:  dst,
+		})
+	}
+	if !inSlot(val) {
+		moved(val, "stored into")
 		return
 	}
-	g.transfers = append(g.transfers, transfer{
-		instr:        ins,
-		v:            val,
-		pos:          posOf(ins, ins),
-		what:         fmt.Sprintf("stored into %s (guarded by %s)", dst.name(), dst.mu.Name()),
-		index:        -1,
-		guardedStore: true,
-		guardedSlot:  dst,
-	})
+	// What was in the slot stays there, but list = append(list, j) puts j in it.
+	for _, v := range appendedTo(val) {
+		if _, isConst := v.(*ssa.Const); !isConst && !g.st.cls.Shareable(v.Type()) && g.val(v) != nil && !inSlot(v) {
+			moved(v, "appended to")
+		}
+	}
+}
+
+// appendedTo returns the values that are written out as arguments of the append that made v, and of the appends
+// that made what it appends to: j and k in append(append(s, j), k). A struct or an array is copied into the slice,
+// and may be changed after that: it is left out.
+func appendedTo(v ssa.Value) []ssa.Value {
+	var out []ssa.Value
+	for {
+		c, ok := v.(*ssa.Call)
+		if !ok {
+			return out
+		}
+		if b, ok := c.Call.Value.(*ssa.Builtin); !ok || b.Name() != "append" || len(c.Call.Args) != 2 {
+			return out
+		}
+		v = c.Call.Args[0]
+		list, ok := c.Call.Args[1].(*ssa.Slice)
+		if !ok {
+			continue
+		}
+		array, ok := list.X.(*ssa.Alloc)
+		if !ok || array.Comment != "varargs" {
+			continue // append(s, more...)
+		}
+		for _, r := range *array.Referrers() {
+			at, ok := r.(*ssa.IndexAddr)
+			if !ok {
+				continue
+			}
+			for _, r := range *at.Referrers() {
+				st, ok := r.(*ssa.Store)
+				if !ok || st.Addr != at {
+					continue
+				}
+				switch st.Val.Type().Underlying().(type) {
+				case *types.Struct, *types.Array:
+				default:
+					out = append(out, st.Val)
+				}
+			}
+		}
+	}
 }
 
 func (g *graph) transferWithCase(ins ssa.Instruction, cb *ssa.BasicBlock, v ssa.Value, opPos token.Pos, index int, what string) {
