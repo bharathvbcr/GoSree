@@ -196,8 +196,12 @@ parameter through one (`mv_iso`, `mv_marker`, `sp_xpkg`) are reported.
   (`Start`, then `Stop`) is reported in the method, not at its callers. The same holds when the
   goroutine is given a WaitGroup or channel its caller can wait on, and when the argument is a struct
   with a channel or a sync type in it: whether the caller waits or locks is not checked across the call
-- a value handed to a func parameter that a helper in another package forwards to: the helper's call of
-  `take(j)` is followed in the same package (`mv_iso`), not across packages (no fixture; #145 did this)
+- a callback that a helper hands to something that starts it, `h.Run(wg.Go, f)`, where something can be waited
+  on for it: the helper is in another package, or calls a method of an interface it is given (`h.Submit(&wg, f)`).
+  The analyzer does not see whether the caller waits, so it says nothing (no fixture; `fwc` in
+  `passes/ownership/transfer_unification_test.go` has the calls that do wait). What a
+  helper hands to a known function is followed otherwise, in the same package (`mv_iso`) and across packages
+- the same helper called through an exported function variable of another package (no fixture)
 - a handler that reaches shared memory through a new wrapper: a call that returns a new struct
   holding the shared pointer (`gw.Boxed().L.Run()`) is not followed back to it, whether the callee is
   in this package or another: `lk_w_getter`
@@ -1366,7 +1370,7 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   - The lock check still asks the smaller resolver (`callTargets`), which has every target at 25
     of the 230 calls where the walk does.
   - A use after a move made inside a helper that only forwards its parameters to an owning
-    target is not reported at the helper's caller (`mv_iso/iso.go:64`, a known miss as before).
+    target was not reported at the helper's caller. It is now (`mv_iso/iso.go:64`).
   - A handler that calls a closure made by the function that registered it, where the closure's
     summary says it writes something it captured, is reported as "passed to a dynamic function
     call, which may write it" although the target is known, and the closure is not followed
