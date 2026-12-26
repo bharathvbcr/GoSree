@@ -50,6 +50,12 @@ func TestAppendToAGuardedSlice(t *testing.T) {
 		{`s.r.mu.Lock(); s.r.anys[1] = s; s.r.mu.Unlock()`, false},
 		{`s.r.mu.Lock(); s.r.anys[1] = s; s.r.mu.Unlock(); s.n = 1`, true},
 
+		{`a, b := s.r, r; a.mu.Lock(); a.all = append(a.all, s); a.unlock(); s.n = 1; b.mu.Lock(); b.mu.Unlock()`, true},
+
+		// Not into the guarded memory again.
+		{`j := &Job{}; r.mu.Lock(); r.byID[1] = j; own = append(r.list, j); r.mu.Unlock(); own[0].ID = 1`, true},
+		{`j := &Job{}; r.mu.Lock(); r.byID[1] = j; l := append(r.list, j); r.list = l; r.mu.Unlock(); l[0].ID = 1`, true},
+
 		// All that j leads to is moved with it.
 		{`j := &Job{S: s}; s.r.mu.Lock(); s.r.byID[1] = j; s.r.mu.Unlock(); s.n = 1`, true},
 		{`j := &Job{S: s}; s.r.mu.Lock(); s.r.list = append(s.r.list, j); s.r.mu.Unlock(); s.n = 1`, true},
@@ -96,6 +102,8 @@ type R struct {
 
 func (r *R) set1() { println(r.n) }
 
+func (r *R) unlock() { r.mu.Unlock() }
+
 var mu sync.Mutex
 var list []*Job //gosree:guarded_by mu
 
@@ -115,5 +123,52 @@ func f(r *R, s *S) {
 				t.Errorf("%s\nwant SAFE003: %v, got %v", c.body, c.want, got)
 			}
 		})
+	}
+}
+
+// Where the caller holds the lock it is held to the end.
+func TestAppendToAGuardedSliceHeldByCaller(t *testing.T) {
+	got := advDiagLines(t, `package p
+
+import "sync"
+
+type C struct {
+	h *H
+	n int
+}
+
+type H struct {
+	mu   sync.Mutex
+	list []*C //gosree:guarded_by mu
+	next int
+}
+
+//gosree:holds mu
+func (h *H) add(c *C) {
+	c.h = h
+	h.list = append(h.list, c)
+	h.next++
+	c.n++
+}
+
+//gosree:holds mu
+func (h *H) again(c *C) {
+	h.list = append(h.list, c)
+	h.mu.Unlock()
+	c.n++
+	h.mu.Lock()
+}
+
+//gosree:holds mu
+func (h *H) make() *C {
+	c := &C{h: h}
+	h.list = append(h.list, c)
+	return c
+}
+`, "")
+	// The others are SAFE009 where the append makes the lockset forget h.mu, and SAFE007 at the Unlock.
+	got = slices.DeleteFunc(got, func(d string) bool { return !strings.Contains(d, "SAFE003") })
+	if len(got) != 2 || !strings.HasPrefix(got[0], "28: ") || !strings.HasPrefix(got[1], "36: ") {
+		t.Errorf("want SAFE003 at 28 and 36, got %v", got)
 	}
 }

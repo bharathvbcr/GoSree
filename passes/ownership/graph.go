@@ -592,6 +592,49 @@ func appendFed(addr ssa.Value) *ssa.Call {
 	return nil
 }
 
+// goesInto reports whether the result of append c is stored into memory guarded by mu, itself or through further
+// appends to it, and nothing else is done with it but to measure it.
+func (st *state) goesInto(c *ssa.Call, mu guardPath) bool {
+	in := func(addr ssa.Value) bool {
+		s, ok := st.slotOf(addr)
+		return ok && s.known && s.muPath == mu
+	}
+	stored := false
+	for _, r := range *c.Referrers() {
+		switch r := r.(type) {
+		case *ssa.DebugRef:
+		case *ssa.Store:
+			if r.Val != c || !in(r.Addr) {
+				return false
+			}
+			stored = true
+		case *ssa.MapUpdate:
+			if r.Value != c || !in(r.Map) {
+				return false
+			}
+			stored = true
+		case *ssa.Call:
+			b, ok := r.Call.Value.(*ssa.Builtin)
+			if !ok {
+				return false
+			}
+			switch b.Name() {
+			case "len", "cap":
+			case "append":
+				if len(r.Call.Args) != 2 || r.Call.Args[0] != c || r.Call.Args[1] == c || !st.goesInto(r, mu) {
+					return false
+				}
+				stored = true
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return stored
+}
+
 // appendedTo returns the values that are written out as arguments of the append that made v, and of the appends
 // that made what it appends to: j and k in append(append(s, j), k). A struct or an array is copied into the slice,
 // and may be changed after that: it is left out.

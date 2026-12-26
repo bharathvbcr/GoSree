@@ -13,7 +13,6 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
-	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // checkTransfers checks every place a value crosses to another goroutine (or to an owned parameter):
@@ -180,13 +179,12 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		vals = []ssa.Value{t.v}
 	}
 	var locksBefore map[ssa.Instruction]lockset
-	var beforeRelease func(ssa.Instruction) bool
 	var gs *guardState
 	if t.guardedStore && t.guardedSlot.known {
 		gs = st.ensureGuardSummaries(st.globalFns)
 		locksBefore = st.locksOf(gs, g.fn)
 		if t.appended {
-			beforeRelease = beforeUnlock(t.instr, t.guardedSlot.mu)
+			locksBefore = st.keeping(gs, g.fn)
 		}
 	}
 	var joins joinSet
@@ -225,9 +223,6 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 					return false
 				}
 				held := ls[muPath]
-				if held == 0 && beforeRelease != nil && beforeRelease(ins) {
-					held = lockWrite
-				}
 				if held == 0 || st.runsLate(gs, g.fn, ins, muPath) {
 					return false
 				}
@@ -240,7 +235,7 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 							return true
 						}
 						dst := x.Addr
-						if c := appendFed(dst); c != nil {
+						if c := appendFed(dst); c != nil && st.goesInto(c, muPath) {
 							dst = c.Call.Args[0]
 						}
 						if dst2, ok := st.slotOf(dst); ok && dst2.known && dst2.muPath == muPath {
@@ -305,49 +300,6 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 	if t.lent == nil {
 		st.checkDeferredUse(g, t, reg, reach)
 	}
-}
-
-// beforeUnlock returns whether an instruction runs only between ins and the next Unlock of mutex mu, that Unlock
-// included. The lockset forgets a mutex at an append of something that leads to it, so it cannot tell. It is
-// not asked whether mu was locked, which SAFE009 checks, nor of which object mu is.
-func beforeUnlock(ins ssa.Instruction, mu *types.Var) func(ssa.Instruction) bool {
-	after := ssautil.ReachableAfter(ins)
-	var past []func(ssa.Instruction) bool
-	var unlocks []ssa.Instruction
-	deferred := false
-	ssautil.ForEachInstr(ins.Parent(), func(u ssa.Instruction) {
-		c, ok := u.(ssa.CallInstruction)
-		if !ok {
-			return
-		}
-		if kind, on := lockOp(c.Common()); kind != opUnlock || mutexVar(on) != mu {
-			return
-		}
-		if _, ok := u.(*ssa.Defer); ok {
-			deferred = deferred || ssautil.Dominates(u, ins)
-		} else if after(u) {
-			past = append(past, ssautil.ReachableAfter(u))
-			unlocks = append(unlocks, u)
-		}
-	})
-	return func(u ssa.Instruction) bool {
-		if slices.ContainsFunc(past, func(past func(ssa.Instruction) bool) bool { return past(u) }) {
-			return false
-		}
-		return deferred || slices.Contains(unlocks, u) || slices.ContainsFunc(unlocks, ssautil.ReachableAfter(u))
-	}
-}
-
-// mutexVar returns the field or package variable that v is the address of, or nil.
-func mutexVar(v ssa.Value) *types.Var {
-	switch v := v.(type) {
-	case *ssa.FieldAddr:
-		return v.X.Type().Underlying().(*types.Pointer).Elem().Underlying().(*types.Struct).Field(v.Field)
-	case *ssa.Global:
-		mu, _ := v.Object().(*types.Var)
-		return mu
-	}
-	return nil
 }
 
 func compareSSAValOrder(g *graph, a, b ssa.Value) int {
