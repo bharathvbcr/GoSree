@@ -89,12 +89,23 @@ func init() {
 type Classifier struct {
 	// IsImm reports whether a named type is a verified //gosree:imm type.
 	IsImm func(*types.TypeName) bool
-	memo  map[types.Type]bool
+	// IsFrozenFunc reports whether a function is a verified //gosree:frozen constructor.
+	IsFrozenFunc func(*types.Func) bool
+	memo         map[types.Type]bool
 }
 
 // NewClassifier returns a Classifier that consults isImm for //gosree:imm types.
 func NewClassifier(isImm func(*types.TypeName) bool) *Classifier {
 	return &Classifier{IsImm: isImm, memo: map[types.Type]bool{}}
+}
+
+// ShareableResult reports whether the result of calling fn of type t is shareable across
+// goroutines: either t itself is shareable, or fn is a verified //gosree:frozen constructor.
+func (c *Classifier) ShareableResult(fn *types.Func, t types.Type) bool {
+	if c.Shareable(t) {
+		return true
+	}
+	return fn != nil && c.IsFrozenFunc != nil && c.IsFrozenFunc(fn.Origin())
 }
 
 // QualifiedName returns "pkgpath.Name" for a named type, or "" for other types.
