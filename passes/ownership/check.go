@@ -109,6 +109,9 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 				if e.instr != nil && reach.after(e.instr) {
 					continue
 				}
+				if t.abroad && e.instr == t.instr {
+					continue // it is there for later moves
+				}
 				escape = append(escape, e)
 			}
 		}
@@ -190,6 +193,9 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		// Tier 2: location-sensitive BFS with reusable walkgen scratchpad.
 		if !joinsReady {
 			joins = st.joins(g, t)
+			if t.abroad {
+				joins = st.abroadJoins(joins, t)
+			}
 			if mc, ok := t.v.(*ssa.MakeClosure); ok && g.closureProj != nil && len(g.closureProj[mc]) > 0 {
 				if disjoint := g.disjointProjectedInstrs(mc); len(disjoint) > 0 {
 					skipUse = func(ins ssa.Instruction, _ ssa.Value) bool {
@@ -256,11 +262,13 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			}
 			continue
 		}
+		if t.abroad && slices.ContainsFunc(g.transfers, func(o transfer) bool {
+			return o.instr == u.at && o.instr != t.instr && g.val(o.v) != nil && reg[g.val(o.v).Find()]
+		}) {
+			break // the escape at t is reported there (SAFE004)
+		}
 		cat := UseAfter
 		note := ""
-		if u.synced && t.abroad {
-			continue
-		}
 		if u.synced {
 			cat = UseAfterSynced
 			note = " (after a synchronisation point, but not one that joins the goroutine it was moved to)"
@@ -282,7 +290,9 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			}
 		}
 	}
-	st.checkDeferredUse(g, t, reg, reach)
+	if !t.abroad { // a deferred call runs after all that may wait
+		st.checkDeferredUse(g, t, reg, reach)
+	}
 }
 
 func compareSSAValOrder(g *graph, a, b ssa.Value) int {

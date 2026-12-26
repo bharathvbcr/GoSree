@@ -240,6 +240,9 @@ func handle(l Logger) {
 - **`readonly`:** the call does not write memory reachable from the parameter.
 - **Without names**, the directive is about the receiver and every parameter. A logger that counts its calls writes its receiver, so name the parameters unless the receiver is meant.
 - **Where it attaches:** a method of a declared interface type (`type I interface{ ... }`), generic or not. An embedded interface, an interface type written out in place, a function and anything else are `SAFE007`, and so are a repeated promise and a name that is no parameter.
+- One directive to a line: a second one after it on the same line would be a remark, and is `SAFE007`.
+- A promise about a parameter that is safe to share anyway (a string, a number, a channel, a mutex) says nothing, and is not checked. What is sent on a channel is a move of its own.
+- **What will need a hatch:** a method that hands the argument to code GoSree cannot see through, though it may well keep the promise. A logger that encodes the event with `encoding/json`, or hands the whole event to `fmt`, is one (`fmt.Fprintln(w, e.N)` is seen to be fine), and one that appends a copy of it to a list it keeps is another.
 - **Checked by `SAFE011`** where a value gets into the interface type.
 
 ---

@@ -156,6 +156,7 @@ func TestFuncFactRoundTripEveryField(t *testing.T) {
 		FutureWait:     "wait",
 		Unknown:        true,
 		CallForwards:   []callForwardRule{{targetParam: 1, slot: 2, argParam: 0}},
+		HeldWrites:     []bool{true, false},
 	}
 	v := reflect.ValueOf(want)
 	for i := range v.NumField() {

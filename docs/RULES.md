@@ -496,8 +496,9 @@ func report() int64 {
 
 ### Semantics
 A call of an interface method may run code gosree does not see, so an argument is taken to be kept and written by it. `//gosree:noescape` and `//gosree:readonly` on a method of a declared interface type (see [DIRECTIVES.md](DIRECTIVES.md)) promise that no method behind it does that, and every call through the type relies on it. `checkPromises` (`passes/ownership/iface.go`) therefore looks at each place where a value gets into the type:
-- A concrete value: its method must be seen not to keep, share, return or start a goroutine with (`noescape`), or not to write (`readonly`), each argument the promise is about. A method that is not known well enough breaks the promise.
+- A concrete value: its method must be seen not to keep, share, return or start a goroutine with (`noescape`), or not to write (`readonly`), each argument the promise is about. A write or a use in a function literal inside the method counts, wherever the literal is run. A method that is not known well enough breaks the promise.
 - A value of another interface type, a type assertion (`x.(Logger)`, `case Logger:`) and a value of type parameter type: the source type must make the same promise, because the method behind it is not known. Embedding the interface that promises (`interface{ Logger; Close() error }`) keeps its promises; `type J Logger` does not.
+- A concrete value that is only compared with the interface (`l == k`) is not put into it.
 - Not seen: a value put into the interface by reflection or package `unsafe`, and `x.(T)` in generic code where `T` is the interface.
 - Hatch a reviewed conversion with `//gosree:unsafe(SAFE011) <reason>`. Calls still rely on the promise.
 

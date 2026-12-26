@@ -31,6 +31,17 @@ type Sink interface {
 	Emit(e, to *Event) *Event // want Emit:"interface promise"
 }
 
+type Keyed interface {
+	//gosree:noescape k
+	//gosree:readonly k
+	Put(k string) // want Put:"interface promise"
+}
+
+type KeyedByEvent interface {
+	//gosree:noescape k
+	Put(k *Event) // want Put:"interface promise"
+}
+
 type Plain interface {
 	Info(e *Event)
 	Other(e *Event)
@@ -64,6 +75,9 @@ func CopyDoesNot(l Copied)        { e := &Event{}; l.Info(e); go func() { e.N++ 
 func TypeParam[L api.Logger](l L) { e := &Event{}; l.Info(e); go func() { e.N++ }() }  // want TypeParam:"ownership summary" "SAFE004"
 
 func Literal(l interface{ api.Logger }) { e := &Event{}; l.Info(e); go func() { e.N++ }() } // want Literal:"ownership summary" "SAFE004"
+
+func Keyed(k api.Keyed)               { k.Put("") } // want Keyed:"ownership summary"
+func KeyedByEvent(k api.KeyedByEvent) { k.Put(nil) } // want KeyedByEvent:"ownership summary"
 
 func Named(s api.Sink)     { e, to := &Event{}, &Event{}; s.Emit(e, to); go func() { e.N++ }() } // want Named:"ownership summary"
 func NotNamed(s api.Sink)  { e, to := &Event{}, &Event{}; s.Emit(e, to); go func() { to.N++ }() } // want NotNamed:"ownership summary" "SAFE004"
@@ -211,6 +225,90 @@ func placed(c chan api.Logger, k keeps, p api.Plain) (l api.Logger) {
 		return p // want "SAFE011"
 	}
 	return
+}
+
+// A method may write what it is given through a variable that a function literal captured.
+func locked(f func())             { f() }
+func three(yield func(int) bool)  { _ = yield(1) && yield(2) && yield(3) }
+func incr(e *Event)               { func() { e.N++ }() }
+
+type byDefer struct{ good }
+type byCall struct{ good }
+type byHelper struct{ good }
+type byRange struct{ good }
+type byPointer struct{ good }
+type byOther struct{ good }
+type byMethod struct{ good }
+type readsIn struct{ good }
+type countsIn struct {
+	good
+	n int
+}
+
+func (byDefer) Info(e *Event)   { defer func() { e.N++ }() } // want Info:"ownership summary"
+func (byCall) Info(e *Event)    { func() { func() { e.M["a"] = 1 }() }() } // want Info:"ownership summary"
+func (byHelper) Info(e *Event)  { locked(func() { e.N++ }) } // want Info:"ownership summary"
+func (byRange) Info(e *Event)   { for i := range three { e.N += i } } // want Info:"ownership summary"
+func (byPointer) Info(e *Event) { p := &e.N; defer func() { *p = 1 }() } // want Info:"ownership summary"
+func (byOther) Info(e *Event)   { incr(e) } // want Info:"ownership summary"
+func (byMethod) Info(e *Event)  { f := func(e *Event) { incr(e) }; f(e) } // want Info:"ownership summary"
+func (readsIn) Info(e *Event)   { n := 0; locked(func() { n += e.N }); _ = n } // want Info:"ownership summary"
+func (c *countsIn) Info(e *Event) { func() { c.n++ }() } // want Info:"ownership summary"
+
+func literals() {
+	calls.Promised(byDefer{})   // want "SAFE011: .*parameter e may be written"
+	calls.Promised(byCall{})    // want "SAFE011"
+	calls.Promised(byHelper{})  // want "SAFE011"
+	calls.Promised(byRange{})   // want "SAFE011"
+	calls.Promised(byPointer{}) // want "SAFE011"
+	calls.Promised(byOther{})   // want "SAFE011"
+	calls.Promised(byMethod{})  // want "SAFE011"
+	calls.Promised(readsIn{})
+	calls.Promised(&countsIn{}) // want "SAFE011: .*the receiver may be written"
+}
+
+// Where a statement converts one of several values.
+func open() (*keeps, error) { return nil, nil }
+
+func several(m map[string]*keeps, c chan *keeps, x any, all []*keeps, seq func(func(*keeps) bool)) (l api.Logger, err error) {
+	var ok bool
+	//gosree:unsafe(SAFE011) reviewed
+	l, err = open()
+	_ = 1
+	l, err = open() // want "SAFE011"
+	_ = 1
+	l, ok = m[""] // want "SAFE011"
+	_ = 1
+	l, ok = <-c // want "SAFE011"
+	_ = 1
+	l, ok = x.(*keeps) // want "SAFE011"
+	_ = ok
+	for _, l = range all { // want "SAFE011"
+	}
+	for _, l = range m { // want "SAFE011"
+	}
+	for l = range c { // want "SAFE011"
+	}
+	for l = range seq { // want "SAFE011"
+	}
+	select {
+	case l = <-c: // want "SAFE011"
+	case l, ok = <-c: // want "SAFE011"
+	}
+	func(api.Logger, error) {}(open()) // want "SAFE011"
+	return open()                      // want "SAFE011"
+}
+
+func compared(l api.Logger, k *keeps) bool { return l == k }
+
+// T of the method is string here, which is nothing to keep.
+type cache[K comparable] struct{ m map[K]int }
+
+func (c cache[K]) Put(k K) { c.m[k]++ } // want Put:"ownership summary"
+
+func instantiated() {
+	calls.Keyed(cache[string]{})
+	calls.KeyedByEvent(cache[*Event]{}) // want "SAFE011"
 }
 
 func hatched() {

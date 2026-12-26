@@ -474,6 +474,9 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.Crosses = append([]bool(nil), s.crossesParam...)
 			f.Moves = append([]bool(nil), s.movesParam...)
 			f.Writes = append([]bool(nil), s.writeParam...)
+			if slices.Contains(s.heldWriteParam, true) {
+				f.HeldWrites = append([]bool(nil), s.heldWriteParam...)
+			}
 			f.Reads = append([]bool(nil), s.readParam...)
 			f.ReflectsStruct = append([]bool(nil), s.reflectParam...)
 			f.Releases = append([]bool(nil), s.releaseParam...)

@@ -449,6 +449,10 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 			if isSync(ins) {
 				synced = true
 			}
+			if joins.quietAfter != nil && joins.quietAfter(ins) {
+				killed = true
+				break
+			}
 		}
 		if killed {
 			continue
