@@ -792,6 +792,40 @@ func TestIsStandardLibrary_CgoHardening(t *testing.T) {
 		t.Error("expected unattested glue file to return false")
 	}
 
+	// Go 1.28 writes _cgo_import.go to a directory of its own.
+	writeImport := func(pkgName, src string) string {
+		t.Helper()
+		file := filepath.Join(t.TempDir(), "_cgo_import.go")
+		if err := os.WriteFile(file, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if pkgName != "" {
+			attestCgoOutputs(parseCgoArgs([]string{"-dynpackage", pkgName, "-dynimport", "_cgo_.o", "-dynout", file}), cacheDir, fp)
+		}
+		return file
+	}
+	split := writeImport("net", "package net\n\n//go:cgo_import_dynamic _ _ \"libc.so.6\"\n")
+	if !isStandardLibrary(makeCA("net", stdNetFile, validCgo1, glueGoTypes, split), cacheDir, fp) {
+		t.Error("expected a stdlib unit with _cgo_import.go in a directory of its own to return true")
+	}
+	if isStandardLibrary(makeCA("net", stdNetFile, split), cacheDir, fp) {
+		t.Error("expected _cgo_import.go without another cgo output of the package to return false")
+	}
+	if isStandardLibrary(makeCA("net", stdNetFile, validCgo1, split, userFile), cacheDir, fp) {
+		t.Error("expected a user file next to an attested _cgo_import.go to return false")
+	}
+	if isStandardLibrary(makeCA("net", stdNetFile, validCgo1, glueGoTypes, split), cacheDir, "fp-other") {
+		t.Error("expected a _cgo_import.go attested by another gate to return false")
+	}
+	for name, file := range map[string]string{
+		"for another package name": writeImport("user", "package net\n\n//go:cgo_import_dynamic a\n"),
+		"by nobody":                writeImport("", "package net\n\n//go:cgo_import_dynamic b\n"),
+	} {
+		if isStandardLibrary(makeCA("net", stdNetFile, validCgo1, glueGoTypes, file), cacheDir, fp) {
+			t.Errorf("expected a _cgo_import.go attested %s to return false", name)
+		}
+	}
+
 	// Tampering with attested .cgo1.go after attestation MUST fail (SHA-256 mismatch)
 	if err := os.WriteFile(validCgo1, []byte(validCgo1Src+"// tampered\n"), 0o644); err != nil {
 		t.Fatal(err)
