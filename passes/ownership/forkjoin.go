@@ -190,10 +190,9 @@ func readBack(v *ssa.Call) []ssa.Value {
 
 func (st *state) computeJoins(g *graph, sp spawnSite) joinSet {
 	out := st.computeAllJoins(g, sp)
-	// A function that waits may use what it is given before that. Not where it is given nothing that leads
-	// to the memory moved. What a literal called in place does before it waits was looked at already (skipInstrs).
+	// A function that waits is plain, but can use simple fields of what it is given before it waits. What a literal called in place does before it waits was looked at already (skipInstrs).
 	for ins := range out.instrs {
-		if c, ok := ins.(*ssa.Call); ok && !out.skipInstrs[c] && !isGroupMethod(c.Call.StaticCallee()) && leadsTo(g, append([]ssa.Value{c.Call.Value}, c.Call.Args...), sp) {
+		if c, ok := ins.(*ssa.Call); ok && !out.skipInstrs[c] && !isGroupMethod(c.Call.StaticCallee()) && leadsTo(g, c.Call.Args, sp) {
 			delete(out.instrs, ins)
 		}
 	}
@@ -292,8 +291,8 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 			}
 		}
 	}
-	// Not where the function that starts mc is given the same memory another way, as by a second callback: what it
-	// does with that may run at the same time as mc.
+	// The function that starts mc is plain, so what else it is given is at most used for simple fields. Those
+	// can be among what mc captured, if that is the receiver.
 	if _, e, ok := st.wrapperSite(sp.ins, mc); ok && sp.via != "" && !leadsTo(g, givenBeside(sp.ins.(*ssa.Call), mc), sp) {
 		for _, w := range st.wrapperJoins(g.fn, sp, e) {
 			out.addInstr(w)
@@ -800,73 +799,43 @@ func (so *syncObj) wrapperCall(ins ssa.Instruction, cc *ssa.CallCommon, v ssa.Va
 }
 
 // leadsTo reports whether one of args leads to memory that the start at sp moves: what the function literal started
-// captured, and what is passed to it. A literal among args leads to what it captured.
+// captured, and what is passed to it.
 func leadsTo(g *graph, args []ssa.Value, sp spawnSite) bool {
-	moved, written := map[*node]bool{}, map[*node]bool{}
-	move := func(v ssa.Value, writes bool) {
+	moved := map[*node]bool{}
+	move := func(v ssa.Value) {
 		if n := g.val(v); n != nil && !isWaitGroupPtr(v.Type()) {
 			for r := range g.region(n) {
 				moved[r.Find()] = true
-				if writes {
-					written[r.Find()] = true
-				}
 			}
 		}
 	}
 	if mc, ok := sp.fn.(*ssa.MakeClosure); ok {
-		sum := g.st.summary(mc.Fn.(*ssa.Function))
 		for j, b := range mc.Bindings {
 			if !g.closureBindingSkipped(mc, j) {
-				move(b, sum.writesFree(j))
+				move(b)
 			}
 		}
 	}
 	for _, a := range sp.args {
-		move(a, true)
+		move(a)
 	}
-	seen := map[*ssa.MakeClosure]bool{}
-	var leads func(v ssa.Value, to map[*node]bool) bool
-	leads = func(v ssa.Value, to map[*node]bool) bool {
-		targets, rest := callTargets(v)
-		if _, isFunc := v.Type().Underlying().(*types.Signature); isFunc && restCut(rest) {
-			return true // it may be any literal of the function
-		}
-		for _, t := range targets {
-			mc := t.mc
-			if mc == nil || seen[mc] {
-				continue
-			}
-			seen[mc] = true
-			for j, b := range mc.Bindings {
-				// What the literal only reads fields of is not in its region (canSkipShareableCapture). It
-				// matters if the function started may write it.
-				to := to
-				if g.closureBindingSkipped(mc, j) {
-					to = written
-				}
-				if leads(b, to) {
-					return true
-				}
-			}
-		}
-		n := g.val(v)
-		if n == nil || isWaitGroupPtr(v.Type()) {
+	return slices.ContainsFunc(args, func(a ssa.Value) bool {
+		n := g.val(a)
+		if n == nil || isWaitGroupPtr(a.Type()) {
 			return false
 		}
 		for r := range g.region(n) {
-			if to[r.Find()] {
+			if moved[r.Find()] {
 				return true
 			}
 		}
 		return false
-	}
-	return slices.ContainsFunc(args, func(a ssa.Value) bool { return leads(a, moved) })
+	})
 }
 
-// givenBeside returns what call c is given besides its argument f: the function called, for what it captured, and
-// the other arguments.
+// givenBeside returns what call c is given besides its argument f.
 func givenBeside(c *ssa.Call, f ssa.Value) []ssa.Value {
-	out := []ssa.Value{c.Call.Value}
+	var out []ssa.Value
 	for _, a := range c.Call.Args {
 		if a != f {
 			out = append(out, a)

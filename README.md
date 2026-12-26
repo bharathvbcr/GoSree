@@ -525,10 +525,10 @@ _ = s.Shutdown()
 n++ // accepted
 ```
 
-- **The starter** does nothing with the callback but run it on one goroutine, once in a call: it hands it to `WaitGroup.Go`, `errgroup.Group.Go` or another such function, or calls it in a goroutine before that calls `Done`, after an `Add` in the function itself. If the call is given the same memory another way too, as by a second callback, its `Wait` is no join for it. A function literal is given what it captured. Memory that both callbacks only read can still count as shared, if one of them also writes something else it captured.
+- **The starter** does nothing with the callback but run it on one goroutine, once in a call: it hands it to `WaitGroup.Go`, `errgroup.Group.Go` or another such function, or calls it in a goroutine before that calls `Done`, after an `Add` in the function itself.
 - **The waiter** calls `Wait` before every return. One that waits only on some paths, in a goroutine, or with a deferred call that may recover does not count.
 - **The WaitGroup's count can be relied on.** It is a local of the caller and the rules above hold for it, with the call of a starter as a balanced use; or it is an unexported field, each function of the package that declares it calls `Done` only for its own `Add`, and neither that package nor the caller's overwrites or copies the whole struct (`*s = Server{}`). Both calls are on the same value.
-- A waiter that is given the moved memory, or something that leads to it, may use it before it waits: that call is reported.
+- **Neither does anything else that could use the moved memory** ([`plain.go`](passes/ownership/plain.go)). With what it is given it only uses the group and locks, values that are safe to share, and unexported fields that hold such a value (a counter, a flag, an `error`, a `chan struct{}`). It calls no other function value and no interface method. One that runs a hook, starts a second callback or reads its caller's data counts as neither, and a use after the wait is reported, also where that extra work is harmless.
 
 `F` is started by a `go` statement or by a one-shot callback function (`time.AfterFunc`, `WaitGroup.Go` and the others in `spawn.go`). An HTTP handler never joins.
 

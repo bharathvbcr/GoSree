@@ -80,6 +80,62 @@ func StartThen(wg *sync.WaitGroup, f, then func()) { // want StartThen:"ownershi
 	then()
 }
 
+type Simple struct {
+	mu     sync.Mutex
+	wg     sync.WaitGroup
+	n      int
+	closed bool
+	err    error
+	slots  chan struct{}
+	hook   func()
+	last   *int
+}
+
+type Hooks struct{ Done func() }
+type Reporter interface{ Report() }
+
+// These use locks, and simple fields of their own.
+func (p *Simple) Count(f func()) { // want Count:"ownership summary"
+	p.mu.Lock()
+	p.n++
+	p.mu.Unlock()
+	p.slots <- struct{}{}
+	p.wg.Add(1)
+	go func() { // want ` + "`SAFE002: `" + `
+		defer p.wg.Done()
+		defer func() { <-p.slots }()
+		f()
+	}()
+}
+
+func (p *Simple) Err(f func() error) { // want Err:"ownership summary"
+	p.wg.Add(1)
+	go func() { // want ` + "`SAFE002: `" + `
+		defer p.wg.Done()
+		if err := f(); err != nil {
+			p.mu.Lock()
+			p.err = err
+			p.mu.Unlock()
+		}
+	}()
+}
+
+func (p *Simple) Close() error { // want Close:"ownership summary"
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	p.wg.Wait()
+	return p.err
+}
+
+func (p *Simple) CloseTwice() { _ = p.Close(); _ = p.Close() } // want CloseTwice:"ownership summary"
+
+// These run something else, or use memory that is not theirs.
+func (p *Simple) StartHooks(f func(), h Hooks) { p.Count(f); h.Done() } // want StartHooks:"ownership summary"
+func (p *Simple) StartReport(f func(), r Reporter) { p.Count(f); r.Report() } // want StartReport:"ownership summary"
+func (p *Simple) CloseHook() { p.hook(); p.wg.Wait() } // want CloseHook:"ownership summary"
+func (p *Simple) CloseLast() { println(*p.last); p.wg.Wait() } // want CloseLast:"ownership summary"
+
 func ReadAndWait(wg *sync.WaitGroup, n *int) { println(*n); wg.Wait() } // want ReadAndWait:"ownership summary"
 
 type Server struct {
@@ -363,7 +419,7 @@ func either(p *h.Pool, b bool) {
 	n := 0
 	p.Either(b, func() { n++ })
 	p.Wait()
-	n++
+	n++ // want ` + "`SAFE003: `" + `
 }
 
 // pool: any package may use an exported field, so its count is not relied on.
@@ -394,7 +450,8 @@ func readBeforeWait() {
 	h.ReadAndWait(&wg, n) // want ` + "`SAFE003: `" + `
 }
 
-// Two callbacks of one call run at the same time.
+// A function that does more than start its callback, or than wait, is taken for neither, since what it does more may
+// use the same memory. That is said of it also where it does not.
 func twoShare() {
 	var wg sync.WaitGroup
 	n := 0
@@ -408,7 +465,7 @@ func twoApart() {
 	n, m := 0, 0
 	h.Two(&wg, func() { n++ }, func() { m++ })
 	wg.Wait()
-	n += m
+	n += m // want ` + "`SAFE003: ` `SAFE003: `" + `
 }
 
 func thenShares() {
@@ -424,7 +481,7 @@ func thenApart() {
 	n, m := 0, 0
 	h.StartThen(&wg, func() { n++ }, func() { m++ })
 	wg.Wait()
-	n += m
+	n += m // want ` + "`SAFE003: `" + `
 }
 
 type stats struct {
@@ -447,14 +504,6 @@ func twoReadOnlyFirst() {
 	h.Two(&wg, func() { println(st.done) }, func() { st.done++ })
 	wg.Wait()
 	st.done++ // want ` + "`SAFE003: `" + `
-}
-
-func bothReadOnly() {
-	var wg sync.WaitGroup
-	st, conf := &stats{}, &stats{done: 3}
-	h.Two(&wg, func() { println(conf.done) }, func() { st.done = conf.done })
-	wg.Wait()
-	st.done += conf.done
 }
 
 // A literal of the function has what it captured.
@@ -484,13 +533,13 @@ func literalStarts() {
 	n++ // want ` + "`SAFE003: `" + `
 }
 
-func literalOnlyStarts() {
+func literalCounts() {
 	var wg sync.WaitGroup
 	n, m := 0, 0
 	start := func(wg *sync.WaitGroup, f func()) { h.Start(wg, f); m++ }
 	start(&wg, func() { n++ })
 	wg.Wait()
-	n += m
+	n += m // want ` + "`SAFE003: `" + `
 }
 
 // What a literal called in place does before it waits is looked at in it.
@@ -505,6 +554,49 @@ func inPlace() int {
 		}
 	}(&st)
 	return st.done
+}
+
+func plain(p *h.Simple) int {
+	n := 0
+	p.Count(func() { n++ })
+	p.Err(func() error { return nil })
+	p.Close()
+	n++
+	p.Count(func() { n++ })
+	p.CloseTwice()
+	return n
+}
+
+func hookInStruct(p *h.Simple) int {
+	n := 0
+	p.StartHooks(func() { n++ }, h.Hooks{Done: func() { println(n) }})
+	p.Close()
+	return n // want ` + "`SAFE003: `" + `
+}
+
+type report func()
+
+func (r report) Report() { r() } // want Report:"ownership summary"
+
+func hookInInterface(p *h.Simple) int {
+	n := 0
+	p.StartReport(func() { n++ }, report(func() { println(n) })) // want ` + "`SAFE004: `" + `
+	p.Close()
+	return n // want ` + "`SAFE003: `" + `
+}
+
+func hookOfPool(p *h.Simple) int {
+	n := 0
+	p.Count(func() { n++ })
+	p.CloseHook()
+	return n // want ` + "`SAFE003: `" + `
+}
+
+func memoryOfPool(p *h.Simple) int {
+	n := 0
+	p.Count(func() { n++ })
+	p.CloseLast()
+	return n // want ` + "`SAFE003: `" + `
 }
 
 func ownGroup() {

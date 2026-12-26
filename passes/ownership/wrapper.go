@@ -500,7 +500,7 @@ func (st *state) computeWrapper(fn *ssa.Function) *wrapperEffects {
 				e.sync, e.field = j, field
 			}
 		}
-		if e.sync >= 0 {
+		if e.sync >= 0 && st.plain(fn, p) {
 			w.starts = append(w.starts, e)
 		}
 	}
@@ -519,6 +519,9 @@ func (st *state) computeWrapper(fn *ssa.Function) *wrapperEffects {
 				}
 			}
 		}
+	}
+	if len(w.waits) > 0 && !st.plain(fn, nil) {
+		w.waits = nil
 	}
 	if len(w.starts)+len(w.waits) == 0 {
 		return nil

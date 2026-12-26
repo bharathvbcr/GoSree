@@ -251,7 +251,8 @@ type state struct {
 	strictRound    []*ssa.Function
 	strictNeeds    map[*ssa.Function]bool
 	literalEffects map[*ssa.Function]*literalEffect
-	// wrappers and wgFields cache wrapperOf and wgFieldOK.
+	// wrappers, wgFields and plainFns cache wrapperOf, wgFieldOK and plain.
+	plainFns map[plainKey]bool
 	wrappers map[*ssa.Function]*wrapperEffects
 	wgFields map[*types.Var]bool
 	// globalFacts caches imported GlobalFact for package-level function variables.
