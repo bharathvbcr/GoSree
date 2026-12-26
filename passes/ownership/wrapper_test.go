@@ -520,10 +520,12 @@ func readBeforeWait() {
 
 // A function that does more than start its callback, or than wait, is taken for neither, since what it does more may
 // use the same memory. That is said of it also where it does not.
+// Two callbacks that share memory which one of them writes race with each other as well: that is the SAFE004 at the
+// call, and waiting does not help.
 func twoShare() {
 	var wg sync.WaitGroup
 	n := 0
-	h.Two(&wg, func() { n++ }, func() { n++ })
+	h.Two(&wg, func() { n++ }, func() { n++ }) // want ` + "`SAFE004: `" + `
 	wg.Wait()
 	n++ // want ` + "`SAFE003: `" + `
 }
@@ -539,7 +541,7 @@ func twoApart() {
 func thenShares() {
 	var wg sync.WaitGroup
 	n := 0
-	h.StartThen(&wg, func() { n++ }, func() { n++ })
+	h.StartThen(&wg, func() { n++ }, func() { n++ }) // want ` + "`SAFE004: `" + `
 	wg.Wait()
 	n++ // want ` + "`SAFE003: `" + `
 }
@@ -561,7 +563,7 @@ type stats struct {
 func twoReadOnly() {
 	var wg sync.WaitGroup
 	st := &stats{}
-	h.Two(&wg, func() { st.done++ }, func() { println(st.done) })
+	h.Two(&wg, func() { st.done++ }, func() { println(st.done) }) // want ` + "`SAFE004: `" + `
 	wg.Wait()
 	st.done++ // want ` + "`SAFE003: `" + `
 }
@@ -569,7 +571,7 @@ func twoReadOnly() {
 func twoReadOnlyFirst() {
 	var wg sync.WaitGroup
 	st := &stats{}
-	h.Two(&wg, func() { println(st.done) }, func() { st.done++ })
+	h.Two(&wg, func() { println(st.done) }, func() { st.done++ }) // want ` + "`SAFE004: `" + `
 	wg.Wait()
 	st.done++ // want ` + "`SAFE003: `" + `
 }
@@ -637,7 +639,7 @@ func plain(p *h.Simple) int {
 
 func secondThroughAnother(p *h.Pool2) int {
 	st := &h.Stats{}
-	p.GoWithProgress(func() { st.Done++ }, func() { fmt.Fprintln(io.Discard, st.Done) })
+	p.GoWithProgress(func() { st.Done++ }, func() { fmt.Fprintln(io.Discard, st.Done) }) // want ` + "`SAFE004: `" + `
 	p.Wait()
 	return st.Done // want ` + "`SAFE003: `" + `
 }
@@ -645,7 +647,7 @@ func secondThroughAnother(p *h.Pool2) int {
 func pair() int {
 	var wg sync.WaitGroup
 	st := &h.Stats{}
-	h.Pair(&wg, func() { st.Done++ }, func() { fmt.Fprintln(io.Discard, st.Done) })
+	h.Pair(&wg, func() { st.Done++ }, func() { fmt.Fprintln(io.Discard, st.Done) }) // want ` + "`SAFE004: `" + `
 	wg.Wait()
 	return st.Done // want ` + "`SAFE003: `" + `
 }

@@ -30,7 +30,7 @@ func (st *state) checkSharedStart(g *graph, t transfer) {
 		return
 	}
 	what := describe(t.v)
-	started := st.literalsOf(g, call, t.v)
+	started, all := st.literalsOf(g, call, t.v)
 	var together []ParamPair
 	if callee := call.Call.StaticCallee(); callee != nil {
 		together = st.runsTogether(callee)
@@ -39,7 +39,8 @@ func (st *state) checkSharedStart(g *graph, t transfer) {
 		if i == t.index || !slices.Contains(together, ParamPair{min(i, t.index), max(i, t.index)}) {
 			continue
 		}
-		for _, other := range st.literalsOf(g, call, a) {
+		others, _ := st.literalsOf(g, call, a) // what else a may be is not seen to race
+		for _, other := range others {
 			if !slices.ContainsFunc(started, func(mc *ssa.MakeClosure) bool { return st.seenToRace(mc, other) }) {
 				continue
 			}
@@ -61,24 +62,45 @@ func (st *state) checkSharedStart(g *graph, t transfer) {
 			return
 		}
 	}
-}
-
-// literalsOf returns the function literals that v, an argument of call, may be.
-func (st *state) literalsOf(g *graph, call *ssa.Call, v ssa.Value) []*ssa.MakeClosure {
-	if _, isFunc := v.Type().Underlying().(*types.Signature); !isFunc {
-		return nil
-	}
-	if mc := unwrapClosureArg(v); mc != nil {
-		return []*ssa.MakeClosure{mc}
-	}
-	out := closureCandidates(v)
-	targets, _ := st.calledFunctions(g.fnAt(call), v)
-	for _, t := range targets {
-		if t.mc != nil && !slices.Contains(out, t.mc) {
-			out = append(out, t.mc)
+	if callee := call.Call.StaticCallee(); !all && (callee == nil || slices.Contains(together, ParamPair{t.index, t.index})) {
+		if v := g.capturedAround(call, t.v); v != nil {
+			st.report(t.pos, NotOwned, fmt.Sprintf("%s is %s but is not owned here: it may alias %s%s, which the call may give to more than one goroutine",
+				what, t.what, describe(v), st.at(v.Pos())))
 		}
 	}
-	return slices.DeleteFunc(out, func(mc *ssa.MakeClosure) bool { return !slices.Contains(g.funcs(), mc.Parent()) })
+}
+
+// literalsOf returns the function literals of the functions of g that v, an argument of call, may be. all is false if
+// it may also be something else that captured memory or is not known.
+func (st *state) literalsOf(g *graph, call *ssa.Call, v ssa.Value) (literals []*ssa.MakeClosure, all bool) {
+	if _, isFunc := v.Type().Underlying().(*types.Signature); !isFunc {
+		return nil, false
+	}
+	if mc := unwrapClosureArg(v); mc != nil {
+		return []*ssa.MakeClosure{mc}, true
+	}
+	add := func(mc *ssa.MakeClosure) {
+		switch {
+		case mc == nil:
+		case slices.Contains(g.funcs(), mc.Parent()):
+			literals = append(literals, mc)
+		default:
+			all = false
+		}
+	}
+	targets, known := st.calledFunctions(g.fnAt(call), v)
+	if all = known; all {
+		for _, t := range targets {
+			add(t.mc)
+		}
+		return literals, all
+	}
+	inSight, rest := callTargets(v)
+	all = len(rest) == 0
+	for _, t := range inSight {
+		add(t.mc)
+	}
+	return literals, all
 }
 
 // capturedAround returns a variable that an inlined literal around ins captured and that v may lead to, or nil.
@@ -127,6 +149,10 @@ func (st *state) sharedByCall(g *graph, call *ssa.Call, i int, mc *ssa.MakeClosu
 		}
 		v := g.capturedAround(call, b)
 		if v == nil {
+			// The literal around the call may have captured the function, and not what that captured.
+			v = g.capturedAround(call, call.Call.Args[i])
+		}
+		if v == nil {
 			continue
 		}
 		if writes && !once && !writesOwnElement(fn, j) {
@@ -137,8 +163,8 @@ func (st *state) sharedByCall(g *graph, call *ssa.Call, i int, mc *ssa.MakeClosu
 			if k == i {
 				continue
 			}
-			others := st.literalsOf(g, call, a)
-			if len(others) == 0 && meet(a, b) {
+			others, known := st.literalsOf(g, call, a)
+			if !known && meet(a, b) {
 				s := pessimistic
 				if callee != nil {
 					s = st.summary(callee)

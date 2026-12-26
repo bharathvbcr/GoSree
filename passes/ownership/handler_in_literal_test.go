@@ -175,6 +175,14 @@ func inTurn(a, b func()) {
 
 func bg(f func()) { go f() }
 
+func each(f func()) {
+	for range 3 {
+		go f()
+	}
+}
+
+func keep(*func()) {}
+
 `
 	const vars = "\tx, y, n, out, mu, c := &T{}, &T{}, 0, []int{0, 0}, sync.Mutex{}, make(chan int)\n\t_, _, _, _, _, _ = x, y, n, out, &mu, c\n"
 	cases := []struct {
@@ -210,6 +218,13 @@ func bg(f func()) { go f() }
 		{"func() { par(func() { x.N++ }, func() { x.M++ }) }()", false},
 		{"func() { par(func() { println(x.N) }, func() { println(x.N) }) }()", false},
 		{"func() { par(func() { x.N++ }, func() { func() { x.N++ }() }) }()", true},
+		{"f := func() { x.N++ }; func() { each(f) }()", true},
+		{"f := func() { println(x.N) }; func() { each(f) }()", false},
+		{"f := func() { x.N++ }; func() { bg(f) }()", false},
+		{"f, g := func() { x.N++ }, func() { x.N++ }; func() { par(f, g) }()", true},
+		{"f, g := func() { x.N++ }, func() { x.M++ }; func() { par(f, g) }()", false},
+		{"var h struct{ f func() }; h.f = func() { x.N++ }; keep(&h.f); func() { each(h.f) }()", true},
+		{"var h struct{ f func() }; h.f = func() { x.N++ }; keep(&h.f); func() { bg(h.f) }()", false},
 		{"func() { for range 2 { bg(func() { x.N++ }) } }()", true},
 	}
 	var bodies []string
