@@ -90,6 +90,8 @@ type transfer struct {
 	// holding guardedSlot's mutex, skipping exempt stores (guardExempt) and SAFE002/SAFE004.
 	guardedStore bool
 	guardedSlot  slot
+	// appended: v is an argument of the append whose result is stored.
+	appended bool
 	// kept: context.WithValue stores the value in a context that stays with this goroutine
 	// (keptInContext). If this function owns the value, it may go on using it (checkKept).
 	kept bool
@@ -542,7 +544,7 @@ func (g *graph) guardedStoreTransfer(ins ssa.Instruction, dstAddr, val ssa.Value
 		src, ok := g.st.slotOf(v)
 		return ok && src.known && dst.known && src.muPath == dst.muPath
 	}
-	moved := func(v ssa.Value, how string) {
+	moved := func(v ssa.Value, how string, appended bool) {
 		g.transfers = append(g.transfers, transfer{
 			instr:        ins,
 			v:            v,
@@ -551,68 +553,17 @@ func (g *graph) guardedStoreTransfer(ins ssa.Instruction, dstAddr, val ssa.Value
 			index:        -1,
 			guardedStore: true,
 			guardedSlot:  dst,
+			appended:     appended,
 		})
 	}
 	if !inSlot(val) {
-		moved(val, "stored into")
+		moved(val, "stored into", false)
 		return
 	}
 	// What was in the slot stays there, but list = append(list, j) puts j in it.
 	for _, v := range appendedTo(val) {
 		if _, isConst := v.(*ssa.Const); !isConst && !g.st.cls.Shareable(v.Type()) && g.val(v) != nil && !inSlot(v) {
-			moved(v, "appended to")
-		}
-	}
-}
-
-// owns reports whether w is the object in whose memory transfer t puts something: h in h.list = append(h.list, c)
-// or h.m[k] = c, but not s in s.hub.m[k] = c, which only leads to it. That is not moved, though c may lead back to
-// it; unless it is what is stored.
-func (t *transfer) owns(w ssa.Value) bool {
-	var v ssa.Value
-	switch ins := t.instr.(type) {
-	case *ssa.Store:
-		v = ins.Addr
-	case *ssa.MapUpdate:
-		v = ins.Map
-	}
-	v = holder(v)
-	// The elements of a slice or a map are held by what the slice or the map is in.
-	if load, ok := v.(*ssa.UnOp); ok && load.Op == token.MUL {
-		switch load.Type().Underlying().(type) {
-		case *types.Slice, *types.Map:
-			v = holder(load.X)
-		}
-	}
-	return v != nil && v == holder(w) && v != holder(unconverted(t.v))
-}
-
-// unconverted returns the value that v is a conversion of, or v.
-func unconverted(v ssa.Value) ssa.Value {
-	for {
-		switch x := v.(type) {
-		case *ssa.MakeInterface:
-			v = x.X
-		case *ssa.ChangeInterface:
-			v = x.X
-		case *ssa.ChangeType:
-			v = x.X
-		default:
-			return v
-		}
-	}
-}
-
-// holder returns the value whose field or element w is the address of, or w.
-func holder(w ssa.Value) ssa.Value {
-	for {
-		switch x := w.(type) {
-		case *ssa.FieldAddr:
-			w = x.X
-		case *ssa.IndexAddr:
-			w = x.X
-		default:
-			return w
+			moved(v, "appended to", true)
 		}
 	}
 }

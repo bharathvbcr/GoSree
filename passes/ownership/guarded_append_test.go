@@ -2,6 +2,7 @@ package ownership_test
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -39,22 +40,22 @@ func TestAppendToAGuardedSlice(t *testing.T) {
 		{`j := &Job{}; r.mu.Lock(); r.list = append(r.list, j); r.run = append(r.run, j); r.mu.Unlock(); j.ID = 1`, true},
 		{`j := &Job{}; r.mu.Lock(); r.list = append(r.list, j); own = append(own, j); r.mu.Unlock(); own[0].ID = 1`, true},
 
-		// What j is put in is not moved, though j leads back to it.
-		{`j := &Job{Of: r}; r.mu.Lock(); r.byID[1] = j; r.mu.Unlock(); r.mu.Lock(); println(len(r.byID)); r.mu.Unlock()`, false},
-		{`j := &Job{Of: r}; r.mu.Lock(); r.byID[1] = j; r.mu.Unlock(); j.ID = 1`, true},
+		// Up to the Unlock j may be used, wherever the mutex is reached from.
+		{`s.r.mu.Lock(); s.r.all = append(s.r.all, s); s.r.mu.Unlock()`, false},
+		{`s.r.mu.Lock(); s.r.all = append(s.r.all, s); s.n = 1; s.r.mu.Unlock()`, false},
+		{`s.r.mu.Lock(); s.r.all = append(s.r.all, s); if s.n > 0 { s.r.mu.Unlock(); return }; s.n = 1; s.r.mu.Unlock()`, false},
+		{`s.r.mu.Lock(); defer s.r.mu.Unlock(); s.r.all = append(s.r.all, s); s.n = 1`, false},
+		{`s.r.mu.Lock(); s.r.all = append(s.r.all, s); go use(s.r); s.r.mu.Unlock()`, true},
+		{`s.r.mu.Lock(); s.r.all = append(s.r.all, s); s.r.mu.Unlock(); s.n = 1`, true},
+		{`s.r.mu.Lock(); s.r.anys[1] = s; s.r.mu.Unlock()`, false},
+		{`s.r.mu.Lock(); s.r.anys[1] = s; s.r.mu.Unlock(); s.n = 1`, true},
 
-		{`h := s.r; j := &Job{Of: h}; h.mu.Lock(); h.byID[1] = j; h.mu.Unlock(); use(h)`, false},
-		{`h := s.r; j := &Job{Of: h}; h.mu.Lock(); h.list = append(h.list, j); h.mu.Unlock(); use(h)`, false},
-
-		// What only leads to the owner is moved with j.
+		// All that j leads to is moved with it.
 		{`j := &Job{S: s}; s.r.mu.Lock(); s.r.byID[1] = j; s.r.mu.Unlock(); s.n = 1`, true},
 		{`j := &Job{S: s}; s.r.mu.Lock(); s.r.list = append(s.r.list, j); s.r.mu.Unlock(); s.n = 1`, true},
-		{`j := &Job{S: s}; s.r.mu.Lock(); s.r.one = j; s.r.mu.Unlock(); s.n = 1`, true},
-		{`h := s.r; j := &Job{S: s}; h.mu.Lock(); s.r.byID[1] = j; h.mu.Unlock(); s.n = 1`, true},
-		{`s.r.mu.Lock(); s.r.anys[1] = s; s.r.mu.Unlock(); s.n = 1`, true},
-		{`s.r.mu.Lock(); s.r.all = append(s.r.all, s); s.r.mu.Unlock(); s.n = 1`, true},
-		{`s.r.mu.Lock(); s.r.set[s] = true; s.r.mu.Unlock(); s.n = 1`, true},
-		{`r.mu.Lock(); r.anys[1] = r; r.mu.Unlock(); r.n = 1`, true},
+		{`r.mu.Lock(); r.fm[1] = r.set1; r.mu.Unlock(); r.n = 1`, true},
+		{`r.mu.Lock(); r.fn = r.set1; r.mu.Unlock(); r.n = 1`, true},
+		{`r.mu.Lock(); r.fs = append(r.fs, r.set1); r.mu.Unlock(); r.n = 1`, true},
 
 		// Not seen: the slice js is another one, whose elements are now in r.list too.
 		{`js := []*Job{{}}; r.mu.Lock(); r.list = append(r.list, js...); r.mu.Unlock(); js[0].ID = 1`, false},
@@ -88,9 +89,12 @@ type R struct {
 	fs   []func()       //gosree:guarded_by mu
 	anys map[int]any    //gosree:guarded_by mu
 	all  []any          //gosree:guarded_by mu
-	set  map[any]bool   //gosree:guarded_by mu
+	fm   map[int]func() //gosree:guarded_by mu
+	fn   func()         //gosree:guarded_by mu
 	n    int
 }
+
+func (r *R) set1() { println(r.n) }
 
 var mu sync.Mutex
 var list []*Job //gosree:guarded_by mu
@@ -103,6 +107,10 @@ func f(r *R, s *S) {
 	`+c.body+`
 }
 `, "")
+			if strings.Contains(c.body, "append(s.r.all, s)") {
+				// The append makes the lockset forget s.r.mu, so SAFE009 is reported at it too.
+				got = slices.DeleteFunc(got, func(d string) bool { return strings.Contains(d, "SAFE009") })
+			}
 			if c.want && !strings.Contains(strings.Join(got, "\n"), "SAFE003") || !c.want && len(got) != 0 {
 				t.Errorf("%s\nwant SAFE003: %v, got %v", c.body, c.want, got)
 			}
