@@ -65,7 +65,7 @@ type Ptr[T any] interface{ *T }
 
 func newOf[T any, P Ptr[T]]() P { return P(new(T)) }
 
-func sendAny[T any](ch chan T, v T) { ch <- v } // HIT(SAFE002)
+func sendAny[T any](ch chan T, v T) { ch <- v }
 
 // sendViaGenericMethod: a generic method sends the pointer the box holds.
 func sendViaGenericMethod(ch chan *Job) {

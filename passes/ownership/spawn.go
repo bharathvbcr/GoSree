@@ -33,13 +33,21 @@ type spawnSite struct {
 	// via names the spawning function, or is "" for a go statement.
 	via string
 	spawners.Spec
+	// syncParam is the argument index of the sync object (e.g. receiver 0 for WaitGroup.Go, or
+	// parameter 0 for SafeGoWG(wg, fn)), or -1 when Wait == "".
+	syncParam int
+	// syncFieldPath is an optional bounded field path on syncParam (e.g. ".routinesGroup" for
+	// (r *Raft).goFunc(fn)), or "" when syncParam itself is the sync object.
+	syncFieldPath string
 }
 
-// spawnOf returns the spawn site ins is, if any.
+// spawnOf returns the spawn site ins is, if any, using standard library entries from internal/spawners.
+// Prefer (st *state).spawnOf when state is available so summary-driven wrappers, interface invokes,
+// and dynamic function variables are resolved.
 func spawnOf(ins ssa.Instruction) (spawnSite, bool) {
 	switch ins := ins.(type) {
 	case *ssa.Go:
-		return spawnSite{ins: ins, fn: ins.Call.Value, rawFn: ins.Call.Value, arg: -1, args: ins.Call.Args}, true
+		return spawnSite{ins: ins, fn: ins.Call.Value, rawFn: ins.Call.Value, arg: -1, args: ins.Call.Args, syncParam: -1}, true
 	case *ssa.Call:
 		m, ok := spawners.MatchCall(ins.Common())
 		if !ok {
@@ -47,6 +55,10 @@ func spawnOf(ins ssa.Instruction) (spawnSite, bool) {
 		}
 		if m.Name == "time.AfterFunc" && timerCanRestart(ins) {
 			m.Spec.Repeated = true
+		}
+		syncParam := -1
+		if m.Spec.Wait != "" {
+			syncParam = 0
 		}
 		return spawnSite{
 			ins:        ins,
@@ -57,6 +69,7 @@ func spawnOf(ins ssa.Instruction) (spawnSite, bool) {
 			argIndices: m.PayloadIndices,
 			via:        m.Name,
 			Spec:       m.Spec,
+			syncParam:  syncParam,
 		}, true
 	}
 	return spawnSite{}, false
@@ -105,6 +118,10 @@ func spawnSiteFromSpec(callIns *ssa.Call, name string, spec spawners.Spec, argOf
 			payloadIndices = append(payloadIndices, pIdx)
 		}
 	}
+	syncParam := -1
+	if spec.Wait != "" && argOffset == 0 {
+		syncParam = 0
+	}
 	return spawnSite{
 		ins:        callIns,
 		fn:         cb,
@@ -114,31 +131,89 @@ func spawnSiteFromSpec(callIns *ssa.Call, name string, spec spawners.Spec, argOf
 		argIndices: payloadIndices,
 		via:        name,
 		Spec:       spec,
+		syncParam:  syncParam,
 	}, true
 }
 
-// spawnOf returns the spawn site ins is in fn, including interface invokes and dynamic function
-// variables whose concrete targets resolve to an entry in spawners.
+// spawnOf returns the spawn site ins is in fn, resolving standard library spawners, summary-driven
+// polymorphic wrapper SpawnEffects, interface invokes, and dynamic function variables.
 func (st *state) spawnOf(fn *ssa.Function, ins ssa.Instruction) (spawnSite, bool) {
 	if sp, ok := spawnOf(ins); ok {
 		return sp, true
 	}
 	callIns, ok := ins.(*ssa.Call)
-	if !ok || st == nil || fn == nil {
+	if !ok || st == nil {
 		return spawnSite{}, false
 	}
 	cc := callIns.Common()
 	if cc.IsInvoke() {
-		_, spHits, _, _ := st.interfaceCallTargets(fn, cc)
-		if len(spHits) > 0 {
-			h := spHits[0]
-			if site, ok := spawnSiteFromSpec(callIns, h.name, h.sp, 1); ok {
-				return site, true
+		if fn != nil {
+			_, spHits, _, _ := st.interfaceCallTargets(fn, cc)
+			if len(spHits) > 0 {
+				h := spHits[0]
+				if site, ok := spawnSiteFromSpec(callIns, h.name, h.sp, 1); ok {
+					return site, true
+				}
 			}
 		}
 		return spawnSite{}, false
 	}
-	if cc.StaticCallee() == nil {
+	if callee := cc.StaticCallee(); callee != nil {
+		if orig := callee.Origin(); orig != nil {
+			callee = orig
+		}
+		var name string
+		if obj, hasObj := callee.Object().(*types.Func); hasObj {
+			name = obj.Origin().FullName()
+		}
+		sum := st.summary(callee)
+		for _, se := range sum.spawnEffects {
+			if se.CallbackParam < 0 || se.CallbackParam >= len(cc.Args) {
+				continue
+			}
+			via := name
+			if via == "" {
+				via = calleeName(callee)
+			}
+			spec := spawners.Spec{
+				CallbackArg: se.CallbackParam,
+				Repeated:    se.Repeated,
+				Wait:        se.WaitMethod,
+			}
+			if se.Handler {
+				spec.HandlerMethod = "ServeHTTP"
+			}
+			syncParam := se.SyncParam
+			syncFieldPath := se.SyncFieldPath
+			if fb, ok := spawners.Lookup(name); ok && fb.CallbackArg == se.CallbackParam {
+				spec.Repeated = spec.Repeated || fb.Repeated
+				if fb.HandlerMethod != "" {
+					spec.HandlerMethod = fb.HandlerMethod
+				}
+				if spec.Wait == "" && !spec.Repeated && fb.Wait != "" {
+					spec.Wait = fb.Wait
+					syncParam = 0
+					syncFieldPath = ""
+				}
+			}
+			if spec.Wait == "" {
+				syncParam = -1
+			}
+			cb := cc.Args[se.CallbackParam]
+			return spawnSite{
+				ins:           callIns,
+				fn:            cb,
+				rawFn:         cb,
+				arg:           se.CallbackParam,
+				via:           via,
+				Spec:          spec,
+				syncParam:     syncParam,
+				syncFieldPath: syncFieldPath,
+			}, true
+		}
+		return spawnSite{}, false
+	}
+	if fn != nil {
 		if targets, all := st.calledFunctions(fn, cc.Value); all {
 			for _, t := range targets {
 				if obj, ok := t.fn.Object().(*types.Func); ok {
@@ -626,10 +701,11 @@ func isOSFilePtr(t types.Type) bool {
 	return kinds.QualifiedName(p.Elem()) == "os.File"
 }
 
-// receiver returns the value a method spawner was called on.
+// receiver returns the sync value a spawner was called on (either the receiver for WaitGroup.Go
+// or the sync parameter for a wrapper such as SafeGoWG(wg, fn)).
 func (sp spawnSite) receiver() ssa.Value {
-	if c, ok := sp.ins.(*ssa.Call); ok && sp.Wait != "" && len(c.Call.Args) > 0 {
-		return c.Call.Args[0]
+	if c, ok := sp.ins.(*ssa.Call); ok && sp.Wait != "" && sp.syncParam >= 0 && sp.syncParam < len(c.Call.Args) {
+		return c.Call.Args[sp.syncParam]
 	}
 	return nil
 }
@@ -659,6 +735,10 @@ func (sp spawnSite) whatArg() string {
 
 // soleSpawn returns the spawn site that starts mc when that is mc's only use. With once set it also
 // requires the site to be outside any loop, so each run of the parent starts exactly one instance.
+func (st *state) soleSpawn(mc *ssa.MakeClosure, once bool) ssa.Instruction {
+	return soleSpawnWithState(st, mc, once)
+}
+
 func soleSpawn(mc *ssa.MakeClosure, once bool) ssa.Instruction {
 	return soleSpawnWithState(nil, mc, once)
 }
@@ -681,10 +761,15 @@ func soleSpawnWithState(st *state, mc *ssa.MakeClosure, once bool) ssa.Instructi
 	return start
 }
 
-// spawnOfWithState extends spawnOf to also recognise static calls to functions whose summary marks
-// the callback parameter as spawned (FuncFact.Spawns), such as (*raftState).goFunc.
+// spawnOfWithState extends spawnOf to also recognise summary-driven SpawnEffects and static calls
+// to functions whose summary marks the callback parameter as spawned (FuncFact.Spawns), such as
+// (*raftState).goFunc.
 func spawnOfWithState(st *state, ins ssa.Instruction, target ssa.Value) (spawnSite, bool) {
-	if sp, ok := spawnOf(ins); ok {
+	if st != nil {
+		if sp, ok := st.spawnOf(ins.Parent(), ins); ok {
+			return sp, true
+		}
+	} else if sp, ok := spawnOf(ins); ok {
 		return sp, true
 	}
 	if st == nil {
@@ -705,7 +790,7 @@ func spawnOfWithState(st *state, ins ssa.Instruction, target ssa.Value) (spawnSi
 	sum := st.summary(callee)
 	for i, a := range cc.Args {
 		if (target == nil || a == target) && sum.spawns(i) {
-			return spawnSite{ins: ins, fn: a, arg: i, via: calleeName(callee)}, true
+			return spawnSite{ins: ins, fn: a, rawFn: a, arg: i, via: calleeName(callee), syncParam: -1}, true
 		}
 	}
 	return spawnSite{}, false

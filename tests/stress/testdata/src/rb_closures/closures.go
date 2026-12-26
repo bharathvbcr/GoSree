@@ -139,17 +139,17 @@ func funcField(ch chan *Job) {
 
 func variadicSend(ch chan *Job, js ...*Job) {
 	for _, j := range js { // FP(SAFE003): ranging a slice of pointers after sending one element is reported as a use of the sent value
-		ch <- j // HIT(SAFE002)
+		ch <- j
 	}
 }
 
 func variadicCaller(ch chan *Job) {
 	a, b := &Job{}, &Job{}
 	variadicSend(ch, a, b)
-	a.ID = 1 // MISS(SAFE003): variadicSend sends elements loaded from js; only a parameter handed over itself counts as moved
+	a.ID = 1 // HIT(SAFE003)
 	s := []*Job{{}, {}}
 	variadicSend(ch, s...)
-	s[0].ID = 1 // MISS(SAFE003): variadicSend sends elements loaded from js; only a parameter handed over itself counts as moved
+	s[0].ID = 1 // HIT(SAFE003)
 }
 
 // returnsClosure returns a closure that sends what it captured.

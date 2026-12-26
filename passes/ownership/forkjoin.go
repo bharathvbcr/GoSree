@@ -96,7 +96,7 @@ func (st *state) joins(g *graph, t transfer) joinSet {
 	}
 	var j joinSet
 	if c, ok := t.instr.(*ssa.Call); ok && isExecCmdStart(c) && len(c.Call.Args) > 0 {
-		for _, w := range waitCalls(g.fn, c.Call.Args[0], "(*os/exec.Cmd).Wait") {
+		for _, w := range waitCalls(g.fn, c.Call.Args[0], "", "(*os/exec.Cmd).Wait", st) {
 			j.addInstr(w)
 		}
 		for _, e := range failedEdges(c) {
@@ -275,7 +275,7 @@ func (st *state) computeJoins(g *graph, sp spawnSite) joinSet {
 			}
 		} else {
 			// Every access of F happens before F returns, so no release check is needed.
-			for _, w := range waitCalls(g.fn, recv, sp.Wait) {
+			for _, w := range waitCalls(g.fn, recv, sp.syncFieldPath, sp.Wait, st) {
 				out.addInstr(w)
 			}
 		}
@@ -359,21 +359,101 @@ func (st *state) computeJoins(g *graph, sp spawnSite) joinSet {
 	return out
 }
 
-// waitCalls returns the non-deferred calls to the wait method on recv in fn. The receiver must be
-// the very value the spawner was called on, so both calls reach the same object.
-func waitCalls(fn *ssa.Function, recv ssa.Value, wait string) []ssa.Instruction {
+// waitCalls returns the non-deferred calls in fn that wait on recv (at syncFieldPath, if non-empty),
+// either directly via the wait method (e.g. wg.Wait() or r.routinesGroup.Wait()) or through a
+// wrapper whose summary exports a matching WaitEffect (e.g. r.waitShutdown()).
+func waitCalls(fn *ssa.Function, recv ssa.Value, syncFieldPath, wait string, st *state) []ssa.Instruction {
+	sameRoot := func(v ssa.Value) bool {
+		if v == recv {
+			return true
+		}
+		if ct, ok := v.(*ssa.ChangeType); ok && ct.X == recv {
+			return true
+		}
+		// Match two loads of the same single-store local cell holding the sync receiver.
+		if u1, ok := v.(*ssa.UnOp); ok && u1.Op == token.MUL {
+			if u2, ok := recv.(*ssa.UnOp); ok && u2.Op == token.MUL && u1.X == u2.X {
+				if sv1 := uncapturedSingleStore(u1); sv1 != nil {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	matchesTarget := func(arg ssa.Value, targetPath string) bool {
+		if targetPath == "" {
+			return sameRoot(arg)
+		}
+		var steps []string
+		cur := arg
+		seen := map[ssa.Value]bool{}
+		for cur != nil && !seen[cur] {
+			seen[cur] = true
+			if sameRoot(cur) {
+				slices.Reverse(steps)
+				got := ""
+				if len(steps) > 0 {
+					got = "." + strings.Join(steps, ".")
+					got, _ = normalizeFieldPath(got)
+				}
+				return got == targetPath
+			}
+			switch x := cur.(type) {
+			case *ssa.FieldAddr:
+				if name := fieldNameOf(x.X.Type(), x.Field); name != "" {
+					steps = append(steps, name)
+				}
+				cur = x.X
+			case *ssa.Field:
+				if name := fieldNameOf(x.X.Type(), x.Field); name != "" {
+					steps = append(steps, name)
+				}
+				cur = x.X
+			case *ssa.ChangeType:
+				cur = x.X
+			default:
+				return false
+			}
+		}
+		return false
+	}
+
 	var out []ssa.Instruction
-	for _, r := range *recv.Referrers() {
-		c, ok := r.(*ssa.Call)
-		if !ok || c.Call.IsInvoke() || len(c.Call.Args) == 0 || c.Call.Args[0] != recv || c.Parent() != fn {
-			continue
-		}
-		callee := c.Call.StaticCallee()
-		if callee == nil {
-			continue
-		}
-		if obj, ok := callee.Object().(*types.Func); ok && obj.FullName() == wait {
-			out = append(out, c)
+	for _, b := range fn.Blocks {
+		for _, ins := range b.Instrs {
+			c, ok := ins.(*ssa.Call)
+			if !ok || c.Call.IsInvoke() || len(c.Call.Args) == 0 {
+				continue
+			}
+			callee := c.Call.StaticCallee()
+			if callee == nil {
+				continue
+			}
+			if obj, ok := callee.Object().(*types.Func); ok && obj.FullName() == wait {
+				if matchesTarget(c.Call.Args[0], syncFieldPath) {
+					out = append(out, c)
+					continue
+				}
+			}
+			if st != nil {
+				cs := st.summary(callee)
+				for _, we := range cs.waitEffects {
+					if we.WaitMethod != wait || we.SyncParam < 0 || we.SyncParam >= len(c.Call.Args) {
+						continue
+					}
+					if we.SyncFieldPath == syncFieldPath && sameRoot(c.Call.Args[we.SyncParam]) {
+						out = append(out, c)
+						break
+					}
+					if syncFieldPath != "" && we.SyncFieldPath != "" && strings.HasSuffix(syncFieldPath, we.SyncFieldPath) {
+						prefix := strings.TrimSuffix(syncFieldPath, we.SyncFieldPath)
+						if matchesTarget(c.Call.Args[we.SyncParam], prefix) {
+							out = append(out, c)
+							break
+						}
+					}
+				}
+			}
 		}
 	}
 	return out
@@ -518,7 +598,7 @@ func syncObject(st *state, parent *ssa.Function, o ssa.Value) *syncObj {
 	if !ok {
 		return nil
 	}
-	if !so.isChan && !so.waitGroupOK() {
+	if !so.isChan && !so.waitGroupOK(st) {
 		return nil
 	}
 	return so
@@ -768,14 +848,14 @@ func (so *syncObj) call(fn *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommo
 // every Done runs in a goroutine started once per run of the parent and at most once per path
 // through it; every Add is in the parent, adds a positive constant, runs at most once and before
 // any of those goroutines starts; and the Adds sum to the number of those goroutines.
-func (so *syncObj) waitGroupOK() bool {
+func (so *syncObj) waitGroupOK(st *state) bool {
 	var starts []ssa.Instruction
 	for cf, rels := range so.releases {
 		mc := so.closures[cf]
 		if mc == nil {
 			return false
 		}
-		start := soleSpawn(mc, true)
+		start := st.soleSpawn(mc, true)
 		if start == nil {
 			return false
 		}

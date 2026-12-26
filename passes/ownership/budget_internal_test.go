@@ -256,7 +256,7 @@ func f2(a, b *box, k int) *box {` + fmt.Sprintf(wantFn, "f2") + `
 	return f1(b, a, k-1)
 }
 
-func caller(ch chan *box) {` + fmt.Sprintf(wantFn, "caller") + `
+func caller(ch chan *box) {
 	x := &box{}
 	y := &box{}
 	_ = f1(x, y, 2)

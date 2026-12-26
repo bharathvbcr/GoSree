@@ -71,7 +71,7 @@ func Deadline(parent context.Context) context.Context {
 // below holds it forever).
 func Poll(f func()) {
 	t := time.NewTicker(time.Second) // MISS(NORULE): never stopped; Rust's Interval stops on drop
-	go func() {                      // HIT(SAFE002)
+	go func() {
 		for range t.C {
 			f()
 		}

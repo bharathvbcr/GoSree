@@ -325,6 +325,10 @@ var walkBounds = map[string]string{
 	"useAfterForGraph: useAfterStepBudget":             "returns cut=true with any use found so far, and checkUseAfter reports SAFE003-incomplete at the transfer",
 	"computeSummaries: summaryIterBudget":              "gives the function the pessimistic summary, re-queues its readers and reports SAFE002-incomplete at the function",
 	"GobDecode: for range 4":                           "not a walk: a function fact holds four lists of bits and each is decoded",
+	"normalizeFieldPath: maxCapFieldDepth":             "truncates deeper field paths to their prefix and marks them widened: loses field-path specificity conservatively without suppressing ownership, escape, or write reports",
+	"mergeCapEdges: maxCapEdgesPerFunc":                "collapses per-field paths to widened empty paths and caps additive CapEdges metadata at 64; base Leaks/Writes/Links bits are never capped or dropped, so findings are never suppressed",
+	"mergeSpawnEffects: maxEffectsPerFunc":             "caps exported SpawnEffects at 16 per function; any dropped effect falls back to ordinary call handling where the callback still leaks and no fork-join is credited (errs toward reporting)",
+	"sortWaitEffects: maxEffectsPerFunc":               "caps exported WaitEffects at 16 per function; dropping a wait effect never credits an unproven fork-join (errs toward reporting)",
 }
 
 var boundName = regexp.MustCompile(`(Budget|Depth|Limit|Rounds)$|^max[A-Z]`)

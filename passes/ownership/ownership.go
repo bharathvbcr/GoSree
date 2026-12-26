@@ -168,11 +168,13 @@ type state struct {
 	// function to its deterministic index in fns, and sumReaders records the indexed reverse
 	// dependencies that read each summary (summaryRead). A summary that changes sends its readers
 	// round again in fns index order (computeSummaries).
-	sumFor     *ssa.Function
-	sumFnIdx   map[*ssa.Function]int
-	sumReaders map[*ssa.Function]*readerList
-	stats      *Stats
-	reports    map[reportKey]bool
+	sumFor              *ssa.Function
+	sumFnIdx            map[*ssa.Function]int
+	sumReaders          map[*ssa.Function]*readerList
+	inferredIsoEligible map[*ssa.Function]bool
+	computingSummaries  bool
+	stats               *Stats
+	reports             map[reportKey]bool
 	// suppressed holds the findings muted by //gosree:unsafe, so each counts once in Stats.
 	suppressed map[reportKey]bool
 	// transferMuted is set while checking a transfer when any finding that transfer caused was muted,
@@ -462,6 +464,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			}
 		} else {
 			f.Leaks = append([]bool(nil), s.leakParam...)
+			f.InferredIso = append([]bool(nil), s.inferredIso...)
 			f.Spawns = append([]bool(nil), s.spawnParam...)
 			f.SyncCall = append([]bool(nil), s.syncCallParam...)
 			f.Crosses = append([]bool(nil), s.crossesParam...)
@@ -474,6 +477,10 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.Links = append([]Link(nil), s.links...)
 			f.Fresh = s.fresh
 			f.FreshResult = append([]bool(nil), s.freshResult...)
+			f.FreshProv = append([]FreshProvenance(nil), s.freshProv...)
+			f.CapEdges = append([]CapEdge(nil), s.capEdges...)
+			f.SpawnEffects = append([]SpawnEffect(nil), s.spawnEffects...)
+			f.WaitEffects = append([]WaitEffect(nil), s.waitEffects...)
 			f.ChanReleases = append([]bool(nil), s.chanReleaseParam...)
 			f.FutureInit = s.futureInit
 			f.FutureWait = s.futureWait

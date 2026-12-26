@@ -107,6 +107,12 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 				if e.instr != nil && e.instr == t.instr && !reach.after(e.instr) {
 					continue
 				}
+				// A callback parameter that this function spawns on another goroutine is checked
+				// at every caller (via FuncFact.Spawns / SpawnEffects), not reported as unowned
+				// inside the wrapper itself.
+				if e.param >= 0 && g.fn != nil && st.summary(g.fn).spawns(e.param) {
+					continue
+				}
 				foreign = append(foreign, e)
 			case evEscape:
 				// An escape after the move is itself a use after the move; SAFE003 reports it.
@@ -1346,7 +1352,7 @@ func (st *state) checkBorrowCalls(g *graph, alreadyReported map[borrowCallKey]bo
 		if alreadyReported[borrowCallKey{ins: callIns, argIdx: argIdx}] {
 			return
 		}
-		if sum == nil || sum.pessimistic || !sum.crosses(paramIdx) || sum.isIso(paramIdx) || sum.spawns(paramIdx) {
+		if sum == nil || sum.pessimistic || !sum.crosses(paramIdx) || sum.isOwnedParam(paramIdx) || sum.spawns(paramIdx) {
 			return
 		}
 		if vr, name, kindStr := st.borrowFromVal(arg); vr != nil {

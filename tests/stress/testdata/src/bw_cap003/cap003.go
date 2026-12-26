@@ -56,13 +56,14 @@ func closureOfClosure(b *int) {
 }
 
 // 6. a helper that spawns: the borrow is passed into an ordinary call, and the callee starts the
-// goroutine with its own (unannotated) parameter. The callee is rejected (SAFE002, it does not own
-// p); the call site that hands it a \mub borrow is not.
-func spawn(p *int) { go func() { *p = 1 }() } // HIT(SAFE002)
+// goroutine with its own (unannotated) parameter. Implicit ownership transfer inference
+// (InferredIso) infers that spawn takes ownership of p, so passing a \mub borrow is caught at the
+// call site as SAFE002.
+func spawn(p *int) { go func() { *p = 1 }() }
 
 //gosree:mub b
 func viaSpawningHelper(b *int) {
-	spawn(b) // HIT(CAP003) HIT(BORROW001): spawn starts a goroutine that writes through b while this frame may still use it
+	spawn(b) // HIT(SAFE002) HIT(BORROW001): spawn starts a goroutine that writes through b while this frame may still use it
 }
 
 // 6b. control: the same spawner with its parameter marked iso, which makes the callee clean. The
@@ -93,12 +94,12 @@ func viaAfterFunc(b *int) {
 	time.AfterFunc(time.Millisecond, func() { *b = 1 }) // HIT(CAP003) HIT(BORROW001)
 }
 
-// 9. a generic helper that starts the goroutine.
-func goWith[T any](v T, f func(T)) { go f(v) } // HIT(SAFE002)
+// 9. a generic helper that starts the goroutine (InferredIso catches the unowned borrow at the call site).
+func goWith[T any](v T, f func(T)) { go f(v) }
 
 //gosree:mub b
 func viaGeneric(b *int) {
-	goWith(b, func(p *int) { *p = 1 }) // HIT(CAP003) HIT(BORROW001): goWith starts f(b) on a new goroutine
+	goWith(b, func(p *int) { *p = 1 }) // HIT(SAFE002) HIT(BORROW001): goWith starts f(b) on a new goroutine
 }
 
 // 10. a local borrow (not a parameter) inside a struct sent on a channel.
