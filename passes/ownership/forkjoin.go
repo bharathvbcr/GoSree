@@ -189,6 +189,18 @@ func readBack(v *ssa.Call) []ssa.Value {
 }
 
 func (st *state) computeJoins(g *graph, sp spawnSite) joinSet {
+	out := st.computeAllJoins(g, sp)
+	// A function that waits may use what it is given before that. Not where it is given nothing that leads
+	// to the memory moved.
+	for ins := range out.instrs {
+		if c, ok := ins.(*ssa.Call); ok && !isGroupMethod(c.Call.StaticCallee()) && leadsTo(g, c.Call.Args, sp) {
+			delete(out.instrs, ins)
+		}
+	}
+	return out
+}
+
+func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 	if sp.Repeated {
 		// A handler runs again on the next request: it never hands anything back.
 		return joinSet{}
@@ -280,16 +292,11 @@ func (st *state) computeJoins(g *graph, sp spawnSite) joinSet {
 			}
 		}
 	}
-	if _, e, ok := st.wrapperSite(sp.ins, mc); ok && sp.via != "" {
+	// Not where the function that starts mc is given the same memory another way, as by a second callback: what it
+	// does with that may run at the same time as mc.
+	if _, e, ok := st.wrapperSite(sp.ins, mc); ok && sp.via != "" && !leadsTo(g, slices.DeleteFunc(slices.Clone(sp.ins.(*ssa.Call).Call.Args), func(a ssa.Value) bool { return a == mc }), sp) {
 		for _, w := range st.wrapperJoins(g.fn, sp, e) {
 			out.addInstr(w)
-		}
-	}
-	// A function that waits may use what it is given before that. Not where it is given nothing that leads
-	// to the memory moved.
-	for ins := range out.instrs {
-		if c, ok := ins.(*ssa.Call); ok && !isGroupMethod(c.Call.StaticCallee()) && st.leadsTo(g, c, mc) {
-			delete(out.instrs, ins)
 		}
 	}
 	start := soleSpawnWithState(st, mc, false)
@@ -792,26 +799,39 @@ func (so *syncObj) wrapperCall(ins ssa.Instruction, cc *ssa.CallCommon, v ssa.Va
 	return true
 }
 
-// leadsTo reports whether an argument of c leads to memory that what mc captured leads to.
-func (st *state) leadsTo(g *graph, c *ssa.Call, mc *ssa.MakeClosure) bool {
+// leadsTo reports whether one of args leads to memory that the start at sp moves: what the function literal started
+// captured, and what is passed to it.
+func leadsTo(g *graph, args []ssa.Value, sp spawnSite) bool {
 	moved := map[*node]bool{}
-	for j, b := range mc.Bindings {
-		if n := g.val(b); n != nil && !g.closureBindingSkipped(mc, j) && !isWaitGroupPtr(b.Type()) {
+	move := func(v ssa.Value) {
+		if n := g.val(v); n != nil && !isWaitGroupPtr(v.Type()) {
 			for r := range g.region(n) {
 				moved[r.Find()] = true
 			}
 		}
 	}
-	for _, a := range c.Call.Args {
-		if n := g.val(a); n != nil {
-			for r := range g.region(n) {
-				if moved[r.Find()] {
-					return true
-				}
+	if mc, ok := sp.fn.(*ssa.MakeClosure); ok {
+		for j, b := range mc.Bindings {
+			if !g.closureBindingSkipped(mc, j) {
+				move(b)
 			}
 		}
 	}
-	return false
+	for _, a := range sp.args {
+		move(a)
+	}
+	return slices.ContainsFunc(args, func(a ssa.Value) bool {
+		n := g.val(a)
+		if n == nil || isWaitGroupPtr(a.Type()) {
+			return false
+		}
+		for r := range g.region(n) {
+			if moved[r.Find()] {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 // waitGroupOK checks that Wait returning implies every Done-calling goroutine has called Done:

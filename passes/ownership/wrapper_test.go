@@ -68,6 +68,20 @@ func Locked(n int, f func()) { // want Locked:"ownership summary"
 	}
 }
 
+func Two(wg *sync.WaitGroup, f, g func()) { // want Two:"ownership summary"
+	wg.Add(2)
+	go func() { defer wg.Done(); f() }() // want ` + "`SAFE002: `" + `
+	go func() { defer wg.Done(); g() }() // want ` + "`SAFE002: `" + `
+}
+
+func StartThen(wg *sync.WaitGroup, f, then func()) { // want StartThen:"ownership summary"
+	wg.Add(1)
+	go func() { defer wg.Done(); f() }() // want ` + "`SAFE002: `" + `
+	then()
+}
+
+func ReadAndWait(wg *sync.WaitGroup, n *int) { println(*n); wg.Wait() } // want ReadAndWait:"ownership summary"
+
 type Server struct {
 	mu   sync.Mutex
 	wg   sync.WaitGroup
@@ -369,6 +383,48 @@ func openFinished(p *pool) {
 	p.Finish()
 	h.WaitFor(&p.WG)
 	n++ // want ` + "`SAFE003: `" + `
+}
+
+// What the call waits for may still run when the function called reads n.
+func readBeforeWait() {
+	var wg sync.WaitGroup
+	n := new(int)
+	wg.Add(1)
+	go func(n *int) { defer wg.Done(); *n++ }(n)
+	h.ReadAndWait(&wg, n) // want ` + "`SAFE003: `" + `
+}
+
+// Two callbacks of one call run at the same time.
+func twoShare() {
+	var wg sync.WaitGroup
+	n := 0
+	h.Two(&wg, func() { n++ }, func() { n++ })
+	wg.Wait()
+	n++ // want ` + "`SAFE003: `" + `
+}
+
+func twoApart() {
+	var wg sync.WaitGroup
+	n, m := 0, 0
+	h.Two(&wg, func() { n++ }, func() { m++ })
+	wg.Wait()
+	n += m
+}
+
+func thenShares() {
+	var wg sync.WaitGroup
+	n := 0
+	h.StartThen(&wg, func() { n++ }, func() { n++ })
+	wg.Wait()
+	n++ // want ` + "`SAFE003: `" + `
+}
+
+func thenApart() {
+	var wg sync.WaitGroup
+	n, m := 0, 0
+	h.StartThen(&wg, func() { n++ }, func() { m++ })
+	wg.Wait()
+	n += m
 }
 
 func ownGroup() {
