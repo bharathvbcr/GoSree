@@ -2342,6 +2342,31 @@ func (g *graph) pointsTo(n *node) []*node {
 	return g.appendPointsTo(nil, n)
 }
 
+// nodeAtDepth walks depth pointee edges from n without mutating the graph, returning nil if n is
+// nil or the pointee chain ends before depth.
+func nodeAtDepth(n *node, depth int) *node {
+	if n == nil {
+		return nil
+	}
+	c := n.Find()
+	for range depth {
+		c = c.PointeeRoot()
+		if c == nil {
+			return nil
+		}
+	}
+	return c
+}
+
+// inPointsTo reports whether target is reachable from root along forward pointee edges.
+func (g *graph) inPointsTo(root, target *node) bool {
+	if root == nil || target == nil {
+		return false
+	}
+	target = target.Find()
+	return slices.Contains(g.pointsTo(root), target)
+}
+
 func (g *graph) appendPointsTo(dst []*node, n *node) []*node {
 	start := len(dst)
 	var seen map[*node]bool

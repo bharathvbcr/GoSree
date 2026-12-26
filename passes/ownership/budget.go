@@ -18,7 +18,7 @@ var (
 
 	// summaryIterBudget caps how often one function is summarised in computeSummaries' fixpoint.
 	// A function that needs more gets the pessimistic summary and is reported (TransferCut).
-	summaryIterBudget = 64
+	summaryIterBudget = 128
 )
 
 // BudgetMetrics records per-package walk-budget exhaustion counts and high-water marks.

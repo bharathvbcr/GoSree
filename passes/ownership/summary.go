@@ -1014,7 +1014,7 @@ func (st *state) summaryRead(fn *ssa.Function) *summary {
 	if !ok {
 		return nil
 	}
-	if st.sumFor != nil && st.sumFor != fn {
+	if st.sumFor != nil {
 		if idx, hasIdx := st.sumFnIdx[st.sumFor]; hasIdx {
 			if st.sumReaders == nil {
 				st.sumReaders = map[*ssa.Function]*readerList{}
@@ -1535,7 +1535,11 @@ func (st *state) computeSummaries(fns []*ssa.Function) {
 				again := func(reader *ssa.Function) {
 					if !inQueue[reader] && len(reader.Blocks) > 0 {
 						inQueue[reader] = true
-						queue = append(queue, reader)
+						if reader == fn {
+							queue = slices.Insert(queue, 0, reader)
+						} else {
+							queue = append(queue, reader)
+						}
 					}
 				}
 				for _, caller := range callers[fn] {

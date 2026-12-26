@@ -35,9 +35,10 @@ func run(f func()) { f() }
 	}
 }
 
-// The same gap in the handler write check: a handler's closure that captures the value the
-// handler shares with every request, and writes it, is not followed. Pinned with the one above.
-func TestHandlerWriteThroughACaptureIsAKnownMiss(t *testing.T) {
+// Previously a known miss: a handler's closure that captures the value the handler shares with
+// every request, and writes it, is now followed via alias-graph reachability in
+// checkHandlerWrites.
+func TestHandlerWriteThroughACaptureIsReported(t *testing.T) {
 	const head = `package p
 
 import "net/http"
@@ -52,7 +53,7 @@ func reg(mux *http.ServeMux, h *H) { mux.HandleFunc("/", h.serve) }
 	if got := serve("h.n++"); len(got) == 0 {
 		t.Fatal("a write of h in the handler itself is no longer reported: that one was a hit")
 	}
-	if got := serve("f := func() { h.n++ }\n\tf()"); len(got) != 0 {
-		t.Fatalf("the miss is closed (good): update this test and tests/stress/FINDINGS.md. Got %v", got)
+	if got := serve("f := func() { h.n++ }\n\tf()"); len(got) == 0 {
+		t.Fatal("a write of h inside a closure capturing h is no longer reported as SAFE008")
 	}
 }
