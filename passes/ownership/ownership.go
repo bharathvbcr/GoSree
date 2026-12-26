@@ -263,6 +263,8 @@ type state struct {
 	globalFacts map[*types.Var]*GlobalFact
 	// ifaceCallCache memoizes interfaceCallTargets per CallCommon.
 	ifaceCallCache map[*ssa.CallCommon]ifaceCallRes
+	// forwardsSeen memoizes importedCallForwards.
+	forwardsSeen map[*ssa.Function][]CallForwardRule
 }
 
 func (st *state) usesOfAddress(addr ssa.Value) cellUses {
@@ -487,10 +489,15 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			}
 		} else {
 			f.Leaks = append([]bool(nil), s.leakParam...)
-			f.Spawns = append([]bool(nil), s.spawnParam...)
+			f.Spawns = make([]bool, len(fn.Params))
 			f.SyncCall = append([]bool(nil), s.syncCallParam...)
-			f.Crosses = append([]bool(nil), s.crossesParam...)
-			f.Moves = append([]bool(nil), s.movesParam...)
+			f.Crosses = make([]bool, len(fn.Params))
+			f.Moves = make([]bool, len(fn.Params))
+			for i := range fn.Params {
+				f.Spawns[i] = s.spawns(i)
+				f.Moves[i] = s.moves(i)
+				f.Crosses[i] = s.crosses(i)
+			}
 			f.Writes = append([]bool(nil), s.writeParam...)
 			f.Reads = append([]bool(nil), s.readParam...)
 			f.ReflectsStruct = append([]bool(nil), s.reflectParam...)
@@ -508,6 +515,12 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			}
 			if acq != nil {
 				f.Acquires = append([]acquire(nil), acq[fn]...)
+			}
+			for _, r := range st.callForwardsOf(fn) {
+				// Nothing is moved with a value that is safe to share, such as the string of io.WriteString.
+				if r.ArgParam < len(fn.Params) && !st.cls.Shareable(fn.Params[r.ArgParam].Type()) {
+					f.CallForwards = append(f.CallForwards, r)
+				}
 			}
 		}
 		st.pass.ExportObjectFact(obj, f)

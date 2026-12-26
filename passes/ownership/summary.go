@@ -16,6 +16,75 @@ import (
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
+// CallForwardRule says a function forwards argument ArgParam to slot Slot of the callable
+// (or method MethodName on the receiver) passed in TargetParam.
+type CallForwardRule struct {
+	TargetParam int
+	MethodName  string
+	Slot        int
+	ArgParam    int
+}
+
+// transferKind classifies how a callee parameter transfers ownership across a boundary.
+type transferKind uint8
+
+const (
+	transferNone transferKind = iota
+	transferIso
+	transferSpawn
+	transferMove
+	transferCrosses
+)
+
+// transferRank orders transfer kinds from weakest (0) to strongest (4) for monotone merging:
+// transferNone < transferCrosses < transferMove < transferSpawn < transferIso.
+func transferRank(k transferKind) int {
+	switch k {
+	case transferIso:
+		return 4
+	case transferSpawn:
+		return 3
+	case transferMove:
+		return 2
+	case transferCrosses:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (k transferKind) emitsTransfer() bool {
+	return k == transferIso || k == transferSpawn || k == transferMove
+}
+
+func mergeTransferKind(a, b transferKind) transferKind {
+	if transferRank(b) > transferRank(a) {
+		return b
+	}
+	return a
+}
+
+func transferKindsFromFact(f FuncFact) []transferKind {
+	n := max(len(f.Iso), len(f.Spawns), len(f.Moves), len(f.Crosses))
+	if n == 0 {
+		return nil
+	}
+	out := make([]transferKind, n)
+	for i := range out {
+		switch {
+		case i < len(f.Iso) && f.Iso[i]:
+			out[i] = transferIso
+		case i < len(f.Spawns) && f.Spawns[i]:
+			out[i] = transferSpawn
+		case i < len(f.Moves) && f.Moves[i]:
+			out[i] = transferMove
+		case i < len(f.Crosses) && f.Crosses[i]:
+			out[i] = transferCrosses
+		}
+	}
+	return out
+}
+
 // FuncFact summarises how a function treats its arguments, so callers in other packages can check
 // moves across the call. Index i follows SSA parameter order: the receiver, when there is one, is 0.
 type FuncFact struct {
@@ -63,6 +132,9 @@ type FuncFact struct {
 	Links []Link
 	// Acquires are the parameter mutexes the function returns holding (lockset.go).
 	Acquires []acquire
+	// CallForwards are higher-order forwarding rules so callers in other packages can specialize
+	// calls to helpers without inspecting their bodies.
+	CallForwards []CallForwardRule
 	// ChanReleases[i]: parameter i is a channel that this function cleanly releases (sends or
 	// closes after all accesses to other parameters, without receiving from or leaking it).
 	ChanReleases []bool
@@ -84,11 +156,12 @@ type FuncFact struct {
 }
 
 // The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
-// follows in this order. 1 << 0 and 1 << 3 are taken by work that is not merged yet.
+// follows in this order. 1 << 3 is kept for GlobalResult, which is not merged yet.
 const (
-	factStarts = 1 << 1
-	factWaits  = 1 << 2
-	factStrict = 1 << 4
+	factForwards = 1 << 0
+	factStarts   = 1 << 1
+	factWaits    = 1 << 2
+	factStrict   = 1 << 4
 )
 
 // AFact marks FuncFact as an analysis fact.
@@ -204,6 +277,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = appendBoolBits(buf, f.Moves)
 	}
 	more := byte(0)
+	if len(f.CallForwards) > 0 {
+		more |= factForwards
+	}
 	if len(f.Starts) > 0 {
 		more |= factStarts
 	}
@@ -215,6 +291,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	}
 	if more != 0 {
 		buf = append(buf, more)
+	}
+	if len(f.CallForwards) > 0 {
+		buf = appendForwards(buf, f.CallForwards)
 	}
 	if len(f.Starts) > 0 {
 		buf = appendStarts(buf, f.Starts)
@@ -371,14 +450,19 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.Moves = nil
 	}
-	f.Starts, f.Waits, f.Strict = nil, nil, nil
+	f.CallForwards, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil
 	if len(rest) == 0 {
 		return nil
 	}
 	more := rest[0]
 	rest = rest[1:]
-	if more == 0 || more&^(factStarts|factWaits|factStrict) != 0 {
+	if more == 0 || more&^(factForwards|factStarts|factWaits|factStrict) != 0 {
 		return errors.New("unknown FuncFact fields")
+	}
+	if more&factForwards != 0 {
+		if f.CallForwards, rest, err = readForwards(rest); err != nil {
+			return err
+		}
 	}
 	if more&factStarts != 0 {
 		if f.Starts, rest, err = readStarts(rest); err != nil {
@@ -454,6 +538,29 @@ func (f *InterfaceFact) String() string { return "interface contract" }
 func appendStringBytes(buf []byte, s string) []byte {
 	buf = binary.AppendUvarint(buf, uint64(len(s)))
 	return append(buf, s...)
+}
+
+func appendForwards(buf []byte, rules []CallForwardRule) []byte {
+	buf = binary.AppendUvarint(buf, uint64(len(rules)))
+	for _, r := range rules {
+		buf = binary.AppendUvarint(buf, uint64(r.TargetParam))
+		buf = appendStringBytes(buf, r.MethodName)
+		buf = binary.AppendUvarint(buf, uint64(r.Slot))
+		buf = binary.AppendUvarint(buf, uint64(r.ArgParam))
+	}
+	return buf
+}
+
+func readForwards(data []byte) ([]CallForwardRule, []byte, error) {
+	r := &effectReader{data: data}
+	out := make([]CallForwardRule, r.number(uint64(len(data)/4)))
+	for i := range out {
+		out[i] = CallForwardRule{TargetParam: r.number(1 << 20), MethodName: r.text(), Slot: r.number(1 << 20), ArgParam: r.number(1 << 20)}
+	}
+	if r.bad || len(out) == 0 {
+		return nil, nil, errors.New("corrupt FuncFact call forwards")
+	}
+	return out, r.data, nil
 }
 
 func readStringBytes(data []byte) (string, []byte, error) {
@@ -594,11 +701,8 @@ type summary struct {
 	// contract at a call does not account for (event.byContract). Only a function of this package
 	// has it: no other function has a contract worked out from its body.
 	leakBesides   []bool
-	isoParam      []bool
-	spawnParam    []bool
+	transferParam []transferKind
 	syncCallParam []bool
-	crossesParam  []bool
-	movesParam    []bool
 	leakFree      []bool
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
@@ -616,8 +720,9 @@ type summary struct {
 	fresh          bool
 	freshResult    []bool
 	// links are the parameters and results the function joins (FuncFact.Links).
-	links    []Link
-	acquires []acquire
+	links        []Link
+	acquires     []acquire
+	callForwards []CallForwardRule
 	// chanReleaseParam[i]: parameter i is cleanly released by this function (FuncFact.ChanReleases).
 	chanReleaseParam  []bool
 	chanMayCloseParam []bool
@@ -642,9 +747,33 @@ func (s *summary) leaksBesidesContract(i int) bool {
 	return i < len(s.leakBesides) && s.leakBesides[i]
 }
 
-func (s *summary) isIso(i int) bool { return i < len(s.isoParam) && s.isoParam[i] }
+// transferKind is what the function does with parameter i. It holds for a function that could not be
+// analysed too: //gosree:iso on a function with no body is still a promise its callers rely on.
+func (s *summary) transferKind(i int) transferKind {
+	if i < 0 || i >= len(s.transferParam) {
+		return transferNone
+	}
+	return s.transferParam[i]
+}
 
-func (s *summary) spawns(i int) bool { return i < len(s.spawnParam) && s.spawnParam[i] }
+func (s *summary) hasAnyTransfer() bool {
+	for _, tk := range s.transferParam {
+		if tk.emitsTransfer() {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *summary) hasAnySpawn() bool {
+	return slices.Contains(s.transferParam, transferSpawn)
+}
+
+func (s *summary) isIso(i int) bool { return s.transferKind(i) == transferIso }
+
+func (s *summary) spawns(i int) bool { return s.transferKind(i) == transferSpawn }
+
+func (s *summary) moves(i int) bool { return s.transferKind(i) == transferMove }
 
 func (s *summary) syncCalls(i int) bool {
 	if s.pessimistic || i >= len(s.syncCallParam) {
@@ -661,8 +790,7 @@ func (s *summary) chanMayClose(i int) bool {
 	return i >= 0 && i < len(s.chanMayCloseParam) && s.chanMayCloseParam[i]
 }
 
-func (s *summary) crosses(i int) bool { return i < len(s.crossesParam) && s.crossesParam[i] }
-func (s *summary) moves(i int) bool   { return i < len(s.movesParam) && s.movesParam[i] }
+func (s *summary) crosses(i int) bool { return s.transferKind(i) != transferNone }
 
 func (s *summary) freeLeaks(j int) bool {
 	if s.pessimistic || j >= len(s.leakFree) {
@@ -756,14 +884,10 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		fr[k] = true
 	}
 	s := &summary{
-		leakParam: make([]bool, len(fn.Params)),
-		isoParam:  make([]bool, len(fn.Params)),
-
+		leakParam:     make([]bool, len(fn.Params)),
 		leakBesides:   make([]bool, len(fn.Params)),
-		spawnParam:    make([]bool, len(fn.Params)),
+		transferParam: make([]transferKind, len(fn.Params)),
 		syncCallParam: make([]bool, len(fn.Params)),
-		crossesParam:  make([]bool, len(fn.Params)),
-		movesParam:    make([]bool, len(fn.Params)),
 		leakFree:      make([]bool, len(fn.FreeVars)),
 
 		writeParam:   make([]bool, len(fn.Params)),
@@ -778,8 +902,9 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		freshResult:  fr,
 	}
 	for i, p := range fn.Params {
-		s.isoParam[i] = st.isIsoParam(p)
-		if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
+		if st.isIsoParam(p) {
+			s.transferParam[i] = transferIso
+		} else if _, isSig := p.Type().Underlying().(*types.Signature); isSig {
 			s.syncCallParam[i] = true
 		}
 	}
@@ -878,11 +1003,8 @@ func (st *state) summary(fn *ssa.Function) *summary {
 	}
 	s := &summary{
 		leakParam:        f.Leaks,
-		isoParam:         f.Iso,
-		spawnParam:       f.Spawns,
+		transferParam:    transferKindsFromFact(f),
 		syncCallParam:    f.SyncCall,
-		crossesParam:     f.Crosses,
-		movesParam:       f.Moves,
 		writeParam:       f.Writes,
 		strict:           f.Strict,
 		readParam:        f.Reads,
@@ -893,6 +1015,7 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		freshResult:      f.FreshResult,
 		links:            f.Links,
 		acquires:         f.Acquires,
+		callForwards:     f.CallForwards,
 		chanReleaseParam: f.ChanReleases,
 		futureInit:       f.FutureInit,
 		futureWait:       f.FutureWait,
@@ -955,11 +1078,8 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 	s := &summary{
 		leakParam:      make([]bool, n),
 		leakBesides:    make([]bool, n),
-		isoParam:       make([]bool, n),
-		spawnParam:     make([]bool, n),
+		transferParam:  make([]transferKind, n),
 		syncCallParam:  make([]bool, n),
-		crossesParam:   make([]bool, n),
-		movesParam:     make([]bool, n),
 		writeParam:     make([]bool, n),
 		readParam:      make([]bool, n),
 		reflectParam:   make([]bool, n),
@@ -976,11 +1096,8 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 	for i := range n {
 		s.leakParam[i] = ms.leaks(i + shift)
 		s.leakBesides[i] = ms.leaksBesidesContract(i + shift)
-		s.isoParam[i] = ms.isIso(i + shift)
-		s.spawnParam[i] = ms.spawns(i + shift)
+		s.transferParam[i] = ms.transferKind(i + shift)
 		s.syncCallParam[i] = ms.syncCalls(i + shift)
-		s.crossesParam[i] = ms.crosses(i + shift)
-		s.movesParam[i] = ms.moves(i + shift)
 		s.writeParam[i] = ms.writes(i + shift)
 		s.readParam[i] = ms.reads(i + shift)
 		s.reflectParam[i] = ms.reflectsStruct(i + shift)
@@ -994,6 +1111,18 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 			s.chanMayCloseParam[i] = ms.chanMayClose(i + shift)
 		}
 	}
+	for _, cf := range ms.callForwards {
+		tp := cf.TargetParam - shift
+		ap := cf.ArgParam - shift
+		if tp >= 0 && tp < n && ap >= 0 && ap < n {
+			s.callForwards = append(s.callForwards, CallForwardRule{
+				TargetParam: tp,
+				MethodName:  cf.MethodName,
+				Slot:        cf.Slot,
+				ArgParam:    ap,
+			})
+		}
+	}
 	keepReceiver := func() {
 		switch {
 		case shift == 1 && len(s.leakFree) > 0:
@@ -1005,7 +1134,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 	if shift == 1 && len(s.leakFree) > 0 {
 		// A receiver the method owns or starts a goroutine with is handed over when the value is
 		// called; a captured variable has no such fact, so it is retained.
-		s.leakFree[0] = ms.leaks(0) || ms.isIso(0) || ms.spawns(0)
+		s.leakFree[0] = ms.leaks(0) || ms.transferKind(0) != transferNone
 		s.writeFree[0] = ms.writes(0)
 		s.readFree[0] = ms.reads(0)
 		s.reflectFree[0] = ms.reflectsStruct(0)
@@ -1173,7 +1302,8 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 		return k == evWrite || k == evRead || k == evReflectStruct || k == evRelease
 	}
 	s.releasesGlobal = g.releasesGlobal
-	st.movesParams(fn, g, s.movesParam)
+	moves := make([]bool, len(fn.Params))
+	st.movesParams(fn, g, moves)
 	for i, p := range fn.Params {
 		s.releaseParam[i] = i < len(g.releaseParams) && g.releaseParams[i]
 		if n := g.val(p); n != nil {
@@ -1187,7 +1317,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 					// Returned memory of the parameter links it to the result (the result's region
 					// holds the parameter's foreign event). An owned parameter has no foreign event to
 					// link by, so returning it stays a leak.
-					return s.isoParam[i]
+					return s.isIso(i)
 				}
 				return true
 			}
@@ -1202,8 +1332,16 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			// argument's event is in this parameter's region.
 			publishedAt := map[ssa.Instruction]bool{}
 			forwardedAt := map[ssa.Instruction]bool{}
+			hasCrosses := false
+			hasTransfer := false
 			for c := range g.region(n) {
 				for _, e := range c.Data {
+					if e.kind == evTransfer {
+						if !e.accountedTo(i) && !isCapContractTransferWhat(e.desc) {
+							hasCrosses = true
+						}
+						hasTransfer = true
+					}
 					if e.accountedTo(i) && e.instr != nil {
 						switch e.kind {
 						case evTransfer:
@@ -1228,13 +1366,19 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			s.readParam[i] = fwdHas(g, n, isRead)
 			s.reflectParam[i] = fwdHas(g, n, isReflect)
 			s.releaseParam[i] = s.releaseParam[i] || fwdHas(g, n, isRelease)
-			hasTransfer := regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
-			s.crossesParam[i] = regionHas(g, n, func(e event) bool {
-				return e.kind == evTransfer && !e.accountedTo(i) && !isCapContractTransferWhat(e.desc)
-			})
-			if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
-				s.spawnParam[i] = hasTransfer
-				s.syncCallParam[i] = !s.spawnParam[i] && !s.leakParam[i] && isSyncCallParam(fn, p, st)
+			_, isSig := p.Type().Underlying().(*types.Signature)
+			if s.transferParam[i] == transferNone {
+				switch {
+				case isSig && hasTransfer:
+					s.transferParam[i] = transferSpawn
+				case moves[i]:
+					s.transferParam[i] = transferMove
+				case hasCrosses:
+					s.transferParam[i] = transferCrosses
+				}
+			}
+			if isSig && !s.isIso(i) {
+				s.syncCallParam[i] = !s.spawns(i) && !s.leakParam[i] && isSyncCallParam(fn, p, st)
 			}
 		} else {
 			s.syncCallParam[i] = false
@@ -1469,9 +1613,8 @@ func fwdHas(g *graph, n *node, bad func(event) bool) bool {
 func sameSummary(a, b *summary) bool {
 	return a.fresh == b.fresh && a.releasesGlobal == b.releasesGlobal &&
 		slices.Equal(a.freshResult, b.freshResult) &&
-		slices.Equal(a.leakParam, b.leakParam) && slices.Equal(a.spawnParam, b.spawnParam) &&
+		slices.Equal(a.leakParam, b.leakParam) && slices.Equal(a.transferParam, b.transferParam) &&
 		slices.Equal(a.syncCallParam, b.syncCallParam) &&
-		slices.Equal(a.crossesParam, b.crossesParam) && slices.Equal(a.movesParam, b.movesParam) &&
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
 		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) &&
@@ -1479,8 +1622,19 @@ func sameSummary(a, b *summary) bool {
 		slices.Equal(a.reflectParam, b.reflectParam) && slices.Equal(a.reflectFree, b.reflectFree) &&
 		slices.Equal(a.releaseParam, b.releaseParam) && slices.Equal(a.releaseFree, b.releaseFree) &&
 		slices.Equal(a.links, b.links) &&
+		slices.Equal(a.callForwards, b.callForwards) &&
 		slices.Equal(a.chanReleaseParam, b.chanReleaseParam) && slices.Equal(a.chanMayCloseParam, b.chanMayCloseParam) &&
 		a.futureInit == b.futureInit && a.futureWait == b.futureWait
+}
+
+func mergeTransferKinds(prev, next []transferKind) []transferKind {
+	out := append([]transferKind(nil), next...)
+	for i := range out {
+		if i < len(prev) {
+			out[i] = mergeTransferKind(prev[i], out[i])
+		}
+	}
+	return out
 }
 
 // orInto returns next with every flag prev set also set.
@@ -1645,10 +1799,8 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.freshResult = andInto(prev.freshResult, next.freshResult)
 	out.leakParam = orInto(prev.leakParam, next.leakParam)
 	out.leakBesides = orInto(prev.leakBesides, next.leakBesides)
-	out.spawnParam = orInto(prev.spawnParam, next.spawnParam)
+	out.transferParam = mergeTransferKinds(prev.transferParam, next.transferParam)
 	out.syncCallParam = andInto(prev.syncCallParam, next.syncCallParam)
-	out.crossesParam = orInto(prev.crossesParam, next.crossesParam)
-	out.movesParam = orInto(prev.movesParam, next.movesParam)
 	out.leakFree = orInto(prev.leakFree, next.leakFree)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)
