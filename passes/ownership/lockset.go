@@ -352,6 +352,9 @@ func (st *state) fieldSlot(s *types.Struct, i int, base ssa.Value) (slot, bool) 
 // after the Unlock, and most of that never changes. An object found there that has a mutex of its own is
 // taken to be guarded by that one. cut is set when the walk ran out of its budget.
 func (st *state) writtenSlots(v ssa.Value) (out []slot, cut bool) {
+	if len(st.ix.Guarded) == 0 {
+		return nil, false
+	}
 	out = st.slotsOf(v)
 	if st.slotWalk == nil {
 		st.slotWalk = newRootWalk(st.summary)

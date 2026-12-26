@@ -347,6 +347,16 @@ type Store struct {
 ### Semantics
 HTTP request handlers run concurrently across incoming requests. The check fires at the handler's **registration** (`http.Handle`, `http.HandleFunc`, `(*ServeMux).Handle/HandleFunc`, ...), not at a `ServeHTTP` declaration with no registration. It also finds a handler that is registered from a map, a slice, an array or a local variable, or that a function returned together with an error. A write to memory shared across invocations (the receiver, or variables the handler closure captured) is flagged as `SAFE008` unless the field is `//gosree:guarded_by` (then `SAFE009` governs). Passing shared memory to an interface method or a dynamic call is reported too (`captured variable count is passed to a dynamic function call, which may write it, by a handler registered with ...`). A write to a package variable is `SAFE006`, not `SAFE008`; an atomic update through a captured `atomic.Int64` is not flagged.
 
+Shared memory is followed by the fields it goes through. A struct the handler makes for the request is its own, and so are its other fields; what one of its fields points to is still shared:
+
+```go
+st := &state{cfg: h.cfg, seen: map[string]bool{}}
+st.seen["a"] = true // the request's own map
+st.cfg.limit++      // SAFE008
+```
+
+The same holds for a slice, map or struct that a getter, constructor or closure of the package filled in. Behind a call into another package only its summary is known, which does not name fields: a wrapper that holds the shared pointer in one of two fields of the same type is not followed. More than three containers inside each other are not followed either.
+
 > [!NOTE]
 > **Diagnostic Category: `SAFE008-incomplete`**
 > Emitted with `Diagnostic.Category = "SAFE008-incomplete"` (message prefix `SAFE008: `) where the handler check reached one of its two bounds before it finished, so a write may be unreported:
@@ -412,7 +422,12 @@ Memory marked with `//gosree:guarded_by <mu>` may only be accessed while `<mu>` 
 - Writes require `mu.Lock()`.
 - Functions marked `//gosree:holds <mu>` must be invoked with `<mu>` held.
 - Unlocked references to non-shareable guarded memory must not escape the critical section.
+- A write counts also where the memory was found in a new container, such as a copy of the guarded map made under the lock: `snap[k].n++` after the `Unlock` is reported. A read there is not, and neither is a write to an object with a `sync.Mutex` or `sync.RWMutex` field of its own, which is taken to guard it.
 - Forward dataflow lockset analysis implements path-prefix widening (`maxReleaseSteps = 8`, `maxReleasesPerFn = 32`) and post-order DAG worklist iteration (`maxAcquireRounds = 16`), preventing exponential path blowups or infinite loops during self-hosting.
+
+> [!NOTE]
+> **Diagnostic Category: `SAFE009-incomplete`**
+> Emitted with `Diagnostic.Category = "SAFE009-incomplete"` (message prefix `SAFE009: `) at a write where the walk back to the memory written visited 4096 values without reaching an end, so a write to guarded memory without its mutex may be unreported there.
 
 ### Failing Example
 ```go

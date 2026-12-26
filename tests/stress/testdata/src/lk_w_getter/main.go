@@ -112,7 +112,7 @@ func (h *handler) viaBox(http.ResponseWriter, *http.Request) {
 // The new Box holds the shared loop.
 func (h *handler) viaBoxContents(http.ResponseWriter, *http.Request) {
 	b := h.gw.Boxed()
-	b.L.Run() // HIT(SAFE008): the new Box holds the gateway's loop; dereference depth follows the summary link at DepthB=1
+	b.L.Run() // HIT(SAFE008): the new Box holds the gateway's loop
 }
 
 func main() {

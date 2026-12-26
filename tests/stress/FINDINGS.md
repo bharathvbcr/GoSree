@@ -198,9 +198,15 @@ parameter through one (`mv_iso`, `mv_marker`, `sp_xpkg`) are reported.
   with a channel or a sync type in it: whether the caller waits or locks is not checked across the call
 - a value handed to a func parameter that a helper in another package forwards to: the helper's call of
   `take(j)` is followed in the same package (`mv_iso`), not across packages (no fixture; #145 did this)
-- a handler that reaches shared memory through a new wrapper: a call that returns a new struct
-  holding the shared pointer (`gw.Boxed().L.Run()`) is not followed back to it, whether the callee is
-  in this package or another: `lk_w_getter`
+- a handler that puts shared memory in a field of a new struct and passes the struct to a function of
+  another package, or to an interface method, that writes through that field: the summary says that
+  the parameter is written, not through which field, and the struct itself is the request's own. In
+  the same package the write is followed (no fixture)
+- a wrapper made by a function of another package that holds the shared pointer in one of two fields of
+  the same type: the summary does not say which, so neither is taken for shared (no fixture)
+- guarded memory copied out under the lock: a write to an object found in the copy after the Unlock is
+  reported, a read of it is not, nor is a write to an object that has a mutex of its own, or one found
+  in a copy that a function returned (no fixture)
 
 Reported now, each with a `HIT` lock in `lk_w_getter`: a handler that reaches shared memory through
 a call result instead of a field read. SAFE008 ties an argument back to the handler's shared memory
@@ -1400,7 +1406,8 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
     (`TestWriteOfLoadedMemoryThroughACaptureIsAKnownMiss`).
   - The handler write check has the same gap as the shared-load check above: a handler's
     closure that captures the shared value and writes it is not followed
-    (`TestHandlerWriteThroughACaptureIsAKnownMiss`).
+    (`TestHandlerWriteThroughACaptureIsAKnownMiss`). Reported since 2026-12-26, and the test is now
+    `TestHandlerWriteThroughACaptureIsReported`.
   - The goroutine check transfers one of the closures a started variable may hold. Both
     closures' captures are reported all the same, because the values a variable may hold share
     one class (`TestGoOfVariableThatMayBeTwoClosures`); that is the only thing it leans on.
