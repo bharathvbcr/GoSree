@@ -15,6 +15,7 @@ func TestWrapperFunctions(t *testing.T) {
 		"h/h.go": `package h
 
 import (
+	"context"
 	"log"
 	"sync"
 )
@@ -90,6 +91,26 @@ type Simple struct {
 	hook   func()
 	last   *int
 }
+
+// A second callback, started through another starter.
+func (p *Pool2) Go(f func()) { p.wg.Go(f) } // want Go:"ownership summary"
+func (p *Pool2) Wait() { p.wg.Wait() } // want Wait:"ownership summary"
+func (p *Pool2) GoWithProgress(work, progress func()) { p.Go(work); p.Go(progress) } // want GoWithProgress:"ownership summary"
+func (p *Pool2) GoCtx(ctx context.Context, f func(context.Context)) { // want GoCtx:"ownership summary"
+	inner := context.WithoutCancel(ctx)
+	p.wg.Go(func() { // want ` + "`SAFE002: `" + `
+		select {
+		case <-ctx.Done():
+		default:
+			f(inner)
+		}
+	})
+}
+
+type Pool2 struct{ wg sync.WaitGroup }
+
+func one(wg *sync.WaitGroup, f func()) { wg.Go(f) }
+func Pair(wg *sync.WaitGroup, a, b func()) { one(wg, a); one(wg, b) } // want Pair:"ownership summary"
 
 type Hooks struct{ Done func() }
 type Reporter interface{ Report() }
@@ -243,6 +264,7 @@ func (s *Reset) Reset()      { *s = Reset{} } // want Reset:"ownership summary"
 		"a/a.go": `package a
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 
@@ -564,6 +586,28 @@ func plain(p *h.Simple) int {
 	n++
 	p.Count(func() { n++ })
 	p.CloseTwice()
+	return n
+}
+
+func secondThroughAnother(p *h.Pool2) int {
+	n := 0
+	p.GoWithProgress(func() { n++ }, func() { println(n) })
+	p.Wait()
+	return n // want ` + "`SAFE003: `" + `
+}
+
+func pair() int {
+	var wg sync.WaitGroup
+	n := 0
+	h.Pair(&wg, func() { n++ }, func() { println(n) })
+	wg.Wait()
+	return n // want ` + "`SAFE003: `" + `
+}
+
+func withContext(ctx context.Context, p *h.Pool2) int {
+	n := 0
+	p.GoCtx(ctx, func(context.Context) { n++ })
+	p.Wait()
 	return n
 }
 

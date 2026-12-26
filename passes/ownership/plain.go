@@ -48,9 +48,7 @@ func (st *state) plainAt(fn *ssa.Function, callback *ssa.Parameter, ins ssa.Inst
 		switch {
 		case cc.IsInvoke():
 			// Of a context, only Value leads anywhere.
-			if !isContext(cc.Value.Type()) || cc.Method.Name() == "Value" {
-				return false
-			}
+			return isContext(cc.Value.Type()) && cc.Method.Name() != "Value"
 		case !builtin && cc.StaticCallee() == nil:
 			if root, _ := givenAs(fn, cc.Value); callback == nil || root != callback {
 				return false
@@ -91,11 +89,22 @@ func (st *state) passedOn(ins ssa.Instruction, v ssa.Value) bool {
 		return x.Val == v && setOnce(x.Addr) != nil
 	case ssa.CallInstruction:
 		callee := x.Common().StaticCallee()
+		if isContext(v.Type()) && (callee == nil || isStdlibFunc(callee)) {
+			return true // to the callback, or as in context.WithCancel
+		}
 		if callee == nil {
 			return false
 		}
-		// A function with an effect is plain, or it would have none.
-		return st.wrapperOf(callee) != nil || len(callee.Blocks) > 0 && callee.Parent() == nil && st.plain(callee, nil)
+		if w := st.wrapperOf(callee); w != nil {
+			// It is plain, or it would have no effect. But v must not be a second callback that it starts.
+			for i, a := range x.Common().Args {
+				if _, starts := w.start(i); starts && a == v {
+					return false
+				}
+			}
+			return true
+		}
+		return len(callee.Blocks) > 0 && callee.Parent() == nil && st.plain(callee, nil)
 	}
 	return false
 }
