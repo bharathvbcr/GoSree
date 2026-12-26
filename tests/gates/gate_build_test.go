@@ -601,6 +601,20 @@ func main() {
 }
 `)
 
+	// Tagged exists only with -tags=extra, which the gate sees nowhere but in the compiler's arguments.
+	writeFile("tagged/main.go", `package main
+
+import "example.com/thirdparty/lib"
+
+func main() {
+	x := new(int)
+	go func() { *x = 1 }()
+	*x = 2
+	lib.Tagged(&lib.MyErr{})
+}
+`)
+	writeFile("thirdparty/lib/tagged.go", "//go:build extra\n\npackage lib\n\nimport \"fmt\"\n\nfunc Tagged(e *MyErr) fmt.Stringer { return nil }\n")
+
 	baseEnv := []string{
 		"GOCACHE=" + gocache,
 		"GOSREE_BIN=" + gosreeBin,
@@ -678,6 +692,18 @@ func main() {
 		res := runCommand(t, modDir, skipEnv, "go", "build", "-toolexec="+gateBin, "-o", outBin, "./cleanapp")
 		if res.code != 0 {
 			t.Fatalf("expected skip mode to allow clean caller, got code=%d\nstdout: %s\nstderr: %s", res.code, res.stdout, res.stderr)
+		}
+	})
+
+	t.Run("skip_mode_analyzes_caller_with_build_tags", func(t *testing.T) {
+		outBin := filepath.Join(t.TempDir(), "tagged")
+		res := runCommand(t, modDir, skipEnv, "go", "build", "-tags=extra", "-toolexec="+gateBin, "-o", outBin, "./tagged")
+		out := res.stdout + res.stderr
+		if res.code == 0 || !strings.Contains(out, "SAFE003") {
+			t.Fatalf("expected SAFE003 in the caller of a skipped package, got code=%d\n%s", res.code, out)
+		}
+		if strings.Contains(out, "type information") || strings.Contains(out, "undefined") {
+			t.Errorf("the caller was not analyzed with the types of the skipped package:\n%s", out)
 		}
 	})
 
