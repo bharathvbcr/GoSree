@@ -219,6 +219,36 @@ A-4,1000,1%,9000,1%,+800.00%,p=0.000 n=8
 	}
 }
 
+// benchstat prints "?" for a change from 0. That row must fail with a clear reason, and
+// neither it nor another unreadable row may hide the failures after it.
+func TestRegressReportsGrowthFromZeroWithTheOtherFailures(t *testing.T) {
+	in := `,old.txt,,new.txt
+,B/op,CI,B/op,CI,vs base,P
+Move-4,0,0%,8,0%,?,p=0.000 n=8
+StaysZero-4,0,0%,0,0%,~,p=1.000 n=8
+Odd-4,5,0%,8,0%,??,p=0.000 n=8
+NoCI-4,10,∞,20,∞,+100.00%,p=0.000 n=8
+A-4,10,0%,90,0%,+800.00%,p=0.000 n=8
+`
+	err := checkRegress(strings.NewReader(in), map[string]float64{"B/op": 10}, 8, nil, &bytes.Buffer{})
+	if err == nil {
+		t.Fatal("growth from 0 B/op passed")
+	}
+	for _, want := range []string{
+		"Move-4 [B/op]: went from 0 to 8",
+		`Odd-4 [B/op]: unreadable delta "??"`,
+		"NoCI-4 [B/op]: regressed by +100.00% but its confidence interval is unreadable",
+		"A-4 [B/op]: +800.00% regression",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("missing %q in:\n%v", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), "StaysZero") {
+		t.Errorf("a benchmark that stays at 0 failed:\n%v", err)
+	}
+}
+
 func TestRegressIgnoresOverlappingMemoryConfidenceIntervalsAndUnconfiguredTables(t *testing.T) {
 	in := csvHeader + `A-4,1.0,2%,1.01,2%,~,p=0.5 n=8
 

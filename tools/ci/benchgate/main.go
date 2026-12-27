@@ -11,7 +11,8 @@
 // configured metric table (default sec/op at -threshold PCT, or the metrics
 // listed via repeatable -metric Metric=PCT flags) that regresses by more than
 // its threshold AND whose confidence intervals do not overlap (honouring
-// benchstat's "~" noise marker first). Base-only rows (dropped or renamed
+// benchstat's "~" noise marker first). A significant change from 0 always
+// fails, as it has no percentage. Base-only rows (dropped or renamed
 // benchmarks) fail closed unless passed to -allow-one-sided; new-only rows
 // emit a ::notice. Every compared row must have at least -min-samples
 // (default 6, the minimum for benchstat confidence intervals) on its smaller
@@ -300,19 +301,26 @@ func checkRegress(r io.Reader, metrics map[string]float64, minSamples int, allow
 		if delta == "~" || delta == "" {
 			continue
 		}
+		oldC, e1 := strconv.ParseFloat(rec[1], 64)
+		newC, e2 := strconv.ParseFloat(rec[3], 64)
 		pct, ok := parsePercent(delta)
 		if !ok {
-			return fmt.Errorf("%s [%s]: unreadable delta %q", rec[0], activeMetric, delta)
+			// benchstat prints "?" for a significant change from 0, which has no percentage.
+			if e1 == nil && e2 == nil && oldC == 0 && newC > 0 {
+				failures = append(failures, fmt.Sprintf("%s [%s]: went from 0 to %v, which is beyond any percent threshold", rec[0], activeMetric, newC))
+			} else {
+				failures = append(failures, fmt.Sprintf("%s [%s]: unreadable delta %q (old %q, new %q)", rec[0], activeMetric, delta, rec[1], rec[3]))
+			}
+			continue
 		}
 		if pct <= threshold {
 			continue
 		}
-		oldC, e1 := strconv.ParseFloat(rec[1], 64)
-		newC, e2 := strconv.ParseFloat(rec[3], 64)
 		oldCI, ok1 := parsePercent(rec[2])
 		newCI, ok2 := parsePercent(rec[4])
 		if e1 != nil || e2 != nil || !ok1 || !ok2 {
-			return fmt.Errorf("%s [%s]: regressed by %s but its confidence interval is unreadable (%q, %q); not enough samples to call it noise or a regression", rec[0], activeMetric, delta, rec[2], rec[4])
+			failures = append(failures, fmt.Sprintf("%s [%s]: regressed by %s but its confidence interval is unreadable (%q, %q); not enough samples to call it noise or a regression", rec[0], activeMetric, delta, rec[2], rec[4]))
+			continue
 		}
 		oldHigh := oldC * (1 + oldCI/100)
 		newLow := newC * (1 - newCI/100)
