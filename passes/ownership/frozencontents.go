@@ -524,7 +524,11 @@ func wrappedBy(cc *ssa.CallCommon) (wrapped []ssa.Value, ok bool) {
 	if !ok || format.Value == nil || format.Value.Kind() != constant.String {
 		return nil, false
 	}
-	verbs, ok := formatVerbs(constant.StringVal(format.Value))
+	text := constant.StringVal(format.Value)
+	if !strings.Contains(text, "w") {
+		return nil, true
+	}
+	verbs, ok := formatVerbs(text)
 	if !ok {
 		return nil, false
 	}
