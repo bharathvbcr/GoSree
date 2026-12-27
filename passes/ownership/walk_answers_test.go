@@ -335,6 +335,12 @@ var walkBounds = map[string]string{
 	"useAfterVirtual: useAfterStepBudget":              "returns cut=true with any use found so far, and checkUseAfter reports SAFE003-incomplete at the transfer",
 	"computeSummaries: summaryIterBudget":              "gives the function the pessimistic summary, re-queues its readers and reports SAFE002-incomplete at the function",
 	"strictSummary: maxStrictRounds":                   "no literal counts as only called, so what it captured is taken to go where it goes: errs toward reporting a broken promise",
+	"heldPlaces: maxHeldSteps":                         "the results are taken to hold nothing: a function that is run on several goroutines and writes what is in them is then not reported (writesFilled). Nothing says so, as for a getter whose stores are not all seen; heldPlaces answers only what it sees",
+	"of: maxHeldSteps":                                 "as heldPlaces",
+	"stores: maxHeldSteps":                             "as heldPlaces",
+	"sameForAll: maxHeldSteps":                         "the index is taken as one that is another for each caller, and what is there does not count: as heldPlaces",
+	"all: maxHeldPlaces":                               "the fields past the 32nd that lead to memory are left out: as heldPlaces",
+	"stored: maxHeldPlaces":                            "as all",
 	"GobDecode: for range 4":                           "not a walk: a function fact holds four lists of bits and each is decoded",
 }
 
