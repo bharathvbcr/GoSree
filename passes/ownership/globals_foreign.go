@@ -45,16 +45,35 @@ func (w foreignWrite) name() string {
 	return "returned by " + f.Pkg.Pkg.Name() + "." + f.Name()
 }
 
-func (st *state) checkForeignWrites() {
+// foreignFindings are the writes to variables of other packages that SAFE006 reports.
+type foreignFindings struct {
+	found   []foreignFinding
+	origins map[ssautil.GlobalOrigin]bool // the variables of those that no directive mutes
+	muted   map[ssa.Instruction]bool      // the writes that one mutes
+}
+
+type foreignFinding struct {
+	pos  token.Pos
+	name string
+}
+
+// acceptedWrite reports whether ins is a write to a variable of another package that a directive accepts there. It
+// says nothing of other writes to the variable.
+func (st *state) acceptedWrite(ins ssa.Instruction) bool {
+	return len(st.foreignWrites) > 0 && st.foreignReported().muted[ins]
+}
+
+// foreignReported finds the writes of foreignWrites that are reported: not the quiet ones.
+func (st *state) foreignReported() *foreignFindings {
+	if st.foreignFound != nil {
+		return st.foreignFound
+	}
+	out := &foreignFindings{origins: map[ssautil.GlobalOrigin]bool{}, muted: map[ssa.Instruction]bool{}}
+	st.foreignFound = out
 	if len(st.foreignWrites) == 0 {
-		return
+		return out
 	}
 	quiet, carried := st.quietFuncs(st.globalFns, false), (*quietFuncs)(nil) // the second only if it is needed
-	type finding struct {
-		pos  token.Pos
-		name string
-	}
-	var found []finding
 	for _, w := range st.foreignWrites {
 		if g := w.origin.Global; g != nil {
 			if f := st.globalVarFact(g); f.Guarded || f.Unsafe {
@@ -73,9 +92,19 @@ func (st *state) checkForeignWrites() {
 			}
 		}
 		if pos := posOf(w.ins, w.ins); pos.IsValid() {
-			found = append(found, finding{pos, w.name()})
+			out.found = append(out.found, foreignFinding{pos, w.name()})
+			if st.ix.Muted(pos, GlobalUse) {
+				out.muted[w.ins] = true
+			} else {
+				out.origins[w.origin] = true
+			}
 		}
 	}
+	return out
+}
+
+func (st *state) checkForeignWrites() {
+	found := st.foreignReported().found
 	sort.Slice(found, func(i, j int) bool {
 		if c := st.comparePos(found[i].pos, found[j].pos); c != 0 {
 			return c < 0
@@ -349,8 +378,8 @@ func (st *state) exportGlobalVarFacts() {
 	}
 }
 
-// assignedGlobals returns the package variables that a function not in except assigns, or takes the address
-// of for something else than to load them.
+// assignedGlobals returns the package variables that a function not in except assigns, and those that any function
+// takes the address of for something else than to load or assign them: var E = setter{&Out} can set Out later.
 func (st *state) assignedGlobals(except map[*ssa.Function]bool) map[*ssa.Global]bool {
 	out := map[*ssa.Global]bool{}
 	fns := sourceFuncs(st.ssa)
@@ -359,9 +388,6 @@ func (st *state) assignedGlobals(except map[*ssa.Function]bool) map[*ssa.Global]
 	}
 	var opBuf [8]*ssa.Value
 	for _, fn := range fns {
-		if except[fn] {
-			continue
-		}
 		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			switch x := ins.(type) {
 			case *ssa.DebugRef:
@@ -370,6 +396,14 @@ func (st *state) assignedGlobals(except map[*ssa.Function]bool) map[*ssa.Global]
 				if x.Op == token.MUL {
 					return
 				}
+			case *ssa.Store:
+				if g, ok := x.Addr.(*ssa.Global); ok && !except[fn] {
+					out[g] = true
+				}
+				if g, ok := x.Val.(*ssa.Global); ok {
+					out[g] = true
+				}
+				return
 			}
 			for _, op := range ins.Operands(opBuf[:0]) {
 				if g, ok := (*op).(*ssa.Global); ok {

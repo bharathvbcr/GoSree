@@ -444,6 +444,7 @@ func (st *state) slotOf(v ssa.Value) (slot, bool) {
 func (st *state) slotsOf(v ssa.Value) []slot {
 	var out []slot
 	seen := map[ssa.Value]bool{}
+	next := map[*ssa.Alloc]int{} // the use of a variable to go on with: a load on the way asks for them again
 	seenSlot := map[slot]bool{}
 	addSlot := func(s slot) {
 		if !seenSlot[s] {
@@ -531,7 +532,9 @@ func (st *state) slotsOf(v ssa.Value) []slot {
 			}
 			if a, ok := x.X.(*ssa.Alloc); ok && a.Referrers() != nil {
 				if _, isLocalGuard := st.localGuards[a]; !isLocalGuard {
-					for _, ref := range *a.Referrers() {
+					for refs := *a.Referrers(); next[a] < len(refs); {
+						ref := refs[next[a]]
+						next[a]++
 						if store, ok := ref.(*ssa.Store); ok && store.Addr == a {
 							walk(store.Val)
 						}

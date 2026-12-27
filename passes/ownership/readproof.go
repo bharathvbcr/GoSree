@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"go/token"
 	"go/types"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -128,15 +129,17 @@ type effectKey struct {
 	// summary alone does not have one that a returned function or an iterator makes. A write made while a lock is held
 	// (underLock) is left out.
 	seen bool
+	// dyn is the type of what the parameter, of an interface type, holds. It is nil if that is not known, or not seen.
+	dyn types.Type
 }
 
 // paramEffect returns what a call of fn may do with memory that argument i leads to.
 func (st *state) paramEffect(fn *ssa.Function, i int, use memUse) memEffect {
-	return st.argEffect(fn, i, use, false)
+	return st.argEffect(fn, i, use, false, nil)
 }
 
 // argEffect is paramEffect, or what effectKey.seen asks for instead.
-func (st *state) argEffect(fn *ssa.Function, i int, use memUse, seen bool) memEffect {
+func (st *state) argEffect(fn *ssa.Function, i int, use memUse, seen bool, dyn types.Type) memEffect {
 	use = use.strongest()
 	if use == useOpaque {
 		if e, ok := errorEffect(fn); ok {
@@ -146,7 +149,7 @@ func (st *state) argEffect(fn *ssa.Function, i int, use memUse, seen bool) memEf
 	if obj := ssaFuncObj(fn); obj != nil && obj.FullName() == "errors.Join" {
 		return effectReturnOpaque // it copies the errors from the slice
 	}
-	return st.effectOf(effectKey{fn: canonicalBodyFn(fn), i: i, use: use, seen: seen})
+	return st.effectOf(effectKey{fn: canonicalBodyFn(fn), i: i, use: use, seen: seen, dyn: dyn})
 }
 
 // errorEffect returns what fn may do with an error, or with a value that holds some, if fn is an exported function of a
@@ -232,11 +235,21 @@ func (st *state) effectOf(k effectKey) memEffect {
 		st.effectsNow[k] = e
 		return e
 	}
-	if st.effectOpen == depth {
-		st.effectOpen = math.MaxInt
-	}
 	if st.effects == nil {
 		st.effects = map[effectKey]memEffect{}
+	}
+	if st.effectOpen == depth {
+		// The answers in effectsNow took effectReturn for each question that was open. Where that is also the most
+		// that any of them came to, they are complete: none of these functions does more by way of another. Else they
+		// are asked again when they are needed.
+		complete := e&^effectReturn == 0
+		for _, now := range st.effectsNow {
+			complete = complete && now&^effectReturn == 0
+		}
+		if complete {
+			maps.Copy(st.effects, st.effectsNow)
+		}
+		st.effectOpen, st.effectsNow = math.MaxInt, map[effectKey]memEffect{}
 	}
 	st.effects[k] = e
 	return e
@@ -255,7 +268,7 @@ func (st *state) bodyEffect(k effectKey) memEffect {
 					}
 				}
 			}
-			return st.argEffect(m, i, use, k.seen)
+			return st.argEffect(m, i, use, k.seen, k.dyn)
 		}
 		if k.free {
 			return effectAll
@@ -284,7 +297,7 @@ func (st *state) bodyEffect(k effectKey) memEffect {
 	case k.free && k.i < len(fn.FreeVars):
 		w.mark(fn.FreeVars[k.i], k.use)
 	case !k.free && k.i < len(fn.Params):
-		w.mark(fn.Params[k.i], k.use)
+		w.markAs(fn.Params[k.i], k.use, k.dyn)
 	default:
 		return effectAll
 	}
@@ -327,7 +340,22 @@ func (w *effectWalk) run() memEffect {
 func (w *effectWalk) step(ins ssa.Instruction) {
 	before := w.found
 	w.instr(ins)
-	if w.seen && w.found&^before&effectWrite != 0 && w.st.underLock(ins) {
+	if !w.seen || w.found&^before&effectWrite == 0 {
+		return
+	}
+	if w.st.underLock(ins) || w.st.acceptedWrite(ins) || w.st.fillsOnce(ins) {
+		w.found &^= effectWrite
+		return
+	}
+	if !w.global || w.st.noLockOps {
+		return
+	}
+	held := w.st.heldByHelper(ins)
+	if w.locks != nil {
+		held = slices.DeleteFunc(held, func(p guardPath) bool { return !slices.Contains(w.locks, p) })
+	}
+	if len(held) > 0 {
+		w.locks = held
 		w.found &^= effectWrite
 	}
 }
@@ -335,8 +363,10 @@ func (w *effectWalk) step(ins ssa.Instruction) {
 // underLock reports whether a mutex that more than this call of the function may have is locked for writing where ins
 // runs. What a deferred call or a goroutine does it does later, and a literal does it where it is called.
 func (st *state) underLock(ins ssa.Instruction) bool {
-	if st.guardSums == nil && !st.hasLockOps(st.globalFns) {
-		return false
+	if st.guardSums == nil {
+		if st.noLockOps = st.noLockOps || !st.hasLockOps(st.globalFns); st.noLockOps {
+			return false
+		}
 	}
 	switch x := ins.(type) {
 	case *ssa.Defer, *ssa.Go:
@@ -641,6 +671,17 @@ type effectWalk struct {
 	// them writes is no write to the table. runsTable says that one is called.
 	table     bool
 	runsTable bool
+	// global: the memory is that of one package variable of this package. locks are then the mutexes that a helper holds
+	// at each write that was left out for that, which is right only if alwaysUnder.
+	global bool
+	locks  []guardPath
+	// dyn has the type of what an interface value that leads to the memory holds, where that is known (markAs).
+	dyn map[ssa.Value]types.Type
+	// into has the values that intoKnown said yes to, for each holder. That stays so.
+	into map[memUse]map[ssa.Value]bool
+	// lists has the answers of loadedLocal, by their first element, that this call of putIn has gone through. All loads
+	// of one variable have the same.
+	lists map[*ssa.Value]bool
 }
 
 // fromTable reports whether v is a function read from the table that w follows.
@@ -648,8 +689,24 @@ func (w *effectWalk) fromTable(v ssa.Value) bool {
 	return w.table && isFunc(v.Type()) && w.uses[v] != 0
 }
 
-func (w *effectWalk) mark(v ssa.Value, use memUse) {
+func (w *effectWalk) mark(v ssa.Value, use memUse) { w.markAs(v, use, nil) }
+
+// markAs is mark for an interface value that holds memory of the type as. Where it may hold more than one type, or as is
+// nil, none is known.
+func (w *effectWalk) markAs(v ssa.Value, use memUse, as types.Type) {
+	if use == 0 {
+		return
+	}
 	was := w.uses[v]
+	if was == 0 && as != nil && w.seen && isInterface(v.Type()) {
+		if w.dyn == nil {
+			w.dyn = map[ssa.Value]types.Type{}
+		}
+		w.dyn[v] = w.st.oneType(as)
+	} else if t := w.dyn[v]; t != nil && (as == nil || !types.Identical(t, as)) {
+		delete(w.dyn, v)
+		w.todo = append(w.todo, v)
+	}
 	if use |= was; use&^useClosure == useOpaque || use&^useClosure == useShared {
 		use &^= useClosure // the others say more
 	}
@@ -658,6 +715,97 @@ func (w *effectWalk) mark(v ssa.Value, use memUse) {
 	}
 	w.uses[v] = use
 	w.todo = append(w.todo, v)
+}
+
+// oneType returns the same value for all that are identical to t: each *T of the source is another.
+func (st *state) oneType(t types.Type) types.Type {
+	if first, ok := st.types.At(t).(types.Type); ok {
+		return first
+	}
+	st.types.Set(t, t)
+	return t
+}
+
+// method returns the method that cc calls on an interface value that leads to the memory, if the type of what the value
+// holds is known, and nothing else that cc passes leads to the memory.
+func (w *effectWalk) method(cc *ssa.CallCommon) *ssa.Function {
+	if !cc.IsInvoke() || w.dyn[cc.Value] == nil || slices.ContainsFunc(cc.Args, func(a ssa.Value) bool { return w.uses[a] != 0 }) {
+		return nil
+	}
+	return w.st.methodOf(w.dyn[cc.Value], cc.Method.Pkg(), cc.Method.Name())
+}
+
+// methodOf returns the method of t with this name, also where it is that of an embedded field, or nil if that field is
+// an interface.
+func (st *state) methodOf(t types.Type, pkg *types.Package, name string) *ssa.Function {
+	sel := st.ssa.Pkg.Prog.MethodSets.MethodSet(t).Lookup(pkg, name)
+	if sel == nil {
+		return nil
+	}
+	m, ok := sel.Obj().(*types.Func)
+	if !ok {
+		return nil
+	}
+	return st.ssa.Pkg.Prog.FuncValue(m.Origin())
+}
+
+// printed reports whether args, the last argument of the call result of callee, is a list of operands that callee prints
+// (formatCallees) by methods that are here to be seen and do not write, keep or start anything with them.
+func (w *effectWalk) printed(callee *ssa.Function, args, result ssa.Value) bool {
+	call, ok := result.(ssa.Instruction)
+	if !ok || callee == nil || !callee.Signature.Variadic() || !formatCallees[calleeFullName(callee)] || calleeFullName(callee) == "fmt.Errorf" {
+		return false
+	}
+	for _, op := range formatOperands(args, call) {
+		if op == args {
+			return false // not all operands are known
+		}
+		if _, local := memoryIn(op).(*ssa.Alloc); !local && w.uses[op] == 0 {
+			continue // a local variable may hold the memory without a use of its own (putIn)
+		}
+		t, parts := op.Type(), []types.Type(nil)
+		switch u := t.Underlying().(type) {
+		case *types.Pointer:
+			parts = []types.Type{u.Elem()}
+			if s, ok := u.Elem().Underlying().(*types.Struct); ok {
+				parts = nil
+				for f := range s.Fields() {
+					parts = append(parts, f.Type())
+				}
+			}
+		case *types.Struct:
+			for f := range u.Fields() {
+				parts = append(parts, f.Type())
+			}
+		case *types.Slice:
+			parts = []types.Type{u.Elem()}
+		case *types.Map:
+			parts = []types.Type{u.Key(), u.Elem()}
+		case *types.Basic:
+			if w.uses[op] != 0 {
+				return false
+			}
+		default:
+			return false
+		}
+		if slices.ContainsFunc(parts, func(t types.Type) bool { return typeCallsFormatMethod(t, map[types.Type]bool{}) }) {
+			return false
+		}
+		for name := range calledByFormat {
+			if name == "Write" || w.st.ssa.Pkg.Prog.MethodSets.MethodSet(t).Lookup(nil, name) == nil {
+				continue
+			}
+			m := w.st.methodOf(t, nil, name)
+			if m == nil {
+				return false
+			}
+			if e := w.effect(m, 0, false, useShared) &^ effectReturns; e != 0 {
+				w.found |= e & effectWrite // package log does not tell of it
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // loaded marks v, which was read from memory or handed back by a call, unless nothing of its type can be written.
@@ -707,9 +855,14 @@ func isNewBytesReader(c *ssa.Call) bool {
 // effect is argEffect, or that for a captured variable, for what w asks.
 func (w *effectWalk) effect(fn *ssa.Function, i int, free bool, use memUse) memEffect {
 	if free {
-		return w.st.effectOf(effectKey{canonicalBodyFn(fn), i, true, use.strongest(), w.seen})
+		return w.st.effectOf(effectKey{fn: canonicalBodyFn(fn), i: i, free: true, use: use.strongest(), seen: w.seen})
 	}
-	return w.st.argEffect(fn, i, use, w.seen)
+	return w.st.argEffect(fn, i, use, w.seen, nil)
+}
+
+// argument is effect for the argument a of a call of fn, its parameter i.
+func (w *effectWalk) argument(fn *ssa.Function, i int, a ssa.Value) memEffect {
+	return w.st.argEffect(fn, i, w.uses[a], w.seen, w.dyn[a])
 }
 
 // leadsBy returns what a value of type t, read from what use leads to, has to do with the memory.
@@ -850,9 +1003,9 @@ func (w *effectWalk) instr(ins ssa.Instruction) {
 	case *ssa.ChangeType:
 		w.mark(x, w.uses[x.X])
 	case *ssa.ChangeInterface:
-		w.mark(x, w.uses[x.X])
+		w.markAs(x, w.uses[x.X], w.dyn[x.X])
 	case *ssa.MakeInterface:
-		w.mark(x, w.uses[x.X])
+		w.markAs(x, w.uses[x.X], x.X.Type())
 	case *ssa.TypeAssert:
 		use := w.uses[x.X]
 		if use&useOpaque != 0 && !isInterface(x.AssertedType) {
@@ -862,7 +1015,7 @@ func (w *effectWalk) instr(ins ssa.Instruction) {
 		w.mark(x, use)
 	case *ssa.Phi:
 		for _, e := range x.Edges {
-			w.mark(x, w.uses[e])
+			w.markAs(x, w.uses[e], w.dyn[e])
 		}
 	case *ssa.Convert:
 		if isUnsafeOrUintptr(x.Type()) || isUnsafeOrUintptr(x.X.Type()) {
@@ -1133,9 +1286,20 @@ func (w *effectWalk) write(addr ssa.Value) {
 // where dst is new memory of this function, all of whose uses are then followed too, or where dst is what the
 // function was given.
 func (w *effectWalk) putIn(dst ssa.Value, use memUse) {
-	if !w.intoKnown(dst, holderOf(use), map[ssa.Value]bool{}) {
+	holder, seen := holderOf(use), map[ssa.Value]bool{}
+	w.lists = map[*ssa.Value]bool{}
+	if !w.intoKnown(dst, holder, seen) {
 		w.found |= effectKeep
+		return
 	}
+	if w.into == nil {
+		w.into = map[memUse]map[ssa.Value]bool{}
+	}
+	if w.into[holder] == nil {
+		w.into[holder] = seen
+		return
+	}
+	maps.Copy(w.into[holder], seen)
 }
 
 // holderOf returns what new memory has to do with the memory asked about once a value that use is of is in it.
@@ -1149,7 +1313,7 @@ func holderOf(use memUse) memUse {
 // intoKnown marks the memory that dst leads to as holder, which holderOf returned, and reports whether that is all
 // of it.
 func (w *effectWalk) intoKnown(dst ssa.Value, holder memUse, seen map[ssa.Value]bool) bool {
-	if seen[dst] {
+	if seen[dst] || w.into[holder][dst] {
 		return true
 	}
 	seen[dst] = true
@@ -1191,6 +1355,12 @@ func (w *effectWalk) intoKnown(dst ssa.Value, holder memUse, seen map[ssa.Value]
 		return true
 	case *ssa.UnOp:
 		vals, ok := w.st.loadedLocal(nil, x)
+		if ok && len(vals) > 0 {
+			if w.lists[&vals[0]] {
+				return true
+			}
+			w.lists[&vals[0]] = true
+		}
 		return ok && !slices.ContainsFunc(vals, func(v ssa.Value) bool { return !w.intoKnown(v, holder, seen) })
 	case *ssa.Call:
 		if b, ok := x.Call.Value.(*ssa.Builtin); ok && b.Name() == "append" {
@@ -1313,6 +1483,10 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 		e = w.closure(mc)
 	} else if w.fromTable(cc.Value) {
 		w.runsTable = true
+	} else if m := w.method(cc); m != nil {
+		e = w.effect(m, 0, false, useShared)
+		w.found |= e &^ effectReturns
+		return e
 	} else if use := w.uses[cc.Value]; use&^(useClosure|useOpaque) != 0 {
 		e = effectAll // a method of an interface value, or a function value, that leads to the memory
 	} else if use&useOpaque != 0 {
@@ -1337,6 +1511,7 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 		case use == 0 || w.st.locksOnly(callee, a):
 		case i == 0 && loadsAtomically(callee):
 			e |= effectReturn
+		case w.seen && i == len(cc.Args)-1 && w.printed(callee, a, result):
 		case w.seen && i > 0 && isSyncMethod(callee) && w.st.leadsBy(a.Type(), use) != 0:
 			w.putIn(cc.Args[0], use) // m.Store(k, v): it may be loaded from there
 			e |= effectReturn
@@ -1354,7 +1529,7 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 				w.mark(mc, useClosure)
 				continue
 			}
-			e |= w.effect(callee, i, false, use)
+			e |= w.argument(callee, i, a)
 		}
 	}
 	w.found |= e &^ effectReturns
@@ -1413,7 +1588,7 @@ func (w *effectWalk) callOf(cc *ssa.CallCommon, targets []calledFunc) memEffect 
 			case w.st.leadsBy(a.Type(), use) == useOpaque:
 				e |= w.opaqueArg(t.fn, i)
 			case !w.st.cls.Shareable(a.Type()):
-				e |= w.effect(t.fn, i, false, use)
+				e |= w.argument(t.fn, i, a)
 			}
 		}
 	}
@@ -1591,6 +1766,9 @@ func (st *state) globalWrittenBy(fn *ssa.Function) string {
 		for _, f := range here.runs {
 			visit(f)
 		}
+		if found != "" {
+			st.writtenGlobal[fn] = found
+		}
 	}
 	visit(fn)
 	if found == "" {
@@ -1631,7 +1809,7 @@ func (st *state) usesGlobals(fn *ssa.Function) (out globalUse) {
 				if at := uses[x]; len(at) > 0 && at[len(at)-1] == ins {
 					continue
 				} else if len(at) == 0 {
-					if name, ok := st.unseenGlobal(ssautil.GlobalOrigin{Global: x}); ok {
+					if name, ok := st.unseenGlobal(ssautil.GlobalOrigin{Global: x}); ok && !st.filledOnce(x, fn) {
 						from[x] = name
 					}
 					if _, isFunc := x.Type().(*types.Pointer).Elem().Underlying().(*types.Signature); isFunc {
@@ -1650,23 +1828,12 @@ func (st *state) usesGlobals(fn *ssa.Function) (out globalUse) {
 			targets, _, _, _ := st.interfaceCallTargets(fn, c.Common())
 			out.runs = append(out.runs, targets...)
 		}
-		var result ssa.Value
-		switch x := ins.(type) {
-		case *ssa.Call:
-			result = x
-		case *ssa.Extract:
-			if _, ok := x.Tuple.(*ssa.Call); ok { // else it is taken from what is marked already
-				result = x
-			}
-		}
-		if result != nil && !st.cls.Shareable(result.Type()) {
-			if o, ok, _ := ssautil.GlobalOriginOf(result, globalWalkBudget, st.returnsGlobal, st.mayHold); ok {
-				if name, ok := st.unseenGlobal(o); ok {
-					from[result] = name
-				}
-			}
-		}
 	})
+	for _, r := range st.globalsReturned(fn) {
+		if name, ok := st.unseenGlobal(r.origin); ok {
+			from[r.v] = name
+		}
+	}
 	if out.writes != "" {
 		return out
 	}
@@ -1684,20 +1851,57 @@ func (st *state) usesGlobals(fn *ssa.Function) (out globalUse) {
 			if holdsFunc(g.Type(), map[types.Type]bool{}) {
 				held, w.table = st.tableFuncs(g)
 			}
-			w.uses[g] = useShared
+			w.uses[g], w.global = useShared, g.Pkg == st.ssa.Pkg
 			for _, ins := range uses[g] {
 				w.step(ins)
 			}
 		} else {
 			w.mark(v, useShared)
 		}
-		if w.run()&effectWrite != 0 {
+		if w.run()&effectWrite != 0 || w.locks != nil && !st.alwaysUnder(v.(*ssa.Global), w.locks) {
 			return globalUse{writes: from[v]}
 		}
 		if w.runsTable {
 			out.runs = append(out.runs, held...)
 		}
 	}
+	return out
+}
+
+// returnedGlobal is a value of a function that a call returned, or one of the results of a call, and the package
+// variable that it is memory of.
+type returnedGlobal struct {
+	v      ssa.Value
+	origin ssautil.GlobalOrigin
+}
+
+// globalsReturned returns the memory of package variables that the calls in fn return.
+func (st *state) globalsReturned(fn *ssa.Function) []returnedGlobal {
+	if r, ok := st.returnedGlobals[fn]; ok {
+		return r
+	}
+	var out []returnedGlobal
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+		var result ssa.Value
+		switch x := ins.(type) {
+		case *ssa.Call:
+			result = x
+		case *ssa.Extract:
+			if _, ok := x.Tuple.(*ssa.Call); ok { // else it is taken from memory that is followed already
+				result = x
+			}
+		}
+		if result == nil || st.cls.Shareable(result.Type()) {
+			return
+		}
+		if o, ok, _ := ssautil.GlobalOriginOf(result, globalWalkBudget, st.returnsGlobal, st.mayHold); ok {
+			out = append(out, returnedGlobal{result, o})
+		}
+	})
+	if st.returnedGlobals == nil {
+		st.returnedGlobals = map[*ssa.Function][]returnedGlobal{}
+	}
+	st.returnedGlobals[fn] = out
 	return out
 }
 
@@ -1708,12 +1912,13 @@ func (st *state) writesOwnGlobal(fn *ssa.Function) bool {
 	if obj == nil || obj.Pkg() == nil || obj.Pkg() == st.pass.Pkg || isStdPath(obj.Pkg().Path()) {
 		return false
 	}
-	n := fn.Signature.Params().Len()
-	if fn.Signature.Recv() != nil {
+	// Not the signature of fn, which has no receiver where it is a method value.
+	n := obj.Signature().Params().Len()
+	if obj.Signature().Recv() != nil {
 		n++
 	}
 	var f FuncFact
-	return st.pass.ImportObjectFact(obj, &f) && len(f.Proven) == 2*n+1 && f.Proven[2*n]&writesGlobal != 0
+	return st.pass.ImportObjectFact(obj.Origin(), &f) && len(f.Proven) == 2*n+1 && f.Proven[2*n]&writesGlobal != 0
 }
 
 // tableFuncs returns the functions that the initialisation of this package puts in the package variable g, as in
@@ -1815,7 +2020,7 @@ func (st *state) unseenGlobal(o ssautil.GlobalOrigin) (name string, ok bool) {
 	name = foreignWrite{origin: o}.name()
 	g := o.Global
 	if g == nil {
-		return name, !isStdPath(o.Getter.Pkg.Pkg.Path()) && !slices.ContainsFunc(st.foreignWrites, func(w foreignWrite) bool { return w.origin == o })
+		return name, !isStdPath(o.Getter.Pkg.Pkg.Path()) && !st.foreignReported().origins[o]
 	}
 	t := g.Type().(*types.Pointer).Elem()
 	switch t.Underlying().(type) {
@@ -1827,8 +2032,7 @@ func (st *state) unseenGlobal(o ssautil.GlobalOrigin) (name string, ok bool) {
 	}
 	if g.Pkg != st.ssa.Pkg {
 		f := st.globalVarFact(g)
-		return name, !f.Guarded && !f.Unsafe && !isStdPath(g.Pkg.Pkg.Path()) &&
-			!slices.ContainsFunc(st.foreignWrites, func(w foreignWrite) bool { return w.origin == o })
+		return name, !f.Guarded && !f.Unsafe && !isStdPath(g.Pkg.Pkg.Path()) && !st.foreignReported().origins[o]
 	}
 	v, isVar := g.Object().(*types.Var)
 	return g.Name(), isVar && st.ix.Guarded[v] == nil && !st.ix.Muted(v.Pos(), GlobalUse) && len(st.globalWrites[g]) == 0
