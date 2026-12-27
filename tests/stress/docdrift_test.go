@@ -73,8 +73,12 @@ var (
 		"passes/errcheck/bench_test.go",
 	}
 
+	// Only what the project is now counts. The README may say that it was archived once.
+	lifecycleEnded = `(?:archived|read-only|unmaintained|(?:no\s+longer|not)\s+maintained)\b`
+
 	staleArchiveNoticeREs = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)\bthis\s+(?:repository|repo|project)\s+is\s+(?:archived|read-only|unmaintained|no\s+longer\s+maintained)\b`),
+		regexp.MustCompile("(?i)\\b(?:gosree|(?:this|the)\\s+(?:repository|repo|project))[*_`]*\\s+(?:is|has\\s+been)\\s+(?:(?:now|currently)\\s+)?" + lifecycleEnded),
+		regexp.MustCompile(`(?i)\bstatus[*_]*:[*_]*\s+` + lifecycleEnded),
 		regexp.MustCompile(`(?i)\bread-only\s+and\s+(?:unmaintained|no\s+longer\s+maintained)\b`),
 		regexp.MustCompile(`(?im)^\s*(?:>\s*)*(?:\*\*|__)?archived\s+on\s+\d{4}-\d{2}-\d{2}\b`),
 	}
@@ -598,6 +602,31 @@ func TestDocDriftReadmeLifecycleNoticeDetectsDrift(t *testing.T) {
 		docs["README.md"] += "\nGoSree was briefly archived on 2026-11-25 and resumed active maintenance on 2026-12-19.\n"
 		if issues := checkReadmeLifecycleNotice(docs); len(issues) != 0 {
 			t.Fatalf("historical reactivation note in README.md should not be flagged: %v", issues)
+		}
+	})
+
+	t.Run("other banners for a project that has ended", func(t *testing.T) {
+		for _, banner := range []string{
+			"> **Status: archived.** See docs/ROADMAP.md.",
+			"> **Status:** read-only since 2026-11-25.",
+			"> **GoSree** is no longer maintained.",
+			"> GoSree has been archived.",
+			"> The project is currently unmaintained.",
+			"> This repo is now read-only.",
+		} {
+			docs := makeDocs()
+			docs["README.md"] = banner + "\n\n" + docs["README.md"]
+			if issues := checkReadmeLifecycleNotice(docs); len(issues) == 0 {
+				t.Errorf("banner passed: %s", banner)
+			}
+		}
+	})
+
+	t.Run("status note that names the past archive", func(t *testing.T) {
+		docs := makeDocs()
+		docs["README.md"] = "> [!NOTE]\n> **Status: in active development again since December 2026.** GoSree was archived on 2026-11-25 because it missed its own target.\n\n" + docs["README.md"]
+		if issues := checkReadmeLifecycleNotice(docs); len(issues) != 0 {
+			t.Fatalf("the note should not be flagged: %v", issues)
 		}
 	})
 

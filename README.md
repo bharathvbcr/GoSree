@@ -16,6 +16,9 @@
 
 </div>
 
+> [!NOTE]
+> **Status: in active development again since December 2026.** GoSree was archived on 2026-11-25 because it missed its own target: at most 20% of ownership transfers in a reference service should need `//gosree:unsafe`, and 59.3% did. That has not been measured again since; see [`docs/ROADMAP.md`](docs/ROADMAP.md).
+
 ---
 
 **GoSree** (`gosree`) is a suite of static analysis passes built on `golang.org/x/tools/go/analysis` and `golang.org/x/tools/go/ssa`—paired with an in-process **Rust CFG/SSA monotone fixpoint engine** (`rust/gosree-errsolve`) hosted via **Gusset** (`internal/gusseterr`)—that brings Rust-style memory safety, reference capabilities (`\iso`, `\imm`, `\mub`, `\rob`), mutex lockset verification (`guarded_by`, `holds`), second-class borrow checking with Non-Lexical Lifetimes (NLL), and `Result<T, E>` error-handling discipline (`ERR001`–`ERR005`) to ordinary Go.
