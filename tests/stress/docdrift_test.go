@@ -72,9 +72,15 @@ var (
 		"rust/gosree-errsolve/benches/solver.rs",
 		"passes/errcheck/bench_test.go",
 	}
+
+	staleArchiveNoticeREs = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\bthis\s+(?:repository|repo|project)\s+is\s+(?:archived|read-only|unmaintained|no\s+longer\s+maintained)\b`),
+		regexp.MustCompile(`(?i)\bread-only\s+and\s+(?:unmaintained|no\s+longer\s+maintained)\b`),
+		regexp.MustCompile(`(?im)^\s*(?:>\s*)*(?:\*\*|__)?archived\s+on\s+\d{4}-\d{2}-\d{2}\b`),
+	}
 )
 
-// TestDocDrift guards against documentation drift for four deterministic invariants:
+// TestDocDrift guards against documentation drift for five deterministic invariants:
 //  1. Build docs (README.md, PROJECT.md, docs/TOOLING_AND_ERASURE.md, docs/ERROR_DISCIPLINE.md)
 //     must reference scripts/stage-gusset.sh and the -L archive path declared in
 //     internal/gusseterr/engine_unix.go.
@@ -86,6 +92,7 @@ var (
 //     use current mode-qualified sub-benchmark names covering all sweep sizes and custom metrics,
 //     record median and spread statistics rather than single-best timing, and match README.md and
 //     docs/ERROR_DISCIPLINE.md references.
+//  5. README.md must not carry a stale archive, read-only, or unmaintained repository notice.
 func TestDocDrift(t *testing.T) {
 	if os.Getenv(rootsEnv) != "" {
 		t.Skip("doc drift check requires the full stress suite (GOSREE_STRESS_ROOTS is set)")
@@ -225,6 +232,17 @@ func TestDocDrift(t *testing.T) {
 			sweepSizes:      sweepSizes,
 		}
 		for _, issue := range checkBenchmarkDocs(in) {
+			t.Error(issue)
+		}
+	})
+
+	t.Run("ReadmeLifecycleNotice", func(t *testing.T) {
+		readmePath := filepath.Join(repoRoot, "README.md")
+		b, err := os.ReadFile(readmePath)
+		if err != nil {
+			t.Fatalf("reading %s: %v", readmePath, err)
+		}
+		for _, issue := range checkReadmeLifecycleNotice(map[string]string{"README.md": string(b)}) {
 			t.Error(issue)
 		}
 	})
@@ -537,6 +555,57 @@ func TestDocDriftBenchmarkDocsDetectsDrift(t *testing.T) {
 		in.readme += " fastest of 6 runs: 9.4 ms."
 		if issues := checkBenchmarkDocs(in); len(issues) == 0 {
 			t.Fatal("expected drift error when README.md reports fastest-of-N timing")
+		}
+	})
+}
+
+func checkReadmeLifecycleNotice(docs map[string]string) []string {
+	var issues []string
+	content := docs["README.md"]
+	for _, re := range staleArchiveNoticeREs {
+		if match := re.FindString(content); match != "" {
+			issues = append(issues, "README.md: contains stale archive/unmaintained notice "+strconv.Quote(strings.TrimSpace(match)))
+		}
+	}
+	return issues
+}
+
+func TestDocDriftReadmeLifecycleNoticeDetectsDrift(t *testing.T) {
+	makeDocs := func() map[string]string {
+		return map[string]string{
+			"README.md": "# GoSree\n\nRead-Only Borrow (`\\rob`) and measured on an archived commit.\n",
+			filepath.Join("docs", "ROADMAP.md"): "The project should be abandoned if a net/http reference service has a hatch ratio above 20%.\n" +
+				"**Analysis stack, 2026-12-19: what no longer matches the figures above.**\n",
+		}
+	}
+
+	t.Run("clean README and historical ROADMAP notes", func(t *testing.T) {
+		if issues := checkReadmeLifecycleNotice(makeDocs()); len(issues) != 0 {
+			t.Fatalf("clean baseline reported issues: %v", issues)
+		}
+	})
+
+	t.Run("reintroduced archive banner in README", func(t *testing.T) {
+		docs := makeDocs()
+		docs["README.md"] = "> [!IMPORTANT]\n> **Archived on 2026-11-25. This repository is read-only and no longer maintained.**\n\n" + docs["README.md"]
+		if issues := checkReadmeLifecycleNotice(docs); len(issues) == 0 {
+			t.Fatal("expected drift error when stale archive banner is reintroduced in README.md")
+		}
+	})
+
+	t.Run("brief historical reactivation note in README", func(t *testing.T) {
+		docs := makeDocs()
+		docs["README.md"] += "\nGoSree was briefly archived on 2026-11-25 and resumed active maintenance on 2026-12-19.\n"
+		if issues := checkReadmeLifecycleNotice(docs); len(issues) != 0 {
+			t.Fatalf("historical reactivation note in README.md should not be flagged: %v", issues)
+		}
+	})
+
+	t.Run("archive wording in ROADMAP is ignored", func(t *testing.T) {
+		docs := makeDocs()
+		docs[filepath.Join("docs", "ROADMAP.md")] += "\nArchived on 2026-11-25. This repository is read-only and no longer maintained.\n"
+		if issues := checkReadmeLifecycleNotice(docs); len(issues) != 0 {
+			t.Fatalf("historical archive wording in docs/ROADMAP.md should not be flagged: %v", issues)
 		}
 	})
 }
