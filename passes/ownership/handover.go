@@ -395,7 +395,7 @@ func pathFrom(addr, v ssa.Value) (string, bool) {
 		if valueOf(addr) == v {
 			return path, true
 		}
-		switch x := addr.(type) {
+		switch x := valueOf(addr).(type) {
 		case *ssa.FieldAddr:
 			path = fmt.Sprintf(".%d;%s", x.Field, path)
 			addr = x.X
@@ -410,6 +410,38 @@ func pathFrom(addr, v ssa.Value) (string, bool) {
 			return "", false
 		}
 	}
+}
+
+// rootOf returns the value that v is reached from by fields and constant indices, and how: w and the path of J for
+// &w.J. Any other value is its own root.
+func rootOf(v ssa.Value) (root ssa.Value, path string) {
+	root = valueOf(v)
+	for at := root; ; at = root {
+		switch x := at.(type) {
+		case *ssa.FieldAddr:
+			root = valueOf(x.X)
+		case *ssa.IndexAddr:
+			if _, ok := x.Index.(*ssa.Const); ok {
+				root = valueOf(x.X)
+			}
+		}
+		if root == at {
+			path, _ = pathFrom(v, root)
+			return root, path
+		}
+	}
+}
+
+// below returns as, which are of the memory at path, as seen from where path starts.
+func below(path string, as []touch) []touch {
+	if path == "" {
+		return as
+	}
+	out := make([]touch, len(as))
+	for i, a := range as {
+		out[i] = touch{path + a.path, a.write}
+	}
+	return out
 }
 
 type paramOf struct {
@@ -443,7 +475,6 @@ func (st *state) touches(ins ssa.Instruction, v ssa.Value, open map[paramOf]bool
 		return []touch{called}
 	}
 	var out []touch
-	in := func(fn *ssa.Function, v ssa.Value) { out = append(out, st.touchesIn(fn, v, open)...) }
 	var fn *ssa.Function
 	switch f := valueOf(f).(type) {
 	case *ssa.Function:
@@ -454,14 +485,22 @@ func (st *state) touches(ins ssa.Instruction, v ssa.Value, open map[paramOf]bool
 			fn, args = m, append([]ssa.Value{f.Bindings[0]}, args...)
 			break
 		}
-		in(fn, v)
+		out = st.touchesIn(fn, v, open)
+		for k, b := range f.Bindings {
+			if b == v { // a variable, which fn has another name for
+				out = append(out, st.touchesIn(fn, fn.FreeVars[k], open)...)
+			}
+		}
 	}
 	if fn = canonicalBodyFn(fn); fn == nil {
 		return out
 	}
 	for k, a := range args {
-		if k < len(fn.Params) && valueOf(a) == v {
-			in(fn, fn.Params[k])
+		if k >= len(fn.Params) {
+			break
+		}
+		if path, ok := pathFrom(a, v); ok {
+			out = append(out, below(path, st.touchesIn(fn, fn.Params[k], open))...)
 		}
 	}
 	return out
@@ -522,8 +561,8 @@ func (st *state) startedWith(fn *ssa.Function, i int) []touch {
 		found := false
 		if _, called := c.(*ssa.Call); called && callee != nil {
 			for k, a := range c.Common().Args {
-				if valueOf(a) == v {
-					as := st.startedWith(canonicalBodyFn(callee), k)
+				if path, ok := pathFrom(a, v); ok {
+					as := below(path, st.startedWith(canonicalBodyFn(callee), k))
 					out = appendNew(out, as)
 					found = found || len(as) > 0
 				}
@@ -557,7 +596,8 @@ func startsNow(fn *ssa.Function) bool {
 }
 
 // handedTo is an argument that a call hands to a function which uses it on a goroutine, or what a closure that
-// is such an argument captures.
+// is such an argument captures. For the address of a field, v is what the
+// field is part of.
 type handedTo struct {
 	v        ssa.Value
 	to       *ssa.Function
@@ -587,7 +627,8 @@ func (st *state) handedOver(call *ssa.Call) []handedTo {
 			out = append(out, st.capturedUses(args[h.arg], to)...)
 		}
 		if as = slices.DeleteFunc(slices.Clone(as), func(a touch) bool { return a == called }); len(as) > 0 {
-			out = append(out, handedTo{v: valueOf(args[h.arg]), to: to, does: as})
+			root, path := rootOf(args[h.arg])
+			out = append(out, handedTo{v: root, to: to, does: below(path, as)})
 		}
 	}
 	if st.handedCache == nil {
@@ -636,7 +677,8 @@ func (st *state) capturedUses(v ssa.Value, to *ssa.Function) (out []handedTo) {
 	}
 	add := func(fn *ssa.Function, inside, outside ssa.Value) {
 		if as := st.touchesIn(fn, inside, map[paramOf]bool{}); len(as) > 0 {
-			out = append(out, handedTo{v: outside, to: to, does: as, captured: true})
+			root, path := rootOf(outside)
+			out = append(out, handedTo{v: root, to: to, does: below(path, as), captured: true})
 		}
 	}
 	fn := mc.Fn.(*ssa.Function)

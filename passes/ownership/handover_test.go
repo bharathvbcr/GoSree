@@ -993,7 +993,7 @@ func d1(p *pool) int { r := &R{}; lib3.Run(p.load, func(*R) { p.shut() }, r); re
 
 func d2(p *pool) int { r := &R{}; lib3.Run2(p.load, func(*R) { p.shut() }, r); return r.N }
 
-func race1() { j := &Job{}; lib3.Apply((*Job).start, j); j.done = false }
+func race1() { j := &Job{}; lib3.Apply((*Job).start, j); j.done = false } // want "SAFE003: .* which uses it on a goroutine"
 func race2() { r := &runner{}; lib3.Apply((*runner).start, r); r.done = false } // want "SAFE003: .* which uses it on a goroutine"
 func race3(p *pool) {
 	r := &R{}
