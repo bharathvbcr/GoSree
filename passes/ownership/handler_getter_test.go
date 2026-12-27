@@ -17,6 +17,7 @@ import (
 // and had one result, so every getter below hid the write. The callee's summary links its result to
 // its receiver; the walk reads it now, at the result's own index.
 func TestHandlerWriteThroughGetterOfAnotherPackage(t *testing.T) {
+	t.Parallel()
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"getter/dep/dep.go": `package dep
 
@@ -114,6 +115,7 @@ func register(mux *http.ServeMux) {
 // shared loop. A new wrapper around the loop is not the loop: writing the wrapper's own field is
 // clean. Writing through the wrapper to the loop is a write this walk still does not see.
 func TestHandlerWriteThroughRecursiveGetter(t *testing.T) {
+	t.Parallel()
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{"getterrec/getterrec.go": `package getterrec
 
 import "net/http"
@@ -269,6 +271,7 @@ func TestHandlerWriteGetterChainTerminates(t *testing.T) {
 		"leads to a new loop":      {"&loop{}", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			shallow := analyse(t, 1, c.leaf, c.want)
 			deep := analyse(t, depth, c.leaf, c.want)
 			if limit := 3*shallow + 10*time.Second; deep > limit {

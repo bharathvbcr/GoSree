@@ -82,10 +82,19 @@ func aliasJoin() {
 }
 
 // Impersonation: a local package called errgroup with an errgroup-shaped Group. Its FullName is
-// "(*sp_table/errgroup.Group).Go", so it gets no Wait join; summary propagation sees that Go
-// starts its callback on a goroutine and flags the post-spawn use of j.
+// "(*sp_table/errgroup.Group).Go", so it is not the table that says what its Wait joins, but the bodies
+// of its Go and Wait: they count with a WaitGroup, so the use of j after Wait is after the callback.
 func lookalike() {
 	var g errgroup.Group
+	j := &Job{}
+	g.Go(func() error { j.ID = 2; return nil })
+	_ = g.Wait()
+	j.ID = 1
+}
+
+// The same names, but this Wait waits for nothing.
+func lookalikeLoose() {
+	var g errgroup.Loose
 	j := &Job{}
 	g.Go(func() error { j.ID = 2; return nil })
 	_ = g.Wait()

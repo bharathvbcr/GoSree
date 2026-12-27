@@ -13,6 +13,7 @@ import (
 // to, including through dup and pack. The SAFE002 and SAFE003 reports are about users, which every handler
 // here has.
 func TestCloneReads(t *testing.T) {
+	t.Parallel()
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"clones/clones.go": `package clones
 

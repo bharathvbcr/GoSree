@@ -11,6 +11,7 @@ import "testing"
 // context.Context, context.CancelFunc and net.Listener are in the same list but still report,
 // because an interface field is not a read-only shareable place here; they are pinned as hits.
 func TestSyncOrChanFieldOfAParameterIsAKnownMiss(t *testing.T) {
+	t.Parallel()
 	if got := advDiagLines(t, `package p
 
 type T struct{ n int }
