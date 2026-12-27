@@ -1681,13 +1681,15 @@ func (g *graph) applyCallEffects(ins ssa.Instruction, cc *ssa.CallCommon, argIdx
 		}
 		return
 	}
-	if eff.checkForwarded {
+	tr, hasForwardedTransfer := eff.rc.transferArg(argIdx)
+	hasTransfer := (hasForwardedTransfer && tr.kind.emitsTransfer()) || eff.summaryKind.emitsTransfer()
+	if eff.checkForwarded && (eff.leaks || hasTransfer) {
 		if e := g.forwardedEscape(ins, cc, argIdx, a, eff.forwardMsg); e.byContract != 0 {
 			g.add(an, e)
 			return
 		}
 	}
-	if tr, ok := eff.rc.transferArg(argIdx); ok && tr.kind.emitsTransfer() {
+	if hasForwardedTransfer && tr.kind.emitsTransfer() {
 		g.emitTransferEffect(ins, argIdx, a, tr.kind, tr.slot, tr.targetName, viaHelper)
 		return
 	}
