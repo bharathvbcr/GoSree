@@ -63,14 +63,16 @@ const (
 	// channel, a select, a mutex or cond, or a join shape the rule does not accept. The separate
 	// category keeps that class measurable.
 	UseAfterSynced = "SAFE003-forkjoin"
-	// HandlerWriteCut, ImmCut and GlobalCut are reported, under SAFE008, SAFE005 and SAFE006, where
+	// HandlerWriteCut, ImmCut, GlobalCut and GuardCut are reported, under SAFE008, SAFE005, SAFE006 and
+	// SAFE009, where
 	// the check reached one of its bounds before it finished (handlerStepLimit, rootWalkBudget,
-	// immMaxRounds, globalWalkBudget): it found nothing there and did not rule anything out. A check
+	// rootSolveBudget, immMaxRounds, globalWalkBudget): it found nothing there and did not rule anything out. A check
 	// that stopped early must not read as one that passed. The separate categories keep these apart
 	// from the findings, in the counts and in de-duplication.
 	HandlerWriteCut = "SAFE008-incomplete"
 	ImmCut          = "SAFE005-incomplete"
 	GlobalCut       = "SAFE006-incomplete"
+	GuardCut        = "SAFE009-incomplete"
 	// TransferCut is reported, under SAFE002, at a call whose callees could not all be found
 	// because the trace of a called value was cut (originDepth, originBudget) while it passes an
 	// argument one of them could publish: whether the call gives that argument away is known only
@@ -93,7 +95,7 @@ var Analyzer = &analysis.Analyzer{
 	Doc:       "check moves of memory between goroutines, package-variable mutation, //gosree:imm types, handler writes, atomic discipline, promises of interface methods, and borrow escapes (SAFE002-SAFE006, SAFE008-SAFE011, CAP003)",
 	Run:       run,
 	Requires:  []*analysis.Analyzer{annot.Analyzer, buildssa.Analyzer},
-	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(InterfaceFact), new(GlobalFact), new(IfaceEffectFact)},
+	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(FrozenFact), new(InterfaceFact), new(GlobalFact), new(IfaceEffectFact), new(GlobalVarFact)},
 	// Stats is returned so harnesses can count escape hatches without parsing output.
 	ResultType: reflect.TypeFor[*Stats](),
 }
@@ -131,6 +133,10 @@ type Stats struct {
 	// named by //gosree:iso. Both are checked claims too.
 	Imm int `json:"imm_types"`
 	Iso int `json:"iso_params"`
+	// Frozen counts //gosree:frozen directives (constructors, local bindings, and package variables)
+	// and ReadOnly counts //gosree:ro struct fields. Both are checked claims, not escape hatches.
+	Frozen   int `json:"frozen_directives"`
+	ReadOnly int `json:"readonly_directives"`
 }
 
 // observeRelease, when set (by tests only), receives the metrics of each package's release
@@ -200,6 +206,13 @@ type state struct {
 	contracts      *contractIndex
 	globalWrites   map[*ssa.Global][]token.Pos
 	mutatedGlobals map[*ssa.Global]bool
+	foreignWrites  []foreignWrite            // writes to variables of other packages (globals_foreign.go)
+	stores         map[*ssa.Function][]bool  // storesTo
+	fills          *fillState                // fillsResult
+	localUses      map[*ssa.Alloc]*localUses // localstores.go
+	localLoads     map[localLoadKey]localValues
+	openGlobals    map[*ssa.Global]bool // openOrigin
+	leads          map[leadKey]memUse   // leadsBy
 	// globalFns are the functions collectGlobalMutations read; escapedGlobals is built from them
 	// the first time globalEscapes is asked, and is nil until then.
 	globalFns      []*ssa.Function
@@ -216,7 +229,10 @@ type state struct {
 	immIn map[types.Type]types.Type
 	// loadWalk is the walk the shared-load check follows values back with, and forwardedCalls are
 	// the calls inside synthesised wrappers that it checked at the calls entering them (forward.go).
-	loadWalk       *rootWalk
+	loadWalk *rootWalk
+	// sumWalk is the walk SAFE008 and writtenSlots ask (summaryWalk): it reads summaries, which
+	// loadWalk does not.
+	sumWalk        *rootWalk
 	forwardedCalls map[ssa.Instruction]bool
 
 	// litBindings and litBorrows memoise the closure lookups of findBorrowsInLitInSyntax, so the
@@ -241,6 +257,28 @@ type state struct {
 	// immSeen is a reusable scratch map for checkImmWrite/checkImmStore.
 	immSeen map[ssa.Value]bool
 
+	// frozenFuncObjs holds verified //gosree:frozen constructors of this package.
+	frozenFuncObjs map[*types.Func]bool
+	// frozenAlone holds those of them whose results nothing else can write or find (FrozenFact.Alone).
+	frozenAlone map[*types.Func]bool
+	// frozenGlobals holds verified //gosree:frozen package variables of this package.
+	frozenGlobals map[*ssa.Global]bool
+	// frozenLocalRegions maps each function to the Steensgaard region roots verified frozen at a
+	// local //gosree:frozen freeze point, along with the freeze instruction and its after-mask.
+	frozenLocalRegions map[*ssa.Function]map[*node]*frozenRegion
+	// foreignGuarded: the package names a guarded variable of another package (usesForeignGuarded).
+	foreignGuarded bool
+	// frozenShared holds the regions that goroutines and the function that froze them may read at
+	// the same time (sharedFrozen).
+	frozenShared map[*node]bool
+	// hasImportedFrozen is true when any imported package exported a FrozenFact.
+	hasImportedFrozen bool
+
+	// effects and effectStack are for effectOf, effectIns for effectInstrs.
+	effects     map[effectKey]memEffect
+	effectStack []effectKey
+	effectIns   map[*graph][]ssa.Instruction
+
 	// ifaceContracts caches InterfaceFact for local and imported named interfaces.
 	ifaceContracts map[*types.TypeName]*InterfaceFact
 	// ifaceEffects caches the promises of other packages' interface methods; nil for none.
@@ -258,11 +296,16 @@ type state struct {
 	// wrappers, wgFields and plainFns cache wrapperOf, wgFieldOK and plain.
 	plainFns map[plainKey]bool
 	wrappers map[*ssa.Function]*wrapperEffects
+	// together and apart cache runsTogether and runsApart.
+	together map[*ssa.Function][]ParamPair
+	apart    map[*ssa.Function][]ParamPair
 	wgFields map[*types.Var]bool
 	// globalFacts caches imported GlobalFact for package-level function variables.
 	globalFacts map[*types.Var]*GlobalFact
 	// ifaceCallCache memoizes interfaceCallTargets per CallCommon.
 	ifaceCallCache map[*ssa.CallCommon]ifaceCallRes
+	// forwardsSeen memoizes importedCallForwards.
+	forwardsSeen map[*ssa.Function][]CallForwardRule
 }
 
 func (st *state) usesOfAddress(addr ssa.Value) cellUses {
@@ -354,6 +397,8 @@ func run(pass *analysis.Pass) (any, error) {
 	st.stats.Guarded = len(st.ix.Guarded)
 	st.stats.Holds = st.ix.HoldsDirectives()
 	st.stats.Iso = len(st.ix.IsoVars)
+	st.stats.Frozen = st.ix.FrozenDirectives()
+	st.stats.ReadOnly = st.ix.ReadOnlyDirectives()
 	st.validateImm()
 	for _, ok := range st.imm {
 		if ok {
@@ -361,6 +406,12 @@ func run(pass *analysis.Pass) (any, error) {
 		}
 	}
 	st.cls = st.newClassifier()
+	for _, f := range pass.AllObjectFacts() {
+		if _, ok := f.Fact.(*FrozenFact); ok {
+			st.hasImportedFrozen = true
+			break
+		}
+	}
 
 	fns := sourceFuncs(st.ssa)
 	st.localGuards = st.guardedCells(fns)
@@ -368,14 +419,28 @@ func run(pass *analysis.Pass) (any, error) {
 	st.computeSummaries(fns)
 	st.buildLocalInterfaceContracts()
 	st.collectGlobalMutations(fns)
+	st.validateFrozenGlobals()
+	st.validateFrozenFuncs(fns)
 	st.exportFacts(fns)
 
+	inlined := map[*ssa.Function]bool{}
 	for _, fn := range fns {
 		if len(fn.Blocks) == 0 {
 			continue
 		}
-		g := st.graphOf(fn)
-		st.checkTransfers(g)
+		// A literal inlined into the function around it, which comes first in fns, was checked there.
+		if !inlined[fn] {
+			g := st.graphOf(fn)
+			st.validateFrozenLocals(g)
+			st.shareInlinedLocals(g)
+			st.shareFrozenResults(g)
+			st.checkTransfers(g)
+			for _, lit := range g.inlinedFuncs {
+				inlined[lit] = true
+			}
+		} else if len(st.ix.FrozenLocals) > 0 {
+			st.validateFrozenLocals(st.graphOf(fn)) // the function around it leaves these to the literal
+		}
 		st.checkImmStores(fn)
 		st.checkInterfaceConformance(fn)
 		st.checkPromises(fn)
@@ -400,6 +465,28 @@ func (st *state) newClassifier() *kinds.Classifier {
 		var f ImmFact
 		return st.pass.ImportObjectFact(tn, &f) && f.Imm
 	})
+}
+
+func (st *state) isFrozenFuncObj(fn *types.Func) bool {
+	if fn == nil {
+		return false
+	}
+	fn = fn.Origin()
+	if fn.Pkg() == st.pass.Pkg {
+		return st.frozenFuncObjs[fn]
+	}
+	var f FrozenFact
+	return st.pass.ImportObjectFact(fn, &f) && f.Frozen
+}
+
+// isFrozenAlone reports whether nothing but the caller has what the verified constructor fn returns.
+func (st *state) isFrozenAlone(fn *types.Func) bool {
+	fn = fn.Origin()
+	if fn.Pkg() == st.pass.Pkg {
+		return st.frozenAlone[fn]
+	}
+	var f FrozenFact
+	return st.pass.ImportObjectFact(fn, &f) && f.Alone
 }
 
 func sourceFuncs(ssaRes *buildssa.SSA) []*ssa.Function {
@@ -487,10 +574,15 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			}
 		} else {
 			f.Leaks = append([]bool(nil), s.leakParam...)
-			f.Spawns = append([]bool(nil), s.spawnParam...)
+			f.Spawns = make([]bool, len(fn.Params))
 			f.SyncCall = append([]bool(nil), s.syncCallParam...)
-			f.Crosses = append([]bool(nil), s.crossesParam...)
-			f.Moves = append([]bool(nil), s.movesParam...)
+			f.Crosses = make([]bool, len(fn.Params))
+			f.Moves = make([]bool, len(fn.Params))
+			for i := range fn.Params {
+				f.Spawns[i] = s.spawns(i)
+				f.Moves[i] = s.moves(i)
+				f.Crosses[i] = s.crosses(i)
+			}
 			f.Writes = append([]bool(nil), s.writeParam...)
 			f.Reads = append([]bool(nil), s.readParam...)
 			f.ReflectsStruct = append([]bool(nil), s.reflectParam...)
@@ -509,6 +601,22 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			if acq != nil {
 				f.Acquires = append([]acquire(nil), acq[fn]...)
 			}
+			for _, r := range st.callForwardsOf(fn) {
+				// Nothing is moved with a value that is safe to share, such as the string of io.WriteString.
+				if r.ArgParam < len(fn.Params) && !st.cls.Shareable(fn.Params[r.ArgParam].Type()) {
+					f.CallForwards = append(f.CallForwards, r)
+				}
+			}
+		}
+		if !s.pessimistic && slices.Contains(f.Crosses, true) {
+			f.Together, f.Apart = st.runsTogether(fn), st.runsApart(fn)
+		}
+		f.GlobalResult = st.globalResults(fn)
+		if s := st.storesTo(fn); slices.Contains(s, true) {
+			f.Stores = slices.Clone(s)
+		}
+		if !s.pessimistic {
+			f.Proven = st.proven(fn, s)
 		}
 		st.pass.ExportObjectFact(obj, f)
 	}
@@ -517,8 +625,27 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			st.pass.ExportObjectFact(tn, &ImmFact{Imm: true})
 		}
 	}
+	for fnObj, ok := range st.frozenFuncObjs {
+		if ok && fnObj.Exported() {
+			st.pass.ExportObjectFact(fnObj, &FrozenFact{Frozen: true, Alone: st.frozenAlone[fnObj]})
+		}
+	}
+	for g, ok := range st.frozenGlobals {
+		if !ok {
+			continue
+		}
+		if obj, ok := g.Object().(*types.Var); ok && obj.Exported() {
+			st.pass.ExportObjectFact(obj, &FrozenFact{Frozen: true})
+		}
+	}
+	for f := range st.ix.ReadOnlyFields {
+		if f.Exported() {
+			st.pass.ExportObjectFact(f, &FrozenFact{Frozen: true})
+		}
+	}
 	st.exportInterfaceFacts()
 	st.exportIfaceEffects()
+	st.exportGlobalVarFacts()
 	st.exportGlobalFacts()
 }
 

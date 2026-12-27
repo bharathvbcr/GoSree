@@ -374,7 +374,7 @@ func (st *state) checkAtomicDiscipline(fns []*ssa.Function) {
 			}
 			st.report(aw.pos, GuardViolation, fmt.Sprintf(
 				"%s is guarded by %s but is written atomically via %s here without holding it (lock %s, or mark %s //gosree:holds %s)",
-				s.name(), s.mu.Name(), aw.callee, s.mu.Name(), where, s.mu.Name()))
+				s.name(), s.guardName(), aw.callee, s.guardName(), where, s.guardName()))
 		}
 	}
 

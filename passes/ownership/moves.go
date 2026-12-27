@@ -3,6 +3,7 @@ package ownership
 import (
 	"go/token"
 	"go/types"
+	"slices"
 
 	"golang.org/x/tools/go/ssa"
 )
@@ -27,6 +28,9 @@ func (st *state) movesParams(fn *ssa.Function, g *graph, out []bool) {
 		first = 1
 	}
 	for _, t := range g.transfers {
+		if t.instr != nil && t.instr.Parent() != fn {
+			continue // in an inlined literal: whether fn joins the goroutine is not followed
+		}
 		if t.held || t.guardedStore || t.lent != nil || isCapContractTransferWhat(t.what) {
 			continue
 		}
@@ -159,6 +163,40 @@ func returnsUnjoined(start ssa.Instruction, joins joinSet) bool {
 		}
 	}
 	return false
+}
+
+// handsBack reports whether the goroutine that ins starts may be done with what it was given when the function
+// around ins returns, or a caller may wait for it: see movesParams, which leaves out the same.
+func (st *state) handsBack(g *graph, ins ssa.Instruction) bool {
+	c, ok := ins.(ssa.CallInstruction)
+	if !ok {
+		return false
+	}
+	fn := g.fnAt(ins)
+	if st.callerMayJoin(fn, ins) {
+		return true
+	}
+	given := slices.Clone(c.Common().Args)
+	for _, v := range append(given, c.Common().Value) {
+		if mc, ok := v.(*ssa.MakeClosure); ok {
+			given = append(given, mc.Bindings...)
+		}
+	}
+	if slices.ContainsFunc(given, func(v ssa.Value) bool {
+		t := v.Type()
+		if p, ok := t.Underlying().(*types.Pointer); ok && carriesSync(p.Elem(), nil) {
+			return true // a captured variable that points to it
+		}
+		return carriesSync(t, nil)
+	}) {
+		return true
+	}
+	for _, t := range g.transfers {
+		if t.instr == ins && returnsUnjoined(ins, st.solvingJoins(g.fn, g, t)) {
+			return false
+		}
+	}
+	return true
 }
 
 // callerMayJoin reports whether the goroutine or callback that ins starts is given a channel or a

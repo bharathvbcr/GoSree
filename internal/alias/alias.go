@@ -162,6 +162,14 @@ func (g *Graph[P]) Lookup(v ssa.Value) *Node[P] {
 	return n.Find()
 }
 
+// Bind associates v directly with n (which may be nil to mark v untracked).
+func (g *Graph[P]) Bind(v ssa.Value, n *Node[P]) {
+	if v == nil {
+		return
+	}
+	g.nodes[v] = n
+}
+
 // Nodes returns the underlying value-to-node map for read-only iteration.
 // Callers must not mutate the returned map.
 func (g *Graph[P]) Nodes() map[ssa.Value]*Node[P] {

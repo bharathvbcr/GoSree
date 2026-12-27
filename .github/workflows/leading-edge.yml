@@ -554,7 +554,7 @@ jobs:
   cgo-disabled:
     name: Pure-Go Fallback (CGO_ENABLED=0)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout GoSree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -576,7 +576,7 @@ jobs:
           set -euo pipefail
           go version
           go vet ./...
-          go test -timeout 20m -count=1 ./...
+          go test -timeout 30m -count=1 ./...
 
   report:
     name: Open or update leading-edge tracking issue

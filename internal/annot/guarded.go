@@ -13,8 +13,9 @@ import (
 // struct (an embedded sync.Mutex is "Mutex"); for a package variable, another package variable; for a
 // local, a variable in scope at its declaration (a local of this or an enclosing function, or a
 // package variable). It must be a sync.Mutex or sync.RWMutex held by value, so "the same mutex" is a
-// question about paths, not about pointers. A guarded field or package variable must be unexported:
-// its accesses are checked in this package only.
+// question about paths, not about pointers. A guarded field must be unexported: its accesses
+// are checked in this package only. Those of an exported package variable are checked in the packages
+// that import this one too (GlobalVarFact in passes/ownership).
 func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string, structOf map[*ast.Field]*ast.StructType, malformed func(string, ...any)) {
 	parts := splitNames(args)
 	if len(parts) == 0 || !isIdent(parts[0]) {
@@ -143,11 +144,17 @@ func applyGuardedBy(pass *analysis.Pass, ix *Index, target ast.Node, args string
 		case v == mu:
 			malformed("//gosree:guarded_by: %s cannot guard itself", v.Name())
 			return
-		case v.Exported() && (v.IsField() || v.Parent() == pass.Pkg.Scope()):
-			malformed("//gosree:guarded_by on exported %s: accesses are checked in this package only, so guard an unexported field or variable", v.Name())
+		case v.Exported() && v.IsField():
+			malformed("//gosree:guarded_by on exported %s: accesses are checked in this package only, so guard an unexported field", v.Name())
 			return
 		case ix.Guarded[v] != nil:
 			malformed("//gosree:guarded_by on %s repeats an earlier guard (by %s): one guard per variable", v.Name(), ix.Guarded[v].Name())
+			return
+		case ix.ReadOnlyFields[v].IsValid():
+			malformed("//gosree:guarded_by on %s conflicts with an earlier //gosree:ro: a field is either guarded or read-only, not both", v.Name())
+			return
+		case ix.FrozenVars[v].IsValid():
+			malformed("//gosree:guarded_by on %s conflicts with an earlier //gosree:frozen: a variable is either guarded or frozen, not both", v.Name())
 			return
 		}
 	}
@@ -293,12 +300,12 @@ func fieldOf(t types.Type, name string) *types.Var {
 func notValueMutex(t types.Type) string {
 	t = types.Unalias(t)
 	if p, ok := t.(*types.Pointer); ok {
-		if isSyncMutex(p.Elem()) {
+		if IsSyncMutex(p.Elem()) {
 			return "is a pointer to a mutex; use a mutex held by value"
 		}
 		return "is not a sync.Mutex or sync.RWMutex"
 	}
-	if isSyncMutex(t) {
+	if IsSyncMutex(t) {
 		return ""
 	}
 	if n, ok := t.(*types.Named); ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "sync" && n.Obj().Name() == "Locker" {
@@ -307,7 +314,8 @@ func notValueMutex(t types.Type) string {
 	return "is not a sync.Mutex or sync.RWMutex"
 }
 
-func isSyncMutex(t types.Type) bool {
+// IsSyncMutex reports whether t is a sync.Mutex or a sync.RWMutex.
+func IsSyncMutex(t types.Type) bool {
 	n, ok := types.Unalias(t).(*types.Named)
 	if !ok || n.Obj().Pkg() == nil || n.Obj().Pkg().Path() != "sync" {
 		return false

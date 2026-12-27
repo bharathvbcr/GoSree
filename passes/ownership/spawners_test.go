@@ -8,9 +8,9 @@ import (
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/analysis/checker"
 	"golang.org/x/tools/go/packages"
 
+	"github.com/bharathvbcr/gosree/internal/sharedstd"
 	"github.com/bharathvbcr/gosree/passes/ownership"
 )
 
@@ -41,7 +41,7 @@ func runOwnershipTempModule(t *testing.T, src string) []string {
 		Env: append(os.Environ(),
 			"GO111MODULE=on", "GOFLAGS=-mod=mod", "GOPROXY=off", "GOWORK=off", "GOTOOLCHAIN=local"),
 	}
-	pkgs, err := packages.Load(cfg, "./...")
+	pkgs, err := sharedstd.Load(cfg, "./...")
 	if err != nil {
 		t.Fatalf("packages.Load: %v", err)
 	}
@@ -50,7 +50,7 @@ func runOwnershipTempModule(t *testing.T, src string) []string {
 			t.Fatalf("%s: %v", p.PkgPath, e)
 		}
 	}
-	g, err := checker.Analyze([]*analysis.Analyzer{ownership.Analyzer}, pkgs, nil)
+	g, err := sharedstd.Analyze([]*analysis.Analyzer{ownership.Analyzer}, pkgs, nil)
 	if err != nil {
 		t.Fatalf("Analyze: %v", err)
 	}
