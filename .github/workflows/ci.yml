@@ -653,6 +653,26 @@ jobs:
           fi
           echo "BENCH_BASE=$BASE_SHA" >> "$GITHUB_ENV"
 
+          build_rust_solver_bench() {
+            local dest=$1
+            local bin
+            bin="$(cargo bench --manifest-path rust/Cargo.toml --locked -p gosree-errsolve --bench solver --no-run --message-format=json | python3 -c '
+          import json, sys
+          exe = ""
+          for line in sys.stdin:
+              try:
+                  msg = json.loads(line)
+              except json.JSONDecodeError:
+                  continue
+              t = msg.get("target") or {}
+              if msg.get("reason") == "compiler-artifact" and t.get("name") == "solver" and "bench" in (t.get("kind") or []) and msg.get("executable"):
+                  exe = msg["executable"]
+          print(exe)
+          ')"
+            test -x "$bin" || { echo "::error title=Rust solver benchmark binary missing::could not locate compiled solver benchmark binary for $dest"; exit 1; }
+            cp "$bin" "$dest"
+          }
+
           bash scripts/build-gusset.sh
           # -count=1: a cached pass of this test writes no file. Self-hosted runners keep the
           # Go test cache between jobs but empty RUNNER_TEMP, so a cache hit leaves no frame.
@@ -661,6 +681,7 @@ jobs:
           go test -c -o "$RUNNER_TEMP/new-gusseterr.test" ./internal/gusseterr
           go test -c -o "$RUNNER_TEMP/new-errcheck.test" ./passes/errcheck
           go test -c -o "$RUNNER_TEMP/new-cap.test" ./cap
+          build_rust_solver_bench "$RUNNER_TEMP/new-solver.bench"
 
           # A self-hosted runner keeps the checkout between jobs but empties RUNNER_TEMP,
           # so a previous run's base worktree is registered and missing; clear it first.
@@ -677,6 +698,7 @@ jobs:
             go test -c -o "$RUNNER_TEMP/old-gusseterr.test" ./internal/gusseterr
             go test -c -o "$RUNNER_TEMP/old-errcheck.test" ./passes/errcheck
             go test -c -o "$RUNNER_TEMP/old-cap.test" ./cap
+            build_rust_solver_bench "$RUNNER_TEMP/old-solver.bench"
           )
 
       - name: Benchmark both, interleaved
@@ -685,19 +707,22 @@ jobs:
         run: |
           set -euo pipefail
           bench_side() {
-            local tag=$1 dir=$2 out=$3
+            local tag=$1 dir=$2 out=$3 rust_out=$4
             local common=(-test.run '^$' -test.benchtime=250ms -test.count=1 -test.benchmem)
             {
               (cd "$dir/internal/gusseterr" && GUSSETERR_BENCH_FRAME="$RUNNER_TEMP/bench.frame" "$RUNNER_TEMP/$tag-gusseterr.test" "${common[@]}" -test.bench '^(BenchmarkSolvePackageAB|BenchmarkSolveFrameFile)$')
               (cd "$dir/passes/errcheck" && "$RUNNER_TEMP/$tag-errcheck.test" "${common[@]}" -test.bench '^BenchmarkShadowScan$')
               (cd "$dir/cap" && "$RUNNER_TEMP/$tag-cap.test" "${common[@]}" -test.bench '^(BenchmarkBorrowMut|BenchmarkMove)$')
             } >> "$out"
+            "$RUNNER_TEMP/$tag-solver.bench" --rounds 6 >> "$rust_out"
           }
           : > old.txt
           : > new.txt
+          : > old-rust.txt
+          : > new-rust.txt
           for _ in $(seq 8); do
-            bench_side old "$RUNNER_TEMP/base" old.txt
-            bench_side new "$PWD" new.txt
+            bench_side old "$RUNNER_TEMP/base" old.txt old-rust.txt
+            bench_side new "$PWD" new.txt new-rust.txt
           done
 
       - name: Compare and enforce the 10% threshold
@@ -709,7 +734,18 @@ jobs:
           set -euo pipefail
           benchstat old.txt new.txt | tee delta.txt
           benchstat -format csv old.txt new.txt > delta.csv
-          go run ./tools/ci/benchgate regress -threshold 10 -min-samples 8 delta.csv
+          benchstat old-rust.txt new-rust.txt | tee delta-rust.txt
+          benchstat -format csv old-rust.txt new-rust.txt > delta-rust.csv
+          go run ./tools/ci/benchgate regress \
+            -min-samples 8 \
+            -metric sec/op=10 \
+            -metric B/op=10 \
+            -metric rust-live-B=10 \
+            delta.csv
+          go run ./tools/ci/benchgate regress \
+            -min-samples 8 \
+            -metric sec/op=10 \
+            delta-rust.csv
 
       - name: Benchmark this revision (no base)
         if: env.BENCH_BASE == ''
@@ -726,6 +762,10 @@ jobs:
           GUSSETERR_BENCH_FRAME="$RUNNER_TEMP/bench.frame" go test -run '^$' -bench '^(BenchmarkSolvePackageAB|BenchmarkSolveFrameFile)$' -benchtime=250ms -benchmem -count=8 ./internal/gusseterr > new.txt
           go test -run '^$' -bench '^BenchmarkShadowScan$' -benchtime=250ms -benchmem -count=8 ./passes/errcheck >> new.txt
           go test -run '^$' -bench '^(BenchmarkBorrowMut|BenchmarkMove)$' -benchtime=250ms -benchmem -count=8 ./cap >> new.txt
+          cargo bench --manifest-path rust/Cargo.toml --locked -p gosree-errsolve --bench solver -- --rounds 8 | tee new-rust.txt
+          for arm in hubChain hubChainClosed hubLadder scatteredTwoChainPackage syntheticMixedCFG; do
+            grep -q "^BenchmarkSolver/${arm}[[:space:]]" new-rust.txt
+          done
 
       - name: Allocation gate
         if: success() || failure()

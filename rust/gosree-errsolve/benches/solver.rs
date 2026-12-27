@@ -21,8 +21,8 @@
 //! `BenchmarkSolver/<arm>\t<iters>\t<ns> ns/op` lines accepted directly by `benchstat`.
 //!
 //! ```text
-//! cargo bench --manifest-path rust/Cargo.toml --locked -p gosree-errsolve
-//! cargo bench --manifest-path rust/Cargo.toml --locked -p gosree-errsolve -- --rounds 10
+//! cargo bench --manifest-path rust/Cargo.toml --locked -p gosree-errsolve --bench solver
+//! cargo bench --manifest-path rust/Cargo.toml --locked -p gosree-errsolve --bench solver -- --rounds 10
 //! ```
 
 #![forbid(unsafe_code)]
