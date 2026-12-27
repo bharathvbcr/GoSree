@@ -297,6 +297,7 @@ type state struct {
 	plainFns map[plainKey]bool
 	// These cache handovers, startedWith and bodyMayWait.
 	handoverCache map[*ssa.Function][]handover
+	handedCache   map[*ssa.Call][]handedTo
 	startedCache  map[paramOf][]touch
 	waiting       map[*ssa.Function]bool
 	wrappers      map[*ssa.Function]*wrapperEffects
