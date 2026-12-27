@@ -206,13 +206,21 @@ type state struct {
 	contracts      *contractIndex
 	globalWrites   map[*ssa.Global][]token.Pos
 	mutatedGlobals map[*ssa.Global]bool
-	foreignWrites  []foreignWrite            // writes to variables of other packages (globals_foreign.go)
-	stores         map[*ssa.Function][]bool  // storesTo
-	fills          *fillState                // fillsResult
-	localUses      map[*ssa.Alloc]*localUses // localstores.go
+	foreignWrites  []foreignWrite             // writes to variables of other packages (globals_foreign.go)
+	stores         map[*ssa.Function][]bool   // storesTo
+	assigned       map[*ssa.Global]bool       // assignedGlobals, of every function
+	origins        map[ssa.Value]originsOf    // writtenOrigins
+	openGlobals    map[*ssa.Global]bool       // openOrigin
+	importing      map[[2]*types.Package]bool // importsPkg
+	initRun        map[*ssa.Function]bool     // initFuncs, for heldAtInit
+	storedAtInit   map[*ssa.Global][]initStore
+	tables         map[*ssa.Global]funcTable   // tableFuncs
+	globalUses     map[*ssa.Function]globalUse // globalUse
+	writtenGlobal  map[*ssa.Function]string    // globalWrittenBy
+	fills          *fillState                  // fillsResult
+	localUses      map[*ssa.Alloc]*localUses   // localstores.go
 	localLoads     map[localLoadKey]localValues
-	openGlobals    map[*ssa.Global]bool // openOrigin
-	leads          map[leadKey]memUse   // leadsBy
+	leads          map[leadKey]memUse // leadsBy
 	// globalFns are the functions collectGlobalMutations read; escapedGlobals is built from them
 	// the first time globalEscapes is asked, and is nil until then.
 	globalFns      []*ssa.Function
@@ -277,6 +285,8 @@ type state struct {
 	// effects and effectStack are for effectOf, effectIns for effectInstrs.
 	effects     map[effectKey]memEffect
 	effectStack []effectKey
+	effectsNow  map[effectKey]memEffect
+	effectOpen  int // the lowest place in effectStack of a question that a cycle left open
 	effectIns   map[*graph][]ssa.Instruction
 
 	// ifaceContracts caches InterfaceFact for local and imported named interfaces.

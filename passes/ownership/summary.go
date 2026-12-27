@@ -161,7 +161,9 @@ type FuncFact struct {
 	// this says that it was seen to.
 	Stores []bool
 	// Proven[i] is what the function is proved not to do with argument i (provenNoWrite and so on, readproof.go).
-	// Writes and Leaks say what was seen, and miss some; this has no bit where that may be so.
+	// Writes and Leaks say what was seen, and miss some; this has no bit where that may be so. As many bytes
+	// again say it of each argument in another way (provenOpaque), and one more behind them is about package variables
+	// (writesGlobal).
 	Proven []byte
 	// Together are the pairs of parameters, functions that Spawns starts among them, that one call runs at the
 	// same time (sharedstart.go). A parameter paired with itself may be started, or given to a goroutine, more than
@@ -604,6 +606,12 @@ func (f *ImmFact) GobDecode(data []byte) error {
 type GlobalVarFact struct {
 	Guarded bool
 	Unsafe  bool
+	// Reset says of an interface variable that its package assigns it outside initialisation, or never, so that
+	// it may hold a value of a type that only an importer knows.
+	Reset bool
+	// Loose says of a mutex that its package may unlock it in a way that an importer cannot tell from the call: in a
+	// method called by an interface, or by another name (mutexUses.hidesUnlock).
+	Loose bool
 	// GuardName is the package variable of the same package that guards it, or "".
 	GuardName string
 }
@@ -621,6 +629,12 @@ func (f *GlobalVarFact) GobEncode() ([]byte, error) {
 	if f.Unsafe {
 		flags |= 1 << 1
 	}
+	if f.Reset {
+		flags |= 1 << 2
+	}
+	if f.Loose {
+		flags |= 1 << 3
+	}
 	return appendStringBytes([]byte{flags}, f.GuardName), nil
 }
 
@@ -629,14 +643,14 @@ func (f *GlobalVarFact) GobDecode(data []byte) error {
 		return errors.New("empty GlobalVarFact payload")
 	}
 	flags := data[0]
-	if flags&^3 != 0 {
+	if flags&^15 != 0 {
 		return errors.New("unknown GlobalVarFact flags")
 	}
 	n, r := binary.Uvarint(data[1:])
 	if r <= 0 || n != uint64(len(data)-1-r) {
 		return errors.New("corrupt GlobalVarFact guard name length")
 	}
-	f.Guarded, f.Unsafe = flags&1 != 0, flags&2 != 0
+	f.Guarded, f.Unsafe, f.Reset, f.Loose = flags&1 != 0, flags&2 != 0, flags&4 != 0, flags&8 != 0
 	f.GuardName = string(data[1+r:])
 	return nil
 }

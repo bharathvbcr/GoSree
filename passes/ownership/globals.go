@@ -572,6 +572,74 @@ func (st *state) checkInitClosures(fns []*ssa.Function) {
 	}
 }
 
+// heldAtInit returns what load, the load of a package variable or of a field of one, may yield, if it is made
+// during initialisation: what is stored there by then. In var origDial = dialFunc, origDial never holds what a
+// function that runs later stores in dialFunc. ok is false for any other load.
+func (st *state) heldAtInit(load *ssa.UnOp) (vals []ssa.Value, ok bool) {
+	g, fields := globalField(load.X)
+	if g == nil || g.Pkg != st.ssa.Pkg {
+		return nil, false
+	}
+	stores := st.initStores()
+	if !st.initRun[load.Parent()] {
+		return nil, false
+	}
+	for _, s := range stores[g] {
+		if slices.Equal(s.fields, fields) {
+			vals = append(vals, s.val)
+		}
+	}
+	return vals, true
+}
+
+// initStore is a store to a package variable, or to a field of it, during initialisation.
+type initStore struct {
+	fields []int // as globalField has them
+	val    ssa.Value
+}
+
+// initStores returns the stores to package variables that are made during initialisation, in the order of the
+// functions they are in. It sets initRun.
+func (st *state) initStores() map[*ssa.Global][]initStore {
+	if st.initRun != nil {
+		return st.storedAtInit
+	}
+	fns := sourceFuncs(st.ssa)
+	st.initRun, st.storedAtInit = st.initFuncs(fns), map[*ssa.Global][]initStore{}
+	if pkgInit := st.ssa.Pkg.Func("init"); pkgInit != nil && !slices.Contains(fns, pkgInit) {
+		fns = append([]*ssa.Function{pkgInit}, fns...)
+	}
+	for _, fn := range fns {
+		if !st.initRun[fn] {
+			continue
+		}
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			if s, ok := ins.(*ssa.Store); ok {
+				if g, fields := globalField(s.Addr); g != nil {
+					st.storedAtInit[g] = append(st.storedAtInit[g], initStore{fields, s.Val})
+				}
+			}
+		})
+	}
+	return st.storedAtInit
+}
+
+// globalField returns the package variable that addr is the address of, or of a field of, and the fields that lead
+// there, last one first. It returns nil if addr is something else.
+func globalField(addr ssa.Value) (g *ssa.Global, fields []int) {
+	for {
+		switch x := addr.(type) {
+		case *ssa.Global:
+			return x, fields
+		case *ssa.FieldAddr:
+			fields = append(fields, x.Field)
+			addr = x.X
+		default:
+			return nil, nil
+		}
+	}
+}
+
 // concurrentGlobals returns the package variables of st.ssa.Pkg that are reachable from concurrent
 // execution (goroutines, spawner callbacks) or exported boundaries in non-main packages.
 func (st *state) concurrentGlobals(fns []*ssa.Function) map[*ssa.Global]bool {
@@ -1172,11 +1240,24 @@ func (st *state) globalMutArgs(v ssa.Value) []*ssa.Global {
 // returns over[k] or def. They are looked at up to the first whose writes are reported, which is enough to
 // see the race. Those before it have a directive that accepts their writes, and need it.
 func (st *state) writtenOrigins(addr ssa.Value) []ssautil.GlobalOrigin {
-	all, cut := ssautil.GlobalOriginsOf(addr, globalWalkBudget, st.returnsGlobal, st.openOrigin)
-	if len(all) == 0 && cut {
+	r, ok := st.origins[addr]
+	if !ok {
+		r.all, r.cut = ssautil.GlobalOriginsOf(addr, globalWalkBudget, st.returnsGlobal, st.mayHold, st.openOrigin)
+		if st.origins == nil {
+			st.origins = map[ssa.Value]originsOf{}
+		}
+		st.origins[addr] = r
+	}
+	if len(r.all) == 0 && r.cut {
 		st.reportGlobalCut(addr)
 	}
-	return all
+	return r.all
+}
+
+// originsOf is what the walk back from a written address found, up to the first one that openOrigin holds for.
+type originsOf struct {
+	all []ssautil.GlobalOrigin
+	cut bool
 }
 
 // openOrigin reports whether no directive guards the package variable o or accepts writes to it.
@@ -1215,7 +1296,15 @@ func (st *state) globalRoot(v ssa.Value) (*ssa.Global, bool) {
 // globalOrigin is globalRoot, and also ends at a function of another package that returns memory of
 // a package variable there (FuncFact.GlobalResult).
 func (st *state) globalOrigin(v ssa.Value) (ssautil.GlobalOrigin, bool) {
-	g, ok, cut := ssautil.GlobalOriginOf(v, globalWalkBudget, st.returnsGlobal)
+	if r, ok := st.origins[v]; ok && len(r.all) > 0 {
+		return r.all[0], true // the walk for one stops where the walk for all finds the first
+	} else if ok {
+		if r.cut {
+			st.reportGlobalCut(v)
+		}
+		return ssautil.GlobalOrigin{}, false
+	}
+	g, ok, cut := ssautil.GlobalOriginOf(v, globalWalkBudget, st.returnsGlobal, st.mayHold)
 	if !ok && cut {
 		st.reportGlobalCut(v)
 	}

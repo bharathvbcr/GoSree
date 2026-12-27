@@ -87,6 +87,8 @@ func TestGlobalVarFactDecodeRoundTripAndCorrupt(t *testing.T) {
 		{Guarded: true, GuardName: "Mu"},
 		{Unsafe: true},
 		{Guarded: true, Unsafe: true, GuardName: "mu"},
+		{Reset: true},
+		{Loose: true},
 	}
 	for _, want := range valid {
 		raw, err := want.GobEncode()
@@ -108,7 +110,7 @@ func TestGlobalVarFactDecodeRoundTripAndCorrupt(t *testing.T) {
 		"flags only":     {1},
 		"truncated name": {1, 5, 'a', 'b'},
 		"trailing byte":  {1, 0, 99},
-		"unknown flag":   {4, 0},
+		"unknown flag":   {16, 0},
 		"huge length":    append([]byte{1}, huge...),
 		"2^20 length":    {1, 0x80, 0x80, 0x40},
 	}

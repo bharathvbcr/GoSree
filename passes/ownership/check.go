@@ -74,17 +74,20 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 		return false
 	}
 	borrowEscaped := t.lent == nil && st.checkBorrowEscape(g, t)
-	// unproven: t registers a handler that may write what it shares, and SAFE008 says nothing of it.
-	unproven := false
+	// quiet: t registers handler, and SAFE008 says nothing of it.
+	quiet, isHandler := false, false
+	var handler spawnSite
 	if sp, ok := st.spawnOf(g.fnAt(t.instr), t.instr); ok && sp.Repeated && t.v == sp.fn && !borrowEscaped {
 		before := st.findings
-		unproven = !st.checkHandlerWrites(sp, t.pos) && st.findings == before
+		st.checkHandlerWrites(sp, t.pos)
+		quiet, isHandler, handler = st.findings == before, true, sp
 	}
 	if borrowEscaped && t.what != "captured by a goroutine" {
 		return true
 	}
 	n := g.val(t.v)
 	if n == nil {
+		st.checkStartedAgain(g, t)
 		return borrowEscaped
 	}
 	if st.frozenShared[n.Find()] {
@@ -132,7 +135,16 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 		if _, isSig := param.Type().Underlying().(*types.Signature); isSig && param.Parent() != nil {
 			for i, p := range param.Parent().Params {
 				if p == param && st.summary(param.Parent()).spawns(i) {
-					isForwardedCallback = true
+					// Who calls the function reports it, but for a literal that is checked in place: a call of it is no
+					// transfer. SAFE008 has looked at a handler.
+					switch {
+					case g.inlineCallee[param.Parent()] == nil:
+						isForwardedCallback = true
+					case isHandler:
+						isForwardedCallback = !quiet || st.unprovenWrite(handler) == ""
+					case isTestingCall(t.instr, "Run"):
+						isForwardedCallback = true // it is waited for
+					}
 					break
 				}
 			}
@@ -155,11 +167,13 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 	}
 	if !borrowEscaped && len(foreign) == 0 && len(escape) == 0 {
 		st.checkSharedStart(g, t)
-		if v := g.capturedAround(t.instr, t.v); unproven && v != nil {
+		if v := g.capturedAround(t.instr, t.v); quiet && v != nil {
 			// As in a literal that is not inlined. The function around it owns the variable, and a handler shares
 			// it with every request.
-			st.report(t.pos, NotOwned, fmt.Sprintf("%s is %s but is not owned here: it may alias %s%s, which the handler may write",
-				what, t.what, describe(v), st.at(v.Pos())))
+			if may := st.unprovenWrite(handler); may != "" {
+				st.report(t.pos, NotOwned, fmt.Sprintf("%s is %s but is not owned here: it may alias %s%s%s",
+					what, t.what, describe(v), st.at(v.Pos()), may))
+			}
 		}
 	}
 	if t.kept && len(foreign) == 0 && len(escape) == 0 && !g.goesRound(reg) {
@@ -168,6 +182,45 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 	}
 	st.checkUseAfter(g, t, n, reg, reach)
 	return borrowEscaped
+}
+
+// checkStartedAgain reports a function that captured nothing, the parameter of a literal that is checked in place, if it
+// is started on a goroutine and used again, and may write a package variable with no report at the write:
+//
+//	run := func(f func()) { for range 2 { wg.Go(f) } }
+//	run(func() { inc := counter.Inc; inc() })
+func (st *state) checkStartedAgain(g *graph, t transfer) {
+	p, ok := t.v.(*ssa.Parameter)
+	if !ok || g.inlineCallee[p.Parent()] == nil {
+		return
+	}
+	if sp, isSpawn := st.spawnOf(g.fnAt(t.instr), t.instr); !isSpawn || sp.Repeated || sp.fn != t.v || isTestingCall(t.instr, "Run") {
+		return
+	}
+	targets, all := st.passedFunctions(p, map[*ssa.Parameter]bool{})
+	written := ""
+	for _, target := range targets {
+		if written = st.globalWrittenBy(target.fn); written != "" {
+			break
+		}
+	}
+	if written == "" && all {
+		return
+	}
+	u, ok, _ := useAfterForGraph(g, t.instr, t.caseBlock, p, st.joins(g, t), nil, &st.useScratch, nil, nil)
+	if !ok {
+		return
+	}
+	may := ""
+	if written != "" {
+		may = ", and it may write package variable " + written
+	}
+	cat, note := UseAfter, ""
+	if u.synced {
+		cat = UseAfterSynced
+		note = " (after a synchronisation point, but not one that joins the goroutine it was moved to)"
+	}
+	st.report(g.usePos(u, t), cat, fmt.Sprintf("%s is used after it was %s%s%s%s", describe(p), t.what, st.at(t.pos), note, may))
 }
 
 func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]bool, reach transferReach) {
