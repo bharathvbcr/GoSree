@@ -17,9 +17,9 @@ import (
 //
 //   - onceWrite: what the function given to (*sync.Once).Do writes. It runs once, and every Do of that Once
 //     returns after it, so there is no race on a field or variable that only it writes and that everything
-//     else only reads (see onlyRead), after a Do of the same Once. The Once is held by value, in a field, a package variable or a
-//     local variable, and nothing but Do is called on it: a *sync.Once can be replaced, and then its function
-//     runs again.
+//     else only reads (see onlyRead), after a Do of the same Once. The Once is held by value, in a field, a
+//     package variable or a local variable, and nothing but Do is called on it: a *sync.Once can be replaced,
+//     and then its function runs again.
 //   - lockedWrite: what a function literal writes to a field under a mutex of the same struct, when every use
 //     of the field in the package holds that mutex and is direct (see direct). A map, slice or pointer that
 //     is loaded from the field and goes anywhere else, if only to a call, may be used after the unlock.
@@ -704,7 +704,8 @@ func (st *state) onlyReads(ref ssa.Instruction, v ssa.Value, seen map[ssa.Value]
 		}
 		sum := st.summary(callee)
 		for i, a := range r.Call.Args {
-			if a == v && !st.cls.Shareable(a.Type()) && (sum.writes(i) || sum.leaks(i) || sum.linked(i)) {
+			if a == v && !st.cls.Shareable(a.Type()) && (sum.writes(i) || sum.leaks(i) || sum.linked(i) ||
+				st.paramEffect(callee, i, useShared)&^effectAsk != 0) { // also what a literal in it does
 				return false
 			}
 		}
@@ -726,9 +727,9 @@ func (st *state) whileDone() func(ssa.Instruction, bool) bool {
 		if !call {
 			switch i := ins.(type) {
 			case *ssa.Store:
-				return !st.readElsewhere(i.Val)
+				return !st.readElsewhere(i.Val, i.Addr, map[ssa.Value]bool{})
 			case *ssa.MapUpdate:
-				return !st.readElsewhere(i.Value)
+				return !st.readElsewhere(i.Value, nil, map[ssa.Value]bool{})
 			}
 			return true
 		}
@@ -758,19 +759,105 @@ func (st *state) whileDone() func(ssa.Instruction, bool) bool {
 	}
 }
 
-// readElsewhere reports whether v may lead to memory that something else holds, because it was read from memory
-// other than a local variable.
-func (st *state) readElsewhere(v ssa.Value) bool {
-	load, ok := v.(*ssa.UnOp)
-	if !ok || load.Op != token.MUL || st.cls.Shareable(v.Type()) {
+// readElsewhere reports whether v may lead to memory that something else holds: it is not new, not the result of a
+// call, and not a function, or it is new and also given to a call that may keep it, or something like that was put into it (&Cfg{table: s.tables[k]}). What is read from to, where v is stored, is not from elsewhere:
+// s.list = append(s.list, x).
+func (st *state) readElsewhere(v, to ssa.Value, seen map[ssa.Value]bool) bool {
+	if seen[v] || st.cls.Shareable(v.Type()) || !mayReferenceMemory(v.Type()) {
 		return false
 	}
-	p, ok := st.onceIndex().outer(load.X)
+	seen[v] = true
+	elsewhere := func(v ssa.Value) bool { return st.readElsewhere(v, to, seen) }
+	switch x := v.(type) {
+	case *ssa.Const, *ssa.Function, *ssa.MakeClosure:
+		return false
+	case *ssa.Alloc, *ssa.MakeMap, *ssa.MakeSlice:
+		return slices.ContainsFunc(*x.Referrers(), func(ref ssa.Instruction) bool { return st.givenToKeep(ref, x) }) ||
+			slices.ContainsFunc(putInto(x), elsewhere)
+	case *ssa.Call:
+		return isAppend(x) && slices.ContainsFunc(x.Call.Args, elsewhere)
+	case *ssa.Extract:
+		call, ok := x.Tuple.(*ssa.Call)
+		return !ok || elsewhere(call)
+	case *ssa.Phi:
+		return slices.ContainsFunc(x.Edges, elsewhere)
+	case *ssa.Slice:
+		return elsewhere(x.X)
+	case *ssa.ChangeType:
+		return elsewhere(x.X)
+	case *ssa.ChangeInterface:
+		return elsewhere(x.X)
+	case *ssa.MakeInterface:
+		return elsewhere(x.X)
+	case *ssa.Convert:
+		from, ok := x.X.Type().Underlying().(*types.Basic) // []byte(s) is new
+		return !ok || from.Info()&types.IsString == 0
+	case *ssa.UnOp:
+		if x.Op != token.MUL {
+			return true
+		}
+		if to != nil {
+			from, ok1 := pathOf(x.X)
+			at, ok2 := pathOf(to)
+			if ok1 && ok2 && from == at {
+				return false
+			}
+		}
+		p, ok := st.onceIndex().outer(x.X)
+		if !ok {
+			return true
+		}
+		cell, local := p.root.(*ssa.Alloc)
+		return !local || elsewhere(cell)
+	}
+	return true
+}
+
+// givenToKeep reports whether ins is a call that may keep v: s.registry.add(v).
+func (st *state) givenToKeep(ins ssa.Instruction, v ssa.Value) bool {
+	c, ok := ins.(ssa.CallInstruction)
 	if !ok {
+		return false
+	}
+	cc := c.Common()
+	if _, ok := cc.Value.(*ssa.Builtin); ok {
+		return false
+	}
+	callee := cc.StaticCallee()
+	if callee == nil {
 		return true
 	}
-	_, local := p.root.(*ssa.Alloc)
-	return !local
+	sum := st.summary(callee)
+	for i, a := range cc.Args {
+		if a == v && (sum.leaks(i) || sum.linked(i)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAppend(c *ssa.Call) bool {
+	b, ok := c.Call.Value.(*ssa.Builtin)
+	return ok && b.Name() == "append"
+}
+
+// putInto returns the values that are stored in the memory v, or in a part of it, by its own function.
+func putInto(v ssa.Value) (out []ssa.Value) {
+	for _, ref := range *v.Referrers() {
+		switch r := ref.(type) {
+		case *ssa.Store:
+			if r.Addr == v {
+				out = append(out, r.Val)
+			}
+		case *ssa.MapUpdate:
+			if r.Map == v {
+				out = append(out, r.Value)
+			}
+		case *ssa.FieldAddr, *ssa.IndexAddr:
+			out = append(out, putInto(r.(ssa.Value))...)
+		}
+	}
+	return out
 }
 
 // direct reports whether the memory at address v, which is a field, is only used directly, and allow says yes

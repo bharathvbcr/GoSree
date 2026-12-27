@@ -1652,7 +1652,7 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
     (`s.init(); s.mu.Lock(); s.m[k]++`, `TestHandlerWriteInOnceAndLater`); a getter that returns a map, slice or pointer
     (`s.once.Do(s.load); return s.cfg`), since its caller may write it; one that is captured, stored or passed to `fmt`, an
     interface method or a function that keeps it (`s.db.Query(q)`); and in the `Do`, a value read from other memory
-    (`s.log = s.opts.log`).
+    (`s.log = s.opts.log`, also as a part of something new: `s.client = &Client{conn: s.conn}`).
   - SAFE008, a write under a mutex in a struct that lies in a slice, where that slice is given to a function of another package or
     a function value that copies no element (`slices.IndexFunc(s.shards, f)` does, `lib.Each(s.shards, func(*shard))` does not).
   - SAFE003: `out[i] = ...` on goroutines started in a loop over an iterator (`slices.All`), at the use of `out` after the

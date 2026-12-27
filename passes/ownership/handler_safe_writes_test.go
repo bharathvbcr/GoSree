@@ -1190,3 +1190,118 @@ func reg(m *http.ServeMux) {
 `,
 	}, "deep")
 }
+
+// Outside the Do, a literal in the function that is called may write. In the Do, what is stored may be memory
+// that something else holds, however it was found.
+func TestHandlerWriteInOnceAndHeldElsewhere(t *testing.T) {
+	runHandlerFiles(t, map[string]string{
+		"held/held.go": `package held
+
+import (
+	"net/http"
+	"sync"
+)
+
+type limits struct {
+	mu  sync.Mutex
+	max int
+}
+
+func (l *limits) locked(f func()) { l.mu.Lock(); defer l.mu.Unlock(); f() }
+func (l *limits) set(n int)       { l.locked(func() { l.max = n }) }
+func (l *limits) setLater(n int)  { defer func() { l.max = n }() }
+func (l *limits) get() int        { return l.max }
+
+type server struct {
+	once   sync.Once
+	region string
+	lim    *limits
+	lim2   *limits
+	lim3   *limits
+}
+
+func (s *server) load() {
+	s.once.Do(func() {
+		s.lim = &limits{max: 1}  // want "SAFE008"
+		s.lim2 = &limits{max: 1} // want "SAFE008"
+		s.lim3 = &limits{max: 1}
+	})
+}
+
+func (s *server) serve(http.ResponseWriter, *http.Request) {
+	s.load()
+	println(s.lim.max, s.lim2.max, s.lim3.max)
+}
+
+func (s *server) setMax(n int)  { s.load(); s.lim.set(n) }
+func (s *server) setMax2(n int) { s.load(); s.lim2.setLater(n) }
+func (s *server) max3() int     { s.load(); return s.lim3.get() }
+
+type conf struct {
+	limit int
+	names []string
+	tab   map[string]int
+}
+
+type picker struct {
+	once    sync.Once
+	region  string
+	tables  map[string]map[string]int
+	all     []int
+	opt     *conf
+	names   []string
+	looked  map[string]int
+	checked map[string]int
+	top     []int
+	byDef   *conf
+	inside  *conf
+	listed  []map[string]int
+	fresh   *conf
+	built   []string
+	reg     *registry
+	added   map[string]int
+}
+
+type registry struct{ all []map[string]int }
+
+func (r *registry) add(m map[string]int) { r.all = append(r.all, m) } // want "SAFE008"
+func (r *registry) reset()               { r.all[0]["a"] = 0 }
+
+func (s *picker) load() {
+	s.once.Do(func() {
+		s.looked = s.tables[s.region] // want "SAFE008"
+		if t, ok := s.tables[s.region]; ok {
+			s.checked = t // want "SAFE008"
+		}
+		s.top = s.all[:2] // want "SAFE008"
+		c := s.opt
+		if c == nil {
+			c = &conf{}
+		}
+		s.byDef = c                                       // want "SAFE008"
+		s.inside = &conf{tab: s.tables[s.region]}         // want "SAFE008"
+		s.listed = append(s.listed, s.tables[s.region])   // want "SAFE008"
+		s.fresh = &conf{limit: 1, tab: map[string]int{}}
+		var out []string
+		for _, n := range s.names {
+			out = append(out, n+"!")
+		}
+		s.built = out
+		m := map[string]int{"a": 1}
+		s.reg.add(m)
+		s.added = m  // want "SAFE008"
+	})
+}
+
+func (s *picker) serve(http.ResponseWriter, *http.Request) {
+	s.load()
+	println(s.looked["a"], s.checked["a"], s.top[0], s.byDef.limit, s.inside.tab["a"], s.listed[0]["a"], s.fresh.tab["a"], s.built[0], s.added["a"])
+}
+
+func register(s *server, p *picker) {
+	http.HandleFunc("/a", s.serve) // want "SAFE002"
+	http.HandleFunc("/b", p.serve) // want "SAFE002"
+}
+`,
+	}, "held")
+}
