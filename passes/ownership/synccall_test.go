@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"testing"
 
-	"golang.org/x/tools/go/analysis/analysistest"
+	"github.com/bharathvbcr/gosree/internal/sharedstd/analysistest"
 )
 
 func TestFuncFactSyncCallRoundTrip(t *testing.T) {

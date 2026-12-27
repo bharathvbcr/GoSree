@@ -9,11 +9,11 @@ import (
 	"time"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/analysis/analysistest"
-	"golang.org/x/tools/go/analysis/checker"
 	"golang.org/x/tools/go/packages"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
+	"github.com/bharathvbcr/gosree/internal/sharedstd"
+	"github.com/bharathvbcr/gosree/internal/sharedstd/analysistest"
 	"github.com/bharathvbcr/gosree/passes/ownership"
 )
 
@@ -105,12 +105,12 @@ func TestFrozenScalingLinear(t *testing.T) {
 		write("go.mod", "module frozenscale\n\ngo 1.27\n")
 		write("p/p.go", gen(n))
 		cfg := &packages.Config{Mode: packages.LoadAllSyntax, Dir: dir}
-		pkgs, err := packages.Load(cfg, "./...")
+		pkgs, err := sharedstd.Load(cfg, "./...")
 		if err != nil {
 			t.Fatal(err)
 		}
 		start := time.Now()
-		g, err := checker.Analyze([]*analysis.Analyzer{annot.Analyzer, ownership.Analyzer}, pkgs, nil)
+		g, err := sharedstd.Analyze([]*analysis.Analyzer{annot.Analyzer, ownership.Analyzer}, pkgs, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

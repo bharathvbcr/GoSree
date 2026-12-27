@@ -16,10 +16,10 @@ import (
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/analysis/checker"
 	"golang.org/x/tools/go/packages"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/sharedstd"
 )
 
 // oraclePackages are the std packages the race corpus and the reference service call most. The
@@ -256,7 +256,7 @@ func TestEscapeOracleNoFreshOrWritesOracle(t *testing.T) {
 		t.Fatalf("no leaking-param lines in the compiler output; the format changed?\n%.2000s", out)
 	}
 
-	pkgs, err := packages.Load(&packages.Config{
+	pkgs, err := sharedstd.Load(&packages.Config{
 		Mode: packages.NeedName |
 			packages.NeedFiles |
 			packages.NeedCompiledGoFiles |
@@ -273,7 +273,7 @@ func TestEscapeOracleNoFreshOrWritesOracle(t *testing.T) {
 	if packages.PrintErrors(pkgs) > 0 {
 		t.Fatal("packages failed to load")
 	}
-	graph, err := checker.Analyze([]*analysis.Analyzer{Analyzer}, pkgs, nil)
+	graph, err := sharedstd.Analyze([]*analysis.Analyzer{Analyzer}, pkgs, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

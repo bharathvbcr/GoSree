@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"golang.org/x/tools/go/analysis/analysistest"
+	"github.com/bharathvbcr/gosree/internal/sharedstd/analysistest"
 )
 
 func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
