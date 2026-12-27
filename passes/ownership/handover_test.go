@@ -912,6 +912,10 @@ func Measure[T, R any](f func(T) R, v T) (R, time.Duration) {
 	return r, time.Since(t)
 }
 func Call[T, R any](f func(T) R, v T) R                { return f(v) }
+func Run[T any](start, stop func(T), v T) { start(v); stop(v) }
+
+func Run2[T any](start, stop func(T), v T) { Run(start, stop, v) }
+
 func Call2[T, R any](f func(T) (int, R), v T) (int, R) { return f(v) }
 `,
 		"third/third.go": `package third
@@ -987,6 +991,19 @@ func c1(p *pool) {
 func c2(p *pool) error { r := &R{}; err, _ := lib3.Measure(p.try, r); r.N = 2; return err } // want "SAFE003: .* a goroutine"
 func c3(p *pool) error { r := &R{}; err := lib3.Call(p.try, r); r.N = 2; return err } // want "SAFE003: .* a goroutine"
 func c4(p *pool) error { r := &R{}; _, err := lib3.Call2(p.try2, r); r.N = 2; return err } // want "SAFE003: .* a goroutine"
+
+// stop waits for what start started. d1 and d2 are free of races too: the use after a move does not see that wait.
+func d1(p *pool) int { r := &R{}; lib3.Run(p.load, func(*R) { p.shut() }, r); return r.N } // want "SAFE003: .* passes it to a goroutine via lib3.Run"
+
+func d2(p *pool) int { r := &R{}; lib3.Run2(p.load, func(*R) { p.shut() }, r); return r.N } // want "SAFE003: .* passes it to a goroutine via lib3.Run2"
+
+type locked struct { mu sync.Mutex; N int }
+
+func (p *pool) loadLocked(r *locked) { p.wg.Add(1); go func() { defer p.wg.Done(); r.N = 1 }() } // want "SAFE002"
+
+func d3(p *pool) int { r := &locked{}; lib3.Run(p.loadLocked, func(*locked) { p.shut() }, r); return r.N }
+
+func d4(p *pool) int { r := &locked{}; lib3.Run2(p.loadLocked, func(*locked) { p.shut() }, r); return r.N }
 
 func race1() { j := &Job{}; lib3.Apply((*Job).start, j); j.done = false }
 func race2() { r := &runner{}; lib3.Apply((*runner).start, r); r.done = false } // want "SAFE003: .* a goroutine"

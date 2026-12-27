@@ -206,7 +206,8 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 		})
 		out = appendNew(out, hs)
 		return len(hs) > 0
-	}) {
+	}) || slices.ContainsFunc(out, func(h handover) bool { return h.target != out[0].target }) {
+		// One of two functions may wait for what the other starts, as in Run(start, stop, v).
 		out = nil
 	}
 	st.handoverCache[fn] = out
