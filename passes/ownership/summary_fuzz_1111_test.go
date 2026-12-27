@@ -53,6 +53,7 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"strict value":     append(append([]byte{}, factPrefix...), 0, factStrict, 1, 4),
 		"huge strict":      append(append(append([]byte{}, factPrefix...), 0, factStrict), huge...),
 		"no handovers":     append(append([]byte{}, factPrefix...), 0, factHandovers, 0, 0),
+		"handover path":    append(append([]byte{}, factPrefix...), 0, factHandovers, 1, 0, 0, 1, 0, 9, 0),
 		"started cut":      append(append([]byte{}, factPrefix...), 0, factHandovers, 0, 1, 0, 1),
 		"started write":    append(append([]byte{}, factPrefix...), 0, factHandovers, 0, 1, 0, 2, 0),
 		"started path":     append(append([]byte{}, factPrefix...), 0, factHandovers, 0, 1, 0, 1, 9),
@@ -126,7 +127,7 @@ func TestGlobalVarFactDecodeRoundTripAndCorrupt(t *testing.T) {
 func FuzzFuncFactDecode(f *testing.F) {
 	seeds := []*FuncFact{
 		{},
-		{Leaks: []bool{true, true}, Handovers: []handover{{target: 1, slot: 2, arg: 0}, {target: 0, slot: 0, arg: 1, method: "Go"}}, Started: []startedUse{{1, touch{path: ".0;", write: true}}}},
+		{Leaks: []bool{true, true}, Handovers: []handover{{target: 1, slot: 2, arg: 0}, {target: 0, slot: 0, arg: 1, method: "Go", path: ".1;"}}, Started: []startedUse{{1, touch{path: ".0;", write: true}}}},
 		{Fresh: true, Unknown: true, Leaks: []bool{true, false, true}, Writes: []bool{true}, GlobalResult: []bool{false, true}, Stores: []bool{true}, Together: []ParamPair{{0, 0}, {0, 2}}, Apart: []ParamPair{{0, 1}}},
 		{
 			Leaks: []bool{true, false, false, true, false, false, false, false, true}, Iso: []bool{false, true},
