@@ -1325,9 +1325,15 @@ type disasmInsn struct {
 	relocs   string
 	mnemonic string
 	asm      string
+	// branch is, for a jump inside its function, the instruction with the place it goes to instead of the
+	// distance; "" for any other instruction. See resolveBranches.
+	branch string
 }
 
 func (d disasmInsn) key() string {
+	if d.branch != "" {
+		return d.branch
+	}
 	if d.relocs == "" {
 		return d.opcode
 	}
@@ -1570,12 +1576,21 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 func parseObjdumpOutput(out, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]disasmInsn, error) {
 	funcs := make(map[string][]disasmInsn)
 	var curFn string
+	var start int            // the first instruction of the text being read, in funcs[curFn]
+	var addrs []uint64       // of the instructions from start on
+	var place map[uint64]int // the instruction at an address, or the next one that is compared
+	resolve := func() {
+		if curFn != "" {
+			resolveBranches(funcs[curFn][start:], symPrefix+curFn, addrs, place)
+		}
+	}
 	for _, raw := range strings.Split(out, "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
 		}
 		if m := anyTextHeaderRe.FindStringSubmatch(line); m != nil {
+			resolve()
 			fullSym := m[1]
 			if forbidCapSymbols && (strings.HasPrefix(fullSym, capPath+".") || (forbidGosreeRoot && strings.HasPrefix(fullSym, rootPath+"/"))) {
 				return nil, fmt.Errorf("erased archive retained forbidden gosree symbol %s", fullSym)
@@ -1588,18 +1603,84 @@ func parseObjdumpOutput(out, symPrefix string, forbidCapSymbols, forbidGosreeRoo
 			if _, exists := funcs[curFn]; !exists {
 				funcs[curFn] = nil
 			}
+			start, addrs, place = len(funcs[curFn]), nil, map[uint64]int{}
 			continue
 		}
 		if curFn == "" {
 			continue
+		}
+		addr, hasAddr := objdumpAddr(raw)
+		if hasAddr {
+			place[addr] = len(addrs)
 		}
 		insn, ok := parseObjdumpInsnLine(raw)
 		if !ok {
 			continue
 		}
 		funcs[curFn] = append(funcs[curFn], insn)
+		addrs = append(addrs, addr)
 	}
+	resolve()
 	return funcs, nil
+}
+
+// objdumpAddr returns the address of an instruction line of `go tool objdump`.
+func objdumpAddr(raw string) (uint64, bool) {
+	f := strings.Fields(raw)
+	if len(f) < 2 || !strings.HasPrefix(f[1], "0x") {
+		return 0, false
+	}
+	addr, err := strconv.ParseUint(f[1][2:], 16, 64)
+	return addr, err == nil
+}
+
+// jumpOperandRe matches the last operand of a jump: an address (x86), or a number of 4-byte instructions from
+// the jump itself (arm64).
+var jumpOperandRe = regexp.MustCompile(`^(.*?)(?:0x([0-9a-f]+)|(-?\d+)\(PC\))$`)
+
+// resolveBranches writes the jumps of one function with the number of the instruction they go to. The NOPs that
+// the compiler leaves for the position of an inlined call are not compared, and a jump over one is longer by
+// it. A jump whose target is not the start of an instruction of the function keeps its encoding.
+func resolveBranches(insns []disasmInsn, sym string, addrs []uint64, place map[uint64]int) {
+	for i := range insns {
+		insn := &insns[i]
+		if insn.relocs != "" {
+			continue // the linker decides where it goes
+		}
+		if insn.mnemonic == "JMP" && insn.asm == "JMP "+sym+"(SB)" { // arm64, to the start of the function
+			insn.branch = "JMP insn#0"
+			continue
+		}
+		m := jumpOperandRe.FindStringSubmatch(insn.asm)
+		if m == nil {
+			continue
+		}
+		var target uint64
+		if m[2] != "" {
+			if !strings.HasPrefix(insn.mnemonic, "J") {
+				continue
+			}
+			t, err := strconv.ParseUint(m[2], 16, 64)
+			if err != nil {
+				continue
+			}
+			target = t
+		} else {
+			n, err := strconv.ParseInt(m[3], 10, 32)
+			if err != nil {
+				continue
+			}
+			target = addrs[i] + uint64(4*n)
+		}
+		if to, ok := place[target]; ok {
+			insn.branch = fmt.Sprintf("%sinsn#%d", m[1], to)
+		}
+	}
+}
+
+// isNop reports whether mnemonic does nothing. arm64 writes NOOP.
+func isNop(mnemonic string) bool {
+	return strings.HasPrefix(mnemonic, "NOP") || mnemonic == "NOOP"
 }
 
 func parseObjdumpInsnLine(raw string) (disasmInsn, bool) {
@@ -1644,7 +1725,7 @@ func parseObjdumpInsnLine(raw string) (disasmInsn, bool) {
 		}
 	}
 
-	if opcode == "" || mnemonic == "" || mnemonic == "?" || strings.HasPrefix(mnemonic, "NOP") || mnemonic == "UDF" || mnemonic == "WORD" {
+	if opcode == "" || mnemonic == "" || mnemonic == "?" || isNop(mnemonic) || mnemonic == "UDF" || mnemonic == "WORD" {
 		return disasmInsn{}, false
 	}
 

@@ -329,3 +329,51 @@ func TestVerifyDottedImportPath(t *testing.T) {
 		})
 	}
 }
+
+// TestJumpsAreComparedByWhereTheyGo: a NOP that is not compared makes the jumps over it longer. The same jump to
+// another instruction, and one with another condition or register, still differ.
+func TestJumpsAreComparedByWhereTheyGo(t *testing.T) {
+	keys := func(t *testing.T, lines ...string) string {
+		t.Helper()
+		parsed, err := parseObjdumpOutput("TEXT main.f(SB) /tmp/a.go\n  a.go:1\t"+strings.Join(lines, "\n  a.go:1\t"), "main.", false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(parsed["f"]) == 0 {
+			t.Fatal("no instructions")
+		}
+		return strings.Join(insnKeys(parsed["f"]), "\n")
+	}
+	arm := keys(t, "0x100\teb1\tCMP R16, RSP", "0x104\t54000089\tBLS 4(PC)", "0x108\td503201f\tNOOP", "0x10c\tb4000060\tCBZ R0, 3(PC)",
+		"0x110\td503201f\tNOOP", "0x114\tf1\tMOVD R1, R0", "0x118\tf2\tMOVD R2, R0", "0x11c\td65f03c0\tRET", "0x120\t17fffff8\tJMP main.f(SB)")
+	x86 := keys(t, "0x100\t493b\tCMPQ SP, 0x10(R14)", "0x104\t7607\tJBE 0x10d", "0x106\t90\tNOPL", "0x107\t90\tNOPL", "0x108\tb805\tMOVL $0x5, AX",
+		"0x10d\tc3\tRET", "0x10e\tebf0\tJMP 0x100")
+	for _, c := range []struct {
+		name, orig string
+		same       bool
+		lines      []string
+	}{
+		{"arm64/no NOPs", arm, true, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000069\tBLS 2(PC)", "0x208\tb4000040\tCBZ R0, 2(PC)",
+			"0x20c\tf1\tMOVD R1, R0", "0x210\tf2\tMOVD R2, R0", "0x214\td65f03c0\tRET", "0x218\t17fffffa\tJMP main.f(SB)"}},
+		{"arm64/other target", arm, false, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000069\tBLS 2(PC)", "0x208\tb4000060\tCBZ R0, 3(PC)",
+			"0x20c\tf1\tMOVD R1, R0", "0x210\tf2\tMOVD R2, R0", "0x214\td65f03c0\tRET", "0x218\t17fffffa\tJMP main.f(SB)"}},
+		{"arm64/other register", arm, false, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000069\tBLS 2(PC)", "0x208\tb4000041\tCBZ R1, 2(PC)",
+			"0x20c\tf1\tMOVD R1, R0", "0x210\tf2\tMOVD R2, R0", "0x214\td65f03c0\tRET", "0x218\t17fffffa\tJMP main.f(SB)"}},
+		{"arm64/other function", arm, false, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000069\tBLS 2(PC)", "0x208\tb4000040\tCBZ R0, 2(PC)",
+			"0x20c\tf1\tMOVD R1, R0", "0x210\tf2\tMOVD R2, R0", "0x214\td65f03c0\tRET", "0x218\t17fffffa\tJMP main.g(SB)"}},
+		{"x86/no NOPs", x86, true, []string{"0x200\t493b\tCMPQ SP, 0x10(R14)", "0x204\t7605\tJBE 0x20b", "0x206\tb805\tMOVL $0x5, AX",
+			"0x20b\tc3\tRET", "0x20c\tebf2\tJMP 0x200"}},
+		{"x86/other condition", x86, false, []string{"0x200\t493b\tCMPQ SP, 0x10(R14)", "0x204\t7705\tJA 0x20b", "0x206\tb805\tMOVL $0x5, AX",
+			"0x20b\tc3\tRET", "0x20c\tebf2\tJMP 0x200"}},
+		{"x86/other target", x86, false, []string{"0x200\t493b\tCMPQ SP, 0x10(R14)", "0x204\t7605\tJBE 0x20b", "0x206\tb805\tMOVL $0x5, AX",
+			"0x20b\tc3\tRET", "0x20c\tebf6\tJMP 0x204"}},
+		{"x86/into an instruction", x86, false, []string{"0x200\t493b\tCMPQ SP, 0x10(R14)", "0x204\t7604\tJBE 0x20a", "0x206\tb805\tMOVL $0x5, AX",
+			"0x20b\tc3\tRET", "0x20c\tebf2\tJMP 0x200"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := keys(t, c.lines...); (got == c.orig) != c.same {
+				t.Errorf("same = %v, want %v:\n%s\n--- original\n%s", got == c.orig, c.same, got, c.orig)
+			}
+		})
+	}
+}
