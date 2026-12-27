@@ -345,7 +345,7 @@ func (w *effectWalk) intoKnown(dst ssa.Value, seen map[ssa.Value]bool) bool {
 	seen[dst] = true
 	switch x := dst.(type) {
 	case *ssa.Alloc, *ssa.MakeMap, *ssa.MakeSlice:
-		w.mark(x.(ssa.Value), useHolder)
+		w.mark(dst, useHolder)
 		return true
 	case *ssa.Const:
 		return x.IsNil()
