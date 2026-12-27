@@ -19,6 +19,7 @@ import (
 
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/annot/stale"
+	"github.com/bharathvbcr/gosree/internal/goload"
 	"github.com/bharathvbcr/gosree/passes/ownership"
 )
 
@@ -140,7 +141,7 @@ func runModule(o moduleOpts) {
 		patterns = []string{"./..."}
 	}
 	cfg := &packages.Config{Mode: packageLoadMode, Tests: tests, Dir: abs}
-	pkgs, err := packages.Load(cfg, patterns...)
+	pkgs, err := goload.Load(cfg, patterns...)
 	if err != nil {
 		log.Fatalf("load %s: %v", abs, err)
 	}

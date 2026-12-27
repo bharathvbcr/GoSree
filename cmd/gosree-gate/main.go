@@ -1,13 +1,13 @@
 // Command gosree-gate is a compiler gate interceptor for Go builds (go build -toolexec="gosree-gate").
 //
-// It salts `compile -V=full` with a deterministic gate fingerprint so gated builds never reuse
-// ungated GOCACHE artifacts, and drives GoSree via go/analysis/unitchecker from `-importcfg`
-// with a content-addressed sidecar `.vetx` fact cache.
+// It salts `compile -V=full` with a deterministic gate fingerprint, and `cgo -V=full` with a key of
+// its cgo attestations, so gated builds never reuse ungated GOCACHE artifacts, and drives GoSree
+// via go/analysis/unitchecker from `-importcfg` with a content-addressed sidecar `.vetx` fact cache.
 //
 // If safety findings or errors are detected, diagnostics are written to stderr and the process
 // exits with status 3, aborting the build pipeline before object files can be generated.
 //
-// For non-compile tools (asm, link, cgo, buildid) and their version queries, genuine standard
+// For other tools (asm, link, buildid) and their version queries, cgo runs, genuine standard
 // library units, explicitly skipped modules, or clean compilation units, it transparently
 // delegates execution to the underlying tool.
 package main
@@ -59,10 +59,19 @@ func run(rawArgs []string) int {
 	toolName := strings.TrimSuffix(filepath.Base(tool), ".exe")
 	if toolName == "cgo" {
 		ca := parseCgoArgs(args)
+		if ca.versionQuery {
+			handleVersionQuery(tool, args, func(raw string) (string, error) {
+				return saltCgoVersionOutput(raw, attestFingerprint(), resolveAttestDir())
+			})
+		}
 		code := runTool(tool, args)
 		if code == pipeline.ExitClean && ca.isAttestationCandidate() {
 			if fp := attestFingerprint(); fp != "" {
-				attestCgoOutputs(ca, resolveAttestDir(), fp)
+				if err := attestCgoOutputs(ca, resolveAttestDir(), fp); err != nil {
+					// From Go 1.28 the go command caches the files of a cgo run that succeeds.
+					fmt.Fprintf(os.Stderr, "gosree-gate: recording the files cgo generated for %s: %v\n", ca.importPath, err)
+					return pipeline.ExitFailed
+				}
 			}
 		}
 		return code
@@ -97,8 +106,9 @@ func run(rawArgs []string) int {
 	// 4. Salt `compile -V` / `compile -V=full` only when no source files or output
 	//    archive are specified, so gated builds compute distinct GOCACHE ActionIDs.
 	if ca.versionQuery && len(ca.goFiles) == 0 && ca.outFile == "" {
-		handleCompileVersionQuery(tool, args, fingerprint)
-		return pipeline.ExitClean
+		handleVersionQuery(tool, args, func(raw string) (string, error) {
+			return saltVersionOutput(raw, fingerprint)
+		})
 	}
 
 	if len(ca.goFiles) == 0 {
@@ -108,7 +118,11 @@ func run(rawArgs []string) int {
 	// 5. Skip genuine standard library compilation units.
 	cacheDir := resolveCacheDir()
 	if isStandardLibrary(ca, resolveAttestDir(), attestFingerprint()) {
-		return runTool(tool, args)
+		code := runTool(tool, args)
+		if code == pipeline.ExitClean && ca.hasTestFiles() {
+			recordTypes(ca, pol, fingerprint, cacheDir)
+		}
+		return code
 	}
 
 	// 6. Apply package policy (default: enforce).
@@ -118,7 +132,11 @@ func run(rawArgs []string) int {
 	}
 	mode := pol.ModeFor(pkgPath)
 	if mode == ModeSkip {
-		return runTool(tool, args)
+		code := runTool(tool, args)
+		if code == pipeline.ExitClean {
+			recordTypes(ca, pol, fingerprint, cacheDir)
+		}
+		return code
 	}
 
 	// 7. Execute GoSree via unitchecker with sidecar .vetx fact reuse.
@@ -163,16 +181,7 @@ func run(rawArgs []string) int {
 	}
 
 	// 9. Atomically commit exported .vetx facts to the sidecar cache.
-	var archiveKey string
-	if aid := actionIDPrefix(ca.buildID); aid != "" {
-		archiveKey = "bid:" + aid
-	} else if ca.outFile != "" {
-		if k, err := readArchiveKey(ca.outFile); err == nil {
-			archiveKey = k
-		}
-	}
-	if archiveKey != "" {
-		dst := vetxCachePath(cacheDir, fingerprint, pkgPath, archiveKey)
+	if dst := sidecarPath(ca, fingerprint, cacheDir); dst != "" {
 		if err := commitFileAtomic(vetxOut, dst); err != nil {
 			fmt.Fprintf(os.Stderr, "gosree-gate: failed to cache facts for %s: %v\n", pkgPath, err)
 			return pipeline.ExitFindings

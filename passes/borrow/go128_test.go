@@ -159,7 +159,7 @@ func ToParam[T, U Num](ch chan U, b *T) U {
 func FromPlain[U Num](b int, ch chan U) { ch <- U(b) }
 
 //gosree:mub b
-func NumberOrString[T ~int32 | ~int64, U ~int | ~string](ch chan U, b *T) { ch <- U(*b) }
+func NumberOrString[T ~int32 | ~uint8, U ~int | ~string](ch chan U, b *T) { ch <- U(*b) }
 
 // Either way round, a string's bytes are copied.
 //
@@ -228,6 +228,18 @@ func ArrayOrEmpty[A [0]*int | [2]*int](ch chan A, b []*int) { ch <- A(b) }
 
 //gosree:mub b
 func ArrayOrSlice[S ~[]byte | ~[2]byte](h *Hist, b S) { h.Bytes = [2]byte(b) }
+`)
+}
+
+// TestGenericConversionInt64ToString: before language version 1.28 every integer type converts to a
+// string, and a file can still ask for such a version.
+func TestGenericConversionInt64ToString(t *testing.T) {
+	runBorrowSource(t, `//go:build go1.27
+
+package conv
+
+//gosree:mub b
+func NumberOrString[T ~int32 | ~int64, U ~int | ~string](ch chan U, b *T) { ch <- U(*b) }
 `)
 }
 
