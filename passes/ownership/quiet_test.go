@@ -253,20 +253,16 @@ func again(n int) {
 
 type cmd struct{ Run func() }
 
-type lateCmd struct{ Run func(int) }
-
 func main() {
 	early()
 	both()
-	c := cmd{Run: func() { lib.Timeout = 2 }}
+	c := cmd{Run: func() { lib.Timeout = 2 }} // want SAFE006
 	c.Run()
 	for i := 0; i < 2; i++ {
 		lib.Timeout = 1 // want SAFE006
 		start()
 	}
 	lib.Endpoint = "bad" // want SAFE006
-	d := lateCmd{Run: func(int) { lib.Timeout = 2 }} // want SAFE006
-	d.Run(1)
 	both()
 	again(1)
 	defer func() { lib.Timeout = 3 }() // want SAFE006

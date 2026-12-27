@@ -38,6 +38,7 @@ import (
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/kinds"
 	"github.com/bharathvbcr/gosree/internal/spawners"
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // Rule categories.
@@ -201,21 +202,20 @@ type state struct {
 	joinCache map[joinKey]joinSet
 	// localGuards maps the cells of guarded local variables (their Alloc, and the free variables of
 	// closures that capture them) to their guard.
-	localGuards     map[ssa.Value]localGuard
-	guardSums       *guardState
-	contracts       *contractIndex
-	globalWrites    map[*ssa.Global][]token.Pos
-	elemWrites      []elemWrite       // globals_locked.go
-	taken           map[takenKey]bool // takenOut
-	containerWrites map[*ssa.Function]*containerWrites
-	mutatedGlobals  map[*ssa.Global]bool
-	foreignWrites   []foreignWrite            // writes to variables of other packages (globals_foreign.go)
-	stores          map[*ssa.Function][]bool  // storesTo
-	fills           *fillState                // fillsResult
-	localUses       map[*ssa.Alloc]*localUses // localstores.go
-	localLoads      map[localLoadKey]localValues
-	openGlobals     map[*ssa.Global]bool // openOrigin
-	leads           map[leadKey]memUse   // leadsBy
+	localGuards    map[ssa.Value]localGuard
+	guardSums      *guardState
+	contracts      *contractIndex
+	globalWrites   map[*ssa.Global][]token.Pos
+	elemWrites     []elemWrite     // globals_locked.go
+	private        ssautil.Private // privateMemory
+	mutatedGlobals map[*ssa.Global]bool
+	foreignWrites  []foreignWrite            // writes to variables of other packages (globals_foreign.go)
+	stores         map[*ssa.Function][]bool  // storesTo
+	fills          *fillState                // fillsResult
+	localUses      map[*ssa.Alloc]*localUses // localstores.go
+	localLoads     map[localLoadKey]localValues
+	openGlobals    map[*ssa.Global]bool // openOrigin
+	leads          map[leadKey]memUse   // leadsBy
 	// globalFns are the functions collectGlobalMutations read; escapedGlobals is built from them
 	// the first time globalEscapes is asked, and is nil until then.
 	globalFns      []*ssa.Function

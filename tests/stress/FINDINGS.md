@@ -1618,19 +1618,26 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   path of more than 16 fields and loads, when only part of the struct at its end is loaded memory.
 - Reports on correct code that `main` did not have before #81, #99, #105, #137, #141, #142 and #145 were merged, each checked
   with the race detector (2026-12-27), and not fixed:
-  - SAFE006: elements of a package map that are written under a lock which is reached through a pointer variable
-    (`var reg = &registry{}`, `reg.mu.Lock(); reg.m[k].n++`); a variable that is no element and is written under a lock
-    without `//gosree:guarded_by`; what is taken out of a container by replacing all of it (`old := m; m = nil`), out of a
-    linked list, or out of a slice and then kept elsewhere for a time; setup in a subcommand whose function is stored in a type of
-    another package (cobra) when that package calls it.
+  - SAFE006, elements under a lock: a lock that is reached through a pointer variable (`var reg = &registry{}`,
+    `reg.mu.Lock(); reg.m[k].n++`); a map or slice in an element (`s.mu.Lock(); s.data[k] = v`), or as the element; an element that
+    a function is called to write (`mu.Lock(); inc(m[k])`); an element of another package's map; one whose lock was taken by a function that returns it locked only on success; a
+    variable that is no element and is written under a lock without `//gosree:guarded_by`.
+  - SAFE006, copies: what was put into a new map, slice or struct and is new as well
+    (`c.Retry = &Retry{Codes: slices.Clone(c.Retry.Codes)}; c.Retry.Codes[0]++`); a clone made as `append(s[:0:0], s...)`, by a
+    function of another package, or by a method that is given the address of the copy.
+  - SAFE006, results of functions of other packages: an element that was removed from its container (a free list, `Take(id)`
+    with `delete`), since another container may hold it or it may be put back before the write; a map in the argument that
+    was given back (`c := lib.OrDefault(&lib.Config{Env: m}); c.Env[k] = v`).
+  - SAFE006: setup in a subcommand that package `main` runs through a function value (`cmd.run(args)`), in its own types or in
+    those of another package (cobra).
   - SAFE008 and SAFE009: `c := &http.Client{Transport: p.rt}` in a handler, at the use of the response; a deep copy with a nil
     check (`if c.TLS != nil { t := *c.TLS; d.TLS = &t }`); elements taken out of a guarded container before the unlock and
     written after it; a handler that writes in a literal given to a helper that locks (`c.locked(func() { ... })`).
   - SAFE003: `out[i] = ...` on goroutines started in a loop over an iterator (`slices.All`), at the use of `out` after the
     `Wait`.
 - SAFE006 leaves out writes to elements of a package map when one mutex is held at all of them and wherever this package uses
-  the same fields. Uses in tests and in other packages are not looked at, nor whether an element is also held by a second
-  variable, so an unlocked use there is not seen.
+  the same fields. Uses in tests, and in other packages of an exported variable or field, are not looked at, so an unlocked one
+  there is not seen.
 - SAFE006: a write through a field that a function of another package copied from its variable and returns in a new struct by
   pointer (`o := Default; return &o`, then `lib.New().Next.Name = "n"`) is not reported; the same by value is.
 - `//gosree:frozen`: what a goroutine or the function around it gets out of a frozen value by a receive from a channel field,

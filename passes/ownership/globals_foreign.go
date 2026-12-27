@@ -31,7 +31,6 @@ type foreignWrite struct {
 	origin ssautil.GlobalOrigin
 	ins    ssa.Instruction
 	fn     *ssa.Function
-	addr   ssa.Value // what is written, or the argument of the call that writes it
 }
 
 // name is the variable as the importer writes it, or the function that returned it.
@@ -110,7 +109,7 @@ func growsInPlace(v ssa.Value) bool {
 //   - the variables of the standard library, which are handed around freely (os.Stdout, rand.Reader,
 //     http.DefaultClient) and are safe to use so. A plain write to one is still seen;
 //   - memory that brings its own lock or atomics: the callee may well take it.
-func (st *state) storedArg(v ssa.Value, callee *ssa.Function, i int, use ssa.Instruction) []ssautil.GlobalOrigin {
+func (st *state) storedArg(v ssa.Value, callee *ssa.Function, i int) []ssautil.GlobalOrigin {
 	if v == nil || st.cls.Shareable(v.Type()) || !at(st.storesTo(callee), i) {
 		return nil
 	}
@@ -120,7 +119,7 @@ func (st *state) storedArg(v ssa.Value, callee *ssa.Function, i int, use ssa.Ins
 	if _, guarded := st.slotOf(v); guarded || synchronises(v.Type(), map[types.Type]bool{}) {
 		return nil
 	}
-	return slices.DeleteFunc(slices.Clone(st.writtenOrigins(v, use)), func(origin ssautil.GlobalOrigin) bool {
+	return slices.DeleteFunc(slices.Clone(st.writtenOrigins(v, true)), func(origin ssautil.GlobalOrigin) bool {
 		t := v.Type()
 		var pkg *ssa.Package
 		if g := origin.Global; g != nil {
@@ -352,59 +351,73 @@ func (st *state) resultFact(fn *ssa.Function) *FuncFact {
 	return &f
 }
 
-// returnsGlobalHere is returnsGlobal for one call, and for one field of the result (ssautil.OriginOptions.Returns).
-func (st *state) returnsGlobalHere(fn *ssa.Function, k, field int, nonNil func(int) bool) (bool, []int) {
-	f := st.resultFact(fn)
-	if f == nil || !at(f.GlobalResult, k) {
-		return false, nil
-	}
-	if field >= 0 && slices.Contains(f.OwnFields, ParamPair{k, field}) {
-		return false, nil
-	}
-	var args []int
-	for _, p := range f.GlobalIfNil {
-		if p.A == k && nonNil(p.B) {
-			args = append(args, p.B)
+// privateMemory is what the walk back to a package variable asks about functions of other packages.
+func (st *state) privateMemory() ssautil.Private {
+	if st.private.Known == nil {
+		st.private = ssautil.Private{
+			Field: func(fn *ssa.Function, k, field int) bool {
+				f := st.resultFact(fn)
+				return f != nil && slices.Contains(f.OwnFields, ParamPair{k, field})
+			},
+			GivenBack: func(fn *ssa.Function, k int) (params []int) {
+				if f := st.resultFact(fn); f != nil {
+					for _, p := range f.GlobalIfNil {
+						if p.A == k {
+							params = append(params, p.B)
+						}
+					}
+				}
+				return params
+			},
+			Address: func(cc *ssa.CallCommon, i int) (writes, keeps bool) {
+				callee := cc.StaticCallee()
+				if callee == nil {
+					return true, true
+				}
+				s := st.summary(callee)
+				return s.writes(i), s.leaks(i) || s.crosses(i)
+			},
+			Known: map[*ssa.UnOp]bool{},
 		}
 	}
-	return len(args) == 0, args
+	return st.private
 }
 
 // globalResults is FuncFact.GlobalResult of fn, or nil if no result is memory of a package variable, with
 // FuncFact.OwnFields and FuncFact.GlobalIfNil.
 func (st *state) globalResults(fn *ssa.Function) (out []bool, own, ifNil []ParamPair) {
-	var rets []*ssa.Return
 	for _, b := range fn.Blocks {
 		if len(b.Instrs) == 0 {
 			continue
 		}
-		if ret, ok := b.Instrs[len(b.Instrs)-1].(*ssa.Return); ok {
-			rets = append(rets, ret)
-		}
-	}
-	any := func(k int, o ssautil.OriginOptions) bool {
-		return slices.ContainsFunc(rets, func(ret *ssa.Return) bool {
-			return k < len(ret.Results) && st.returnsOpenGlobal(ret.Results[k], ret, o)
-		})
-	}
-	n := fn.Signature.Results().Len()
-	for k := range n {
-		if !any(k, ssautil.OriginOptions{}) {
+		ret, ok := b.Instrs[len(b.Instrs)-1].(*ssa.Return)
+		if !ok {
 			continue
 		}
-		if out == nil {
-			out = make([]bool, n)
+		for k, r := range ret.Results {
+			if (k < len(out) && out[k]) || !st.returnsOpenGlobal(r) {
+				continue
+			}
+			if out == nil {
+				out = make([]bool, len(ret.Results))
+			}
+			out[k] = true
 		}
-		out[k] = true
+	}
+	private := st.privateMemory()
+	for k, global := range out {
+		if !global {
+			continue
+		}
 		if s, ok := fn.Signature.Results().At(k).Type().Underlying().(*types.Struct); ok {
 			for f := range s.NumFields() {
-				if !st.cls.Shareable(s.Field(f).Type()) && !any(k, ssautil.OriginOptions{Field: f + 1}) {
+				if !st.cls.Shareable(s.Field(f).Type()) && private.ResultField(fn, k, f) {
 					own = append(own, ParamPair{k, f})
 				}
 			}
 		}
-		for i, p := range fn.Params {
-			if ssautil.ComparedWithNil(p) && !any(k, ssautil.OriginOptions{NonNil: []*ssa.Parameter{p}}) {
+		for i := range fn.Params {
+			if ssautil.ReturnsUnlessNil(fn, k, i) {
 				ifNil = append(ifNil, ParamPair{k, i})
 			}
 		}
@@ -412,9 +425,9 @@ func (st *state) globalResults(fn *ssa.Function) (out []bool, own, ifNil []Param
 	return out, own, ifNil
 }
 
-// returnsOpenGlobal reports whether v, a result of ret, is memory of a package variable that is not guarded and
-// whose writes no //gosree:unsafe accepts, as far as o asks.
-func (st *state) returnsOpenGlobal(v ssa.Value, ret *ssa.Return, o ssautil.OriginOptions) bool {
+// returnsOpenGlobal reports whether v is memory of a package variable that is not guarded and whose
+// writes no //gosree:unsafe accepts.
+func (st *state) returnsOpenGlobal(v ssa.Value) bool {
 	if st.cls.Shareable(v.Type()) || types.Identical(v.Type(), types.Universe.Lookup("error").Type()) {
 		return false // an error that is a package variable is a sentinel, which nobody writes to
 	}
@@ -422,11 +435,7 @@ func (st *state) returnsOpenGlobal(v ssa.Value, ret *ssa.Return, o ssautil.Origi
 		return false
 	}
 	// Not writtenOrigins: a walk that is cut here is one of a return, not of a write.
-	o.Budget, o.Returns, o.Taken, o.Stores, o.At = globalWalkBudget, st.returnsGlobalHere, st.takenOut, st.mayStoreTo, ret
-	all, cut := ssautil.GlobalOriginsOf(v, o)
-	if cut && (o.Field > 0 || o.NonNil != nil) {
-		return true // it is asked for a proof that there is none
-	}
+	all, _ := st.originsUpTo(v, true, nil)
 	open := false
 	for _, o := range all {
 		if st.openOrigin(o) {

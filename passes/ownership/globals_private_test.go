@@ -239,230 +239,270 @@ func useShared() {
 	}, "own")
 }
 
-// What a function takes out of its own map or slice belongs to the caller.
-func TestTakenOutOfForeignContainer(t *testing.T) {
+// A clone, a new slice or a copied struct is new only at its first level.
+func TestShallowCopyOfForeignStruct(t *testing.T) {
+	checkPackages(t, map[string]string{
+		"lib/lib.go": `package lib
+
+import (
+	"maps"
+	"slices"
+)
+
+type Peer struct{ W int }
+
+type Retry struct {
+	N     int
+	Codes []int
+}
+
+type Config struct {
+	N     int
+	Env   map[string]string
+	Peers map[string]*Peer
+	List  []*Peer
+	Codes []int
+	Retry *Retry
+	Next  *Config
+}
+
+var Default = Config{Env: map[string]string{}, Peers: map[string]*Peer{"a": {}}, List: []*Peer{{}}, Codes: []int{1}, Retry: &Retry{Codes: []int{1}}}
+
+// NewShallow clones the containers but not what they hold.
+func NewShallow() Config {
+	c := Default
+	c.Peers = maps.Clone(c.Peers)
+	c.List = slices.Clone(c.List)
+	r := *c.Retry
+	c.Retry = &r
+	c.Env = maps.Clone(c.Env)
+	return c
+}
+
+func NewClip() Config {
+	c := Default
+	c.Codes = slices.Clip(c.Codes)
+	return c
+}
+
+func NewReset() (c Config) {
+	c = Default
+	defer func() { c.Env = Default.Env }()
+	c.Env = map[string]string{}
+	return c
+}
+
+var tab = map[string]map[string]string{}
+
+func NewKept() Config {
+	c := Default
+	m := map[string]string{}
+	tab["a"] = m
+	c.Env = m
+	return c
+}
+
+func BumpPeer(m map[string]*Peer) { m["a"].W++ }
+
+func SetEnv(m map[string]string) { m["a"] = "b" }
+
+func (c *Config) UseEnv(m map[string]string) { c.Env = m }
+
+var kept *Config
+
+func (c *Config) Keep() { kept = c }
+`,
+		"use/use.go": `package use
+
+import (
+	"lib"
+	"maps"
+	"slices"
+	"sync"
+)
+
+func clonedMap() {
+	c := lib.Default
+	c.Peers = maps.Clone(c.Peers)
+	c.Peers["z"] = nil
+	c.Peers["a"].W++ // want "SAFE006: package variable lib\\.Default is written outside init"
+}
+
+func clonedMapInCallee() {
+	c := lib.Default
+	c.Peers = maps.Clone(c.Peers)
+	lib.BumpPeer(c.Peers) // want "SAFE006: package variable lib\\.Default is written outside init"
+	c.Env = maps.Clone(c.Env)
+	lib.SetEnv(c.Env)
+}
+
+func clonedSlice() {
+	c := lib.Default
+	c.List = slices.Clone(c.List)
+	c.List[0] = nil
+	c.List[0].W++ // want "SAFE006: package variable lib\\.Default is written outside init"
+}
+
+func copiedPointer() {
+	c := lib.Default
+	r := *c.Retry
+	c.Retry = &r
+	c.Retry.N++
+	c.Retry.Codes[0]++ // want "SAFE006: package variable lib\\.Default is written outside init"
+}
+
+func ofConstructor() {
+	c := lib.NewShallow()
+	c.Env["a"] = "b"
+	c.Peers["z"] = nil
+	c.Retry.N++
+	c.Peers["a"].W++   // want "SAFE006: package variable returned by lib\\.NewShallow is written outside init"
+	c.List[0].W++      // want "SAFE006: package variable returned by lib\\.NewShallow is written outside init"
+	c.Retry.Codes[0]++ // want "SAFE006: package variable returned by lib\\.NewShallow is written outside init"
+}
+
+func appended() {
+	c := lib.Default
+	c.List = append([]*lib.Peer(nil), c.List...)
+	c.List[0].W++ // want "SAFE006: package variable lib\\.Default is written outside init"
+}
+
+func copiedInLoop() {
+	c := lib.Default
+	m := map[string]*lib.Peer{}
+	for k, v := range c.Peers {
+		m[k] = v
+	}
+	c.Peers = m
+	c.Peers["a"].W++ // want "SAFE006: package variable lib\\.Default is written outside init"
+}
+
+func literalWithOldParts() {
+	c := lib.Default
+	c.Next = &lib.Config{Env: c.Env}
+	c.Next.N++
+	c.Next.Env["a"] = "b" // want "SAFE006: package variable lib\\.Default is written outside init"
+}
+
+func clipped() {
+	c := lib.Default
+	c.List = slices.Clip(c.List)
+	c.List[0] = nil // want "SAFE006: package variable lib\\.Default is written outside init"
+	d := lib.NewClip()
+	d.Codes[0] = 1 // want "SAFE006: package variable returned by lib\\.NewClip is written outside init"
+}
+
+func changedBack() {
+	c := lib.NewReset()
+	c.Env["a"] = "b" // want "SAFE006: package variable returned by lib\\.NewReset is written outside init"
+	d := lib.Default
+	d.Env = maps.Clone(d.Env)
+	d.UseEnv(lib.Default.Env)
+	d.Env["a"] = "b" // want "SAFE006: package variable lib\\.Default is written outside init"
+	e := lib.Default
+	e.Keep()
+	e.Env = maps.Clone(e.Env)
+	e.Env["a"] = "b" // want "SAFE006: package variable lib\\.Default is written outside init"
+}
+
+func same(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return m
+	}
+	return maps.Clone(m)
+}
+
+func maybeSame() {
+	c := lib.Default
+	c.Env = same(c.Env)
+	c.Env["a"] = "b" // want "SAFE006: package variable lib\\.Default is written outside init"
+}
+
+var mu sync.Mutex
+
+var tab = map[string]map[string]string{} //gosree:guarded_by mu
+
+// The clone is in tab when it is written.
+func keptElsewhere() {
+	c := lib.Default
+	c.Env = maps.Clone(c.Env)
+	mu.Lock()
+	tab["a"] = c.Env //gosree:unsafe(SAFE003,SAFE004) what is tested is SAFE006
+	mu.Unlock()
+	c.Env["a"] = "b" // want "SAFE006: package variable lib\\.Default is written outside init"
+	d := lib.NewKept()
+	d.Env["a"] = "b" // want "SAFE006: package variable returned by lib\\.NewKept is written outside init"
+}
+`,
+	}, "use")
+}
+
+// What a function returns after it removed it from a map or slice may be held by something else as well.
+func TestRemovedFromForeignContainer(t *testing.T) {
 	checkPackages(t, map[string]string{
 		"lib/lib.go": `package lib
 
 import "sync"
 
-type Conn struct {
-	Addr string
-	N    int
-}
+type Buf struct{ B []byte }
 
 var (
-	mu      sync.Mutex
-	free    []*Conn
-	pending = map[int]*Conn{}
-	rows    = map[string][]*Conn{}
-	last    *Conn
+	mu     sync.Mutex
+	free   []*Buf
+	byID   = map[int]*Buf{}
+	byName = map[string]*Buf{}
 )
 
-func Get() *Conn {
-	mu.Lock()
-	defer mu.Unlock()
-	if n := len(free); n > 0 {
-		c := free[n-1]
-		free = free[:n-1]
-		return c
-	}
-	return &Conn{}
-}
-
-func Head() (*Conn, bool) {
+func Get() *Buf {
 	mu.Lock()
 	defer mu.Unlock()
 	if len(free) == 0 {
-		return nil, false
+		return &Buf{}
 	}
-	c := free[0]
-	free = free[1:]
-	return c, true
-}
-
-func Middle(n int) *Conn {
-	mu.Lock()
-	defer mu.Unlock()
-	for i, c := range free {
-		if c.N == n {
-			free = append(free[:i], free[i+1:]...)
-			return c
-		}
-	}
-	return nil
-}
-
-func Take(id int) (*Conn, bool) {
-	mu.Lock()
-	defer mu.Unlock()
-	c, ok := pending[id]
-	delete(pending, id)
-	return c, ok
-}
-
-func TakeIf(id int) (*Conn, bool) {
-	mu.Lock()
-	defer mu.Unlock()
-	c, ok := pending[id]
-	if ok {
-		delete(pending, id)
-	}
-	return c, ok
-}
-
-func TakeRow(k string) *Conn {
-	mu.Lock()
-	defer mu.Unlock()
-	q := rows[k]
-	if len(q) == 0 {
-		return nil
-	}
-	c := q[len(q)-1]
-	rows[k] = q[:len(q)-1]
-	return c
-}
-
-func Peek() *Conn {
-	mu.Lock()
-	defer mu.Unlock()
-	return free[len(free)-1]
-}
-
-// Sometimes removes the connection on one of two ways.
-func Sometimes(id int, b bool) *Conn {
-	mu.Lock()
-	defer mu.Unlock()
-	c := pending[id]
-	if b {
-		delete(pending, id)
-	}
-	return c
-}
-
-// Other removes another one.
-func Other(id int) *Conn {
-	mu.Lock()
-	defer mu.Unlock()
-	c := pending[id]
-	delete(pending, id+1)
-	return c
-}
-
-// First returns the first one and removes the last.
-func First() *Conn {
-	mu.Lock()
-	defer mu.Unlock()
-	c := free[0]
+	b := free[len(free)-1]
 	free = free[:len(free)-1]
-	return c
+	return b
 }
 
-// Front moves the connection to the end.
-func Front(i int) *Conn {
+func Put(b *Buf) {
 	mu.Lock()
-	defer mu.Unlock()
-	c := free[i]
-	free = append(free[:i], free[i+1:]...)
-	free = append(free, c)
-	return c
+	free = append(free, b)
+	mu.Unlock()
 }
 
-// Keep also keeps what it takes out.
-func Keep(id int) *Conn {
+func Take(id int) *Buf {
 	mu.Lock()
 	defer mu.Unlock()
-	c := pending[id]
-	delete(pending, id)
-	last = c
-	return c
+	b := byID[id]
+	delete(byID, id)
+	return b
+}
+
+func ByName(s string) *Buf {
+	mu.Lock()
+	defer mu.Unlock()
+	return byName[s]
 }
 `,
 		"use/use.go": `package use
 
 import "lib"
 
-func taken(id int) {
-	c := lib.Get()
-	c.N = 1
-	if c, ok := lib.Head(); ok {
-		c.N = 1
-	}
-	lib.Middle(id).N = 1
-	if c, ok := lib.Take(id); ok {
-		c.N = 1
-	}
-	if c, ok := lib.TakeIf(id); ok {
-		c.N = 1
-	}
-	lib.TakeRow("a").N = 1
+func writtenAfterPut() {
+	b := lib.Get()
+	lib.Put(b)
+	b.B = nil // want "SAFE006: package variable returned by lib\\.Get is written outside init"
 }
 
-func shared(id int) {
-	lib.Peek().N = 1               // want "SAFE006: package variable returned by lib\\.Peek is written outside init"
-	lib.Sometimes(id, true).N = 1  // want "SAFE006: package variable returned by lib\\.Sometimes is written outside init"
-	lib.Other(id).N = 1            // want "SAFE006: package variable returned by lib\\.Other is written outside init"
-	lib.First().N = 1              // want "SAFE006: package variable returned by lib\\.First is written outside init"
-	lib.Front(id).N = 1            // want "SAFE006: package variable returned by lib\\.Front is written outside init"
-	lib.Keep(id).N = 1             // want "SAFE006: package variable returned by lib\\.Keep is written outside init"
+func inTwoMaps(id int) {
+	lib.Take(id).B = nil // want "SAFE006: package variable returned by lib\\.Take is written outside init"
 }
 `,
 	}, "use")
 }
 
-// In one package, with the container guarded.
-func TestTakenOutOfGuardedContainer(t *testing.T) {
-	checkPackages(t, map[string]string{
-		"own/own.go": `package own
-
-import "sync"
-
-type job struct{ n int }
-
-var mu sync.Mutex
-
-var pending = map[string]*job{} //gosree:guarded_by mu
-
-func pop(k string) *job {
-	mu.Lock()
-	defer mu.Unlock()
-	j := pending[k]
-	delete(pending, k)
-	return j //gosree:unsafe(SAFE009) removed above
-}
-
-func use() {
-	if j := pop("a"); j != nil {
-		j.n = 1
-	}
-}
-
-var kept = map[string]*job{} //gosree:guarded_by mu // want "SAFE006: package variable kept is written outside init"
-
-func find(k string) *job {
-	mu.Lock()
-	defer mu.Unlock()
-	return kept[k] //gosree:unsafe(SAFE009) the caller writes it, which is what is tested
-}
-
-func useKept() {
-	if j := find("a"); j != nil {
-		j.n = 1
-	}
-}
-
-var early = map[string]*job{"a": {}} // want "SAFE006: package variable early is written outside init"
-
-func writtenBefore(k string) {
-	j := early[k]
-	j.n = 1
-	delete(early, k)
-}
-`,
-	}, "own")
-}
-
-// A function that returns its argument, and a package variable only for a nil one.
+// A function that returns its argument, and a package variable only for a nil one. The memory that the argument leads to
+// may be the variable's all the same.
 func TestDefaultForNilArgument(t *testing.T) {
 	checkPackages(t, map[string]string{
 		"lib/lib.go": `package lib
@@ -488,6 +528,28 @@ func Merge(c *Config) *Config {
 	return c
 }
 
+// Fill gives the argument what it lacks from the default.
+func Fill(c *Config) *Config {
+	if c == nil {
+		return DefaultP
+	}
+	if c.Env == nil {
+		c.Env = DefaultP.Env
+	}
+	return c
+}
+
+// Other returns another argument.
+func Other(c, d *Config) *Config {
+	if c == nil {
+		return DefaultP
+	}
+	if d != nil {
+		return d
+	}
+	return c
+}
+
 func Pick(c *Config, b bool) *Config {
 	if c != nil && b {
 		return c
@@ -502,8 +564,18 @@ import "lib"
 func own() {
 	c := lib.OrDefault(&lib.Config{})
 	c.Name = "n"
-	d := lib.Merge(&lib.Config{Env: map[string]string{}})
-	d.Env["a"] = "b"
+	d := lib.Merge(&lib.Config{})
+	d.Env = map[string]string{}
+	lib.Fill(&lib.Config{}).Name = "n"
+}
+
+func filled() {
+	c := lib.Fill(&lib.Config{})
+	c.Env["a"] = "b" // want "SAFE006: package variable returned by lib\\.Fill is written outside init"
+	lib.Other(&lib.Config{}, lib.DefaultP).Name = "n" // want "SAFE006: package variable returned by lib\\.Other is written outside init"
+	d := lib.OrDefault(&lib.Config{})
+	d.Env = lib.DefaultP.Env
+	d.Env["a"] = "b" // want "SAFE006: package variable returned by lib\\.OrDefault is written outside init"
 }
 
 func shared(o *lib.Config) {
@@ -513,12 +585,15 @@ func shared(o *lib.Config) {
 	lib.OrDefault(lib.DefaultP).Name = "n" // want "SAFE006: package variable returned by lib\\.OrDefault is written outside init"
 	lib.Pick(&lib.Config{}, false).Name = "n" // want "SAFE006: package variable returned by lib\\.Pick is written outside init"
 	c := lib.OrDefault(&lib.Config{Env: lib.DefaultP.Env})
-	c.Env["a"] = "b" // want "SAFE006: package variable lib\\.DefaultP is written outside init"
+	c.Env["a"] = "b" // want "SAFE006: package variable returned by lib\\.OrDefault is written outside init"
 }
 `,
 		"own/own.go": `package own
 
-type config struct{ name string }
+type config struct {
+	name string
+	env  map[string]string
+}
 
 var def = &config{}
 
@@ -544,6 +619,19 @@ func use2(c *config) {
 	orDefault2(&config{}).name = "n"
 	orDefault2(c).name = "n"
 }
+
+var def3 = &config{env: map[string]string{}} // want "SAFE006: package variable def3 is written outside init"
+
+func fill(c *config) *config {
+	if c == nil {
+		c = def3
+	} else if c.env == nil {
+		c.env = def3.env
+	}
+	return c
+}
+
+func use3() { fill(&config{}).env["a"] = "b" }
 `,
 	}, "use", "own")
 }

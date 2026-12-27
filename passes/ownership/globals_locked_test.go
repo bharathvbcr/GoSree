@@ -7,15 +7,13 @@ func TestElementsWithTheirOwnMutex(t *testing.T) {
 	checkPackages(t, map[string]string{
 		"own/own.go": `package own
 
-import (
-	"errors"
-	"sync"
-)
+import "sync"
 
 type counter struct {
-	mu sync.Mutex
-	n  int
-	by map[string]int
+	mu    sync.Mutex
+	n     int
+	hist  [4]int
+	total struct{ n int }
 }
 
 var counters = map[string]*counter{"in": {}, "out": {}}
@@ -24,7 +22,8 @@ func add(k string) {
 	if c, ok := counters[k]; ok {
 		c.mu.Lock()
 		c.n++
-		c.by[k] = 1
+		c.hist[1]++
+		c.total.n++
 		c.mu.Unlock()
 	}
 }
@@ -36,7 +35,7 @@ func (c *counter) get() int {
 }
 
 // sum is only called with c.mu held.
-func (c *counter) sum() int { return c.n + c.by["in"] }
+func (c *counter) sum() int { return c.n + c.hist[1] + c.total.n }
 
 func getOne(k string) int { return counters[k].get() }
 
@@ -66,38 +65,13 @@ func hit(k string) {
 	defer s.mu.Unlock()
 	s.hits++
 }
-
-type conn struct {
-	mu     sync.Mutex
-	closed bool
-	sent   int
-}
-
-var conns = map[string]*conn{"a": {}}
-
-func acquire(k string) (*conn, error) {
-	c := conns[k]
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil, errors.New("closed")
-	}
-	return c, nil // want "SAFE009: early return still holds"
-}
-
-func send(k string) error {
-	c, err := acquire(k)
-	if err != nil {
-		return err
-	}
-	defer c.mu.Unlock()
-	c.sent++
-	return nil
-}
 `,
 		"racy/racy.go": `package racy
 
-import "sync"
+import (
+	"fmt"
+	"sync"
+)
 
 type a struct {
 	mu sync.RWMutex
@@ -190,7 +164,7 @@ func set(k string) {
 	c := leaves[k]
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.by[k] = 1
+	c.by = nil
 }
 
 func all(k string) map[string]int {
@@ -212,6 +186,127 @@ func incOneVar() {
 	one.n++
 	one.mu.Unlock()
 }
+
+type h struct {
+	mu     sync.Mutex
+	n      int
+	parent *total
+	next   *h
+	by     map[string]int
+}
+
+type total struct{ n int }
+
+// Two elements hold different mutexes and write the same parent.
+var children = map[string]*h{"a": {}, "b": {}} // want "SAFE006: package variable children is written outside init"
+
+func incParent(k string) {
+	c := children[k]
+	c.mu.Lock()
+	c.n++
+	c.parent.n++
+	c.mu.Unlock()
+}
+
+type i struct {
+	mu   sync.Mutex
+	n    int
+	next *i
+}
+
+var ring = map[string]*i{"a": {}, "b": {}} // want "SAFE006: package variable ring is written outside init"
+
+func incNext(k string) {
+	c := ring[k]
+	c.mu.Lock()
+	c.n--
+	c.next.n++
+	c.mu.Unlock()
+}
+
+type j struct {
+	mu sync.Mutex
+	by map[string]int
+}
+
+// Two elements may have the same map.
+var maps = map[string]*j{"a": {}, "b": {}} // want "SAFE006: package variable maps is written outside init"
+
+func incMap(k string) {
+	c := maps[k]
+	c.mu.Lock()
+	c.by["n"]++
+	c.mu.Unlock()
+}
+
+type l struct {
+	mu *sync.Mutex
+	n  int
+}
+
+var pointers = map[string]*l{"a": {}, "b": {}} // want "SAFE006: package variable pointers is written outside init"
+
+func incPointer(k string) {
+	c := pointers[k]
+	c.mu.Lock()
+	c.n++
+	c.mu.Unlock()
+}
+
+type m struct {
+	mu sync.Mutex
+	n  int
+}
+
+var printed = map[string]*m{"a": {}} // want "SAFE006: package variable printed is written outside init"
+
+func incPrinted(k string) {
+	c := printed[k]
+	c.mu.Lock()
+	c.n++
+	c.mu.Unlock()
+}
+
+func show(k string) string { return fmt.Sprint(printed[k]) }
+
+type half struct {
+	mu sync.Mutex
+	n  int
+}
+
+type q struct{ a, b half }
+
+var halves = map[string]*q{"a": {}} // want "SAFE006: package variable halves is written outside init"
+
+func incHalf(k string) {
+	c := halves[k]
+	c.a.mu.Lock()
+	c.b.n++
+	c.a.mu.Unlock()
+}
+
+func incSameHalf(k string) {
+	c := halves[k]
+	c.b.mu.Lock()
+	c.b.n++
+	c.b.mu.Unlock()
+}
+
+type o struct {
+	mu sync.Mutex
+	n  int
+}
+
+var unlockedLater = map[string]*o{"a": {}} // want "SAFE006: package variable unlockedLater is written outside init"
+
+func incBeforeLock(k string) {
+	c := unlockedLater[k]
+	defer c.mu.Unlock()
+	c.n++
+	lock(c)
+}
+
+func lock(c *o) { c.mu.Lock() }
 `,
 	}, "own", "racy")
 }
@@ -294,12 +389,21 @@ func mark(root string) {
 	visit(root)
 }
 
-var rows = map[string][]int{"a": {0}}
+type depth struct{ n int }
 
-func setRow(k string) {
+var depths = map[string]*depth{"a": {}}
+
+func down(k string, i int) {
+	depths[k].n++
+	if i > 0 {
+		down(k, i-1)
+	}
+}
+
+func walk(k string) {
 	mu.Lock()
 	defer mu.Unlock()
-	rows[k][0]++
+	down(k, 3)
 }
 
 type rec struct{ n int }
@@ -433,196 +537,35 @@ func locked(k string) {
 }
 
 func notLocked(k string) { incH(k) }
+
+// The slice in it may be one that something else holds.
+var first = []int{0}
+var rows = map[string][]int{"a": first} // want "SAFE006: package variable rows is written outside init"
+
+func setRow(k string) {
+	mu.Lock()
+	defer mu.Unlock()
+	rows[k][0]++
+}
+
+func getRow() int { return first[0] }
+
+type inner struct{ n int }
+
+type p struct{ in inner }
+
+var copied = map[string]*p{"in": {}} // want "SAFE006: package variable copied is written outside init"
+
+func incP(k string) {
+	mu.Lock()
+	defer mu.Unlock()
+	copied[k].in.n++
+}
+
+func getP(k string) int {
+	c := *copied[k]
+	return c.in.n
+}
 `,
 	}, "own", "racy")
-}
-
-// The map, its elements and their mutex in another package than the write.
-func TestForeignElementsUnderALock(t *testing.T) {
-	checkPackages(t, map[string]string{
-		"lib/lib.go": `package lib
-
-import "sync"
-
-type Item struct {
-	Mu sync.Mutex
-	N  int
-}
-
-type Plain struct{ N int }
-
-var Items = map[string]*Item{"a": {}}
-
-var PlainMu sync.Mutex
-var Plains = map[string]*Plain{"a": {}}
-
-func Find(k string) *Item { return Items[k] }
-
-func FindPlain(k string) *Plain { return Plains[k] }
-`,
-		"use/use.go": `package use
-
-import "lib"
-
-func locked(k string) {
-	i := lib.Items[k]
-	i.Mu.Lock()
-	i.N++
-	i.Mu.Unlock()
-	f := lib.Find(k)
-	f.Mu.Lock()
-	defer f.Mu.Unlock()
-	f.N++
-}
-
-func underMapMutex(k string) {
-	lib.PlainMu.Lock()
-	lib.Plains[k].N++
-	lib.PlainMu.Unlock()
-}
-`,
-		"racy/racy.go": `package racy
-
-import "lib"
-
-func notLocked(k string) {
-	i := lib.Items[k]
-	i.N++ // want "SAFE006: package variable lib\\.Items is written outside init"
-	i.Mu.Lock()
-	i.N++ // want "SAFE006: package variable lib\\.Items is written outside init"
-	i.Mu.Unlock()
-	lib.FindPlain(k).N++ // want "SAFE006: package variable returned by lib\\.FindPlain is written outside init"
-	lib.Plains[k].N++    // want "SAFE006: package variable lib\\.Plains is written outside init"
-}
-`,
-	}, "use", "racy")
-}
-
-// A subcommand that main calls through a function value runs before anything is started.
-func TestSubcommandCalledThroughAValue(t *testing.T) {
-	const lib = `package lib
-
-var Level int
-`
-	checkPackages(t, map[string]string{
-		"lib/lib.go": lib,
-		"field/main.go": `package main
-
-import "lib"
-
-type command struct {
-	run  func(args []string) error
-	subs []*command
-}
-
-func (c *command) execute() error { return c.subs[0].run(nil) }
-
-func newServe() *command {
-	return &command{run: func(args []string) error {
-		lib.Level = 1
-		return nil
-	}}
-}
-
-func main() {
-	root := &command{}
-	root.subs = append(root.subs, newServe())
-	_ = root.execute()
-}
-`,
-		"table/main.go": `package main
-
-import "lib"
-
-type command struct {
-	name string
-	run  func([]string) error
-}
-
-var commands = []command{{"serve", serve}, {"work", work}}
-
-func serve(args []string) error { lib.Level = 1; return nil }
-
-func work(args []string) error {
-	go func() {}()
-	lib.Level = 2 // want "SAFE006: package variable lib\\.Level is written outside init"
-	return nil
-}
-
-func main() {
-	for _, c := range commands {
-		if c.name == "x" {
-			_ = c.run(nil)
-			return
-		}
-	}
-}
-`,
-		"after/main.go": `package main
-
-import "lib"
-
-type command struct{ run func() error }
-
-var commands = []command{{serve}}
-
-func serve() error {
-	lib.Level = 1 // want "SAFE006: package variable lib\\.Level is written outside init"
-	return nil
-}
-
-func main() {
-	go func() {}()
-	_ = commands[0].run()
-}
-`,
-		"started/main.go": `package main
-
-import "lib"
-
-type job struct{ run func() error }
-
-var jobs = []job{{serve}, {serve}}
-
-func serve() error {
-	lib.Level = 1 // want "SAFE006: package variable lib\\.Level is written outside init"
-	return nil
-}
-
-func start(f func() error) {
-	go func() { _ = f() }() // want "SAFE002"
-}
-
-func main() {
-	_ = jobs[0].run()
-	start(jobs[1].run) // want "SAFE002" "SAFE004"
-}
-`,
-		"away/main.go": `package main
-
-import (
-	"lib"
-	"run"
-)
-
-type job struct{ run func() }
-
-var jobs = []job{{serve}}
-
-func serve() {
-	lib.Level = 1 // want "SAFE006: package variable lib\\.Level is written outside init"
-}
-
-func main() {
-	jobs[0].run()
-	run.Keep(jobs[0].run)
-}
-`,
-		"run/run.go": `package run
-
-var kept []func()
-
-func Keep(f func()) { kept = append(kept, f) }
-`,
-	}, "field", "table", "after", "started", "away")
 }

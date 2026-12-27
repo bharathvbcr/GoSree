@@ -156,11 +156,11 @@ type FuncFact struct {
 	// //gosree:unsafe accepts, so a write through it in another package is a write to that variable
 	// (globals.go).
 	GlobalResult []bool
-	// OwnFields are the fields of results that are no such memory although GlobalResult says so of the result: A is
-	// the result, a struct, and B the field. The function gave the field a copy.
+	// OwnFields are the fields of results that were given a new map, slice or pointer although GlobalResult holds for the
+	// result: A is the result, a struct, and B the field. What the new memory leads to may be the variable's.
 	OwnFields []ParamPair
-	// GlobalIfNil are the results that are such memory only where a parameter is nil: A is the result, and B the
-	// parameter, which may be returned instead.
+	// GlobalIfNil are the results that are a parameter itself wherever that is not nil: A is the result, and B the
+	// parameter. What it leads to may be the variable's.
 	GlobalIfNil []ParamPair
 	// Stores[i]: a store in the function, or in one it calls, goes to argument i or to memory reached
 	// from it step by step (storesTo). Where Writes says the function may write what argument i leads to,
