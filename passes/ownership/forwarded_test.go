@@ -9,8 +9,8 @@ import (
 
 // TestForwardedMoves: a helper of another package hands its argument to a function that starts a goroutine with it, and
 // that is a move (forwarded.go). In the functions r.. a use after it races, as the race detector shows, and in f.. none
-// does, by one of the rules of forwarded.go. Of r08 and r09 the race is missed: the goroutine uses a pointer that was
-// found in the argument before. Of open1 a caller can race.
+// does, by one of the rules of forwarded.go. Of r09 the race is missed: the goroutine uses a pointer that was found in
+// the argument before. Of open1 a caller can race.
 func TestForwardedMoves(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"lib/lib.go": `package lib
@@ -147,7 +147,7 @@ func r04() { j := &J{Next: &J{}}; lib.Apply(startNext, j); j.Next.N++ } // want 
 func r05() { j := &J{Next: &J{}}; k := j.Next; lib.Apply(startNext, j); k.N++ } // want "SAFE003: .* a goroutine"
 func r06() { j := &J{}; lib.Apply(startAll, j); j.M++ } // want "SAFE003: .* a goroutine"
 func r07() { j := &J{B: []int{1}}; lib.Apply(startB, j); j.B[0]++ } // want "SAFE003: .* a goroutine"
-func r08() { j := &J{}; lib.Apply(startAlias, j); j.M++ }
+func r08() { j := &J{}; lib.Apply(startAlias, j); j.M++ } // want "SAFE003: .* a goroutine"
 func r09() { j := &J{Next: &J{}}; lib.Apply(startFrom, j); j.Next.N++ }
 func r10() { j := &J{}; lib.Apply(startCopy, j); j.M++ } // want "SAFE003: .* a goroutine"
 func r11() { j := &J{}; lib.Apply(startHelper, j); j.M++ } // want "SAFE003: .* a goroutine"

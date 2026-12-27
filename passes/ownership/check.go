@@ -377,9 +377,9 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		}
 		if t.byHelper {
 			if st.movedAt == nil {
-				st.movedAt = map[ssa.Instruction]bool{}
+				st.movedAt = map[movedArg]bool{}
 			}
-			st.movedAt[t.instr] = true
+			st.movedAt[movedArg{t.instr, t.index}] = true
 		}
 		st.report(g.usePos(u, t), cat, fmt.Sprintf("%s is used after it was %s%s%s",
 			describe(w), t.what, st.at(t.pos), note))

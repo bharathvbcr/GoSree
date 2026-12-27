@@ -310,7 +310,9 @@ type state struct {
 	wrappers map[*ssa.Function]*wrapperEffects
 	// handoverCache, startedCache and waiting cache handovers, startedWith and bodyMayWait.
 	handoverCache map[*ssa.Function][]handover
+	handedCache   map[*ssa.Call][]handedTo
 	startedCache  map[paramOf][]touch
+	touchCache    map[paramOf][]touch
 	waiting       map[*ssa.Function]bool
 	// failsCache and startsCache cache failsWith and startsOf.
 	failsCache  map[forwardOf]bool
@@ -320,8 +322,9 @@ type state struct {
 	findsCache map[*ssa.Function]bool
 	// solving is set while solvingJoins runs: what forwardedMove would read of the summaries can still change.
 	solving bool
-	// movedAt holds the calls that checkUseAfter has reported a use after. checkHandovers says nothing of them.
-	movedAt map[ssa.Instruction]bool
+	// movedAt holds the arguments that checkUseAfter has reported a use of after a helper moved them. checkHandovers
+	// says nothing of them.
+	movedAt map[movedArg]bool
 	// together and apart cache runsTogether and runsApart.
 	together map[*ssa.Function][]ParamPair
 	apart    map[*ssa.Function][]ParamPair
@@ -622,6 +625,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.FutureInit = s.futureInit
 			f.FutureWait = s.futureWait
 			f.Strict = st.strictDiff(fn, s)
+			f.Started = st.startedUses(fn)
 			if w := st.wrapperOf(fn); w != nil {
 				f.Starts, f.Waits = w.starts, w.waits
 			}
@@ -638,7 +642,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 				f.CallForwards[i].Fails = st.failsWith(fn, r)
 			}
 			for _, h := range st.handovers(fn) {
-				rule := CallForwardRule{TargetParam: h.target, Slot: h.slot, ArgParam: h.arg}
+				rule := h.asRule()
 				if i := slices.IndexFunc(f.CallForwards, func(r CallForwardRule) bool { r.Fails = false; return r == rule }); i >= 0 {
 					f.CallForwards[i].Sure = true
 				} else {

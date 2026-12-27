@@ -52,12 +52,17 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"no strict":        append(append([]byte{}, factPrefix...), 0, factStrict, 0),
 		"strict value":     append(append([]byte{}, factPrefix...), 0, factStrict, 1, 4),
 		"huge strict":      append(append(append([]byte{}, factPrefix...), 0, factStrict), huge...),
-		"no forwards":      append(append([]byte{}, factPrefix...), 0, factForwards, 0),
+		"no forwards":      append(append([]byte{}, factPrefix...), 0, factForwards, 0, 0),
 		"forwards count":   append(append([]byte{}, factPrefix...), 0, factForwards, 2, 0, 0, 0, 1),
 		"forward cut":      append(append([]byte{}, factPrefix...), 0, factForwards, 1, 0, 2, 'G', 'o', 0),
 		"forward name":     append(append([]byte{}, factPrefix...), 0, factForwards, 1, 0, 9, 'G', 0, 1),
 		"forward too big":  append(append([]byte{}, factPrefix...), 0, factForwards, 1, 0xff, 0xff, 0xff, 0x7f, 0, 0, 1),
 		"huge forwards":    append(append(append([]byte{}, factPrefix...), 0, factForwards), huge...),
+		"no started":       append(append([]byte{}, factPrefix...), 0, factForwards, 1, 1, 0, 0, 0),
+		"started cut":      append(append([]byte{}, factPrefix...), 0, factForwards, 0, 1, 0, 1),
+		"started write":    append(append([]byte{}, factPrefix...), 0, factForwards, 0, 1, 0, 2, 0),
+		"started path":     append(append([]byte{}, factPrefix...), 0, factForwards, 0, 1, 0, 1, 9),
+		"huge started":     append(append(append([]byte{}, factPrefix...), 0, factForwards, 0), huge...),
 		"no results":       append(append([]byte{}, factPrefix...), 0, factGlobalResult, 0),
 		"results cut":      append(append([]byte{}, factPrefix...), 0, factGlobalResult, 2),
 		"no stores":        append(append([]byte{}, factPrefix...), 0, factStores, 0),
@@ -128,6 +133,7 @@ func TestGlobalVarFactDecodeRoundTripAndCorrupt(t *testing.T) {
 func FuzzFuncFactDecode(f *testing.F) {
 	seeds := []*FuncFact{
 		{},
+		{Leaks: []bool{true, true}, CallForwards: []CallForwardRule{{TargetParam: 1, Slot: 2, Sure: true}, {MethodName: "Go", ArgParam: 1}}, Started: []startedUse{{1, touch{path: ".0;", write: true}}}},
 		{Fresh: true, Unknown: true, Leaks: []bool{true, false, true}, Writes: []bool{true}, GlobalResult: []bool{false, true}, Stores: []bool{true}, Together: []ParamPair{{0, 0}, {0, 2}}, Apart: []ParamPair{{0, 1}}},
 		{
 			Leaks: []bool{true, false, false, true, false, false, false, false, true}, Iso: []bool{false, true},

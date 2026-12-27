@@ -275,7 +275,8 @@ func viaImportedApplyReadOnly() {
 }
 
 // What a helper of another package does with its callback, or with what it hands to a callback, is reported
-// at the call only where nothing says that the goroutine is waited for.
+// at the call only where nothing says that the goroutine is waited for, or where the race is certain
+// (handover.go).
 func TestImportedForwardThatMayBeJoined(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"fwh/h.go": `package fwh
@@ -458,7 +459,7 @@ func Both(w W, n string, b []byte) { w.Write(n, b) }
 			}
 		}
 	}
-	if want := []CallForwardRule{{TargetParam: 0, MethodName: "Write", Slot: 1, ArgParam: 2}}; !slices.Equal(got, want) {
+	if want := []CallForwardRule{{TargetParam: 0, MethodName: "Write", Slot: 1, ArgParam: 2, Sure: true}}; !slices.Equal(got, want) {
 		t.Errorf("got %+v, want %+v", got, want)
 	}
 }

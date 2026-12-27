@@ -158,6 +158,8 @@ type FuncFact struct {
 	Waits  []waitEffect
 	// Strict says, for each argument, where strictSummary differs from what is above (strictSame and so on).
 	Strict []byte
+	// Started is what goroutines that the function has started for certain do with its arguments (handover.go).
+	Started []startedUse
 	// GlobalResult[k]: result k may be memory of a package variable that nothing guards and no
 	// //gosree:unsafe accepts, so a write through it in another package is a write to that variable
 	// (globals.go).
@@ -183,7 +185,7 @@ type FuncFact struct {
 // The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
 // follows in this order.
 const (
-	factForwards     = 1 << 0
+	factForwards     = 1 << 0 // CallForwards and Started
 	factStarts       = 1 << 1
 	factWaits        = 1 << 2
 	factTogether     = 1 << 3 // Together and Apart
@@ -306,7 +308,7 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = appendBoolBits(buf, f.Moves)
 	}
 	more := byte(0)
-	if len(f.CallForwards) > 0 {
+	if len(f.CallForwards)+len(f.Started) > 0 {
 		more |= factForwards
 	}
 	if len(f.Starts) > 0 {
@@ -333,8 +335,8 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if more != 0 {
 		buf = append(buf, more)
 	}
-	if len(f.CallForwards) > 0 {
-		buf = appendForwards(buf, f.CallForwards)
+	if len(f.CallForwards)+len(f.Started) > 0 {
+		buf = appendStarted(appendForwards(buf, f.CallForwards), f.Started)
 	}
 	if len(f.Starts) > 0 {
 		buf = appendStarts(buf, f.Starts)
@@ -503,7 +505,7 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.Moves = nil
 	}
-	f.CallForwards, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil
+	f.CallForwards, f.Started, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil, nil
 	f.GlobalResult, f.Stores, f.Proven, f.Together, f.Apart = nil, nil, nil, nil, nil
 	if len(rest) == 0 {
 		return nil
@@ -516,6 +518,12 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	if more&factForwards != 0 {
 		if f.CallForwards, rest, err = readForwards(rest); err != nil {
 			return err
+		}
+		if f.Started, rest, err = readStarted(rest); err != nil {
+			return err
+		}
+		if len(f.CallForwards)+len(f.Started) == 0 {
+			return errors.New("empty FuncFact call forwards")
 		}
 	}
 	if more&factStarts != 0 {
@@ -741,14 +749,15 @@ func appendForwards(buf []byte, rules []CallForwardRule) []byte {
 
 func readForwards(data []byte) ([]CallForwardRule, []byte, error) {
 	r := &effectReader{data: data}
-	out := make([]CallForwardRule, r.number(uint64(len(data)/4)))
-	for i := range out {
-		out[i] = CallForwardRule{TargetParam: r.number(1 << 20), MethodName: r.text()}
+	var out []CallForwardRule
+	for range r.number(uint64(len(data) / 4)) {
+		rule := CallForwardRule{TargetParam: r.number(1 << 20), MethodName: r.text()}
 		slot := r.number(1<<22 | 3)
-		out[i].Slot, out[i].Sure, out[i].Fails = slot>>2, slot&1 != 0, slot&2 != 0
-		out[i].ArgParam = r.number(1 << 20)
+		rule.Slot, rule.Sure, rule.Fails = slot>>2, slot&1 != 0, slot&2 != 0
+		rule.ArgParam = r.number(1 << 20)
+		out = append(out, rule)
 	}
-	if r.bad || len(out) == 0 {
+	if r.bad {
 		return nil, nil, errors.New("corrupt FuncFact call forwards")
 	}
 	return out, r.data, nil

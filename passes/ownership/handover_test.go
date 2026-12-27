@@ -1005,7 +1005,7 @@ func d3(p *pool) int { r := &locked{}; lib3.Run(p.loadLocked, func(*locked) { p.
 
 func d4(p *pool) int { r := &locked{}; lib3.Run2(p.loadLocked, func(*locked) { p.shut() }, r); return r.N }
 
-func race1() { j := &Job{}; lib3.Apply((*Job).start, j); j.done = false }
+func race1() { j := &Job{}; lib3.Apply((*Job).start, j); j.done = false } // want "SAFE003: .* a goroutine"
 func race2() { r := &runner{}; lib3.Apply((*runner).start, r); r.done = false } // want "SAFE003: .* a goroutine"
 func race3(p *pool) {
 	r := &R{}
