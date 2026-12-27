@@ -3,6 +3,7 @@ package ownership
 import (
 	"fmt"
 	"go/token"
+	"go/types"
 	"slices"
 
 	"golang.org/x/tools/go/ssa"
@@ -32,10 +33,12 @@ type localLoad struct {
 
 // localUses is what is done with the memory of an Alloc.
 type localUses struct {
-	known  bool // all stores that go there by a pointer that is followed are in stores
-	kept   bool // a pointer to it is also stored where it is not followed
-	stores []localStore
-	loads  []localLoad
+	known    bool // all stores that go there by a pointer that is followed are in stores
+	kept     bool // a pointer to it is also stored where it is not followed
+	returned bool // a pointer to it is returned
+	stores   []localStore
+	loads    []localLoad
+	selects  []ssa.Value // what is received by a select, where the memory is a channel
 }
 
 func (st *state) usesOfLocal(a *ssa.Alloc) *localUses {
@@ -50,6 +53,18 @@ func (st *state) usesOfLocal(a *ssa.Alloc) *localUses {
 	st.followLocal(u, a, nil, map[ssa.Value]bool{})
 	st.localUses[a] = u
 	return u
+}
+
+// receivedFrom returns what is received from ch, and whether that is all that is: ch does not leave the function that
+// makes it, and the literals in it.
+func (st *state) receivedFrom(ch *ssa.MakeChan) ([]ssa.Value, bool) {
+	u := &localUses{known: true}
+	st.followLocal(u, ch, nil, map[ssa.Value]bool{})
+	vals := u.selects
+	for _, l := range u.loads {
+		vals = append(vals, l.load)
+	}
+	return vals, u.known && !u.kept && !u.returned
 }
 
 // followLocal adds to u what is done with p, which points to what path leads to in the memory of u.
@@ -99,14 +114,41 @@ func (st *state) followLocal(u *localUses, p ssa.Value, path []int, seen map[ssa
 				switch ref.(type) {
 				case *ssa.DebugRef:
 				case *ssa.Return:
+					u.returned = true
 					u.known = u.known && x.Parent().Parent() == nil
 				default:
 					u.known = false
 				}
 			}
 		case *ssa.Return:
-			u.known = u.known && x.Parent().Parent() == nil // else the caller is of the same function
+			if x.Parent().Parent() == nil {
+				u.returned = true
+				break
+			}
+			// The caller is of the same function.
+			calls, ok := callsOf(x.Parent())
+			u.known = u.known && ok
+			for i, r := range x.Results {
+				if r != p {
+					continue
+				}
+				for _, c := range calls {
+					for _, v := range resultsOf(c, i) {
+						st.followLocal(u, v, path, seen)
+					}
+				}
+			}
+		case *ssa.Send:
+			u.known = u.known && x.X != p
+		case *ssa.Select:
+			for _, s := range x.States {
+				u.known = u.known && s.Send != p
+			}
+			u.selects = append(u.selects, x)
 		case ssa.CallInstruction:
+			if _, ok := x.Common().Value.(*ssa.Builtin); ok && isChan(p.Type()) {
+				break // len, cap, close or print
+			}
 			mc, ok := x.Common().Value.(*ssa.MakeClosure)
 			if !ok {
 				u.known = false
@@ -253,6 +295,56 @@ func bindingsOf(fv *ssa.FreeVar) []ssa.Value {
 	for _, ref := range *refs {
 		if mc, ok := ref.(*ssa.MakeClosure); ok && mc.Fn == lit && j < len(mc.Bindings) {
 			out = append(out, mc.Bindings[j])
+		}
+	}
+	return out
+}
+
+func isChan(t types.Type) bool {
+	_, ok := t.Underlying().(*types.Chan)
+	return ok
+}
+
+// callsOf returns the calls of the literal lit, and whether that is all that is done with it.
+func callsOf(lit *ssa.Function) ([]*ssa.Call, bool) {
+	var out []*ssa.Call
+	var add func(v ssa.Value) bool
+	add = func(v ssa.Value) bool {
+		refs := v.Referrers()
+		if refs == nil {
+			return false
+		}
+		for _, ref := range *refs {
+			switch x := ref.(type) {
+			case *ssa.DebugRef:
+			case *ssa.MakeClosure:
+				if x.Fn != v || !add(x) {
+					return false
+				}
+			case *ssa.Call:
+				if x.Call.Value != v || slices.Contains(x.Call.Args, v) {
+					return false
+				}
+				out = append(out, x)
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	ok := add(lit)
+	return out, ok
+}
+
+// resultsOf returns the values that call returns as its result i.
+func resultsOf(call *ssa.Call, i int) []ssa.Value {
+	if _, several := call.Type().(*types.Tuple); !several {
+		return []ssa.Value{call}
+	}
+	var out []ssa.Value
+	for _, ref := range *call.Referrers() {
+		if x, ok := ref.(*ssa.Extract); ok && x.Index == i {
+			out = append(out, x)
 		}
 	}
 	return out

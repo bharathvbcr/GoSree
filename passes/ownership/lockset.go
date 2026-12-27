@@ -2946,6 +2946,8 @@ func (st *state) checkLeaves(ins ssa.Instruction) {
 		for i, a := range x.Call.Args {
 			if sum.leaks(i) || st.fillsResult(callee, i) {
 				leaves(a, "passed to "+calleeName(callee)+", which may retain it")
+			} else if _, ok := st.slotOf(a); ok && !st.cls.Shareable(a.Type()) && st.fillsReturned(x, i) {
+				leaves(a, "passed to "+calleeName(callee)+", which puts it into memory that is returned")
 			}
 		}
 	}

@@ -417,30 +417,51 @@ func TestFrozenError(t *testing.T) {
 		"MapOfMapOK":   {`if m, ok := s.ms["a"]["a"]; ok { v, _ := m.Load("a"); v.(*Item).N++ }`, ``},
 		"Loaded":       {`s.p.Load().N++`, ``},
 		"LoadedString": {`*s.ps.Load() = "x"`, ``},
+		"Assigned":     {`var err error; func() { err = s.err }(); err.(*NF).N++`, ``},
+		"AssignedArg":  {`var err error; func(e error) { err = e }(s.err); err.(*NF).N++`, ``},
+		"AssignedIn":   {`var err error; f := func() { err = s.err }; g := func() { err.(*NF).N++ }; f(); g()`, ``},
+		"AssignedOut":  {`assigned(s).(*NF).N++`, `func assigned(s *Server) (err error) { func() { err = s.err }(); return err }`},
+		"Sent":         {`c := make(chan error, 1); c <- s.err; (<-c).(*NF).N++`, ``},
+		"SentOK":       {`c := make(chan error, 1); c <- s.err; close(c); if e, ok := <-c; ok { e.(*NF).N++ }`, ``},
+		"SentWrapped":  {`c := make(chan error, 1); c <- fmt.Errorf("%w", s.err); errors.Unwrap(<-c).(*NF).N++`, ``},
+		"SentRange":    {`c := make(chan error, 9); for _, e := range s.errs { c <- e }; close(c); for e := range c { e.(*NF).N++ }`, ``},
+		"SentSelect":   {`c := make(chan error, 1); c <- s.err; select { case e := <-c: e.(*NF).N++; default: }`, ``},
+		"SentCaptured": {`c := make(chan error, 1); defer func() { (<-c).(*NF).N++ }(); c <- s.err`, ``},
+		"SentAlias":    {`c := make(chan error, 1); var r <-chan error = c; c <- s.err; (<-r).(*NF).N++`, ``},
+		"SentAway":     {`c := make(chan error, 1); c <- s.err; receive(c)`, `func receive(c chan error) { (<-c).(*NF).N++ }`},
+		"SentInSlice":  {`c := make(chan error, 1); l := []chan error{c}; c <- s.err; (<-l[0]).(*NF).N++`, ``},
+		"SentReturned": {`(<-sent(s)).(*NF).N++`, `func sent(s *Server) chan error { c := make(chan error, 1); c <- s.err; return c }`},
+		"Panicked":     {`defer func() { recover().(*NF).N++ }(); panic(s.err)`, ``},
 	}, map[string]frozenCase{
-		"ReadAs":      {`var x *NF; if errors.As(s.err, &x) { _ = x.N }`, ``},
-		"ReadAsNet":   {`var ne net.Error; if errors.As(s.err, &ne) { _ = ne.Timeout() }`, ``},
-		"ReadAsType":  {`if x, ok := errors.AsType[*NF](s.err); ok { _ = x.N }`, ``},
-		"Asserted":    {`if x, ok := s.err.(*NF); ok { _ = x.N }`, ``},
-		"Net":         {`if ne, ok := s.err.(net.Error); ok { _ = ne.Timeout() }`, ``},
-		"Stringer":    {`if x, ok := s.err.(fmt.Stringer); ok { _ = x.String() }`, ``},
-		"Code":        {`if x, ok := s.err.(interface{ Code() int }); ok { _ = x.Code() }`, ``},
-		"Unwraps":     {`for e := s.err; e != nil; { u, ok := e.(interface{ Unwrap() error }); if !ok { break }; e = u.Unwrap() }`, ``},
-		"Is":          {`for _, e := range s.errs { if errors.Is(e, s.err) { return } }`, ``},
-		"Checked":     {`if err := s.check(); err != nil { fmt.Println("a", err) }`, ``},
-		"Logged":      {`log.Printf("%v %d", s.err, s.in.n); slog.Error("a", "err", s.err); slog.Default().With("e", s.err).Info("x")`, ``},
-		"JoinedAll":   {`_ = errors.Join(s.errs...)`, ``},
-		"Strings":     {`var l []string; for k, e := range s.em { l = append(l, k+e.Error()) }; _ = l`, ``},
-		"Holder":      {`x := In{s.err, 1}; x.n++; x.e = nil; _ = x`, ``},
-		"FarLog":      {`lib.Log(s.err)`, ``},
-		"FarLogf":     {`lib.Logf("%v", s.err)`, ``},
-		"FarIs":       {`_ = lib.IsNF(s.err)`, ``},
-		"FarChecked":  {`if err := lib.Do(s.check); err != nil { log.Print(err) }`, ``},
-		"Logger":      {`s.log.Println("a"); s.log.Printf("a %d", 1); _ = s.log.Prefix(); s.logs["a"].Print("a")`, ``},
-		"ReadPointer": {`_ = s.p.Load().N; _ = s.p.Load() == nil; _ = s.ps.Load()`, ``},
-		"ReadMap":     {`v, _ := s.mp.Load("a"); _ = v.(*Item).N; if m := s.ms["a"]["x"]; m != nil { _, _ = m.Load("a") }`, ``},
-		"ReadValue":   {`_ = s.av.Load().(*Item).N`, ``},
-		"Type":        {`_ = s.typ.Name(); if s.typ.Kind() == reflect.Struct { _ = s.typ.Field(0) }; _ = s.typ.ConvertibleTo(s.typ)`, ``},
+		"ReadAs":          {`var x *NF; if errors.As(s.err, &x) { _ = x.N }`, ``},
+		"ReadAsNet":       {`var ne net.Error; if errors.As(s.err, &ne) { _ = ne.Timeout() }`, ``},
+		"ReadAsType":      {`if x, ok := errors.AsType[*NF](s.err); ok { _ = x.N }`, ``},
+		"Asserted":        {`if x, ok := s.err.(*NF); ok { _ = x.N }`, ``},
+		"Net":             {`if ne, ok := s.err.(net.Error); ok { _ = ne.Timeout() }`, ``},
+		"Stringer":        {`if x, ok := s.err.(fmt.Stringer); ok { _ = x.String() }`, ``},
+		"Code":            {`if x, ok := s.err.(interface{ Code() int }); ok { _ = x.Code() }`, ``},
+		"Unwraps":         {`for e := s.err; e != nil; { u, ok := e.(interface{ Unwrap() error }); if !ok { break }; e = u.Unwrap() }`, ``},
+		"Is":              {`for _, e := range s.errs { if errors.Is(e, s.err) { return } }`, ``},
+		"Checked":         {`if err := s.check(); err != nil { fmt.Println("a", err) }`, ``},
+		"Logged":          {`log.Printf("%v %d", s.err, s.in.n); slog.Error("a", "err", s.err); slog.Default().With("e", s.err).Info("x")`, ``},
+		"JoinedAll":       {`_ = errors.Join(s.errs...)`, ``},
+		"Strings":         {`var l []string; for k, e := range s.em { l = append(l, k+e.Error()) }; _ = l`, ``},
+		"Holder":          {`x := In{s.err, 1}; x.n++; x.e = nil; _ = x`, ``},
+		"FarLog":          {`lib.Log(s.err)`, ``},
+		"FarLogf":         {`lib.Logf("%v", s.err)`, ``},
+		"FarIs":           {`_ = lib.IsNF(s.err)`, ``},
+		"ReadAssigned":    {`var err error; func() { err = s.err }(); if err != nil { fmt.Println(err.Error()) }`, ``},
+		"ReadAssignedRec": {`var err error; func() { defer func() { if r := recover(); r != nil { err = fmt.Errorf("%v", r) } }(); err = s.err }(); _ = err`, ``},
+		"ReadAssignedArg": {`var err error; func(e error) { err = e }(s.err); _ = err.(*NF).N`, ``},
+		"ReadSent":        {`c := make(chan error, 1); c <- s.err; fmt.Println((<-c).Error())`, ``},
+		"ReadSentWrapped": {`c := make(chan error, 1); c <- fmt.Errorf("a: %w", s.err); fmt.Println((<-c).Error())`, ``},
+		"ReadSentRange":   {`c := make(chan error, 9); for _, e := range s.errs { c <- e }; close(c); for e := range c { _ = e.(*NF).N }`, ``},
+		"FarChecked":      {`if err := lib.Do(s.check); err != nil { log.Print(err) }`, ``},
+		"Logger":          {`s.log.Println("a"); s.log.Printf("a %d", 1); _ = s.log.Prefix(); s.logs["a"].Print("a")`, ``},
+		"ReadPointer":     {`_ = s.p.Load().N; _ = s.p.Load() == nil; _ = s.ps.Load()`, ``},
+		"ReadMap":         {`v, _ := s.mp.Load("a"); _ = v.(*Item).N; if m := s.ms["a"]["x"]; m != nil { _, _ = m.Load("a") }`, ``},
+		"ReadValue":       {`_ = s.av.Load().(*Item).N`, ``},
+		"Type":            {`_ = s.typ.Name(); if s.typ.Kind() == reflect.Struct { _ = s.typ.Field(0) }; _ = s.typ.ConvertibleTo(s.typ)`, ``},
 	})
 }
 
@@ -542,6 +563,113 @@ func (s *Server) read() int {
 		`for _, m := range s.maps { if _, ok := m.Load("a"); ok { break } }`,
 		`if p := s.p.Load(); p != nil { fmt.Println(p.n) }`,
 		`fmt.Println(s.av.Load().(*E).n)`,
+	}
+	for i, list := range [][]string{writes, reads} {
+		for j, body := range list {
+			want := ` // want "SAFE003"`
+			if strings.Contains(body, "Load") {
+				want += ` "SAFE005"`
+			}
+			if i == 1 {
+				want = ""
+			}
+			src += fmt.Sprintf("func f%d_%d() {\n\tvar wg sync.WaitGroup\n\ts := New()\n\twg.Go(func() { _ = s.read() })\n\t%s%s\n\twg.Wait()\n}\n\n", i, j, body, want)
+		}
+	}
+	runFiles(t, map[string]string{"main/main.go": src + "func main() {}\n"}, "main")
+}
+
+// TestFrozenConvertedHere: an error or a sync.Map of a frozen value is followed also where it comes out of a field of a
+// type that need not be safe to share, by an assertion or a conversion, in the function that starts the goroutine. The
+// race detector convicts each program of the first list but the one with defer, whose write comes after the Wait.
+func TestFrozenConvertedHere(t *testing.T) {
+	src := `package main
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+)
+
+type Coder interface {
+	error
+	Code() int
+}
+
+type E struct{ n int }
+
+func (*E) Error() string { return "" } // want Error:"ownership summary"
+func (*E) Code() int     { return 1 }  // want Code:"ownership summary"
+
+type Held struct{ err error }
+
+type Server struct {
+	code  Coder
+	codes []Coder
+	p     *E
+	a     any
+	held  any
+	items any
+	errs  []error
+	arr   [1]error
+	mp    sync.Map
+	at    atomic.Pointer[E]
+}
+
+//gosree:frozen
+func New() *Server { // want New:"ownership summary" New:"frozen"
+	m := &sync.Map{}
+	m.Store("a", &E{})
+	s := &Server{code: &E{}, codes: []Coder{&E{}}, p: &E{}, a: &E{}, held: Held{&E{}}, items: m, errs: []error{&E{}}, arr: [1]error{&E{}}}
+	s.mp.Store("a", &E{})
+	s.at.Store(&E{})
+	return s
+}
+
+func inc(e error) { var x *E; if errors.As(e, &x) { x.n++ } }
+func get(e error) int { return e.(*E).n }
+func (s *Server) read() int {
+	v, _ := s.items.(*sync.Map).Load("a")
+	w, _ := s.mp.Load("a")
+	return s.code.(*E).n + s.codes[0].(*E).n + s.p.n + s.a.(*E).n + s.held.(Held).err.(*E).n + v.(*E).n + w.(*E).n + s.at.Load().n + s.errs[0].(*E).n + s.arr[0].(*E).n
+}
+
+`
+	writes := []string{
+		`inc(s.code)`,
+		`var e error = s.code; e.(*E).n++`,
+		`var x *E; if errors.As(s.code, &x) { x.n++ }`,
+		`for _, e := range s.codes { inc(e) }`,
+		`l := []error{s.code}; inc(l[0])`,
+		`inc(s.p)`,
+		`inc(s.a.(error))`,
+		`if e, ok := s.a.(error); ok { inc(e) }`,
+		`switch e := s.a.(type) { case error: inc(e) }`,
+		`inc(s.held.(Held).err)`,
+		`go inc(s.code)`,
+		`defer inc(s.code)`,
+		`c := make(chan error, 1); c <- s.code; inc(<-c)`,
+		`v, _ := s.items.(*sync.Map).Load("a"); v.(*E).n++`,
+		`if m, ok := s.items.(*sync.Map); ok { v, _ := m.Load("a"); v.(*E).n++ }`,
+		`s.items.(*sync.Map).Range(func(_, v any) bool { v.(*E).n++; return true })`,
+		`v, _ := s.mp.Load("a"); v.(*E).n++`,
+		`p := &s.at; p.Load().n++`,
+		`l := append([]error(nil), s.errs...); inc(l[0])`,
+		`l := [1]error(s.errs); inc(l[0])`,
+		`l := s.arr[:]; inc(l[0])`,
+		`p := &s.arr[0]; inc(*p)`,
+	}
+	reads := []string{
+		`_ = get(s.code)`,
+		`for _, e := range s.codes { _ = get(e) }`,
+		`if e, ok := s.a.(error); ok { fmt.Println(e.Error()) }`,
+		`_ = get(s.held.(Held).err)`,
+		`v, _ := s.items.(*sync.Map).Load("a"); fmt.Println(v.(*E).n)`,
+		`s.items.(*sync.Map).Range(func(_, v any) bool { fmt.Println(v.(*E).n); return true })`,
+		`p := &s.arr[0]; fmt.Println((*p).Error())`,
+		`c := make(chan error, 1); c <- s.code; _ = get(<-c)`,
+		`c := make(chan error); go func() { c <- s.errs[0] }(); fmt.Println(<-c)`,
 	}
 	for i, list := range [][]string{writes, reads} {
 		for j, body := range list {
@@ -704,6 +832,18 @@ type Config struct {
 func fill(v *View, c *Config) { v.Labels = c.Labels }
 func it(y func(int) bool)     { y(1) }
 
+func With(m map[string]int) func(*View) { return func(v *View) { v.Labels = m } }
+
+func FillIn(v *View, c *Config)          { func() { v.Labels = c.Labels }() }
+func fillFar(v *View, c *Config)         { FillIn(v, c) }
+func fillPtr(v **View, c *Config)        { func() { *v = &View{Labels: c.Labels} }() }
+func fillMap(m map[string]map[string]int, c *Config) { func() { m["a"] = c.Labels }() }
+func fillRange(v *View, c *Config)       { for t := range slices.Values(c.Tags) { if t != "" { v.Labels = c.Labels } } }
+func fillRec(v *View, c *Config, n int)  { if n > 0 { fillRec(v, c, n-1); return }; func() { v.Labels = c.Labels }() }
+func (v *View) load(c *Config)           { func() { v.Labels = c.Labels }() }
+func FillCopy(v *View, c *Config)        { func() { v.Tags = append([]string{}, c.Tags...); v.N = len(c.Labels) }() }
+func fillGrown(v *View, c *Config)       { func() { v.Tags = append(v.Tags, c.Tags...) }() }
+
 func (c *Config) two() (*View, error)      { v := &View{}; func() { v.Labels = c.Labels }(); return v, nil }
 func (c *Config) one() *View               { v := &View{}; func() { v.Labels = c.Labels }(); return v }
 func (c *Config) labels() (m map[string]int) { func() { m = c.Labels }(); return }
@@ -750,6 +890,21 @@ func (c *Config) p3(n int) *View { if n > 1 { return c.q3(n - 1) }; v := &View{}
 		`return c.a(3)`,
 		`return c.r3(3)`,
 		`return c.p3(3)`,
+		`v := &View{}; FillIn(v, c); return v`,
+		`v := &View{}; fillFar(v, c); return v`,
+		`v := new(*View); fillPtr(v, c); return *v`,
+		`v := &View{MM: map[string]map[string]int{}}; fillMap(v.MM, c); return v`,
+		`v := &View{}; fillRange(v, c); return v`,
+		`v := &View{}; fillRec(v, c, 2); return v`,
+		`v := &View{}; v.load(c); return v`,
+		`v := &View{}; func() { With(c.Labels)(v) }(); return v`,
+		`v := &View{}; o := With(c.Labels); func() { o(v) }(); return v`,
+		`v := &View{}; os := []func(*View){With(c.Labels)}; func() { for _, o := range os { o(v) } }(); return v`,
+		`v := &View{}; func(v *View, c *Config) { v.Labels = c.Labels }(v, c); return v`,
+		`v := &View{}; func(v *View, m map[string]int) { With(m)(v) }(v, c.Labels); return v`,
+		`return func(c *Config) *View { return &View{Labels: c.Labels} }(c)`,
+		`w := func() *View { return &View{Tags: append([]string{}, c.Tags...)} }(); w.Labels = c.Labels; return &View{Next: w}`,
+		`w := func() *View { w := &View{Tags: append([]string{}, c.Tags...)}; w.Set(c.Labels); return w }(); return &View{Next: w}`,
 	}
 	copied := []string{
 		`v := &View{}; func() { v.Tags = append([]string{}, c.Tags...) }(); return v`,
@@ -770,6 +925,13 @@ func (c *Config) p3(n int) *View { if n > 1 { return c.q3(n - 1) }; v := &View{}
 		`x := func() *Config { return c }(); v := &View{}; v.Tags = append([]string{}, x.Tags...); return v`,
 		`v, _ := c.copied(); return v`,
 		`return &View{N: c.one().N}`,
+		`w := func() *View { return &View{Tags: slices.Concat(c.Tags)} }(); return &View{Next: w}`,
+		`w := func() *View { v := &View{}; v.Tags = append([]string{}, c.Tags...); return v }(); return &View{Next: w}`,
+		`w, err := func() (*View, error) { return &View{Tags: append([]string{}, c.Tags...)}, nil }(); if err != nil { return nil }; return &View{Next: w}`,
+		`return func() *View { v := &View{}; func() { v.Tags = append([]string{}, c.Tags...) }(); return v }()`,
+		`v := &View{}; FillCopy(v, c); return v`,
+		`v := &View{}; fillGrown(v, c); return v`,
+		`return func(c *Config) *View { return &View{Tags: append([]string{}, c.Tags...)} }(c)`,
 		// A store by the function itself.
 		`v := &View{}; fill(v, c); return v`,
 	}
@@ -792,9 +954,24 @@ func (c *Config) p3(n int) *View { if n > 1 { return c.q3(n - 1) }; v := &View{}
 			far += "func (g *G) g" + f + "() (*conf.View, error) { g.mu.Lock(); defer g.mu.Unlock(); return mid." + f + "(g.cfg) }" + want + "\n"
 		}
 	}
+	// The function that locks calls the helper itself.
+	near += `
+func (g *G) direct() *View   { g.mu.Lock(); defer g.mu.Unlock(); v := &View{}; FillIn(v, g.cfg); return v } // want "SAFE009"
+func (g *G) literal() *View  { g.mu.Lock(); defer g.mu.Unlock(); v := &View{}; func() { FillIn(v, g.cfg) }(); return v } // want "SAFE009"
+func (g *G) copied() *View   { g.mu.Lock(); defer g.mu.Unlock(); v := &View{}; FillCopy(v, g.cfg); return v }
+func (g *G) counted() int    { g.mu.Lock(); defer g.mu.Unlock(); v := &View{}; FillIn(v, g.cfg); return len(v.Labels) }
+`
+	far += `
+func (g *G) direct() *conf.View  { g.mu.Lock(); defer g.mu.Unlock(); v := &conf.View{}; conf.FillIn(v, g.cfg); return v } // want "SAFE009"
+func (g *G) literal() *conf.View { g.mu.Lock(); defer g.mu.Unlock(); v := &conf.View{}; func() { conf.With(g.cfg.Labels)(v) }(); return v }
+func (g *G) copied() *conf.View  { g.mu.Lock(); defer g.mu.Unlock(); v := &conf.View{}; conf.FillCopy(v, g.cfg); return v }
+func fill(v *conf.View, c *conf.Config) { conf.FillIn(v, c) }
+func view(c *conf.Config) *conf.View    { v := &conf.View{}; fill(v, c); return v }
+func (g *G) deep() *conf.View    { g.mu.Lock(); defer g.mu.Unlock(); return view(g.cfg) } // want "SAFE009"
+`
 	noFacts := func(src string) string { // the facts of exported functions are not what is asked here
 		return strings.ReplaceAll(strings.ReplaceAll(src, "View0_", "view0_"), "View1_", "view1_")
 	}
-	near = strings.NewReplacer("Set(", "set(", "SetTags(", "setTags(", "Z()", "z()").Replace(noFacts(near))
+	near = strings.NewReplacer("Set(", "set(", "SetTags(", "setTags(", "Z()", "z()", "FillIn(", "fillIn(", "FillCopy(", "fillCopy(", "With(", "with(").Replace(noFacts(near))
 	runFiles(t, map[string]string{"conf/conf.go": conf, "mid/mid.go": mid, "a/a.go": near, "b/b.go": far}, "a", "b")
 }

@@ -82,7 +82,8 @@ const (
 
 	// The bytes after those of all arguments say the same of each as useOpaque has it, by the first three bits. In
 	// them, and in the byte of an argument that is no function, the next two are about the results: they lead to it at
-	// most as useOpaque does, and not at all.
+	// most as useOpaque does, and not at all. argFills is there for memory of another argument instead of a result
+	// (fillsArgument).
 	provenOpaque   = provenRunNoWrite
 	provenNoReturn = provenRunNoKeep
 )
@@ -188,7 +189,7 @@ func (st *state) bodyEffect(k effectKey) memEffect {
 		}
 		return st.importedEffect(fn, k.i, k.use)
 	}
-	w := &effectWalk{st: st, uses: map[ssa.Value]memUse{}}
+	w := &effectWalk{st: st, uses: map[ssa.Value]memUse{}, in: map[*ssa.Function]*ssa.MakeClosure{fn: nil}}
 	switch {
 	case k.free && k.i < len(fn.FreeVars):
 		w.mark(fn.FreeVars[k.i], k.use)
@@ -283,6 +284,9 @@ func (st *state) proven(fn *ssa.Function, s *summary) []byte {
 		if !s.leaks(i) && st.fillsResult(fn, i) {
 			out[i] = argFills
 		}
+		if !s.leaks(i) && st.fillsArgument(fn, i) {
+			out[n+i] |= argFills
+		}
 		if !s.writes(i) || !s.leaks(i) { // else both are seen, and there is nothing to prove
 			e := st.paramEffect(fn, i, useShared)
 			if out[i] |= bits(e); out[i] != 0 && !isFunc(p.Type()) {
@@ -314,6 +318,9 @@ type effectWalk struct {
 	uses  map[ssa.Value]memUse
 	todo  []ssa.Value
 	found memEffect
+	// in has the function that is asked about, and the literals in it that were gone into (enter), with where they
+	// are made. What another function returns, which made a variable or channel that is followed, is not a result.
+	in map[*ssa.Function]*ssa.MakeClosure
 	// g is set for a walk through a whole function with the literals it has in place (opaqueEffects), and at then has
 	// what was found, for each instruction.
 	g  *graph
@@ -347,10 +354,14 @@ func (w *effectWalk) run() {
 }
 
 func (w *effectWalk) mark(v ssa.Value, use memUse) {
-	if use == 0 || w.uses[v]&use == use {
+	was := w.uses[v]
+	if use |= was; use&^useClosure == useOpaque || use&^useClosure == useShared {
+		use &^= useClosure // the others say more
+	}
+	if use == was {
 		return
 	}
-	w.uses[v] |= use
+	w.uses[v] = use
 	w.todo = append(w.todo, v)
 }
 
@@ -545,8 +556,17 @@ func (w *effectWalk) instr(ins ssa.Instruction) {
 			}
 			return
 		}
+		mc, inside := w.in[x.Parent()]
 		for _, r := range x.Results {
-			switch w.uses[r] {
+			use := w.uses[r]
+			if mc != nil {
+				w.mark(mc, w.st.leadsBy(r.Type(), use)) // its calls lead to it
+				continue
+			}
+			if !inside && w.g == nil && use != 0 {
+				w.found |= effectKeep
+			}
+			switch use {
 			case 0:
 			case useOpaque:
 				w.found |= effectReturnOpaque
@@ -581,7 +601,11 @@ func (w *effectWalk) instr(ins ssa.Instruction) {
 	case *ssa.Go:
 		w.call(x.Common(), nil)
 		w.found |= effectStart
-	default: // a send, a panic, and whatever is not known here
+	case *ssa.Send:
+		if use := w.uses[x.X]; use != 0 && !w.sent(x.Chan, holderOf(use), map[ssa.Value]bool{}) {
+			w.found = effectAll
+		}
+	default: // a panic, and whatever is not known here
 		w.found = effectAll
 	}
 }
@@ -641,25 +665,46 @@ func (st *state) opaqueEffects(g *graph, reg map[*node]bool) map[ssa.Instruction
 			w.mark(v, leads(v.Type()))
 		}
 	}
+	// Each kind of instruction with a value is here, but for those whose value does not come from an operand (BinOp,
+	// Alloc, MakeChan, MakeMap, MakeSlice), MultiConvert, which makes new memory of strings and slices, MakeClosure
+	// (closureEffect), Phi, whose operands have its type, Range and Next, which Extract looks through, and a receive,
+	// also by Select: a channel is not followed.
+	from := func(v ssa.Value, of ssa.Value) {
+		if in(of) {
+			read(v)
+		}
+	}
 	for _, fn := range g.funcs() {
 		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			switch x := ins.(type) {
 			case *ssa.UnOp:
-				if x.Op == token.MUL && in(x.X) {
-					read(x)
+				if x.Op == token.MUL {
+					from(x, x.X)
 				}
 			case *ssa.Field:
-				if in(x.X) {
-					read(x)
-				}
+				from(x, x.X)
+			case *ssa.FieldAddr:
+				from(x, x.X)
 			case *ssa.Index:
-				if in(x.X) {
-					read(x)
-				}
+				from(x, x.X)
+			case *ssa.IndexAddr:
+				from(x, x.X)
 			case *ssa.Lookup:
-				if in(x.X) {
-					read(x)
-				}
+				from(x, x.X)
+			case *ssa.Slice:
+				from(x, x.X)
+			case *ssa.SliceToArrayPointer:
+				from(x, x.X)
+			case *ssa.Convert:
+				from(x, x.X)
+			case *ssa.ChangeType:
+				from(x, x.X)
+			case *ssa.ChangeInterface:
+				from(x, x.X)
+			case *ssa.MakeInterface:
+				from(x, x.X)
+			case *ssa.TypeAssert:
+				from(x, x.X)
 			case *ssa.Extract:
 				if in(x.Tuple) {
 					read(x)
@@ -739,6 +784,9 @@ func (w *effectWalk) intoKnown(dst ssa.Value, holder memUse, seen map[ssa.Value]
 				return w.intoKnown(w.g.inlinedBindings[fv], holder, seen)
 			}
 		}
+		if fv, ok := dst.(*ssa.FreeVar); ok && w.in[fv.Parent()] != nil {
+			return w.intoKnown(w.in[fv.Parent()].Bindings[slices.Index(fv.Parent().FreeVars, fv)], holder, seen)
+		}
 		return w.uses[dst]&(useShared|useHolder|holder) != 0
 	case *ssa.FieldAddr:
 		return w.intoKnown(x.X, holder, seen)
@@ -769,6 +817,51 @@ func (w *effectWalk) intoKnown(dst ssa.Value, holder memUse, seen map[ssa.Value]
 	return false
 }
 
+// sent marks what is received from ch, to which a value was sent that holder is of once it is received, and reports
+// whether that is all that can be: ch is made here, and is not handed on.
+func (w *effectWalk) sent(ch ssa.Value, holder memUse, seen map[ssa.Value]bool) bool {
+	if seen[ch] {
+		return true
+	}
+	seen[ch] = true
+	sent := func(ch ssa.Value) bool { return w.sent(ch, holder, seen) }
+	switch x := ch.(type) {
+	case *ssa.MakeChan:
+		vals, ok := w.st.receivedFrom(x)
+		for _, v := range vals {
+			w.loaded(v, holder)
+		}
+		return ok
+	case *ssa.Const:
+		return x.IsNil()
+	case *ssa.ChangeType:
+		return sent(x.X)
+	case *ssa.Phi:
+		return !slices.ContainsFunc(x.Edges, func(v ssa.Value) bool { return !sent(v) })
+	case *ssa.UnOp:
+		vals, ok := w.st.loadedLocal(w.g, x)
+		return ok && !slices.ContainsFunc(vals, func(v ssa.Value) bool { return !sent(v) })
+	}
+	return false
+}
+
+// enter goes on in the literal mc, which is made in one of the functions that are walked: what it stores in their
+// variables is followed there. It reports whether it could.
+func (w *effectWalk) enter(mc *ssa.MakeClosure) bool {
+	fn, ok := mc.Fn.(*ssa.Function)
+	if !ok || w.g != nil || len(fn.Blocks) == 0 || fn.Parent() != mc.Parent() {
+		return false
+	}
+	if _, ok := w.in[fn.Parent()]; !ok {
+		return false
+	}
+	w.in[fn] = mc
+	for j, b := range mc.Bindings {
+		w.mark(fn.FreeVars[j], w.uses[b])
+	}
+	return true
+}
+
 // closure counts what the literal mc does with what it captured, whenever it runs.
 func (w *effectWalk) closure(mc *ssa.MakeClosure) memEffect {
 	fn, ok := mc.Fn.(*ssa.Function)
@@ -779,6 +872,16 @@ func (w *effectWalk) closure(mc *ssa.MakeClosure) memEffect {
 	if onlyRangesMap(mc) {
 		w.mark(mc, useClosure)
 		return 0 // counted at the calls (mapRange)
+	}
+	if w.enter(mc) {
+		w.mark(mc, useClosure) // and what its returns lead to
+		switch use := w.uses[mc].strongest(); use {
+		case useClosure:
+			return 0
+		case useOpaque:
+			return effectReturnOpaque
+		}
+		return effectReturn
 	}
 	var e memEffect
 	for j, b := range mc.Bindings {
@@ -845,6 +948,11 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 		case cc.IsInvoke() || callee == nil:
 			e = effectAll
 		default:
+			if mc, ok := cc.Value.(*ssa.MakeClosure); ok && w.enter(mc) {
+				w.mark(callee.Params[i], use)
+				w.mark(mc, useClosure)
+				continue
+			}
 			e |= w.st.paramEffect(callee, i, use)
 		}
 	}

@@ -1,6 +1,7 @@
 package ownership
 
 import (
+	"go/token"
 	"go/types"
 	"maps"
 	"slices"
@@ -17,25 +18,113 @@ import (
 //
 // or fn hands the parameter to a function that does. The literal is looked at in place, so the parameter counts as
 // linked to the result, and not as kept. For guarded memory that is not enough: what is returned leads to it.
-// The body of a range over a function is such a literal too. A store by fn itself is none.
+// The body of a range over a function is such a literal too. A store by fn itself is none, but where fn is a literal.
 //
 // Functions that call each other are decided together: each starts as one that fills nothing, and whenever a
 // parameter is found to fill a result, the calls of its function are looked at, once.
 func (st *state) fillsResult(fn *ssa.Function, i int) bool {
+	return slices.Contains(st.filledBy(fn, i), toResult)
+}
+
+// fillsArgument is fillsResult for a parameter that is put into memory of another one, as c is by
+//
+//	func fill(v *View, c *Config) { func() { v.Labels = c.Labels }() }
+//
+// It is not said into which: the summary has the parameters that are linked.
+func (st *state) fillsArgument(fn *ssa.Function, i int) bool {
+	return slices.ContainsFunc(st.filledBy(fn, i), func(to int) bool { return to != toResult })
+}
+
+// fillsReturned reports whether call puts memory of argument i into another argument, and the function that call is in,
+// or the one around it if it is in a literal that is called in place, returns memory of that one.
+func (st *state) fillsReturned(call *ssa.Call, i int) bool {
+	callee := call.Call.StaticCallee()
+	for _, to := range st.filledBy(callee, i) {
+		if to == toResult || to >= len(call.Call.Args) {
+			continue
+		}
+		if _, guarded := st.slotOf(call.Call.Args[to]); guarded {
+			continue
+		}
+		fn := call.Parent()
+		for fn.Parent() != nil && st.graphOf(fn.Parent()).inlineCallee[fn] != nil {
+			fn = fn.Parent()
+		}
+		g := st.graphOf(fn)
+		returned := st.returnedFrom(g)
+		for n := range st.reachedFrom(g, call.Call.Args[to]) {
+			if returned[n] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// returnedFrom returns the classes of the memory that the results of g.fn lead to.
+func (st *state) returnedFrom(g *graph) map[*node]bool {
+	out := map[*node]bool{}
+	ssautil.ForEachInstr(g.fn, func(ins ssa.Instruction) {
+		if ret, ok := ins.(*ssa.Return); ok {
+			for _, r := range ret.Results {
+				if !st.cls.Shareable(r.Type()) {
+					maps.Copy(out, st.reachedFrom(g, r))
+				}
+			}
+		}
+	})
+	return out
+}
+
+// toResult stands for the results where others are parameters.
+const toResult = -1
+
+// filledBy returns what fn, or a literal in it, puts memory of parameter i into: toResult, and other parameters.
+func (st *state) filledBy(fn *ssa.Function, i int) []int {
 	fn = fillBody(fn)
 	if len(fn.Blocks) == 0 {
-		obj := ssaFuncObj(fn)
-		if obj == nil || obj.Pkg() == nil || obj.Pkg() == st.pass.Pkg {
-			return false
-		}
-		var f FuncFact
-		return st.pass.ImportObjectFact(obj, &f) && i < len(f.Proven) && f.Proven[i]&argFills != 0
+		return st.filledFar(fn, i)
 	}
 	if st.fills == nil {
-		st.fills = &fillState{st: st, params: map[*ssa.Function][]bool{}, sites: map[*ssa.Function][]fillSite{}}
+		st.fills = &fillState{st: st, params: map[*ssa.Function][][]int{}, sites: map[*ssa.Function][]fillSite{}}
 	}
 	st.fills.look(fn)
-	return at(st.fills.params[fn], i)
+	if filled := st.fills.params[fn]; i < len(filled) {
+		return filled[i]
+	}
+	return nil
+}
+
+// filledFar is filledBy for a function of another package.
+func (st *state) filledFar(fn *ssa.Function, i int) []int {
+	obj := ssaFuncObj(fn)
+	if obj == nil || obj.Pkg() == nil || obj.Pkg() == st.pass.Pkg {
+		return nil
+	}
+	var f FuncFact
+	if !st.pass.ImportObjectFact(obj, &f) || i >= len(f.Proven) {
+		return nil
+	}
+	var out []int
+	if f.Proven[i]&argFills != 0 {
+		out = append(out, toResult)
+	}
+	params := obj.Signature().Params().Len()
+	if obj.Signature().Recv() != nil {
+		params++
+	}
+	if params+i < len(f.Proven) && f.Proven[params+i]&argFills != 0 {
+		for _, l := range f.Links {
+			switch {
+			case l.A == l.B:
+			case l.A == i && l.B < params:
+				out = append(out, l.B)
+			case l.B == i:
+				out = append(out, l.A)
+			}
+		}
+	}
+	return out
 }
 
 // fillBody returns the function that has the body of fn, with the same parameters.
@@ -46,19 +135,19 @@ func fillBody(fn *ssa.Function) *ssa.Function {
 	return canonicalBodyFn(fn)
 }
 
-// fillState is what is known for fillsResult: for each function that was looked at, which parameters fill a result,
-// and for each function, which calls of it were met.
+// fillState is what is known for filledBy: for each function that was looked at, what each parameter fills, and for each
+// function, which calls of it were met.
 type fillState struct {
 	st     *state
-	params map[*ssa.Function][]bool
+	params map[*ssa.Function][][]int
 	sites  map[*ssa.Function][]fillSite
 	unseen []*ssa.Function // met, and still to be looked at
 	found  []filled        // parameters whose calls are still to be looked at
 }
 
 type filled struct {
-	fn *ssa.Function
-	i  int
+	fn    *ssa.Function
+	i, to int
 }
 
 type fillSite struct {
@@ -68,10 +157,17 @@ type fillSite struct {
 
 // fillFunc is what does not change in one function while others are looked at.
 type fillFunc struct {
-	fn       *ssa.Function
-	g        *graph
-	returned map[*node]bool  // what a returned value leads to
-	from     map[*node][]int // the parameters that lead to a class
+	fn    *ssa.Function
+	g     *graph
+	sinks []*fillSink
+	from  map[*node][]int // the parameters that lead to a class
+}
+
+// fillSink is something that may be filled.
+type fillSink struct {
+	to      int            // toResult, or a parameter
+	reached map[*node]bool // what a returned value, or the parameter, leads to
+	marked  map[*node]bool // the classes whose parameters are known to fill it
 }
 
 // look decides fn and all functions that it calls, directly or not.
@@ -84,7 +180,7 @@ func (s *fillState) look(fn *ssa.Function) {
 		fn := s.unseen[len(s.unseen)-1]
 		s.unseen = s.unseen[:len(s.unseen)-1]
 		if _, ok := s.params[fn]; !ok {
-			s.params[fn] = make([]bool, len(fn.Params))
+			s.params[fn] = make([][]int, len(fn.Params))
 			s.scan(fn)
 		}
 	}
@@ -92,52 +188,64 @@ func (s *fillState) look(fn *ssa.Function) {
 		f := s.found[len(s.found)-1]
 		s.found = s.found[:len(s.found)-1]
 		for _, site := range s.sites[f.fn] {
-			s.handsOn(site, f.i)
+			s.handsOn(site, f.i, f.to)
 		}
 	}
 }
 
-// scan finds what the literals in fn put into its results, and the calls through which another function may.
+// mayFill reports whether a function with these parameters or arguments, and results, can put memory of one into another
+// or into a result.
+func mayFill[V ssa.Value](s *fillState, params []V, results *types.Tuple) bool {
+	n := 0
+	for _, p := range params {
+		if !s.st.cls.Shareable(p.Type()) {
+			n++
+		}
+	}
+	return n > 1 || n == 1 && results.Len() > 0 && !s.st.cls.Shareable(results)
+}
+
+// scan finds what the literals in fn put into its results and parameters, and the calls through which another function
+// may.
 func (s *fillState) scan(fn *ssa.Function) {
 	st := s.st
-	if results := fn.Signature.Results(); results.Len() == 0 || st.cls.Shareable(results) {
-		return
-	}
-	if !slices.ContainsFunc(fn.Params, func(p *ssa.Parameter) bool { return !st.cls.Shareable(p.Type()) }) {
+	if !mayFill(s, fn.Params, fn.Signature.Results()) {
 		return
 	}
 	g := st.graphOf(fn)
-	f := &fillFunc{fn: fn, g: g, returned: map[*node]bool{}, from: map[*node][]int{}}
-	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-		if ret, ok := ins.(*ssa.Return); ok {
-			for _, r := range ret.Results {
-				if !st.cls.Shareable(r.Type()) {
-					maps.Copy(f.returned, s.reachedFrom(g, r))
-				}
-			}
-		}
-	})
+	f := &fillFunc{fn: fn, g: g, from: map[*node][]int{}}
+	returned := st.returnedFrom(g)
+	if len(returned) > 0 {
+		f.sinks = append(f.sinks, &fillSink{toResult, returned, map[*node]bool{}})
+	}
 	for i, p := range fn.Params {
 		if !st.cls.Shareable(p.Type()) {
-			for n := range s.reachedFrom(g, p) {
+			reached := s.st.reachedFrom(g, p)
+			for n := range reached {
 				f.from[n] = append(f.from[n], i)
 			}
+			f.sinks = append(f.sinks, &fillSink{i, reached, map[*node]bool{}})
 		}
 	}
 	for _, body := range g.funcs() {
-		inLiteral := body != fn
+		inLiteral := body != fn || fn.Parent() != nil
 		// by reports whether a store of v here is one by a literal: it is in one, or one returned v.
 		by := func(v ssa.Value) bool { return inLiteral || s.fromLiteral(f, v, map[ssa.Value]bool{}) }
 		ssautil.ForEachInstr(body, func(ins ssa.Instruction) {
 			switch x := ins.(type) {
 			case *ssa.Store:
-				if s.intoResult(f, x.Addr) && by(x.Val) {
-					s.put(f, x.Val)
+				into := s.sinksOf(f, x.Addr)
+				if st.growsItself(x) {
+					into = slices.DeleteFunc(into, func(k *fillSink) bool { return k.to != toResult })
+				}
+				if len(into) > 0 && by(x.Val) {
+					s.put(f, x.Val, into)
 				}
 			case *ssa.MapUpdate:
+				into := s.sinksOf(f, x.Map)
 				for _, v := range []ssa.Value{x.Key, x.Value} {
-					if s.intoResult(f, x.Map) && by(v) {
-						s.put(f, v)
+					if len(into) > 0 && by(v) {
+						s.put(f, v, into)
 					}
 				}
 			case *ssa.Call:
@@ -145,13 +253,16 @@ func (s *fillState) scan(fn *ssa.Function) {
 					return
 				}
 				if b, ok := x.Call.Value.(*ssa.Builtin); ok {
-					if b.Name() == "copy" && !st.cls.Shareable(elemType(x.Call.Args[0].Type())) && s.intoResult(f, x.Call.Args[0]) && by(x.Call.Args[1]) {
-						s.put(f, x.Call.Args[1])
+					if b.Name() == "copy" && !st.cls.Shareable(elemType(x.Call.Args[0].Type())) && by(x.Call.Args[1]) {
+						s.put(f, x.Call.Args[1], s.sinksOf(f, x.Call.Args[0]))
 					}
 					return
 				}
 				callee := x.Call.StaticCallee()
 				if callee == nil {
+					if !x.Call.IsInvoke() && by(x.Call.Value) {
+						s.applied(f, x)
+					}
 					return
 				}
 				s.linked(f, x, callee, by)
@@ -162,47 +273,157 @@ func (s *fillState) scan(fn *ssa.Function) {
 	}
 }
 
-// intoResult reports whether addr, a map, or a pointer or slice that is stored through, is memory that a returned
-// value leads to, or a variable whose value is.
-func (s *fillState) intoResult(f *fillFunc, addr ssa.Value) bool {
-	n := f.g.val(addr)
-	if n == nil {
+// growsItself reports whether x is v.Tags = append(v.Tags, c.Tags...), where what is appended leads to no memory: it is
+// copied, and the result is none of c. The graph takes it for memory of both.
+func (st *state) growsItself(x *ssa.Store) bool {
+	call, ok := x.Val.(*ssa.Call)
+	if !ok || !st.plainElems(x.Val.Type()) {
 		return false
 	}
-	if f.returned[n.Find()] {
-		return true
+	if b, ok := call.Call.Value.(*ssa.Builtin); !ok || b.Name() != "append" {
+		return false
 	}
+	old, ok := call.Call.Args[0].(*ssa.UnOp)
+	if !ok || old.Op != token.MUL {
+		return false
+	}
+	from, ok1 := old.X.(*ssa.FieldAddr)
+	to, ok2 := x.Addr.(*ssa.FieldAddr)
+	if !ok1 || !ok2 || from.Field != to.Field {
+		return false
+	}
+	a, ok1 := from.X.(*ssa.UnOp)
+	b, ok2 := to.X.(*ssa.UnOp)
+	return from.X == to.X || ok1 && ok2 && a.Op == token.MUL && b.Op == token.MUL && a.X == b.X
+}
+
+// sinksOf returns what a store through addr, a map, or a pointer or slice, goes to: the sinks that lead to that memory,
+// and the results if it is a variable whose value they lead to.
+func (s *fillState) sinksOf(f *fillFunc, addr ssa.Value) []*fillSink {
+	n := f.g.val(addr)
+	if n == nil {
+		return nil
+	}
+	var val *node
 	switch addr.(type) {
 	case *ssa.Alloc, *ssa.FreeVar:
-		p := n.PointeeRoot()
-		return p != nil && f.returned[p.Find()]
+		val = n.PointeeRoot()
 	}
-	return false
-}
-
-// put takes note that v is put into a result: the parameters that lead to what v leads to fill it.
-func (s *fillState) put(f *fillFunc, v ssa.Value) {
-	if s.st.cls.Shareable(v.Type()) || s.st.leadsToNew(f.g, v) {
-		return
-	}
-	s.mark(f, s.reachedFrom(f.g, v))
-}
-
-// mark takes note that the parameters that lead to a class of reached that a returned value leads to as well fill a
-// result.
-func (s *fillState) mark(f *fillFunc, reached map[*node]bool) {
-	for n := range reached {
-		if !f.returned[n] {
-			continue
+	var out []*fillSink
+	for _, k := range f.sinks {
+		if k.reached[n.Find()] || k.to == toResult && val != nil && k.reached[val.Find()] {
+			out = append(out, k)
 		}
-		for _, i := range f.from[n] {
-			if out := s.params[f.fn]; !out[i] {
-				out[i] = true
-				s.found = append(s.found, filled{f.fn, i})
+	}
+	return out
+}
+
+// sinksWith returns the sinks that lead to memory that v leads to as well.
+func (s *fillState) sinksWith(f *fillFunc, v ssa.Value) []*fillSink {
+	reached := s.st.reachedFrom(f.g, v)
+	var out []*fillSink
+	for _, k := range f.sinks {
+		for n := range reached {
+			if k.reached[n] {
+				out = append(out, k)
+				break
 			}
 		}
-		delete(f.from, n) // all of them are marked
 	}
+	return out
+}
+
+// put takes note that v is put into the sinks into: the parameters that lead to what v leads to fill them.
+func (s *fillState) put(f *fillFunc, v ssa.Value, into []*fillSink) {
+	if len(into) == 0 || s.st.cls.Shareable(v.Type()) || s.st.leadsToNew(f.g, v) {
+		return
+	}
+	s.mark(f, s.st.reachedFrom(f.g, v), into)
+}
+
+// mark takes note that the parameters that lead to a class of reached that a sink of into leads to as well fill that
+// sink.
+func (s *fillState) mark(f *fillFunc, reached map[*node]bool, into []*fillSink) {
+	for _, k := range into {
+		for n := range reached {
+			if !k.reached[n] || k.marked[n] {
+				continue
+			}
+			k.marked[n] = true
+			for _, i := range f.from[n] {
+				s.fills(f, i, k)
+			}
+		}
+	}
+}
+
+// fills takes note that parameter i fills k.
+func (s *fillState) fills(f *fillFunc, i int, k *fillSink) {
+	if out := s.params[f.fn]; i != k.to && !slices.Contains(out[i], k.to) {
+		out[i] = append(out[i], k.to)
+		s.found = append(s.found, filled{f.fn, i, k.to})
+	}
+}
+
+// applied takes note of what a function value that a literal calls puts into its arguments, where a call made it, as in
+// with(c.Labels)(v): the arguments of that call that its result leads to.
+func (s *fillState) applied(f *fillFunc, call *ssa.Call) {
+	var into []*fillSink
+	for _, a := range call.Call.Args {
+		if !s.st.cls.Shareable(a.Type()) {
+			into = append(into, s.sinksWith(f, a)...)
+		}
+	}
+	if len(into) == 0 {
+		return
+	}
+	for _, made := range s.madeBy(f.g, call.Call.Value, map[ssa.Value]bool{}) {
+		callee := made.Call.StaticCallee()
+		if callee == nil {
+			continue
+		}
+		for i, a := range made.Call.Args {
+			if !s.st.cls.Shareable(a.Type()) && !s.st.leadsToNew(f.g, a) && s.st.paramEffect(callee, i, useShared)&effectReturn != 0 {
+				s.markAll(f, s.st.reachedFrom(f.g, a), into)
+			}
+		}
+	}
+}
+
+// madeBy returns the calls that v may be the result of, as far as local variables show.
+func (s *fillState) madeBy(g *graph, v ssa.Value, seen map[ssa.Value]bool) []*ssa.Call {
+	if v == nil || seen[v] {
+		return nil
+	}
+	seen[v] = true
+	var from []ssa.Value
+	switch x := v.(type) {
+	case *ssa.Call:
+		return []*ssa.Call{x}
+	case *ssa.ChangeType:
+		from = []ssa.Value{x.X}
+	case *ssa.Phi:
+		from = x.Edges
+	case *ssa.Parameter:
+		from = []ssa.Value{g.inlinedArgs[x]}
+	case *ssa.Slice:
+		from = []ssa.Value{x.X}
+	case *ssa.Alloc:
+		for _, stored := range s.st.usesOfLocal(x).stores {
+			from = append(from, stored.val)
+		}
+	case *ssa.UnOp:
+		if elem, ok := x.X.(*ssa.IndexAddr); ok {
+			from = []ssa.Value{elem.X}
+			break
+		}
+		from, _ = s.st.loadedLocal(g, x)
+	}
+	var out []*ssa.Call
+	for _, v := range from {
+		out = append(out, s.madeBy(g, v, seen)...)
+	}
+	return out
 }
 
 // linked takes note of what callee, called by a literal or with something a literal returned, puts from one argument
@@ -229,7 +450,7 @@ func (s *fillState) linked(f *fillFunc, call *ssa.Call, callee *ssa.Function, by
 		}
 		reached := map[*node]bool{}
 		addReached(n, reached)
-		s.mark(f, reached)
+		s.mark(f, reached, f.sinks)
 	}
 }
 
@@ -240,24 +461,20 @@ func (s *fillState) iterated(f *fillFunc, call *ssa.Call, by func(ssa.Value) boo
 		if !s.yields(a.Type()) || !by(a) {
 			continue
 		}
-		into := func(v ssa.Value) bool {
-			if s.st.cls.Shareable(v.Type()) || s.st.holdsNothing(v.Type(), 1) {
-				return false
-			}
-			for n := range s.reachedFrom(f.g, v) {
-				if f.returned[n] {
-					return true
+		into := func(v ssa.Value) {
+			if !s.st.cls.Shareable(v.Type()) && !s.st.holdsNothing(v.Type(), 1) {
+				if k := s.sinksWith(f, v); len(k) > 0 {
+					s.markAll(f, s.st.reachedFrom(f.g, a), k)
 				}
 			}
-			return false
 		}
 		for j, b := range call.Call.Args {
-			if j != i && into(b) {
-				s.markAll(f, s.reachedFrom(f.g, a))
+			if j != i {
+				into(b)
 			}
 		}
-		if _, several := call.Type().(*types.Tuple); !several && into(call) {
-			s.markAll(f, s.reachedFrom(f.g, a))
+		if _, several := call.Type().(*types.Tuple); !several {
+			into(call)
 		}
 	}
 }
@@ -287,16 +504,18 @@ func (st *state) holdsNothing(t types.Type, depth int) bool {
 	return st.cls.Shareable(t)
 }
 
-// calls takes note of the call of callee, which may fill its result.
+// calls takes note of the call of callee, which may fill its result or an argument.
 func (s *fillState) calls(f *fillFunc, call *ssa.Call, callee *ssa.Function) {
-	if s.st.cls.Shareable(call.Call.Signature().Results()) {
+	if !mayFill(s, call.Call.Args, call.Call.Signature().Results()) {
 		return
 	}
 	site := fillSite{f, call}
 	if len(callee.Blocks) == 0 {
 		for i, a := range call.Call.Args {
-			if !s.st.cls.Shareable(a.Type()) && s.st.fillsResult(callee, i) {
-				s.handsOn(site, i)
+			if !s.st.cls.Shareable(a.Type()) {
+				for _, to := range s.st.filledFar(callee, i) {
+					s.handsOn(site, i, to)
+				}
 			}
 		}
 		return
@@ -307,48 +526,39 @@ func (s *fillState) calls(f *fillFunc, call *ssa.Call, callee *ssa.Function) {
 		s.unseen = append(s.unseen, callee)
 	}
 	for i, fills := range known {
-		if fills {
-			s.handsOn(site, i)
+		for _, to := range slices.Clone(fills) {
+			s.handsOn(site, i, to)
 		}
 	}
 }
 
-// handsOn takes note that the function called at site fills its result with memory of argument i.
-func (s *fillState) handsOn(site fillSite, i int) {
+// handsOn takes note that the function called at site puts memory of argument i into its results, or into argument to.
+func (s *fillState) handsOn(site fillSite, i, to int) {
 	f, args := site.in, site.call.Call.Args
-	if i >= len(args) || s.st.leadsToNew(f.g, args[i]) {
+	if i >= len(args) || to >= len(args) || s.st.leadsToNew(f.g, args[i]) {
 		return
 	}
-	results := []ssa.Value{site.call}
-	if _, several := site.call.Type().(*types.Tuple); several {
-		results = nil
-		for _, ref := range *site.call.Referrers() {
-			if x, ok := ref.(*ssa.Extract); ok {
-				results = append(results, x)
-			}
+	var filled []ssa.Value
+	if to == toResult {
+		for k := range site.call.Call.Signature().Results().Len() {
+			filled = append(filled, resultsOf(site.call, k)...)
 		}
+	} else {
+		filled = []ssa.Value{args[to]}
 	}
-	for _, r := range results {
-		for n := range s.reachedFrom(f.g, r) {
-			if f.returned[n] {
-				s.markAll(f, s.reachedFrom(f.g, args[i]))
-				return
-			}
+	for _, r := range filled {
+		if into := s.sinksWith(f, r); len(into) > 0 {
+			s.markAll(f, s.st.reachedFrom(f.g, args[i]), into)
 		}
 	}
 }
 
-// markAll is mark for what an argument leads to, which need not itself be returned.
-func (s *fillState) markAll(f *fillFunc, reached map[*node]bool) {
-	for i, p := range f.fn.Params {
-		if s.params[f.fn][i] || s.st.cls.Shareable(p.Type()) {
-			continue
-		}
-		for n := range s.reachedFrom(f.g, p) {
-			if reached[n] {
-				s.params[f.fn][i] = true
-				s.found = append(s.found, filled{f.fn, i})
-				break
+// markAll is mark for what an argument leads to, which no sink need lead to itself.
+func (s *fillState) markAll(f *fillFunc, reached map[*node]bool, into []*fillSink) {
+	for n := range reached {
+		for _, i := range f.from[n] {
+			for _, k := range into {
+				s.fills(f, i, k)
 			}
 		}
 	}
@@ -419,10 +629,10 @@ func storesInto(addr ssa.Value, is func(ssa.Value) bool) bool {
 }
 
 // reachedFrom returns the classes of the memory that v leads to.
-func (s *fillState) reachedFrom(g *graph, v ssa.Value) map[*node]bool {
+func (st *state) reachedFrom(g *graph, v ssa.Value) map[*node]bool {
 	out := map[*node]bool{}
 	n := g.val(v)
-	if n != nil && s.st.holdsNothing(v.Type(), 1) {
+	if n != nil && st.holdsNothing(v.Type(), 1) {
 		out[n.Find()] = true
 		return out
 	}
