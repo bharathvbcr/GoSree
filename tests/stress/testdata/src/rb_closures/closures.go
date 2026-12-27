@@ -15,13 +15,13 @@ func deep(ch chan *Job) {
 			func() {
 				func() {
 					func() {
-						ch <- j // HIT(SAFE002): the hazard is real, but it is the use below that should be reported
+						ch <- j
 					}()
 				}()
 			}()
 		}()
 	}()
-	j.ID = 1 // MISS(SAFE003): the transfer happened inside an immediately-invoked (same-goroutine) closure; the move is not propagated to the enclosing function
+	j.ID = 1 // HIT(SAFE003)
 }
 
 // deepGo: a goroutine started five closures in.
@@ -31,12 +31,12 @@ func deepGo() {
 		func() {
 			func() {
 				func() {
-					go func() { j.ID = 2 }() // HIT(SAFE002): the race with line 39 is real; it is reported here under SAFE002
+					go func() { j.ID = 2 }()
 				}()
 			}()
 		}()
 	}()
-	j.ID = 1 // MISS(SAFE003): the transfer happened inside an immediately-invoked (same-goroutine) closure; the move is not propagated to the enclosing function
+	j.ID = 1 // HIT(SAFE003)
 }
 
 // deepNoUse: the same five-deep send, and the enclosing function never touches j again.
@@ -47,7 +47,7 @@ func deepNoUse(ch chan *Job) {
 			func() {
 				func() {
 					func() {
-						ch <- j // FP(SAFE002): j is owned by deepNoUse and never used after the send; an immediately-invoked closure is judged as if its captures were held by an unknown caller
+						ch <- j
 					}()
 				}()
 			}()
@@ -73,7 +73,7 @@ func mutual(ch chan *Job) {
 		return even(n - 1)
 	}
 	even(4)
-	j.ID = 1 // MISS(SAFE003): the transfer happened inside an immediately-invoked (same-goroutine) closure; the move is not propagated to the enclosing function
+	j.ID = 1 // HIT(SAFE003)
 }
 
 // Generic types with methods for method values and expressions.

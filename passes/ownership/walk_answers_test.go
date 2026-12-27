@@ -310,10 +310,15 @@ var walkBounds = map[string]string{
 	"releaseSummaries: maxReleaseSteps":                "the summary is cut to that many steps and the release is taken as one that may happen: errs toward reporting (docs/RULES.md)",
 	"releaseSummaries: maxReleasesPerFn":               "past that many releases the function is taken to release: errs toward reporting (docs/RULES.md)",
 	"acquireSummaries: maxAcquireRounds":               "the acquisition is not credited: errs toward reporting (docs/RULES.md)",
-	"sharedLoadRoot: for range 16":                     "only the search for a reason not to check the write stops (a shareable type, a guarded field); the write is then checked like any other, so past 16 steps the check reports more, never less",
-	"sharedRootSeen: rootWalkBudget":                   "the walk reports where it stopped (SAFE008-incomplete or SAFE005-incomplete, by the check that asked)",
+	"sharedLoadExempt: for range 16":                   "only the search for a reason not to check the write stops (a shareable type, a guarded field); the write is then checked like any other, so past 16 steps the check reports more, never less",
+	"sharedParts: sharedPartBudget":                    "the whole value is taken to be shared, not only the parts found: errs toward reporting",
+	"foldParts: sharedPartBudget":                      "as sharedParts",
+	"step: rootSolveBudget":                            "as rootWalkBudget, and every question that was still being answered is marked cut with it",
+	"visit: rootWalkBudget":                            "the walk is marked cut, and cutBelow passes that to whoever asked about a callee's result: the check reports where it stopped (SAFE008-incomplete or SAFE005-incomplete)",
 	"checkHandlerWrites: handlerStepLimit":             "the handler is reported as not fully examined (SAFE008-incomplete)",
 	"immReturns: immMaxRounds":                         "the result that has not settled is used as it stands and reported (SAFE005-incomplete)",
+	"canInlineClosure: maxInlineDepth":                 "stops virtual inlining of deeper nested closures and falls back to summary-based transferFree propagation plus standalone closure checking",
+	"canInlineClosure: maxInlineBlocks":                "as maxInlineDepth, bounding total virtually inlined blocks per enclosing function graph",
 	"walk: closurePlaceMaxDepth":                       "stops place-path projection and marks escaped=true so the closure falls back conservatively to whole-object capture",
 	"walk: closurePlaceStepLimit":                      "stops place-path projection and marks escaped=true so the closure falls back conservatively to whole-object capture",
 	"parentMayWriteProjected: closurePlaceMaxDepth":    "conservatively assumes the parent may write an overlapping place, disabling Shareable-field skip and falling back to whole-object capture",
@@ -324,6 +329,7 @@ var walkBounds = map[string]string{
 	"subtreeDisjoint: closurePlaceMaxDepth":            "returns false so the parent use is not skipped and remains checked by checkUseAfter",
 	"subtreeDisjoint: closurePlaceStepLimit":           "returns false so the parent use is not skipped and remains checked by checkUseAfter",
 	"useAfterForGraph: useAfterStepBudget":             "returns cut=true with any use found so far, and checkUseAfter reports SAFE003-incomplete at the transfer",
+	"useAfterVirtual: useAfterStepBudget":              "returns cut=true with any use found so far, and checkUseAfter reports SAFE003-incomplete at the transfer",
 	"computeSummaries: summaryIterBudget":              "gives the function the pessimistic summary, re-queues its readers and reports SAFE002-incomplete at the function",
 	"strictSummary: maxStrictRounds":                   "no literal counts as only called, so what it captured is taken to go where it goes: errs toward reporting a broken promise",
 	"GobDecode: for range 4":                           "not a walk: a function fact holds four lists of bits and each is decoded",
@@ -458,6 +464,7 @@ var unreadQuestions = map[string]struct {
 }{
 	"buildContractIndex":     {1, "the index records what each call in a body was found to publish or load. The graph resolves that same call of that same function again (applyCallContract, checkSharedLoadWrites) and reports a cut there. That the two resolutions are cut together is by reading, not by a test: the index resolves while it is still being built"},
 	"calledFunctions":        {1, "a trace that stops at a limit answers that what it found may not be all, and calledFunctions then says the targets are not all known: the call is treated as it was before the targets were asked for, with every argument kept and written. The cut itself is said at the call by applyCallContract, which asks the same question of the same value."},
+	"handlerRoots":           {1, "a trace that stops at a limit is incomplete, and what it found is then not taken: the handler counts as not all resolved, so checkTransfer does not take the registration as proven clean and reports what the handler may write of what a literal captured. Elsewhere it is as quiet as for any other handler that is not resolved."},
 	"returnedValueFreshness": {1, "a fresh result needs every callee to return one, so a cut answer is not a fresh one: a trace that stops at a limit is incomplete and mergeCandidateOutcomes withholds fresh, and a forwarded target with no answer, cut or not, counts against it in evalFunctionOutcome (TestForwardedResultIsFreshOnlyWhenEveryReturnIs, the cases with a target that is not known)"},
 }
 

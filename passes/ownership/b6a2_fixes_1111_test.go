@@ -8,11 +8,10 @@ import (
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/analysis/checker"
-
-	"golang.org/x/tools/go/analysis/analysistest"
 
 	"github.com/bharathvbcr/gosree/internal/annot/stale"
+	"github.com/bharathvbcr/gosree/internal/sharedstd/analysistest"
+	"github.com/bharathvbcr/gosree/internal/sharedstd/checker"
 	"github.com/bharathvbcr/gosree/passes/ownership"
 )
 

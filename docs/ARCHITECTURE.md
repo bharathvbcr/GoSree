@@ -166,13 +166,14 @@ The directive engine extracts safety claims, capabilities, and suppression scope
 - **Comment Group Parsing:** Traverses `ast.File.Comments` (`annot.go`), mapping comment tokens to AST declarations, statements, and fields.
 - **One directive prefix:** a directive is `//gosree:verb args`, or the block form `/*gosree:verb args*/` (`Prefix` and `parseDirective` in `annot.go`). No other comment is a directive.
 - **Near misses (`SAFE007`):** a comment whose text, after the comment marker and optional white space, starts with `gosree:` in any letter case but is not a valid directive is reported rather than silently ignored. The rule is at the top of `internal/annot/nearmiss.go`.
-- **Verbs:** `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut`, `ref`, `noescape` (`verbs` in `nearmiss.go`).
+- **Verbs:** `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut`, `ref`, `noescape`, `frozen`, `ro` (`verbs` in `nearmiss.go`).
 - **Parsed Directives:**
   - Capability parameters on a function: `//gosree:iso p, q`, `//gosree:mub p`, `//gosree:rob p`
   - Deep immutability on a type: `//gosree:imm`
   - Concurrency locks: `//gosree:guarded_by <mu>` on a field, package variable or local, and `//gosree:holds <mu>` on a function
   - Local borrow bindings on an assignment: `//gosree:mut`, `//gosree:rob`, or inline `/*gosree:mut*/`, `/*gosree:rob*/`
   - Promise of an interface method: `//gosree:noescape [p]`
+  - Frozen value and read-only field: `//gosree:frozen`, `//gosree:ro`
   - Scoped suppressions: `//gosree:unsafe(RULE[,RULE]) <reason>`, local to their own position; a bare `//gosree:unsafe` is `SAFE007` and mutes nothing
 - **Output Data Structure:** Produces an [`*annot.Index`](../internal/annot/annot.go) exported as the `analysis.Pass` result. It holds the `//gosree:unsafe` scopes (with a record of which ones muted a finding), `IsoVars`, `ImmTypes`, `Guarded`, `Holds`, `MubVars`, `RobVars`, `Borrows` and `IfaceEffects`.
 
@@ -245,7 +246,7 @@ stateDiagram-v2
   - HTTP handlers registered with `net/http` execute concurrently across requests ([`passes/ownership/handlerwrite.go`](../passes/ownership/handlerwrite.go)).
   - Flags writes to shared receiver state or captured variables unless protected by `//gosree:guarded_by`.
   - Handler roots are resolved through factory and middleware calls (`handlerRoots` follows a call to its single returned value or to a spawned-function argument), and closures passed as arguments to a followed callee have their captured bindings tracked.
-- **Package-variable writes (`SAFE006`):** [`globals.go`](../passes/ownership/globals.go) (`checkGlobals`) reports a package variable written outside initialisation. "Initialisation" is `init`, the package initialiser, and functions or closures whose every caller is a synchronous call or `defer` from initialisation and whose value is never spawned or stored (`initFuncs`).
+- **Package-variable writes (`SAFE006`):** [`globals.go`](../passes/ownership/globals.go) (`checkGlobals`) reports a package variable written outside initialisation. "Initialisation" is `init`, the package initialiser, and functions or closures whose every caller is a synchronous call or `defer` from initialisation and whose value is never spawned or stored (`initFuncs`). A write to a variable of another package is reported at the write ([`globals_foreign.go`](../passes/ownership/globals_foreign.go)), unless the package has started no goroutine by then ([`quiet.go`](../passes/ownership/quiet.go)).
 - **Deep immutability writes (`SAFE005`):** [`imm.go`](../passes/ownership/imm.go) treats a struct or array that contains an `\imm` value (`immInValueType`) as immutable memory, and traces writes through calls that return a pointer into it. Values returned by `Load()` from concurrent containers (`sync/atomic.Pointer`, `sync.Map`) are treated as `\imm` capabilities.
 - **Concurrent Container Contracts (`capContracts`):** [`contracts.go`](../passes/ownership/contracts.go) hooks standard-library concurrent containers (`sync/atomic.Pointer[T]`, `sync/atomic.Value`, `sync.Map`, `sync.Pool`, `context.WithValue`) across static calls, method values, method expressions, `ssa.MakeClosure` bound wrappers, `ssa.Phi` merges, higher-order function arguments, and `ssa.MakeInterface`/`ssa.ChangeInterface` interface invocations (`IsInvoke()`). Storing non-shareable memory into these containers consumes unique `\iso` ownership (`SAFE002`/`SAFE003`/`SAFE004`/`CAP003`), loading memory out (`Load`/`LoadAndDelete`/`LoadOrStore`/`Swap`) yields shared `\imm` read-only capabilities (`SAFE005`), and `(*sync.Pool).Get` checks out unique `\iso` ownership.
 
@@ -441,10 +442,11 @@ flowchart TD
         passes_ownership_check["check.go (Goroutine transfers)"]
         passes_ownership_spawn["spawn.go (Spawn sites)"]
         passes_ownership_handler["handlerwrite.go (SAFE008)"]
-        passes_ownership_globals["globals.go (SAFE006)"]
+        passes_ownership_globals["globals.go, globals_foreign.go, quiet.go (SAFE006)"]
         passes_ownership_lockset["lockset.go (Must-locksets)"]
         passes_ownership_forkjoin["forkjoin.go (Join points)"]
         passes_ownership_imm["imm.go (Deep immutability)"]
+        passes_ownership_readproof["readproof.go (Proof that memory is only read)"]
         passes_ownership_contracts["contracts.go (capContracts)"]
     end
     passes_ownership -.-> passes_ownership_internals

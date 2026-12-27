@@ -270,9 +270,17 @@ func stableLoad(load *ssa.UnOp) bool {
 type slot struct {
 	v      *types.Var
 	mu     *types.Var
+	muName string
 	muPath guardPath
 	known  bool
 	base   guardPath // the guarded object's path; root only for package variables
+}
+
+func (s slot) guardName() string {
+	if s.mu != nil {
+		return s.mu.Name()
+	}
+	return s.muName
 }
 
 func (s slot) name() string {
@@ -306,13 +314,30 @@ func (st *state) guardedAt(v ssa.Value) (slot, bool) {
 		if !ok {
 			return slot{}, false
 		}
-		mu := st.ix.Guarded[gv]
-		if mu == nil {
+		if x.Pkg == st.ssa.Pkg {
+			mu := st.ix.Guarded[gv]
+			if mu == nil {
+				return slot{}, false
+			}
+			out := slot{v: gv, mu: mu, base: guardPath{root: x}}
+			if mg, ok := st.ssa.Pkg.Members[mu.Name()].(*ssa.Global); ok {
+				out.muPath, out.known = guardPath{root: mg}, true
+			}
+			return out, true
+		}
+		vf := st.globalVarFact(x)
+		if !vf.Guarded {
 			return slot{}, false
 		}
-		out := slot{v: gv, mu: mu, base: guardPath{root: x}}
-		if mg, ok := st.ssa.Pkg.Members[mu.Name()].(*ssa.Global); ok {
-			out.muPath, out.known = guardPath{root: mg}, true
+		var mu *types.Var
+		if vf.GuardName != "" && gv.Pkg() != nil && gv.Pkg().Scope() != nil {
+			mu, _ = gv.Pkg().Scope().Lookup(vf.GuardName).(*types.Var)
+		}
+		out := slot{v: gv, mu: mu, muName: vf.GuardName, base: guardPath{root: x}}
+		if vf.GuardName != "" && x.Pkg != nil {
+			if mg, ok := x.Pkg.Members[vf.GuardName].(*ssa.Global); ok {
+				out.muPath, out.known = guardPath{root: mg}, true
+			}
 		}
 		return out, true
 	case *ssa.Alloc, *ssa.FreeVar:
@@ -340,6 +365,59 @@ func (st *state) fieldSlot(s *types.Struct, i int, base ssa.Value) (slot, bool) 
 		out.known = true
 	}
 	return out, true
+}
+
+// writtenSlots returns the guarded slots a write through v may reach: those of slotsOf, and those whose
+// memory v was read from inside new memory: a wrapper, a copy of a guarded list, a range over a map.
+//
+//	mu.Lock(); for _, c := range s.conns { snap = append(snap, c) }; mu.Unlock()
+//	snap[0].n++
+//
+// Only writes ask. A copy made under the lock is the usual way to read what a guarded container holds
+// after the Unlock, and most of that never changes. An object found there that has a mutex of its own is
+// taken to be guarded by that one. cut is set when the walk ran out of its budget.
+func (st *state) writtenSlots(v ssa.Value) (out []slot, cut bool) {
+	out = st.slotsOf(v)
+	if len(st.ix.Guarded) == 0 && !st.foreignGuarded {
+		return out, false
+	}
+	w := st.summaryWalk()
+	w.begin()
+	pw := w.newWalk(func(v ssa.Value, _ *accessPath) (done, stop bool) {
+		if s, ok := st.guardedAt(v); ok {
+			if !slices.Contains(out, s) {
+				out = append(out, s)
+			}
+			return true, false
+		}
+		return hasOwnMutex(v.Type()), false
+	})
+	pw.walk(v, nil, nil)
+	return out, pw.cutBelow()
+}
+
+// summaryWalk is the walk that reads callee summaries. The package has one: what a function returns or
+// stores does not depend on the handler or the write that is asked about, so each question is answered
+// once.
+func (st *state) summaryWalk() *rootWalk {
+	if st.sumWalk == nil {
+		st.sumWalk = newRootWalk(st.summary)
+	}
+	return st.sumWalk
+}
+
+// hasOwnMutex reports whether t points to a struct with a sync.Mutex or sync.RWMutex field.
+func hasOwnMutex(t types.Type) bool {
+	s, ok := derefStruct(t)
+	if !ok {
+		return false
+	}
+	for f := range s.Fields() {
+		if annot.IsSyncMutex(f.Type()) {
+			return true
+		}
+	}
+	return false
 }
 
 func derefStruct(t types.Type) (*types.Struct, bool) {
@@ -633,7 +711,8 @@ type guardState struct {
 
 // checkGuarded runs SAFE009 over the package's functions.
 func (st *state) checkGuarded(fns []*ssa.Function) {
-	if len(st.ix.Guarded) == 0 && len(st.ix.Holds) == 0 && len(st.ix.IfaceHolds) == 0 && !st.hasInterfaceHoldsInvoke(fns) {
+	st.foreignGuarded = st.usesForeignGuarded(fns)
+	if len(st.ix.Guarded) == 0 && len(st.ix.Holds) == 0 && len(st.ix.IfaceHolds) == 0 && !st.hasInterfaceHoldsInvoke(fns) && !st.foreignGuarded {
 		return
 	}
 	gs := st.ensureGuardSummaries(fns)
@@ -2308,6 +2387,18 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 		late[ins] = true
 		return false
 	}
+	reached := func(ins ssa.Instruction, v ssa.Value, write bool) []slot {
+		if !write {
+			return st.slotsOf(v)
+		}
+		slots, cut := st.writtenSlots(v)
+		if cut {
+			st.report(posOf(ins, ins), GuardCut, fmt.Sprintf(
+				"where the memory written here comes from could not be followed to the end (%s), so a write to guarded memory without its mutex may be unreported",
+				rootWalkLimits()))
+		}
+		return slots
+	}
 	holdsOwn := st.holdsPaths(fn, firstParam(fn))
 	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		if _, ok := before[ins]; !ok {
@@ -2376,7 +2467,7 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 			if isWrite {
 				need = lockWrite
 			}
-			for _, s := range st.slotsOf(acc.addr) {
+			for _, s := range reached(ins, acc.addr, isWrite) {
 				if !st.guardExempt(gs, fn, ins, s) && !held(ins, s, need) {
 					note(ins, s, isWrite)
 				}
@@ -2403,7 +2494,7 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 							if writes {
 								need = lockWrite
 							}
-							for _, s := range st.slotsOf(a) {
+							for _, s := range reached(ins, a, writes) {
 								if !st.guardExempt(gs, fn, ins, s) && (isGo || !held(ins, s, need)) {
 									note(ins, s, writes)
 								}
@@ -2488,7 +2579,7 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 		if f.late {
 			st.report(f.pos, GuardViolation, fmt.Sprintf(
 				"%s is guarded by %s, but a deferred call, goroutine or closure uses it from here and may run without %s held (unlock with a defer registered before it, or lock %s again in it)",
-				f.s.name(), f.s.mu.Name(), f.s.mu.Name(), f.s.mu.Name()))
+				f.s.name(), f.s.guardName(), f.s.guardName(), f.s.guardName()))
 			continue
 		}
 		verb := "read"
@@ -2501,7 +2592,7 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 		}
 		st.report(f.pos, GuardViolation, fmt.Sprintf(
 			"%s is guarded by %s but is %s here without holding it (lock %s, or mark %s //gosree:holds %s)",
-			f.s.name(), f.s.mu.Name(), verb, f.s.mu.Name(), where, f.s.mu.Name()))
+			f.s.name(), f.s.guardName(), verb, f.s.guardName(), where, f.s.guardName()))
 	}
 	st.checkExitLockBalance(gs, fn, before)
 }
@@ -2773,7 +2864,11 @@ func (st *state) guardExempt(gs *guardState, fn *ssa.Function, ins ssa.Instructi
 		for _, e := range c.Data {
 			switch e.kind {
 			case evEscape, evTransfer, evReturn:
-				if e.instr == nil || e.instr == ins || ssautil.ReachableAfter(e.instr)(ins) {
+				at := e.instr
+				if at != nil {
+					at = g.siteIn(fn, at) // the event may be in a literal inlined into fn
+				}
+				if at == nil || at == ins || ssautil.ReachableAfter(at)(ins) {
 					return false
 				}
 			}
@@ -2794,7 +2889,7 @@ func (st *state) checkLeaves(ins ssa.Instruction) {
 		}
 		st.report(posOf(ins, ins), GuardViolation, fmt.Sprintf(
 			"%s is guarded by %s, but a value read from it leaves its lock here: %s",
-			s.name(), s.mu.Name(), how))
+			s.name(), s.guardName(), how))
 	}
 	switch x := ins.(type) {
 	case *ssa.Return:
@@ -2849,8 +2944,10 @@ func (st *state) checkLeaves(ins ssa.Instruction) {
 		}
 		sum := st.summary(callee)
 		for i, a := range x.Call.Args {
-			if sum.leaks(i) {
+			if sum.leaks(i) || st.fillsResult(callee, i) {
 				leaves(a, "passed to "+calleeName(callee)+", which may retain it")
+			} else if _, ok := st.slotOf(a); ok && !st.cls.Shareable(a.Type()) && st.fillsReturned(x, i) {
+				leaves(a, "passed to "+calleeName(callee)+", which puts it into memory that is returned")
 			}
 		}
 	}

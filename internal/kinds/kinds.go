@@ -90,6 +90,11 @@ type Classifier struct {
 	// IsImm reports whether a named type is a verified //gosree:imm type.
 	IsImm func(*types.TypeName) bool
 	memo  map[types.Type]bool
+	// asking is set while a type is being decided. assumed are the types met on the way that nothing
+	// was found against, and generics the instances of generic types among them.
+	asking   bool
+	assumed  []types.Type
+	generics []types.Type
 }
 
 // NewClassifier returns a Classifier that consults isImm for //gosree:imm types.
@@ -113,15 +118,55 @@ func QualifiedName(t types.Type) string {
 // Shareable reports whether a value of type t can be copied to another goroutine without creating
 // shared mutable memory that gosree cannot see: pointer-free values, strings, channels, verified imm
 // types, pointers to imm types, and the override table.
+//
+// A type can lead back to itself through a type argument: a struct with a field unique.Handle of the
+// struct. It is shareable unless something else it is made of is not, so while a type is being
+// decided it is taken to be shareable (memo, assumed) where it comes up again. What was decided on
+// such an assumption is kept only if the outermost type turns out shareable. A type is shareable only
+// if every type it is made of is, so one that is not makes all those being decided unshareable too:
+// a false never rests on an assumption, and is always kept.
 func (c *Classifier) Shareable(t types.Type) bool {
 	if c.memo == nil {
 		c.memo = make(map[types.Type]bool)
 	} else if v, ok := c.memo[t]; ok {
 		return v
 	}
-	v := c.shareable(t)
-	c.memo[t] = v
+	outermost := !c.asking
+	c.asking = true
+	v := c.assumedAs(t)
+	if !v {
+		c.memo[t] = true
+		c.assumed = append(c.assumed, t)
+		v = c.shareable(t)
+	}
+	if outermost {
+		if !v {
+			for _, a := range c.assumed {
+				delete(c.memo, a)
+			}
+		}
+		c.asking, c.assumed, c.generics = false, nil, nil
+	}
+	if !v {
+		c.memo[t] = false
+	}
 	return v
+}
+
+// assumedAs reports whether t is an instance of a generic type that has been assumed shareable as
+// another types.Type: go/types may give two for the same instance.
+func (c *Classifier) assumedAs(t types.Type) bool {
+	n, ok := types.Unalias(t).(*types.Named)
+	if !ok || n.TypeArgs().Len() == 0 {
+		return false
+	}
+	for _, g := range c.generics {
+		if types.Identical(g, t) {
+			return true
+		}
+	}
+	c.generics = append(c.generics, t)
+	return false
 }
 
 func (c *Classifier) shareable(t types.Type) bool {

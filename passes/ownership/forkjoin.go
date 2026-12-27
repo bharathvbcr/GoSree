@@ -96,7 +96,7 @@ func (st *state) joins(g *graph, t transfer) joinSet {
 	}
 	var j joinSet
 	if c, ok := t.instr.(*ssa.Call); ok && isExecCmdStart(c) && len(c.Call.Args) > 0 {
-		for _, w := range waitCalls(g.fn, c.Call.Args[0], "(*os/exec.Cmd).Wait") {
+		for _, w := range waitCalls(g.fnAt(c), c.Call.Args[0], "(*os/exec.Cmd).Wait") {
 			j.addInstr(w)
 		}
 		for _, e := range failedEdges(c) {
@@ -209,6 +209,9 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 		return joinSet{}
 	}
 	f := mc.Fn.(*ssa.Function)
+	// The function that starts f, a literal inlined into g's function or that function itself. What the functions
+	// around such a literal wait for is not looked at.
+	fn := g.fnAt(sp.ins)
 	// The moved memory as F sees it: every captured variable and argument that carries memory in the
 	// parent. This is wider than any one transfer's region, which only makes the check stricter.
 	var roots []ssa.Value
@@ -255,38 +258,23 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 			}
 		}
 	}
-	var accesses []ssa.Instruction
-	var defers []*ssa.Defer
-	ssautil.ForEachInstr(f, func(ins ssa.Instruction) {
-		if _, dbg := ins.(*ssa.DebugRef); dbg {
-			return
-		}
-		for _, op := range ins.Operands(nil) {
-			if op == nil || *op == nil {
-				continue
-			}
-			if n := fg.alias.Lookup(*op); n != nil && region[n] {
-				accesses = append(accesses, ins)
-				if d, ok := ins.(*ssa.Defer); ok {
-					defers = append(defers, d)
-				}
-				return
-			}
-		}
-	})
+	accesses, defers, ok := fg.accessesTo(region)
+	if !ok {
+		return joinSet{}
+	}
 
 	var out joinSet
 	if recv := sp.receiver(); recv != nil {
 		if sp.via == "(*sync.WaitGroup).Go" {
 			// Validate counter balance and absence of stray Done/Add(-1)/escapes on the WaitGroup.
-			if so := syncObject(st, g.fn, recv); so != nil {
+			if so := syncObject(st, fn, recv); so != nil {
 				for _, w := range so.acquires {
 					out.addInstr(w)
 				}
 			}
 		} else {
 			// Every access of F happens before F returns, so no release check is needed.
-			for _, w := range waitCalls(g.fn, recv, sp.Wait) {
+			for _, w := range waitCalls(fn, recv, sp.Wait) {
 				out.addInstr(w)
 			}
 		}
@@ -294,7 +282,7 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 	// The function that starts mc is plain, so what else it is given is at most used for simple fields. Those
 	// can be among what mc captured, if that is the receiver.
 	if _, e, ok := st.wrapperSite(sp.ins, mc); ok && sp.via != "" && !leadsTo(g, givenBeside(sp.ins.(*ssa.Call), mc), sp) {
-		for _, w := range st.wrapperJoins(g.fn, sp, e) {
+		for _, w := range st.wrapperJoins(fn, sp, e) {
 			out.addInstr(w)
 		}
 	}
@@ -305,7 +293,7 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 	inLoop := ssautil.ReachableAfter(start)(start)
 	if !inLoop {
 		if callIns, ok := sp.ins.(*ssa.Call); ok && (sp.via == "time.AfterFunc" || sp.via == "context.AfterFunc") {
-			for _, iff := range stopIfJoins(g.fn, callIns, sp.via) {
+			for _, iff := range stopIfJoins(fn, callIns, sp.via) {
 				out.addInstr(iff)
 			}
 		}
@@ -319,7 +307,7 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 				if state.Dir != types.SendOnly {
 					continue
 				}
-				if deadUnbufferedSendChan(st, g.fn, state.Chan) {
+				if deadUnbufferedSendChan(st, fn, state.Chan) {
 					if e, ok := selectCaseEdge(sa.sel, idx); ok {
 						out.addEdge(e)
 					}
@@ -328,7 +316,7 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 		}
 	}
 	for _, b := range mc.Bindings {
-		so := syncObject(st, g.fn, b)
+		so := syncObject(st, fn, b)
 		if so == nil {
 			continue
 		}
@@ -343,7 +331,7 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 			continue
 		}
 		if so.isChan && len(so.releases) != 1 {
-			acqInstrs, acqSels, ok := so.sequentialAcquiresFor(st, g.fn, f, inLoop)
+			acqInstrs, acqSels, ok := so.sequentialAcquiresFor(st, fn, f, inLoop)
 			if !ok {
 				continue
 			}
@@ -370,8 +358,13 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 		}
 	}
 	if !inLoop && len(accesses) > 0 {
-		if ab := st.computeStartBarrier(g.fn, mc, f, accesses); ab != nil {
-			out.afterBarrier = ab
+		if ab, ops := st.computeStartBarrier(fn, mc, f, accesses); ab != nil {
+			out.afterBarrier = func(ins ssa.Instruction) bool {
+				// ab knows the instructions of fn only: what an inlined literal does, its call does, and what is
+				// around fn may run after the barrier.
+				at := g.siteIn(fn, ins)
+				return at == nil || ab(at) || g.runsPast(fn, ins, at, ops, out)
+			}
 		}
 	}
 	return out
@@ -448,6 +441,44 @@ func stopIfJoins(fn *ssa.Function, spawnCall *ssa.Call, via string) []*ssa.If {
 		}
 	}
 	return out
+}
+
+// accessesTo returns the instructions of g's function that touch memory of region, and which of them are deferred
+// calls. What an inlined literal does, the function does at the literal's call. ok is false if the body of a
+// range over a function defers a call that touches it: that runs when the function returns.
+func (g *graph) accessesTo(region map[*node]bool) (accesses []ssa.Instruction, defers []*ssa.Defer, ok bool) {
+	touches := func(ins ssa.Instruction) bool {
+		if _, dbg := ins.(*ssa.DebugRef); dbg {
+			return false
+		}
+		var opBuf [8]*ssa.Value
+		for _, op := range ins.Operands(opBuf[:0]) {
+			if op == nil || *op == nil {
+				continue
+			}
+			if n := g.alias.Lookup(*op); n != nil && region[n] {
+				return true
+			}
+		}
+		return false
+	}
+	ok = true
+	for _, fn := range g.funcs() {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			if !touches(ins) {
+				return
+			}
+			if d, isDefer := ins.(*ssa.Defer); isDefer {
+				if fn == g.fn {
+					defers = append(defers, d)
+				} else if g.deferredTo(d) == g.fn {
+					ok = false
+				}
+			}
+			accesses = append(accesses, g.siteIn(g.fn, ins))
+		})
+	}
+	return accesses, defers, ok
 }
 
 // releasedClean reports whether no access to the moved memory can run after any release. A plain
@@ -1053,7 +1084,7 @@ func (st *state) computeFutureJoins(g *graph, t transfer) joinSet {
 	}
 unwrapped:
 	alloc, ok := v.(*ssa.Alloc)
-	if !ok || alloc.Parent() != g.fn {
+	if !ok || alloc.Parent() != g.fnAt(t.instr) {
 		return joinSet{}
 	}
 	ptr, ok := alloc.Type().Underlying().(*types.Pointer)
@@ -1437,6 +1468,48 @@ func inlineClosureAccessAfterRecv(ic inlineAcquire, g *graph, spawnMC *ssa.MakeC
 	return true
 }
 
+// runsPast reports whether what ins starts before the barrier is released by one of ops may run after it: ins
+// defers a call, or starts a goroutine. A deferred call does so if fn may return after the release without waiting
+// for the goroutine at a join. ins runs in fn at the instruction at.
+func (g *graph) runsPast(fn *ssa.Function, ins, at ssa.Instruction, ops []ssa.Instruction, joins joinSet) bool {
+	var spawned, deferred bool
+	seen := map[ssa.Instruction]bool{}
+	// handTo looks for what s hands the memory that it has to, as long as it is that memory and not a copy.
+	var handTo func(s ssa.Instruction)
+	handTo = func(s ssa.Instruction) {
+		if seen[s] {
+			return
+		}
+		seen[s] = true
+		switch s := s.(type) {
+		case *ssa.Go:
+			spawned = true
+		case *ssa.Defer:
+			deferred = deferred || g.deferredTo(s) == fn
+		case *ssa.MakeClosure, *ssa.UnOp, *ssa.FieldAddr, *ssa.Field, *ssa.IndexAddr, *ssa.Slice, *ssa.MakeInterface,
+			*ssa.ChangeType, *ssa.ChangeInterface:
+			v := s.(ssa.Value)
+			if _, isClosure := v.(*ssa.MakeClosure); !isClosure && g.val(v) == nil {
+				return
+			}
+			for _, r := range *v.Referrers() {
+				handTo(r)
+			}
+		}
+	}
+	handTo(ins)
+	if !spawned && !deferred {
+		return false
+	}
+	later := ssautil.ReachableAfter(at)
+	for _, op := range ops {
+		if later(op) && (spawned || returnsUnjoined(op, joins)) {
+			return true
+		}
+	}
+	return false
+}
+
 // computeStartBarrier checks whether goroutine f blocks on a parent-controlled channel barrier
 // before its first access to moved memory:
 //   - Case A: f receives from a parent-local channel (or blocking select of parent-local channels)
@@ -1445,9 +1518,9 @@ func inlineClosureAccessAfterRecv(ic inlineAcquire, g *graph, spawnMC *ssa.MakeC
 //     parent.
 //
 // When this holds, returns a predicate reporting whether an instruction in parent can execute after
-// any of the parent's barrier-releasing operations. Uses where the predicate is false run strictly
-// before f is unblocked and cannot race with f.
-func (st *state) computeStartBarrier(parent *ssa.Function, mc *ssa.MakeClosure, f *ssa.Function, accesses []ssa.Instruction) func(ssa.Instruction) bool {
+// any of the parent's barrier-releasing operations, and those operations. Uses where the predicate is false run strictly
+// before f is unblocked and cannot race with f, but for what they leave to run later (runsPast).
+func (st *state) computeStartBarrier(parent *ssa.Function, mc *ssa.MakeClosure, f *ssa.Function, accesses []ssa.Instruction) (after func(ssa.Instruction) bool, releases []ssa.Instruction) {
 	// Map each channel FreeVar (and its loads) in f to its syncObj in parent.
 	fvSync := map[ssa.Value]*syncObj{}
 	for j, b := range mc.Bindings {
@@ -1466,7 +1539,7 @@ func (st *state) computeStartBarrier(parent *ssa.Function, mc *ssa.MakeClosure, 
 		}
 	}
 	if len(fvSync) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	dominatesAll := func(barrier ssa.Instruction) bool {
@@ -1553,7 +1626,7 @@ func (st *state) computeStartBarrier(parent *ssa.Function, mc *ssa.MakeClosure, 
 		}
 	}
 	if !found || len(parentOps) == 0 {
-		return nil
+		return nil, nil
 	}
 	preds := make([]func(ssa.Instruction) bool, len(parentOps))
 	for i, op := range parentOps {
@@ -1566,7 +1639,7 @@ func (st *state) computeStartBarrier(parent *ssa.Function, mc *ssa.MakeClosure, 
 			}
 		}
 		return false
-	}
+	}, parentOps
 }
 
 // hasFutureWaitMethod reports whether t's method set has a method whose summary waits on chanPath
