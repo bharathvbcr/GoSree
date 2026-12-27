@@ -482,7 +482,7 @@ func (st *state) touches(ins ssa.Instruction, v ssa.Value) []touch {
 			fn, args = m, append([]ssa.Value{f.Bindings[0]}, args...)
 			break
 		}
-		out = st.touchesIn(fn, v)
+		out = slices.Clip(st.touchesIn(fn, v)) // which is kept there
 		for k, b := range f.Bindings {
 			if b == v { // a variable, which fn has another name for
 				out = append(out, st.touchesIn(fn, fn.FreeVars[k])...)
