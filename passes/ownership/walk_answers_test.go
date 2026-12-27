@@ -310,6 +310,7 @@ var walkBounds = map[string]string{
 	"releaseSummaries: maxReleaseSteps":                "the summary is cut to that many steps and the release is taken as one that may happen: errs toward reporting (docs/RULES.md)",
 	"releaseSummaries: maxReleasesPerFn":               "past that many releases the function is taken to release: errs toward reporting (docs/RULES.md)",
 	"acquireSummaries: maxAcquireRounds":               "the acquisition is not credited: errs toward reporting (docs/RULES.md)",
+	"rootOf: for range 9":                              "the variable the walk is at is taken for the memory, as if it were made there, so a use of it does not make a write inside a sync.Once or under the lock of a helper count: errs toward silence, as those two rules do; only a variable that is set from itself (p = p.next) is meant to get here",
 	"sharedLoadExempt: for range 16":                   "only the search for a reason not to check the write stops (a shareable type, a guarded field); the write is then checked like any other, so past 16 steps the check reports more, never less",
 	"sharedParts: sharedPartBudget":                    "the whole value is taken to be shared, not only the parts found: errs toward reporting",
 	"foldParts: sharedPartBudget":                      "as sharedParts",

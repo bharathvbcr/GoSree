@@ -740,3 +740,877 @@ func via(t *testing.T, f func(*testing.T)) {
 `,
 	}, "SAFE002: ")
 }
+
+// inHandler registers a handler with the body %s through a literal.
+const inHandler = `m := http.NewServeMux(); reg := func(f http.HandlerFunc) { m.HandleFunc("/", f) }; reg(func(w http.ResponseWriter, r *http.Request) { %s })`
+
+// Only a write to a variable of another package that SAFE006 reports stands for the other writes to it: not one at the
+// start of main, and not one that a directive accepts.
+func TestQuietWriteHidesNoOther(t *testing.T) {
+	src := `package main
+
+import (
+	"net/http"
+
+	"testmod/lib"
+)
+
+func main() {
+	lib.Def = lib.New()
+	lib.Def.N = 3
+	lib.Def.Inc()
+	setup()
+}
+
+func reset() {
+	lib.Accepted = 1 //gosree:unsafe(SAFE006) one at a time
+}
+
+func setup() { lib.Count = 5 }
+
+func loud() { go func() { lib.Loud.N++ }() } // REPORT
+
+func adder(n *int) func() { return func() { *n++ } }
+
+`
+	checkMarkedLines(t, map[string]string{
+		"lib/lib.go": `package lib
+
+type T struct{ N int; M map[string]int }
+
+func New() *T { return &T{M: map[string]int{}} }
+
+func (t *T) Inc()          { t.N++ }
+func (t *T) Get() int      { return t.N }
+func (t *T) Adder() func() { return func() { t.N++ } }
+
+var (
+	Def, Loud       = New(), New()
+	Count, Accepted int
+)
+`,
+		"p/p.go": src + perLine(inHandler, []string{
+			"inc := lib.Def.Inc; inc()", "lib.Def.Adder()()", "m := lib.Def.M; func() { m[\"a\"]++ }()", "adder(&lib.Count)()",
+			"adder(&lib.Accepted)()",
+		}, []string{
+			"_ = lib.Def.N + lib.Count", "get := lib.Def.Get; _ = get()", "inc := lib.Loud.Inc; inc()",
+		}),
+	}, "SAFE002: ", "SAFE006: ")
+}
+
+// What a sync.Once fills is no write of the handler that calls Do, if all that use it wait for the Once.
+func TestHandlerFillsOnce(t *testing.T) {
+	src := `package p
+
+import (
+	"net/http"
+	"sync"
+
+	"testmod/lib"
+)
+
+type T struct{ n int }
+
+func (t *T) Inc() { t.n++ }
+
+var (
+	once, once2, once3, once4, once5, once6 sync.Once
+
+	v    *T
+	cfg  map[string]string
+	bare *T // read without the Once
+	hid  *T // written out of sight elsewhere
+	late *T
+	seen *T // read by a function that is only called after the Once
+)
+
+func get() *T      { once.Do(func() { v = &T{} }); return v }
+func load()        { cfg = map[string]string{"a": "b"} }
+func ready()       { once2.Do(load) }
+func getBare() *T  { once3.Do(func() { bare = &T{} }); return bare }
+func peek() int    { return bare.n }
+func getHid() *T   { once4.Do(func() { hid = &T{} }); return hid }
+func bump()        { inc := getHid().Inc; inc() }
+func getLate() *T  { l := late; once5.Do(func() { late = &T{} }); if l != nil { return l }; return late }
+func render() int  { return seen.n }
+func getSeen() int { once6.Do(func() { seen = &T{} }); return render() }
+
+type lazy struct {
+	once sync.Once
+	t    *T
+	n    int
+	name string
+}
+
+func (l *lazy) get() *T { l.once.Do(func() { l.t = &T{}; l.n = 2 }); return l.t }
+
+type lazy2 struct {
+	once sync.Once
+	t    *T
+}
+
+func (l *lazy2) init()        { l.once.Do(func() { l.t = &T{} }) }
+func (l *lazy2) viaInit() int { l.init(); return l.t.n }
+
+type early struct {
+	once sync.Once
+	t    *T
+}
+
+func (e *early) get() *T { e.once.Do(func() { e.t = &T{} }); return e.t }
+func (e *early) has() bool { return e.t != nil }
+
+type kept struct {
+	once sync.Once
+	t    *T
+}
+
+func (k *kept) get() *T { k.once.Do(func() { k.t = &T{} }); return k.t }
+func (k *kept) bump()   { inc := k.get().Inc; inc() }
+
+type other struct {
+	once sync.Once
+	t    *T
+}
+
+func (o *other) get(p *other) *T { p.once.Do(func() { o.t = &T{} }); return o.t }
+
+type again struct {
+	once sync.Once
+	t    *T
+}
+
+func (a *again) get() *T { a.once.Do(func() { a.t = &T{} }); return a.t }
+func (a *again) reset()  { a.once = sync.Once{} }
+
+type counted struct {
+	once sync.Once
+	n    *int
+}
+
+func (c *counted) get() int { c.once.Do(func() { *c.n++ }); return 0 }
+
+var (
+	lz = &lazy{name: "a"}
+	l2 = &lazy2{}
+	er = &early{}
+	kp = &kept{}
+	ag = &again{}
+	ot = &other{}
+	co = &counted{n: new(int)}
+	ov = sync.OnceValue(func() *T { return &T{} })
+)
+
+`
+	checkMarkedLines(t, map[string]string{
+		"lib/lib.go": `package lib
+
+import "sync"
+
+type T struct{ N int }
+
+var (
+	once, once2 sync.Once
+	inst, bare  *T
+	Lz          = &Lazy{}
+)
+
+func Get() *T  { once.Do(func() { inst = &T{} }); return inst }
+func Bare() *T { once2.Do(func() { bare = &T{} }); return bare }
+func Peek() *T { return bare }
+
+type Lazy struct {
+	once sync.Once
+	t    *T
+}
+
+func (l *Lazy) Get() *T { l.once.Do(func() { l.t = &T{} }); return l.t }
+`,
+		"p/p.go": src + perLine(inHandler, []string{
+			"_ = getBare().n", "_ = getHid().n", "_ = getLate().n", "_ = er.get().n", "_ = kp.get().n", "_ = ag.get().n", "_ = ot.get(ot).n",
+			"inc := get().Inc; inc()", "inc := lz.get().Inc; inc()", "_ = lib.Bare().N",
+		}, []string{
+			"", "_ = co.get()", "_ = getSeen()", "_ = ov().n", "_ = lib.Get().N", "_ = lib.Lz.Get().N",
+		}),
+		// In a package of their own, since a write out of sight anywhere counts.
+		"q/q.go": strings.Replace(src, "package p", "package q", 1) + perLine(inHandler, nil, []string{
+			"_ = get().n", "ready(); _ = cfg[\"a\"]", "once2.Do(load); println(cfg[\"a\"])", "_ = lz.get().n", "_ = l2.viaInit()",
+			"_ = lib.Get().N",
+		}),
+	}, "SAFE002: ")
+}
+
+// A write that a helper makes under a package mutex, where nothing in sight uses the variable without it.
+func TestHandlerWritesUnderLockOfHelper(t *testing.T) {
+	src := `package p
+
+import (
+	"net/http"
+	"sync"
+)
+
+type T struct{ n int }
+
+func (t *T) Inc()     { t.n++ }
+func (t *T) Get() int { return t.n }
+
+var (
+	mu, mu2 sync.Mutex
+	rw      sync.RWMutex
+
+	a, b, c, d, e, f, g, h, i, j, k, l = &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}
+
+	kept *T
+)
+
+func asm() // in a file for the assembler
+
+func locked(f func())   { mu.Lock(); defer mu.Unlock(); f() }
+func locked2(f func())  { mu2.Lock(); defer mu2.Unlock(); f() }
+func rlocked(f func())  { rw.RLock(); defer rw.RUnlock(); f() }
+func after(f func())    { mu.Lock(); mu.Unlock(); f() }
+func lock() func()      { mu.Lock(); return mu.Unlock }
+func unlocked() func()  { mu.Lock(); mu.Unlock(); return func() {} }
+func readB() int        { return b.n }
+func leakC() *T         { return c }
+func leakI() *T         { mu.Lock(); defer mu.Unlock(); return i }
+func leakJ()            { mu.Lock(); kept = j; mu.Unlock() }
+func leakK() int        { mu.Lock(); x := id(k); mu.Unlock(); return x.n }
+func id(t *T) *T        { return t }
+
+
+`
+	checkMarkedLines(t, map[string]string{
+		"p/p.s": "",
+		"p/p.go": src + perLine(inHandler, []string{
+			"locked(b.Inc)", "rlocked(d.Inc)", "after(e.Inc)", "asm(); f := l.Inc; f()", "locked(f.Inc); locked2(f.Inc)",
+			"defer unlocked()(); f := g.Inc; f()", "go locked(h.Inc); h.Get()", "locked(k.Inc)",
+		}, []string{
+			"locked(a.Inc)", "defer lock()(); f := a.Inc; f()", "locked(func() { println(a.n) })", "mu.Lock(); println(a.Get()); mu.Unlock()",
+			// Known misses: the package hands these out, and what is done with them then is not seen.
+			"locked(c.Inc)", "locked(i.Inc)", "locked(j.Inc)",
+		}),
+	}, "SAFE002: ")
+}
+
+// A value that is given as an interface is not written where the methods that are called only read, those that fmt calls
+// among them.
+func TestHandlerReadsThroughInterface(t *testing.T) {
+	src := `package p
+
+import (
+	"fmt"
+	"log"
+	"net/http"
+)
+
+type T struct{ n int; m map[string]int }
+
+func (t *T) Get() int       { return t.n }
+func (t *T) Inc() int       { t.n++; return t.n }
+func (t *T) String() string { return fmt.Sprint(t.n) }
+func (t *T) Self() *T       { return t }
+
+// Bad counts how often it is printed.
+type Bad struct{ n int }
+
+func (b *Bad) String() string { b.n++; return "" }
+func (b *Bad) Get() int       { b.n++; return b.n }
+
+type (
+	getter interface{ Get() int }
+	incer  interface{ Inc() int }
+	selfer interface{ Self() *T }
+	wrap   struct{ *T }
+	holds  struct{ B *Bad }
+)
+
+var (
+	st   = &T{}
+	hits = map[string]int{}
+	ws   = wrap{st}
+)
+
+// num reads what the value holds.
+func num(v any) int {
+	switch v := v.(type) {
+	case *T:
+		return v.n
+	case *Bad:
+		return v.n
+	}
+	return 0
+}
+
+func show(g getter) int { return g.Get() }
+func more(g incer) int  { return g.Inc() }
+func both(g getter) int { return deep(3, g) }
+func cast(g getter) int { if i, ok := g.(incer); ok { return i.Inc() }; return 0 }
+
+func deep(n int, g getter) int {
+	if n == 0 {
+		return show(g)
+	}
+	return deep(n-1, g)
+}
+
+func mixed(c bool, a *T, b *Bad) int {
+	var g getter = a
+	if c {
+		g = b
+	}
+	return g.Get()
+}
+
+`
+	// Each has variables of its own, since SAFE006 reports a variable once.
+	racy := ""
+	for i, b := range []string{
+		"_ = show(bad)", "_ = more(own)", `fmt.Println("a", &holds{B: bad}, 1)`, "_ = both(bad)", "_ = cast(own)", "_ = mixed(true, own, bad)", "fmt.Fprintln(w, bad)",
+		`log.Printf("%v", bad)`, `fmt.Println("a", holds{bad})`, "var s selfer = own; f := s.Self().Inc; f()",
+		"xs := []any{bad}; fmt.Println(xs...)", "var g getter = bad; f := g.Get; f()", "fmt.Println(map[string]*Bad{\"a\": bad})",
+	} {
+		b = strings.NewReplacer("bad", fmt.Sprint("bad", i), "own", fmt.Sprint("own", i)).Replace(b)
+		racy += fmt.Sprintf("var bad%d, own%d = &Bad{}, &T{}; func _() { %s } // REPORT\n", i, i, strings.Replace(inHandler, "%s", b, 1))
+	}
+	checkMarkedLines(t, map[string]string{
+		"p/p.go": src + racy,
+		// Not beside the ones that write: a call of show is one for all that is passed to it.
+		"q/q.go": strings.Replace(src, "package p", "package q", 1) + perLine(inHandler, nil, []string{
+			"_ = show(st)", "_ = both(st)", "_ = num(st)", "_ = show(ws)", "fmt.Fprintln(w, st)", `fmt.Fprintf(w, "%v", hits)`, `log.Printf("%v", st)`,
+		}),
+	}, "SAFE002: ", "SAFE006: ")
+}
+
+// A type assertion rules out no variable whose package has stored its address during initialisation.
+func TestAssertedTypeOfVariableSetByAddress(t *testing.T) {
+	checkMarkedLines(t, map[string]string{
+		"lib/lib.go": `package lib
+
+import (
+	"bytes"
+	"io"
+)
+
+type setter struct{ to *io.Writer }
+
+func (s setter) Set(w io.Writer) { *s.to = w }
+
+var (
+	OutA, OutB, OutC, Fixed, InInit io.Writer = new(bytes.Buffer), new(bytes.Buffer), new(bytes.Buffer), new(bytes.Buffer), nil
+
+	A  = setter{&OutA}
+	to = map[string]*io.Writer{"b": &OutB}
+	c  *io.Writer
+)
+
+func init() { c = &OutC; InInit = new(bytes.Buffer) }
+
+func SetB(w io.Writer) { *to["b"] = w }
+func SetC(w io.Writer) { *c = w }
+`,
+		"p/p.go": `package p
+
+import "testmod/lib"
+
+type T struct{ n int }
+
+func (*T) Write(p []byte) (int, error) { return len(p), nil }
+
+func a() { if t, ok := lib.OutA.(*T); ok { t.n++ } } // REPORT
+func b() { if t, ok := lib.OutB.(*T); ok { t.n++ } } // REPORT
+func c() { if t, ok := lib.OutC.(*T); ok { t.n++ } } // REPORT
+func d() { if t, ok := lib.Fixed.(*T); ok { t.n++ } }
+func e() { if t, ok := lib.InInit.(*T); ok { t.n++ } }
+`,
+	}, "SAFE006: package variable lib.")
+}
+
+// Known misses, pinned so that closing them is a decision and not an accident. A write under a lock that a helper takes, or
+// in the function given to a sync.Once, is left out although the memory is used by another name too. Uses by the same
+// name count.
+func TestExcusedMemoryWithTwoNames(t *testing.T) {
+	src := `package p
+
+import (
+	"net/http"
+	"sync"
+)
+
+type U struct{ n int }
+
+type T struct {
+	n  int
+	in *U
+	m  map[string]int
+}
+
+func (t *T) Inc()        { t.n++ }
+func (t *T) IncIn()      { t.in.n++ }
+func (t *T) Put()        { t.m["a"]++ }
+func (t *T) Get() int    { return t.n }
+func (t *T) set(u *U)    { t.in = u }
+func (t *T) useShared()  { t.in = shared }
+
+func newT() *T            { return &T{in: &U{}, m: map[string]int{}} }
+func with(u *U) *T        { return &T{in: u} }
+func listed() *T          { t := newT(); all = append(all, t); return t }
+
+type Srv struct{ stats *T }
+
+func newSrv(t *T) *Srv { return &Srv{t} }
+
+var (
+	mu, mu2 sync.Mutex
+	all     []*T
+	shared  = &U{}
+	hits    = map[string]int{}
+
+	a, b, c, d, e, f, g, h, i, j, k = newT(), newT(), newT(), newT(), listed(), &T{m: hits}, T{in: shared}, with(shared), newT(), newT(), newT()
+
+	srv   = &Srv{stats: a}
+	built = newSrv(b)
+	bb    = c
+	count = &d.n
+
+	own   = newT()
+	given = with(&U{})
+	val   = T{in: &U{}, m: map[string]int{}}
+
+	one, two = pair()
+	viaIface = newT()
+	started  = newT()
+
+	late  *T
+)
+
+func init() { j.set(shared); k.useShared(); reg(i); late = newT(); late.set(&U{n: 1}) }
+
+func init() { var s interface{ set(*U) } = viaIface; s.set(shared) }
+func init() { t := started; go func() { println(t.n) }() } // REPORT
+
+func pair() (*T, *T) { t := newT(); return t, t }
+
+func reg(t *T) { all = append(all, t) }
+
+func locked(f func()) { mu.Lock(); defer mu.Unlock(); f() }
+func lock() func()    { mu.Lock(); return mu.Unlock }
+
+var (
+	once, once2, once3, once4, once5, once6, once7, once8 sync.Once
+
+	oa, ob, oc, od, oe, of, og *T
+	tab                        []string
+	def, def2, def3            = newT(), newT(), newT()
+	kept                       *T
+	ptr                        = new(sync.Once)
+)
+
+func getA() *T { once.Do(func() { oa = def; oa.n = 5 }); return oa }
+func getB() *T { once2.Do(func() { ob = def2; f := ob.Inc; f() }); return ob }
+func getC() *T { once3.Do(func() { oc = &T{in: def3.in}; oc.in.n = 3 }); return oc }
+func getD() *T { once4.Do(func() { od = newT(); kept = od; od.n = 3 }); return od }
+
+func getE() *T { once5.Do(func() { oe = newT() }); return oe }
+func again()   { reset(&once5) }
+
+func reset(o *sync.Once) { *o = sync.Once{} }
+
+func getF() *T       { once6.Do(func() { of = newT(); of.n = 3; of.set(&U{}); of.m["a"] = 1 }); return of }
+func getG() *T       { ptr.Do(func() { og = with(&U{}); og.in.n = 3 }); return og }
+func names() []string { once7.Do(func() { tab = append(tab, "a", "b") }); return tab }
+
+`
+	checkMarkedLines(t, map[string]string{
+		"p/p.go": src + perLine(inHandler, []string{
+			"locked(started.Inc)", "_ = getE().n",
+		}, []string{
+			// The misses.
+			"locked(a.Inc)", "locked(b.Inc)", "locked(c.Inc)", "locked(d.Inc)", "locked(e.Inc)", "locked(f.Put)", "defer lock()(); p := f.Put; p()",
+			"locked(g.IncIn)", "locked(h.IncIn)", "locked(i.Inc)", "locked(j.IncIn)", "locked(k.IncIn)",
+			"locked(one.Inc)", "locked(viaIface.IncIn)",
+			"_ = getA().n", "_ = getB().n", "_ = getC().in.n", "_ = getD().n",
+			// These have one name.
+			"locked(own.Inc)", "defer lock()(); p := own.Put; p()", "locked(given.IncIn)", "locked(val.IncIn)", "locked(late.Put)",
+			"_ = getF().n", "_ = getG().in.n", "_ = names()[0]",
+		}),
+	}, "SAFE002: ")
+}
+
+// A lock that a helper takes does not count where it is seen to be released before the write.
+func TestHelperLockIsReleased(t *testing.T) {
+	src := `package p
+
+import (
+	"net/http"
+	"sync"
+)
+
+type T struct{ n int }
+
+func (t *T) Inc() { t.n++ }
+
+var (
+	mu sync.Mutex
+	mp = &mu
+
+	a, b, c, d, e, f, g, h, ok = &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}
+)
+
+func lk()                { mu.Lock() }
+func lock() func()       { mu.Lock(); return mu.Unlock }
+func locker() sync.Locker { mu.Lock(); return &mu }
+func done(l sync.Locker) { l.Unlock() }
+func run(f func())       { f() }
+func early(f func())     { mu.Lock(); run(mu.Unlock); f() }
+func locked(f func())    { mu.Lock(); f(); mu.Unlock() }
+
+`
+	checkMarkedLines(t, map[string]string{
+		"p/p.go": src + perLine(inHandler, []string{
+			"un := lock(); un(); f := h.Inc; f()", "lk(); mu.Unlock(); f := h.Inc; f()",
+		}, []string{
+			"defer lock()(); f := ok.Inc; f()", "un := lock(); f := ok.Inc; f(); un()", "un := lock(); defer un(); f := ok.Inc; f()",
+			"lk(); defer mu.Unlock(); f := ok.Inc; f()", "lk(); f := ok.Inc; f(); mu.Unlock()", "locked(ok.Inc)",
+			// Known misses: the lock is released in another function, or by another name.
+			"un := lock(); func() { defer un() }(); f := a.Inc; f()", "un := lock(); run(un); f := b.Inc; f()", "lk(); run(mu.Unlock); f := c.Inc; f()",
+			"lk(); mp.Unlock(); f := d.Inc; f()", "lk(); d := make(chan int); go func() { mu.Unlock(); close(d) }(); <-d; f := e.Inc; f()",
+			"l := locker(); done(l); p := f.Inc; p()", "early(g.Inc)",
+		}),
+	}, "SAFE002: ")
+}
+
+// A struct that is filled under its sync.Once, in any way.
+func TestHandlerFillsStructOnce(t *testing.T) {
+	src := `package p
+
+import (
+	"net/http"
+	"sync"
+)
+
+type T struct {
+	n int
+	m map[string]int
+}
+
+func (t *T) Inc() { t.n++ }
+
+func newT() *T { return &T{m: map[string]int{}} }
+
+type set struct {
+	once sync.Once
+	t    *T
+}
+
+func (s *set) get() *T { s.once.Do(func() { s.t = &T{}; s.t.n = 4; s.t.m = map[string]int{"a": 1}; s.t.Inc() }); return s.t }
+
+type loads struct {
+	once sync.Once
+	t    *T
+	err  error
+	name string
+}
+
+func (l *loads) load() (*T, error) { return &T{n: len(l.name)}, nil }
+func (l *loads) get() *T           { l.once.Do(func() { l.t, l.err = l.load() }); return l.t }
+
+var (
+	def  = newT()
+	last *loadsKept
+)
+
+type setDef struct {
+	once sync.Once
+	t    *T
+}
+
+func (s *setDef) get() *T { s.once.Do(func() { s.t = def; s.t.n = 4 }); return s.t }
+
+type setOld struct {
+	once sync.Once
+	t    *T
+}
+
+func (s *setOld) get() *T { s.once.Do(func() { s.t.n = 4; s.t = newT() }); return s.t }
+
+type loadsKept struct {
+	once sync.Once
+	t    *T
+}
+
+func (l *loadsKept) load() *T { last = l; return newT() }
+func (l *loadsKept) get() *T  { l.once.Do(func() { l.t = l.load() }); return l.t }
+
+type setEarly struct {
+	once sync.Once
+	t    *T
+}
+
+func (s *setEarly) get() *T   { s.once.Do(func() { s.t = &T{}; s.t.n = 4 }); return s.t }
+func (s *setEarly) has() bool { return s.t != nil }
+
+type turned struct {
+	once sync.Once
+	t    *T
+}
+
+func (s *turned) get() *T { s.once.Do(func() { s.t = &T{} }); return s.t }
+
+type bare turned
+
+func (b *bare) has() bool { return b.t != nil }
+
+var (
+	vs, vl, vd, vo, vk, ve, vt = &set{}, &loads{name: "a"}, &setDef{}, &setOld{t: newT()}, &loadsKept{}, &setEarly{}, &turned{}
+
+	anon, anonEarly, anonReset struct {
+		once sync.Once
+		t    *T
+	}
+)
+
+func getAnon() *T  { anon.once.Do(func() { anon.t = &T{} }); return anon.t }
+func getEarly() *T { anonEarly.once.Do(func() { anonEarly.t = &T{} }); return anonEarly.t }
+func hasEarly() bool { return anonEarly.t != nil }
+func getReset() *T { anonReset.once.Do(func() { anonReset.t = &T{} }); return anonReset.t }
+func reset(o *sync.Once) { *o = sync.Once{} }
+func resetAnon()   { reset(&anonReset.once) }
+
+func isSet(s *turned) bool { return (*bare)(s).has() }
+
+`
+	checkMarkedLines(t, map[string]string{
+		"p/p.go": src + perLine(inHandler, []string{
+			"_ = ve.get().n", "_ = vt.get().n", "_ = getEarly().n", "_ = getReset().n",
+		}, []string{
+			"_ = vs.get().n", "_ = vl.get().n", "_ = getAnon().n",
+			// Known misses: the value has another name, or is written before it is replaced.
+			"_ = vd.get().n", "_ = vo.get().n", "_ = vk.get().n",
+		}),
+	}, "SAFE002: ")
+}
+
+// What the function given to a sync.Once does with the memory does not matter, whatever has the Once and the memory. A use
+// that does not wait for the Once does, and so does a write elsewhere.
+func TestHandlerFillsOnceInAnyWay(t *testing.T) {
+	src := `package p
+
+import (
+	"encoding/json"
+	"html/template"
+	"net/http"
+	"sort"
+	"sync"
+	"sync/atomic"
+)
+
+type T struct {
+	n    int
+	name string
+	m    map[string]int
+	l    []string
+}
+
+func (t *T) Inc() { t.n++ }
+
+type store interface{ Get(string) int }
+
+type mem struct{ m map[string]int }
+
+func (m *mem) Get(k string) int { return m.m[k] }
+
+type S struct {
+	once, once2 sync.Once
+	ready       chan int
+	done        atomic.Bool
+
+	js, js2 T
+	l, srt  []string
+	c, c2   *T
+	st      store
+	fn      func(int) int
+	tmpl    *template.Template
+	arr     [2]int
+	late    *T
+	sub     struct{ t, early *T }
+	bumped  *T
+	name    string
+}
+
+func (s *S) init() { s.c2 = &T{}; s.c2.n = 3; s.c2.Inc() }
+
+func (s *S) get() *S {
+	s.once.Do(func() {
+		if err := json.Unmarshal([]byte("{}"), &s.js); err != nil {
+			panic(err)
+		}
+		for _, w := range []string{"b", "a"} {
+			s.l = append(s.l, w)
+		}
+		s.srt = []string{"b", "a"}
+		sort.Slice(s.srt, func(i, j int) bool { return s.srt[i] < s.srt[j] })
+		if s.c == nil {
+			s.c = &T{}
+		}
+		s.init()
+		s.st = &mem{}
+		s.fn = func(x int) int { return x + 1 }
+		s.tmpl = template.Must(template.New("a").Parse("x"))
+		s.arr[1] = 2
+		s.sub.t = &T{}
+		s.done.Store(true)
+	})
+	return s
+}
+
+func (s *S) templ() *template.Template { return s.get().tmpl }
+func (s *S) stor() store     { return s.get().st }
+func (s *S) Close()          { s.once.Do(func() {}); if s.c != nil { println(s.c.n) } }
+func (s *S) quick() *T       { if s.done.Load() { return s.c }; return s.get().c }
+func (s *S) wait() *T        { <-s.ready; return s.c }
+func (s *S) label() string   { return s.name }
+func (s *S) show() int       { return s.arr[1] }
+func (s *S) Show() int       { s.get(); return s.show() }
+
+type R struct {
+	once sync.Once
+	js   T
+	m    map[string]int
+	c    *T
+}
+
+func (s *R) readAll() { s.once.Do(func() { _ = json.Unmarshal(nil, &s.js) }) }
+func (s *R) peek() string { return s.js.name }
+
+type W struct {
+	once sync.Once
+	t    *T
+}
+
+func (w *W) get() *T { w.once.Do(func() { w.t = &T{} }); return w.t }
+func (w *W) set(t *T) { w.t = t }
+
+type G[V any] struct {
+	once sync.Once
+	v    V
+	f    func() V
+}
+
+func (g *G[V]) get() V { g.once.Do(func() { g.v = g.f() }); return g.v }
+
+var (
+	s  = &S{}
+	rd = &R{}
+	wr = &W{}
+	g  = &G[*T]{f: func() *T { return &T{} }}
+
+	once, once2, once3 sync.Once
+
+	cfg, seen T
+	conf      = &T{name: "a"}
+)
+
+func getCfg() *T  { once.Do(func() { _ = json.Unmarshal(nil, &cfg) }); return &cfg }
+func getSeen() *T { once2.Do(func() { _ = json.Unmarshal(nil, &seen) }); return &seen }
+func peek() int   { return len(seen.m) }
+func fill(t *T)   { t.n = 3 }
+func getConf() *T { once3.Do(func() { fill(conf) }); return conf }
+
+`
+	checkMarkedLines(t, map[string]string{
+		"p/p.go": src + perLine(inHandler, []string{
+			"rd.readAll()", "_ = wr.get().n", "_ = getSeen().n", "var once sync.Once; once.Do(func() { f := conf.Inc; f() })",
+		}, []string{
+			"_ = s.get().c.n", "_ = s.Show()", "_ = s.templ().Execute(w, nil)", `_ = s.stor().Get("a")`, "s.Close(); _ = s.quick(); _ = s.wait()",
+			"_ = getCfg().name", "_ = g.get().n", "_ = s.label()",
+		}),
+		// Without the literal that has another Once.
+		"q/q.go": strings.Replace(src, "package p", "package q", 1) + perLine(inHandler, nil, []string{"_ = getConf().n", "println(conf.name)"}),
+	}, "SAFE002: ")
+}
+
+// The same for a mutex that a helper locks: one of a struct, and helpers of other forms.
+func TestHandlerWritesUnderLockOfAnyHelper(t *testing.T) {
+	src := `package p
+
+import (
+	"net/http"
+	"sync"
+)
+
+type T struct {
+	n    int
+	name string
+}
+
+func (t *T) Inc()      { t.n++ }
+func (t *T) Get() int  { return t.n }
+func (t *T) next() int { t.n++; return t.n }
+
+type N struct {
+	n    int
+	next *N
+}
+
+type S struct {
+	mu sync.Mutex
+	t  *T
+	n  int
+	m  map[string]int
+}
+
+func (s *S) with(f func()) { s.mu.Lock(); defer s.mu.Unlock(); f() }
+func (s *S) lock() func()  { s.mu.Lock(); return s.mu.Unlock }
+func (s *S) add()          { s.n++; s.m["a"]++ }
+func (s *S) Add()          { s.with(s.add) }
+
+type E struct {
+	sync.Mutex
+	t *T
+}
+
+func (e *E) do(f func()) { e.Lock(); defer e.Unlock(); f() }
+
+var (
+	rw sync.RWMutex
+	mu sync.Mutex
+	m2 sync.Mutex
+
+	a, b, c, d, e, g, bare, bare2 = &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}
+
+	s, s2, s3 = &S{t: &T{}, m: map[string]int{}}, &S{t: &T{}}, &S{t: &T{}}
+	em        = &E{t: &T{}}
+	list      = &N{next: &N{}}
+)
+
+func update(f func())               { rw.Lock(); defer rw.Unlock(); f() }
+func view(f func())                 { rw.RLock(); defer rw.RUnlock(); f() }
+func locked[V any](f func() V) V    { mu.Lock(); defer mu.Unlock(); return f() }
+func late(f func())                 { mu.Lock(); defer func() { mu.Unlock() }(); f() }
+func try(f func())                  { if mu.TryLock() { defer mu.Unlock(); f() } }
+func retry(f func())                { for range 3 { late(func() { f() }) } }
+func safe() int                     { mu.Lock(); defer mu.Unlock(); return c.n }
+func with(l sync.Locker, f func())  { l.Lock(); defer l.Unlock(); f() }
+func on(m *sync.Mutex, f func())    { m.Lock(); defer m.Unlock(); f() }
+func rec(i int, f func())           { if i == 0 { late(f); return }; rec(i-1, f) }
+func swap(f func())                 { g := f; func() { late(func() { f() }) }(); f = g }
+func next(t *N)                     { func() { t = t.next }(); func() { late(func() { t.n++ }) }() }
+func init()                         { a.n = 1 }
+
+`
+	checkMarkedLines(t, map[string]string{
+		"p/p.go": src + perLine(inHandler, []string{
+			"update(bare.Inc)", "s2.with(s2.t.Inc)", "new(S).with(bare2.Inc)", "late(d.Inc)", "on(&mu, g.Inc)", "on(&m2, g.Inc)",
+		}, []string{
+			"_ = bare.Get()", "_ = s2.t.n", "mu.Lock(); go func() { println(d.n) }(); mu.Unlock()",
+		}),
+		"q/q.go": strings.Replace(src, "package p", "package q", 1) + perLine(inHandler, nil, []string{
+			"update(a.Inc)", "view(func() { _ = a.n })", "view(func() { _ = a.Get() })", "_ = locked(b.next)", "_ = locked(b.Get)",
+			"late(c.Inc)", "late(func() { _ = c.n })", "_ = safe()", "_ = c.name", "try(c.Inc)", "retry(c.Inc)",
+			"with(&mu, e.Inc)", "on(&mu, e.Inc)", "rec(3, e.Inc)", "swap(e.Inc)", "next(list)", "with(&mu, func() { _ = e.n })",
+			"s.with(s.add)", "s.Add()", "s.with(func() { _ = s.n })", "defer s.lock()(); f := s3.t.Inc; f()", "s.with(func() { _ = s3.t.Get() })",
+			"em.do(em.t.Inc)", "em.Lock(); println(em.t.n); em.Unlock()",
+		}),
+	}, "SAFE002: ")
+}

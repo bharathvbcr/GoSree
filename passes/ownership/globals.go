@@ -28,23 +28,22 @@ import (
 // caller of which is initialisation and whose value is never taken.
 func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 	initOnly := st.initFuncs(fns)
-	onceOwner, onceGlobalOf := st.onceInitOwners(fns, initOnly)
+	once := &onceWrites{writers: map[*ssa.Global]map[*ssa.Function]bool{}, others: map[*ssa.Global]bool{}, initOnly: initOnly}
+	once.owner, once.onceOf = st.onceInitOwners(fns, initOnly)
 	writes := map[*ssa.Global][]token.Pos{}
 	onceWritePos := map[*ssa.Global][]token.Pos{}
-	onceWriters := map[*ssa.Global]map[*ssa.Function]bool{}
-	nonOnceWrite := map[*ssa.Global]bool{}
 	mutated := map[*ssa.Global]bool{}
 	var foreign []foreignWrite
 	recordWrite := func(g *ssa.Global, pos token.Pos, fn *ssa.Function) {
-		if root := onceOwner[fn]; root != nil {
-			if onceWriters[g] == nil {
-				onceWriters[g] = map[*ssa.Function]bool{}
+		if root := once.owner[fn]; root != nil {
+			if once.writers[g] == nil {
+				once.writers[g] = map[*ssa.Function]bool{}
 			}
-			onceWriters[g][root] = true
+			once.writers[g][root] = true
 			onceWritePos[g] = append(onceWritePos[g], pos)
 			return
 		}
-		nonOnceWrite[g] = true
+		once.others[g] = true
 		writes[g] = append(writes[g], pos)
 	}
 	for _, fn := range fns {
@@ -121,7 +120,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 			if callee.Pkg == st.ssa.Pkg && initOnly[callee] {
 				return
 			}
-			if callee.Pkg == st.ssa.Pkg && onceOwner[fn] != nil && onceOwner[callee] == onceOwner[fn] {
+			if callee.Pkg == st.ssa.Pkg && once.owner[fn] != nil && once.owner[callee] == once.owner[fn] {
 				return
 			}
 			if callee.Pkg != nil && callee.Pkg.Pkg != nil && callee.Pkg.Pkg.Path() == "testing" && callee.Name() == "MainStart" {
@@ -152,15 +151,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		})
 	}
 	for g, positions := range onceWritePos {
-		exempt := false
-		if !nonOnceWrite[g] && len(onceWriters[g]) == 1 {
-			for root := range onceWriters[g] {
-				if og := onceGlobalOf[root]; og != nil && !nonOnceWrite[og] && len(writes[og]) == 0 {
-					exempt = true
-				}
-			}
-		}
-		if !exempt {
+		if once.root(g) == nil {
 			writes[g] = append(writes[g], positions...)
 		}
 	}
@@ -218,6 +209,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 			})
 		}
 	}
+	st.once = once
 	st.globalWrites = writes
 	st.foreignWrites = foreign
 	st.mutatedGlobals = mutated

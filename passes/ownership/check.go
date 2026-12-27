@@ -1396,7 +1396,7 @@ func (st *state) identifyCapturedBorrowsSpawn(g *graph, sp spawnSite) []captured
 // function's alias graph, covering direct captures, nested closures, struct tuples, and bound
 // method values.
 func (st *state) borrowsInClosureValue(g *graph, v ssa.Value) []capturedBorrow {
-	if g == nil || v == nil {
+	if g == nil || v == nil || !st.mayBorrow() {
 		return nil
 	}
 	var out []capturedBorrow
@@ -1453,6 +1453,12 @@ func (st *state) borrowsInClosureValue(g *graph, v ssa.Value) []capturedBorrow {
 		return out[i].vr.Pos() < out[j].vr.Pos()
 	})
 	return out
+}
+
+// mayBorrow reports whether the package marks a borrow anywhere, or can call a function of package cap that makes one.
+func (st *state) mayBorrow() bool {
+	return len(st.ix.MubVars)+len(st.ix.RobVars) > 0 ||
+		slices.ContainsFunc(st.pass.Pkg.Imports(), func(p *types.Package) bool { return p.Path() == annot.CapPkgPath })
 }
 
 type borrowCallKey struct {

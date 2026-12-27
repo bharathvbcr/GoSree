@@ -34,6 +34,18 @@ type quietFuncs struct {
 	// carried: a call of a helper (waitedFor) counts as a start.
 	carried bool
 	helped  []*ssa.Function // the subtests that helpers run, and the helpers
+	waited  map[waitedParam]waitedRuns
+}
+
+// waitedParam is an argument of a function that waitedFor was asked about, and waitedRuns the answer.
+type waitedParam struct {
+	fn *ssa.Function
+	i  int
+}
+
+type waitedRuns struct {
+	runs []useSite
+	ok   bool
 }
 
 // at reports whether ins, in fn, runs before this package has started anything.
@@ -75,7 +87,8 @@ const (
 )
 
 func (st *state) quietFuncs(fns []*ssa.Function, carried bool) *quietFuncs {
-	q := &quietFuncs{st: st, quiet: map[*ssa.Function]bool{}, starts: map[*ssa.Function]bool{}, carried: carried}
+	q := &quietFuncs{st: st, quiet: map[*ssa.Function]bool{}, starts: map[*ssa.Function]bool{}, carried: carried,
+		waited: map[waitedParam]waitedRuns{}}
 	sites := map[*ssa.Function][]useSite{}
 	started := map[*ssa.Function]bool{}
 	unknown := map[*ssa.Function]bool{}
@@ -192,6 +205,21 @@ func (q *quietFuncs) waitedFor(ins ssa.Instruction, v ssa.Value) (runs []useSite
 	c, isCall := ins.(*ssa.Call)
 	if !isCall || !usedAsArg(ins, v, -1) || !q.inTest(ins.Parent()) {
 		return nil, false
+	}
+	// What a helper does with a parameter is the same for each test that calls it.
+	if callee := c.Call.StaticCallee(); callee != nil {
+		var at waitedParam
+		n := 0
+		for i, a := range c.Call.Args {
+			if a == v {
+				at, n = waitedParam{callee, i}, n+1
+			}
+		}
+		if w, known := q.waited[at]; known && n == 1 {
+			return w.runs, w.ok
+		} else if n == 1 {
+			defer func() { q.waited[at] = waitedRuns{runs, ok} }()
+		}
 	}
 	seen := map[ssa.Value]bool{}
 	// used follows v to where it is run. passed does for what a call passes v as.
