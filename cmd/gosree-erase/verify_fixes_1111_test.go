@@ -425,6 +425,9 @@ func TestJumpsAreComparedByWhereTheyGo(t *testing.T) {
 	// riscv64: both offsets, 8 and 10, are written 2(PC).
 	short := keys(t, "riscv64", "0x100\t00048463\tBEQZ X9, 2(PC)", "0x104\te10c\tMOV X11, (X10)", "0x106\te50c\tMOV X11, 8(X10)", "0x108\te90c\tMOV X11, 16(X10)",
 		"0x10a\ted0c\tMOV X11, 24(X10)")
+	back := keys(t, "arm64", "0x100\tf1\tMOVD R1, R0", "0x104\tf2\tMOVD R2, R0", "0x108\td503201f\tNOOP", "0x10c\t3607ffc0\tTBZ $0, R0, -2(PC)", "0x110\td65f03c0\tRET")
+	far := keys(t, "arm64", "0x100\t36020020\tTBZ $0, R0, 4097(PC)", "0x104\td503201f\tNOOP", "0x4104\td65f03c0\tRET")
+	near := keys(t, "amd64", "0x100\t31c0\tXORL AX, AX", "0x102\tffc0\tINCL AX", "0x104\t90\tNOPL", "0x105\t0f85f7ffffff\tJNE 0x102", "0x10b\tc3\tRET")
 	for _, c := range []struct {
 		name, orig string
 		same       bool
@@ -454,6 +457,12 @@ func TestJumpsAreComparedByWhereTheyGo(t *testing.T) {
 			"0x208\tf8e18042\t?", "0x20c\td65f03c0\tRET"}},
 		{"arm64/NOP and an unknown instruction", unknown, true, []string{"0x200\t36000080\tTBZ $0, R0, 4(PC)", "0x204\td503201f\tNOOP",
 			"0x208\tf1\tMOVD R1, R0", "0x20c\tf8e18042\t?", "0x210\td65f03c0\tRET"}},
+		{"arm64/TBZ far", far, true, []string{"0x200\t36020000\tTBZ $0, R0, 4096(PC)", "0x4200\td65f03c0\tRET"}},
+		{"arm64/TBZ backwards", back, true, []string{"0x200\tf1\tMOVD R1, R0", "0x204\tf2\tMOVD R2, R0", "0x208\t3607ffe0\tTBZ $0, R0, -1(PC)", "0x20c\td65f03c0\tRET"}},
+		{"arm64/TBZ backwards, other target", back, false, []string{"0x200\tf1\tMOVD R1, R0", "0x204\tf2\tMOVD R2, R0", "0x208\t3607ffc0\tTBZ $0, R0, -2(PC)", "0x20c\td65f03c0\tRET"}},
+		{"x86/near backwards", near, true, []string{"0x200\t31c0\tXORL AX, AX", "0x202\tffc0\tINCL AX", "0x204\t0f85f8ffffff\tJNE 0x202", "0x20a\tc3\tRET"}},
+		{"x86/near backwards, other target", near, false, []string{"0x200\t31c0\tXORL AX, AX", "0x202\tffc0\tINCL AX", "0x204\t0f85f6ffffff\tJNE 0x200", "0x20a\tc3\tRET"}},
+		{"386/near backwards", near, true, []string{"0x200\t31c0\tXORL AX, AX", "0x202\tffc0\tINCL AX", "0x204\t0f85f8ffffff\tJNE 0x202", "0x20a\tc3\tRET"}},
 		{"riscv64/rounded distance", short, false, []string{"0x200\t00048563\tBEQZ X9, 2(PC)", "0x204\te10c\tMOV X11, (X10)",
 			"0x206\te50c\tMOV X11, 8(X10)", "0x208\te90c\tMOV X11, 16(X10)", "0x20a\ted0c\tMOV X11, 24(X10)"}},
 	} {
