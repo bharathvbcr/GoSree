@@ -163,6 +163,9 @@ type FuncFact struct {
 	// Proven[i] is what the function is proved not to do with argument i (provenNoWrite and so on, readproof.go).
 	// Writes and Leaks say what was seen, and miss some; this has no bit where that may be so.
 	Proven []byte
+	// Held is where the results hold memory of the arguments (heldPlaces). It is only there with Proven, for a function
+	// that has argFills in it.
+	Held []HeldPlace
 	// Together are the pairs of parameters, functions that Spawns starts among them, that one call runs at the
 	// same time (sharedstart.go). A parameter paired with itself may be started, or given to a goroutine, more than
 	// once.
@@ -170,6 +173,9 @@ type FuncFact struct {
 	// Apart says of a function that Together pairs with itself that each goroutine calls it once, and with a number
 	// that no other of them has: A is the function, and B is which argument of it that is.
 	Apart []ParamPair
+	// AtOnce are the pairs of Together of a parameter with itself where nothing in the function is seen that may order
+	// the goroutines, such as a lock around the call or a Wait in the loop that starts them.
+	AtOnce []ParamPair
 }
 
 // The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
@@ -178,7 +184,7 @@ const (
 	factForwards     = 1 << 0
 	factStarts       = 1 << 1
 	factWaits        = 1 << 2
-	factTogether     = 1 << 3 // Together and Apart
+	factTogether     = 1 << 3 // Together, Apart and AtOnce
 	factStrict       = 1 << 4
 	factGlobalResult = 1 << 5
 	factStores       = 1 << 6
@@ -335,7 +341,7 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = appendWaits(buf, f.Waits)
 	}
 	if len(f.Together) > 0 {
-		buf = appendPairs(appendPairs(buf, f.Together), f.Apart)
+		buf = appendPairs(appendPairs(appendPairs(buf, f.Together), f.Apart), f.AtOnce)
 	}
 	if len(f.Strict) > 0 {
 		buf = append(binary.AppendUvarint(buf, uint64(len(f.Strict))), f.Strict...)
@@ -348,6 +354,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	}
 	if len(f.Proven) > 0 {
 		buf = append(binary.AppendUvarint(buf, uint64(len(f.Proven))), f.Proven...)
+		if len(f.Held) > 0 {
+			buf = appendHeld(buf, f.Held)
+		}
 	}
 	return buf, nil
 }
@@ -497,6 +506,7 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	}
 	f.CallForwards, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil
 	f.GlobalResult, f.Stores, f.Proven, f.Together, f.Apart = nil, nil, nil, nil, nil
+	f.AtOnce, f.Held = nil, nil
 	if len(rest) == 0 {
 		return nil
 	}
@@ -528,6 +538,9 @@ func (f *FuncFact) GobDecode(data []byte) error {
 			return errors.New("corrupt FuncFact Together length")
 		}
 		if f.Apart, rest, err = readPairs(rest); err != nil {
+			return err
+		}
+		if f.AtOnce, rest, err = readPairs(rest); err != nil {
 			return err
 		}
 	}
@@ -567,6 +580,11 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		rest = rest[used+int(n):]
 		if slices.ContainsFunc(f.Proven, func(b byte) bool { return b > provenBits }) {
 			return errors.New("corrupt FuncFact Proven")
+		}
+		if len(rest) != 0 {
+			if f.Held, rest, err = readHeld(rest); err != nil {
+				return err
+			}
 		}
 	}
 	if len(rest) != 0 {
@@ -743,6 +761,43 @@ func readPairs(data []byte) ([]ParamPair, []byte, error) {
 		return nil, nil, errors.New("corrupt FuncFact pairs")
 	}
 	return out, r.data, nil
+}
+
+func appendHeld(buf []byte, held []HeldPlace) []byte {
+	buf = binary.AppendUvarint(buf, uint64(len(held)))
+	for _, h := range held {
+		buf = binary.AppendUvarint(buf, uint64(h.Result))
+		buf = binary.AppendUvarint(buf, h.From)
+		buf = appendStringBytes(buf, h.Path)
+	}
+	return buf
+}
+
+func readHeld(data []byte) ([]HeldPlace, []byte, error) {
+	bad := errors.New("corrupt FuncFact Held")
+	n, used := binary.Uvarint(data)
+	if used <= 0 || n == 0 || n > uint64(len(data)-used)/3 {
+		return nil, nil, bad
+	}
+	data = data[used:]
+	out := make([]HeldPlace, n)
+	for i := range out {
+		result, used := binary.Uvarint(data)
+		if used <= 0 || result > 1<<20 {
+			return nil, nil, bad
+		}
+		data = data[used:]
+		from, used := binary.Uvarint(data)
+		if used <= 0 {
+			return nil, nil, bad
+		}
+		path, rest, err := readStringBytes(data[used:])
+		if err != nil {
+			return nil, nil, err
+		}
+		out[i], data = HeldPlace{int(result), path, from}, rest
+	}
+	return out, data, nil
 }
 
 func readStringBytes(data []byte) (string, []byte, error) {

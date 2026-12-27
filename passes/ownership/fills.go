@@ -409,16 +409,142 @@ func (s *fillState) applied(f *fillFunc, call *ssa.Call) {
 		return
 	}
 	for _, made := range s.madeBy(f.g, call.Call.Value, map[ssa.Value]bool{}) {
-		callee := made.Call.StaticCallee()
-		if callee == nil {
-			continue
-		}
-		for i, a := range made.Call.Args {
-			if !s.st.cls.Shareable(a.Type()) && !s.st.leadsToNew(f.g, a) && s.st.paramEffect(callee, i, useShared)&effectReturn != 0 {
-				s.markAll(f, s.st.reachedFrom(f.g, a), into)
-			}
+		s.made(f, made, into)
+	}
+}
+
+// made takes note that what call returned, a function that captured some of its arguments, puts them into the sinks into.
+func (s *fillState) made(f *fillFunc, call *ssa.Call, into []*fillSink) {
+	callee := call.Call.StaticCallee()
+	if callee == nil || s.st.returnsOwning(fillBody(callee)) {
+		return
+	}
+	for i, a := range call.Call.Args {
+		if !s.st.cls.Shareable(a.Type()) && !s.st.leadsToNew(f.g, a) && s.st.paramEffect(callee, i, useShared)&effectReturn != 0 {
+			s.markAll(f, s.st.reachedFrom(f.g, a), into)
 		}
 	}
+}
+
+// returnsOwning reports whether fn returns a literal, and all that this captured is new memory, or is only copied by it:
+//
+//	func withTags(t []string) func(*View) { t = slices.Clone(t); return func(v *View) { v.Tags = t } }
+func (st *state) returnsOwning(fn *ssa.Function) bool {
+	if len(fn.Blocks) != 1 {
+		return false
+	}
+	ret, ok := lastInstr(fn.Blocks[0]).(*ssa.Return)
+	if !ok || len(ret.Results) != 1 {
+		return false
+	}
+	v := ret.Results[0]
+	if to, ok := v.(*ssa.ChangeType); ok {
+		v = to.X
+	}
+	mc, ok := v.(*ssa.MakeClosure)
+	if !ok {
+		return false
+	}
+	g := st.graphOf(fn)
+	for j, b := range mc.Bindings {
+		cell, ok := b.(*ssa.Alloc)
+		if !ok {
+			return false
+		}
+		if st.cls.Shareable(pointedTo(cell.Type())) || st.onlyCloned(mc.Fn.(*ssa.Function).FreeVars[j]) {
+			continue
+		}
+		// What is in the variable when the literal is made. All of fn is in one block.
+		var last ssa.Value
+		for _, ref := range *cell.Referrers() {
+			switch x := ref.(type) {
+			case *ssa.DebugRef, *ssa.UnOp:
+			case *ssa.MakeClosure:
+				if x != mc {
+					return false
+				}
+			case *ssa.Store:
+				if x.Addr != cell {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		for _, ins := range fn.Blocks[0].Instrs {
+			if x, ok := ins.(*ssa.Store); ok && x.Addr == cell {
+				last = x.Val
+			}
+		}
+		if last == nil || !st.leadsToNew(g, last) {
+			return false
+		}
+	}
+	return true
+}
+
+// onlyCloned reports whether all that is done with the variable v, a slice or map whose elements lead to no memory, is to
+// copy what is in it or to ask for its length.
+func (st *state) onlyCloned(v ssa.Value) bool {
+	if !st.plainElems(pointedTo(v.Type())) {
+		return false
+	}
+	return !slices.ContainsFunc(*v.Referrers(), func(ref ssa.Instruction) bool {
+		load, ok := ref.(*ssa.UnOp)
+		return !ok || slices.ContainsFunc(*load.Referrers(), func(ref ssa.Instruction) bool {
+			call, ok := ref.(*ssa.Call)
+			if !ok {
+				return true
+			}
+			if b, ok := call.Call.Value.(*ssa.Builtin); ok {
+				return b.Name() != "len" && (b.Name() != "append" || call.Call.Args[0] == load)
+			}
+			obj := ssaFuncObj(call.Call.StaticCallee())
+			return obj == nil || !clones[obj.FullName()]
+		})
+	})
+}
+
+// clones are functions whose result is a new slice or map with the elements of the arguments.
+var clones = map[string]bool{"slices.Clone": true, "slices.Concat": true, "maps.Clone": true, "bytes.Clone": true}
+
+// options returns the calls whose results v is, a function or the functions passed for ...func(*View), if it is seen that
+// there are no others.
+func options(v ssa.Value) ([]*ssa.Call, bool) {
+	if isFunc(v.Type()) {
+		call, ok := v.(*ssa.Call)
+		return []*ssa.Call{call}, ok && call.Call.StaticCallee() != nil
+	}
+	list, ok := v.(*ssa.Slice)
+	if !ok || !isFunc(elemType(v.Type())) {
+		return nil, false
+	}
+	array, ok := list.X.(*ssa.Alloc)
+	if !ok {
+		return nil, false
+	}
+	var out []*ssa.Call
+	for _, ref := range *array.Referrers() {
+		elem, ok := ref.(*ssa.IndexAddr)
+		if !ok {
+			if ref != list {
+				return nil, false
+			}
+			continue
+		}
+		for _, ref := range *elem.Referrers() {
+			store, ok := ref.(*ssa.Store)
+			if !ok || store.Addr != elem {
+				return nil, false
+			}
+			call, ok := store.Val.(*ssa.Call)
+			if !ok || call.Call.StaticCallee() == nil {
+				return nil, false
+			}
+			out = append(out, call)
+		}
+	}
+	return out, true
 }
 
 // madeBy returns the calls that v may be the result of, as far as local variables show.
@@ -503,6 +629,12 @@ func (s *fillState) mayLink(f *fillFunc, args []ssa.Value, callee *ssa.Function,
 		}
 		if isFunc(a.Type()) && !st.handsOut(a.Type(), 0) {
 			return // it has nothing to give
+		}
+		if made, ok := options(a); ok {
+			for _, call := range made {
+				s.made(f, call, s.sinksWith(f, args[to]))
+			}
+			return
 		}
 		s.markAll(f, st.reachedFrom(f.g, a), s.sinksWith(f, args[to]))
 	}
@@ -792,11 +924,8 @@ func (st *state) isNew(g *graph, v ssa.Value, seen map[ssa.Value]bool) bool {
 		if b, ok := x.Call.Value.(*ssa.Builtin); ok {
 			return b.Name() == "append" && st.plainElems(x.Type()) && (hasNoCapacity(x.Call.Args[0]) || isNew(x.Call.Args[0]))
 		}
-		if obj := ssaFuncObj(x.Call.StaticCallee()); obj != nil && st.plainElems(x.Type()) {
-			switch obj.FullName() {
-			case "slices.Clone", "slices.Concat", "maps.Clone", "bytes.Clone":
-				return true
-			}
+		if obj := ssaFuncObj(x.Call.StaticCallee()); obj != nil && st.plainElems(x.Type()) && clones[obj.FullName()] {
+			return true
 		}
 		return st.returnsNew(g, x, 0, isNew)
 	}

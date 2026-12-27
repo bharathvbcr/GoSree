@@ -2170,6 +2170,9 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		}
 		indirect := g.st.ifaceCallCache[cc].indirect
 		for k, s := range sums {
+			if !g.strict {
+				s = g.withoutNil(ins, cc.Args, s)
+			}
 			g.linkInvoke(ins, cc, s, indirect[targets[k]], result, desc, func(pos int) bool {
 				if pos == 0 || pos > len(cc.Args) {
 					return pos == 0 && !promised.leaks(0)
@@ -3426,6 +3429,43 @@ func (st *state) withoutCopies(fn *ssa.Function, s *summary) *summary {
 	})
 	c.leftOut = nil
 	return &c
+}
+
+// withoutNil returns sum, the summary of a method that ins calls with args, without the links to what the fields of a new
+// struct lead to that has none set. A method that stores a copy of the struct (c := *j; s.m[j.ID] = &c) shares only that.
+func (g *graph) withoutNil(ins ssa.Instruction, args []ssa.Value, sum *summary) *summary {
+	empty := func(pos, depth int) bool {
+		return depth > 0 && pos > 0 && pos <= len(args) && !sum.writes(pos) && g.st.fieldsAllNil(args[pos-1], ins)
+	}
+	c := *sum
+	c.links = slices.DeleteFunc(slices.Clone(sum.links), func(l Link) bool { return empty(l.A, l.DepthA) || empty(l.B, l.DepthB) })
+	return &c
+}
+
+// fieldsAllNil reports whether v is a new struct whose fields that can lead to memory are all left nil: nothing is stored
+// in them, and v goes nowhere but to at, the call it is asked for, and to other goroutines.
+func (st *state) fieldsAllNil(v ssa.Value, at ssa.Instruction) bool {
+	a, ok := v.(*ssa.Alloc)
+	if !ok || !isStructType(pointedTo(a.Type())) {
+		return false
+	}
+	return !slices.ContainsFunc(*a.Referrers(), func(ref ssa.Instruction) bool {
+		switch x := ref.(type) {
+		case *ssa.DebugRef, *ssa.Send:
+			return false
+		case *ssa.FieldAddr:
+			return slices.ContainsFunc(*x.Referrers(), func(ref ssa.Instruction) bool {
+				switch u := ref.(type) {
+				case *ssa.DebugRef, *ssa.UnOp:
+					return false
+				case *ssa.Store:
+					return u.Addr != x || !st.cls.Shareable(u.Val.Type())
+				}
+				return true
+			})
+		}
+		return ref != at
+	})
 }
 
 // onlyCopies reports whether parameter i of fn is a slice whose elements lead to no memory, and fn does no more with

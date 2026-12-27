@@ -1627,8 +1627,9 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
     written after it; a handler that writes in a literal given to a helper that locks (`c.locked(func() { ... })`).
   - SAFE003: `out[i] = ...` on goroutines started in a loop over an iterator (`slices.All`), at the use of `out` after the
     loop when they are waited for with `wg.Add(1)` and `defer wg.Done()` in the loop, or by a channel. A `Wait` for goroutines
-    that `Go` of a `sync.WaitGroup` or an `errgroup.Group` started is seen (`TestWaitAroundRangeBody`). The assignment itself
-    is reported too, as in a loop over a slice.
+    that `Go` of a `sync.WaitGroup` or an `errgroup.Group` started is seen (`TestWaitAroundRangeBody`), but not if the
+    `sync.WaitGroup` is used through a pointer (`wg := new(sync.WaitGroup)`), is a field of a struct, or is passed to the
+    literal that starts them, nor if the loop and the `Wait` are in a literal that captured the group. The assignment itself is reported too, as in a loop over a slice.
 - `//gosree:frozen`: what a goroutine or the function around it gets out of a frozen value by a receive from a channel field,
   or through `sync.Cond.L`, is not followed, so a write to it there is not seen (`e := <-s.ch; e.n++`, `s.c.L.(*mu).n++`).
   `main` reported every use of such a value while goroutines run.
@@ -1647,6 +1648,8 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   is not looked at when the graph does not join what it stores with the guarded memory. `main` does not report it either.
 - SAFE009, reported although nothing guarded gets out: an option applied in a literal that only reads what it captured
   (`with(c.Labels)(v)` or `apply(v, with(c.Labels))` where the option does `v.N = m["a"]`), and an empty part of guarded memory (`v.T = c.T[:0:0]`).
+  An option that clones its argument is seen to do so (`TestFilledByOptionThatClones`) only when it is in the package of the
+  function that applies it, and is only made of the clone and the literal it returns.
 - `//gosree:frozen`: a goroutine that captures the value and gets at it only by `Load` or `Range` of a `sync.Map`, `atomic.Pointer`
   or `atomic.Value` in it is not taken to hold it. A write there to what was loaded is seen (SAFE005), but not one through an
   interface or a helper (`e := s.av.Load().(error); inc(e)`). `main` does not see it either.
@@ -1662,9 +1665,19 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   method of an interface, when the result is given to a goroutine.
 - SAFE004 for a function that is run on several goroutines and writes what a getter returns (`twice(func() { v := c.View();
   v.Labels["a"] = 1 })`) needs a literal in the getter that fills the result (`TestFilledResultRunTwice`). A getter that does
-  so itself (`return &View{Labels: c.Labels}`) is not reported, nor by `main`.
+  so itself (`return &View{Labels: c.Labels}`) is not reported, nor by `main`. The write must be seen to go to what the
+  getter put there (`TestFilledResultPartsRunTwice`), so these races are not reported, nor by `main`: a write in a deferred
+  literal, through a struct or a slice that `v` was put in, or by a function of another package that gets `v.Labels`
+  (`maps.Copy`, `slices.Sort`); an `append` to a slice that has room; a getter that has a value receiver, that fills with
+  `slices.Clone(c.Items)` or `append(v.Items, c.Items...)` where the elements are pointers, that sets the field to
+  something else on one way, or that calls a function which is not in sight with memory; a function that runs two
+  literals which each call the getter; and a helper that starts the function with a semaphore, in a goroutine that sends its
+  result on a channel, or by a function of another package that has no fact.
 - SAFE003: a pointer passed to a parameter of type `error` that the function captures in a goroutine it starts, and written
   after the call, is not reported, nor by `main`. One that the function sends on a channel is.
+- SAFE003, reported although the error is only read: an error that was given to a function which sends it on a channel, and is
+  then returned, printed or sent to a second one (`c.Report(e); return e`). It is the rule for every value that is sent
+  (`ch <- e; return e`); `main` misses it for a parameter of type `error`.
 - SAFE009, reported although only copies get out: a helper called in a literal that fills its argument with a copy
   (`func() { c.DeepCopyInto(o) }()`, `v.T = append(v.T, c.T...)` or `slices.Clone(c.T)` in the helper).
 - `//gosree:frozen`, reported although it only reads: `return s.err` in the function that made the value and has not waited for

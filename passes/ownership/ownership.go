@@ -206,10 +206,11 @@ type state struct {
 	contracts      *contractIndex
 	globalWrites   map[*ssa.Global][]token.Pos
 	mutatedGlobals map[*ssa.Global]bool
-	foreignWrites  []foreignWrite            // writes to variables of other packages (globals_foreign.go)
-	stores         map[*ssa.Function][]bool  // storesTo
-	fills          *fillState                // fillsResult
-	localUses      map[*ssa.Alloc]*localUses // localstores.go
+	foreignWrites  []foreignWrite                // writes to variables of other packages (globals_foreign.go)
+	stores         map[*ssa.Function][]bool      // storesTo
+	fills          *fillState                    // fillsResult
+	held           map[*ssa.Function][]HeldPlace // heldPlaces
+	localUses      map[*ssa.Alloc]*localUses     // localstores.go
 	localLoads     map[localLoadKey]localValues
 	openGlobals    map[*ssa.Global]bool // openOrigin
 	leads          map[leadKey]memUse   // leadsBy
@@ -298,6 +299,7 @@ type state struct {
 	wrappers map[*ssa.Function]*wrapperEffects
 	// together and apart cache runsTogether and runsApart.
 	together map[*ssa.Function][]ParamPair
+	atOnce   map[*ssa.Function][]ParamPair // runsAtOnce
 	apart    map[*ssa.Function][]ParamPair
 	wgFields map[*types.Var]bool
 	// globalFacts caches imported GlobalFact for package-level function variables.
@@ -609,7 +611,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			}
 		}
 		if !s.pessimistic && slices.Contains(f.Crosses, true) {
-			f.Together, f.Apart = st.runsTogether(fn), st.runsApart(fn)
+			f.Together, f.Apart, f.AtOnce = st.runsTogether(fn), st.runsApart(fn), st.runsAtOnce(fn)
 		}
 		f.GlobalResult = st.globalResults(fn)
 		if s := st.storesTo(fn); slices.Contains(s, true) {
@@ -617,6 +619,9 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		}
 		if !s.pessimistic {
 			f.Proven = st.proven(fn, s)
+			if slices.ContainsFunc(f.Proven, func(b byte) bool { return b&argFills != 0 }) {
+				f.Held = st.heldPlaces(fn)
+			}
 		}
 		st.pass.ExportObjectFact(obj, f)
 	}

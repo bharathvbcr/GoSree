@@ -52,6 +52,9 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"no strict":        append(append([]byte{}, factPrefix...), 0, factStrict, 0),
 		"strict value":     append(append([]byte{}, factPrefix...), 0, factStrict, 1, 4),
 		"huge strict":      append(append(append([]byte{}, factPrefix...), 0, factStrict), huge...),
+		"no held":          append(append([]byte{}, factPrefix...), 0, factProven, 1, 1, 0),
+		"held cut":         append(append([]byte{}, factPrefix...), 0, factProven, 1, 1, 1, 0, 1, 2, '*'),
+		"huge held":        append(append(append([]byte{}, factPrefix...), 0, factProven, 1, 1), huge...),
 		"no forwards":      append(append([]byte{}, factPrefix...), 0, factForwards, 0),
 		"forwards count":   append(append([]byte{}, factPrefix...), 0, factForwards, 2, 0, 0, 0, 1),
 		"forward cut":      append(append([]byte{}, factPrefix...), 0, factForwards, 1, 0, 2, 'G', 'o', 0),
@@ -138,6 +141,7 @@ func FuzzFuncFactDecode(f *testing.F) {
 		},
 		{Starts: []startEffect{{callback: 1, sync: 0, field: "wg"}, {callback: 200, sync: 3}}},
 		{Leaks: []bool{true}, Waits: []waitEffect{{sync: 0, field: "wg"}, {sync: 1}}},
+		{Leaks: []bool{true}, Proven: []byte{1}, Held: []HeldPlace{{Path: "*.1", From: 1}, {Result: 1, From: 1 << 63}}},
 		{Moves: []bool{true}, CallForwards: []CallForwardRule{{TargetParam: 0, Slot: 1, ArgParam: 2}, {TargetParam: 2, MethodName: "Go", ArgParam: 1}}, Starts: []startEffect{{callback: 1}}},
 	}
 	for _, s := range seeds {
