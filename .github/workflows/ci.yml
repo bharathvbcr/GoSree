@@ -669,10 +669,13 @@ jobs:
           set -euo pipefail
           bench_side() {
             local tag=$1 dir=$2 out=$3 rust_out=$4
+            # Both sides benchmark the packages of this revision, or a pull request that only
+            # adds code would look like a slower solver.
+            local corpus=$PWD
             local common=(-test.run '^$' -test.benchtime=250ms -test.count=1 -test.benchmem)
             {
               (cd "$dir/internal/gusseterr" && GUSSETERR_BENCH_FRAME="$RUNNER_TEMP/bench.frame" "$RUNNER_TEMP/$tag-gusseterr.test" "${common[@]}" -test.bench '^(BenchmarkSolvePackageAB|BenchmarkSolveFrameFile)$')
-              (cd "$dir/passes/errcheck" && "$RUNNER_TEMP/$tag-errcheck.test" "${common[@]}" -test.bench '^(BenchmarkShadowScan|BenchmarkSafeErrAnalyzer|BenchmarkSafeErrRealCorpusAB)$')
+              (cd "$dir/passes/errcheck" && GOSREE_BENCH_CORPUS="$corpus" "$RUNNER_TEMP/$tag-errcheck.test" "${common[@]}" -test.bench '^(BenchmarkShadowScan|BenchmarkSafeErrAnalyzer|BenchmarkSafeErrRealCorpusAB)$')
               (cd "$dir/cap" && "$RUNNER_TEMP/$tag-cap.test" "${common[@]}" -test.bench '^(BenchmarkBorrowMut|BenchmarkMove)$')
             } >> "$out"
             "$RUNNER_TEMP/$tag-solver.bench" --rounds 6 >> "$rust_out"

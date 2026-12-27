@@ -23,7 +23,8 @@ import (
 
 // realCorpusPatterns selects a focused, deterministic multi-package subset of GoSree's
 // own packages spanning internal/, passes/, and cmd/ with real intra-module and stdlib
-// imports and cross-package FuncFact propagation, without external network fetches.
+// imports, without external network fetches. They export no FuncFact, so only the
+// synthetic module in the tests exercises propagation between packages.
 var realCorpusPatterns = []string{
 	"./internal/annot",
 	"./internal/alias",
@@ -91,10 +92,16 @@ func loadRealCorpus(tb testing.TB) *realCorpus {
 	return cachedRealCorpus
 }
 
+// buildRealCorpus loads the module in GOSREE_BENCH_CORPUS, or the one around the working
+// directory. The CI job sets the variable so that the base and the head binary solve the
+// same input.
 func buildRealCorpus() (*realCorpus, error) {
-	modRoot, err := findGoSreeModuleRoot()
-	if err != nil {
-		return nil, err
+	modRoot := os.Getenv("GOSREE_BENCH_CORPUS")
+	if modRoot == "" {
+		var err error
+		if modRoot, err = findGoSreeModuleRoot(); err != nil {
+			return nil, err
+		}
 	}
 	return buildRealCorpusForDir(modRoot, realCorpusPatterns)
 }
