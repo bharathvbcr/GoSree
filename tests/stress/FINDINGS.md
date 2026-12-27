@@ -124,9 +124,9 @@ Other suites, counted from the test files:
 - `cmd/gosree-erase/stress_erase_test.go` (80 locks) and `cmd/gosree-erase/fix_erase_test.go` (10 locks):
   `TestStressEraseLedger` reports 90 locks and 1 known bug (ER-23), measured by
   `go test ./cmd/gosree-erase -run '^(TestFix|TestStress)'`.
-- `tests/stress/scale_test.go` and `vetparity_test.go`: 4 open `RB-*` scale assertions (`RB-DIAMOND`,
-  `RB-RESEND`, `RB-CHAIN`, `RB-LITERAL`), and 7 fixed and locked as regression assertions (`RB-FIX`,
-  `RB-TAGS`, `RB-STALE`, `RB-ORDER`, `RB-NOPOS`, `RB-JSONDUP`, `RB-LOOPCOPY`); see section 5.
+<!-- gosree:begin findings-scale-ledger -->
+- `tests/stress/scale_test.go` and `vetparity_test.go`: 0 open `RB-*` scale assertions (`RB-DIAMOND`, `RB-RESEND`, `RB-CHAIN`, `RB-LITERAL` are fixed and bounded with `maxRatio: 10` in `TestScale`, alongside the 7 locked regression assertions `RB-FIX`, `RB-TAGS`, `RB-STALE`, `RB-ORDER`, `RB-NOPOS`, `RB-JSONDUP`, `RB-LOOPCOPY`); see section 5.
+<!-- gosree:end findings-scale-ledger -->
 
 A miss is filed under the rule that should have fired. Where no documented rule covers the case it
 is `NORULE`. For publication and unlisted callbacks the choice between `SAFE003` and `NORULE` is a
@@ -186,11 +186,14 @@ now modelled as transfers; unmodelled user registries and process/IO structs rem
 
 ### B. Types on the "assumed shareable" table launder pointers
 
-`error`, `context.Context`, `context.CancelFunc`, `net.Listener` and `testing.TB` are treated as
-shareable (`internal/kinds/kinds.go`), so a value converted to one stopped being tracked. Any
-`func()` converts to `CancelFunc`. Since 2026-11-11 a value boxed into an interface is tracked
-when the value itself is, whatever the interface (`graph.go`, the `MakeInterface` case), which
-closes the first and the last line below; the others are as they were.
+`error` and `testing.TB` remain shareable overrides in `internal/kinds/kinds.go`, whereas
+`context.Context`, `context.CancelFunc`, and `net.Listener` were removed from the type override
+table in `#98` and replaced by provenance-checked `capContracts` in `passes/ownership/contracts.go`.
+Earlier, all five were treated as shareable in `internal/kinds/kinds.go`, so a value converted to
+one stopped being tracked, and any `func()` converted to `CancelFunc`. Since 2026-11-11 a value
+boxed into an interface is tracked when the value itself is, whatever the interface (`graph.go`,
+the `MakeInterface` case), which closes the first and the last line below; the others are as they
+were.
 
 - pointer sent or spawned as `error`: reported now in `sp_w_error`, `mv_w_error`, `sp_launder`
   and `mv_shareable`; `im_w_errfield` is as it was
@@ -426,17 +429,9 @@ pass overflowed the goroutine stack on a type that contains a slice of itself
 (`type Tree struct{ Kids []Tree }`), found on the reference service; `f9b5915` fixed it and
 `TestRecursiveTypesTerminate` in `passes/borrow` locks it.
 
-Open: four `RB-*` scale assertions. Measured in the full-suite run; the exponents compare the
-two largest sizes, and time is measured above the cost of building SSA:
-
-- `RB-DIAMOND`: one function with N sequential `if/else` diamonds around a send. Allocation grows
-  with exponent 3.00 and time with 1.33 (N 50 -> 100).
-- `RB-RESEND`: one value sent and then used N times. Allocation exponent 2.93, time 2.59
-  (N 200 -> 400).
-- `RB-CHAIN`: a call chain N deep with callers declared before callees. Allocation exponent 1.96,
-  time 3.27 (N 200 -> 400). Declared callee-first, the same chain is linear.
-- `RB-LITERAL`: a slice literal of N pointer elements. Allocation exponent 1.91, time 1.53
-  (N 1000 -> 2000).
+<!-- gosree:begin findings-scale-status -->
+Open: 0 `RB-*` scale assertions in `tests/stress/scale_test.go`. All scale shapes (including `RB-DIAMOND`, `RB-RESEND`, `RB-CHAIN`, and `RB-LITERAL`) now enforce `maxRatio: 10` time bounds and `<= 2.6` allocation growth exponents in `TestScale`.
+<!-- gosree:end findings-scale-status -->
 
 Fixed, each locked by a regression assertion:
 
