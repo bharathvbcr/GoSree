@@ -630,6 +630,53 @@ func TestSaltVersionOutput(t *testing.T) {
 	})
 }
 
+func TestSaltCgoVersionOutput(t *testing.T) {
+	dir := t.TempDir()
+	salt := func(raw, fp, dir string) string {
+		t.Helper()
+		out, err := saltCgoVersionOutput(raw, fp, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	const raw = "cgo version go1.28rc1\n"
+	first := salt(raw, "fp1", dir)
+	if !strings.HasPrefix(first, "cgo version go1.28rc1 gosree-gate=fp1-") {
+		t.Errorf("unexpected salted output %q", first)
+	}
+	if again := salt(raw, "fp1", dir); again != first {
+		t.Errorf("the output changed from %q to %q without a reason", first, again)
+	}
+	if salt(raw, "fp2", dir) == first {
+		t.Error("another gate gets the same output")
+	}
+	if salt(raw, "fp1", t.TempDir()) == first {
+		t.Error("a gate with another directory of attestations gets the same output")
+	}
+	if err := os.RemoveAll(filepath.Join(dir, "cgo-attest")); err != nil {
+		t.Fatal(err)
+	}
+	if salt(raw, "fp1", dir) == first {
+		t.Error("a gate that lost its attestations gets the same output")
+	}
+	if old := "cgo version go1.27.5\n"; salt(old, "fp1", dir) != old {
+		t.Error("the output of a cgo whose files are not cached by themselves was salted")
+	}
+	devel := "cgo version devel go1.29-abc1234 Tue Dec 1 00:00:00 2026 +0000 buildID=a/b\n"
+	if out := salt(devel, "fp1", dir); out == devel || !strings.Contains(out, "buildID=a/") {
+		t.Errorf("unexpected salted output of a development version: %q", out)
+	}
+
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := saltCgoVersionOutput(raw, "fp1", file); err == nil {
+		t.Errorf("no error without a directory for attestations, got %q", out)
+	}
+}
+
 func TestPolicyLoadAndMatching(t *testing.T) {
 	t.Run("default_policy", func(t *testing.T) {
 		dir := t.TempDir()
@@ -804,6 +851,14 @@ func TestIsStandardLibrary_CgoHardening(t *testing.T) {
 		}
 		return file
 	}
+	notDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notDir, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := attestCgoOutputs(parseCgoArgs([]string{"-objdir", workDir, "-importpath", "net", "--", stdNetFile}), notDir, fp); err == nil {
+		t.Error("no error for generated files that got no attestation")
+	}
+
 	split := writeImport("net", "package net\n\n//go:cgo_import_dynamic _ _ \"libc.so.6\"\n")
 	if !isStandardLibrary(makeCA("net", stdNetFile, validCgo1, glueGoTypes, split), cacheDir, fp) {
 		t.Error("expected a stdlib unit with _cgo_import.go in a directory of its own to return true")
@@ -1080,6 +1135,13 @@ func TestParseCompileArgsUnification(t *testing.T) {
 		}
 	})
 
+	t.Run("sanitizers", func(t *testing.T) {
+		ca := parseCompileArgs([]string{"-race", "-asan", "-msan=true", "-asan=false", "-D", "-std", "a.go"})
+		if !ca.race || !ca.msan || ca.asan || ca.std || len(ca.goFiles) != 1 {
+			t.Errorf("unexpected parsed args: %+v", ca)
+		}
+	})
+
 	t.Run("end_of_flags_marker", func(t *testing.T) {
 		ca := parseCompileArgs([]string{"-p", "main", "--", "-V", "-std", "-p", "net", "evil.go"})
 		if ca.versionQuery || ca.std || ca.pkgPath != "main" {
@@ -1328,5 +1390,44 @@ func TestCleanEnvGOFLAGS(t *testing.T) {
 				t.Errorf("GOFLAGS=%q, want %q", got, tc.wantVal)
 			}
 		})
+	}
+}
+
+// TestListExportsIgnoresTheModule: where the standard library's export data is does not depend on the
+// module in the directory of the build, but does on GOFLAGS, with relative paths in it.
+func TestListExportsIgnoresTheModule(t *testing.T) {
+	out, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goroot, dir := strings.TrimSpace(string(out)), t.TempDir()
+	for name, body := range map[string]string{
+		"go.mod":  "module example.com/m\n\ngo 1.999\n\nbogus\n",
+		"go.work": "bogus\n",
+		"alt.mod": "bogus\n",
+		"ov.json": `{"Replace": {"new.go": "missing.go"}}`,
+		"bad.txt": "bogus",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(dir)
+	t.Setenv("GOWORK", "")
+	t.Setenv("GOTOOLCHAIN", "go1.999.0+auto")
+	list := func(goflags string) (map[string]string, error) {
+		t.Setenv("GOFLAGS", goflags)
+		return listExports(goroot, compileArgs{}, []string{"errors", "internal/abi"})
+	}
+	for _, goflags := range []string{"", "-mod=mod", "-mod=vendor", "-modfile=alt.mod", "-mod=mod -modfile=alt.mod -modcacherw -overlay=ov.json -tags=extra"} {
+		exports, err := list(goflags)
+		if err != nil {
+			t.Errorf("GOFLAGS=%q: %v", goflags, err)
+		} else if exports["errors"] == "" || exports["internal/abi"] == "" {
+			t.Errorf("GOFLAGS=%q: got only %v", goflags, exports)
+		}
+	}
+	if _, err := list("-overlay=bad.txt"); err == nil {
+		t.Error("the -overlay in GOFLAGS was not used")
 	}
 }
