@@ -672,7 +672,7 @@ jobs:
             local common=(-test.run '^$' -test.benchtime=250ms -test.count=1 -test.benchmem)
             {
               (cd "$dir/internal/gusseterr" && GUSSETERR_BENCH_FRAME="$RUNNER_TEMP/bench.frame" "$RUNNER_TEMP/$tag-gusseterr.test" "${common[@]}" -test.bench '^(BenchmarkSolvePackageAB|BenchmarkSolveFrameFile)$')
-              (cd "$dir/passes/errcheck" && "$RUNNER_TEMP/$tag-errcheck.test" "${common[@]}" -test.bench '^BenchmarkShadowScan$')
+              (cd "$dir/passes/errcheck" && "$RUNNER_TEMP/$tag-errcheck.test" "${common[@]}" -test.bench '^(BenchmarkShadowScan|BenchmarkSafeErrAnalyzer|BenchmarkSafeErrRealCorpusAB)$')
               (cd "$dir/cap" && "$RUNNER_TEMP/$tag-cap.test" "${common[@]}" -test.bench '^(BenchmarkBorrowMut|BenchmarkMove)$')
             } >> "$out"
             "$RUNNER_TEMP/$tag-solver.bench" --rounds 6 >> "$rust_out"
@@ -702,6 +702,18 @@ jobs:
             -metric sec/op=10 \
             -metric B/op=10 \
             -metric rust-live-B=10 \
+            -allow-one-sided SafeErrAnalyzer/TinyPkg_1Func/FullAnalyzer/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/TinyPkg_1Func/SolveOnly/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/TinyPkg_1Func/LowerAndSolve/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/SmallPkg_5Funcs/FullAnalyzer/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/SmallPkg_5Funcs/SolveOnly/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/SmallPkg_5Funcs/LowerAndSolve/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/MediumPkg_50Funcs/FullAnalyzer/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/MediumPkg_50Funcs/SolveOnly/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/MediumPkg_50Funcs/LowerAndSolve/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/LargePkg_200Funcs/FullAnalyzer/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/LargePkg_200Funcs/SolveOnly/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/LargePkg_200Funcs/LowerAndSolve/NativeRust \
             delta.csv
           go run ./tools/ci/benchgate regress \
             -min-samples 8 \
@@ -721,7 +733,7 @@ jobs:
           GUSSETERR_WRITE_FRAME="$RUNNER_TEMP/bench.frame" go test -count=1 -run '^TestWriteBenchFrame$' ./internal/gusseterr
           test -s "$RUNNER_TEMP/bench.frame" || { echo "::error title=Benchmark frame missing::TestWriteBenchFrame wrote no frame to $RUNNER_TEMP/bench.frame"; exit 1; }
           GUSSETERR_BENCH_FRAME="$RUNNER_TEMP/bench.frame" go test -run '^$' -bench '^(BenchmarkSolvePackageAB|BenchmarkSolveFrameFile)$' -benchtime=250ms -benchmem -count=8 ./internal/gusseterr > new.txt
-          go test -run '^$' -bench '^BenchmarkShadowScan$' -benchtime=250ms -benchmem -count=8 ./passes/errcheck >> new.txt
+          go test -run '^$' -bench '^(BenchmarkShadowScan|BenchmarkSafeErrAnalyzer|BenchmarkSafeErrRealCorpusAB)$' -benchtime=250ms -benchmem -count=8 ./passes/errcheck >> new.txt
           go test -run '^$' -bench '^(BenchmarkBorrowMut|BenchmarkMove)$' -benchtime=250ms -benchmem -count=8 ./cap >> new.txt
           cargo bench --manifest-path rust/Cargo.toml --locked -p gosree-errsolve --bench solver -- --rounds 8 | tee new-rust.txt
           for arm in hubChain hubChainClosed hubLadder scatteredTwoChainPackage syntheticMixedCFG; do
@@ -744,6 +756,9 @@ jobs:
             -max SolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset=8 \
             -max SolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset=16 \
             -max ShadowScan/N=100=400 \
+            -max SafeErrAnalyzer/LargePkg_200Funcs/SolveOnly/RustGusset=32 \
+            -max SafeErrAnalyzer/LargePkg_200Funcs/LowerOnly=20000 \
+            -max SafeErrRealCorpusAB/SolveOnly/RustGusset=256 \
             new.txt
 
       - name: Fail when nothing was compared
