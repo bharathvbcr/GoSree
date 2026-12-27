@@ -846,3 +846,324 @@ func r30() {
 	defer cleanup()
 	analysistest.Run(t, dir, ownership.Analyzer, "adv")
 }
+
+// The error is that of the last call, so in a loop it says nothing of what was started in an earlier turn. The race
+// detector reports each function whose name begins with r, and none of the others.
+func TestForwardedErrorInLoop(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"lib/lib.go": `package lib
+
+import "errors"
+
+type J struct {
+	N, K int
+	Next *J
+}
+
+func Many(n int) []*J {
+	js := make([]*J, n)
+	for i := range js {
+		js[i] = &J{K: i}
+	}
+	return js
+}
+
+func Try[T any](f func(T) error, v T) error         { return f(v) }
+func Try2[T any](f func(T) error, v T) (int, error) { return 0, f(v) }
+func Apply[T any](f func(T), v T)                   { f(v) }
+
+var Err = errors.New("x")
+`,
+		"loop/loop.go": `package loop
+
+import (
+	"errors"
+	"lib"
+	"sync"
+)
+
+type J = lib.J
+
+type pool struct{ wg sync.WaitGroup }
+
+// The last of three fails.
+func start(j *J) error {
+	if j.K == 2 {
+		return lib.Err
+	}
+	go func() { j.N++ }() // want "SAFE002"
+	return nil
+}
+func (p *pool) start(j *J) error {
+	if j.K == 2 {
+		return lib.Err
+	}
+	p.wg.Add(1)
+	go func() { defer p.wg.Done(); j.N++ }() // want "SAFE002"
+	return nil
+}
+
+// The error is of the last call. What was started in an earlier turn still runs.
+func r01() {
+	js := lib.Many(3)
+	for i, j := range js {
+		if err := lib.Try(start, j); err != nil {
+			for _, q := range js[:i] { // want "SAFE003: .* a goroutine"
+				q.N = 0
+			}
+			return
+		}
+	}
+}
+func r02() {
+	js := lib.Many(3)
+	for _, j := range js {
+		if err := lib.Try(start, j); err != nil {
+			for _, q := range js { // want "SAFE003: .* a goroutine"
+				q.N = 0
+			}
+			return
+		}
+	}
+}
+func r03() {
+	js := lib.Many(3)
+	for i := range js {
+		if err := lib.Try(start, js[i]); err != nil {
+			for i--; i >= 0; i-- {
+				js[i].N = 0 // want "SAFE003: .* a goroutine"
+			}
+			return
+		}
+	}
+}
+func reset(js []*J) {
+	for _, q := range js {
+		q.N = 0
+	}
+}
+func r04() {
+	js := lib.Many(3)
+	for i, j := range js {
+		if err := lib.Try(start, j); err != nil {
+			reset(js[:i]) // want "SAFE003: .* a goroutine"
+			return
+		}
+	}
+}
+func r05(p *pool) {
+	js := lib.Many(3)
+	for i, j := range js {
+		if err := lib.Try(p.start, j); err != nil {
+			reset(js[:i]) // want "SAFE003: .* a goroutine"
+			p.wg.Wait()
+			return
+		}
+	}
+	p.wg.Wait()
+}
+func r06() (sum int) {
+	js := lib.Many(3)
+	for _, j := range js {
+		if err := lib.Try(start, j); err != nil {
+			for _, q := range js { // want "SAFE003: .* a goroutine"
+				sum += q.N
+			}
+			break
+		}
+	}
+	return sum
+}
+func r07() {
+	js := lib.Many(3)
+	for _, j := range js {
+		if err := lib.Try(start, j); err != nil {
+			js[0].N++ // want "SAFE003: .* a goroutine"
+		}
+	}
+}
+func r08() {
+	js := lib.Many(3)
+	for i := range js {
+		if _, err := lib.Try2(start, js[i]); err != nil {
+			js[i-1].N++ // want "SAFE003: .* a goroutine"
+		}
+	}
+}
+func r09() {
+	js := make([]J, 3)
+	js[2].K = 2
+	for i := range js {
+		if err := lib.Try(start, &js[i]); errors.Is(err, lib.Err) {
+			js[0].N++ // want "SAFE003: .* a goroutine"
+		}
+	}
+}
+func r10() {
+	js := map[int]*J{0: {}, 1: {}, 2: {K: 2}, 3: {K: 2}}
+	for _, j := range js {
+		if err := lib.Try(start, j); err != nil {
+			for _, q := range js { // want "SAFE003: .* a goroutine"
+				q.N = 0
+			}
+		}
+	}
+}
+func r11(p *pool) {
+	var out []*J
+	for i := range 3 {
+		j := &J{K: i}
+		if err := lib.Try(p.start, j); err != nil {
+			for _, q := range out {
+				q.N = 0
+			}
+			break
+		}
+		out = append(out, j) // want "SAFE003: .* a goroutine" "SAFE003: .* a goroutine"
+	}
+	p.wg.Wait()
+}
+func r12() {
+	js := [3]*J{{}, {}, {K: 2}}
+	for i := 0; i < len(js); {
+		if err := lib.Try(start, js[i]); err != nil {
+			js[0].N++ // want "SAFE003: .* a goroutine"
+		}
+		i++
+	}
+}
+func r13(p *pool) { // the loop is run again after the error
+	js := lib.Many(3)
+	for range 2 {
+		for _, j := range js { // want "SAFE003: .* a goroutine"
+			if err := lib.Try(p.start, j); err != nil {
+				break
+			}
+		}
+	}
+	p.wg.Wait()
+}
+
+// The element of this turn, which was not started, and a rollback after the wait.
+func f01() error {
+	js := lib.Many(3)
+	for _, j := range js {
+		if err := lib.Try(start, j); err != nil {
+			j.N = 0
+			return err
+		}
+	}
+	return nil
+}
+func f02() {
+	js := lib.Many(3)
+	for i := range js {
+		if err := lib.Try(start, js[i]); err != nil {
+			js[i].N = 0
+		}
+	}
+}
+func f03() {
+	js := make([]J, 3)
+	js[1].K = 2
+	for i := range js {
+		if err := lib.Try(start, &js[i]); err != nil {
+			js[i].N = 0
+			continue
+		}
+	}
+}
+func f04() {
+	js := map[int]*J{0: {}, 1: {}, 2: {K: 2}}
+	for _, j := range js {
+		if err := lib.Try(start, j); err != nil {
+			j.N = 0
+		}
+	}
+}
+func f05(p *pool) {
+	js := lib.Many(3)
+	for i, j := range js {
+		if err := lib.Try(p.start, j); err != nil {
+			p.wg.Wait()
+			reset(js[:i])
+			return
+		}
+	}
+	p.wg.Wait()
+}
+func f06(p *pool) error { // stops at the first error, and what was started is not touched
+	js := lib.Many(3)
+	var err error
+	for _, j := range js {
+		if err = lib.Try(p.start, j); err != nil {
+			break
+		}
+	}
+	p.wg.Wait()
+	reset(js)
+	return err
+}
+func f07(p *pool, js []*J) error {
+	defer p.wg.Wait()
+	for _, j := range js {
+		if err := lib.Try(p.start, j); err != nil { // want "SAFE002: .* not owned here"
+			j.N = 0
+			return err
+		}
+	}
+	return nil
+}
+func f08(p *pool) {
+	var out []*J
+	for i := range 3 {
+		j := &J{K: i}
+		if err := lib.Try(p.start, j); err != nil {
+			j.N = 0
+			break
+		}
+		out = append(out, j)
+	}
+	p.wg.Wait()
+	reset(out)
+}
+func f09() { // again until it is started once
+	j := &J{K: 2}
+	for range 3 {
+		if err := lib.Try(start, j); err == nil {
+			return
+		}
+		j.K--
+	}
+}
+func f10(b bool) { // the condition is the same in every turn
+	js := lib.Many(2)
+	for i := range js {
+		if b {
+			lib.Try(start, js[i])
+		}
+		if !b {
+			js[0].N++
+		}
+	}
+}
+func f11(p *pool) {
+	for range 2 {
+		js := lib.Many(3)
+		for _, j := range js {
+			if err := lib.Try(p.start, j); err != nil {
+				j.N = 0
+				break
+			}
+		}
+		p.wg.Wait()
+	}
+}
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, ownership.Analyzer, "loop")
+}

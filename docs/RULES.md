@@ -151,7 +151,7 @@ A value stored with `context.WithValue` has not moved if every use of the contex
 
 A function of another package may hand its argument to a function it is given (`lib.Apply(start, j)`). The call then does with `j` what `start(j)` does, and if that moves `j` to a goroutine, a use of `j` after the call is reported. Where `start` is a function of this package, its body is looked at, and these uses are not reported, because they are seen not to race:
 
-- one where the call returned an error, if both functions return an error only when no goroutine was started: `if err := lib.Try(start, j); err != nil { j.N++ }`
+- one where the call returned an error, if both functions return an error only when no goroutine was started: `if err := lib.Try(start, j); err != nil { j.N++ }`. In a loop the error is that of the last call: a use there of what an earlier turn started is reported (`js[0].N++`), unless there is a `Wait` before it
 - one under a condition that excludes the call, if the condition is the same variable and does not change: `if async { lib.Apply(start, j) }; if !async { j.N++ }`
 - one after `Wait` on the `WaitGroup` that the goroutine calls `Done` on last, directly, deferred or in a function of this package
 - one of the memory of a field that the goroutine does not use, or that both only read: `j.M++`, `j.Next = nil`, `len(j.Buf)`. What a pointer, slice, map, interface or function in such a field leads to is reported (`j.Next.N = 3`, `j.Buf[0] = 3`), since it may lead back to `j`; so is any field if the goroutine itself follows a pointer that it loads, receives or gets from a function that is not seen

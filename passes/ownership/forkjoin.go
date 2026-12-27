@@ -51,6 +51,8 @@ type cfgEdge struct {
 //   - instrs: instructions that kill use-after-move paths (unconditional receives, Wait calls,
 //     FutureWait calls, or *ssa.If for stopIfJoins)
 //   - edges: CFG edges whose traversal kills the path (the matching case edge of a *ssa.Select)
+//   - onceEdges: edges that kill it too, but only until the path comes to the instruction again that
+//     made the move, as in the next turn of a loop: they tell how that ended when it was last run
 //   - skipInstrs: instructions that access an immutable reply-channel field or wait/return a
 //     locally allocated future handle without racing with the responder
 //   - afterBarrier: when non-nil, the goroutine blocks on a parent-signalled start barrier before
@@ -59,6 +61,7 @@ type cfgEdge struct {
 type joinSet struct {
 	instrs       map[ssa.Instruction]bool
 	edges        map[cfgEdge]bool
+	onceEdges    map[cfgEdge]bool
 	skipInstrs   map[ssa.Instruction]bool
 	afterBarrier func(ssa.Instruction) bool
 }
@@ -78,6 +81,11 @@ func (js *joinSet) addEdge(e cfgEdge) {
 		js.edges = map[cfgEdge]bool{}
 	}
 	js.edges[e] = true
+}
+
+// closed reports whether e ends the move. again tells whether the path has come to the move a second time.
+func (js *joinSet) closed(e cfgEdge, again bool) bool {
+	return js.edges[e] || !again && js.onceEdges[e]
 }
 
 func (js *joinSet) addSkip(ins ssa.Instruction) {

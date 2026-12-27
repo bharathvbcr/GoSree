@@ -913,7 +913,8 @@ func conditionsAt(ins ssa.Instruction) []known {
 	return out
 }
 
-// forwardedJoins returns what ends the move t: the error, the condition and the wait.
+// forwardedJoins returns what ends the move t: the error, the condition and the wait. The error is that of the last call:
+// in another turn of a loop it says nothing of the goroutines that were started before. The condition is not set again.
 func (st *state) forwardedJoins(g *graph, t transfer) joinSet {
 	var out joinSet
 	m := st.forwardedMove(g, t)
@@ -950,7 +951,7 @@ func (st *state) forwardedJoins(g *graph, t transfer) joinSet {
 		}
 		return after(ins)
 	})
-	var edges joinSet
+	var failed, edges joinSet
 	var errs []ssa.Value
 	if m.failsFirst {
 		res := m.call.Call.Signature().Results()
@@ -961,7 +962,7 @@ func (st *state) forwardedJoins(g *graph, t transfer) joinSet {
 			if res.Len() == 1 {
 				errs = append(errs, m.call)
 				for _, e := range failedEdges(m.call) {
-					edges.addEdge(e)
+					failed.addEdge(e)
 				}
 			} else if e := extractOfResult(m.call, i); e != nil {
 				errs = append(errs, e)
@@ -972,13 +973,13 @@ func (st *state) forwardedJoins(g *graph, t transfer) joinSet {
 		for _, br := range flow.branches[err] {
 			b := br.Block()
 			if v, _, notNil := nilSide(br); v == err {
-				edges.addEdge(cfgEdge{b, notNil})
+				failed.addEdge(cfgEdge{b, notNil})
 			}
 			// errors.Is(err, nil) is err == nil.
 			cond, not := conditionOf(br.Cond)
 			if c, ok := cond.(*ssa.Call); ok && isErrorsIs(c.Call.StaticCallee()) && c.Call.Args[0] == err {
 				if of, ok := c.Call.Args[1].(*ssa.Const); ok && of.IsNil() {
-					edges.addEdge(cfgEdge{b, b.Succs[boolSide(not)]})
+					failed.addEdge(cfgEdge{b, b.Succs[boolSide(not)]})
 				}
 			}
 		}
@@ -990,10 +991,10 @@ func (st *state) forwardedJoins(g *graph, t transfer) joinSet {
 			}
 		}
 	}
-	if len(edges.edges) == 0 {
+	if len(edges.edges)+len(failed.edges) == 0 {
 		return out
 	}
-	both := joinSet{instrs: out.instrs, edges: maps.Clone(edges.edges)}
+	both := joinSet{instrs: out.instrs, edges: edges.edges, onceEdges: failed.edges}
 	for e := range out.edges {
 		both.addEdge(e)
 	}
@@ -1206,7 +1207,7 @@ func (st *state) forwardedUses(g *graph, t transfer, joins joinSet) func(ssa.Ins
 	q.joined = sync.OnceValue(func() map[ssa.Instruction]bool { return reachedFrom(m.call, joins) })
 	turn := func(ssa.Instruction) bool { return false }
 	if m.usesKnown {
-		if find := anotherTurn(m.call, q.v, q.joined); find != nil && !st.outlasts(g, t, m, joins) {
+		if find := anotherTurn(m.call, q.v, joins, q.joined); find != nil && !st.outlasts(g, t, m, joins) {
 			// Nothing may be found by a pointer in the other element, which may lead to this one.
 			own := func(v ssa.Value) bool {
 				return (&quietUses{st: st, v: v, root: v, seen: map[ssa.Value]bool{}, call: m.call}).all(v)
@@ -1384,24 +1385,29 @@ func (q *quietUses) ofPointers(v ssa.Value) bool {
 
 // reachedFrom returns the instructions of the function of ins that can run after it before one of joins.
 func reachedFrom(ins ssa.Instruction, joins joinSet) map[ssa.Instruction]bool {
+	type at struct {
+		b     *ssa.BasicBlock
+		again bool // ins has run again
+	}
 	out := map[ssa.Instruction]bool{}
-	seen := map[*ssa.BasicBlock]bool{}
-	var scan func(b *ssa.BasicBlock, from int)
-	scan = func(b *ssa.BasicBlock, from int) {
-		for _, x := range b.Instrs[from:] {
+	seen := map[at]bool{}
+	var scan func(from at, i int)
+	scan = func(from at, i int) {
+		for _, x := range from.b.Instrs[i:] {
 			if joins.instrs[x] {
 				return
 			}
 			out[x] = true
+			from.again = from.again || x == ins && len(joins.onceEdges) > 0
 		}
-		for _, next := range b.Succs {
-			if !seen[next] && !joins.edges[cfgEdge{b, next}] {
-				seen[next] = true
-				scan(next, 0)
+		for _, next := range from.b.Succs {
+			if to := (at{next, from.again}); !seen[to] && !joins.closed(cfgEdge{from.b, next}, from.again) {
+				seen[to] = true
+				scan(to, 0)
 			}
 		}
 	}
-	scan(ins.Block(), ssautil.IndexIn(ins)+1)
+	scan(at{b: ins.Block()}, ssautil.IndexIn(ins)+1)
 	return out
 }
 
@@ -1409,7 +1415,7 @@ func reachedFrom(ins ssa.Instruction, joins joinSet) map[ssa.Instruction]bool {
 // another turn of the loop over it, or nil if that is not known. Before a wait the loop must run only once, over one
 // slice: joined returns what runs then. The elements of one slice are taken to be different, unless it is seen that one
 // value was put in twice.
-func anotherTurn(call *ssa.Call, v ssa.Value, joined func() map[ssa.Instruction]bool) func(ssa.Instruction) bool {
+func anotherTurn(call *ssa.Call, v ssa.Value, joins joinSet, joined func() map[ssa.Instruction]bool) func(ssa.Instruction) bool {
 	if x, ok := v.(*ssa.Extract); ok {
 		next, ok := x.Tuple.(*ssa.Next)
 		if !ok || next.IsString {
@@ -1446,7 +1452,10 @@ func anotherTurn(call *ssa.Call, v ssa.Value, joined func() map[ssa.Instruction]
 	if ins, ok := of.(ssa.Instruction); ok && joined()[ins] {
 		return nil // it may be another slice in every turn
 	}
-	sameTurn := reachedFrom(call, joinSet{instrs: map[ssa.Instruction]bool{index: true}})
+	// Where the call has failed, or after a wait, the element of the same turn is free too.
+	joins.instrs = maps.Clone(joins.instrs)
+	joins.addInstr(index)
+	sameTurn := reachedFrom(call, joins)
 	return func(ins ssa.Instruction) bool {
 		if sameTurn[ins] || ins.Parent() != call.Parent() {
 			return false
