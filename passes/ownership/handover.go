@@ -572,6 +572,9 @@ func (st *state) handedOver(call *ssa.Call) []handedTo {
 	if callee == nil {
 		return nil
 	}
+	if out, known := st.handedCache[call]; known {
+		return out
+	}
 	var out []handedTo
 	args := call.Call.Args
 	for _, h := range st.handovers(callee) {
@@ -587,6 +590,10 @@ func (st *state) handedOver(call *ssa.Call) []handedTo {
 			out = append(out, handedTo{v: valueOf(args[h.arg]), to: to, does: as})
 		}
 	}
+	if st.handedCache == nil {
+		st.handedCache = map[*ssa.Call][]handedTo{}
+	}
+	st.handedCache[call] = out // asked again for every call before this one
 	return out
 }
 

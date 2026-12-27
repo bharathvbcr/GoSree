@@ -10,7 +10,7 @@ import (
 // TestHandedClosuresAndMethods: a helper of another package hands on a closure, or hands its argument to a method of
 // an interface, and a goroutine uses what the closure captured or the argument (handover.go). Functions c.. (closures)
 // and e.. (methods, and starters in a third package) have no race, as go test -race confirms, or start nothing for
-// certain, or not known which (e27, e28); those named r.. have one.
+// certain, or not known which (e27 to e30); those named r.. have one.
 func TestHandedClosuresAndMethods(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"handed/lib/l.go": `package lib
@@ -98,6 +98,14 @@ func (s *Serial) Put(j *lib.J) { s.WG.Wait(); s.WG.Go(func() { j.N++ }) }
 type Quiet struct{ WG sync.WaitGroup }
 
 func (s *Quiet) Put(j *lib.J) { s.WG.Go(func() { _ = j.S; println(j.M) }) }
+
+func finish(j *lib.J)      { WG.Wait() }
+func StartFinish(j *lib.J) { WG.Go(func() { j.N++ }); finish(j) }
+
+type Finishing struct{ WG sync.WaitGroup }
+
+func (s *Finishing) Put(j *lib.J)    { s.WG.Go(func() { j.N++ }); s.finish(j) }
+func (s *Finishing) finish(j *lib.J) { s.WG.Wait() }
 
 var WG sync.WaitGroup
 
@@ -320,6 +328,28 @@ func r21() {
 	lib.Apply2(own.Start2, j, k)
 	k.N++ // want "SAFE003: .* on a goroutine"
 }
+func e29(b bool, q lib.Putter) {
+	j := &J{}
+	var p lib.Putter = &own.Pool{}
+	if b {
+		p = q
+	}
+	lib.Put(p, j)
+	j.N++
+}
+func e30(b bool, g func(func())) {
+	n, f := 0, start
+	if b {
+		f = g
+	}
+	lib.Run(f, func() { n++ })
+	n++
+}
+func e31()                { j := &J{}; lib.Apply(own.StartFinish, j); j.N++ }
+func e32()                { j, p := &J{}, &own.Finishing{}; lib.Put(p, j); j.N++ }
+func startGo(f func())    { wg.Go(f) }
+func r22()                { n := 0; lib.Run(startGo, func() { n++ }); n++ } // want "SAFE003: .* on a goroutine"
+func r23()                { n := 0; lib.Run(func(f func()) { wg.Go(f) }, func() { n++ }); n++ } // want "SAFE003: .* on a goroutine"
 func r01()     { n := 0; lib.Run(start, func() { n++ }); n++ } // want "SAFE003: .* on a goroutine"
 func r02() int { n := 0; lib.Run(start2, func() { n++ }); return n } // want "SAFE003: .* on a goroutine"
 func r03()     { j := &J{}; lib.Run(start, func() { j.N++ }); j.N = 1 } // want "SAFE003: .* on a goroutine"
