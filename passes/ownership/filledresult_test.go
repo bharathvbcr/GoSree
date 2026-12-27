@@ -268,11 +268,13 @@ import "lib"
 
 func fill(v *lib.View)  { v.Labels["a"] = 1 }
 func fresh(v *lib.View) { v.Labels = map[string]int{} }
+func box(v *any, n int) { if x, ok := (*v).(*lib.View); ok { x.Labels["a"] = 1 }; *v = nil; if n > 0 { var w any = v; box(&w, n-1) } } // asking did not end
 func even(v *lib.View, n int) { if n > 0 { odd(v, n-1) } }
 func odd(v *lib.View, n int)  { if n == 0 { v.Labels["a"] = 1; return }; even(v, n-1) }
 func evenNew(v *lib.View, n int) { v.Labels = nil; if n > 0 { oddNew(v, n-1) } }
 func oddNew(v *lib.View, n int)  { if n > 0 { evenNew(v, n-1) } }
 
+func boxed()   { s := lib.New(); lib.Run(4, func() { var v any = s.View(); box(&v, 3) }) } // want "SAFE004"
 func again()   { s := lib.New(); lib.Run(4, func() { v := s.View(); if len(v.Tags) == 0 { fresh(v); fill(v); return }; fill(v) }) } // want "SAFE004"
 func rec()     { s := lib.New(); lib.Run(4, func() { even(s.View(), 3) }) } // want "SAFE004"
 func refill()  { s := lib.New(); lib.Run(4, func() { v := s.View(); fresh(v); fill(v) }) }

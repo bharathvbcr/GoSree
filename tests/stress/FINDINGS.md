@@ -1718,7 +1718,8 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   function to another one for each run (`for range n { start(f) }`, `wg.Go(func() { recovered(f) })`), which may lock or wait
   (`TestFilledResultRunTwiceApart`).
 - SAFE004 for the same, reported although only one goroutine writes at a time: a helper that runs the function on one
-  goroutine because of a number (`run(1, f)`, `g.SetLimit(1)`, `if i == 0 { f() }` in the goroutine).
+  goroutine because of a number (`run(1, f)`, `g.SetLimit(1)`, `if i == 0 { f() }` in the goroutine) or of a flag
+  (`if !started { started = true; wg.Go(f) }` in a loop).
 - SAFE003: a pointer passed to a parameter of type `error` that the function captures in a goroutine it starts, and written
   after the call, is not reported, nor by `main`. One that the function sends on a channel is.
 - SAFE003, reported although the error is only read: an error that was given to a function which sends it on a channel, and is

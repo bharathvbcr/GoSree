@@ -818,6 +818,9 @@ type heldWrite struct {
 	read ssa.Instruction
 }
 
+// maxHeldPlace is how long a place may be that writesHeld follows into a call. Behind that nothing is said to be written.
+const maxHeldPlace = 200
+
 // heldAsk is a question of heldWrite.does: whether fn writes memory at place of its parameter i.
 type heldAsk struct {
 	fn    *ssa.Function
@@ -951,7 +954,8 @@ func (h *heldWrite) does(ins ssa.Instruction, asked map[heldAsk]bool) int {
 		does = setsAnew
 		if fn := fillBody(callee); len(fn.Blocks) > 0 && i < len(fn.Params) {
 			ask := heldAsk{fn, i, "*" + h.place[len(at):]}
-			if _, ok := asked[ask]; !ok {
+			// A function that calls itself with a pointer to what it was given has a new place each time.
+			if _, ok := asked[ask]; !ok && len(ask.place) <= maxHeldPlace {
 				asked[ask] = false
 				asked[ask] = h.st.writesHeld(h.st.graphOf(fn), nil, fn.Params[i], []string{ask.place}, func(*ssa.FreeVar) bool { return false }, asked)
 			}
