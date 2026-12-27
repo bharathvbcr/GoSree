@@ -92,8 +92,8 @@ type transfer struct {
 	// holding guardedSlot's mutex, skipping exempt stores (guardExempt) and SAFE002/SAFE004.
 	guardedStore bool
 	guardedSlot  slot
-	// byHelper: v is started by a function of the program (transferSpawn), which may start it more than once, or
-	// something else with it (checkSharedStart).
+	// byHelper: v is started or given to a goroutine by a function of the program (transferSpawn, transferMove),
+	// which may do so more than once, or with something else that shares its memory (checkSharedStart).
 	byHelper bool
 	// appended: v is an argument of the append whose result is stored.
 	appended bool
@@ -1897,6 +1897,15 @@ func (g *graph) goStmt(ins *ssa.Go) {
 	g.writtenCaptures(ins, cc.Value, "captured by a goroutine, which may write it")
 }
 
+// transferByHelper is transferWithOp for what a function of the program starts or gives to a goroutine.
+func (g *graph) transferByHelper(ins ssa.Instruction, v ssa.Value, index int, what string) {
+	before := len(g.transfers)
+	g.transferWithOp(ins, v, token.NoPos, index, what)
+	for i := before; i < len(g.transfers); i++ {
+		g.transfers[i].byHelper = true
+	}
+}
+
 type callArgEffect struct {
 	published      bool
 	rc             resolvedCallContract
@@ -1933,15 +1942,14 @@ func (g *graph) emitTransferEffect(ins ssa.Instruction, argIdx int, a ssa.Value,
 		if viaHelper != "" {
 			what += " via " + viaHelper
 		}
-		g.transferWithOp(ins, a, token.NoPos, argIdx, what)
-		g.transfers[len(g.transfers)-1].byHelper = true
+		g.transferByHelper(ins, a, argIdx, what)
 		g.writtenCaptures(ins, a, "captured by a callback started by "+targetName+", which may write it")
 	case transferMove:
 		what := "passed to " + targetName + ", which passes it to a goroutine"
 		if viaHelper != "" {
 			what += " via " + viaHelper
 		}
-		g.transferWithOp(ins, a, token.NoPos, argIdx, what)
+		g.transferByHelper(ins, a, argIdx, what)
 		g.writtenCaptures(ins, a, "captured by a closure passed to "+targetName+", which may write it")
 	}
 }

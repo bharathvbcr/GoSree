@@ -153,6 +153,7 @@ func TestFuncFactRoundTripEveryField(t *testing.T) {
 		Stores:         []bool{false, true},
 		Proven:         []byte{0, provenBits, provenNoKeep},
 		Together:       []ParamPair{{0, 1}, {1, 1}},
+		Apart:          []ParamPair{{1, 0}},
 		Links:          []Link{{A: 1, DepthA: 2, B: 3, DepthB: 4}},
 		Acquires:       []acquire{{Param: 1, Free: 2, Steps: "ab", Mode: 1}},
 		ChanReleases:   []bool{true, true, false},

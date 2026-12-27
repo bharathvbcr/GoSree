@@ -164,8 +164,12 @@ type FuncFact struct {
 	// Writes and Leaks say what was seen, and miss some; this has no bit where that may be so.
 	Proven []byte
 	// Together are the pairs of parameters, functions that Spawns starts among them, that one call runs at the
-	// same time (sharedstart.go). A parameter paired with itself may be started more than once.
+	// same time (sharedstart.go). A parameter paired with itself may be started, or given to a goroutine, more than
+	// once.
 	Together []ParamPair
+	// Apart says of a function that Together pairs with itself that each goroutine calls it once, and with a number
+	// that no other of them has: A is the function, and B is which argument of it that is.
+	Apart []ParamPair
 }
 
 // The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
@@ -174,11 +178,11 @@ const (
 	factForwards     = 1 << 0
 	factStarts       = 1 << 1
 	factWaits        = 1 << 2
+	factTogether     = 1 << 3 // Together and Apart
 	factStrict       = 1 << 4
 	factGlobalResult = 1 << 5
 	factStores       = 1 << 6
 	factProven       = 1 << 7
-	factTogether     = 1 << 3
 )
 
 // AFact marks FuncFact as an analysis fact.
@@ -330,6 +334,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if len(f.Waits) > 0 {
 		buf = appendWaits(buf, f.Waits)
 	}
+	if len(f.Together) > 0 {
+		buf = appendPairs(appendPairs(buf, f.Together), f.Apart)
+	}
 	if len(f.Strict) > 0 {
 		buf = append(binary.AppendUvarint(buf, uint64(len(f.Strict))), f.Strict...)
 	}
@@ -341,9 +348,6 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	}
 	if len(f.Proven) > 0 {
 		buf = append(binary.AppendUvarint(buf, uint64(len(f.Proven))), f.Proven...)
-	}
-	if len(f.Together) > 0 {
-		buf = appendPairs(buf, f.Together)
 	}
 	return buf, nil
 }
@@ -492,7 +496,7 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		f.Moves = nil
 	}
 	f.CallForwards, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil
-	f.GlobalResult, f.Stores, f.Proven, f.Together = nil, nil, nil, nil
+	f.GlobalResult, f.Stores, f.Proven, f.Together, f.Apart = nil, nil, nil, nil, nil
 	if len(rest) == 0 {
 		return nil
 	}
@@ -513,6 +517,17 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	}
 	if more&factWaits != 0 {
 		if f.Waits, rest, err = readWaits(rest); err != nil {
+			return err
+		}
+	}
+	if more&factTogether != 0 {
+		if f.Together, rest, err = readPairs(rest); err != nil {
+			return err
+		}
+		if len(f.Together) == 0 {
+			return errors.New("corrupt FuncFact Together length")
+		}
+		if f.Apart, rest, err = readPairs(rest); err != nil {
 			return err
 		}
 	}
@@ -552,11 +567,6 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		rest = rest[used+int(n):]
 		if slices.ContainsFunc(f.Proven, func(b byte) bool { return b > provenBits }) {
 			return errors.New("corrupt FuncFact Proven")
-		}
-	}
-	if more&factTogether != 0 {
-		if f.Together, rest, err = readPairs(rest); err != nil {
-			return err
 		}
 	}
 	if len(rest) != 0 {
@@ -725,11 +735,11 @@ func appendPairs(buf []byte, pairs []ParamPair) []byte {
 
 func readPairs(data []byte) ([]ParamPair, []byte, error) {
 	r := &effectReader{data: data}
-	out := make([]ParamPair, r.number(uint64(len(data)/2)))
-	for i := range out {
-		out[i] = ParamPair{A: r.number(1 << 20), B: r.number(1 << 20)}
+	var out []ParamPair
+	for range r.number(uint64(len(data) / 2)) {
+		out = append(out, ParamPair{A: r.number(1 << 20), B: r.number(1 << 20)})
 	}
-	if r.bad || len(out) == 0 {
+	if r.bad {
 		return nil, nil, errors.New("corrupt FuncFact pairs")
 	}
 	return out, r.data, nil
@@ -882,6 +892,9 @@ type summary struct {
 	// variable j.
 	writeParam []bool
 	writeFree  []bool
+	// severalParam[i]: the function may give memory of argument i to more than one goroutine. What a call does with a
+	// function it is given is asked of runsTogether, which sees more; this is for while the summaries are worked out.
+	severalParam []bool
 	// writeHeld[j] / readHeld[j]: free variable j is a pointer to a variable of the function around the closure, and
 	// the closure may write or read the memory that variable points to, not only the variable itself.
 	writeHeld []bool
@@ -952,6 +965,10 @@ func (s *summary) isIso(i int) bool { return s.transferKind(i) == transferIso }
 func (s *summary) spawns(i int) bool { return s.transferKind(i) == transferSpawn }
 
 func (s *summary) moves(i int) bool { return s.transferKind(i) == transferMove }
+
+func (s *summary) handsToSeveral(i int) bool {
+	return s.pessimistic || i < len(s.severalParam) && s.severalParam[i]
+}
 
 func (s *summary) syncCalls(i int) bool {
 	if s.pessimistic || i >= len(s.syncCallParam) {
@@ -1075,6 +1092,7 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		leakFree:      make([]bool, len(fn.FreeVars)),
 		transferFree:  make([]bool, len(fn.FreeVars)),
 
+		severalParam: make([]bool, len(fn.Params)),
 		writeParam:   make([]bool, len(fn.Params)),
 		writeFree:    make([]bool, len(fn.FreeVars)),
 		writeHeld:    make([]bool, len(fn.FreeVars)),
@@ -1207,6 +1225,14 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		futureInit:       f.FutureInit,
 		futureWait:       f.FutureWait,
 	}
+	for _, p := range f.Together {
+		if p.A == p.B && p.A < len(f.Leaks) {
+			if s.severalParam == nil {
+				s.severalParam = make([]bool, len(f.Leaks))
+			}
+			s.severalParam[p.A] = true
+		}
+	}
 	if len(f.ChanReleases) > 0 {
 		// Cross-package facts do not distinguish send vs close; assume a released channel may close
 		// so sequential turn-taking stays conservative across package boundaries.
@@ -1267,6 +1293,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		leakBesides:    make([]bool, n),
 		transferParam:  make([]transferKind, n),
 		syncCallParam:  make([]bool, n),
+		severalParam:   make([]bool, n),
 		writeParam:     make([]bool, n),
 		readParam:      make([]bool, n),
 		reflectParam:   make([]bool, n),
@@ -1285,6 +1312,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		s.leakBesides[i] = ms.leaksBesidesContract(i + shift)
 		s.transferParam[i] = ms.transferKind(i + shift)
 		s.syncCallParam[i] = ms.syncCalls(i + shift)
+		s.severalParam[i] = ms.handsToSeveral(i + shift)
 		s.writeParam[i] = ms.writes(i + shift)
 		s.readParam[i] = ms.reads(i + shift)
 		s.reflectParam[i] = ms.reflectsStruct(i + shift)
@@ -1564,6 +1592,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 					s.transferParam[i] = transferCrosses
 				}
 			}
+			s.severalParam[i] = hasTransfer && g.handsToSeveral(n)
 			if isSig && !s.isIso(i) {
 				s.syncCallParam[i] = !s.spawns(i) && !s.leakParam[i] && isSyncCallParam(fn, p, st)
 			}
@@ -1811,6 +1840,7 @@ func sameSummary(a, b *summary) bool {
 		slices.Equal(a.leakFree, b.leakFree) &&
 		slices.Equal(a.transferFree, b.transferFree) &&
 		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) &&
+		slices.Equal(a.severalParam, b.severalParam) &&
 		slices.Equal(a.writeHeld, b.writeHeld) && slices.Equal(a.readHeld, b.readHeld) &&
 		slices.Equal(a.readParam, b.readParam) && slices.Equal(a.readFree, b.readFree) &&
 		slices.Equal(a.reflectParam, b.reflectParam) && slices.Equal(a.reflectFree, b.reflectFree) &&
@@ -2003,6 +2033,7 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.transferFree = orInto(prev.transferFree, next.transferFree)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)
+	out.severalParam = orInto(prev.severalParam, next.severalParam)
 	out.writeHeld = orInto(prev.writeHeld, next.writeHeld)
 	out.readHeld = orInto(prev.readHeld, next.readHeld)
 	out.readParam = orInto(prev.readParam, next.readParam)

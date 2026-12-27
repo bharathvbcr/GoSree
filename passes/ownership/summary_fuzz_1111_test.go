@@ -67,6 +67,7 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"proven value":     append(append([]byte{}, factPrefix...), 0, factProven, 1, provenBits+1),
 		"no pairs":         append(append([]byte{}, factPrefix...), 0, factTogether, 0),
 		"pairs cut":        append(append([]byte{}, factPrefix...), 0, factTogether, 1, 0),
+		"no apart pairs":   append(append([]byte{}, factPrefix...), 0, factTogether, 1, 0, 0),
 		"left over result": append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, 0),
 		"empty":            {},
 		"flags only":       {0},
@@ -125,7 +126,7 @@ func TestGlobalVarFactDecodeRoundTripAndCorrupt(t *testing.T) {
 func FuzzFuncFactDecode(f *testing.F) {
 	seeds := []*FuncFact{
 		{},
-		{Fresh: true, Unknown: true, Leaks: []bool{true, false, true}, Writes: []bool{true}, GlobalResult: []bool{false, true}, Stores: []bool{true}, Together: []ParamPair{{0, 0}, {0, 2}}},
+		{Fresh: true, Unknown: true, Leaks: []bool{true, false, true}, Writes: []bool{true}, GlobalResult: []bool{false, true}, Stores: []bool{true}, Together: []ParamPair{{0, 0}, {0, 2}}, Apart: []ParamPair{{0, 1}}},
 		{
 			Leaks: []bool{true, false, false, true, false, false, false, false, true}, Iso: []bool{false, true},
 			Spawns: []bool{false, false, true}, FreshResult: []bool{true, false}, Writes: []bool{true, false, true},
