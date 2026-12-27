@@ -1383,7 +1383,7 @@ func main() {
 				continue
 			}
 			total++
-			if text := strings.TrimSpace(f[3]); !strings.HasPrefix(text, "NOP") {
+			if text := strings.TrimSpace(f[3]); !isNop(strings.Fields(text + " ?")[0]) {
 				ins = append(ins, objAddr.ReplaceAllString(text, "ADDR"))
 			}
 		}
