@@ -13,7 +13,7 @@
 [`cmd/gosree`](../cmd/gosree/main.go) is a composite analyzer built on `golang.org/x/tools/go/analysis/multichecker`, with a command-line preflight ([`preflight.go`](../cmd/gosree/preflight.go)) in front of the driver. It registers seven analyzers, in this order (`Analyzers()` in [`internal/pipeline`](../internal/pipeline/pipeline.go), which `gosree-gate` uses too):
 - [`internal/annot`](../internal/annot/annot.go): directive parsing & index construction, and `SAFE007` for malformed directives (`safeannot`)
 - [`passes/unsafeban`](../passes/unsafeban/unsafeban.go): `SAFE001` unsafe operations ban (`safeunsafe`)
-- [`passes/ownership`](../passes/ownership/ownership.go): `SAFE002`-`SAFE006`, `SAFE008`-`SAFE010` and `CAP003` capability and concurrency checks (`safeownership`)
+- [`passes/ownership`](../passes/ownership/ownership.go): `SAFE002`-`SAFE006`, `SAFE008`-`SAFE011` and `CAP003` capability and concurrency checks (`safeownership`)
 - [`passes/borrow`](../passes/borrow/borrow.go): `BORROW001`-`BORROW004` second-class borrow & NLL checks (`borrow`)
 - [`passes/errcheck`](../passes/errcheck/errcheck.go): `ERR001`-`ERR005` error-discipline checks (`safeerr`), solved by the Rust engine described in 1.5
 - [`passes/syncproto`](../passes/syncproto/syncproto.go): `SYNC001`-`SYNC004` sync-primitive protocol checks (`syncproto`)
