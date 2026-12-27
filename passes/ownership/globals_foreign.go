@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/token"
 	"go/types"
+	"slices"
 	"sort"
 	"strings"
 
@@ -100,43 +101,35 @@ func growsInPlace(v ssa.Value) bool {
 	return ok && s.High != nil && s.Max == nil
 }
 
-// storedArg returns the package variable that argument v leads to, where callee stores to its parameter i.
-// It is asked where globalMutArg found none: for a variable of another package, and for one of this
+// storedArg returns the package variables (writtenOrigins) that argument v leads to, where callee stores to its parameter i.
+// It is asked where globalMutArgs found none, or only some whose writes a directive accepts: for a variable of another package, and for one of this
 // package behind a map lookup or one of several results. The summary's "may write" (summary.writes) is too
 // much to go by there: it takes all that a parameter is ever joined with for one memory. So this answers
 // only for a store that was seen (storesTo), and not for
 //   - the variables of the standard library, which are handed around freely (os.Stdout, rand.Reader,
 //     http.DefaultClient) and are safe to use so. A plain write to one is still seen;
 //   - memory that brings its own lock or atomics: the callee may well take it.
-func (st *state) storedArg(v ssa.Value, callee *ssa.Function, i int) (ssautil.GlobalOrigin, bool) {
-	none := ssautil.GlobalOrigin{}
+func (st *state) storedArg(v ssa.Value, callee *ssa.Function, i int) []ssautil.GlobalOrigin {
 	if v == nil || st.cls.Shareable(v.Type()) || !at(st.storesTo(callee), i) {
-		return none, false
+		return nil
 	}
 	if u := unwrapPublishedArg(v); u != nil && st.cls.Shareable(u.Type()) {
-		return none, false
+		return nil
 	}
-	if _, guarded := st.slotOf(v); guarded {
-		return none, false
+	if _, guarded := st.slotOf(v); guarded || synchronises(v.Type(), map[types.Type]bool{}) {
+		return nil
 	}
-	origin, ok := st.globalOrigin(v)
-	if !ok {
-		return none, false
-	}
-	t := v.Type()
-	var pkg *ssa.Package
-	if g := origin.Global; g != nil {
-		pkg, t = g.Pkg, g.Type()
-	} else {
-		pkg = origin.Getter.Pkg
-	}
-	if pkg == nil || pkg != st.ssa.Pkg && isStdPath(pkg.Pkg.Path()) || st.cls.Shareable(t) {
-		return none, false
-	}
-	if synchronises(t, map[types.Type]bool{}) || synchronises(v.Type(), map[types.Type]bool{}) {
-		return none, false
-	}
-	return origin, true
+	return slices.DeleteFunc(slices.Clone(st.writtenOrigins(v)), func(origin ssautil.GlobalOrigin) bool {
+		t := v.Type()
+		var pkg *ssa.Package
+		if g := origin.Global; g != nil {
+			pkg, t = g.Pkg, g.Type()
+		} else {
+			pkg = origin.Getter.Pkg
+		}
+		return pkg == nil || pkg != st.ssa.Pkg && isStdPath(pkg.Pkg.Path()) || st.cls.Shareable(t) ||
+			synchronises(t, map[types.Type]bool{})
+	})
 }
 
 func at(xs []bool, i int) bool { return i >= 0 && i < len(xs) && xs[i] }
@@ -383,15 +376,15 @@ func (st *state) returnsOpenGlobal(v ssa.Value) bool {
 	if _, guarded := st.slotOf(v); guarded {
 		return false
 	}
-	// Not globalOrigin: a walk that is cut here is one of a return, not of a write.
-	o, ok, _ := ssautil.GlobalOriginOf(v, globalWalkBudget, st.returnsGlobal)
-	if !ok || o.Global == nil {
-		return ok
+	// Not writtenOrigins: a walk that is cut here is one of a return, not of a write.
+	all, _ := ssautil.GlobalOriginsOf(v, globalWalkBudget, st.returnsGlobal)
+	open := false
+	for _, o := range all {
+		if st.openOrigin(o) {
+			open = true
+		} else if o.Global.Pkg == st.ssa.Pkg {
+			st.ix.Mute(o.Global.Pos(), GlobalUse) // it is what keeps the writes of other packages from being reported
+		}
 	}
-	if o.Global.Pkg != st.ssa.Pkg {
-		f := st.globalVarFact(o.Global)
-		return !f.Guarded && !f.Unsafe
-	}
-	gv, ok := o.Global.Object().(*types.Var)
-	return ok && st.ix.Guarded[gv] == nil && !st.ix.Mute(gv.Pos(), GlobalUse)
+	return open
 }

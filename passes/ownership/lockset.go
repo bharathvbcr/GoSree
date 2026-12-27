@@ -2944,7 +2944,7 @@ func (st *state) checkLeaves(ins ssa.Instruction) {
 		}
 		sum := st.summary(callee)
 		for i, a := range x.Call.Args {
-			if sum.leaks(i) {
+			if sum.leaks(i) || st.fillsResult(callee, i) {
 				leaves(a, "passed to "+calleeName(callee)+", which may retain it")
 			}
 		}

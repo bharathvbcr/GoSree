@@ -208,6 +208,7 @@ type state struct {
 	mutatedGlobals map[*ssa.Global]bool
 	foreignWrites  []foreignWrite           // writes to variables of other packages (globals_foreign.go)
 	stores         map[*ssa.Function][]bool // storesTo
+	fills          map[*ssa.Function][]bool // fillsResult
 	// globalFns are the functions collectGlobalMutations read; escapedGlobals is built from them
 	// the first time globalEscapes is asked, and is nil until then.
 	globalFns      []*ssa.Function

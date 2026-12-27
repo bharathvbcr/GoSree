@@ -247,6 +247,12 @@ func (ix *Index) Mute(pos token.Pos, rule string) bool {
 	return true
 }
 
+// Muted is Mute for a caller that has no finding: the scope is not recorded as used.
+func (ix *Index) Muted(pos token.Pos, rule string) bool {
+	norm := normalizeRule(rule)
+	return norm != "" && ix.scope(pos, norm) >= 0
+}
+
 // StaleScopes counts the stale //gosree:unsafe entries (unused hatches and unused rule tags) so far.
 // Read it after every pass over the package has run: a scope one pass leaves unused may mute another
 // pass's finding.

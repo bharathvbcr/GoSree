@@ -54,31 +54,29 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			if w, ok := writeOf(ins); ok {
 				addr := w.addr
-				origin, ok := st.globalOrigin(addr)
-				if !ok {
-					return
+				for _, origin := range st.writtenOrigins(addr) {
+					own := origin.Global != nil && origin.Global.Pkg == st.ssa.Pkg
+					if !own && st.isFrozenGlobal(origin.Global) && (!w.grows || growsInPlace(addr)) {
+						// Its package was told that nothing writes it, so when this runs does not matter.
+						st.report(posOf(ins, ins), GlobalUse, fmt.Sprintf(
+							"write to //gosree:frozen package variable %s.%s", origin.Global.Pkg.Pkg.Name(), origin.Global.Name()))
+						continue
+					}
+					if own {
+						mutated[origin.Global] = true
+					}
+					if w.grows && !growsInPlace(addr) {
+						continue // append changes a package variable only through the store of its result
+					}
+					if _, guarded := st.slotOf(addr); guarded {
+						continue // SAFE009 checks guarded variables and fields at every access
+					}
+					if !own {
+						foreign = append(foreign, foreignWrite{origin: origin, ins: ins, fn: fn})
+						continue
+					}
+					recordWrite(origin.Global, posOf(ins, ins), fn)
 				}
-				own := origin.Global != nil && origin.Global.Pkg == st.ssa.Pkg
-				if !own && st.isFrozenGlobal(origin.Global) && (!w.grows || growsInPlace(addr)) {
-					// Its package was told that nothing writes it, so when this runs does not matter.
-					st.report(posOf(ins, ins), GlobalUse, fmt.Sprintf(
-						"write to //gosree:frozen package variable %s.%s", origin.Global.Pkg.Pkg.Name(), origin.Global.Name()))
-					return
-				}
-				if own {
-					mutated[origin.Global] = true
-				}
-				if w.grows && !growsInPlace(addr) {
-					return // append changes a package variable only through the store of its result
-				}
-				if _, guarded := st.slotOf(addr); guarded {
-					return // SAFE009 checks guarded variables and fields at every access
-				}
-				if !own {
-					foreign = append(foreign, foreignWrite{origin: origin, ins: ins, fn: fn})
-					return
-				}
-				recordWrite(origin.Global, posOf(ins, ins), fn)
 				return
 			}
 			c, ok := ins.(ssa.CallInstruction)
@@ -91,7 +89,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 			}
 			if cc.IsInvoke() {
 				for _, v := range append([]ssa.Value{cc.Value}, cc.Args...) {
-					if g, ok := st.globalMutArg(v); ok {
+					for _, g := range st.globalMutArgs(v) {
 						mutated[g] = true
 						recordWrite(g, posOf(ins, ins), fn)
 					}
@@ -108,7 +106,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 					if all && !slices.ContainsFunc(targets, func(t calledFunc) bool { return st.summary(t.fn).writes(i) }) {
 						continue
 					}
-					if g, ok := st.globalMutArg(v); ok {
+					for _, g := range st.globalMutArgs(v) {
 						mutated[g] = true
 						recordWrite(g, posOf(ins, ins), fn)
 					}
@@ -129,16 +127,21 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 				if !sum.writes(i) {
 					continue
 				}
-				if g, ok := st.globalMutArg(a); ok {
+				args := st.globalMutArgs(a)
+				for _, g := range args {
 					mutated[g] = true
 					recordWrite(g, posOf(ins, ins), fn)
-				} else if origin, ok := st.storedArg(a, callee, i); !ok {
+				}
+				if slices.ContainsFunc(args, func(g *ssa.Global) bool { return st.openOrigin(ssautil.GlobalOrigin{Global: g}) }) {
 					continue
-				} else if g := origin.Global; g != nil && g.Pkg == st.ssa.Pkg {
-					mutated[g] = true
-					recordWrite(g, posOf(ins, ins), fn)
-				} else {
-					foreign = append(foreign, foreignWrite{origin: origin, ins: ins, fn: fn})
+				}
+				for _, origin := range st.storedArg(a, callee, i) {
+					if g := origin.Global; g == nil || g.Pkg != st.ssa.Pkg {
+						foreign = append(foreign, foreignWrite{origin: origin, ins: ins, fn: fn})
+					} else if !slices.Contains(args, g) {
+						mutated[g] = true
+						recordWrite(g, posOf(ins, ins), fn)
+					}
 				}
 			}
 		})
@@ -1129,23 +1132,69 @@ func isInit(fn *ssa.Function) bool {
 }
 
 func (st *state) globalMutArg(v ssa.Value) (*ssa.Global, bool) {
+	if gs := st.globalMutArgs(v); len(gs) > 0 {
+		return gs[0], true
+	}
+	return nil, false
+}
+
+// globalMutArgs is globalMutArg, and also has the variables after the first whose writes a directive accepts
+// (writtenOrigins).
+func (st *state) globalMutArgs(v ssa.Value) []*ssa.Global {
 	if v == nil || st.cls.Shareable(v.Type()) {
-		return nil, false
+		return nil
 	}
 	if u := unwrapPublishedArg(v); u != nil && st.cls.Shareable(u.Type()) {
-		return nil, false
+		return nil
 	}
 	if _, guarded := st.slotOf(v); guarded {
-		return nil, false
+		return nil
 	}
-	g, ok, cut := ssautil.GlobalRootNoElems(v, globalWalkBudget)
-	if !ok && cut {
+	all, cut := ssautil.GlobalRootsNoElems(v, globalWalkBudget)
+	if len(all) == 0 && cut {
 		st.reportGlobalCut(v)
 	}
-	if !ok || g.Pkg != st.ssa.Pkg || st.cls.Shareable(g.Type()) {
-		return nil, false
+	var out []*ssa.Global
+	for _, g := range all {
+		if g.Pkg != st.ssa.Pkg || st.cls.Shareable(g.Type()) {
+			continue
+		}
+		out = append(out, g)
+		if st.openOrigin(ssautil.GlobalOrigin{Global: g}) {
+			break
+		}
 	}
-	return g, true
+	return out
+}
+
+// writtenOrigins returns the package variables that a write to addr counts for. It may lead to more than one: pick
+// returns over[k] or def. They are looked at up to the first whose writes are reported, which is enough to
+// see the race. Those before it have a directive that accepts their writes, and need it.
+func (st *state) writtenOrigins(addr ssa.Value) []ssautil.GlobalOrigin {
+	all, cut := ssautil.GlobalOriginsOf(addr, globalWalkBudget, st.returnsGlobal)
+	if len(all) == 0 && cut {
+		st.reportGlobalCut(addr)
+	}
+	for i, o := range all {
+		if st.openOrigin(o) {
+			return all[:i+1]
+		}
+	}
+	return all
+}
+
+// openOrigin reports whether no directive guards the package variable o or accepts writes to it.
+func (st *state) openOrigin(o ssautil.GlobalOrigin) bool {
+	g := o.Global
+	if g == nil {
+		return true
+	}
+	if g.Pkg != st.ssa.Pkg {
+		f := st.globalVarFact(g)
+		return !f.Guarded && !f.Unsafe
+	}
+	v, ok := g.Object().(*types.Var)
+	return ok && st.ix.Guarded[v] == nil && !st.ix.Muted(v.Pos(), GlobalUse)
 }
 
 // globalRoot follows field, index, slice, phi, local cell store, and getter call steps back to a
