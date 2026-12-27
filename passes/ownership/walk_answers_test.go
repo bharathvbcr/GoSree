@@ -325,6 +325,7 @@ var walkBounds = map[string]string{
 	"subtreeDisjoint: closurePlaceStepLimit":           "returns false so the parent use is not skipped and remains checked by checkUseAfter",
 	"useAfterForGraph: useAfterStepBudget":             "returns cut=true with any use found so far, and checkUseAfter reports SAFE003-incomplete at the transfer",
 	"computeSummaries: summaryIterBudget":              "gives the function the pessimistic summary, re-queues its readers and reports SAFE002-incomplete at the function",
+	"strictSummary: maxStrictRounds":                   "no literal counts as only called, so what it captured is taken to go where it goes: errs toward reporting a broken promise",
 	"GobDecode: for range 4":                           "not a walk: a function fact holds four lists of bits and each is decoded",
 }
 

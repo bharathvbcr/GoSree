@@ -114,6 +114,16 @@ func (st *state) strictSummary(fn *ssa.Function) *summary {
 
 const maxStrictRounds = 50
 
+// handsMemory reports whether cc returns anything that is not shareable.
+func (st *state) handsMemory(cc *ssa.CallCommon) bool {
+	for v := range cc.Signature().Results().Variables() {
+		if !st.cls.Shareable(v.Type()) {
+			return true
+		}
+	}
+	return false
+}
+
 func callsItself(fn *ssa.Function) bool {
 	found := false
 	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
@@ -199,10 +209,15 @@ func (st *state) needsStrict(fn *ssa.Function) bool {
 				return
 			}
 			c, ok := ins.(ssa.CallInstruction)
-			if !ok || c.Common().IsInvoke() {
+			if !ok {
 				return
 			}
 			cc := c.Common()
+			if cc.IsInvoke() { // a new result of known methods is not taken as new otherwise
+				targets, _, _, _ := st.interfaceCallTargets(fn, cc)
+				needs = len(targets) > 0 && st.handsMemory(cc) || slices.ContainsFunc(targets, walk)
+				return
+			}
 			callee := cc.StaticCallee()
 			b, builtin := cc.Value.(*ssa.Builtin)
 			if builtin && copiesElems(st.cls, b, cc.Args) {
