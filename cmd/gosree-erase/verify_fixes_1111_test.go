@@ -273,7 +273,7 @@ func TestParseObjdumpOutputMethodAndGenericHeaders(t *testing.T) {
 		"TEXT main.(*Box[go.shape.struct { ID int }]).Get(SB) /tmp/main.go",
 		"  main.go:7\t\t0x30\t\t488b00\t\tMOVQ 0(AX), AX\t",
 	}, "\n")
-	parsed, err := parseObjdumpOutput(dump, "main.", false, false)
+	parsed, err := parseObjdumpOutput(dump, "amd64", "main.", false, false)
 	if err != nil {
 		t.Fatalf("parseObjdumpOutput failed: %v", err)
 	}
@@ -296,7 +296,7 @@ func TestParseObjdumpOutputMethodAndGenericHeaders(t *testing.T) {
 		"  main.go:3\t0x10\tc3\tRET\t\n" +
 		"TEXT github.com/bharathvbcr/gosree/cap.(*Token).Move(SB) /tmp/cap.go\n" +
 		"  cap.go:1\t0x20\tc3\tRET\t\n"
-	if _, err := parseObjdumpOutput(forbidden, "main.", true, true); err == nil {
+	if _, err := parseObjdumpOutput(forbidden, "amd64", "main.", true, true); err == nil {
 		t.Fatal("expected parseObjdumpOutput to reject a forbidden pointer-receiver cap method")
 	}
 }
@@ -405,9 +405,9 @@ func TestVerifyCommandThroughSymlinks(t *testing.T) {
 // TestJumpsAreComparedByWhereTheyGo: a NOP that is not compared makes the jumps over it longer. The same jump to
 // another instruction, and one with another condition or register, still differ.
 func TestJumpsAreComparedByWhereTheyGo(t *testing.T) {
-	keys := func(t *testing.T, lines ...string) string {
+	keys := func(t *testing.T, goarch string, lines ...string) string {
 		t.Helper()
-		parsed, err := parseObjdumpOutput("TEXT main.f(SB) /tmp/a.go\n  a.go:1\t"+strings.Join(lines, "\n  a.go:1\t"), "main.", false, false)
+		parsed, err := parseObjdumpOutput("TEXT main.f(SB) /tmp/a.go\n  a.go:1\t"+strings.Join(lines, "\n  a.go:1\t"), goarch, "main.", false, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -416,28 +416,32 @@ func TestJumpsAreComparedByWhereTheyGo(t *testing.T) {
 		}
 		return strings.Join(insnKeys(parsed["f"]), "\n")
 	}
-	arm := keys(t, "0x100\teb1\tCMP R16, RSP", "0x104\t54000089\tBLS 4(PC)", "0x108\td503201f\tNOOP", "0x10c\tb4000060\tCBZ R0, 3(PC)",
+	arm := keys(t, "arm64", "0x100\teb1\tCMP R16, RSP", "0x104\t54000089\tBLS 4(PC)", "0x108\td503201f\tNOOP", "0x10c\tb4000060\tCBZ R0, 3(PC)",
 		"0x110\td503201f\tNOOP", "0x114\tf1\tMOVD R1, R0", "0x118\tf2\tMOVD R2, R0", "0x11c\td65f03c0\tRET", "0x120\t17fffff8\tJMP main.f(SB)")
-	x86 := keys(t, "0x100\t493b\tCMPQ SP, 0x10(R14)", "0x104\t7607\tJBE 0x10d", "0x106\t90\tNOPL", "0x107\t90\tNOPL", "0x108\tb805\tMOVL $0x5, AX",
+	x86 := keys(t, "amd64", "0x100\t493b\tCMPQ SP, 0x10(R14)", "0x104\t7607\tJBE 0x10d", "0x106\t90\tNOPL", "0x107\t90\tNOPL", "0x108\tb805\tMOVL $0x5, AX",
 		"0x10d\tc3\tRET", "0x10e\tebf0\tJMP 0x100")
 	// SWPALD, which objdump does not decode, inside the condition and after it.
-	unknown := keys(t, "0x100\t360000c0\tTBZ $0, R0, 3(PC)", "0x104\tf1\tMOVD R1, R0", "0x108\tf8e18042\t?", "0x10c\td65f03c0\tRET")
+	unknown := keys(t, "arm64", "0x100\t36000060\tTBZ $0, R0, 3(PC)", "0x104\tf1\tMOVD R1, R0", "0x108\tf8e18042\t?", "0x10c\td65f03c0\tRET")
 	// riscv64: both offsets, 8 and 10, are written 2(PC).
-	short := keys(t, "0x100\t00048463\tBEQZ X9, 2(PC)", "0x104\te10c\tMOV X11, (X10)", "0x106\te50c\tMOV X11, 8(X10)", "0x108\te90c\tMOV X11, 16(X10)",
+	short := keys(t, "riscv64", "0x100\t00048463\tBEQZ X9, 2(PC)", "0x104\te10c\tMOV X11, (X10)", "0x106\te50c\tMOV X11, 8(X10)", "0x108\te90c\tMOV X11, 16(X10)",
 		"0x10a\ted0c\tMOV X11, 24(X10)")
 	for _, c := range []struct {
 		name, orig string
 		same       bool
 		lines      []string
 	}{
-		{"arm64/no NOPs", arm, true, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000069\tBLS 2(PC)", "0x208\tb4000040\tCBZ R0, 2(PC)",
+		{"arm64/no NOPs", arm, true, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000049\tBLS 2(PC)", "0x208\tb4000040\tCBZ R0, 2(PC)",
 			"0x20c\tf1\tMOVD R1, R0", "0x210\tf2\tMOVD R2, R0", "0x214\td65f03c0\tRET", "0x218\t17fffffa\tJMP main.f(SB)"}},
-		{"arm64/other target", arm, false, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000069\tBLS 2(PC)", "0x208\tb4000060\tCBZ R0, 3(PC)",
+		{"arm64/other target", arm, false, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000049\tBLS 2(PC)", "0x208\tb4000060\tCBZ R0, 3(PC)",
 			"0x20c\tf1\tMOVD R1, R0", "0x210\tf2\tMOVD R2, R0", "0x214\td65f03c0\tRET", "0x218\t17fffffa\tJMP main.f(SB)"}},
-		{"arm64/other register", arm, false, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000069\tBLS 2(PC)", "0x208\tb4000041\tCBZ R1, 2(PC)",
+		{"arm64/other register", arm, false, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000049\tBLS 2(PC)", "0x208\tb4000041\tCBZ R1, 2(PC)",
 			"0x20c\tf1\tMOVD R1, R0", "0x210\tf2\tMOVD R2, R0", "0x214\td65f03c0\tRET", "0x218\t17fffffa\tJMP main.f(SB)"}},
-		{"arm64/other function", arm, false, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000069\tBLS 2(PC)", "0x208\tb4000040\tCBZ R0, 2(PC)",
-			"0x20c\tf1\tMOVD R1, R0", "0x210\tf2\tMOVD R2, R0", "0x214\td65f03c0\tRET", "0x218\t17fffffa\tJMP main.g(SB)"}},
+		{"arm64/other function", arm, false, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000049\tBLS 2(PC)", "0x208\tb4000040\tCBZ R0, 2(PC)",
+			"0x20c\tf1\tMOVD R1, R0", "0x210\tf2\tMOVD R2, R0", "0x214\td65f03c0\tRET", "0x218\t17fffffa\tJMP main.g(SB)\t[0:4]R_CALLARM64:main.g"}},
+		{"arm64/a variable at the start", arm, true, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000049\tBLS main.V1(SB)", "0x208\tb4000040\tCBZ R0, 2(PC)",
+			"0x20c\tf1\tMOVD R1, R0", "0x210\tf2\tMOVD R2, R0", "0x214\td65f03c0\tRET", "0x218\t17fffffa\tJMP main.V2(SB)"}},
+		{"x86/a variable at the start", x86, true, []string{"0x200\t493b\tCMPQ SP, 0x10(R14)", "0x204\t7605\tJBE main.V1(SB)", "0x206\tb805\tMOVL $0x5, AX",
+			"0x20b\tc3\tRET", "0x20c\tebf2\tJMP main.V2(SB)"}},
 		{"x86/no NOPs", x86, true, []string{"0x200\t493b\tCMPQ SP, 0x10(R14)", "0x204\t7605\tJBE 0x20b", "0x206\tb805\tMOVL $0x5, AX",
 			"0x20b\tc3\tRET", "0x20c\tebf2\tJMP 0x200"}},
 		{"x86/other condition", x86, false, []string{"0x200\t493b\tCMPQ SP, 0x10(R14)", "0x204\t7705\tJA 0x20b", "0x206\tb805\tMOVL $0x5, AX",
@@ -446,15 +450,19 @@ func TestJumpsAreComparedByWhereTheyGo(t *testing.T) {
 			"0x20b\tc3\tRET", "0x20c\tebf6\tJMP 0x204"}},
 		{"x86/into an instruction", x86, false, []string{"0x200\t493b\tCMPQ SP, 0x10(R14)", "0x204\t7604\tJBE 0x20a", "0x206\tb805\tMOVL $0x5, AX",
 			"0x20b\tc3\tRET", "0x20c\tebf2\tJMP 0x200"}},
-		{"arm64/before an unknown instruction", unknown, false, []string{"0x200\t360000a0\tTBZ $0, R0, 2(PC)", "0x204\tf1\tMOVD R1, R0",
+		{"arm64/before an unknown instruction", unknown, false, []string{"0x200\t36000040\tTBZ $0, R0, 2(PC)", "0x204\tf1\tMOVD R1, R0",
 			"0x208\tf8e18042\t?", "0x20c\td65f03c0\tRET"}},
-		{"arm64/NOP and an unknown instruction", unknown, true, []string{"0x200\t360000e0\tTBZ $0, R0, 4(PC)", "0x204\td503201f\tNOOP",
+		{"arm64/NOP and an unknown instruction", unknown, true, []string{"0x200\t36000080\tTBZ $0, R0, 4(PC)", "0x204\td503201f\tNOOP",
 			"0x208\tf1\tMOVD R1, R0", "0x20c\tf8e18042\t?", "0x210\td65f03c0\tRET"}},
 		{"riscv64/rounded distance", short, false, []string{"0x200\t00048563\tBEQZ X9, 2(PC)", "0x204\te10c\tMOV X11, (X10)",
 			"0x206\te50c\tMOV X11, 8(X10)", "0x208\te90c\tMOV X11, 16(X10)", "0x20a\ted0c\tMOV X11, 24(X10)"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if got := keys(t, c.lines...); (got == c.orig) != c.same {
+			goarch, _, _ := strings.Cut(c.name, "/")
+			if goarch == "x86" {
+				goarch = "amd64"
+			}
+			if got := keys(t, goarch, c.lines...); (got == c.orig) != c.same {
 				t.Errorf("same = %v, want %v:\n%s\n--- original\n%s", got == c.orig, c.same, got, c.orig)
 			}
 		})
