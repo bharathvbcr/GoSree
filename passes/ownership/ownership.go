@@ -283,8 +283,9 @@ type state struct {
 	// wrappers, wgFields and plainFns cache wrapperOf, wgFieldOK and plain.
 	plainFns map[plainKey]bool
 	wrappers map[*ssa.Function]*wrapperEffects
-	// together caches runsTogether.
+	// together and apart cache runsTogether and runsApart.
 	together map[*ssa.Function][]ParamPair
+	apart    map[*ssa.Function][]ParamPair
 	wgFields map[*types.Var]bool
 	// globalFacts caches imported GlobalFact for package-level function variables.
 	globalFacts map[*types.Var]*GlobalFact
@@ -583,8 +584,8 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 				}
 			}
 		}
-		if !s.pessimistic && s.hasAnySpawn() {
-			f.Together = st.runsTogether(fn)
+		if !s.pessimistic && slices.Contains(f.Crosses, true) {
+			f.Together, f.Apart = st.runsTogether(fn), st.runsApart(fn)
 		}
 		f.GlobalResult = st.globalResults(fn)
 		if s := st.storesTo(fn); slices.Contains(s, true) {

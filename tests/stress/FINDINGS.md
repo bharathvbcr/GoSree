@@ -83,12 +83,17 @@ builds and none by a marker here, so no count changed when they came back. The t
   the body from a literal (SAFE011);
 - a racy handler that a literal registers, having captured it or been passed it, was not found (SAFE008);
 - one call that starts two goroutines sharing memory was reported in a literal as SAFE002, by chance, and is now
-  SAFE004 there and where it is written directly, which was missed before.
+  SAFE004 there and where it is written directly, which was missed before;
+- the same with what is no function literal, in a literal: `two(x, x)`, where `two` starts a goroutine with each
+  (SAFE002, `passes/ownership/shared_start_test.go`).
 
 Known misses that remain, none of them reported at the call by an earlier version where it is written directly: a call
-that starts one literal several times (`each(8, func(int) { x.N++ })`; the helper is reported, if it is checked); two
+that starts one literal several times (`each(8, func(int) { x.N++ })`; the helper is reported, if it is checked); one
+that hands the same memory to two goroutines as ordinary arguments (`two(x, x)`; again the helper is); two
 literals started by one call of an interface method or of a function value; two that share memory by way of a method or
-function they call (`par(func() { x.Inc() }, func() { x.Inc() })`). In a literal checked in place all three are SAFE002.
+function they call (`par(func() { x.Inc() }, func() { x.Inc() })`), or by different paths from one variable (`x.P.N` and
+`x.Q.N` with `x.P == x.Q`); two that also call a function of another package, which might order them. In a literal
+checked in place all of these are SAFE002.
 What a deferred literal writes through a captured parameter does not count as a write by the function for its callers:
 `defer func() { p.N++ }()` in a function that takes `p` is no write of a package variable passed as `p` (SAFE006).
 

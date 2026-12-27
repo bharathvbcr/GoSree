@@ -54,10 +54,15 @@ func once(yield func() bool) { yield() }
 		{"directly", `m.HandleFunc("/", count)`, "SAFE008"},
 		// Where the handler may write what the literal captured and SAFE008 does not follow it, the registration
 		// is reported, as it is in a literal that is not checked in place.
+		{"field of a struct passed", `reg := func(r routes) { m.HandleFunc("/", r.h) }; reg(routes{count})`, "SAFE002"},
+		{"field of a struct passed in place", `func(r routes) { m.HandleFunc("/", r.h) }(routes{count})`, "SAFE002"},
+		{"field of a pointer passed", `func(r *routes) { m.HandleFunc("/", r.h) }(&routes{count})`, "SAFE002"},
+		{"field of an element passed", `func(r []routes) { m.HandleFunc("/", r[0].h) }([]routes{{count}})`, "SAFE002"},
 		{"field of a captured struct", `s := &routes{h: count}; func() { m.HandleFunc("/", s.h) }()`, "SAFE002"},
 
 		{"captured, writes nothing", `func() { m.HandleFunc("/", show) }()`, ""},
 		{"parameter, writes nothing", `func(f http.HandlerFunc) { m.HandleFunc("/", f) }(show)`, ""},
+		{"parameter of a named literal, writes nothing", `reg := func(p string, f http.HandlerFunc) { m.HandleFunc(p, f) }; reg("/", show)`, ""},
 		{"range body, writes nothing", `for range once { m.HandleFunc("/", show); break }`, ""},
 	}
 	var bodies []string

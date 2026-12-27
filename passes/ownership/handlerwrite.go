@@ -540,7 +540,7 @@ func (st *state) handlerRoots(sp spawnSite) (out []handlerBody, all bool) {
 			all = false
 			return
 		}
-		if len(st.contracts.callSitesOf[fn]) == 0 || st.contracts.openCallers[fn] {
+		if len(st.contracts.callSitesOf[fn]) == 0 || st.contracts.openCallers[fn] && !onlyCalled(fn) {
 			all = false
 		}
 		for _, site := range st.contracts.callSitesOf[fn] {
@@ -763,6 +763,27 @@ func (st *state) handlerRoots(sp spawnSite) (out []handlerBody, all bool) {
 	}
 	resolve(sp.fn)
 	return out, all
+}
+
+// onlyCalled reports whether each use of the function literal fn is a call of it by name, so that the calls in sight
+// are all there are. openCallers says of any literal that captured something that it has others.
+func onlyCalled(fn *ssa.Function) bool {
+	for _, ref := range *fn.Referrers() {
+		mc, ok := ref.(*ssa.MakeClosure)
+		if !ok {
+			return false
+		}
+		for _, use := range *mc.Referrers() {
+			if _, dbg := use.(*ssa.DebugRef); dbg {
+				continue
+			}
+			call, ok := use.(ssa.CallInstruction)
+			if !ok || call.Common().Value != mc || slices.Contains(call.Common().Args, ssa.Value(mc)) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // holdsHandler reports whether v is a handler that spawnedFunc cannot name, because it is read from a variable: a
