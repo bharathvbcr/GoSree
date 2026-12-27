@@ -316,21 +316,16 @@ func holdsMemory(t types.Type) bool {
 	return !basic
 }
 
-// unprovenWrite returns what the handler registered at sp may write of the memory it shares although
-// checkHandlerWrites found no write, as the end of a message, or "" if it is seen to write nothing: each function
-// it may be was found, and what they capture and the package variables they use are followed to every use
-// (effectKey.seen).
-func (st *state) unprovenWrite(sp spawnSite) string {
-	bodies, all := st.handlerRoots(sp)
-	if !all {
-		return ", which the handler may write"
-	}
+// writeOutOfSight returns what the handler registered at sp is seen to write of the memory it shares although
+// checkHandlerWrites found no write (seenwrite.go), as the end of a message, or "".
+func (st *state) writeOutOfSight(sp spawnSite) string {
+	bodies, _ := st.handlerRoots(sp)
 	for _, h := range bodies {
 		for v := range h.roots {
-			if i := slices.IndexFunc(h.fn.Params, func(p *ssa.Parameter) bool { return p == v }); i >= 0 && st.mayWriteParam(h.fn, i) {
+			if p, ok := v.(*ssa.Parameter); ok && st.writesSeenParam(h.fn, slices.Index(h.fn.Params, p)) {
 				return ", which the handler may write"
 			}
-			if j := slices.IndexFunc(h.fn.FreeVars, func(fv *ssa.FreeVar) bool { return fv == v }); j >= 0 && st.mayWriteFree(h.fn, j) {
+			if fv, ok := v.(*ssa.FreeVar); ok && st.writesSeenFree(h.fn, slices.Index(h.fn.FreeVars, fv)) {
 				return ", which the handler may write"
 			}
 		}
@@ -341,6 +336,27 @@ func (st *state) unprovenWrite(sp spawnSite) string {
 		}
 	}
 	return ""
+}
+
+// unprovenWrite is writeOutOfSight where the handler shares a variable of the function around the literal that registers
+// it. There a function that is not known, or a summary that says it writes, is enough.
+func (st *state) unprovenWrite(sp spawnSite) string {
+	bodies, all := st.handlerRoots(sp)
+	if !all {
+		return ", which the handler may write"
+	}
+	for _, h := range bodies {
+		sum := st.summary(h.fn)
+		for v := range h.roots {
+			if p, ok := v.(*ssa.Parameter); ok && sum.writes(slices.Index(h.fn.Params, p)) {
+				return ", which the handler may write"
+			}
+			if fv, ok := v.(*ssa.FreeVar); ok && sum.writesFree(slices.Index(h.fn.FreeVars, fv)) {
+				return ", which the handler may write"
+			}
+		}
+	}
+	return st.writeOutOfSight(sp)
 }
 
 // checkHandlerWrites reports SAFE008 for the handler registered at sp.

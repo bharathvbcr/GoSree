@@ -259,7 +259,7 @@ func (st *state) sharedByCall(g *graph, call ssa.CallInstruction, run callRun, i
 		if g.closureBindingSkipped(mc, j) {
 			continue
 		}
-		writes, reads := st.mayWriteFree(fn, j), sum.readsFree(j)
+		writes, reads := sum.writesFree(j) || st.writesSeenFree(fn, j), sum.readsFree(j)
 		if !writes && !reads {
 			continue
 		}
@@ -279,7 +279,7 @@ func (st *state) sharedByCall(g *graph, call ssa.CallInstruction, run callRun, i
 			for l := range mc.Bindings {
 				// The other may be another name for the slice, or for a part of it that begins elsewhere. All that one
 				// literal captured is one class of the graph, so that says nothing here.
-				if l != j && (st.mayWriteFree(fn, l) || sum.readsFree(l)) && !g.soleName(b, call) {
+				if l != j && (sum.writesFree(l) || sum.readsFree(l) || st.writesSeenFree(fn, l)) && !g.soleName(b, call) {
 					return v
 				}
 			}
@@ -299,7 +299,7 @@ func (st *state) sharedByCall(g *graph, call ssa.CallInstruction, run callRun, i
 					if !g.meet(b, ob) {
 						continue
 					}
-					otherWrites := st.mayWriteFree(of, l)
+					otherWrites := st.summary(of).writesFree(l) || st.writesSeenFree(of, l)
 					if !(writes && (otherWrites || st.summary(of).readsFree(l)) || reads && otherWrites) {
 						continue
 					}
@@ -461,7 +461,7 @@ func (st *state) memoryOf(cell ssa.Value, p placeAccess) (out []memory, ok bool)
 			at = memory{t: s.Elem(), element: true}
 			// The place ends at the elements, and x.ps[0].N is behind one.
 			if elems := st.elementsRead(load); len(elems) > 0 {
-				if out, ok = behind(s.Elem(), st.mayWriteThrough(load.Parent(), elems), out, map[types.Type]bool{}); !ok {
+				if out, ok = behind(s.Elem(), st.writesSeenThrough(load.Parent(), elems), out, map[types.Type]bool{}); !ok {
 					return nil, false
 				}
 			}

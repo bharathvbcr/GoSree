@@ -321,15 +321,13 @@ func perLine(form string, racy, clean []string) string {
 }
 
 // SAFE008 follows a handler that a literal registers as far as it can name what is written. What a returned function, a
-// function value, an iterator or a method value of another package writes, it does not see, and there the registration
-// is reported.
+// function value, an iterator or a method value writes, it does not see, and there the registration is reported if all
+// of the way to the write is in this package.
 func TestHandlerWritesOutOfSight(t *testing.T) {
 	racy := []string{
-		"lib.MkF(x)()", "lib.MkH(x)(w, r)", "lib.NewSrv(x).ServeHTTP(w, r)", "for u := range lib.All(x) { u.N++ }",
-		"lib.Par(func() { x.P.N++ })", "adder(x)()", "rec(x, 3)", "ev(x, 3)", "lib.Do(x.Inc)",
+		"adder(x)()", "rec(x, 3)", "ev(x, 3)",
 		// Package variables, where the write is not to the variable by its name (SAFE006).
-		"y := g; func() { y.P.N++ }()", "for range g.EachW { }", "for t := range vals(g) { t.P.N++ }",
-		"y := g; lib.Do(func() { y.P.N++ })", "f := g.Inc; f()", "useG()",
+		"y := g; func() { y.P.N++ }()", "for range g.EachW { }", "for t := range vals(g) { t.P.N++ }", "f := g.Inc; f()", "useG()",
 	}
 	clean := []string{
 		"", "println(x.N)", "logf()", "for _, u := range x.Us { println(u.N) }", "y := *x; y.N = 3; println(y.N)",
@@ -338,6 +336,10 @@ func TestHandlerWritesOutOfSight(t *testing.T) {
 		"c, stop := context.WithCancel(ctx); defer stop(); _ = c",
 		`println(cfg["a"])`, "for k, v := range cfg { fmt.Fprintln(w, k, v) }", "y := g; println(y.N, y.Get())",
 		`http.DefaultClient.Get("x")`,
+		// Known misses: a result of another package leads to the write, or another package runs the literal, maybe under a
+		// lock.
+		"lib.MkF(x)()", "lib.MkH(x)(w, r)", "lib.NewSrv(x).ServeHTTP(w, r)", "for u := range lib.All(x) { u.N++ }",
+		"lib.Par(func() { x.P.N++ })", "y := g; lib.Do(func() { y.P.N++ })",
 	}
 	const vars = "x, m, ch, data, ctx := &lib.T{P: &lib.U{}}, http.NewServeMux(), make(chan int, 9), []byte{1}, context.Background(); " +
 		"logf := func() { println(x.N) }; _, _, _, _ = ch, data, ctx, logf; "
@@ -348,11 +350,14 @@ func TestHandlerWritesOutOfSight(t *testing.T) {
 	}, "SAFE002: ", "SAFE008: ")
 }
 
-// The same for what an error leads to, which is written once it is asserted to be a type that is no interface.
+// The same for what an error leads to. That is written once it is asserted to be a type that is no interface, but the way
+// there is through package errors or an interface, and is not followed.
 func TestHandlerWritesErrorOutOfSight(t *testing.T) {
-	racy := []string{
+	misses := []string{
 		"var e *E; if errors.As(s.err, &e) { e.N++ }", "if e, ok := errors.AsType[*E](s.err); ok { e.N++ }",
 		"lib.Wrap(s.err).(*E).N++", "lib.BumpErr(s.err)", `var m sync.Map; m.Store("a", s.err); v, _ := m.Load("a"); v.(*E).N++`,
+	}
+	racy := []string{
 		// The function has an error among its arguments, and writes a package variable.
 		"lib.Count(1, nil)",
 	}
@@ -420,7 +425,7 @@ var (
 	to      interface{ Put(error) }
 )
 
-` + perLine(vars+`func() { m.HandleFunc("/", func(http.ResponseWriter, *http.Request) { _ = *s; %s }) }()`, racy, clean),
+` + perLine(vars+`func() { m.HandleFunc("/", func(http.ResponseWriter, *http.Request) { _ = *s; %s }) }()`, racy, append(clean, misses...)),
 	}, "SAFE002: ", "SAFE008: ")
 }
 
@@ -449,7 +454,7 @@ func Handle(m *http.ServeMux, f http.HandlerFunc) { m.HandleFunc("/", f) } // RE
 // One literal that a call starts several times, and two that it starts at once.
 func TestStartedTogetherWriteOutOfSight(t *testing.T) {
 	racy := []string{
-		"each(4, func(int) { adder(x)() })", "each(4, func(int) { lib.MkF(x)() })",
+		"each(4, func(int) { adder(x)() })",
 		"par(func() { x.Us[0].N++ }, func() { lib.Use(x.Us[0].N) })",
 		"par(func() { i := 0; x.Us[i].N++ }, func() { i := 0; lib.Use(x.Us[i].N) })",
 		"par(func() { u := x.Us[0]; u.N++ }, func() { lib.Use(x.Us[0].N) })",
@@ -464,10 +469,15 @@ func TestStartedTogetherWriteOutOfSight(t *testing.T) {
 		"par(func() { x.N++; lib.Use(x.Us[0].N) }, func() { lib.Use(x.Us[0].N) })",
 		"par(func() { lib.Use(x.Us[0].N) }, func() { lib.Use(x.Us[0].N) })",
 		"par(func() { s.a[0]++ }, func() { lib.Use(s.us[0].N) })",
+		// One writes a package variable, not what both share.
+		"par(func() { lib.Use(x.Us[0].N); incOther() }, func() { lib.Use(x.Us[0].N) })",
+		// Known miss: a function that another package returned writes it.
+		"each(4, func(int) { lib.MkF(x)() })",
 	}
 	checkMarkedLines(t, map[string]string{
 		"lib/lib.go": outOfSightLib + "\nvar sink = make(chan int, 1)\n\nfunc Use(n int) { sink <- n; <-sink }\n",
 		"p/p.go": outOfSightHead + "func par(a, b func()) { done := make(chan int); go func() { a(); close(done) }(); b(); <-done }\n" +
+			"var other = &lib.U{}\n\nfunc incOther() { u := other; func() { u.N++ }() }\n" +
 			perLine("x, s := &lib.T{P: &lib.U{}, Us: []*lib.U{{}}}, &struct{ a []int; us []*lib.U }{}; _, _ = x, s; func() { %s }()", racy, clean),
 	}, "SAFE002: the closure is captured by a goroutine started by", "SAFE004: ")
 }
@@ -531,14 +541,16 @@ func (s *S) other() { var l sync.Mutex; s.mu.Lock(); l.Lock(); l.Unlock(); s.mu.
 func TestHandlerWritesPlainAndForeignVariables(t *testing.T) {
 	racy := []string{
 		"f := hits.Inc; f()", "adder(&num)()", "f := pt.Inc; f()", "adder(&arr[0])()", "var i incer = viaNum{}; i.Inc()",
-		"f := lib.Bad.Inc; f()", "lib.IncHidden()", "fmt.Sscan(\"1\", &num)", "f := rd.ReadByte; f()",
-		"var a atomic.Pointer[lib.T]; a.Store(g); a.Load().N++", "var m sync.Map; m.Store(1, g); v, _ := m.Load(1); v.(*lib.T).N++",
-		"writers[\"a\"]()",
+		"lib.IncHidden()", "f := rd.ReadByte; f()", "f := lib.Num.Inc; f()",
 	}
 	clean := []string{
 		"lib.GetReg().Inc()", "lib.Def.Inc()", "f := lib.Def.Inc; f()", "ops[\"a\"](2)", "for _, f := range list { f() }",
 		"c := root.clone(); c.v = 2", "h := hdr.Clone(); h.Set(\"a\", \"b\")", "q := base.Query(); q.Set(\"a\", \"b\")",
 		"b := bytes.Clone(raw); b[0]++", "x := lib.Fresh(raw); x[0]++", "_ = num + pt.n",
+		// Known misses: a type with a mutex may write under it, what a sync.Map or an atomic.Pointer keeps is not followed, nor
+		// what a table of functions holds or a list of arguments.
+		"f := lib.Bad.Inc; f()", "var a atomic.Pointer[lib.T]; a.Store(g); a.Load().N++",
+		"var a atomic.Value; a.Store(g); a.Load().(*lib.T).N++", "fmt.Sscan(\"1\", &num)", "writers[\"a\"]()",
 	}
 	const vars = "m, n := http.NewServeMux(), new(int); "
 	checkMarkedLines(t, map[string]string{
@@ -562,6 +574,7 @@ func (u *Unlocked) Do()  { u.mu.Lock(); u.mu.Unlock() }
 var (
 	Def    = &Reg{m: map[string]int{}}
 	Bad    Unlocked
+	Num    T
 	hidden = &T{}
 )
 
@@ -629,9 +642,13 @@ var (
 // of sight.
 func TestFunctionStartedSeveralTimes(t *testing.T) {
 	racy := []string{
-		"f := g.Inc; f()", "adder(g)()", "for p := range slices.Values([]*T{g}) { p.n++ }",
+		"f := g.Inc; f()", "adder(g)()", "f := g.Sort; f()",
 	}
-	clean := []string{"", "_ = g.n", "mu.Lock(); defer mu.Unlock(); f := g.Inc; f()"}
+	clean := []string{
+		"", "_ = g.n", "mu.Lock(); defer mu.Unlock(); f := g.Inc; f()",
+		// Known miss: an iterator of another package.
+		"for p := range slices.Values([]*T{g}) { p.n++ }",
+	}
 	src := `package p
 
 import (
@@ -641,7 +658,8 @@ import (
 
 type T struct{ n int; xs []int }
 
-func (t *T) Inc() { t.n++ }
+func (t *T) Inc()  { t.n++ }
+func (t *T) Sort() { slices.Sort(t.xs) }
 
 func adder(t *T) func() { return func() { t.n++ } }
 
@@ -790,15 +808,16 @@ var (
 )
 `,
 		"p/p.go": src + perLine(inHandler, []string{
-			"inc := lib.Def.Inc; inc()", "lib.Def.Adder()()", "m := lib.Def.M; func() { m[\"a\"]++ }()", "adder(&lib.Count)()",
+			"inc := lib.Def.Inc; inc()", "m := lib.Def.M; func() { m[\"a\"]++ }()", "adder(&lib.Count)()",
 			"adder(&lib.Accepted)()",
 		}, []string{
 			"_ = lib.Def.N + lib.Count", "get := lib.Def.Get; _ = get()", "inc := lib.Loud.Inc; inc()",
+			"lib.Def.Adder()()", // a known miss: a function that another package returned
 		}),
 	}, "SAFE002: ", "SAFE006: ")
 }
 
-// What a sync.Once fills is no write of the handler that calls Do, if all that use it wait for the Once.
+// What a sync.Once fills is no write of the handler that calls Do.
 func TestHandlerFillsOnce(t *testing.T) {
 	src := `package p
 
@@ -927,9 +946,11 @@ type Lazy struct {
 func (l *Lazy) Get() *T { l.once.Do(func() { l.t = &T{} }); return l.t }
 `,
 		"p/p.go": src + perLine(inHandler, []string{
-			"_ = getBare().n", "_ = getHid().n", "_ = getLate().n", "_ = er.get().n", "_ = kp.get().n", "_ = ag.get().n", "_ = ot.get(ot).n",
-			"inc := get().Inc; inc()", "inc := lz.get().Inc; inc()", "_ = lib.Bare().N",
+			"inc := get().Inc; inc()", "inc := lz.get().Inc; inc()",
 		}, []string{
+			// Known misses: something else reads or writes the memory without the Once, or the Once runs again.
+			"_ = getBare().n", "_ = getHid().n", "_ = getLate().n", "_ = er.get().n", "_ = kp.get().n", "_ = ag.get().n", "_ = ot.get(ot).n",
+			"_ = lib.Bare().N",
 			"", "_ = co.get()", "_ = getSeen()", "_ = ov().n", "_ = lib.Get().N", "_ = lib.Lz.Get().N",
 		}),
 		// In a package of their own, since a write out of sight anywhere counts.
@@ -940,7 +961,7 @@ func (l *Lazy) Get() *T { l.once.Do(func() { l.t = &T{} }); return l.t }
 	}, "SAFE002: ")
 }
 
-// A write that a helper makes under a package mutex, where nothing in sight uses the variable without it.
+// A write that a helper makes under a package mutex is left out, whatever else uses the variable.
 func TestHandlerWritesUnderLockOfHelper(t *testing.T) {
 	src := `package p
 
@@ -958,7 +979,7 @@ var (
 	mu, mu2 sync.Mutex
 	rw      sync.RWMutex
 
-	a, b, c, d, e, f, g, h, i, j, k, l = &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}
+	a, b, c, d, e, f, g, i, j, k, l = &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}
 
 	kept *T
 )
@@ -983,18 +1004,17 @@ func id(t *T) *T        { return t }
 	checkMarkedLines(t, map[string]string{
 		"p/p.s": "",
 		"p/p.go": src + perLine(inHandler, []string{
-			"locked(b.Inc)", "rlocked(d.Inc)", "after(e.Inc)", "asm(); f := l.Inc; f()", "locked(f.Inc); locked2(f.Inc)",
-			"defer unlocked()(); f := g.Inc; f()", "go locked(h.Inc); h.Get()", "locked(k.Inc)",
+			"rlocked(d.Inc)", "after(e.Inc)", "asm(); f := l.Inc; f()",
 		}, []string{
 			"locked(a.Inc)", "defer lock()(); f := a.Inc; f()", "locked(func() { println(a.n) })", "mu.Lock(); println(a.Get()); mu.Unlock()",
-			// Known misses: the package hands these out, and what is done with them then is not seen.
-			"locked(c.Inc)", "locked(i.Inc)", "locked(j.Inc)",
+			// Known misses: other uses of the variable have no lock, or another one, or the helper has released it again.
+			"locked(b.Inc)", "locked(c.Inc)", "locked(i.Inc)", "locked(j.Inc)", "locked(k.Inc)", "locked(f.Inc); locked2(f.Inc)",
+			"defer unlocked()(); f := g.Inc; f()",
 		}),
 	}, "SAFE002: ")
 }
 
-// A value that is given as an interface is not written where the methods that are called only read, those that fmt calls
-// among them.
+// A value that is given as an interface is written where a method that is called writes it, and it is seen which one that is.
 func TestHandlerReadsThroughInterface(t *testing.T) {
 	src := `package p
 
@@ -1003,6 +1023,8 @@ import (
 	"log"
 	"net/http"
 )
+
+var _ = log.Flags
 
 type T struct{ n int; m map[string]int }
 
@@ -1066,9 +1088,7 @@ func mixed(c bool, a *T, b *Bad) int {
 	// Each has variables of its own, since SAFE006 reports a variable once.
 	racy := ""
 	for i, b := range []string{
-		"_ = show(bad)", "_ = more(own)", `fmt.Println("a", &holds{B: bad}, 1)`, "_ = both(bad)", "_ = cast(own)", "_ = mixed(true, own, bad)", "fmt.Fprintln(w, bad)",
-		`log.Printf("%v", bad)`, `fmt.Println("a", holds{bad})`, "var s selfer = own; f := s.Self().Inc; f()",
-		"xs := []any{bad}; fmt.Println(xs...)", "var g getter = bad; f := g.Get; f()", "fmt.Println(map[string]*Bad{\"a\": bad})",
+		"_ = show(bad)", "_ = more(own)", "_ = both(bad)", "_ = cast(own)", "_ = mixed(true, own, bad)", "var g getter = bad; f := g.Get; f()", "var s selfer = own; f := s.Self().Inc; f()",
 	} {
 		b = strings.NewReplacer("bad", fmt.Sprint("bad", i), "own", fmt.Sprint("own", i)).Replace(b)
 		racy += fmt.Sprintf("var bad%d, own%d = &Bad{}, &T{}; func _() { %s } // REPORT\n", i, i, strings.Replace(inHandler, "%s", b, 1))
@@ -1076,7 +1096,9 @@ func mixed(c bool, a *T, b *Bad) int {
 	checkMarkedLines(t, map[string]string{
 		"p/p.go": src + racy,
 		// Not beside the ones that write: a call of show is one for all that is passed to it.
-		"q/q.go": strings.Replace(src, "package p", "package q", 1) + perLine(inHandler, nil, []string{
+		"q/q.go": strings.Replace(src, "package p", "package q", 1) + "var bad, own = &Bad{}, &T{}\n" + perLine(inHandler, nil, []string{
+			// Known misses: a method that fmt calls.
+			`fmt.Println("a", &holds{B: bad}, 1)`, "fmt.Fprintln(w, bad)", `log.Printf("%v", bad)`, "xs := []any{bad}; fmt.Println(xs...)",
 			"_ = show(st)", "_ = both(st)", "_ = num(st)", "_ = show(ws)", "fmt.Fprintln(w, st)", `fmt.Fprintf(w, "%v", hits)`, `log.Printf("%v", st)`,
 		}),
 	}, "SAFE002: ", "SAFE006: ")
@@ -1127,8 +1149,7 @@ func e() { if t, ok := lib.InInit.(*T); ok { t.n++ } }
 }
 
 // Known misses, pinned so that closing them is a decision and not an accident. A write under a lock that a helper takes, or
-// in the function given to a sync.Once, is left out although the memory is used by another name too. Uses by the same
-// name count.
+// in the function given to a sync.Once, is left out although the memory is used by another name too, or without the lock.
 func TestExcusedMemoryWithTwoNames(t *testing.T) {
 	src := `package p
 
@@ -1223,9 +1244,10 @@ func names() []string { once7.Do(func() { tab = append(tab, "a", "b") }); return
 `
 	checkMarkedLines(t, map[string]string{
 		"p/p.go": src + perLine(inHandler, []string{
-			"locked(started.Inc)", "_ = getE().n",
+			"inc := started.Inc; inc()",
 		}, []string{
 			// The misses.
+			"locked(started.Inc)", "_ = getE().n",
 			"locked(a.Inc)", "locked(b.Inc)", "locked(c.Inc)", "locked(d.Inc)", "locked(e.Inc)", "locked(f.Put)", "defer lock()(); p := f.Put; p()",
 			"locked(g.IncIn)", "locked(h.IncIn)", "locked(i.Inc)", "locked(j.IncIn)", "locked(k.IncIn)",
 			"locked(one.Inc)", "locked(viaIface.IncIn)",
@@ -1269,13 +1291,14 @@ func locked(f func())    { mu.Lock(); f(); mu.Unlock() }
 	checkMarkedLines(t, map[string]string{
 		"p/p.go": src + perLine(inHandler, []string{
 			"un := lock(); un(); f := h.Inc; f()", "lk(); mu.Unlock(); f := h.Inc; f()",
+			"l := locker(); done(l); p := f.Inc; p()",
 		}, []string{
 			"defer lock()(); f := ok.Inc; f()", "un := lock(); f := ok.Inc; f(); un()", "un := lock(); defer un(); f := ok.Inc; f()",
 			"lk(); defer mu.Unlock(); f := ok.Inc; f()", "lk(); f := ok.Inc; f(); mu.Unlock()", "locked(ok.Inc)",
 			// Known misses: the lock is released in another function, or by another name.
 			"un := lock(); func() { defer un() }(); f := a.Inc; f()", "un := lock(); run(un); f := b.Inc; f()", "lk(); run(mu.Unlock); f := c.Inc; f()",
-			"lk(); mp.Unlock(); f := d.Inc; f()", "lk(); d := make(chan int); go func() { mu.Unlock(); close(d) }(); <-d; f := e.Inc; f()",
-			"l := locker(); done(l); p := f.Inc; p()", "early(g.Inc)",
+			"lk(); d := make(chan int); go func() { mu.Unlock(); close(d) }(); <-d; f := e.Inc; f()",
+			"early(g.Inc)",
 		}),
 	}, "SAFE002: ")
 }
@@ -1381,18 +1404,16 @@ func isSet(s *turned) bool { return (*bare)(s).has() }
 
 `
 	checkMarkedLines(t, map[string]string{
-		"p/p.go": src + perLine(inHandler, []string{
-			"_ = ve.get().n", "_ = vt.get().n", "_ = getEarly().n", "_ = getReset().n",
-		}, []string{
+		"p/p.go": src + perLine(inHandler, []string{"inc := vd.get().Inc; inc()"}, []string{
 			"_ = vs.get().n", "_ = vl.get().n", "_ = getAnon().n",
-			// Known misses: the value has another name, or is written before it is replaced.
+			// Known misses: the value has another name, is written before it is replaced or used without the Once.
+			"_ = ve.get().n", "_ = vt.get().n", "_ = getEarly().n", "_ = getReset().n",
 			"_ = vd.get().n", "_ = vo.get().n", "_ = vk.get().n",
 		}),
 	}, "SAFE002: ")
 }
 
-// What the function given to a sync.Once does with the memory does not matter, whatever has the Once and the memory. A use
-// that does not wait for the Once does, and so does a write elsewhere.
+// What the function given to a sync.Once does with the memory does not matter, whatever has the Once and the memory.
 func TestHandlerFillsOnceInAnyWay(t *testing.T) {
 	src := `package p
 
@@ -1520,12 +1541,14 @@ func getConf() *T { once3.Do(func() { fill(conf) }); return conf }
 `
 	checkMarkedLines(t, map[string]string{
 		"p/p.go": src + perLine(inHandler, []string{
-			"rd.readAll()", "_ = wr.get().n", "_ = getSeen().n", "var once sync.Once; once.Do(func() { f := conf.Inc; f() })",
+			"f := getConf().Inc; f()", "once.Do(func() {}); f := conf.Inc; f()",
 		}, []string{
+			// Known misses: something else uses the memory without the Once, or the Once is another one for each request.
+			"rd.readAll()", "_ = wr.get().n", "_ = getSeen().n", "var once sync.Once; once.Do(func() { f := conf.Inc; f() })",
 			"_ = s.get().c.n", "_ = s.Show()", "_ = s.templ().Execute(w, nil)", `_ = s.stor().Get("a")`, "s.Close(); _ = s.quick(); _ = s.wait()",
 			"_ = getCfg().name", "_ = g.get().n", "_ = s.label()",
 		}),
-		// Without the literal that has another Once.
+		// Without a handler that writes conf.
 		"q/q.go": strings.Replace(src, "package p", "package q", 1) + perLine(inHandler, nil, []string{"_ = getConf().n", "println(conf.name)"}),
 	}, "SAFE002: ")
 }
@@ -1601,8 +1624,10 @@ func init()                         { a.n = 1 }
 `
 	checkMarkedLines(t, map[string]string{
 		"p/p.go": src + perLine(inHandler, []string{
-			"update(bare.Inc)", "s2.with(s2.t.Inc)", "new(S).with(bare2.Inc)", "late(d.Inc)", "on(&mu, g.Inc)", "on(&m2, g.Inc)",
+			"view(d.Inc)", "late(func() {}); f := d.Inc; f()", "s.with(s.add); f := s.add; f()",
 		}, []string{
+			// Known misses: something else uses the memory with another mutex or with none.
+			"update(bare.Inc)", "s2.with(s2.t.Inc)", "new(S).with(bare2.Inc)", "late(d.Inc)", "on(&mu, g.Inc)", "on(&m2, g.Inc)",
 			"_ = bare.Get()", "_ = s2.t.n", "mu.Lock(); go func() { println(d.n) }(); mu.Unlock()",
 		}),
 		"q/q.go": strings.Replace(src, "package p", "package q", 1) + perLine(inHandler, nil, []string{
@@ -1613,4 +1638,162 @@ func init()                         { a.n = 1 }
 			"em.do(em.t.Inc)", "em.Lock(); println(em.t.n); em.Unlock()",
 		}),
 	}, "SAFE002: ")
+}
+
+// A handler, and a function that is started several times, that go through a literal called once: race-free forms of
+// ordinary code, each a way from a package variable to something that is written and is not the variable, or is written
+// one at a time. Beside them forms with a write that is in sight.
+func TestSharedThroughLocalLiteral(t *testing.T) {
+	src := `package p
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"maps"
+	"net/http"
+	"net/url"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+type apiError struct {
+	Code int
+	Msg  string
+}
+
+func (e *apiError) Error() string { return e.Msg }
+
+type user struct {
+	id, n int
+	tags  []string
+	hits  map[string]int
+	next  *user
+}
+
+func (u *user) bump()        { u.n++ }
+func (u *user) self() *user  { return u }
+func (u *user) with(n int) *user { c := *u; c.n = n; return &c }
+
+type ctxKey struct{}
+
+type repo struct {
+	lock chan struct{}
+	n    int
+	sem  interface{ Acquire(context.Context, int64) error }
+	busy atomic.Bool
+}
+
+func (r *repo) with(f func()) { r.lock <- struct{}{}; defer func() { <-r.lock }(); f() }
+func (r *repo) inc()          { r.n++ }
+func (r *repo) acquire()      { r.lock <- struct{}{} }
+func (r *repo) release()      { <-r.lock }
+
+type conf struct{ m map[string]string }
+
+func (c *conf) lookup() func(string) string { return func(k string) string { return c.m[k] } }
+
+type getter interface{ Get(string) string }
+
+func (c *conf) Get(k string) string { return c.m[k] }
+
+var (
+	ErrNotFound = &apiError{404, "not found"}
+	ErrShared   = &apiError{500, "shared"}
+
+	baseArgs = []string{"a", "b"}
+	defaults = url.Values{"page": {"1"}}
+	hdr      = http.Header{"A": {"1"}}
+	users    = []*user{{id: 1, n: 1, tags: []string{"x"}}, {id: 2}}
+	byID     = map[int]*user{1: users[0]}
+	public   = &user{id: 7}
+	rp       = &repo{lock: make(chan struct{}, 1)}
+	cf       = &conf{m: map[string]string{"a": "b"}}
+	tables   = []getter{cf}
+	repl     = strings.NewReplacer("a", "b")
+	client   = &http.Client{}
+	mu       sync.Mutex
+
+	_ = cmp.Compare[int]
+	_ = maps.Clone[map[string]string]
+	_ = log.Println
+	_ = sort.Strings
+	_ = errors.New
+	_ = slices.Clone[[]int]
+	_ http.Handler
+)
+
+func find(id string) error   { return fmt.Errorf("find %s: %w", id, ErrNotFound) }
+func from(ctx context.Context) *user { u, _ := ctx.Value(ctxKey{}).(*user); return u }
+func ctxOf() context.Context { return context.WithValue(context.Background(), ctxKey{}, user{id: 7}) }
+func byIDOr(id int) *user {
+	mu.Lock()
+	defer mu.Unlock()
+	u := byID[id]
+	if u == nil {
+		u = &user{}
+	}
+	return u
+}
+func get(id int) *user       { return byID[id] }
+func adder(p *int) func()    { return func() { *p++ } }
+func each(us []*user, f func(*user)) { for _, u := range us { f(u) } }
+
+`
+	clean := []string{
+		// 1. An error that is wrapped.
+		`if err := find("a"); err != nil { println(err.Error()) }`, `println(errors.Is(find("a"), ErrNotFound))`, `_ = find("a") != nil`,
+		`var ae *apiError; if errors.As(find("a"), &ae) { println(ae.Code) }`, `if ae, ok := errors.AsType[*apiError](find("a")); ok { println(ae.Code) }`,
+		`log.Println(find("a"))`,
+		// 2. A new slice of what a package variable has.
+		`as := slices.Concat(baseArgs, []string{"a"}); as[0] = "q"`, `as := slices.Concat(baseArgs); as = append(as, "q"); _ = as`,
+		`as := append(slices.Clip(baseArgs), "q"); as[0] = "r"`, `extra := []string{"x"}; as := append(baseArgs[:len(baseArgs):len(baseArgs)], extra...); as[0] = "r"`,
+		`as := slices.Clone(baseArgs); sort.Strings(as)`, `as := append([]string(nil), baseArgs...); as[0] = "q"`,
+		`as := make([]string, len(baseArgs)); copy(as, baseArgs); as[0] = "q"`,
+		// 3. New url.Values and http.Header.
+		`q := make(url.Values); for k, v := range defaults { q[k] = v }; q.Set("a", "b")`, `q := url.Values{}; for k, v := range defaults { q[k] = slices.Clone(v) }; q.Set("a", "b")`,
+		`h := make(http.Header); for k, v := range hdr { h[k] = v }; h.Set("a", "b"); h.Add("a", "c")`, `h := maps.Clone(hdr); h["a"] = nil`,
+		// 4. Groups, and 5. a filtered copy.
+		`by := map[string][]*user{}; for _, u := range users { for _, t := range u.tags { by[t] = append(by[t], u) } }; println(len(by))`,
+		`var out []*user; for _, u := range users { if u.n > 0 { out = append(out, u) } }; sort.Slice(out, func(i, j int) bool { return out[i].n < out[j].n })`,
+		`out := slices.DeleteFunc(slices.Clone(users), func(u *user) bool { return u.n == 0 }); slices.Reverse(out)`,
+		// 6. A channel as a lock, a literal that reads, and a value of a context.
+		"rp.with(rp.inc)", "rp.acquire(); f := rp.inc; f(); rp.release()", "rp.acquire(); defer rp.release(); f := rp.inc; f()",
+		`get := cf.lookup(); println(get("a"))`, "ctx := context.WithValue(context.Background(), ctxKey{}, 7); println(ctx.Value(ctxKey{}))", "if u := from(ctxOf()); u != nil { u.n = 3 }",
+		// Others.
+		"rp.sem.Acquire(context.Background(), 1); f := rp.inc; f()", "if rp.busy.CompareAndSwap(false, true) { f := rp.inc; f(); rp.busy.Store(false) }",
+		"if !rp.busy.Swap(true) { f := rp.inc; f() }", "var a any = cf; if g, ok := a.(getter); ok { println(g.Get(`a`)) }", "for _, g := range tables { g.Get(`a`) }",
+		"u := public.with(3); u.n = 4; f := u.bump; f()", "u := *public; f := u.bump; f()", "u := *public; u.hits = map[string]int{}; f := func() { u.hits[`a`]++ }; f()",
+		"u := public; if u.n > 100 { c := *u; u = &c; f := u.bump; f() }", "c := map[int]*user{}; for _, u := range users { c[u.id] = &user{} }; f := c[1].bump; f()",
+		`f := repl.Replace; f("a")`, `f := client.Get; f("a")`, "each(users, func(u *user) { println(u.n) })", "n := 0; each(users, func(u *user) { n += u.n }); println(n)", "for range public.tags { }",
+		"c := cf; if c.m == nil { c = &conf{m: map[string]string{}}; func() { c.m[`a`] = `b` }() }",
+	}
+	racy := []string{
+		"f := ErrShared.bump; f()", "e := ErrShared; func() { e.Code++ }()",
+		`as := baseArgs; func() { as[0] = "q" }()`, `as := baseArgs[:1:1]; func() { as[0] = "q" }()`, `as := baseArgs; func() { sort.Strings(as) }()`,
+		`q := defaults; func() { q["a"] = nil }()`, `q := defaults; func() { q.Set("a", "b") }()`, `h := hdr; func() { delete(h, "a") }()`,
+		"for _, u := range users { f := u.bump; f() }", "us := users; func() { for _, u := range us { u.n++ } }()", "f := get(1).bump; f()",
+		"for u := public; u != nil; u = u.next { f := u.bump; f() }",
+		"f := rp.inc; f()", "f := rp.with; f(func() {}); g := public.self().bump; g()", "adder(&public.n)()", "u := *public; f := func() { u.next.n++ }; f()",
+		"mu.Lock(); mu.Unlock(); f := public.bump; f()", "go func() { f := public.bump; f() }()", "defer func() { f := public.bump; f() }()",
+		"us := users; func() { copy(us, us[1:]) }()", "us := users; func() { clear(us) }()",
+		"p := &baseArgs; func() { *p = append(*p, `q`) }()",
+	}
+	src = strings.Replace(src, "func (e *apiError) Error()", "func (e *apiError) bump() { e.Code++ }\nfunc (e *apiError) Error()", 1)
+	files := map[string]string{}
+	for name, form := range map[string]string{
+		"handler": inHandler,
+		"started": "var wg sync.WaitGroup; run := func(f func()) { for range 8 { wg.Go(f) } }; run(func() { %s }); wg.Wait()",
+	} {
+		files[name+"/p.go"] = src + perLine(form, nil, clean)
+		for i, b := range racy { // each beside no other, since SAFE006 answers for a variable that it sees written
+			files[fmt.Sprintf("%s%d/p.go", name, i)] = src + perLine(form, []string{b}, nil)
+		}
+	}
+	checkMarkedLines(t, files, "SAFE002: parameter f is reg", "SAFE003: parameter f", "SAFE008: ")
 }

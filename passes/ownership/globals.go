@@ -209,7 +209,6 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 			})
 		}
 	}
-	st.once = once
 	st.globalWrites = writes
 	st.foreignWrites = foreign
 	st.mutatedGlobals = mutated

@@ -141,7 +141,7 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 					case g.inlineCallee[param.Parent()] == nil:
 						isForwardedCallback = true
 					case isHandler:
-						isForwardedCallback = !quiet || st.unprovenWrite(handler) == ""
+						isForwardedCallback = !quiet || st.writeOutOfSight(handler) == ""
 					case isTestingCall(t.instr, "Run"):
 						isForwardedCallback = true // it is waited for
 					}
@@ -197,30 +197,27 @@ func (st *state) checkStartedAgain(g *graph, t transfer) {
 	if sp, isSpawn := st.spawnOf(g.fnAt(t.instr), t.instr); !isSpawn || sp.Repeated || sp.fn != t.v || isTestingCall(t.instr, "Run") {
 		return
 	}
-	targets, all := st.passedFunctions(p, map[*ssa.Parameter]bool{})
+	targets, _ := st.passedFunctions(p, map[*ssa.Parameter]bool{})
 	written := ""
 	for _, target := range targets {
 		if written = st.globalWrittenBy(target.fn); written != "" {
 			break
 		}
 	}
-	if written == "" && all {
+	if written == "" {
 		return
 	}
 	u, ok, _ := useAfterForGraph(g, t.instr, t.caseBlock, p, st.joins(g, t), nil, &st.useScratch, nil, nil)
 	if !ok {
 		return
 	}
-	may := ""
-	if written != "" {
-		may = ", and it may write package variable " + written
-	}
 	cat, note := UseAfter, ""
 	if u.synced {
 		cat = UseAfterSynced
 		note = " (after a synchronisation point, but not one that joins the goroutine it was moved to)"
 	}
-	st.report(g.usePos(u, t), cat, fmt.Sprintf("%s is used after it was %s%s%s%s", describe(p), t.what, st.at(t.pos), note, may))
+	st.report(g.usePos(u, t), cat, fmt.Sprintf("%s is used after it was %s%s%s, and it may write package variable %s",
+		describe(p), t.what, st.at(t.pos), note, written))
 }
 
 func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]bool, reach transferReach) {

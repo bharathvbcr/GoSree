@@ -34,7 +34,6 @@ import (
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/buildssa"
 	"golang.org/x/tools/go/ssa"
-	"golang.org/x/tools/go/types/typeutil"
 
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/kinds"
@@ -207,33 +206,23 @@ type state struct {
 	contracts      *contractIndex
 	globalWrites   map[*ssa.Global][]token.Pos
 	mutatedGlobals map[*ssa.Global]bool
-	onceFills      map[*ssa.Function]*onceFill // fillOf
-	onceWaits      map[onceWait]bool           // waitsForOnce
-	onceRuns       map[*ssa.Function]*onceFill // ranBy
-	once           *onceWrites                 // once.go
-	foreignWrites  []foreignWrite              // writes to variables of other packages (globals_foreign.go)
-	foreignFound   *foreignFindings            // foreignReported
-	stores         map[*ssa.Function][]bool    // storesTo
-	assigned       map[*ssa.Global]bool        // assignedGlobals, of every function
-	origins        map[ssa.Value]originsOf     // writtenOrigins
-	openGlobals    map[*ssa.Global]bool        // openOrigin
-	importing      map[[2]*types.Package]bool  // importsPkg
-	initRun        map[*ssa.Function]bool      // initFuncs, for heldAtInit
+	foreignWrites  []foreignWrite             // writes to variables of other packages (globals_foreign.go)
+	foreignFound   *foreignFindings           // foreignReported
+	stores         map[*ssa.Function][]bool   // storesTo
+	assigned       map[*ssa.Global]bool       // assignedGlobals, of every function
+	origins        map[ssa.Value]originsOf    // writtenOrigins
+	openGlobals    map[*ssa.Global]bool       // openOrigin
+	importing      map[[2]*types.Package]bool // importsPkg
+	initRun        map[*ssa.Function]bool     // initFuncs, for heldAtInit
 	storedAtInit   map[*ssa.Global][]initStore
-	tables         map[*ssa.Global]funcTable     // tableFuncs
-	globalUses     map[*ssa.Function]globalUse   // globalUse
-	types          typeutil.Map                  // oneType
-	lockEffects    map[*ssa.Function]heldModes   // lockedBy
-	blockLocks     map[*ssa.BasicBlock]heldModes // heldAfter
-	without        map[useKey]bool               // usedWithout
-	paramsHold     map[*ssa.Parameter]heldModes  // heldForUse
-	callersHold    map[*ssa.Function]heldModes   // heldByCallers
-	places         *placeUses                    // usesOfPlaces
-	quietAll       *quietFuncs                   // beforeStart
-	noLockOps      bool                          // no function of the package takes a lock (underLock)
-	writtenGlobal  map[*ssa.Function]string      // globalWrittenBy
-	fills          *fillState                    // fillsResult
-	localUses      map[*ssa.Alloc]*localUses     // localstores.go
+	noLockOps      bool                                       // no function of the package takes a lock (underLock)
+	writtenFree    map[freeKey]bool                           // writesSeenFree
+	seenClean      map[string]bool                            // seenWrite
+	lockSteps      map[*ssa.Function]lockStep                 // locksFor
+	lockedBefore   map[*ssa.Function]map[*ssa.BasicBlock]bool // lockedAtBlocks
+	writtenGlobal  map[*ssa.Function]string                   // globalWrittenBy
+	fills          *fillState                                 // fillsResult
+	localUses      map[*ssa.Alloc]*localUses                  // localstores.go
 	localLoads     map[localLoadKey]localValues
 	leads          map[leadKey]memUse // leadsBy
 	// globalFns are the functions collectGlobalMutations read; escapedGlobals is built from them
@@ -300,8 +289,6 @@ type state struct {
 	// effects and effectStack are for effectOf, effectIns for effectInstrs.
 	effects     map[effectKey]memEffect
 	effectStack []effectKey
-	effectsNow  map[effectKey]memEffect
-	effectOpen  int // the lowest place in effectStack of a question that a cycle left open
 	effectIns   map[*graph][]ssa.Instruction
 
 	// ifaceContracts caches InterfaceFact for local and imported named interfaces.
