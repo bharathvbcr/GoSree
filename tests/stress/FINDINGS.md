@@ -1616,6 +1616,12 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
     although nothing else runs (SAFE006; `cmd/bundle/main_test.go:46` in x/tools, by way of `packagestest.TestAll`).
     A write after `each(t, f)` is reported if `f` leaves a goroutine that may use the variable. After a direct `t.Run("x", f)` it
     is not reported, and it races as well.
+    Neither is a write in `f` where the test starts a goroutine after `each(t, f)` that reads the variable and outlives the
+    test: it races with the next round under `go test -count=3`, not in a single run. `main` says nothing either, nor does
+    any version where the test calls `t.Run` or writes the variable itself; the version at `dfda61cd59e6b0bf` reported it by way of `each`.
+  - The walk behind the question whether a method writes only under a lock of its own takes time that grows with the cube of
+    the number of function literals in one function that append to the same local value: 1 s for 400, 9 s for 800. The version
+    at `dfda61cd59e6b0bf` gave up above about 512, and took 0.2 s for 800.
   - A type assertion rules out a package variable of another package that never holds the type. A variable that has a value at its
     declaration, and that only a third package sets to a value of that type, is then not reported.
   - What a handler, or a literal that one call starts several times, writes by a returned function, a function value, an iterator or a method value
