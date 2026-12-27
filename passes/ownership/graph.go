@@ -2146,6 +2146,14 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			}
 			g.read(ins, a, "passed to interface method "+cc.Method.Name()+", which may read it")
 		}
+		wantsResult := result != nil && (!hasContract || !rc.freshResult)
+		if !g.strict {
+			// What the methods join is left out: sb would count as p after io.Writer(&sb).Write(p), which copies p.
+			if wantsResult {
+				g.add(g.val(result), ev(evForeign, ins, "result of interface method "+cc.Method.Name()))
+			}
+			return
+		}
 		indirect := g.st.ifaceCallCache[cc].indirect
 		for k, s := range sums {
 			g.linkInvoke(ins, cc, s, indirect[targets[k]], result, desc, func(pos int) bool {
@@ -2156,22 +2164,17 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 				return isSpawned || !promised.leaks(pos) || published[pos-1] && !rc.alsoEscapes(pos-1)
 			})
 		}
-		if result == nil || hasContract && rc.freshResult {
+		if !wantsResult {
 			return
 		}
-		// A new result is not taken as the caller's own. One that is memory of the arguments is theirs: the links
-		// above have joined them, unless there is a promise. For what a function keeps of its arguments it does
-		// not matter where a new result comes from either.
+		// One that is memory of the arguments is theirs: the links above have joined them, unless there is a
+		// promise. For what a function keeps of its arguments it does not matter where a new result comes from.
 		known := complete && len(spHits) == 0 && len(indirect) == 0 && !slices.ContainsFunc(sums, func(s *summary) bool { return s.pessimistic })
 		for i := range len(cc.Args) + 1 {
 			known = known && promised.leaks(i)
 		}
 		foreign := func(v ssa.Value, k int) {
-			pos := len(cc.Args) + 1 + k
-			linked := slices.ContainsFunc(sums, func(s *summary) bool {
-				return slices.ContainsFunc(s.links, func(l Link) bool { return l.A == pos || l.B == pos })
-			})
-			if !known || !g.strict && !linked || slices.ContainsFunc(sums, func(s *summary) bool { return !s.isFreshResult(k) }) {
+			if !known || slices.ContainsFunc(sums, func(s *summary) bool { return !s.isFreshResult(k) }) {
 				g.add(g.val(v), ev(evForeign, ins, "result of interface method "+cc.Method.Name()))
 			}
 		}

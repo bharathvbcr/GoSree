@@ -38,9 +38,10 @@ const (
 //
 // A path keeps its first rootWalkLoads loads and rootWalkSteps steps, and what comes after them is
 // dropped, so a walk round a loop over a linked structure, or through a recursive function, meets
-// finitely many paths. A shared root is found whatever the path is. A path cut short ends early
-// inside new memory, which is then taken for all that was accessed: more than rootWalkLoads new
-// containers inside each other hide the shared memory in the innermost.
+// finitely many paths. A shared root is found whatever the path is, unless only a part of it is shared
+// (sharedPart) and the path was cut before it says which. A path cut short ends early inside new memory,
+// which is then taken for all that was accessed: more than rootWalkLoads new containers inside each
+// other hide the shared memory in the innermost.
 type accessPath struct {
 	kind  stepKind
 	field int
