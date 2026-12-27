@@ -1984,7 +1984,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		if an == nil || (skipSpawned != nil && skipSpawned(i)) {
 			continue
 		}
-		if sum.syncCalls(i) {
+		if g.st.summary(fn).syncCalls(i) { // as isSyncCallArg asks it; a strict summary may say less
 			if mc := unwrapClosureArg(a); mc != nil {
 				g.applySyncClosure(ins, mc)
 				if g.strict && sum.leaks(i) {
@@ -2191,7 +2191,7 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 			g.writtenCaptures(ins, a, "captured by a callback started by "+h.name+", which may write it")
 			continue
 		}
-		if !slices.ContainsFunc(sums, func(s *summary) bool { return !s.syncCalls(i) }) {
+		if !slices.ContainsFunc(targets, func(t calledFunc) bool { return !g.st.summary(t.fn).syncCalls(i) }) { // as isSyncCallArg
 			if mc := unwrapClosureArg(a); mc != nil {
 				g.applySyncClosure(ins, mc)
 				if g.strict && slices.ContainsFunc(sums, func(s *summary) bool { return s.leaks(i) }) {

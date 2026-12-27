@@ -534,6 +534,15 @@ func (t walkStarted) Info(e *Event) { r := t.r; var walk func(x *Event); walk = 
 type walkSwapped struct{ r *R }
 
 func (t walkSwapped) Info(e *Event) { r := t.r; var walk func(a, b *R, x *Event); walk = func(a, b *R, x *Event) { if x != nil { a.Last = x; walk(b, a, x.Next) } }; walk(&R{}, r, e) } // want Info:"ownership summary"
+type loopOver struct{ r *R }
+
+func (t loopOver) Info(e *Event) { r := t.r; for range func(y func(*Event) bool) { y(r.Last) } { r.Last = func() *Event { return e }() } } // want Info:"ownership summary"
+type givenLast struct{ r *R }
+
+func (t givenLast) Info(e *Event) { r := t.r; func(f func(*Event)) { f(r.Last) }(func(*Event) { r.Last = func() *Event { return e }() }) } // want Info:"ownership summary"
+type givenLastBy struct{ r *R }
+
+func (t givenLastBy) Info(e *Event) { r := t.r; g := func(f func(*Event)) { f(r.Last) }; if e.N > 0 { g = func(f func(*Event)) { r.N++; f(r.Last) } }; g(func(*Event) { r.Last = func() *Event { return e }() }) } // want Info:"ownership summary"
 type keptKeys struct{ r *R }
 
 func (t keptKeys) Info(e *Event) { r := t.r; r.Events = slices.Collect(maps.Values(map[int]*Event{1: e})) } // want Info:"ownership summary"
@@ -619,6 +628,9 @@ func handedOn() {
 	use(walkVariable{}) // want "SAFE011"
 	use(walkStored{}) // want "SAFE011"
 	use(walkStarted{}) // want "SAFE011"
+	use(loopOver{}) // want "SAFE011"
+	use(givenLast{}) // want "SAFE011"
+	use(givenLastBy{}) // want "SAFE011"
 	use(walkSwapped{}) // want "SAFE011"
 	use(keptKeys{}) // want "SAFE011"
 	use(keptSorted{}) // want "SAFE011"
