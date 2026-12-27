@@ -140,6 +140,7 @@ func publishAndMoreDiags(t *testing.T, params, body string) []string {
 }
 
 func TestPublishingHelperThatAlsoLeaksIsReported(t *testing.T) {
+	t.Parallel()
 	const g = ", g func(*T)"
 	for _, tc := range []struct{ name, params, body, writtenOut string }{
 		{"published, then stored", "", "pubAndKeep(p.Store, x)", "p.Store(x)\n\tsink = x"},
@@ -174,6 +175,7 @@ func TestPublishingHelperThatAlsoLeaksIsReported(t *testing.T) {
 // What the fix must not take away: a function that does nothing with its argument but publish it
 // is still a publish and nothing more, by every route the test above takes.
 func TestPublishingHelperThatOnlyPublishesStaysQuiet(t *testing.T) {
+	t.Parallel()
 	for _, body := range []string{
 		"p.Store(x)",
 		"pubOnly(p.Store, x)",

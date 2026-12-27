@@ -45,8 +45,23 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		// Flag bit 7 set (hasV3) with missing Moves/GlobalResult bool slices.
 		"truncated v3 moves":         {1 << 7, 0, 0, 0, 0, 0, 0, 0},
 		"truncated v3 global result": {1 << 7, 0, 0, 0, 0, 0, 0, 0, 0},
-		"empty":                      {},
-		"flags only":                 {0},
+		// A second flags byte with no field, with one not known, and bytes after the last field.
+		"no second flags":  append(append([]byte{}, factPrefix...), 0, 0),
+		"unknown field":    append(append([]byte{}, factPrefix...), 0, 1<<7),
+		"bytes left over":  append(append([]byte{}, factPrefix...), 0, factStarts, 1, 0, 1, 0, 0),
+		"no starts":        append(append([]byte{}, factPrefix...), 0, factStarts, 0),
+		"starts count":     append(append([]byte{}, factPrefix...), 0, factStarts, 2, 0, 1, 0),
+		"starts field cut": append(append([]byte{}, factPrefix...), 0, factStarts, 1, 0, 1, 2, 'w'),
+		"huge starts":      append(append(append([]byte{}, factPrefix...), 0, factStarts), huge...),
+		"no waits":         append(append([]byte{}, factPrefix...), 0, factWaits, 0),
+		"waits field cut":  append(append([]byte{}, factPrefix...), 0, factWaits, 1, 0, 2, 'w'),
+		"huge waits":       append(append(append([]byte{}, factPrefix...), 0, factWaits), huge...),
+		"left over waits":  append(append([]byte{}, factPrefix...), 0, factWaits, 1, 0, 0, 0),
+		"no strict":        append(append([]byte{}, factPrefix...), 0, factStrict, 0),
+		"strict value":     append(append([]byte{}, factPrefix...), 0, factStrict, 1, 4),
+		"huge strict":      append(append(append([]byte{}, factPrefix...), 0, factStrict), huge...),
+		"empty":            {},
+		"flags only":       {0},
 	}
 	for name, data := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -133,6 +148,8 @@ func FuzzFuncFactDecode(f *testing.F) {
 			FutureInit:   "errCh",
 			FutureWait:   "ShutdownCh,errCh",
 		},
+		{Starts: []startEffect{{callback: 1, sync: 0, field: "wg"}, {callback: 200, sync: 3}}},
+		{Leaks: []bool{true}, Waits: []waitEffect{{sync: 0, field: "wg"}, {sync: 1}}},
 	}
 	for _, s := range seeds {
 		raw, err := s.GobEncode()
@@ -211,4 +228,26 @@ func FuzzGlobalPkgFactDecode(f *testing.F) {
 			t.Fatalf("round trip changed GlobalPkgFact:\n first %+v\nsecond %+v", first, second)
 		}
 	})
+}
+
+// Every cut of a fact with all of its fields is refused, or is a fact without the last ones.
+func TestFuncFactStartsAndWaits(t *testing.T) {
+	want := &FuncFact{
+		Leaks: []bool{true, true}, Moves: []bool{false, true},
+		Starts: []startEffect{{callback: 1, sync: 0, field: "wg"}, {callback: 300, sync: 2}},
+		Waits:  []waitEffect{{sync: 0, field: "wg"}},
+	}
+	raw, err := want.GobEncode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeFact(raw)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("decoded %+v (%v), want %+v", got, err, want)
+	}
+	for n := range raw {
+		if got, err := decodeFact(raw[:n]); err == nil && (got.Starts != nil || got.Waits != nil) {
+			t.Errorf("the first %d of %d bytes decode to %+v", n, len(raw), got)
+		}
+	}
 }
