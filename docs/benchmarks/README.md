@@ -2,6 +2,18 @@
 
 This directory holds benchmark methodology and recorded results.
 
+## Index
+
+### Committed reports
+
+- [`solver-ab-2026-12-27.txt`](solver-ab-2026-12-27.txt) — `BenchmarkSolvePackageAB` 6-run idle sweep across all 10 package sizes and all 4 execution modes (`/SolveFrame/`, `/EndToEndSolve/`, `/ParallelSolveFrame/`, `/ParallelEndToEndSolve/`), with `benchstat` median/spread summary, `frame-B`, and `rust-live-B` telemetry.
+
+### Benchmark suites
+
+- [`internal/gusseterr/bench_test.go`](../../internal/gusseterr/bench_test.go) — `BenchmarkSolvePackageAB` frame-size crossover and execution-mode A/B suite comparing `GoOracle` and `RustGusset`.
+- [`rust/gosree-errsolve/benches/solver.rs`](../../rust/gosree-errsolve/benches/solver.rs) — Pure-Rust `benchstat`-compatible microbenchmarks on adversarial call graphs and synthetic multi-function CFGs.
+- [`passes/errcheck/bench_test.go`](../../passes/errcheck/bench_test.go) — End-to-end `passes/errcheck` SSA lowering and solving benchmarks on generated Go packages.
+
 ## 1. Frame-Size Crossover Sweep (`BenchmarkSolvePackageAB`)
 
 `BenchmarkSolvePackageAB` in [`internal/gusseterr/bench_test.go`](../../internal/gusseterr/bench_test.go) benchmarks both the pure-Go reference oracle (`GoOracle`) and the Rust-over-Gusset native engine (`RustGusset`) on deterministic synthetic packages seeded per test case with `rand.NewPCG(42, 99)`.
@@ -31,4 +43,4 @@ go test -run '^$' -bench BenchmarkSolvePackageAB -benchmem ./internal/gusseterr
 
 In [`rust/Cargo.toml`](../../rust/Cargo.toml), `[profile.release]` sets only `panic = "unwind"` and leaves LTO at its default (no `lto = "fat"`, default `codegen-units`).
 
-No toolchain or profile report is committed under `docs/benchmarks/`, so this directory makes no claim about build cost, FFI latency, or the inline/buffer crossover. Any proposal to enable `lto = "fat"` or `codegen-units = 1` should first commit a paired, interleaved A/B report under `docs/benchmarks/`: build one `go test -c` binary per profile, alternate them for at least 10 rounds on a quiet host, measure the same-binary noise floor, and show a runtime improvement outside that floor that justifies the build-time cost.
+While the solver A/B report above records default-profile measurements, no `[profile.release]` tuning report is committed yet, so this directory makes no claim about LTO or `codegen-units` build cost versus runtime tradeoffs. Any proposal to enable `lto = "fat"` or `codegen-units = 1` should first commit a paired, interleaved A/B report under `docs/benchmarks/`: build one `go test -c` binary per profile, alternate them for at least 10 rounds on a quiet host, measure the same-binary noise floor, and show a runtime improvement outside that floor that justifies the build-time cost.
