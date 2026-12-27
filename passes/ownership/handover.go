@@ -243,7 +243,7 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 		return nil
 	}
 	param := func(v ssa.Value) int {
-		return slices.IndexFunc(fn.Params, func(p *ssa.Parameter) bool { return ssa.Value(p) == valueOf(v) })
+		return slices.IndexFunc(fn.Params, func(p *ssa.Parameter) bool { return ssa.Value(p) == st.valueOf(v) })
 	}
 	if !st.surely(fn, true, func(c ssa.CallInstruction) bool {
 		call, ok := c.(*ssa.Call)
@@ -285,7 +285,7 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 }
 
 // valueOf returns what v is a copy of: a variable that is set once holds what it is set to.
-func valueOf(v ssa.Value) ssa.Value {
+func (st *state) valueOf(v ssa.Value) ssa.Value {
 	for {
 		switch x := v.(type) {
 		case *ssa.ChangeType:
@@ -293,19 +293,19 @@ func valueOf(v ssa.Value) ssa.Value {
 			continue
 		case *ssa.UnOp:
 			if x.Op == token.MUL {
-				if set := setOnce(boundValue(x.X)); set != nil {
+				if set := st.setOnce(st.boundValue(x.X)); set != nil {
 					v = set
 					continue
 				}
 			}
 		}
-		return boundOnce(v)
+		return st.boundOnce(v)
 	}
 }
 
 // boundOnce is boundValue for a captured value; a variable that is captured is a cell, and stays one.
-func boundOnce(v ssa.Value) ssa.Value {
-	if b := boundValue(v); b != v {
+func (st *state) boundOnce(v ssa.Value) ssa.Value {
+	if b := st.boundValue(v); b != v {
 		if _, cell := b.(*ssa.Alloc); !cell {
 			return b
 		}
@@ -357,32 +357,32 @@ func (a touch) conflicts(b touch) bool {
 }
 
 // accessAt returns what ins loads or stores of the memory at v itself, not further on.
-func accessAt(ins ssa.Instruction, v ssa.Value) (touch, bool) {
+func (st *state) accessAt(ins ssa.Instruction, v ssa.Value) (touch, bool) {
 	switch ins := ins.(type) {
 	case *ssa.UnOp:
 		// A range over an array loads it for nothing.
-		if path, ok := pathFrom(ins.X, v); ok && ins.Op == token.MUL && loads(ins) {
+		if path, ok := st.pathFrom(ins.X, v); ok && ins.Op == token.MUL && loads(ins) {
 			return touch{path, false}, true
 		}
 	case *ssa.Store:
-		if path, ok := pathFrom(ins.Addr, v); ok && !storesItself(ins) {
+		if path, ok := st.pathFrom(ins.Addr, v); ok && !storesItself(ins) {
 			return touch{path, true}, true
 		}
 	case *ssa.MapUpdate:
-		if valueOf(ins.Map) == v {
+		if st.valueOf(ins.Map) == v {
 			return touch{"", true}, true
 		}
 	case *ssa.Lookup:
-		if valueOf(ins.X) == v {
+		if st.valueOf(ins.X) == v {
 			return touch{"", false}, true
 		}
 	case *ssa.Range:
-		if valueOf(ins.X) == v {
+		if st.valueOf(ins.X) == v {
 			return touch{"", false}, true
 		}
 	case *ssa.Call:
 		b, ok := ins.Call.Value.(*ssa.Builtin)
-		if !ok || len(ins.Call.Args) == 0 || valueOf(ins.Call.Args[0]) != v {
+		if !ok || len(ins.Call.Args) == 0 || st.valueOf(ins.Call.Args[0]) != v {
 			break
 		}
 		if _, isMap := v.Type().Underlying().(*types.Map); isMap && slices.Contains([]string{"len", "delete", "clear"}, b.Name()) {
@@ -404,19 +404,19 @@ func storesItself(ins ssa.Instruction) bool {
 }
 
 // pathFrom returns how addr is reached from v by fields and constant indices.
-func pathFrom(addr, v ssa.Value) (path string, ok bool) {
-	addr = valueOf(addr)
+func (st *state) pathFrom(addr, v ssa.Value) (path string, ok bool) {
+	addr = st.valueOf(addr)
 	if addr == v {
 		return "", true
 	}
 	switch x := addr.(type) {
 	case *ssa.FieldAddr:
-		if path, ok = pathFrom(x.X, v); ok {
+		if path, ok = st.pathFrom(x.X, v); ok {
 			path += fieldStep(x)
 		}
 	case *ssa.IndexAddr:
 		if step := indexStep(x); step != "" {
-			if path, ok = pathFrom(x.X, v); ok {
+			if path, ok = st.pathFrom(x.X, v); ok {
 				path += step
 			}
 		}
@@ -426,19 +426,19 @@ func pathFrom(addr, v ssa.Value) (path string, ok bool) {
 
 // rootAndPath returns the value that v is reached from by fields and constant indices, and how: w and the path of J for
 // &w.J. Any other value is its own root.
-func rootAndPath(v ssa.Value) (root ssa.Value, path string) {
-	root = valueOf(v)
+func (st *state) rootAndPath(v ssa.Value) (root ssa.Value, path string) {
+	root = st.valueOf(v)
 	for at := root; ; at = root {
 		switch x := at.(type) {
 		case *ssa.FieldAddr:
-			root = valueOf(x.X)
+			root = st.valueOf(x.X)
 		case *ssa.IndexAddr:
 			if _, ok := x.Index.(*ssa.Const); ok {
-				root = valueOf(x.X)
+				root = st.valueOf(x.X)
 			}
 		}
 		if root == at {
-			path, _ = pathFrom(v, root)
+			path, _ = st.pathFrom(v, root)
 			return root, path
 		}
 	}
@@ -464,7 +464,7 @@ type paramOf struct {
 // touches returns what ins does for certain with the memory at v: itself, in a function of this package that it
 // calls, or on a goroutine that it starts.
 func (st *state) touches(ins ssa.Instruction, v ssa.Value) []touch {
-	if a, ok := accessAt(ins, v); ok {
+	if a, ok := st.accessAt(ins, v); ok {
 		return []touch{a}
 	}
 	var cc *ssa.CallCommon
@@ -483,12 +483,12 @@ func (st *state) touches(ins ssa.Instruction, v ssa.Value) []touch {
 	if fn := cc.StaticCallee(); fn != nil && startsNow(fn) && len(args) == 2 {
 		f, args = args[1], nil
 	}
-	if valueOf(f) == v {
+	if st.valueOf(f) == v {
 		return []touch{called}
 	}
 	var out []touch
 	var fn *ssa.Function
-	switch f := valueOf(f).(type) {
+	switch f := st.valueOf(f).(type) {
 	case *ssa.Function:
 		fn = f
 	case *ssa.MakeClosure:
@@ -511,7 +511,7 @@ func (st *state) touches(ins ssa.Instruction, v ssa.Value) []touch {
 		if k >= len(fn.Params) {
 			break
 		}
-		if path, ok := pathFrom(a, v); ok {
+		if path, ok := st.pathFrom(a, v); ok {
 			out = append(out, below(path, st.touchesIn(fn, fn.Params[k]))...)
 		}
 	}
@@ -530,7 +530,7 @@ func (st *state) touchesIn(fn *ssa.Function, v ssa.Value) (out []touch) {
 	st.touchCache[key] = nil // of a function that calls itself nothing is known
 	straight(fn.Blocks[0], 0, noSide, func(ins ssa.Instruction) bool {
 		waits := st.mayWait(ins)
-		if call, ok := ins.(*ssa.Call); !waits || ok && !call.Call.IsInvoke() && valueOf(call.Call.Value) == v {
+		if call, ok := ins.(*ssa.Call); !waits || ok && !call.Call.IsInvoke() && st.valueOf(call.Call.Value) == v {
 			out = appendNew(out, st.touches(ins, v)) // v itself may wait, but it is called
 		}
 		return !waits
@@ -577,7 +577,7 @@ func (st *state) startedWith(fn *ssa.Function, i int) []touch {
 		found := false
 		if _, called := c.(*ssa.Call); called && callee != nil {
 			for k, a := range c.Common().Args {
-				if path, ok := pathFrom(a, v); ok {
+				if path, ok := st.pathFrom(a, v); ok {
 					as := below(path, st.startedWith(canonicalBodyFn(callee), k))
 					out = appendNew(out, as)
 					found = found || len(as) > 0
@@ -643,7 +643,7 @@ func (st *state) handedOver(call *ssa.Call) []handedTo {
 			out = append(out, st.capturedUses(args, h.arg, to)...)
 		}
 		if as = slices.DeleteFunc(slices.Clone(as), func(a touch) bool { return a == called }); len(as) > 0 {
-			root, path := rootAndPath(args[h.arg])
+			root, path := st.rootAndPath(args[h.arg])
 			out = append(out, handedTo{arg: h.arg, v: root, to: to, does: below(path, as)})
 		}
 	}
@@ -687,25 +687,25 @@ func (st *state) handedTarget(call *ssa.Call, v ssa.Value, h handover) (*ssa.Fun
 // capturedUses returns what a call of args[arg], if that is a closure made here, does for certain with each variable that it
 // captures and with what such a variable holds, if it is set once.
 func (st *state) capturedUses(args []ssa.Value, arg int, to *ssa.Function) (out []handedTo) {
-	mc, ok := valueOf(args[arg]).(*ssa.MakeClosure)
+	mc, ok := st.valueOf(args[arg]).(*ssa.MakeClosure)
 	if !ok {
 		return nil
 	}
 	add := func(fn *ssa.Function, inside, outside ssa.Value) {
 		if as := st.touchesIn(fn, inside); len(as) > 0 {
-			root, path := rootAndPath(outside)
+			root, path := st.rootAndPath(outside)
 			out = append(out, handedTo{arg: arg, v: root, to: to, does: below(path, as), captured: true})
 		}
 	}
 	fn := mc.Fn.(*ssa.Function)
 	if m := canonicalBodyFn(methodBehind(fn)); m != nil && len(m.Params) > 0 { // p.work
-		add(m, m.Params[0], valueOf(mc.Bindings[0]))
+		add(m, m.Params[0], st.valueOf(mc.Bindings[0]))
 		return out
 	}
 	for i, b := range mc.Bindings {
 		add(fn, fn.FreeVars[i], b)
-		if set := setOnce(boundValue(b)); set != nil {
-			add(fn, valueOf(set), valueOf(set))
+		if set := st.setOnce(st.boundValue(b)); set != nil {
+			add(fn, st.valueOf(set), st.valueOf(set))
 		}
 	}
 	return out

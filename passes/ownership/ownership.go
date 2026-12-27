@@ -323,6 +323,10 @@ type state struct {
 	startedCache  map[paramOf][]touch
 	touchCache    map[paramOf][]touch
 	waiting       map[*ssa.Function]bool
+	// setCells and makers cache setOnce and makerOf, which go over all uses of a variable and all of a function. They are
+	// asked for each instruction after each call that hands something over.
+	setCells map[*ssa.Alloc]ssa.Value
+	makers   map[*ssa.Function]*ssa.MakeClosure
 	// failsCache and startsCache cache failsWith and startsOf.
 	failsCache  map[forwardOf]bool
 	startsCache map[paramOf]*startWalk

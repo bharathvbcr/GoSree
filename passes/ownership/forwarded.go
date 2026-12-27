@@ -102,7 +102,7 @@ func (st *state) forwardedMove(g *graph, t transfer) *forwardedMove {
 				return nil
 			}
 			for _, s := range w.starts {
-				s.groups = mapPlaces(s.groups, fn, func(i int) ssa.Value {
+				s.groups = st.mapPlaces(s.groups, fn, func(i int) ssa.Value {
 					if i == 0 && bound != nil {
 						return bound
 					}
@@ -134,7 +134,7 @@ func (st *state) forwardedMove(g *graph, t transfer) *forwardedMove {
 
 // mapPlaces returns the places of fn as the function that calls it sees them, where arg says what fn is given. A place
 // that the caller does not see is left out.
-func mapPlaces(ps []place, fn *ssa.Function, arg func(int) ssa.Value) []place {
+func (st *state) mapPlaces(ps []place, fn *ssa.Function, arg func(int) ssa.Value) []place {
 	var out []place
 	for _, p := range ps {
 		param, ok := p.root.(*ssa.Parameter)
@@ -146,7 +146,7 @@ func mapPlaces(ps []place, fn *ssa.Function, arg func(int) ssa.Value) []place {
 		if a == nil {
 			continue
 		}
-		q := placeOf(a)
+		q := st.placeOf(a)
 		if p.field != nil {
 			if q.field != nil {
 				continue
@@ -232,7 +232,7 @@ func (w *startWalk) start(g *graph, fn *ssa.Function, p ssa.Value, ins ssa.Instr
 	_, started := ins.(*ssa.Go)
 	if callee := cc.StaticCallee(); callee != nil && !started {
 		if startsNow(callee) && len(args) == 2 {
-			started, group, f, args = true, []place{placeOf(args[0])}, args[1], nil
+			started, group, f, args = true, []place{w.st.placeOf(args[0])}, args[1], nil
 		}
 	}
 	if !started {
@@ -242,7 +242,7 @@ func (w *startWalk) start(g *graph, fn *ssa.Function, p ssa.Value, ins ssa.Instr
 		}
 		found := false
 		for i, a := range args {
-			if i >= len(callee.Params) || valueOf(a) != p {
+			if i >= len(callee.Params) || w.st.valueOf(a) != p {
 				if g.val(a) != nil && w.st.summary(callee).transferKind(i) != transferNone {
 					return false
 				}
@@ -253,7 +253,7 @@ func (w *startWalk) start(g *graph, fn *ssa.Function, p ssa.Value, ins ssa.Instr
 				return false
 			}
 			for _, s := range in.starts {
-				s.groups = mapPlaces(s.groups, callee, func(i int) ssa.Value { return args[i] })
+				s.groups = w.st.mapPlaces(s.groups, callee, func(i int) ssa.Value { return args[i] })
 				w.starts = addStart(w.starts, s)
 				found = true
 			}
@@ -261,7 +261,7 @@ func (w *startWalk) start(g *graph, fn *ssa.Function, p ssa.Value, ins ssa.Instr
 		}
 		return found
 	}
-	body, mc := calledNow(f)
+	body, mc := w.st.calledNow(f)
 	if body == nil || len(body.Blocks) == 0 {
 		return false
 	}
@@ -276,7 +276,7 @@ func (w *startWalk) start(g *graph, fn *ssa.Function, p ssa.Value, ins ssa.Instr
 		}
 	}
 	for i, a := range args {
-		if valueOf(a) == p && i < len(body.Params) {
+		if w.st.valueOf(a) == p && i < len(body.Params) {
 			ps.pointer(body.Params[i], "")
 		} else if g.meets(a, p) {
 			ps.lost = true
@@ -303,8 +303,8 @@ func (g *graph) meets(v, w ssa.Value) bool {
 }
 
 // calledNow returns the function that f is, and the literal that makes it, if it captures something.
-func calledNow(f ssa.Value) (*ssa.Function, *ssa.MakeClosure) {
-	switch f := valueOf(f).(type) {
+func (st *state) calledNow(f ssa.Value) (*ssa.Function, *ssa.MakeClosure) {
+	switch f := st.valueOf(f).(type) {
 	case *ssa.Function:
 		return canonicalBodyFn(f), nil
 	case *ssa.MakeClosure:
@@ -327,8 +327,8 @@ func (st *state) doneIn(fn *ssa.Function, ins ssa.Instruction, body *ssa.Functio
 			return
 		}
 		if obj, ok := c.Common().StaticCallee().Object().(*types.Func); ok && obj.FullName() == "(*sync.WaitGroup).Done" {
-			p := placeOf(c.Common().Args[0])
-			if (p.field == nil || !st.wgFieldOK(p.field)) && !countedAt(fn, ins, p) {
+			p := st.placeOf(c.Common().Args[0])
+			if (p.field == nil || !st.wgFieldOK(p.field)) && !st.countedAt(fn, ins, p) {
 				return
 			}
 			if dones[p] == nil {
@@ -354,7 +354,7 @@ func (st *state) doneIn(fn *ssa.Function, ins ssa.Instruction, body *ssa.Functio
 	}
 	if mc != nil {
 		for i, v := range body.FreeVars {
-			if !isGroup(placeOf(mc.Bindings[i]).root.Type()) {
+			if !isGroup(st.placeOf(mc.Bindings[i]).root.Type()) {
 				add(v)
 			}
 		}
@@ -375,7 +375,7 @@ func (st *state) doneIn(fn *ssa.Function, ins ssa.Instruction, body *ssa.Functio
 
 // countedAt reports whether fn adds one to the WaitGroup at p before each time that it comes to start, the only
 // goroutine that it starts.
-func countedAt(fn *ssa.Function, start ssa.Instruction, p place) bool {
+func (st *state) countedAt(fn *ssa.Function, start ssa.Instruction, p place) bool {
 	starts, adds := 0, 0
 	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		if _, ok := ins.(*ssa.Go); ok {
@@ -389,7 +389,7 @@ func countedAt(fn *ssa.Function, start ssa.Instruction, p place) bool {
 			return
 		}
 		by, ok := c.Call.Args[1].(*ssa.Const)
-		if placeOf(c.Call.Args[0]) != p {
+		if st.placeOf(c.Call.Args[0]) != p {
 			return
 		}
 		again := ssautil.ReachableAfter(start)
@@ -428,11 +428,11 @@ type visit struct {
 
 // captured looks at free, which is what a literal sees of b, if that is the pointer p or a variable that holds it.
 func (w *partWalk) captured(free, b, p ssa.Value) bool {
-	if valueOf(b) == p {
+	if w.st.valueOf(b) == p {
 		w.pointer(free, "")
 		return true
 	}
-	if set := setOnce(boundValue(b)); set != nil && valueOf(set) == p {
+	if set := w.st.setOnce(w.st.boundValue(b)); set != nil && w.st.valueOf(set) == p {
 		w.variable(free)
 		return true
 	}
@@ -502,7 +502,7 @@ func (w *partWalk) pointer(v ssa.Value, path string) {
 				}
 				continue
 			}
-			if cell, ok := r.Addr.(*ssa.Alloc); ok && setOnce(cell) == v {
+			if cell, ok := r.Addr.(*ssa.Alloc); ok && w.st.setOnce(cell) == v {
 				if path == "" {
 					w.variable(cell)
 					continue
@@ -701,9 +701,9 @@ func boolSide(holds bool) int {
 }
 
 // pathRoot returns the variable or pointer that v is a part of by fields and constant indices.
-func pathRoot(v ssa.Value) ssa.Value {
+func (st *state) pathRoot(v ssa.Value) ssa.Value {
 	for {
-		v = valueOf(v)
+		v = st.valueOf(v)
 		switch x := v.(type) {
 		case *ssa.FieldAddr:
 			v = x.X
@@ -886,10 +886,10 @@ type known struct {
 }
 
 // conditionOf returns the value that decides cond, and whether cond is its negation.
-func conditionOf(cond ssa.Value) (ssa.Value, bool) {
+func (st *state) conditionOf(cond ssa.Value) (ssa.Value, bool) {
 	not := false
 	for {
-		cond = valueOf(cond)
+		cond = st.valueOf(cond)
 		u, ok := cond.(*ssa.UnOp)
 		if !ok || u.Op != token.NOT {
 			return cond, not
@@ -899,7 +899,7 @@ func conditionOf(cond ssa.Value) (ssa.Value, bool) {
 }
 
 // conditionsAt returns the branches that were taken for ins to run.
-func conditionsAt(ins ssa.Instruction) []known {
+func (st *state) conditionsAt(ins ssa.Instruction) []known {
 	var out []known
 	for b := ins.Block(); b != nil && b.Idom() != nil; b = b.Idom() {
 		d := b.Idom()
@@ -907,7 +907,7 @@ func conditionsAt(ins ssa.Instruction) []known {
 		if !ok || len(b.Preds) != 1 || d.Succs[0] == d.Succs[1] {
 			continue
 		}
-		cond, not := conditionOf(br.Cond)
+		cond, not := st.conditionOf(br.Cond)
 		out = append(out, known{cond, (b == d.Succs[0]) != not})
 	}
 	return out
@@ -929,9 +929,9 @@ func (st *state) forwardedJoins(g *graph, t transfer) joinSet {
 	for _, w := range st.waitsForAll(g, t, m) {
 		out.addInstr(w)
 	}
-	conds := conditionsAt(m.call)
+	conds := st.conditionsAt(m.call)
 	if len(m.sites) == 1 {
-		conds = append(conds, conditionsAt(m.sites[0])...)
+		conds = append(conds, st.conditionsAt(m.sites[0])...)
 	}
 	// A value set again before the use is another one.
 	var after func(ssa.Instruction) bool
@@ -976,7 +976,7 @@ func (st *state) forwardedJoins(g *graph, t transfer) joinSet {
 				failed.addEdge(cfgEdge{b, notNil})
 			}
 			// errors.Is(err, nil) is err == nil.
-			cond, not := conditionOf(br.Cond)
+			cond, not := st.conditionOf(br.Cond)
 			if c, ok := cond.(*ssa.Call); ok && isErrorsIs(c.Call.StaticCallee()) && c.Call.Args[0] == err {
 				if of, ok := c.Call.Args[1].(*ssa.Const); ok && of.IsNil() {
 					failed.addEdge(cfgEdge{b, b.Succs[boolSide(not)]})
@@ -986,7 +986,7 @@ func (st *state) forwardedJoins(g *graph, t transfer) joinSet {
 	}
 	for _, k := range conds {
 		for _, br := range flow.branches[k.cond] {
-			if cond, not := conditionOf(br.Cond); cond == k.cond {
+			if cond, not := st.conditionOf(br.Cond); cond == k.cond {
 				edges.addEdge(cfgEdge{br.Block(), br.Block().Succs[boolSide(k.holds == not)]})
 			}
 		}
@@ -1072,7 +1072,7 @@ func (st *state) exitsOf(fn *ssa.Function) *exitFlow {
 	f := &exitFlow{branches: map[ssa.Value][]*ssa.If{}}
 	st.flowCache[fn] = f
 	wait := func(to []waitAt, at ssa.Instruction, c ssa.CallInstruction) []waitAt {
-		w := waitAt{ins: at, groups: st.waitedBy(c), inside: waitedIn(c), args: c.Common().Args}
+		w := waitAt{ins: at, groups: st.waitedBy(c), inside: st.waitedIn(c), args: c.Common().Args}
 		if len(w.groups)+len(w.inside) == 0 {
 			return to
 		}
@@ -1085,7 +1085,7 @@ func (st *state) exitsOf(fn *ssa.Function) *exitFlow {
 				f.waits = wait(f.waits, ins, ins)
 			case *ssa.Defer:
 				f.deferred = wait(f.deferred, ins, ins)
-				if lit, _ := calledNow(ins.Call.Value); lit != nil && len(lit.Blocks) == 1 {
+				if lit, _ := st.calledNow(ins.Call.Value); lit != nil && len(lit.Blocks) == 1 {
 					for _, in := range lit.Blocks[0].Instrs {
 						if c, ok := in.(*ssa.Call); ok {
 							f.deferred = wait(f.deferred, ins, c)
@@ -1098,7 +1098,7 @@ func (st *state) exitsOf(fn *ssa.Function) *exitFlow {
 				if b.Succs[0] == b.Succs[1] {
 					continue
 				}
-				cond, not := conditionOf(ins.Cond)
+				cond, not := st.conditionOf(ins.Cond)
 				of := []ssa.Value{cond}
 				if v, _, _ := nilSide(ins); v != nil {
 					of = appendNew(of, []ssa.Value{v})
@@ -1164,7 +1164,7 @@ func (st *state) waitsForAll(g *graph, t transfer, m *forwardedMove) []ssa.Instr
 }
 
 // waitedIn returns the WaitGroups that the function called at c, one of this package, waits for before it returns.
-func waitedIn(c ssa.CallInstruction) []place {
+func (st *state) waitedIn(c ssa.CallInstruction) []place {
 	cc := c.Common()
 	callee := canonicalBodyFn(cc.StaticCallee())
 	if callee == nil || len(callee.Blocks) == 0 || len(callee.FreeVars) > 0 || mayRecover(callee) {
@@ -1177,10 +1177,10 @@ func waitedIn(c ssa.CallInstruction) []place {
 			return
 		}
 		if obj, ok := w.Call.StaticCallee().Object().(*types.Func); ok && obj.FullName() == "(*sync.WaitGroup).Wait" && beforeEveryReturn(callee, w) {
-			out = append(out, placeOf(w.Call.Args[0]))
+			out = append(out, st.placeOf(w.Call.Args[0]))
 		}
 	})
-	return mapPlaces(out, callee, func(i int) ssa.Value { return cc.Args[i] })
+	return st.mapPlaces(out, callee, func(i int) ssa.Value { return cc.Args[i] })
 }
 
 // forwardedUses returns which uses of what t has moved are none that can race: the part, the turn and the copy. It is
@@ -1194,9 +1194,9 @@ func (st *state) forwardedUses(g *graph, t transfer, joins joinSet) func(ssa.Ins
 	if !m.usesKnown {
 		uses = []touch{{"", true}}
 	}
-	q := &quietUses{st: st, known: m.usesKnown, v: valueOf(t.v), seen: map[ssa.Value]bool{}}
-	q.root = pathRoot(q.v)
-	prefix, ok := pathFrom(t.v, q.root)
+	q := &quietUses{st: st, known: m.usesKnown, v: st.valueOf(t.v), seen: map[ssa.Value]bool{}}
+	q.root = st.pathRoot(q.v)
+	prefix, ok := st.pathFrom(t.v, q.root)
 	if !ok {
 		return nil
 	}
@@ -1207,7 +1207,7 @@ func (st *state) forwardedUses(g *graph, t transfer, joins joinSet) func(ssa.Ins
 	q.joined = sync.OnceValue(func() map[ssa.Instruction]bool { return reachedFrom(m.call, joins) })
 	turn := func(ssa.Instruction) bool { return false }
 	if m.usesKnown {
-		if find := anotherTurn(m.call, q.v, joins, q.joined); find != nil && !st.outlasts(g, t, m, joins) {
+		if find := st.anotherTurn(m.call, q.v, joins, q.joined); find != nil && !st.outlasts(g, t, m, joins) {
 			// Nothing may be found by a pointer in the other element, which may lead to this one.
 			own := func(v ssa.Value) bool {
 				return (&quietUses{st: st, v: v, root: v, seen: map[ssa.Value]bool{}, call: m.call}).all(v)
@@ -1270,10 +1270,10 @@ func (q *quietUses) quiet(ins ssa.Instruction) bool {
 		// Two pointers, or one and nil, are compared.
 		return ins.Op == token.EQL || ins.Op == token.NEQ
 	case *ssa.ChangeType:
-		return valueOf(ins) == q.root && q.all(ins)
+		return q.st.valueOf(ins) == q.root && q.all(ins)
 	case *ssa.FieldAddr, *ssa.IndexAddr:
 		v := ins.(ssa.Value)
-		path, ok := pathFrom(v, q.root)
+		path, ok := q.st.pathFrom(v, q.root)
 		if !ok {
 			return false
 		}
@@ -1282,14 +1282,14 @@ func (q *quietUses) quiet(ins ssa.Instruction) bool {
 		if ins.Op != token.MUL {
 			return false
 		}
-		if valueOf(ins) == q.root {
+		if q.st.valueOf(ins) == q.root {
 			return q.all(ins)
 		}
 		// A pointer that is found in another part may lead back to the argument.
-		a, ok := accessAt(ins, q.root)
+		a, ok := q.st.accessAt(ins, q.root)
 		return ok && !q.conflicts(a) && (plainMemory(ins.Type()) || !followed(ins)) || !loads(ins)
 	case *ssa.Store:
-		if valueOf(ins.Val) == q.v {
+		if q.st.valueOf(ins.Val) == q.v {
 			if !q.waits {
 				return false
 			}
@@ -1303,7 +1303,7 @@ func (q *quietUses) quiet(ins ssa.Instruction) bool {
 		if storesItself(ins) {
 			return true
 		}
-		a, ok := accessAt(ins, q.root)
+		a, ok := q.st.accessAt(ins, q.root)
 		_, constant := ins.Val.(*ssa.Const)
 		return ok && !q.conflicts(a) && (constant || plainMemory(ins.Val.Type()))
 	case *ssa.Slice:
@@ -1328,7 +1328,7 @@ func (q *quietUses) quiet(ins ssa.Instruction) bool {
 			if plainMemory(a.Type()) {
 				continue
 			}
-			path, ok := pathFrom(a, q.root)
+			path, ok := q.st.pathFrom(a, q.root)
 			if !ok || i >= len(callee.Params) {
 				return false
 			}
@@ -1415,7 +1415,7 @@ func reachedFrom(ins ssa.Instruction, joins joinSet) map[ssa.Instruction]bool {
 // another turn of the loop over it, or nil if that is not known. Before a wait the loop must run only once, over one
 // slice: joined returns what runs then. The elements of one slice are taken to be different, unless it is seen that one
 // value was put in twice.
-func anotherTurn(call *ssa.Call, v ssa.Value, joins joinSet, joined func() map[ssa.Instruction]bool) func(ssa.Instruction) bool {
+func (st *state) anotherTurn(call *ssa.Call, v ssa.Value, joins joinSet, joined func() map[ssa.Instruction]bool) func(ssa.Instruction) bool {
 	if x, ok := v.(*ssa.Extract); ok {
 		next, ok := x.Tuple.(*ssa.Next)
 		if !ok || next.IsString {
@@ -1430,7 +1430,7 @@ func anotherTurn(call *ssa.Call, v ssa.Value, joins joinSet, joined func() map[s
 		v = load.X
 	}
 	at, ok := v.(*ssa.IndexAddr)
-	if !ok || holdsTwice(at.X) {
+	if !ok || st.holdsTwice(at.X) {
 		return nil
 	}
 	index, ok := at.Index.(ssa.Instruction)
@@ -1441,13 +1441,13 @@ func anotherTurn(call *ssa.Call, v ssa.Value, joins joinSet, joined func() map[s
 	if len(begins) == 0 || slices.ContainsFunc(begins, func(b *ssa.BasicBlock) bool { return joined()[lastInstr(b)] }) {
 		return nil
 	}
-	of := valueOf(at.X)
+	of := st.valueOf(at.X)
 	for {
 		field, ok := of.(*ssa.FieldAddr)
 		if !ok {
 			break
 		}
-		of = valueOf(field.X)
+		of = st.valueOf(field.X)
 	}
 	if ins, ok := of.(ssa.Instruction); ok && joined()[ins] {
 		return nil // it may be another slice in every turn
@@ -1462,10 +1462,10 @@ func anotherTurn(call *ssa.Call, v ssa.Value, joins joinSet, joined func() map[s
 		}
 		if load, ok := ins.(*ssa.UnOp); ok && load.Op == token.MUL {
 			from, ok := load.X.(*ssa.IndexAddr)
-			return ok && valueOf(from.X) == valueOf(at.X) && from.Index == at.Index
+			return ok && st.valueOf(from.X) == st.valueOf(at.X) && from.Index == at.Index
 		}
 		find, ok := ins.(*ssa.IndexAddr)
-		return ok && valueOf(find.X) == valueOf(at.X) && find.Index == at.Index
+		return ok && st.valueOf(find.X) == st.valueOf(at.X) && find.Index == at.Index
 	}
 }
 
@@ -1514,8 +1514,8 @@ func countsFrom(i ssa.Value) []*ssa.BasicBlock {
 }
 
 // holdsTwice reports whether s is made by a literal here that has one value twice.
-func holdsTwice(s ssa.Value) bool {
-	slice, ok := valueOf(s).(*ssa.Slice)
+func (st *state) holdsTwice(s ssa.Value) bool {
+	slice, ok := st.valueOf(s).(*ssa.Slice)
 	if !ok {
 		return false
 	}
@@ -1528,7 +1528,7 @@ func holdsTwice(s ssa.Value) bool {
 		if at, ok := r.(*ssa.IndexAddr); ok {
 			for _, r := range *at.Referrers() {
 				if store, ok := r.(*ssa.Store); ok {
-					if v := valueOf(store.Val); slices.Contains(vals, v) {
+					if v := st.valueOf(store.Val); slices.Contains(vals, v) {
 						return true
 					} else {
 						vals = append(vals, v)

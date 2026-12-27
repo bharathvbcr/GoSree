@@ -2,7 +2,9 @@ package ownership
 
 import (
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/gosree/internal/sharedstd/analysistest"
 )
@@ -838,4 +840,67 @@ func captured() {
 	}
 	defer cleanup()
 	analysistest.Run(t, dir, Analyzer, "two")
+}
+
+// TestHandedOverManyTimes: a function with many calls that hand something over, each of which is followed to the end of the
+// function. Whether a variable is set once was found out anew at each step, over all its uses, which took 43 s for these 600 lines.
+// The bound is against a tenth of the lines, analysed just before, so that it holds on a busy machine too.
+func TestHandedOverManyTimes(t *testing.T) {
+	t.Parallel()
+	analyse := func(lines int) time.Duration {
+		dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+			"lib/lib.go": `package lib
+
+import "sync"
+
+type S struct {
+	mu sync.Mutex
+	N  int
+}
+
+type W struct {
+	A, B S
+	N    int
+}
+
+func Put(p interface{ Put(*S) }, s *S) { p.Put(s) }
+
+func Run(e interface{ Go(func()) }, f func()) { e.Go(f) }
+`,
+			"many/many.go": `package many
+
+import (
+	"sync"
+
+	"lib"
+)
+
+type group struct{ wg sync.WaitGroup }
+
+func (g *group) Go(f func()) { g.wg.Go(f) } // want Go:"ownership summary"
+
+func (g *group) Put(s *lib.S) { g.wg.Go(func() { println(s.N) }) } // want Put:"ownership summary" "SAFE002"
+
+func many() {
+	g, w := &group{}, &lib.W{}
+` + strings.Repeat("\tlib.Put(g, &w.A); w.N++; lib.Run(g, func() { w.B.N++ })\n", lines) + `	w.N++
+	lib.Run(g, func() { w.N++ })
+	w.N++ // want "SAFE003: .* is used after it was captured by a function passed to"
+	g.wg.Wait()
+}
+`,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+		start := time.Now()
+		analysistest.Run(t, dir, Analyzer, "many")
+		return time.Since(start)
+	}
+	few := analyse(60)
+	many := analyse(600)
+	if limit := 3*few + 20*time.Second; many > limit {
+		t.Errorf("600 lines took %s and 60 took %s (want under %s)", many, few, limit)
+	}
 }

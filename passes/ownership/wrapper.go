@@ -110,7 +110,7 @@ type place struct {
 }
 
 // placeOf follows v back through variables that are set once, captures and at most one field selection.
-func placeOf(v ssa.Value) place {
+func (st *state) placeOf(v ssa.Value) place {
 	var field *types.Var
 	for {
 		switch x := v.(type) {
@@ -124,13 +124,13 @@ func placeOf(v ssa.Value) place {
 			if x.Op != token.MUL {
 				return place{v, field}
 			}
-			set := setOnce(boundValue(x.X))
+			set := st.setOnce(st.boundValue(x.X))
 			if set == nil {
 				return place{v, field}
 			}
 			v = set
 		case *ssa.FreeVar:
-			b := boundValue(x)
+			b := st.boundValue(x)
 			if b == v {
 				return place{v, field}
 			}
@@ -142,13 +142,13 @@ func placeOf(v ssa.Value) place {
 }
 
 // boundValue returns what a captured variable is bound to where its closure is made, or v.
-func boundValue(v ssa.Value) ssa.Value {
+func (st *state) boundValue(v ssa.Value) ssa.Value {
 	for {
 		fv, ok := v.(*ssa.FreeVar)
 		if !ok {
 			return v
 		}
-		mc := makerOf(fv.Parent())
+		mc := st.makerOf(fv.Parent())
 		if mc == nil {
 			return v
 		}
@@ -157,7 +157,11 @@ func boundValue(v ssa.Value) ssa.Value {
 }
 
 // makerOf returns the one instruction that makes closure fn, or nil.
-func makerOf(fn *ssa.Function) *ssa.MakeClosure {
+func (st *state) makerOf(fn *ssa.Function) *ssa.MakeClosure {
+	return remember(&st.makers, fn, func() *ssa.MakeClosure { return findMaker(fn) })
+}
+
+func findMaker(fn *ssa.Function) *ssa.MakeClosure {
 	if fn.Parent() == nil {
 		return nil
 	}
@@ -177,11 +181,15 @@ func makerOf(fn *ssa.Function) *ssa.MakeClosure {
 
 // setOnce returns the value of a local variable that is stored once, before anything else is done with it, and
 // then only loaded, here or in closures; or nil.
-func setOnce(cell ssa.Value) ssa.Value {
+func (st *state) setOnce(cell ssa.Value) ssa.Value {
 	a, ok := cell.(*ssa.Alloc)
 	if !ok {
 		return nil
 	}
+	return remember(&st.setCells, a, func() ssa.Value { return findSet(a) })
+}
+
+func findSet(a *ssa.Alloc) ssa.Value {
 	var store *ssa.Store
 	var loadedOnly func(v ssa.Value) bool
 	loadedOnly = func(v ssa.Value) bool {
@@ -253,11 +261,11 @@ func (st *state) usesOfWG(fn *ssa.Function, is func(ssa.Value) bool) *wgUses {
 			switch ins := ins.(type) {
 			case *ssa.DebugRef:
 			case *ssa.MakeClosure: // the literal is looked at in its turn
-				if makerOf(ins.Fn.(*ssa.Function)) != ins {
+				if st.makerOf(ins.Fn.(*ssa.Function)) != ins {
 					u.other = true
 				}
 			case *ssa.Store:
-				if ins.Val != *op || setOnce(ins.Addr) == nil {
+				if ins.Val != *op || st.setOnce(ins.Addr) == nil {
 					u.other = true
 				}
 			case ssa.CallInstruction:
@@ -309,13 +317,13 @@ func (u *wgUses) call(st *state, in *ssa.Function, ins ssa.CallInstruction, wg s
 // balanced reports whether each Done is one that an Add before it, by the same call of the function, was for:
 // each Done is in a goroutine that is started once, and the Adds, which all come first, add up to the number
 // of these goroutines. Then Wait on the group waits for each of them.
-func (u *wgUses) balanced() bool {
+func (u *wgUses) balanced(st *state) bool {
 	if u.other {
 		return false
 	}
 	var starts []ssa.Instruction
 	for in, dones := range u.dones {
-		mc := makerOf(in)
+		mc := st.makerOf(in)
 		if in.Parent() != u.fn || mc == nil {
 			return false
 		}
@@ -381,14 +389,14 @@ func (st *state) wgFieldOK(field *types.Var) bool {
 		}
 		roots := map[ssa.Value]bool{}
 		u := st.usesOfWG(fn, func(v ssa.Value) bool {
-			p := placeOf(v)
+			p := st.placeOf(v)
 			if p.field != field {
 				return false
 			}
 			roots[p.root] = true
 			return true
 		})
-		if !u.balanced() || (len(u.adds) > 0 && len(roots) != 1) {
+		if !u.balanced(st) || (len(u.adds) > 0 && len(roots) != 1) {
 			return false
 		}
 	}
@@ -487,7 +495,7 @@ func (st *state) computeWrapper(fn *ssa.Function) *wrapperEffects {
 			return i, "", true
 		}
 		return i, "", isWaitGroupPtr(p.root.Type()) &&
-			st.usesOfWG(fn, func(v ssa.Value) bool { return placeOf(v) == p }).balanced()
+			st.usesOfWG(fn, func(v ssa.Value) bool { return st.placeOf(v) == p }).balanced(st)
 	}
 
 	for i, p := range fn.Params {
@@ -553,7 +561,7 @@ func (st *state) waitedBy(c ssa.CallInstruction) []place {
 	if obj, ok := callee.Object().(*types.Func); ok {
 		switch obj.FullName() {
 		case "(*sync.WaitGroup).Wait", "(*golang.org/x/sync/errgroup.Group).Wait":
-			return []place{placeOf(cc.Args[0])}
+			return []place{st.placeOf(cc.Args[0])}
 		}
 	}
 	w := st.wrapperOf(callee)
@@ -562,7 +570,7 @@ func (st *state) waitedBy(c ssa.CallInstruction) []place {
 	}
 	var out []place
 	for _, e := range w.waits {
-		if p, ok := groupArg(cc, callee, e.sync, e.field); ok {
+		if p, ok := st.groupArg(cc, callee, e.sync, e.field); ok {
 			out = append(out, p)
 		}
 	}
@@ -570,11 +578,11 @@ func (st *state) waitedBy(c ssa.CallInstruction) []place {
 }
 
 // groupArg returns the group that field, or "", of argument i of a call of callee is.
-func groupArg(cc *ssa.CallCommon, callee *ssa.Function, i int, field string) (place, bool) {
+func (st *state) groupArg(cc *ssa.CallCommon, callee *ssa.Function, i int, field string) (place, bool) {
 	if i < 0 || i >= len(cc.Args) {
 		return place{}, false
 	}
-	p := placeOf(cc.Args[i])
+	p := st.placeOf(cc.Args[i])
 	if field == "" {
 		return p, true
 	}
@@ -605,7 +613,7 @@ func (st *state) startSites(fn *ssa.Function, p *ssa.Parameter) (sites []startSi
 	byLiteral := map[*ssa.Function]int{}
 	is := func(v ssa.Value) bool {
 		_, ok := v.Type().Underlying().(*types.Signature)
-		return ok && placeOf(v) == place{root: p}
+		return ok && st.placeOf(v) == place{root: p}
 	}
 	family(fn, func(in *ssa.Function, ins ssa.Instruction) {
 		for _, op := range ins.Operands(nil) {
@@ -616,10 +624,10 @@ func (st *state) startSites(fn *ssa.Function, p *ssa.Parameter) (sites []startSi
 			case *ssa.DebugRef, *ssa.BinOp:
 				continue
 			case *ssa.MakeClosure:
-				all = all && makerOf(x.Fn.(*ssa.Function)) == x
+				all = all && st.makerOf(x.Fn.(*ssa.Function)) == x
 				continue
 			case *ssa.Store:
-				all = all && x.Val == *op && setOnce(x.Addr) != nil
+				all = all && x.Val == *op && st.setOnce(x.Addr) != nil
 				continue
 			case ssa.CallInstruction:
 				if in == fn {
@@ -632,7 +640,7 @@ func (st *state) startSites(fn *ssa.Function, p *ssa.Parameter) (sites []startSi
 						sites[i].calls = append(sites[i].calls, ins)
 						continue
 					}
-					if mc := makerOf(in); mc != nil {
+					if mc := st.makerOf(in); mc != nil {
 						if s, ok := st.soleStart(mc); ok {
 							s.in, s.calls = in, []ssa.Instruction{ins}
 							byLiteral[in] = len(sites)
@@ -675,7 +683,7 @@ func (st *state) startAt(ins ssa.Instruction, f ssa.Value) (startSite, bool) {
 		}
 		s.repeated = sp.Repeated
 		if recv := sp.receiver(); recv != nil {
-			s.group = placeOf(recv)
+			s.group = st.placeOf(recv)
 		}
 		return s, true
 	}
@@ -692,7 +700,7 @@ func (st *state) startAt(ins ssa.Instruction, f ssa.Value) (startSite, bool) {
 	if !ok {
 		return s, false
 	}
-	s.group, _ = groupArg(&c.Call, callee, e.sync, e.field)
+	s.group, _ = st.groupArg(&c.Call, callee, e.sync, e.field)
 	return s, true
 }
 
@@ -707,7 +715,7 @@ func (st *state) doneAfter(s startSite, group func(place) (int, string, bool)) (
 				continue
 			}
 			if obj, ok := ci.Common().StaticCallee().Object().(*types.Func); ok && obj.FullName() == "(*sync.WaitGroup).Done" {
-				p := placeOf(ci.Common().Args[0])
+				p := st.placeOf(ci.Common().Args[0])
 				if len(dones[p]) == 0 {
 					order = append(order, p)
 				}
@@ -790,7 +798,7 @@ func (st *state) wrapperJoins(fn *ssa.Function, sp spawnSite, e startEffect) []s
 	if !ok {
 		return nil
 	}
-	group, ok := groupArg(&start.Call, start.Call.StaticCallee(), e.sync, e.field)
+	group, ok := st.groupArg(&start.Call, start.Call.StaticCallee(), e.sync, e.field)
 	if !ok {
 		return nil
 	}
