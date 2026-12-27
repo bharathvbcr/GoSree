@@ -1,6 +1,8 @@
 package ownership_test
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/gosree/internal/sharedstd/analysistest"
@@ -111,6 +113,79 @@ func swap(e struct{ a, b *item }, n int) {
 
 func toSwap() { swap(struct{ a, b *item }{cur.Load(), &item{}}, 1) }
 
+type myErr struct {
+	error
+	n int
+}
+
+type failed struct {
+	err error
+	it  *item
+}
+
+var cfail atomic.Pointer[failed]
+
+func errField(f failed) { f.err.(*myErr).n++ } // want "SAFE005: write through shared value loaded from .*Pointer"
+
+func toErrField() { errField(*cfail.Load()) }
+
+func errAny(a any) { a.(*myErr).n++ } // want "SAFE005: write through shared value loaded from .*Pointer"
+
+func toErrAny() { errAny(cfail.Load().err) }
+
+type onlyErr struct{ err error }
+
+var conly atomic.Pointer[onlyErr]
+
+func errStructAny(a any) { a.(onlyErr).err.(*myErr).n++ } // want "SAFE005: write through shared value loaded from .*Pointer"
+
+func toErrStructAny() { errStructAny(*conly.Load()) }
+
+func maybe(a any) { a.(entry).it.n++ } // want "SAFE005: write through shared value loaded from .*Pointer"
+
+func toMaybe(b bool) {
+	var a any = entry{cur.Load()}
+	if b {
+		a = nil
+	}
+	maybe(a)
+}
+
+type wrapped struct{ in incer }
+
+type inner struct{ it *item }
+
+func (i inner) inc() { i.it.n++ } // want "SAFE005: write through shared value loaded from .*Pointer"
+
+func (w wrapped) inc() { w.in.inc() }
+
+func act(i incer) { i.inc() }
+
+func toWrapped() { act(wrapped{inner{cur.Load()}}) }
+
+func anyResult(b bool) (r any) {
+	if b {
+		r = entry{cur.Load()}
+	}
+	return r
+}
+
+func useAnyResult() { anyResult(true).(entry).it.n++ } // want "SAFE005: write through shared value loaded from .*Pointer"
+
+func ofSlice(a any) { a.(entry).it.n++ } // want "SAFE005: write through shared value loaded from .*Pointer"
+
+func toOfSlice() { ofSlice([]any{entry{cur.Load()}}[0]) }
+
+func cleanBox(a any) { a.(kv).own.n++ }
+
+func toCleanBox(b bool) {
+	var a any = kv{"a", cur.Load(), &item{}}
+	if b {
+		a = nil
+	}
+	cleanBox(a)
+}
+
 func otherPackage() {
 	b.Bump(b.KV{"a", ext.Load()}) // want "SAFE005: shared value loaded from .* is passed to .*Bump, which writes it"
 	b.KV{"a", ext.Load()}.Inc()   // want "SAFE005: shared value loaded from .* is passed to .*Inc, which writes it"
@@ -141,4 +216,27 @@ func TestSharedLoadInStruct(t *testing.T) {
 	}
 	t.Cleanup(cleanup)
 	analysistest.Run(t, dir, ownership.Analyzer, "a")
+}
+
+// TestSharedLoadPartsAreBounded: each turn of grow doubles the fields that lead to the loaded memory, and
+// the analysis did not end. The second program builds the same shape without a loop and holds nothing
+// loaded in it: with few interface values to look into, the call says that it was not followed.
+func TestSharedLoadPartsAreBounded(t *testing.T) {
+	const head = "package walk\n\nimport \"sync/atomic\"\n\ntype item struct{ n int }\n\nvar cur atomic.Pointer[item]\n\ntype node struct{ l, r, v any }\n\n"
+	analyseWalk(t, head+`func grow(x any, n int) any {
+	if n == 0 {
+		return x
+	}
+	return grow(node{l: x, r: x}, n-1)
+}
+
+func run() { grow(node{v: cur.Load()}, 3).(node).v.(*item).n++ } // want "SAFE005: write through shared value loaded from .*Pointer"
+`)
+	var b strings.Builder
+	b.WriteString(head + "func use(any) {}\n\nfunc run() {\n\t_ = cur.Load()\n\tvar x0 any = node{}\n")
+	for i := range 40 {
+		fmt.Fprintf(&b, "\tvar x%d any = node{l: x%d, r: x%d}\n", i+1, i, i)
+	}
+	b.WriteString("\tuse(x40) // want \"SAFE005: where a value used here comes from could not be followed to the end .*more than 256 structs in interfaces\"\n}\n")
+	analyseWalk(t, b.String())
 }

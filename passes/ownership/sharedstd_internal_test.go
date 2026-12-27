@@ -19,6 +19,7 @@ var limits = map[string]*int{
 	"handlerStepLimit":   &handlerStepLimit,
 	"rootSolveBudget":    &rootSolveBudget,
 	"rootWalkBudget":     &rootWalkBudget,
+	"sharedPartBudget":   &sharedPartBudget,
 	"summaryIterBudget":  &summaryIterBudget,
 	"useAfterStepBudget": &useAfterStepBudget,
 }

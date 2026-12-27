@@ -2423,6 +2423,16 @@ type sharedPart struct {
 // interface that holds the struct.
 type sharedAt func(v ssa.Value, p *accessPath) []sharedPart
 
+// sharedPartBudget is how many parts are kept for one value, and how many interface values one question
+// is followed into (boxes). A recursive function that puts its argument into two fields of a new struct
+// doubles the parts at every turn:
+//
+//	func grow(x any, n int) any { ...; return grow(node{l: x, r: x}, n-1) }
+//
+// Past the budget the whole value is taken to be shared, which reports more and never less; a question
+// that has more interface values to look into is reported as cut (sharedLoadCut).
+var sharedPartBudget = 256
+
 // checkSharedLoadWrites enforces the read-only `\imm` capability on values loaded from shared
 // concurrent containers (`(*sync/atomic.Pointer[T]).Load`/`Swap`, `(*sync/atomic.Value).Load`/`Swap`,
 // `(*sync.Map).Load`/`LoadAndDelete`/`LoadOrStore`/`Swap`) across static, closure, higher-order,
@@ -2454,6 +2464,7 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 		if len(shared[fn][v]) == known {
 			return
 		}
+		shared[fn][v] = foldParts(shared[fn][v])
 		if !enqueued[fn] {
 			enqueued[fn] = true
 			queue = append(queue, fn)
@@ -2726,29 +2737,58 @@ func (st *state) sharedParts(v ssa.Value, at sharedAt) []sharedPart {
 			break
 		}
 	}
-	if st.cls.Shareable(v.Type()) {
-		return nil
+	parts := valueParts(v.Type())
+	if len(parts) > sharedPartBudget {
+		if orig, ok := written(at(v, nil)); ok {
+			return []sharedPart{{orig: orig}}
+		}
 	}
 	var out []sharedPart
-	for _, part := range valueParts(v.Type()) {
-		if st.cls.Shareable(part.t) {
+	for _, part := range parts {
+		// An interface that is taken for shareable, such as error, may hold memory that is not, and so
+		// may a struct made of such interfaces.
+		if !types.IsInterface(part.t) && st.cls.Shareable(part.t) {
 			continue
 		}
 		for _, s := range at(v, part.path) {
 			out = append(out, sharedPart{part.then(s.path), s.orig})
 		}
+		if len(out) > sharedPartBudget {
+			break
+		}
 	}
-	return out
+	return foldParts(out)
+}
+
+// foldParts returns parts, or the whole value for them when there are more than sharedPartBudget.
+func foldParts(parts []sharedPart) []sharedPart {
+	if len(parts) > sharedPartBudget {
+		return []sharedPart{{orig: parts[0].orig}}
+	}
+	return parts
 }
 
 // sharedLoadAt is sharedAt for a function in which shared holds what is known to lead to loaded shared
 // memory.
 func (st *state) sharedLoadAt(v ssa.Value, p *accessPath, shared map[ssa.Value][]sharedPart) []sharedPart {
+	left := sharedPartBudget
+	return st.sharedLoadIn(v, p, shared, map[*ssa.MakeInterface]bool{}, &left)
+}
+
+// sharedLoadIn is sharedLoadAt with the interface values that are being looked into, so that a loop ends,
+// and how many more may be.
+func (st *state) sharedLoadIn(v ssa.Value, p *accessPath, shared map[ssa.Value][]sharedPart, in map[*ssa.MakeInterface]bool, left *int) []sharedPart {
 	if st.sharedLoadExempt(v) {
 		return nil
 	}
 	var out []sharedPart
+	// The structs put in an interface that p ends at. A walk goes on into one for the whole struct, and
+	// not for what its fields point to.
+	var boxes []*ssa.MakeInterface
 	st.sharedLoadWalk().each(v, p, func(v ssa.Value, p *accessPath) (done, stop bool) {
+		if m, ok := v.(*ssa.MakeInterface); ok && p == nil && !in[m] && composite(m.X.Type()) && !slices.Contains(boxes, m) {
+			boxes = append(boxes, m)
+		}
 		for _, part := range shared[v] {
 			if _, ok := p.under(part.path); ok {
 				out = []sharedPart{{orig: part.orig}}
@@ -2760,7 +2800,22 @@ func (st *state) sharedLoadAt(v ssa.Value, p *accessPath, shared map[ssa.Value][
 		}
 		return false, false
 	})
-	return out
+	if _, whole := written(out); whole {
+		return out
+	}
+	for _, m := range boxes {
+		if *left == 0 {
+			st.sharedLoadWalk().cut = true
+			break
+		}
+		*left--
+		in[m] = true
+		out = append(out, st.sharedParts(m.X, func(v ssa.Value, p *accessPath) []sharedPart {
+			return st.sharedLoadIn(v, p, shared, in, left)
+		})...)
+		delete(in, m)
+	}
+	return foldParts(out)
 }
 
 // sharedLoadExempt reports whether writes through v are left to other checks.
