@@ -1664,7 +1664,9 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
     loop when they are waited for with `wg.Add(1)` and `defer wg.Done()` in the loop, or by a channel. A `Wait` for goroutines
     that `Go` of a `sync.WaitGroup` or an `errgroup.Group` started is seen (`TestWaitAroundRangeBody`), but not if the
     `sync.WaitGroup` is used through a pointer (`wg := new(sync.WaitGroup)`), is a field of a struct, or is passed to the
-    literal that starts them, nor if the loop and the `Wait` are in a literal that captured the group. The assignment itself is reported too, as in a loop over a slice.
+    literal that starts them, nor if the function that `Go` starts makes a literal that uses captured variables and neither
+    defers it nor calls it in place once (`sort.Slice(x, func(i, j int) bool { return x[i] < x[j] })`, goroutines of its own
+    that it waits for): that may run later (`TestWaitAroundStartsMore`), nor if the loop and the `Wait` are in a literal that captured the group. The assignment itself is reported too, as in a loop over a slice.
 - SAFE008 leaves out writes under a mutex, or in a `Do`, in a struct that lies in a generic container of another package
   (`lib.Box[shard]`, with the elements by value), and does not see that a method of the container copies them (`box.Snapshot()`).
   In a `Do`, it does not see that a function returns memory that others hold (`s.table = defaults()`) and that is written there.
@@ -1723,7 +1725,13 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   `slices.Clone(c.Items)` or `append(v.Items, c.Items...)` where the elements are pointers, that sets the field to
   something else on one way, or that calls a function which is not in sight with memory; a function that runs two
   literals which each call the getter; and a helper that starts the function with a semaphore, in a goroutine that sends its
-  result on a channel, or by a function of another package that has no fact.
+  result on a channel, or by a function of another package that has no fact; a function that uses its parameter in any way,
+  also one that does not pick a part (`each(4, func(i int) { c.View().Labels["a"] = i })`); and a helper that gives the
+  function to another one for each run (`for range n { start(f) }`, `wg.Go(func() { recovered(f) })`), which may lock or wait
+  (`TestFilledResultRunTwiceApart`).
+- SAFE004 for the same, reported although only one goroutine writes at a time: a helper that runs the function on one
+  goroutine because of a number (`run(1, f)`, `g.SetLimit(1)`, `if i == 0 { f() }` in the goroutine) or of a flag
+  (`if !started { started = true; wg.Go(f) }` in a loop).
 - SAFE003: a pointer passed to a parameter of type `error` that the function captures in a goroutine it starts, and written
   after the call, is not reported, nor by `main`. One that the function sends on a channel is.
 - SAFE003, reported although the error is only read: an error that was given to a function which sends it on a channel, and is

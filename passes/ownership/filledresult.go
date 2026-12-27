@@ -3,7 +3,6 @@ package ownership
 import (
 	"go/token"
 	"go/types"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -819,9 +818,20 @@ type heldWrite struct {
 	read ssa.Instruction
 }
 
+// maxHeldPlace is how long a place may be that writesHeld follows into a call. Behind that nothing is said to be written.
+const maxHeldPlace = 200
+
+// heldAsk is a question of heldWrite.does: whether fn writes memory at place of its parameter i.
+type heldAsk struct {
+	fn    *ssa.Function
+	i     int
+	place string
+}
+
 // writesHeld reports whether the function of g, after ins, or from its start if ins is nil, writes memory that v leads to
-// at one of places, before it puts something else there. places hold in v, as HeldPlace.Path.
-func (st *state) writesHeld(g *graph, ins ssa.Instruction, v ssa.Value, places []string, captured func(*ssa.FreeVar) bool, seen map[*ssa.Function]bool) bool {
+// at one of places, before it puts something else there. places hold in v, as HeldPlace.Path. asked has the
+// answers for the functions that it calls, each looked at once, and false for one that is being looked at.
+func (st *state) writesHeld(g *graph, ins ssa.Instruction, v ssa.Value, places []string, captured func(*ssa.FreeVar) bool, asked map[heldAsk]bool) bool {
 	w := &heldWalk{st: st, active: map[ssa.Value]bool{}, captured: captured}
 	h := &heldWrite{st: st, g: g, w: w, root: v, active: map[ssa.Value]bool{}}
 	// A literal that is run later, or several times, may put something else there.
@@ -841,7 +851,7 @@ func (st *state) writesHeld(g *graph, ins ssa.Instruction, v ssa.Value, places [
 		for _, fn := range g.funcs() {
 			ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 				h.read = nil
-				switch h.does(ins, seen) {
+				switch h.does(ins, asked) {
 				case writesThere:
 					// Once it is read, it does not matter what is put there.
 					if h.read != nil {
@@ -868,7 +878,7 @@ const (
 )
 
 // does tells what ins does with the memory at h.place.
-func (h *heldWrite) does(ins ssa.Instruction, seen map[*ssa.Function]bool) int {
+func (h *heldWrite) does(ins ssa.Instruction, asked map[heldAsk]bool) int {
 	// A pointer on the way to the place that is put where it is not followed: what is stored through that is not seen.
 	var kept ssa.Value
 	switch x := ins.(type) {
@@ -942,10 +952,14 @@ func (h *heldWrite) does(ins ssa.Instruction, seen map[*ssa.Function]bool) int {
 			continue
 		}
 		does = setsAnew
-		if fn := fillBody(callee); len(fn.Blocks) > 0 && i < len(fn.Params) && !seen[fn] {
-			seen := maps.Clone(seen)
-			seen[fn] = true
-			if h.st.writesHeld(h.st.graphOf(fn), nil, fn.Params[i], []string{"*" + h.place[len(at):]}, func(*ssa.FreeVar) bool { return false }, seen) {
+		if fn := fillBody(callee); len(fn.Blocks) > 0 && i < len(fn.Params) {
+			ask := heldAsk{fn, i, "*" + h.place[len(at):]}
+			// A function that calls itself with a pointer to what it was given has a new place each time.
+			if _, ok := asked[ask]; !ok && len(ask.place) <= maxHeldPlace {
+				asked[ask] = false
+				asked[ask] = h.st.writesHeld(h.st.graphOf(fn), nil, fn.Params[i], []string{ask.place}, func(*ssa.FreeVar) bool { return false }, asked)
+			}
+			if asked[ask] {
 				return writesThere
 			}
 		}

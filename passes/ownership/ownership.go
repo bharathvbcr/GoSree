@@ -313,6 +313,7 @@ type state struct {
 	together map[*ssa.Function][]ParamPair
 	atOnce   map[*ssa.Function][]ParamPair // runsAtOnce
 	apart    map[*ssa.Function][]ParamPair
+	copies   map[*ssa.Parameter]bool // onlyCopies
 	wgFields map[*types.Var]bool
 	// globalFacts caches imported GlobalFact for package-level function variables.
 	globalFacts map[*types.Var]*GlobalFact
