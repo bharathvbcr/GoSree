@@ -139,7 +139,12 @@ func TestFrozenGivenThrough(t *testing.T) {
 	var racy []frozenPair
 	for i, body := range givenCases {
 		lib += fmt.Sprintf("//gosree:frozen\nfunc New%d(e error) *T { t := made(); %s; return t }\n\n", i, body)
-		racy = append(racy, frozenPair{fmt.Sprintf(`e := &lib.E{}; s := lib.New%d(e)`, i), `_ = s.Read()`, `lib.Inc(e); _ = s.Name`})
+		use := `lib.Inc(e); _ = s.Name`
+		if strings.HasSuffix(body, "c <- e") || strings.HasPrefix(body, "select") || strings.Contains(body, "; c <- e; ") {
+			// New sends e itself, so e has moved as well.
+			use += ` // want "SAFE003: composite literal is used" "SAFE003: variable s is used"`
+		}
+		racy = append(racy, frozenPair{fmt.Sprintf(`e := &lib.E{}; s := lib.New%d(e)`, i), `_ = s.Read()`, use})
 	}
 	// What the constructor takes from elsewhere, or leaves elsewhere too.
 	for i, c := range [][2]string{
@@ -315,6 +320,8 @@ func New() *T { return &T{&X{` + value + `}} }
 // runGiven runs the analyzer on package main, which may use package lib.
 func runGiven(t *testing.T, lib, main string) {
 	t.Helper()
+	// It has to be this report, and not one of the error that was given to the constructor.
+	main = strings.ReplaceAll(main, `want "SAFE003"`, `want "SAFE003: variable s is used"`)
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{"lib/lib.go": lib, "main/main.go": main + "func main() {}\n"})
 	if err != nil {
 		t.Fatal(err)
