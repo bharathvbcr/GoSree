@@ -29,12 +29,13 @@ import (
 // call is followed to where there is none, and in Apply and start a branch whose other side panics or returns an
 // error.
 
-// handover is a CallForwardRule that is Sure: the function, if it returns no error, has handed argument arg to argument
-// slot of the function that is its argument target, or of the method of that argument, whose receiver is its argument 0
-// (a CallForwardRule does not count it), and that one has returned no error either.
+// handover is a CallForwardRule that is Sure: the function, if it returns no error, has handed argument arg, or the
+// address of what is at path from it (pathFrom), to argument slot of the function that is its argument target, or of the
+// method of that argument, whose receiver is its argument 0 (a CallForwardRule does not count it), and that one has
+// returned no error either.
 type handover struct {
 	target, slot, arg int
-	method            string
+	method, path      string
 	// abroad: the call is in another package.
 	abroad bool
 }
@@ -71,7 +72,7 @@ func readStarted(data []byte) (uses []startedUse, rest []byte, err error) {
 
 // asRule returns h as the fact of a function has it.
 func (h handover) asRule() CallForwardRule {
-	r := CallForwardRule{TargetParam: h.target, MethodName: h.method, Slot: h.slot, ArgParam: h.arg}
+	r := CallForwardRule{TargetParam: h.target, MethodName: h.method, Slot: h.slot, ArgParam: h.arg, Path: h.path}
 	if h.method != "" {
 		r.Slot--
 	}
@@ -226,7 +227,7 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 				if !r.Sure {
 					continue
 				}
-				h := handover{target: r.TargetParam, slot: r.Slot, arg: r.ArgParam, method: r.MethodName, abroad: true}
+				h := handover{target: r.TargetParam, slot: r.Slot, arg: r.ArgParam, method: r.MethodName, path: r.Path, abroad: true}
 				if h.method != "" {
 					h.slot++
 				}
@@ -245,6 +246,15 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 	param := func(v ssa.Value) int {
 		return slices.IndexFunc(fn.Params, func(p *ssa.Parameter) bool { return ssa.Value(p) == valueOf(v) })
 	}
+	// of returns h with the parameter that v is, or is the address of a part of, as what is handed over.
+	of := func(v ssa.Value, h handover) handover {
+		root, path := rootAndPath(v)
+		h.arg, h.path = param(root), path+h.path
+		if st.cls.Shareable(v.Type()) {
+			h.arg = -1
+		}
+		return h
+	}
 	if !st.surely(fn, true, func(c ssa.CallInstruction) bool {
 		call, ok := c.(*ssa.Call)
 		if !ok {
@@ -255,18 +265,18 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 		if target := param(call.Call.Value); call.Call.IsInvoke() {
 			for i, a := range args {
 				if m := call.Call.Method; m.Exported() {
-					hs = append(hs, handover{target: target, slot: i + 1, arg: param(a), method: m.Name()})
+					hs = append(hs, of(a, handover{target: target, slot: i + 1, method: m.Name()}))
 				}
 			}
 		} else if target >= 0 {
 			for slot, a := range args {
-				hs = append(hs, handover{target: target, slot: slot, arg: param(a)})
+				hs = append(hs, of(a, handover{target: target, slot: slot}))
 			}
 		} else {
 			for _, h := range st.handovers(canonicalBodyFn(call.Call.StaticCallee())) {
 				if h.target < len(args) && h.arg < len(args) {
-					h.target, h.arg = param(args[h.target]), param(args[h.arg])
-					hs = append(hs, h)
+					h.target = param(args[h.target])
+					hs = append(hs, of(args[h.arg], h))
 				}
 			}
 		}
@@ -644,7 +654,7 @@ func (st *state) handedOver(call *ssa.Call) []handedTo {
 		}
 		if as = slices.DeleteFunc(slices.Clone(as), func(a touch) bool { return a == called }); len(as) > 0 {
 			root, path := rootAndPath(args[h.arg])
-			out = append(out, handedTo{arg: h.arg, v: root, to: to, does: below(path, as)})
+			out = append(out, handedTo{arg: h.arg, v: root, to: to, does: below(path+h.path, as)})
 		}
 	}
 	if st.handedCache == nil {

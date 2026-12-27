@@ -22,6 +22,9 @@ type CallForwardRule struct {
 	MethodName  string
 	Slot        int
 	ArgParam    int
+	// Path: not the argument is forwarded, but the address of what is at this path from it (pathFrom). Such a rule is
+	// Sure, and only a fact has it: handovers reads it, and the summary of the function leaves it out.
+	Path string
 	// Sure: whenever the function returns no error it has made this call, which has returned none either, and
 	// nothing on the way may have waited (handover.go). Only a fact says it.
 	Sure bool
@@ -794,15 +797,21 @@ func appendForwards(buf []byte, rules []CallForwardRule) []byte {
 	for _, r := range rules {
 		buf = binary.AppendUvarint(buf, uint64(r.TargetParam))
 		buf = appendStringBytes(buf, r.MethodName)
-		slot := uint64(r.Slot) << 2
+		slot := uint64(r.Slot) << 3
 		if r.Sure {
 			slot |= 1
 		}
 		if r.Fails {
 			slot |= 2
 		}
+		if r.Path != "" {
+			slot |= 4
+		}
 		buf = binary.AppendUvarint(buf, slot)
 		buf = binary.AppendUvarint(buf, uint64(r.ArgParam))
+		if r.Path != "" {
+			buf = appendStringBytes(buf, r.Path)
+		}
 	}
 	return buf
 }
@@ -812,15 +821,28 @@ func readForwards(data []byte) ([]CallForwardRule, []byte, error) {
 	var out []CallForwardRule
 	for range r.number(uint64(len(data) / 4)) {
 		rule := CallForwardRule{TargetParam: r.number(1 << 20), MethodName: r.text()}
-		slot := r.number(1<<22 | 3)
-		rule.Slot, rule.Sure, rule.Fails = slot>>2, slot&1 != 0, slot&2 != 0
+		slot := r.number(1<<23 | 7)
+		rule.Slot, rule.Sure, rule.Fails = slot>>3, slot&1 != 0, slot&2 != 0
 		rule.ArgParam = r.number(1 << 20)
+		if slot&4 != 0 {
+			rule.Path = r.text()
+			r.bad = r.bad || rule.Path == "" || !rule.Sure
+		}
 		out = append(out, rule)
 	}
 	if r.bad {
 		return nil, nil, errors.New("corrupt FuncFact call forwards")
 	}
 	return out, r.data, nil
+}
+
+// wholeForwards returns the rules that forward an argument itself, not the address of a part of it.
+func wholeForwards(rules []CallForwardRule) []CallForwardRule {
+	part := func(r CallForwardRule) bool { return r.Path != "" }
+	if !slices.ContainsFunc(rules, part) {
+		return rules
+	}
+	return slices.DeleteFunc(slices.Clone(rules), part)
 }
 
 func appendPairs(buf []byte, pairs []ParamPair) []byte {
@@ -1359,7 +1381,7 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		freshResult:      f.FreshResult,
 		links:            f.Links,
 		acquires:         f.Acquires,
-		callForwards:     f.CallForwards,
+		callForwards:     wholeForwards(f.CallForwards),
 		chanReleaseParam: f.ChanReleases,
 		futureInit:       f.FutureInit,
 		futureWait:       f.FutureWait,
