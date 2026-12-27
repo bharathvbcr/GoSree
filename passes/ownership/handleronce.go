@@ -704,7 +704,7 @@ func (st *state) onlyReads(ref ssa.Instruction, v ssa.Value, seen map[ssa.Value]
 		}
 		sum := st.summary(callee)
 		for i, a := range r.Call.Args {
-			if a == v && !st.cls.Shareable(a.Type()) && (sum.writes(i) || sum.leaks(i) || sum.linked(i) ||
+			if a == v && !st.cls.Shareable(a.Type()) && (sum.writes(i) || sum.leaks(i) || st.linksArg(callee, sum, i) ||
 				st.paramEffect(callee, i, useShared) != 0) { // also what a literal in it does
 				return false
 			}
@@ -714,9 +714,21 @@ func (st *state) onlyReads(ref ssa.Instruction, v ssa.Value, seen map[ssa.Value]
 	return false
 }
 
-// linked reports whether calling the function may join argument i with a result or another argument.
-func (s *summary) linked(i int) bool {
-	return slices.ContainsFunc(s.links, func(l Link) bool { return l.A == i || l.B == i })
+// linksArg reports whether a call of fn, whose summary is s, may join argument i with another argument, or with a result that
+// can lead to memory. The body of a generic function returns a T, which may; the string of slices.Max(names) does not.
+func (st *state) linksArg(fn *ssa.Function, s *summary, i int) bool {
+	params, results := fn.Signature.Params().Len(), fn.Signature.Results()
+	if fn.Signature.Recv() != nil {
+		params++
+	}
+	params = max(params, len(fn.Params)) // an imported function has no Params
+	return slices.ContainsFunc(s.links, func(l Link) bool {
+		if l.A != i && l.B != i {
+			return false
+		}
+		r := l.A + l.B - i - params // the other end, as a result
+		return r < 0 || r >= results.Len() || st.leadsBy(results.At(r).Type(), useShared) != 0
+	})
 }
 
 // whileDone allows what direct asks about in the function of a Do: any access, an append to a slice that is
@@ -757,7 +769,7 @@ func (st *state) whileDone() func(ssa.Instruction, bool) bool {
 		}
 		sum := st.summary(callee)
 		for i, a := range c.Call.Args {
-			if mayReferenceMemory(a.Type()) && (sum.leaks(i) || sum.linked(i)) {
+			if mayReferenceMemory(a.Type()) && (sum.leaks(i) || st.linksArg(callee, sum, i)) {
 				return false
 			}
 		}
@@ -1058,7 +1070,7 @@ func (n *newMemory) staysInCall(call ssa.CallInstruction, v ssa.Value) bool {
 	}
 	sum := n.st.summary(callee)
 	for i, a := range cc.Args {
-		if a == v && (sum.leaks(i) || sum.linked(i)) {
+		if a == v && (sum.leaks(i) || n.st.linksArg(callee, sum, i)) {
 			return false
 		}
 	}

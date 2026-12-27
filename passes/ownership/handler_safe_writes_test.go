@@ -1481,3 +1481,226 @@ func register(s *server) {
 `,
 	}, "given")
 }
+
+// TestOnceMemoryGivenToAnotherPackage: what a Do stored is passed to a function of another package. The write in the Do
+// is reported unless that function is seen neither to write nor to keep it, and gives back nothing that leads to it.
+func TestOnceMemoryGivenToAnotherPackage(t *testing.T) {
+	values := map[string]string{
+		"[]string":       `[]string{"a", "b", "c"}`,
+		"[]byte":         `[]byte("abcdefgh")`,
+		"map[string]int": `map[string]int{"a": 1}`,
+		"url.Values":     `url.Values{"a": {"b"}}`,
+		"http.Header":    `http.Header{"A": {"b"}}`,
+		"*url.URL":       `&url.URL{Host: "x"}`,
+		"*lib.Item":      `&lib.Item{N: 1}`,
+		"*lib.Tab":       `lib.NewTab()`,
+		"*lib.LTab":      `lib.NewLTab()`,
+		"*lib.Box[int]":  `lib.NewBox(1, 2)`,
+	}
+	var src strings.Builder
+	var routes strings.Builder
+	n := 0
+	add := func(typ, use, wantLoad, wantUse string) {
+		value, ok := values[typ]
+		if !ok {
+			t.Fatalf("no value of type %s", typ)
+		}
+		fmt.Fprintf(&src, `
+type s%[1]d struct { once sync.Once; v %[2]s }
+
+func (s *s%[1]d) load() { s.v = %[3]s }%[5]s
+
+func (s *s%[1]d) serve(http.ResponseWriter, *http.Request) {
+	s.once.Do(s.load)
+	%[4]s%[6]s
+}
+`, n, typ, value, use, wantLoad, wantUse)
+		fmt.Fprintf(&routes, "\tmux.HandleFunc(\"/%[1]d\", (&s%[1]d{}).serve)\n", n)
+		n++
+	}
+	for _, c := range [][2]string{
+		{"[]string", `_ = slices.Contains(s.v, "a")`},
+		{"[]string", `_ = slices.Index(s.v, "a")`},
+		{"[]string", `_ = slices.Max(s.v)`},
+		{"[]string", `_ = slices.Equal(s.v, s.v)`},
+		{"[]string", `_ = slices.IsSorted(s.v)`},
+		{"[]string", `_, _ = slices.BinarySearch(s.v, "a")`},
+		{"[]string", `_ = strings.Join(s.v, ",")`},
+		{"[]string", `_ = sort.SearchStrings(s.v, "a")`},
+		{"[]string", `_ = sort.StringsAreSorted(s.v)`},
+		{"[]byte", `_ = bytes.Contains(s.v, []byte("a"))`},
+		{"[]byte", `_ = bytes.Index(s.v, []byte("a"))`},
+		{"[]byte", `_ = bytes.IndexByte(s.v, 'a')`},
+		{"[]byte", `_ = bytes.Compare(s.v, s.v)`},
+		{"[]byte", `_ = bytes.Equal(s.v, s.v)`},
+		{"[]byte", `_ = bytes.HasPrefix(s.v, s.v)`},
+		{"[]byte", `_ = bytes.LastIndex(s.v, []byte("a"))`},
+		{"[]byte", `_ = bytes.EqualFold(s.v, s.v)`},
+		{"[]byte", `_ = utf8.Valid(s.v)`},
+		{"[]byte", `_ = utf8.RuneCount(s.v)`},
+		{"[]byte", `_ = hex.EncodeToString(s.v)`},
+		{"[]byte", `_ = base64.StdEncoding.EncodeToString(s.v)`},
+		{"[]byte", `_ = binary.BigEndian.Uint32(s.v)`},
+		{"[]byte", `_ = bytes.Join([][]byte{{1}}, s.v)`},
+		{"map[string]int", `_ = maps.Equal(s.v, s.v)`},
+		{"url.Values", `_ = s.v.Get("a")`},
+		{"url.Values", `_ = s.v.Encode()`},
+		{"url.Values", `_ = s.v.Has("a")`},
+		{"http.Header", `_ = s.v.Get("a")`},
+		{"*url.URL", `_ = s.v.String()`},
+		{"*url.URL", `_ = s.v.Query()`},
+		{"[]string", `_ = lib.Len(s.v)`},
+		{"[]string", `_ = lib.Has(s.v, "a")`},
+		{"[]string", `_ = lib.HasAny("a", s.v...)`},
+		{"[]string", `_ = lib.Max(s.v)`},
+		{"map[string]int", `_ = lib.Look(s.v, "a")`},
+		{"*lib.Item", `_ = lib.Num(s.v)`},
+		{"*lib.Item", `_ = lib.Value(s.v)`},
+		{"*lib.Tab", `_ = s.v.Get("a")`},
+		{"*lib.Tab", `_ = s.v.Size()`},
+		{"*lib.Tab", `_ = s.v.Same(s.v)`},
+		{"*lib.LTab", `_ = s.v.Get("a")`},
+		{"*lib.Box[int]", `_ = s.v.Len()`},
+	} {
+		add(c[0], c[1], "", "")
+	}
+	for _, c := range [][2]string{
+		{"[]string", `sort.Strings(s.v)`},
+		{"[]string", `slices.Sort(s.v)`},
+		{"[]string", `slices.Reverse(s.v)`},
+		{"[]string", `slices.SortFunc(s.v, strings.Compare)`},
+		{"[]string", `sort.Slice(s.v, func(i, j int) bool { return s.v[i] < s.v[j] })`},
+		{"[]string", `lib.Into(s.v, []string{"q"})`},
+		{"[]string", `lib.First(s.v)`},
+		{"[]string", `lib.FirstOf("z", s.v...)`},
+		{"[]string", `lib.Id(s.v)[0] = "p"`},
+		{"[]string", `lib.Tail(s.v)[0] = "p"`},
+		{"[]string", `_ = slices.Compact(s.v)`},
+		{"[]string", `_ = slices.Delete(s.v, 0, 1)`},
+		{"[]string", `_ = slices.Insert(s.v[:1], 1, "b")`},
+		{"[]string", `copy(slices.Clip(s.v), []string{"q"})`},
+		{"map[string]int", `maps.Copy(s.v, map[string]int{"a": 2})`},
+		{"map[string]int", `maps.DeleteFunc(s.v, func(string, int) bool { return true })`},
+		{"[]byte", `_, _ = io.ReadFull(rand.Reader, s.v)`},
+		{"[]byte", `binary.BigEndian.PutUint32(s.v, 7)`},
+		{"[]byte", `hex.Encode(s.v, []byte("a"))`},
+		{"[]byte", `bytes.TrimSpace(s.v)[0] = 'a'`},
+		{"url.Values", `s.v.Set("a", "b")`},
+		{"http.Header", `s.v.Add("A", "b")`},
+		{"*lib.Item", `lib.Inc(s.v)`},
+		{"*lib.Tab", `s.v.Set("a")`},
+		{"*lib.Tab", `s.v.Map()["a"]++`},
+		{"*lib.Tab", `lib.NewTab().From(s.v); s.v.Map()["a"]++`},
+		{"*lib.Box[int]", `s.v.All()[0]++`},
+	} {
+		add(c[0], c[1], ` // want "SAFE008"`, ` // want "SAFE008"`)
+	}
+	// The call itself is not said to be a write here, but it keeps the memory for one.
+	for _, c := range [][2]string{
+		{"[]string", `lib.Keep(s.v); lib.Touch()`},
+		{"[]string", `lib.Later(s.v)()`},
+	} {
+		add(c[0], c[1], ` // want "SAFE008"`, "")
+	}
+	add("[]string", `lib.Go(s.v)`, ` // want "SAFE008"`, ` // want "SAFE002"`)
+	t.Parallel()
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"lib/lib.go": `package lib
+
+import "sync"
+
+type Item struct{ N int }
+
+func Len(l []string) int { return len(l) }
+
+func Has(l []string, s string) bool {
+	for _, e := range l {
+		if e == s {
+			return true
+		}
+	}
+	return false
+}
+func HasAny(s string, l ...string) bool     { return Has(l, s) }
+func Look(m map[string]int, k string) int   { return m[k] }
+func Num(p *Item) int                       { return p.N }
+func Value(p *Item) Item                    { return *p }
+func Max[T int | string](l []T) (m T) {
+	for _, e := range l {
+		m = max(m, e)
+	}
+	return m
+}
+
+type Tab struct{ m map[string]int }
+
+func NewTab() *Tab                { return &Tab{m: map[string]int{"a": 1}} }
+func (t *Tab) Get(k string) int   { return t.m[k] }
+func (t Tab) Size() int           { return len(t.m) }
+func (t *Tab) Same(o *Tab) bool   { return len(t.m) == len(o.m) }
+func (t *Tab) Set(k string)       { t.m[k]++ }
+func (t *Tab) Map() map[string]int { return t.m }
+func (t *Tab) From(o *Tab)        { t.m = o.m }
+
+type Box[T any] struct{ v []T }
+
+func NewBox[T any](v ...T) *Box[T] { return &Box[T]{v} }
+func (b *Box[T]) Len() int         { return len(b.v) }
+func (b *Box[T]) All() []T         { return b.v }
+
+type LTab struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+func NewLTab() *LTab              { return &LTab{m: map[string]int{"a": 1}} }
+func (t *LTab) Get(k string) int  { t.mu.Lock(); defer t.mu.Unlock(); return t.m[k] }
+
+func First(l []string)               { l[0] = "x" }
+func Into(dst, src []string)         { copy(dst, src) }
+func FirstOf(s string, l ...string)  { l[0] = s }
+func Inc(p *Item)                    { p.N++ }
+
+var (
+	mu   sync.Mutex
+	kept []string // want "SAFE006"
+)
+
+func Keep(l []string)              { mu.Lock(); kept = l; mu.Unlock() }
+func Touch()                       { mu.Lock(); if len(kept) > 0 { kept[0] = "y" }; mu.Unlock() }
+func Id(l []string) []string       { return l }
+func Tail(l []string) []string     { return l[1:] }
+func Later(l []string) func()      { return func() { l[0] = "z" } }
+func Go(l []string)                { go func() { l[0] = "q" }() } // want "SAFE002"
+`,
+		"given/given.go": `package given
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"io"
+	"maps"
+	"net/http"
+	"net/url"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"unicode/utf8"
+
+	"lib"
+)
+` + src.String() + `
+func Routes(mux *http.ServeMux) {
+` + routes.String() + `}
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(noFacts{t}, dir, ownership.Analyzer, "lib", "given")
+}

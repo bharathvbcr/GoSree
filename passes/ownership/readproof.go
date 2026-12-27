@@ -125,7 +125,12 @@ func (st *state) paramEffect(fn *ssa.Function, i int, use memUse) memEffect {
 	if obj := ssaFuncObj(fn); obj != nil && obj.FullName() == "errors.Join" {
 		return effectReturnOpaque // it copies the errors from the slice
 	}
-	return st.effectOf(effectKey{fn: canonicalBodyFn(fn), i: i, use: use})
+	e := st.effectOf(effectKey{fn: canonicalBodyFn(fn), i: i, use: use})
+	if e != effectAll && st.leadsBy(fn.Signature.Results(), useShared) == 0 {
+		// The body of a generic function returns a T, which may lead anywhere. The string of slices.Max(names) does not.
+		e &^= effectReturn | effectReturnOpaque
+	}
+	return e
 }
 
 // errorEffect returns what fn may do with an error, or with a value that holds some, if fn is an exported function of a
@@ -221,18 +226,19 @@ func (st *state) importedEffect(fn *ssa.Function, i int, use memUse) memEffect {
 		if use == useClosure || i >= len(o.Leaks) || i >= len(o.Writes) || o.Leaks[i] {
 			return effectAll
 		}
-		if o.Writes[i] {
-			return effectWrite | effectReturn
+		var e memEffect
+		if !o.Fresh {
+			e = effectReturn // else the results are new memory, and it does not keep the argument in them
 		}
-		return effectReturn
+		if o.Writes[i] {
+			e |= effectWrite
+		}
+		return e
 	}
+	n := kinds.Params(obj)
 	var f FuncFact
-	if !st.pass.ImportObjectFact(obj, &f) || f.Unknown || i >= len(f.Proven) {
+	if !st.pass.ImportObjectFact(obj, &f) || f.Unknown || i >= min(n, len(f.Proven)) {
 		return effectAll
-	}
-	n := obj.Signature().Params().Len()
-	if obj.Signature().Recv() != nil {
-		n++
 	}
 	p, e := f.Proven[i], effectReturn
 	switch {
@@ -243,7 +249,8 @@ func (st *state) importedEffect(fn *ssa.Function, i int, use memUse) memEffect {
 	case use == useOpaque:
 		p = 0
 	}
-	if use == useOpaque || use != useClosure && i < len(fn.Params) && !isFunc(fn.Params[i].Type()) {
+	// An imported function has no Params: the type is that of the declaration, which proven went by.
+	if use == useOpaque || use != useClosure && !isFunc(paramType(obj, i)) {
 		switch {
 		case p&provenNoReturn != 0:
 			e = 0
@@ -536,6 +543,11 @@ func (w *effectWalk) instr(ins ssa.Instruction) {
 		}
 		if !w.st.cls.Shareable(x.Type()) {
 			w.mark(x, w.uses[x.X])
+		}
+	case *ssa.MultiConvert:
+		// string(s), where the type of s is a parameter, is a copy.
+		if b, ok := x.Type().Underlying().(*types.Basic); !ok || b.Info()&types.IsString == 0 {
+			w.found = effectAll
 		}
 	case *ssa.UnOp:
 		if x.Op != token.MUL {
