@@ -1025,22 +1025,23 @@ func rootWalkLimits() string {
 	return fmt.Sprintf("more than %d values lead to it, or finding them takes more than %d steps", rootWalkBudget, rootSolveBudget)
 }
 
-// root follows v back through derivations, loads and call results to one of roots.
-func (w *rootWalk) root(v ssa.Value, roots map[ssa.Value]string) (ssa.Value, bool) {
+// each asks at about every value that path p from v leads back to, until at says to stop.
+func (w *rootWalk) each(v ssa.Value, p *accessPath, at func(v ssa.Value, p *accessPath) (done, stop bool)) {
 	w.begin()
-	var found ssa.Value
-	pw := w.newWalk(func(v ssa.Value, _ *accessPath) (done, stop bool) {
-		if _, ok := roots[v]; ok {
-			found = v
-			return true, true
-		}
-		return false, false
-	})
-	ok := pw.walk(v, nil, nil)
-	if !ok && pw.cutBelow() {
+	pw := w.newWalk(at)
+	if !pw.walk(v, p, nil) && pw.cutBelow() {
 		w.cut = true
 	}
-	return found, ok
+}
+
+// under reports whether p begins with the steps of start, and returns what comes after them.
+func (p *accessPath) under(start *accessPath) (rest *accessPath, ok bool) {
+	for ; start != nil; start, p = start.next, p.next {
+		if p == nil || p.kind != start.kind || p.field != start.field {
+			return nil, false
+		}
+	}
+	return p, true
 }
 
 // valueParts returns the paths to the pointers, maps, slices and interfaces that a value of type t

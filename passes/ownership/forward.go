@@ -76,9 +76,8 @@ func (st *state) forwardShared(
 	ins ssa.Instruction,
 	wrapper *ssa.Function,
 	args, bindings []ssa.Value,
-	origins map[ssa.Value]sharedLoadOrigin,
-	rootOf func(ssa.Value) (ssa.Value, bool),
-	add func(*ssa.Function, ssa.Value, sharedLoadOrigin),
+	at sharedAt,
+	add func(*ssa.Function, ssa.Value, []sharedPart),
 	emit func(ssa.Instruction, sharedLoadOrigin, string),
 ) {
 	fw, ok := forwardedCall(wrapper, args, bindings)
@@ -91,14 +90,26 @@ func (st *state) forwardShared(
 	st.forwardedCalls[fw.call] = true
 	// An argument of the forwarded call is rooted where the wrapper parameter it comes from is: in
 	// what the caller passed for that parameter.
-	inner := func(v ssa.Value) (ssa.Value, bool) {
-		p, ok := st.sharedLoadWalk().root(v, fw.params)
-		if !ok {
-			return nil, false
+	inner := func(v ssa.Value, p *accessPath) []sharedPart {
+		type passed struct {
+			param ssa.Value
+			path  *accessPath
 		}
-		return rootOf(fw.outer[p])
+		var from []passed
+		st.sharedLoadWalk().each(v, p, func(v ssa.Value, p *accessPath) (done, stop bool) {
+			_, ok := fw.params[v]
+			if ok {
+				from = append(from, passed{v, p})
+			}
+			return ok, false
+		})
+		var out []sharedPart
+		for _, f := range from {
+			out = append(out, at(fw.outer[f.param], f.path)...)
+		}
+		return out
 	}
-	st.propagateSharedToCallee(ins, fw.call.Common(), fw.callee, nil, origins, inner, add, emit)
+	st.propagateSharedToCallee(ins, fw.call.Common(), fw.callee, nil, inner, add, emit)
 }
 
 // sharedLoadPos is where a SAFE005 finding at ins is reported, and whether it is reported at all.
@@ -152,15 +163,14 @@ func (st *state) propagateSharedToMethods(
 	ins ssa.Instruction,
 	fn *ssa.Function,
 	cc *ssa.CallCommon,
-	origins map[ssa.Value]sharedLoadOrigin,
-	rootOf func(ssa.Value) (ssa.Value, bool),
-	add func(*ssa.Function, ssa.Value, sharedLoadOrigin),
+	at sharedAt,
+	add func(*ssa.Function, ssa.Value, []sharedPart),
 	emit func(ssa.Instruction, sharedLoadOrigin, string),
 ) {
 	// The method takes its receiver first.
 	args := append([]ssa.Value{cc.Value}, cc.Args...)
 	// Only a call that hands over something shared needs its receiver traced.
-	if !slices.ContainsFunc(args, func(a ssa.Value) bool { _, shared := rootOf(a); return shared }) {
+	if !slices.ContainsFunc(args, func(a ssa.Value) bool { return len(st.sharedParts(a, at)) > 0 }) {
 		return
 	}
 	q := st.ask()
@@ -178,7 +188,7 @@ func (st *state) propagateSharedToMethods(
 			continue
 		}
 		if method := prog.MethodValue(sel); method != nil {
-			st.propagateSharedToCallee(ins, &ssa.CallCommon{Value: method, Args: args}, method, nil, origins, rootOf, add, emit)
+			st.propagateSharedToCallee(ins, &ssa.CallCommon{Value: method, Args: args}, method, nil, at, add, emit)
 		}
 	}
 }

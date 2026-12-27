@@ -2409,47 +2409,70 @@ type sharedLoadOrigin struct {
 	pos  token.Pos
 }
 
+// sharedPart is loaded shared memory that a value leads to: what the value itself points to when path
+// is nil, else what the field or element of it that path selects points to.
+//
+//	count(entry{"index", current.Load()}) // the argument has a part with the path to its field
+type sharedPart struct {
+	path *accessPath
+	orig sharedLoadOrigin
+}
+
+// sharedAt answers what loaded shared memory path p from v leads to. A part with a nil path is what p
+// itself leads to; another says which part of a struct at the end of p it is, where p ends at an
+// interface that holds the struct.
+type sharedAt func(v ssa.Value, p *accessPath) []sharedPart
+
 // checkSharedLoadWrites enforces the read-only `\imm` capability on values loaded from shared
 // concurrent containers (`(*sync/atomic.Pointer[T]).Load`/`Swap`, `(*sync/atomic.Value).Load`/`Swap`,
 // `(*sync.Map).Load`/`LoadAndDelete`/`LoadOrStore`/`Swap`) across static, closure, higher-order,
 // and interface dispatch.
 func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
-	shared := map[*ssa.Function]map[ssa.Value]sharedLoadOrigin{}
+	shared := map[*ssa.Function]map[ssa.Value][]sharedPart{}
 	var order []*ssa.Function // the functions that hold shared values, as they first did
 	var queue []*ssa.Function
 	enqueued := map[*ssa.Function]bool{}
 
-	add := func(fn *ssa.Function, v ssa.Value, orig sharedLoadOrigin) {
-		if fn == nil || v == nil || st.cls.Shareable(v.Type()) {
+	add := func(fn *ssa.Function, v ssa.Value, parts []sharedPart) {
+		if fn == nil || v == nil || len(parts) == 0 || st.cls.Shareable(v.Type()) {
 			return
 		}
 		if shared[fn] == nil {
-			shared[fn] = map[ssa.Value]sharedLoadOrigin{}
+			shared[fn] = map[ssa.Value][]sharedPart{}
 			order = append(order, fn)
 		}
-		if _, exists := shared[fn][v]; exists {
+		known := len(shared[fn][v])
+		for _, part := range parts {
+			// The first origin found for a part is the one reported.
+			if !slices.ContainsFunc(shared[fn][v], func(have sharedPart) bool {
+				_, in := part.path.under(have.path)
+				return in
+			}) {
+				shared[fn][v] = append(shared[fn][v], part)
+			}
+		}
+		if len(shared[fn][v]) == known {
 			return
 		}
-		shared[fn][v] = orig
 		if !enqueued[fn] {
 			enqueued[fn] = true
 			queue = append(queue, fn)
 		}
 	}
 
-	seedCallResult := func(fn *ssa.Function, callIns *ssa.Call, orig sharedLoadOrigin) {
+	seedCallResult := func(fn *ssa.Function, callIns *ssa.Call, parts []sharedPart) {
 		if _, isTuple := callIns.Type().(*types.Tuple); isTuple {
 			if callIns.Referrers() == nil {
 				return
 			}
 			for _, ref := range *callIns.Referrers() {
 				if ext, ok := ref.(*ssa.Extract); ok && ext.Tuple == callIns && ext.Index == 0 {
-					add(fn, ext, orig)
+					add(fn, ext, parts)
 				}
 			}
 			return
 		}
-		add(fn, callIns, orig)
+		add(fn, callIns, parts)
 	}
 
 	for _, fn := range fns {
@@ -2480,10 +2503,10 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 			if desc == "" {
 				desc = "shared atomic load"
 			}
-			seedCallResult(fn, callIns, sharedLoadOrigin{
+			seedCallResult(fn, callIns, []sharedPart{{orig: sharedLoadOrigin{
 				desc: desc,
 				pos:  callIns.Pos(),
-			})
+			}}})
 		})
 	}
 	if len(queue) == 0 {
@@ -2528,18 +2551,13 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 	process := func(fn *ssa.Function, emitting bool) {
 		add, emit, seedCallResult := add, emit, seedCallResult
 		if emitting {
-			add = func(*ssa.Function, ssa.Value, sharedLoadOrigin) {}
-			seedCallResult = func(*ssa.Function, *ssa.Call, sharedLoadOrigin) {}
+			add = func(*ssa.Function, ssa.Value, []sharedPart) {}
+			seedCallResult = func(*ssa.Function, *ssa.Call, []sharedPart) {}
 		} else {
 			emit = func(ssa.Instruction, sharedLoadOrigin, string) {}
 		}
-		origins := shared[fn]
-		roots := make(map[ssa.Value]string, len(origins))
-		for v, o := range origins {
-			roots[v] = o.desc
-		}
-		rootOf := func(v ssa.Value) (ssa.Value, bool) {
-			return st.sharedLoadRoot(v, roots)
+		at := func(v ssa.Value, p *accessPath) []sharedPart {
+			return st.sharedLoadAt(v, p, shared[fn])
 		}
 
 		bodyFn := canonicalBodyFn(fn)
@@ -2554,8 +2572,7 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 				if _, guarded := st.slotOf(w.addr); guarded {
 					return
 				}
-				if root, ok := rootOf(w.addr); ok {
-					orig := origins[root]
+				if orig, ok := written(at(w.addr, nil)); ok {
 					emit(ins, orig, fmt.Sprintf(
 						"write through shared value loaded from %s%s; published atomic values are read-only once shared",
 						orig.desc, st.at(orig.pos)))
@@ -2563,11 +2580,10 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 				return
 			}
 			if ret, ok := ins.(*ssa.Return); ok && len(ret.Results) > 0 && !hasRetForward && st.contracts != nil {
-				if root, ok := rootOf(ret.Results[0]); ok {
-					orig := origins[root]
+				if parts := st.sharedParts(ret.Results[0], at); len(parts) > 0 {
 					for _, site := range st.contracts.callSitesOf[bodyFn] {
 						if callIns, ok := site.ins.(*ssa.Call); ok {
-							seedCallResult(site.caller, callIns, orig)
+							seedCallResult(site.caller, callIns, parts)
 						}
 					}
 				}
@@ -2582,27 +2598,27 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 				// Every closure the argument may be: the callee may call any of them.
 				for _, mc := range closureCandidates(a) {
 					if argFn, ok := mc.Fn.(*ssa.Function); ok && len(argFn.Blocks) > 0 && st.followable(argFn) {
-						st.forwardShared(ins, argFn, nil, mc.Bindings, origins, rootOf, add, emit)
+						st.forwardShared(ins, argFn, nil, mc.Bindings, at, add, emit)
 						for j, b := range mc.Bindings {
-							if root, ok := rootOf(b); ok && j < len(argFn.FreeVars) {
-								add(argFn, argFn.FreeVars[j], origins[root])
+							if j < len(argFn.FreeVars) {
+								add(argFn, argFn.FreeVars[j], st.sharedParts(b, at))
 							}
 						}
 					}
 				}
 			}
 			if cc.IsInvoke() {
-				st.propagateSharedToMethods(ins, fn, cc, origins, rootOf, add, emit)
+				st.propagateSharedToMethods(ins, fn, cc, at, add, emit)
 				return
 			}
 			callee, bindings := directCallee(cc.Value)
 			if callee != nil {
-				st.propagateSharedToCallee(ins, cc, callee, bindings, origins, rootOf, add, emit)
+				st.propagateSharedToCallee(ins, cc, callee, bindings, at, add, emit)
 				return
 			}
 			q := st.ask()
 			leaves, _ := q.origins(fn, cc.Value)
-			if q.cut && slices.ContainsFunc(cc.Args, func(a ssa.Value) bool { _, shared := rootOf(a); return shared }) {
+			if q.cut && slices.ContainsFunc(cc.Args, func(a ssa.Value) bool { return len(st.sharedParts(a, at)) > 0 }) {
 				// The callees found are checked below; the ones the trace did not get to are not.
 				st.report(posOf(ins, ins), ImmCut, fmt.Sprintf(
 					"which functions the value called here may be could not be followed to the end (it comes through more than %d steps or from more than %d values), so what the ones not reached write through the shared value passed to them is not checked",
@@ -2611,10 +2627,10 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 			for _, lf := range leaves {
 				switch x := lf.v.(type) {
 				case *ssa.Function:
-					st.propagateSharedToCallee(ins, cc, x, nil, origins, rootOf, add, emit)
+					st.propagateSharedToCallee(ins, cc, x, nil, at, add, emit)
 				case *ssa.MakeClosure:
 					if mcFn, ok := x.Fn.(*ssa.Function); ok {
-						st.propagateSharedToCallee(ins, cc, mcFn, x.Bindings, origins, rootOf, add, emit)
+						st.propagateSharedToCallee(ins, cc, mcFn, x.Bindings, at, add, emit)
 					}
 				}
 			}
@@ -2639,9 +2655,8 @@ func (st *state) propagateSharedToCallee(
 	cc *ssa.CallCommon,
 	callee *ssa.Function,
 	bindings []ssa.Value,
-	origins map[ssa.Value]sharedLoadOrigin,
-	rootOf func(ssa.Value) (ssa.Value, bool),
-	add func(*ssa.Function, ssa.Value, sharedLoadOrigin),
+	at sharedAt,
+	add func(*ssa.Function, ssa.Value, []sharedPart),
 	emit func(ssa.Instruction, sharedLoadOrigin, string),
 ) {
 	callee = canonicalBodyFn(callee)
@@ -2649,7 +2664,7 @@ func (st *state) propagateSharedToCallee(
 		return
 	}
 	// What a synthesised wrapper forwards to is checked here, at the call that enters it.
-	st.forwardShared(ins, callee, cc.Args, bindings, origins, rootOf, add, emit)
+	st.forwardShared(ins, callee, cc.Args, bindings, at, add, emit)
 	if len(callee.Blocks) == 0 || !st.followable(callee) {
 		sum := st.summary(callee)
 		if sum.pessimistic {
@@ -2662,8 +2677,9 @@ func (st *state) propagateSharedToCallee(
 			if _, guarded := st.slotOf(a); guarded {
 				continue
 			}
-			if root, ok := rootOf(a); ok {
-				orig := origins[root]
+			// The summary does not say which part of a struct the callee writes through.
+			if parts := st.sharedParts(a, at); len(parts) > 0 {
+				orig := parts[0].orig
 				emit(ins, orig, fmt.Sprintf(
 					"shared value loaded from %s%s is passed to %s, which writes it; published atomic values are read-only once shared",
 					orig.desc, st.at(orig.pos), calleeName(callee)))
@@ -2676,18 +2692,79 @@ func (st *state) propagateSharedToCallee(
 		if i >= len(callee.Params) {
 			break
 		}
-		if root, ok := rootOf(a); ok {
-			add(callee, callee.Params[i], origins[root])
-		}
+		add(callee, callee.Params[i], st.sharedParts(a, at))
 	}
 	for j, b := range bindings {
-		if root, ok := rootOf(b); ok && j < len(callee.FreeVars) {
-			add(callee, callee.FreeVars[j], origins[root])
+		if j < len(callee.FreeVars) {
+			add(callee, callee.FreeVars[j], st.sharedParts(b, at))
 		}
 	}
 }
 
-func (st *state) sharedLoadRoot(v ssa.Value, roots map[ssa.Value]string) (ssa.Value, bool) {
+// written returns the origin of the memory a write goes to, from what sharedAt says of its address.
+func written(parts []sharedPart) (sharedLoadOrigin, bool) {
+	for _, part := range parts {
+		if part.path == nil {
+			return part.orig, true
+		}
+	}
+	return sharedLoadOrigin{}, false
+}
+
+// sharedParts returns the loaded shared memory that v, a value handed on, gives whoever gets it: what v
+// points to, or for a struct or array what its fields and elements point to, also in an interface.
+func (st *state) sharedParts(v ssa.Value, at sharedAt) []sharedPart {
+	if st.sharedLoadExempt(v) {
+		return nil
+	}
+	for {
+		if m, ok := v.(*ssa.MakeInterface); ok {
+			v = m.X
+		} else if c, ok := v.(*ssa.ChangeInterface); ok {
+			v = c.X
+		} else {
+			break
+		}
+	}
+	if st.cls.Shareable(v.Type()) {
+		return nil
+	}
+	var out []sharedPart
+	for _, part := range valueParts(v.Type()) {
+		if st.cls.Shareable(part.t) {
+			continue
+		}
+		for _, s := range at(v, part.path) {
+			out = append(out, sharedPart{part.then(s.path), s.orig})
+		}
+	}
+	return out
+}
+
+// sharedLoadAt is sharedAt for a function in which shared holds what is known to lead to loaded shared
+// memory.
+func (st *state) sharedLoadAt(v ssa.Value, p *accessPath, shared map[ssa.Value][]sharedPart) []sharedPart {
+	if st.sharedLoadExempt(v) {
+		return nil
+	}
+	var out []sharedPart
+	st.sharedLoadWalk().each(v, p, func(v ssa.Value, p *accessPath) (done, stop bool) {
+		for _, part := range shared[v] {
+			if _, ok := p.under(part.path); ok {
+				out = []sharedPart{{orig: part.orig}}
+				return true, true
+			}
+			if rest, ok := part.path.under(p); ok {
+				out = append(out, sharedPart{rest, part.orig})
+			}
+		}
+		return false, false
+	})
+	return out
+}
+
+// sharedLoadExempt reports whether writes through v are left to other checks.
+func (st *state) sharedLoadExempt(v ssa.Value) bool {
 	// If v passes through an interface assertion/extraction to a shareable or //gosree:imm type,
 	// stop here: shareable payloads are safe to use concurrently and checkImmStores already owns
 	// //gosree:imm field checks.
@@ -2699,13 +2776,13 @@ func (st *state) sharedLoadRoot(v ssa.Value, roots map[ssa.Value]string) (ssa.Va
 		switch cur.(type) {
 		case *ssa.TypeAssert, *ssa.ChangeInterface, *ssa.Extract:
 			if st.cls.Shareable(cur.Type()) {
-				return nil, false
+				return true
 			}
 		}
 		switch x := cur.(type) {
 		case *ssa.FieldAddr:
 			if _, guarded := st.guardedAt(x); guarded {
-				return nil, false
+				return true
 			}
 			cur = x.X
 		case *ssa.IndexAddr:
@@ -2722,7 +2799,7 @@ func (st *state) sharedLoadRoot(v ssa.Value, roots map[ssa.Value]string) (ssa.Va
 			cur = nil
 		}
 	}
-	return st.sharedLoadWalk().root(v, roots)
+	return false
 }
 
 // takesAddress reports whether ins uses addr, the address of a variable or of a part of one, for
