@@ -249,8 +249,9 @@ parameter through one (`mv_iso`, `mv_marker`, `sp_xpkg`) are reported.
   reported, a read of it is not, nor is a write to an object that has a mutex of its own, or one found
   in a copy that a function returned (no fixture)
 - a value handed to a func parameter that a helper in another package forwards to, where the value does not count as moved
-  (it has a mutex or a channel in it, or its goroutine something that a caller can wait on): a use of it is reported only
-  if it races for certain (`TestHandovers`, `TestHandedClosuresAndMethods`, `TestHandedFieldAddress`), and not after
+  (it has a mutex or a channel in it, or its goroutine something that a caller can wait on), or where the helper itself
+  takes the address of a field of its argument, whether that moves or not: a use of it is reported only if it races for
+  certain (`TestHandovers`, `TestHandedClosuresAndMethods`, `TestHandedFieldAddress`, `TestHelperTakesFieldAddress`), and not after
   something that may wait or under a condition. Reported although it does not race, where the value moves: a use kept
   apart by conditions that depend on each other, a semaphore, an atomic counter or a wait that the helper does
   (`TestHandovers` lists them). And, where the function that is given is one of a third package, or a method of an

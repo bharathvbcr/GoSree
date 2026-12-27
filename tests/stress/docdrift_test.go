@@ -96,7 +96,7 @@ var (
 	}
 )
 
-// TestDocDrift guards against documentation drift for four deterministic invariants:
+// TestDocDrift guards against documentation drift for five deterministic invariants:
 //  1. Build docs (README.md, PROJECT.md, docs/TOOLING_AND_ERASURE.md, docs/ERROR_DISCIPLINE.md)
 //     must reference scripts/stage-gusset.sh and the -L archive path declared in
 //     internal/gusseterr/engine_unix.go.
@@ -105,7 +105,7 @@ var (
 //  3. Core pipeline and rules docs must list every registered analyzer from pipeline.Analyzers(),
 //     every required rule code, and must not claim that cmd/gosree omits safestale.
 //  4. README.md must not carry a stale archive, read-only, or unmaintained repository notice.
-//  4. Committed benchmark reports under docs/benchmarks/ must be indexed by docs/benchmarks/README.md,
+//  5. Committed benchmark reports under docs/benchmarks/ must be indexed by docs/benchmarks/README.md,
 //     use current mode-qualified sub-benchmark names covering all sweep sizes and custom metrics,
 //     record median and spread statistics rather than single-best timing, and match README.md and
 //     docs/ERROR_DISCIPLINE.md references.
