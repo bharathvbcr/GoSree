@@ -77,11 +77,10 @@ func TestLeadingEdgeWorkflow(t *testing.T) {
 
 	t.Run("concurrency", func(t *testing.T) {
 		block := extractTopLevelBlock(t, wf, "concurrency")
-		if !strings.Contains(block, "group: leading-edge-${{ github.ref }}") {
-			t.Errorf("concurrency.group must be leading-edge-${{ github.ref }}, got:\n%s", block)
-		}
-		if strings.Contains(block, "github.run_id") {
-			t.Errorf("concurrency.group must not include github.run_id, got:\n%s", block)
+		// A scheduled run must have a group of its own, or a manual run cancels it.
+		const group = "group: leading-edge-${{ github.ref }}-${{ github.event_name == 'schedule' && github.run_id || format('manual-{0}', inputs.lane) }}\n"
+		if !strings.Contains(block, group) {
+			t.Errorf("concurrency must have %q, got:\n%s", group, block)
 		}
 		if !strings.Contains(block, "cancel-in-progress: true") {
 			t.Errorf("concurrency must set cancel-in-progress: true, got:\n%s", block)
@@ -205,6 +204,8 @@ func TestLeadingEdgeWorkflow(t *testing.T) {
 			"issues: write",
 			"listJobsForWorkflowRun",
 			"started_at",
+			"context.eventName === 'schedule'",
+			"never_started: 'Never started'",
 			"context.eventName",
 		} {
 			if !strings.Contains(reportJob, want) {

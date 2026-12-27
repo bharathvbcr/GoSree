@@ -25,8 +25,10 @@ on:
 permissions:
   contents: read
 
+# Every scheduled run has a group of its own, so nothing cancels the daily coverage.
+# A repeated manual run cancels only an earlier manual run of the same lane.
 concurrency:
-  group: leading-edge-${{ github.ref }}
+  group: leading-edge-${{ github.ref }}-${{ github.event_name == 'schedule' && github.run_id || format('manual-{0}', inputs.lane) }}
   cancel-in-progress: true
 
 env:
@@ -676,6 +678,9 @@ jobs:
                 const hasStartedStep = Array.isArray(job.steps) && job.steps.some((step) => Boolean(step.started_at));
                 if (hasStartedStep) {
                   (byConclusion.cancelled ??= []).push(job.name);
+                } else if (context.eventName === 'schedule') {
+                  // Nothing cancels a scheduled run on purpose, so this coverage was lost.
+                  (byConclusion.never_started ??= []).push(job.name);
                 }
               }
             }
@@ -687,6 +692,7 @@ jobs:
               failure: 'Failed',
               timed_out: 'Timed out',
               cancelled: 'Cancelled or timed out',
+              never_started: 'Never started',
             };
             const lines = Object.entries(byConclusion)
               .map(([conclusion, names]) => `${label[conclusion] ?? `Result ${conclusion}`} jobs: ${names.join(', ')}`);
