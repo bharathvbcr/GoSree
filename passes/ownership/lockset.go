@@ -1291,8 +1291,26 @@ func (st *state) syncCallEntryLocks(gs *guardState, parent *ssa.Function, c *ssa
 					killFor(at, a)
 				}
 			}
-			calleeHeld = lockset{}
-			haveCalleeHeld = true
+			mc := unwrapClosureArg(v)
+			for _, i := range argIdxs {
+				inner := lockset{}
+				for _, a := range st.summary(t.fn).acquires {
+					if mc == nil || takesMemory(mc.Fn.(*ssa.Function)) {
+						break // it may be handed the mutex, and unlock it
+					}
+					if a.Free == i && a.Param >= 0 && a.Param < len(cc.Args) {
+						if p, ok := pathOf(cc.Args[a.Param]); ok {
+							k := guardPath{p.root, p.steps + a.Steps}
+							inner[k] = max(inner[k], a.Mode)
+						}
+					}
+				}
+				if !haveCalleeHeld {
+					calleeHeld, haveCalleeHeld = inner, true
+				} else {
+					calleeHeld = meet(calleeHeld, inner)
+				}
+			}
 		}
 	}
 	for k, m := range calleeHeld {
@@ -1304,6 +1322,47 @@ func (st *state) syncCallEntryLocks(gs *guardState, parent *ssa.Function, c *ssa
 // calleeHeldAtSyncParam returns the locks that same-package callee provably holds at every
 // invocation of its SyncCall parameter paramIdx, translated to the caller's argument paths.
 func (st *state) calleeHeldAtSyncParam(gs *guardState, callee *ssa.Function, paramIdx int, args []ssa.Value) lockset {
+	mapped := lockset{}
+	for gp, m := range st.heldAtSyncParam(gs, callee, paramIdx) {
+		switch root := gp.root.(type) {
+		case *ssa.Global:
+			mapped[gp] = max(mapped[gp], m)
+		case *ssa.Parameter:
+			if k := slices.Index(callee.Params, root); k >= 0 && k < len(args) {
+				if ap, ok := pathOf(args[k]); ok {
+					k2 := guardPath{ap.root, ap.steps + gp.steps}
+					mapped[k2] = max(mapped[k2], m)
+				}
+			}
+		}
+	}
+	return mapped
+}
+
+// locksForCallbacks returns the parameter mutexes that fn, with summary s, holds whenever it calls a
+// SyncCall parameter, in the form FuncFact.Acquires has them in.
+func (st *state) locksForCallbacks(fn *ssa.Function, s *summary) []acquire {
+	var out []acquire
+	for i := range fn.Params {
+		if !s.syncCalls(i) || unlocksUnseen(fn, map[*ssa.Function]bool{}) {
+			continue
+		}
+		for p, m := range st.heldAtSyncParam(st.ensureGuardSummaries(st.fns), fn, i) {
+			if root, ok := p.root.(*ssa.Parameter); ok {
+				if k := slices.Index(fn.Params, root); k >= 0 {
+					out = append(out, acquire{Param: k, Free: i, Steps: p.steps, Mode: m})
+				}
+			}
+		}
+	}
+	slices.SortFunc(out, func(x, y acquire) int {
+		return cmp.Or(cmp.Compare(x.Free, y.Free), cmp.Compare(x.Param, y.Param), strings.Compare(x.Steps, y.Steps))
+	})
+	return out
+}
+
+// heldAtSyncParam is calleeHeldAtSyncParam with the paths as they are in the callee.
+func (st *state) heldAtSyncParam(gs *guardState, callee *ssa.Function, paramIdx int) lockset {
 	if callee == nil || callee.Pkg != st.ssa.Pkg || len(callee.Blocks) == 0 || paramIdx < 0 || paramIdx >= len(callee.Params) {
 		return lockset{}
 	}
@@ -1344,21 +1403,7 @@ func (st *state) calleeHeldAtSyncParam(gs *guardState, callee *ssa.Function, par
 					continue
 				}
 				calls++
-				mapped := lockset{}
-				for gp, m := range at {
-					switch root := gp.root.(type) {
-					case *ssa.Global:
-						mapped[gp] = max(mapped[gp], m)
-					case *ssa.Parameter:
-						if k := slices.Index(callee.Params, root); k >= 0 && k < len(args) {
-							if ap, ok := pathOf(args[k]); ok {
-								k2 := guardPath{ap.root, ap.steps + gp.steps}
-								mapped[k2] = max(mapped[k2], m)
-							}
-						}
-					}
-				}
-				held = meet(held, mapped)
+				held = meet(held, at)
 			default:
 				return false
 			}
@@ -1951,7 +1996,7 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 				killGlobals(s)
 			}
 			for _, a := range sum.acquires {
-				if a.Param >= 0 && a.Param < len(t.args) {
+				if a.Free < 0 && a.Param >= 0 && a.Param < len(t.args) {
 					if p, ok := pathOf(t.args[a.Param]); ok {
 						k := guardPath{p.root, p.steps + a.Steps}
 						got[k] = max(got[k], a.Mode)

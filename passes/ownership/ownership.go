@@ -38,6 +38,7 @@ import (
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/kinds"
 	"github.com/bharathvbcr/gosree/internal/spawners"
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // Rule categories.
@@ -95,7 +96,7 @@ var Analyzer = &analysis.Analyzer{
 	Doc:       "check moves of memory between goroutines, package-variable mutation, //gosree:imm types, handler writes, atomic discipline, promises of interface methods, and borrow escapes (SAFE002-SAFE006, SAFE008-SAFE011, CAP003)",
 	Run:       run,
 	Requires:  []*analysis.Analyzer{annot.Analyzer, buildssa.Analyzer},
-	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(FrozenFact), new(InterfaceFact), new(GlobalFact), new(IfaceEffectFact), new(GlobalVarFact)},
+	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(FrozenFact), new(InterfaceFact), new(GlobalFact), new(IfaceEffectFact), new(GlobalVarFact), new(ErrorsFact)},
 	// Stats is returned so harnesses can count escape hatches without parsing output.
 	ResultType: reflect.TypeFor[*Stats](),
 }
@@ -205,12 +206,15 @@ type state struct {
 	guardSums      *guardState
 	contracts      *contractIndex
 	globalWrites   map[*ssa.Global][]token.Pos
+	elemWrites     []elemWrite     // globals_locked.go
+	private        ssautil.Private // privateMemory
 	mutatedGlobals map[*ssa.Global]bool
 	foreignWrites  []foreignWrite             // writes to variables of other packages (globals_foreign.go)
 	foreignFound   *foreignFindings           // foreignReported
 	stores         map[*ssa.Function][]bool   // storesTo
 	assigned       map[*ssa.Global]bool       // assignedGlobals, of every function
-	origins        map[ssa.Value]originsOf    // writtenOrigins
+	origins        map[writtenAt]originsOf    // writtenOrigins
+	origin         map[ssa.Value]originsOf    // globalOrigin
 	openGlobals    map[*ssa.Global]bool       // openOrigin
 	importing      map[[2]*types.Package]bool // importsPkg
 	initRun        map[*ssa.Function]bool     // initFuncs, for heldAtInit
@@ -221,6 +225,7 @@ type state struct {
 	lockSteps      map[*ssa.Function]lockStep                 // locksFor
 	lockedBefore   map[*ssa.Function]map[*ssa.BasicBlock]bool // lockedAtBlocks
 	writtenGlobal  map[*ssa.Function]string                   // globalWrittenBy
+	held           map[*ssa.Function][]HeldPlace              // heldPlaces
 	fills          *fillState                                 // fillsResult
 	localUses      map[*ssa.Alloc]*localUses                  // localstores.go
 	localLoads     map[localLoadKey]localValues
@@ -291,6 +296,11 @@ type state struct {
 	effectStack []effectKey
 	effectIns   map[*graph][]ssa.Instruction
 
+	// writingMethods is for errorMethodsWrite, and nil until it is asked. aloneFuncs is for funcAlone.
+	writingMethods map[string]bool
+	aloneFuncs     map[aloneKey]aloneAnswer
+	plainErrors    map[*ssa.Global]bool // plainError
+
 	// ifaceContracts caches InterfaceFact for local and imported named interfaces.
 	ifaceContracts map[*types.TypeName]*InterfaceFact
 	// ifaceEffects caches the promises of other packages' interface methods; nil for none.
@@ -327,6 +337,7 @@ type state struct {
 	movedAt map[movedArg]bool
 	// together and apart cache runsTogether and runsApart.
 	together map[*ssa.Function][]ParamPair
+	atOnce   map[*ssa.Function][]ParamPair // runsAtOnce
 	apart    map[*ssa.Function][]ParamPair
 	wgFields map[*types.Var]bool
 	// globalFacts caches imported GlobalFact for package-level function variables.
@@ -335,6 +346,9 @@ type state struct {
 	ifaceCallCache map[*ssa.CallCommon]ifaceCallRes
 	// forwardsSeen memoizes importedCallForwards.
 	forwardsSeen map[*ssa.Function][]CallForwardRule
+	// fns are the functions of the package. onces is for onceWrite and lockedWrite.
+	fns   []*ssa.Function
+	onces *onceIndex
 }
 
 func (st *state) usesOfAddress(addr ssa.Value) cellUses {
@@ -443,6 +457,7 @@ func run(pass *analysis.Pass) (any, error) {
 	}
 
 	fns := sourceFuncs(st.ssa)
+	st.fns = fns
 	st.localGuards = st.guardedCells(fns)
 	st.contracts = st.buildContractIndex(fns)
 	st.computeSummaries(fns)
@@ -630,7 +645,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 				f.Starts, f.Waits = w.starts, w.waits
 			}
 			if acq != nil {
-				f.Acquires = append([]acquire(nil), acq[fn]...)
+				f.Acquires = append(append([]acquire(nil), acq[fn]...), st.locksForCallbacks(fn, s)...)
 			}
 			for _, r := range st.callForwardsOf(fn) {
 				// Nothing is moved with a value that is safe to share, such as the string of io.WriteString.
@@ -652,14 +667,17 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			}
 		}
 		if !s.pessimistic && slices.Contains(f.Crosses, true) {
-			f.Together, f.Apart = st.runsTogether(fn), st.runsApart(fn)
+			f.Together, f.Apart, f.AtOnce = st.runsTogether(fn), st.runsApart(fn), st.runsAtOnce(fn)
 		}
-		f.GlobalResult = st.globalResults(fn)
+		f.GlobalResult, f.OwnFields, f.GlobalIfNil = st.globalResults(fn)
 		if s := st.storesTo(fn); slices.Contains(s, true) {
 			f.Stores = slices.Clone(s)
 		}
 		if !s.pessimistic {
 			f.Proven = st.proven(fn, s)
+			if slices.ContainsFunc(f.Proven, func(b byte) bool { return b&argFills != 0 }) {
+				f.Held = st.heldPlaces(fn)
+			}
 		}
 		st.pass.ExportObjectFact(obj, f)
 	}
@@ -687,6 +705,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		}
 	}
 	st.exportInterfaceFacts()
+	st.exportErrorsFact()
 	st.exportIfaceEffects()
 	st.exportGlobalVarFacts()
 	st.exportGlobalFacts()

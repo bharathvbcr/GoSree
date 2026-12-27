@@ -34,6 +34,12 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 	onceWritePos := map[*ssa.Global][]token.Pos{}
 	mutated := map[*ssa.Global]bool{}
 	var foreign []foreignWrite
+	st.elemWrites = nil
+	recordElem := func(origin ssautil.GlobalOrigin, addr ssa.Value, ins ssa.Instruction, fn *ssa.Function) {
+		if origin.Elem && once.owner[fn] == nil {
+			st.elemWrites = append(st.elemWrites, elemWrite{g: origin.Global, addr: addr, ins: ins, fn: fn})
+		}
+	}
 	recordWrite := func(g *ssa.Global, pos token.Pos, fn *ssa.Function) {
 		if root := once.owner[fn]; root != nil {
 			if once.writers[g] == nil {
@@ -53,7 +59,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			if w, ok := writeOf(ins); ok {
 				addr := w.addr
-				origins := st.writtenOrigins(addr)
+				origins := st.writtenOrigins(addr, false)
 				if len(origins) == 0 {
 					return
 				}
@@ -79,6 +85,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 						foreign = append(foreign, foreignWrite{origin: origin, ins: ins, fn: fn})
 						continue
 					}
+					recordElem(origin, addr, ins, fn)
 					recordWrite(origin.Global, posOf(ins, ins), fn)
 				}
 				return
@@ -144,6 +151,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 						foreign = append(foreign, foreignWrite{origin: origin, ins: ins, fn: fn})
 					} else if !slices.Contains(args, g) {
 						mutated[g] = true
+						recordElem(origin, a, ins, fn)
 						recordWrite(g, posOf(ins, ins), fn)
 					}
 				}
@@ -447,6 +455,7 @@ func rootsAtParam(v ssa.Value, fn *ssa.Function) bool {
 }
 
 func (st *state) checkGlobals() {
+	st.dropLockedElemWrites()
 	writes := st.globalWrites
 	globals := make([]*ssa.Global, 0, len(writes))
 	for g := range writes {
@@ -1218,8 +1227,9 @@ func (st *state) globalMutArgs(v ssa.Value) []*ssa.Global {
 		return nil
 	}
 	counts := func(g *ssa.Global) bool { return g.Pkg == st.ssa.Pkg && !st.cls.Shareable(g.Type()) }
-	all, cut := ssautil.GlobalRootsNoElems(v, globalWalkBudget, func(o ssautil.GlobalOrigin) bool {
-		return counts(o.Global) && st.openOrigin(o)
+	all, cut := ssautil.GlobalRootsNoElems(v, ssautil.OriginOptions{
+		Budget: globalWalkBudget, Deep: true, Private: st.privateMemory(),
+		Last: func(o ssautil.GlobalOrigin) bool { return counts(o.Global) && st.openOrigin(o) },
 	})
 	if len(all) == 0 && cut {
 		st.reportGlobalCut(v)
@@ -1227,28 +1237,35 @@ func (st *state) globalMutArgs(v ssa.Value) []*ssa.Global {
 	return slices.DeleteFunc(all, func(g *ssa.Global) bool { return !counts(g) })
 }
 
-// writtenOrigins returns the package variables that a write to addr counts for. It may lead to more than one: pick
-// returns over[k] or def. They are looked at up to the first whose writes are reported, which is enough to
-// see the race. Those before it have a directive that accepts their writes, and need it.
-func (st *state) writtenOrigins(addr ssa.Value) []ssautil.GlobalOrigin {
-	r, ok := st.origins[addr]
-	if !ok {
-		r.all, r.cut = ssautil.GlobalOriginsOf(addr, globalWalkBudget, st.returnsGlobal, st.mayHold, st.openOrigin)
-		if st.origins == nil {
-			st.origins = map[ssa.Value]originsOf{}
-		}
-		st.origins[addr] = r
-	}
+// writtenOrigins returns the package variables that a write to addr counts for, or, if deep, one to memory reached from
+// it. It may lead to more than one: pick returns over[k] or def. They are looked at up to the first whose writes are
+// reported, which is enough to see the race. Those before it have a directive that accepts their writes, and need it.
+func (st *state) writtenOrigins(addr ssa.Value, deep bool) []ssautil.GlobalOrigin {
+	r := remember(&st.origins, writtenAt{addr, deep}, func() (r originsOf) {
+		r.all, r.cut = st.originsUpTo(addr, deep, st.openOrigin)
+		return r
+	})
 	if len(r.all) == 0 && r.cut {
 		st.reportGlobalCut(addr)
 	}
 	return r.all
 }
 
-// originsOf is what the walk back from a written address found, up to the first one that openOrigin holds for.
+type writtenAt struct {
+	addr ssa.Value
+	deep bool
+}
+
+// originsOf is what a walk back to package variables found.
 type originsOf struct {
 	all []ssautil.GlobalOrigin
 	cut bool
+}
+
+func (st *state) originsUpTo(addr ssa.Value, deep bool, last func(ssautil.GlobalOrigin) bool) ([]ssautil.GlobalOrigin, bool) {
+	return ssautil.GlobalOriginsOf(addr, ssautil.OriginOptions{
+		Budget: globalWalkBudget, Deep: deep, ReturnsGlobal: st.returnsGlobal, MayHold: st.mayHold, Private: st.privateMemory(), Last: last,
+	})
 }
 
 // openOrigin reports whether no directive guards the package variable o or accepts writes to it.
@@ -1287,19 +1304,22 @@ func (st *state) globalRoot(v ssa.Value) (*ssa.Global, bool) {
 // globalOrigin is globalRoot, and also ends at a function of another package that returns memory of
 // a package variable there (FuncFact.GlobalResult).
 func (st *state) globalOrigin(v ssa.Value) (ssautil.GlobalOrigin, bool) {
-	if r, ok := st.origins[v]; ok && len(r.all) > 0 {
-		return r.all[0], true // the walk for one stops where the walk for all finds the first
-	} else if ok {
-		if r.cut {
-			st.reportGlobalCut(v)
+	// Not what writtenOrigins found: that leaves memory out that is known to be private.
+	r := remember(&st.origin, v, func() (r originsOf) {
+		g, ok, cut := ssautil.GlobalOriginOf(v, globalWalkBudget, st.returnsGlobal, st.mayHold)
+		if ok {
+			r.all = []ssautil.GlobalOrigin{g}
 		}
-		return ssautil.GlobalOrigin{}, false
+		r.cut = cut
+		return r
+	})
+	if len(r.all) > 0 {
+		return r.all[0], true
 	}
-	g, ok, cut := ssautil.GlobalOriginOf(v, globalWalkBudget, st.returnsGlobal, st.mayHold)
-	if !ok && cut {
+	if r.cut {
 		st.reportGlobalCut(v)
 	}
-	return g, ok
+	return ssautil.GlobalOrigin{}, false
 }
 
 func (st *state) reportGlobalCut(v ssa.Value) {

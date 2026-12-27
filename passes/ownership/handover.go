@@ -424,9 +424,9 @@ func pathFrom(addr, v ssa.Value) (path string, ok bool) {
 	return path, ok
 }
 
-// rootOf returns the value that v is reached from by fields and constant indices, and how: w and the path of J for
+// rootAndPath returns the value that v is reached from by fields and constant indices, and how: w and the path of J for
 // &w.J. Any other value is its own root.
-func rootOf(v ssa.Value) (root ssa.Value, path string) {
+func rootAndPath(v ssa.Value) (root ssa.Value, path string) {
 	root = valueOf(v)
 	for at := root; ; at = root {
 		switch x := at.(type) {
@@ -643,7 +643,7 @@ func (st *state) handedOver(call *ssa.Call) []handedTo {
 			out = append(out, st.capturedUses(args, h.arg, to)...)
 		}
 		if as = slices.DeleteFunc(slices.Clone(as), func(a touch) bool { return a == called }); len(as) > 0 {
-			root, path := rootOf(args[h.arg])
+			root, path := rootAndPath(args[h.arg])
 			out = append(out, handedTo{arg: h.arg, v: root, to: to, does: below(path, as)})
 		}
 	}
@@ -693,7 +693,7 @@ func (st *state) capturedUses(args []ssa.Value, arg int, to *ssa.Function) (out 
 	}
 	add := func(fn *ssa.Function, inside, outside ssa.Value) {
 		if as := st.touchesIn(fn, inside); len(as) > 0 {
-			root, path := rootOf(outside)
+			root, path := rootAndPath(outside)
 			out = append(out, handedTo{arg: arg, v: root, to: to, does: below(path, as), captured: true})
 		}
 	}
