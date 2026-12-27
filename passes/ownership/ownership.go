@@ -206,9 +206,13 @@ type state struct {
 	contracts      *contractIndex
 	globalWrites   map[*ssa.Global][]token.Pos
 	mutatedGlobals map[*ssa.Global]bool
-	foreignWrites  []foreignWrite           // writes to variables of other packages (globals_foreign.go)
-	stores         map[*ssa.Function][]bool // storesTo
-	fills          map[*ssa.Function][]bool // fillsResult
+	foreignWrites  []foreignWrite            // writes to variables of other packages (globals_foreign.go)
+	stores         map[*ssa.Function][]bool  // storesTo
+	fills          *fillState                // fillsResult
+	localUses      map[*ssa.Alloc]*localUses // localstores.go
+	localLoads     map[localLoadKey]localValues
+	openGlobals    map[*ssa.Global]bool // openOrigin
+	leads          map[leadKey]memUse   // leadsBy
 	// globalFns are the functions collectGlobalMutations read; escapedGlobals is built from them
 	// the first time globalEscapes is asked, and is nil until then.
 	globalFns      []*ssa.Function

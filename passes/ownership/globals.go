@@ -54,7 +54,12 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			if w, ok := writeOf(ins); ok {
 				addr := w.addr
-				for _, origin := range st.writtenOrigins(addr) {
+				origins := st.writtenOrigins(addr)
+				if len(origins) == 0 {
+					return
+				}
+				_, guarded := st.slotOf(addr)
+				for _, origin := range origins {
 					own := origin.Global != nil && origin.Global.Pkg == st.ssa.Pkg
 					if !own && st.isFrozenGlobal(origin.Global) && (!w.grows || growsInPlace(addr)) {
 						// Its package was told that nothing writes it, so when this runs does not matter.
@@ -68,7 +73,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 					if w.grows && !growsInPlace(addr) {
 						continue // append changes a package variable only through the store of its result
 					}
-					if _, guarded := st.slotOf(addr); guarded {
+					if guarded {
 						continue // SAFE009 checks guarded variables and fields at every access
 					}
 					if !own {
@@ -460,6 +465,9 @@ func (st *state) checkGlobals() {
 	sort.Slice(globals, func(i, j int) bool { return st.comparePos(globals[i].Pos(), globals[j].Pos()) < 0 })
 	for _, g := range globals {
 		ws := writes[g]
+		if st.ix.Muted(g.Pos(), GlobalUse) {
+			ws = ws[:1] // nothing is shown of the finding, and many writes may count for each of many variables
+		}
 		sort.Slice(ws, func(i, j int) bool { return st.comparePos(ws[i], ws[j]) < 0 })
 		related := make([]analysis.RelatedInformation, 0, len(ws))
 		for _, w := range ws {
@@ -1150,35 +1158,23 @@ func (st *state) globalMutArgs(v ssa.Value) []*ssa.Global {
 	if _, guarded := st.slotOf(v); guarded {
 		return nil
 	}
-	all, cut := ssautil.GlobalRootsNoElems(v, globalWalkBudget)
+	counts := func(g *ssa.Global) bool { return g.Pkg == st.ssa.Pkg && !st.cls.Shareable(g.Type()) }
+	all, cut := ssautil.GlobalRootsNoElems(v, globalWalkBudget, func(o ssautil.GlobalOrigin) bool {
+		return counts(o.Global) && st.openOrigin(o)
+	})
 	if len(all) == 0 && cut {
 		st.reportGlobalCut(v)
 	}
-	var out []*ssa.Global
-	for _, g := range all {
-		if g.Pkg != st.ssa.Pkg || st.cls.Shareable(g.Type()) {
-			continue
-		}
-		out = append(out, g)
-		if st.openOrigin(ssautil.GlobalOrigin{Global: g}) {
-			break
-		}
-	}
-	return out
+	return slices.DeleteFunc(all, func(g *ssa.Global) bool { return !counts(g) })
 }
 
 // writtenOrigins returns the package variables that a write to addr counts for. It may lead to more than one: pick
 // returns over[k] or def. They are looked at up to the first whose writes are reported, which is enough to
 // see the race. Those before it have a directive that accepts their writes, and need it.
 func (st *state) writtenOrigins(addr ssa.Value) []ssautil.GlobalOrigin {
-	all, cut := ssautil.GlobalOriginsOf(addr, globalWalkBudget, st.returnsGlobal)
+	all, cut := ssautil.GlobalOriginsOf(addr, globalWalkBudget, st.returnsGlobal, st.openOrigin)
 	if len(all) == 0 && cut {
 		st.reportGlobalCut(addr)
-	}
-	for i, o := range all {
-		if st.openOrigin(o) {
-			return all[:i+1]
-		}
 	}
 	return all
 }
@@ -1189,12 +1185,21 @@ func (st *state) openOrigin(o ssautil.GlobalOrigin) bool {
 	if g == nil {
 		return true
 	}
+	open, ok := st.openGlobals[g]
+	if ok {
+		return open
+	}
 	if g.Pkg != st.ssa.Pkg {
 		f := st.globalVarFact(g)
-		return !f.Guarded && !f.Unsafe
+		open = !f.Guarded && !f.Unsafe
+	} else if v, ok := g.Object().(*types.Var); ok {
+		open = st.ix.Guarded[v] == nil && !st.ix.Muted(v.Pos(), GlobalUse)
 	}
-	v, ok := g.Object().(*types.Var)
-	return ok && st.ix.Guarded[v] == nil && !st.ix.Muted(v.Pos(), GlobalUse)
+	if st.openGlobals == nil {
+		st.openGlobals = map[*ssa.Global]bool{}
+	}
+	st.openGlobals[g] = open
+	return open
 }
 
 // globalRoot follows field, index, slice, phi, local cell store, and getter call steps back to a
