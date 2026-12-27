@@ -227,6 +227,27 @@ func (s *fillState) scan(fn *ssa.Function) {
 			f.sinks = append(f.sinks, &fillSink{i, reached, map[*node]bool{}})
 		}
 	}
+	// What an iterator hands to the body of a range over it is memory of the iterator. The graph does not join them.
+	for _, body := range g.inlinedFuncs {
+		site := g.inlineCallee[body]
+		if !site.isRange {
+			continue
+		}
+		var leads []int
+		for n := range st.reachedFrom(g, site.call.Call.Value) {
+			leads = append(leads, f.from[n]...)
+		}
+		slices.Sort(leads)
+		leads = slices.Compact(leads)
+		for _, p := range body.Params {
+			if st.cls.Shareable(p.Type()) {
+				continue
+			}
+			for n := range st.reachedFrom(g, p) {
+				f.from[n] = append(f.from[n], leads...)
+			}
+		}
+	}
 	for _, body := range g.funcs() {
 		inLiteral := body != fn || fn.Parent() != nil
 		// by reports whether a store of v here is one by a literal: it is in one, or one returned v.
@@ -258,14 +279,24 @@ func (s *fillState) scan(fn *ssa.Function) {
 					}
 					return
 				}
+				if x.Call.IsInvoke() {
+					targets, _, complete, _ := st.interfaceCallTargets(body, &x.Call)
+					for _, m := range targets {
+						if complete {
+							s.linked(f, append([]ssa.Value{x.Call.Value}, x.Call.Args...), st.withoutCopies(m, st.summary(m)), by)
+						}
+					}
+					return
+				}
 				callee := x.Call.StaticCallee()
 				if callee == nil {
-					if !x.Call.IsInvoke() && by(x.Call.Value) {
+					if by(x.Call.Value) {
 						s.applied(f, x)
 					}
 					return
 				}
-				s.linked(f, x, callee, by)
+				s.linked(f, x.Call.Args, st.summary(callee), by)
+				s.mayLink(f, x.Call.Args, callee, by)
 				s.iterated(f, x, by)
 				s.calls(f, x, fillBody(callee))
 			}
@@ -426,11 +457,9 @@ func (s *fillState) madeBy(g *graph, v ssa.Value, seen map[ssa.Value]bool) []*ss
 	return out
 }
 
-// linked takes note of what callee, called by a literal or with something a literal returned, puts from one argument
-// into another, as v.Set(c.Labels) and maps.Copy do.
-func (s *fillState) linked(f *fillFunc, call *ssa.Call, callee *ssa.Function, by func(ssa.Value) bool) {
-	args := call.Call.Args
-	sum := s.st.summary(callee)
+// linked takes note of what a function with summary sum, called with args by a literal or with something a literal
+// returned, puts from one argument into another, as v.Set(c.Labels) and maps.Copy do.
+func (s *fillState) linked(f *fillFunc, args []ssa.Value, sum *summary, by func(ssa.Value) bool) {
 	// copied reports whether what is depth pointers below argument i is new memory, and is not put there by callee.
 	copied := func(i, depth int) bool {
 		return (depth == 0 || !sum.writes(i)) && s.st.leadsToNew(f.g, args[i])
@@ -451,6 +480,52 @@ func (s *fillState) linked(f *fillFunc, call *ssa.Call, callee *ssa.Function, by
 		reached := map[*node]bool{}
 		addReached(n, reached)
 		s.mark(f, reached, f.sinks)
+	}
+}
+
+// mayLink is linked for what the summary of callee does not know of, and its strict summary does: what goes through a
+// function value, an iterator or a method of an interface, as in
+//
+//	func apply(v *View, o func(*View)) { o(v) }
+//
+// The graph does not join it. Where the strict summary does not say what holds an argument, any other may.
+func (s *fillState) mayLink(f *fillFunc, args []ssa.Value, callee *ssa.Function, by func(ssa.Value) bool) {
+	st := s.st
+	known, sum := st.summary(callee), st.strictSummary(callee)
+	if known.pessimistic || sum == known {
+		return
+	}
+	put := func(i, depth, to int) {
+		a := args[i]
+		if st.cls.Shareable(a.Type()) || st.cls.Shareable(args[to].Type()) || !by(a) && !by(args[to]) || st.leadsToNew(f.g, a) ||
+			depth > 0 && st.holdsNothing(a.Type(), depth) {
+			return
+		}
+		if isFunc(a.Type()) && !st.handsOut(a.Type(), 0) {
+			return // it has nothing to give
+		}
+		s.markAll(f, st.reachedFrom(f.g, a), s.sinksWith(f, args[to]))
+	}
+	for _, l := range sum.links {
+		if l.A == l.B || l.B >= len(args) || slices.Contains(known.links, l) {
+			continue
+		}
+		// What is held is fewer pointers away than in what holds it.
+		if l.DepthA <= l.DepthB {
+			put(l.A, l.DepthA, l.B)
+		}
+		if l.DepthB <= l.DepthA {
+			put(l.B, l.DepthB, l.A)
+		}
+	}
+	for i := range args {
+		if sum.leaks(i) && !known.leaks(i) {
+			for to := range args {
+				if to != i {
+					put(i, 0, to)
+				}
+			}
+		}
 	}
 }
 

@@ -1626,7 +1626,9 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
     check (`if c.TLS != nil { t := *c.TLS; d.TLS = &t }`); elements taken out of a guarded container before the unlock and
     written after it; a handler that writes in a literal given to a helper that locks (`c.locked(func() { ... })`).
   - SAFE003: `out[i] = ...` on goroutines started in a loop over an iterator (`slices.All`), at the use of `out` after the
-    `Wait`.
+    loop when they are waited for with `wg.Add(1)` and `defer wg.Done()` in the loop, or by a channel. A `Wait` for goroutines
+    that `Go` of a `sync.WaitGroup` or an `errgroup.Group` started is seen (`TestWaitAroundRangeBody`). The assignment itself
+    is reported too, as in a loop over a slice.
 - `//gosree:frozen`: what a goroutine or the function around it gets out of a frozen value by a receive from a channel field,
   or through `sync.Cond.L`, is not followed, so a write to it there is not seen (`e := <-s.ch; e.n++`, `s.c.L.(*mu).n++`).
   `main` reported every use of such a value while goroutines run.
@@ -1639,15 +1641,12 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   followed. A write to memory after it was stored there is reported at the write, or at the use of the value when a function of
   another package stored it, and not at the load (`TestFrozenLoadedWhileStored`).
 - SAFE009, a result filled in place: a store by the function itself, without a literal (`v := &View{}; fill(v, c); return v`),
-  is not reported, nor is a literal that ranges over an iterator made of the guarded memory (`for _, m := range
-  slices.All(c.L) { v.L = append(v.L, m) }`); `main` does not report them either.
-- SAFE009, races that `main` reports and this does not: an option that a helper applies in a literal
-  (`func() { apply(v, with(c.Labels)) }()`), and a helper without a literal that is called in one and fills its argument from an
-  iterator (`v.MM = maps.Collect(maps.All(c.MM))`).
+  is not reported, nor is a range over an iterator that a function of a third package makes of the guarded memory
+  (`for m := range h.Each(c.L) { v.L = append(v.L, m) }`); `main` does not report them either.
 - SAFE009, a literal that is handed to a helper which calls it (`build(func(v *View) { v.L = slices.Collect(maps.Values(c.MM)) })`)
   is not looked at when the graph does not join what it stores with the guarded memory. `main` does not report it either.
 - SAFE009, reported although nothing guarded gets out: an option applied in a literal that only reads what it captured
-  (`with(c.Labels)(v)` where the option does `v.N = m["a"]`), and an empty part of guarded memory (`v.T = c.T[:0:0]`).
+  (`with(c.Labels)(v)` or `apply(v, with(c.Labels))` where the option does `v.N = m["a"]`), and an empty part of guarded memory (`v.T = c.T[:0:0]`).
 - `//gosree:frozen`: a goroutine that captures the value and gets at it only by `Load` or `Range` of a `sync.Map`, `atomic.Pointer`
   or `atomic.Value` in it is not taken to hold it. A write there to what was loaded is seen (SAFE005), but not one through an
   interface or a helper (`e := s.av.Load().(error); inc(e)`). `main` does not see it either.
@@ -1659,9 +1658,13 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   constructor was given or lets out (`func New(err error) *P { return &P{err: err} }`, `go inc(s.err)` in the constructor, or an
   error it puts in a package variable, a channel or an out parameter) and that is written through the other name. A field
   of a pointer type is seen.
-- SAFE009, more races of that kind: a literal that fills the result through a method of an interface
-  (`func() { var s setter = v; s.setL(c.L) }()`), or that ranges over an iterator which a function of the package makes of the
-  guarded memory.
+- SAFE002, reported although the result is a copy: a literal that fills the result with `maps.Clone(c.Labels)`, itself or by a
+  method of an interface, when the result is given to a goroutine.
+- SAFE004 for a function that is run on several goroutines and writes what a getter returns (`twice(func() { v := c.View();
+  v.Labels["a"] = 1 })`) needs a literal in the getter that fills the result (`TestFilledResultRunTwice`). A getter that does
+  so itself (`return &View{Labels: c.Labels}`) is not reported, nor by `main`.
+- SAFE003: a pointer passed to a parameter of type `error` that the function captures in a goroutine it starts, and written
+  after the call, is not reported, nor by `main`. One that the function sends on a channel is.
 - SAFE009, reported although only copies get out: a helper called in a literal that fills its argument with a copy
   (`func() { c.DeepCopyInto(o) }()`, `v.T = append(v.T, c.T...)` or `slices.Clone(c.T)` in the helper).
 - `//gosree:frozen`, reported although it only reads: `return s.err` in the function that made the value and has not waited for

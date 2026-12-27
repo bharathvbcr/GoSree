@@ -72,6 +72,15 @@ func (st *state) checkSharedStart(g *graph, t transfer) {
 			return
 		}
 	}
+	if slices.Contains(together, ParamPair{t.index, t.index}) {
+		for _, mc := range started {
+			if callee := st.writesFilled(mc); callee != nil {
+				st.report(t.pos, Escapes, fmt.Sprintf("%s is %s but also escapes: it writes what %s returns, which leads to memory that it captured, and the call may run it on more than one goroutine",
+					what, t.what, calleeName(callee)))
+				return
+			}
+		}
+	}
 	if !inlined {
 		return
 	}
@@ -585,6 +594,70 @@ func (st *state) seenToRace(a, b *ssa.MakeClosure) bool {
 	})
 	seen := map[*ssa.Function]bool{}
 	return races && !mayOrder(a.Fn.(*ssa.Function), seen) && !mayOrder(b.Fn.(*ssa.Function), seen)
+}
+
+// writesFilled returns a function that the literal mc calls with memory it captured, and whose result a literal in that
+// function fills with it (fillsResult), if mc writes to the result: two goroutines that run mc race. It returns nil if
+// there is none, if the function writes what it is given, and so may give each caller something else, or is told
+// which part to return, and if mc does anything of its own that may order it with another goroutine.
+//
+//	f := func() { c.View().Labels["a"] = "b" }
+func (st *state) writesFilled(mc *ssa.MakeClosure) *ssa.Function {
+	g := st.graphOf(mc.Fn.(*ssa.Function))
+	captured := map[*node]bool{}
+	for j, fv := range g.fn.FreeVars {
+		if !g.closureBindingSkipped(mc, j) {
+			addReached(g.val(fv), captured)
+		}
+	}
+	fills := func(call *ssa.Call) bool {
+		callee := call.Call.StaticCallee()
+		filled := false
+		if callee == nil {
+			return false
+		}
+		for i, a := range call.Call.Args {
+			if _, isConst := a.(*ssa.Const); isConst {
+				continue
+			}
+			if n := g.val(a); n == nil || !captured[n.Find()] || st.summary(callee).writes(i) {
+				return false
+			}
+			filled = filled || st.fillsResult(callee, i)
+		}
+		return filled
+	}
+	var calls []*ssa.Call
+	orders := false
+	for _, fn := range g.funcs() {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			call, ok := ins.(*ssa.Call)
+			switch {
+			case ok && g.inlineSites[ins] != nil:
+			case ok && fills(call):
+				calls = append(calls, call)
+			default:
+				orders = orders || insMayOrder(ins, map[*ssa.Function]bool{})
+			}
+		})
+	}
+	if orders {
+		return nil
+	}
+	for _, call := range calls {
+		for k := range call.Call.Signature().Results().Len() {
+			for _, r := range resultsOf(call, k) {
+				for n := range st.reachedFrom(g, r) {
+					for _, e := range n.Data {
+						if e.kind == evWrite && e.instr != nil && e.instr != ssa.Instruction(call) {
+							return call.Call.StaticCallee()
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // placeUsed is memory that a function literal uses: the steps from a variable it captured.

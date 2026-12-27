@@ -911,7 +911,10 @@ type summary struct {
 	fresh          bool
 	freshResult    []bool
 	// links are the parameters and results the function joins (FuncFact.Links).
-	links        []Link
+	links []Link
+	// leftOut are those that it joins by calls of interface methods, all of which are known. They are not in links
+	// (graph.leaveOut).
+	leftOut      []Link
 	acquires     []acquire
 	callForwards []CallForwardRule
 	// chanReleaseParam[i]: parameter i is cleanly released by this function (FuncFact.ChanReleases).
@@ -1377,6 +1380,11 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		}
 	}
 	s.links = mergeLinks(nil, links)
+	for _, l := range ms.leftOut {
+		if l.A >= shift {
+			s.leftOut = append(s.leftOut, Link{l.A - shift, l.DepthA, l.B - shift, l.DepthB})
+		}
+	}
 	if shift == 0 && len(w.Params) > 0 && (ms.futureInit != "" || ms.futureWait != "") {
 		if prefix, ok := promotedRecvPrefix(w, method); ok {
 			if ms.futureInit != "" {
@@ -1598,6 +1606,11 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			}
 		} else {
 			s.syncCallParam[i] = false
+			// A parameter of a type that is safe to share, such as error, has no node. The argument may still be a
+			// pointer to memory that the caller writes.
+			if moves[i] && s.transferParam[i] == transferNone {
+				s.transferParam[i] = transferMove
+			}
 		}
 	}
 	for j, fv := range fn.FreeVars {
@@ -1670,6 +1683,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 		}
 	}
 	s.links = mergeLinks(nil, links)
+	s.leftOut = g.leftOutLinks()
 	s.chanReleaseParam, s.chanMayCloseParam = computeChanReleases(fn, g, st)
 	s.futureInit, s.futureWait = computeFutureProtocol(fn, s, st)
 	return s
@@ -1845,7 +1859,7 @@ func sameSummary(a, b *summary) bool {
 		slices.Equal(a.readParam, b.readParam) && slices.Equal(a.readFree, b.readFree) &&
 		slices.Equal(a.reflectParam, b.reflectParam) && slices.Equal(a.reflectFree, b.reflectFree) &&
 		slices.Equal(a.releaseParam, b.releaseParam) && slices.Equal(a.releaseFree, b.releaseFree) &&
-		slices.Equal(a.links, b.links) &&
+		slices.Equal(a.links, b.links) && slices.Equal(a.leftOut, b.leftOut) &&
 		slices.Equal(a.callForwards, b.callForwards) &&
 		slices.Equal(a.chanReleaseParam, b.chanReleaseParam) && slices.Equal(a.chanMayCloseParam, b.chanMayCloseParam) &&
 		a.futureInit == b.futureInit && a.futureWait == b.futureWait
@@ -2044,6 +2058,7 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.releaseFree = orInto(prev.releaseFree, next.releaseFree)
 	out.releasesGlobal = prev.releasesGlobal || next.releasesGlobal
 	out.links = mergeLinks(prev.links, next.links)
+	out.leftOut = mergeLinks(prev.leftOut, next.leftOut)
 	// chanReleaseParam, futureInit, and futureWait are only credited when proven in next;
 	// keep them monotone by clearing if prev had already stabilized differently (or retaining next
 	// when prev is the initial empty optimistic state).
