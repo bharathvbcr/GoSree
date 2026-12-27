@@ -81,14 +81,17 @@ type FuncFact struct {
 	Waits  []waitEffect
 	// Strict says, for each argument, where strictSummary differs from what is above (strictSame and so on).
 	Strict []byte
+	// Handovers are the arguments the function hands to a function that is an argument too (handover.go).
+	Handovers []handover
 }
 
 // The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
-// follows in this order. 1 << 0 and 1 << 3 are taken by work that is not merged yet.
+// follows in this order. 1 << 3 is taken by work that is not merged yet.
 const (
-	factStarts = 1 << 1
-	factWaits  = 1 << 2
-	factStrict = 1 << 4
+	factHandovers = 1 << 0
+	factStarts    = 1 << 1
+	factWaits     = 1 << 2
+	factStrict    = 1 << 4
 )
 
 // AFact marks FuncFact as an analysis fact.
@@ -204,6 +207,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = appendBoolBits(buf, f.Moves)
 	}
 	more := byte(0)
+	if len(f.Handovers) > 0 {
+		more |= factHandovers
+	}
 	if len(f.Starts) > 0 {
 		more |= factStarts
 	}
@@ -215,6 +221,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	}
 	if more != 0 {
 		buf = append(buf, more)
+	}
+	if len(f.Handovers) > 0 {
+		buf = appendHandovers(buf, f.Handovers)
 	}
 	if len(f.Starts) > 0 {
 		buf = appendStarts(buf, f.Starts)
@@ -371,14 +380,19 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.Moves = nil
 	}
-	f.Starts, f.Waits, f.Strict = nil, nil, nil
+	f.Handovers, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil
 	if len(rest) == 0 {
 		return nil
 	}
 	more := rest[0]
 	rest = rest[1:]
-	if more == 0 || more&^(factStarts|factWaits|factStrict) != 0 {
+	if more == 0 || more&^(factHandovers|factStarts|factWaits|factStrict) != 0 {
 		return errors.New("unknown FuncFact fields")
+	}
+	if more&factHandovers != 0 {
+		if f.Handovers, rest, err = readHandovers(rest); err != nil {
+			return err
+		}
 	}
 	if more&factStarts != 0 {
 		if f.Starts, rest, err = readStarts(rest); err != nil {

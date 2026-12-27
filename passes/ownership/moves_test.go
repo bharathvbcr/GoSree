@@ -158,6 +158,7 @@ func TestFuncFactRoundTripEveryField(t *testing.T) {
 		Starts:         []startEffect{{callback: 1, sync: 0, field: "wg"}},
 		Waits:          []waitEffect{{sync: 0, field: "wg"}},
 		Strict:         []byte{strictSame, strictLinks},
+		Handovers:      []handover{{target: 2, slot: 1, arg: 3, called: true, fails: true, heard: true}, {target: 1, heard: true}},
 	}
 	v := reflect.ValueOf(want)
 	for i := range v.NumField() {

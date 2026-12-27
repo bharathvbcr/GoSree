@@ -47,6 +47,11 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"no strict":        append(append([]byte{}, factPrefix...), 0, factStrict, 0),
 		"strict value":     append(append([]byte{}, factPrefix...), 0, factStrict, 1, 4),
 		"huge strict":      append(append(append([]byte{}, factPrefix...), 0, factStrict), huge...),
+		"no handovers":     append(append([]byte{}, factPrefix...), 0, factHandovers, 0),
+		"handover cut":     append(append([]byte{}, factPrefix...), 0, factHandovers, 1, 0, 1, 2),
+		"handover flags":   append(append([]byte{}, factPrefix...), 0, factHandovers, 1, 0, 1, 2, handoverFails),
+		"handover flag":    append(append([]byte{}, factPrefix...), 0, factHandovers, 1, 0, 1, 2, handoverHeard<<1|1),
+		"huge handovers":   append(append(append([]byte{}, factPrefix...), 0, factHandovers), huge...),
 		"empty":            {},
 		"flags only":       {0},
 	}
@@ -64,6 +69,7 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 func FuzzFuncFactDecode(f *testing.F) {
 	seeds := []*FuncFact{
 		{},
+		{Leaks: []bool{true, true}, Handovers: []handover{{target: 1, slot: 2, arg: 0, called: true}, {target: 0, slot: 0, arg: 1, fails: true, heard: true}}},
 		{Fresh: true, Unknown: true, Leaks: []bool{true, false, true}, Writes: []bool{true}},
 		{
 			Leaks: []bool{true, false, false, true, false, false, false, false, true}, Iso: []bool{false, true},

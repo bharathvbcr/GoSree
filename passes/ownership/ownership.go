@@ -257,8 +257,13 @@ type state struct {
 	literalEffects map[*ssa.Function]*literalEffect
 	// wrappers, wgFields and plainFns cache wrapperOf, wgFieldOK and plain.
 	plainFns map[plainKey]bool
-	wrappers map[*ssa.Function]*wrapperEffects
-	wgFields map[*types.Var]bool
+	// These cache handovers, startedWith, bodyMayWait and handedOver.
+	handoverCache map[*ssa.Function][]handover
+	startedCache  map[paramOf]*started
+	waiting       map[*ssa.Function]bool
+	handedCache   map[*ssa.Call][]handedTo
+	wrappers      map[*ssa.Function]*wrapperEffects
+	wgFields      map[*types.Var]bool
 	// globalFacts caches imported GlobalFact for package-level function variables.
 	globalFacts map[*types.Var]*GlobalFact
 	// ifaceCallCache memoizes interfaceCallTargets per CallCommon.
@@ -376,6 +381,7 @@ func run(pass *analysis.Pass) (any, error) {
 		}
 		g := st.graphOf(fn)
 		st.checkTransfers(g)
+		st.checkHandovers(fn)
 		st.checkImmStores(fn)
 		st.checkInterfaceConformance(fn)
 		st.checkPromises(fn)
@@ -503,6 +509,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.FutureInit = s.futureInit
 			f.FutureWait = s.futureWait
 			f.Strict = st.strictDiff(fn, s)
+			f.Handovers = st.handovers(fn)
 			if w := st.wrapperOf(fn); w != nil {
 				f.Starts, f.Waits = w.starts, w.waits
 			}
