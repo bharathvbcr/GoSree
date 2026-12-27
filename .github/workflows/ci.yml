@@ -222,7 +222,7 @@ jobs:
             fi
           done
 
-      - name: Bounded Go differential smoke fuzzing
+      - name: Bounded Go smoke fuzzing
         shell: bash
         env:
           GOWORK: "off"
@@ -230,6 +230,9 @@ jobs:
           set -euo pipefail
           go test -run '^$' -fuzz '^FuzzDecoders$' -fuzztime 15s ./internal/gusseterr
           go test -run '^$' -fuzz '^FuzzDifferentialStructuredIR$' -fuzztime 15s ./internal/gusseterr
+          go test -run '^$' -fuzz '^FuzzStripDirectives$' -fuzztime 15s ./cmd/gosree-erase
+          go test -run '^$' -fuzz '^FuzzFuncFactDecode$' -fuzztime 15s ./passes/ownership
+          go test -run '^$' -fuzz '^FuzzGlobalVarFactDecode$' -fuzztime 15s ./passes/ownership
 
       - name: Install pinned Lean 4 kernel and lean4checker
         shell: bash
