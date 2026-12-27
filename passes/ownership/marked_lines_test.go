@@ -1,6 +1,7 @@
 package ownership_test
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -446,4 +447,220 @@ func (s *S) other() { var l sync.Mutex; s.mu.Lock(); l.Lock(); l.Unlock(); s.mu.
 		"p5/p.go": pkg("func un() { lib.Mu.Unlock() }\nfunc f(p *int) { lib.Mu.Lock(); go un(); lib.L = append(lib.L, p) } // REPORT"),
 		"p6/p.go": pkg("func un(l sync.Locker) { l.Unlock() }\nfunc f(p *int) { lib.Mu.Lock(); go un(lib.MuPtr); lib.L = append(lib.L, p) } // REPORT"),
 	}, "SAFE009: ")
+}
+
+// A variable of a number or of a plain struct, which is safe to share as a value, is written by a handler out of sight
+// too, and so is one of another package or behind an interface method. What has a lock of its own, what is a copy and what
+// a table of functions holds is not written.
+func TestHandlerWritesPlainAndForeignVariables(t *testing.T) {
+	racy := []string{
+		"f := hits.Inc; f()", "adder(&num)()", "f := pt.Inc; f()", "adder(&arr[0])()", "var i incer = viaNum{}; i.Inc()",
+		"f := lib.Bad.Inc; f()", "lib.IncHidden()", "fmt.Sscan(\"1\", &num)", "f := rd.ReadByte; f()",
+		"var a atomic.Pointer[lib.T]; a.Store(g); a.Load().N++", "var m sync.Map; m.Store(1, g); v, _ := m.Load(1); v.(*lib.T).N++",
+		"writers[\"a\"]()",
+	}
+	clean := []string{
+		"lib.GetReg().Inc()", "lib.Def.Inc()", "f := lib.Def.Inc; f()", "ops[\"a\"](2)", "for _, f := range list { f() }",
+		"c := root.clone(); c.v = 2", "h := hdr.Clone(); h.Set(\"a\", \"b\")", "q := base.Query(); q.Set(\"a\", \"b\")",
+		"b := bytes.Clone(raw); b[0]++", "x := lib.Fresh(raw); x[0]++", "_ = num + pt.n",
+	}
+	const vars = "m, n := http.NewServeMux(), new(int); "
+	checkMarkedLines(t, map[string]string{
+		"lib/lib.go": `package lib
+
+import "sync"
+
+type T struct{ N int; B []int }
+
+func (t *T) Inc() { t.N++ }
+
+type Reg struct { mu sync.Mutex; m map[string]int }
+
+func (r *Reg) Inc() { r.mu.Lock(); defer r.mu.Unlock(); r.m["a"]++ }
+
+type Unlocked struct { mu sync.Mutex; N int }
+
+func (u *Unlocked) Inc() { u.N++ }
+func (u *Unlocked) Do()  { u.mu.Lock(); u.mu.Unlock() }
+
+var (
+	Def    = &Reg{m: map[string]int{}}
+	Bad    Unlocked
+	hidden = &T{}
+)
+
+func GetReg() *Reg          { return Def }
+func IncHidden()            { f := hidden.Inc; f() }
+func Fresh(b []byte) []byte { return append([]byte(nil), b...) }
+`,
+		"p/p.go": `package p
+
+import (
+	"bytes"
+	"fmt"
+	"net/http"
+	"net/url"
+	"sync"
+	"sync/atomic"
+
+	"testmod/lib"
+)
+
+type counter int
+
+func (c *counter) Inc() { *c++ }
+
+type point struct{ n int }
+
+func (p *point) Inc() { p.n++ }
+
+type incer interface{ Inc() }
+
+type viaNum struct{}
+
+func (viaNum) Inc() { f := hits.Inc; f() }
+
+type node struct { v int; next *node }
+
+func (n *node) clone() *node { c := *n; return &c }
+
+func adder(p *int) func() { return func() { *p++ } }
+
+var (
+	hits    counter
+	num     int
+	pt      point
+	arr     [4]int
+	g       = &lib.T{}
+	rd      = bytes.NewBufferString("abc")
+	root    = &node{}
+	hdr     = http.Header{}
+	base    = &url.URL{}
+	raw     = []byte("abc")
+	ops     = map[string]func(int) int{"a": func(i int) int { return 2 * i }}
+	list    = []func(){func() {}}
+	writers = map[string]func(){"a": func() { f := hits.Inc; f() }}
+	_       = fmt.Sprint
+	_       sync.Map
+	_       atomic.Int32
+)
+
+` + perLine(vars+`func() { m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { _ = *n; %s }) }()`, racy, clean),
+	}, "SAFE002: ", "SAFE008: ")
+}
+
+// A function that captured nothing and is given to several goroutines is reported if it writes a package variable out
+// of sight.
+func TestFunctionStartedSeveralTimes(t *testing.T) {
+	racy := []string{
+		"f := g.Inc; f()", "adder(g)()", "for p := range slices.Values([]*T{g}) { p.n++ }",
+	}
+	clean := []string{"", "_ = g.n", "mu.Lock(); defer mu.Unlock(); f := g.Inc; f()"}
+	src := `package p
+
+import (
+	"slices"
+	"sync"
+)
+
+type T struct{ n int; xs []int }
+
+func (t *T) Inc() { t.n++ }
+
+func adder(t *T) func() { return func() { t.n++ } }
+
+var (
+	g  = &T{}
+	mu sync.Mutex
+	_  = slices.Values[[]int]
+)
+
+`
+	for _, run := range []string{"for range 2 { wg.Go(f) }", "wg.Go(f); wg.Go(f)"} {
+		src += perLine("var wg sync.WaitGroup; run := func(f func()) { "+run+" }; run(func() { %s }); wg.Wait()", racy, clean)
+	}
+	checkMarkedLines(t, map[string]string{"p/p.go": src}, "SAFE003: ")
+}
+
+// The package that declares an exported mutex may unlock it where an importer cannot tell: in a method called through
+// an interface, or by the address in some value.
+func TestExportedMutexUnlockedOutOfSight(t *testing.T) {
+	const head = `package %s
+
+import "sync"
+
+var Mu sync.Mutex
+
+//gosree:guarded_by Mu
+var N int
+
+`
+	user := func(lib, body string) string {
+		return "package p\n\nimport \"testmod/" + lib + "\"\n\n" +
+			"func closeIt(c interface{ Close() }) { c.Close() }\n\n" + body + "\n"
+	}
+	checkMarkedLines(t, map[string]string{
+		"iface/l.go":  fmt.Sprintf(head, "iface") + "type fin struct{}\n\nfunc (fin) Close() { Mu.Unlock() }\n\nvar F interface{ Close() } = fin{}\n",
+		"deep/l.go":   fmt.Sprintf(head, "deep") + "type fin struct{}\n\nfunc un() { Mu.Unlock() }\nfunc (fin) Close() { un() }\n\nvar F interface{ Close() } = fin{}\n",
+		"locker/l.go": fmt.Sprintf(head, "locker") + "type Lk struct{ *sync.Mutex }\n\nfunc Handle() Lk { return Lk{&Mu} }\nfunc Rel(l sync.Locker) { l.Unlock() }\n",
+		"clean/l.go":  fmt.Sprintf(head, "clean") + "type fin struct{}\n\nfunc (fin) Close() { Mu.Lock(); defer Mu.Unlock() }\n\nvar F interface{ Close() } = fin{}\n",
+		"p1/p.go":     user("iface", "func f(x []int) { iface.Mu.Lock(); closeIt(iface.F); x = append(x, 1); iface.N = len(x) } // REPORT"),
+		"p2/p.go":     user("deep", "func f(x []int) { deep.Mu.Lock(); x = append(x, 1); closeIt(deep.F); deep.N = len(x) } // REPORT"),
+		"p3/p.go":     user("locker", "func f(x []int) { locker.Mu.Lock(); x = append(x, 1); locker.Rel(locker.Handle()); locker.N = len(x) } // REPORT"),
+		"p4/p.go":     user("clean", "func f(x []int) { clean.Mu.Lock(); x = append(x, 1); clean.N = len(x); clean.Mu.Unlock() }"),
+	}, "SAFE009: ")
+}
+
+// The findings of a package come in the same order each time, also where a handler variable has several values.
+func TestOrderOfHandlersHeldAtInit(t *testing.T) {
+	src := "package p\n\nimport \"net/http\"\n\nvar H http.HandlerFunc\n\n"
+	for i := range 6 {
+		src += fmt.Sprintf("func h%d() http.HandlerFunc { n := 0; return func(http.ResponseWriter, *http.Request) { n++; println(n) } }\n", i) +
+			fmt.Sprintf("func init() { H = h%d() }\nfunc init() { http.HandleFunc(\"/%d\", H) }\n", i, i)
+	}
+	pkgs := loadTempModule(t, "1.27", map[string]string{"p/p.go": src})
+	var first []string
+	for range 8 {
+		g, err := checker.Analyze([]*analysis.Analyzer{ownership.Analyzer}, pkgs, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, d := range g.Roots[0].Diagnostics {
+			got = append(got, fmt.Sprint(g.Roots[0].Package.Fset.Position(d.Pos), d.Message))
+		}
+		if len(got) < 6 {
+			t.Fatalf("%d findings, want one for each handler at least", len(got))
+		}
+		if first == nil {
+			first = got
+		} else if !slices.Equal(got, first) {
+			t.Fatalf("got\n%s\nbefore it was\n%s", strings.Join(got, "\n"), strings.Join(first, "\n"))
+		}
+	}
+}
+
+// Each *T of the source is a types.Type of its own. A walk that takes them for different types goes over a chain of
+// assertions once for each, and stops at its limit.
+func TestLongChainOfAssertions(t *testing.T) {
+	src := "package p\n\nimport \"io\"\n\ntype C struct{ n int }\n\nfunc (c *C) Write(p []byte) (int, error) { return 0, nil }\n\nfunc F(k int) {\n\tw := io.Discard\n"
+	for i := range 300 {
+		src += fmt.Sprintf("\tif k == %d { if c, ok := w.(*C); ok { c.n++; w = c } else if d, ok := w.(io.StringWriter); ok { w = d.(io.Writer) } }\n", i)
+	}
+	checkMarkedLines(t, map[string]string{"p/p.go": src + "}\n"}, "SAFE006: ")
+}
+
+// t.Run waits for what it is given, so a literal that passes its parameter to it hands nothing over.
+func TestLiteralGivesItsParameterToRun(t *testing.T) {
+	checkMarkedLines(t, map[string]string{
+		"p/p.go": `package p
+
+import "testing"
+
+func via(t *testing.T, f func(*testing.T)) {
+	each := func(g func(*testing.T)) { t.Run("x", g) }
+	each(f)
+}
+`,
+	}, "SAFE002: ")
 }

@@ -425,6 +425,55 @@ func TestDirect(t *testing.T) {
 	os.Args = nil // want SAFE006
 }
 `,
+
+	// What runs beside the subtest may also be started on the way to t.Run, or left by an earlier subtest.
+	"tway/a_test.go": `package tway
+
+import (
+	"os"
+	"testing"
+)
+
+type s struct{}
+
+func reads() { println(len(os.Args)) }
+
+func each(t *testing.T, f func(*testing.T)) { t.Run("x", f) }
+
+func (s) each(t *testing.T, f func(*testing.T)) { go reads(); each(t, f) }
+
+func viaPar(t *testing.T, f func(*testing.T)) { t.Parallel(); each(t, f) }
+
+func viaGo(t *testing.T, f func(*testing.T)) { go reads(); each(t, f) }
+
+func bg() { go reads() }
+
+func viaBg(t *testing.T, f func(*testing.T)) { bg(); each(t, f) }
+
+func deep(t *testing.T, f func(*testing.T)) { viaGo(t, f) }
+
+func loop(t *testing.T, f func(*testing.T)) {
+	for range 2 {
+		each(t, f)
+		go reads()
+	}
+}
+
+func viaAfter(t *testing.T, f func(*testing.T)) { each(t, f); go reads() }
+
+func TestA(t *testing.T) { viaPar(t, func(t *testing.T) { os.Args = nil }) } // want SAFE006
+func TestB(t *testing.T) { viaGo(t, func(t *testing.T) { os.Args = nil }) } // want SAFE006
+func TestC(t *testing.T) { viaBg(t, func(t *testing.T) { os.Args = nil }) } // want SAFE006
+func TestD(t *testing.T) { deep(t, func(t *testing.T) { os.Args = nil }) } // want SAFE006
+func TestE(t *testing.T) { s{}.each(t, func(t *testing.T) { os.Args = nil }) } // want SAFE006
+func TestF(t *testing.T) { loop(t, func(t *testing.T) { os.Args = nil }) } // want SAFE006
+func TestG(t *testing.T) { viaAfter(t, func(t *testing.T) { os.Args = nil }) }
+
+func TestLeft(t *testing.T) {
+	each(t, func(t *testing.T) { go reads() })
+	os.Args = nil // want SAFE006
+}
+`,
 }
 
 // A copy of a field of borrowed memory is not the borrowed memory: the walk back to a package variable

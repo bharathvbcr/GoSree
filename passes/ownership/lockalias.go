@@ -34,7 +34,8 @@ import (
 // An exported variable can only be guarded by a mutex that importers can lock, and that one may have another
 // name in any package. A mutex that guards nothing but exported variables is kept too, in the package that declares
 // it and in its importers, if the package does not unlock any mutex that it does not name (unlocksUnnamed) and the
-// other conditions hold there. What another package does with it is not seen.
+// other conditions hold there. In an importer the package that declares it must also not hide an unlock of it
+// (hidesUnlock, GlobalVarFact.Loose). What a third package does with it is not seen.
 
 // mutexUses is what the package does with its variables, as far as soleNamed asks.
 type mutexUses struct {
@@ -46,6 +47,10 @@ type mutexUses struct {
 	unnamed bool
 	// private holds the mutexes that guard something other than exported package variables.
 	private map[types.Object]bool
+	// frees are the variables with a mutex that a function unlocks without having locked it, and lent those whose
+	// address is used for more than to call a mutex or to initialise a package variable with (hidesUnlock).
+	frees map[*ssa.Function][]*ssa.Global
+	lent  map[*ssa.Global]bool
 }
 
 type muCall struct {
@@ -57,7 +62,7 @@ type muCall struct {
 func (st *state) keptAcrossBuiltin(gs *guardState, s lockset) lockset {
 	kept := lockset{}
 	for p, m := range s {
-		if g, ok := p.root.(*ssa.Global); ok && st.mutexUses(gs).soleNamed(g, p.steps) {
+		if g, ok := p.root.(*ssa.Global); ok && st.mutexUses(gs).soleNamed(g, p.steps) && !st.globalVarFact(g).Loose {
 			kept[p] = m
 		}
 	}
@@ -145,7 +150,8 @@ func (st *state) mutexUses(gs *guardState) *mutexUses {
 	if gs.uses != nil {
 		return gs.uses
 	}
-	u := &mutexUses{loose: map[*ssa.Global][]string{}, pkg: st.ssa.Pkg, ops: map[ssa.Instruction]muCall{}, private: map[types.Object]bool{}}
+	u := &mutexUses{loose: map[*ssa.Global][]string{}, pkg: st.ssa.Pkg, ops: map[ssa.Instruction]muCall{}, private: map[types.Object]bool{},
+		frees: map[*ssa.Function][]*ssa.Global{}, lent: map[*ssa.Global]bool{}}
 	gs.uses = u
 	for v, mu := range st.ix.Guarded {
 		if !v.Exported() || v.Pkg() == nil || v.Parent() != v.Pkg().Scope() {
@@ -254,6 +260,10 @@ func (u *mutexUses) use(ins ssa.Instruction, g *ssa.Global, v ssa.Value, steps s
 		if x.Val != v && varInit {
 			return
 		}
+		if _, named := x.Addr.(*ssa.Global); named && varInit && x.Val == v {
+			u.setLoose(g, steps)
+			return
+		}
 	case *ssa.FieldAddr:
 		steps += "." + strconv.Itoa(x.Field)
 		for _, r := range *x.Referrers() {
@@ -274,6 +284,53 @@ func (u *mutexUses) use(ins ssa.Instruction, g *ssa.Global, v ssa.Value, steps s
 		}
 	}
 	u.setLoose(g, steps)
+	u.lent[g] = true
+}
+
+// hidesUnlock reports whether the package may unlock the mutex g in a way that an importer cannot tell from its own
+// calls: in a method or a function value, which can be called through an interface or a variable, or by an address
+// that some value holds. An importer sees that it calls a function that unlocks g, or that it names a variable with
+// the address.
+func (u *mutexUses) hidesUnlock(fns []*ssa.Function, g *ssa.Global) bool {
+	if u.all || u.lent[g] {
+		return true
+	}
+	frees := map[*ssa.Function]bool{}
+	for fn, gs := range u.frees {
+		frees[fn] = slices.Contains(gs, g)
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, fn := range fns {
+			var rands [8]*ssa.Value
+			ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+				for _, op := range ins.Operands(rands[:0]) {
+					if f, ok := (*op).(*ssa.Function); ok && frees[f] && !frees[fn] {
+						frees[fn], changed = true, true
+					}
+				}
+			})
+		}
+	}
+	for _, fn := range fns {
+		if frees[fn] && (fn.Signature.Recv() != nil || fn.Parent() != nil) {
+			return true
+		}
+		var rands [8]*ssa.Value
+		value := false
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			c, isCall := ins.(ssa.CallInstruction)
+			for _, op := range ins.Operands(rands[:0]) {
+				if f, ok := (*op).(*ssa.Function); ok && frees[f] && !(isCall && op == &c.Common().Value) {
+					value = true
+				}
+			}
+		})
+		if value {
+			return true
+		}
+	}
+	return false
 }
 
 // setLoose records once that the part steps of g is not known to be used harmlessly.
@@ -344,6 +401,7 @@ func (st *state) unlocksOwn(u *mutexUses, fn *ssa.Function) {
 		if c := u.ops[ins]; c.kind == opUnlock && !own(ins, c.path) {
 			g := c.path.root.(*ssa.Global)
 			u.setLoose(g, c.path.steps)
+			u.frees[fn] = append(u.frees[fn], g)
 		}
 		if iff, ok := ins.(*ssa.If); ok {
 			cond, _ := unwrapBoolCond(iff.Cond)

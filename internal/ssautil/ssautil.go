@@ -150,7 +150,7 @@ func GlobalRootNoElems(v ssa.Value, budget int) (global *ssa.Global, found bool,
 	if budget <= 0 {
 		budget = DefaultGlobalWalkBudget
 	}
-	w := globalWalk{seen: map[globalVisit]bool{}, budget: budget, noElems: true}
+	w := globalWalk{budget: budget, noElems: true}
 	o, ok := w.root(v, nil)
 	return o.Global, ok, w.cut
 }
@@ -171,7 +171,6 @@ func GlobalOriginOf(v ssa.Value, budget int, returnsGlobal func(fn *ssa.Function
 		budget = DefaultGlobalWalkBudget
 	}
 	w := globalWalk{
-		seen:          map[globalVisit]bool{},
 		budget:        budget,
 		returnsGlobal: returnsGlobal,
 		mayHold:       mayHold,
@@ -186,7 +185,7 @@ func GlobalOriginsOf(v ssa.Value, budget int, returnsGlobal func(fn *ssa.Functio
 	if budget <= 0 {
 		budget = DefaultGlobalWalkBudget
 	}
-	w := globalWalk{seen: map[globalVisit]bool{}, budget: budget, returnsGlobal: returnsGlobal, mayHold: mayHold, all: true}
+	w := globalWalk{budget: budget, returnsGlobal: returnsGlobal, mayHold: mayHold, all: true}
 	w.root(v, nil)
 	return w.found, w.cut
 }
@@ -196,7 +195,7 @@ func GlobalRootsNoElems(v ssa.Value, budget int) (found []*ssa.Global, cut bool)
 	if budget <= 0 {
 		budget = DefaultGlobalWalkBudget
 	}
-	w := globalWalk{seen: map[globalVisit]bool{}, budget: budget, noElems: true, all: true}
+	w := globalWalk{budget: budget, noElems: true, all: true}
 	w.root(v, nil)
 	for _, o := range w.found {
 		found = append(found, o.Global)
@@ -204,14 +203,43 @@ func GlobalRootsNoElems(v ssa.Value, budget int) (found []*ssa.Global, cut bool)
 	return found, w.cut
 }
 
-// globalVisit is a value a walk came to, and the type it was asserted to have on the way, or nil.
+// globalVisits are the values a walk came to, each with the types it was asserted to have on the way, or nil.
+// Most have one, and more is only in the second map.
+type globalVisits struct {
+	first map[ssa.Value]types.Type
+	more  map[globalVisit]bool
+}
+
 type globalVisit struct {
 	v  ssa.Value
 	as types.Type
 }
 
+// has reports whether a walk from v as as finds nothing new. One that asked for no type found all there is.
+func (s *globalVisits) has(v ssa.Value, as types.Type) bool {
+	t, ok := s.first[v]
+	return ok && (t == nil || t == as || s.more[globalVisit{v, as}] || s.more[globalVisit{v, nil}])
+}
+
+func (s *globalVisits) add(v ssa.Value, as types.Type) {
+	if s.first == nil {
+		s.first = map[ssa.Value]types.Type{}
+	}
+	if _, ok := s.first[v]; !ok {
+		s.first[v] = as
+		return
+	}
+	if s.more == nil {
+		s.more = map[globalVisit]bool{}
+	}
+	s.more[globalVisit{v, as}] = true
+}
+
+func (s *globalVisits) len() int { return len(s.first) + len(s.more) }
+
 type globalWalk struct {
-	seen   map[globalVisit]bool
+	seen   globalVisits
+	types  []types.Type // the asserted types met
 	budget int
 	cut    bool
 
@@ -238,19 +266,18 @@ func (w *globalWalk) at(o GlobalOrigin) (GlobalOrigin, bool) {
 // root follows v back. as is nil, or the type that an assertion on the way found the interface value v to
 // hold: where v was made from a value of another type, the assertion failed and v is not what was written.
 func (w *globalWalk) root(v ssa.Value, as types.Type) (GlobalOrigin, bool) {
-	seen := w.seen
 	for {
 		if v != nil && as != nil && !types.IsInterface(v.Type()) {
 			as = nil
 		}
-		if v == nil || seen[globalVisit{v, as}] {
+		if v == nil || w.seen.has(v, as) {
 			return GlobalOrigin{}, false
 		}
-		if len(seen) >= w.budget {
+		if w.seen.len() >= w.budget {
 			w.cut = true
 			return GlobalOrigin{}, false
 		}
-		seen[globalVisit{v, as}] = true
+		w.seen.add(v, as)
 		switch x := v.(type) {
 		case *ssa.Global:
 			// f returns ErrClosed or a new *PathError, and the caller writes to the error where it
@@ -289,7 +316,7 @@ func (w *globalWalk) root(v ssa.Value, as types.Type) (GlobalOrigin, bool) {
 				if x.Index != 0 {
 					return GlobalOrigin{}, false
 				}
-				v, as = t.X, asserted(t, as)
+				v, as = t.X, w.asserted(t, as)
 			default:
 				return GlobalOrigin{}, false
 			}
@@ -307,7 +334,7 @@ func (w *globalWalk) root(v ssa.Value, as types.Type) (GlobalOrigin, bool) {
 		case *ssa.ChangeInterface:
 			v = x.X
 		case *ssa.TypeAssert:
-			v, as = x.X, asserted(x, as)
+			v, as = x.X, w.asserted(x, as)
 		case *ssa.SliceToArrayPointer:
 			v = x.X
 		case *ssa.MultiConvert:
@@ -391,24 +418,28 @@ func isPlain(t types.Type) bool {
 }
 
 // asserted returns what is known of the interface value that x, a value held to be of type as, asserts the
-// type of.
-func asserted(x *ssa.TypeAssert, as types.Type) types.Type {
+// type of. Each *T of the source is another types.Type, so it returns the first that is identical: a walk that took
+// them for different ones would go over the same values again for each assertion.
+func (w *globalWalk) asserted(x *ssa.TypeAssert, as types.Type) types.Type {
 	if as != nil {
 		return as
 	}
+	for _, t := range w.types {
+		if types.Identical(t, x.AssertedType) {
+			return t
+		}
+	}
+	w.types = append(w.types, x.AssertedType)
 	return x.AssertedType
 }
 
 // mayBe reports whether a value of type t, which is no interface, may pass an assertion to the type as. A type
 // parameter may stand for anything.
 func mayBe(t, as types.Type) bool {
-	if hasTypeParam(t, map[types.Type]bool{}) || hasTypeParam(as, map[types.Type]bool{}) {
+	if i, ok := as.Underlying().(*types.Interface); ok && types.Implements(t, i) || !ok && types.Identical(t, as) {
 		return true
 	}
-	if i, ok := as.Underlying().(*types.Interface); ok {
-		return types.Implements(t, i)
-	}
-	return types.Identical(t, as)
+	return hasTypeParam(t, map[types.Type]bool{}) || hasTypeParam(as, map[types.Type]bool{})
 }
 
 func hasTypeParam(t types.Type, seen map[types.Type]bool) bool {

@@ -572,22 +572,48 @@ func (st *state) heldAtInit(load *ssa.UnOp) (vals []ssa.Value, ok bool) {
 	if g == nil || g.Pkg != st.ssa.Pkg {
 		return nil, false
 	}
-	if st.initRun == nil {
-		st.initRun = st.initFuncs(sourceFuncs(st.ssa))
-	}
+	stores := st.initStores()
 	if !st.initRun[load.Parent()] {
 		return nil, false
 	}
-	for fn := range st.initRun {
+	for _, s := range stores[g] {
+		if slices.Equal(s.fields, fields) {
+			vals = append(vals, s.val)
+		}
+	}
+	return vals, true
+}
+
+// initStore is a store to a package variable, or to a field of it, during initialisation.
+type initStore struct {
+	fields []int // as globalField has them
+	val    ssa.Value
+}
+
+// initStores returns the stores to package variables that are made during initialisation, in the order of the
+// functions they are in. It sets initRun.
+func (st *state) initStores() map[*ssa.Global][]initStore {
+	if st.initRun != nil {
+		return st.storedAtInit
+	}
+	fns := sourceFuncs(st.ssa)
+	st.initRun, st.storedAtInit = st.initFuncs(fns), map[*ssa.Global][]initStore{}
+	if pkgInit := st.ssa.Pkg.Func("init"); pkgInit != nil && !slices.Contains(fns, pkgInit) {
+		fns = append([]*ssa.Function{pkgInit}, fns...)
+	}
+	for _, fn := range fns {
+		if !st.initRun[fn] {
+			continue
+		}
 		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-			if s, isStore := ins.(*ssa.Store); isStore {
-				if to, at := globalField(s.Addr); to == g && slices.Equal(at, fields) {
-					vals = append(vals, s.Val)
+			if s, ok := ins.(*ssa.Store); ok {
+				if g, fields := globalField(s.Addr); g != nil {
+					st.storedAtInit[g] = append(st.storedAtInit[g], initStore{fields, s.Val})
 				}
 			}
 		})
 	}
-	return vals, true
+	return st.storedAtInit
 }
 
 // globalField returns the package variable that addr is the address of, or of a field of, and the fields that lead
@@ -1213,8 +1239,16 @@ func (st *state) globalMutArgs(v ssa.Value) []*ssa.Global {
 // returns over[k] or def. They are looked at up to the first whose writes are reported, which is enough to
 // see the race. Those before it have a directive that accepts their writes, and need it.
 func (st *state) writtenOrigins(addr ssa.Value) []ssautil.GlobalOrigin {
-	all, cut := ssautil.GlobalOriginsOf(addr, globalWalkBudget, st.returnsGlobal, st.mayHold)
-	if len(all) == 0 && cut {
+	r, ok := st.origins[addr]
+	if !ok {
+		r.all, r.cut = ssautil.GlobalOriginsOf(addr, globalWalkBudget, st.returnsGlobal, st.mayHold)
+		if st.origins == nil {
+			st.origins = map[ssa.Value]originsOf{}
+		}
+		st.origins[addr] = r
+	}
+	all := r.all
+	if len(all) == 0 && r.cut {
 		st.reportGlobalCut(addr)
 	}
 	for i, o := range all {
@@ -1223,6 +1257,12 @@ func (st *state) writtenOrigins(addr ssa.Value) []ssautil.GlobalOrigin {
 		}
 	}
 	return all
+}
+
+// originsOf is what the walk back from a written address found.
+type originsOf struct {
+	all []ssautil.GlobalOrigin
+	cut bool
 }
 
 // openOrigin reports whether no directive guards the package variable o or accepts writes to it.
@@ -1252,6 +1292,14 @@ func (st *state) globalRoot(v ssa.Value) (*ssa.Global, bool) {
 // globalOrigin is globalRoot, and also ends at a function of another package that returns memory of
 // a package variable there (FuncFact.GlobalResult).
 func (st *state) globalOrigin(v ssa.Value) (ssautil.GlobalOrigin, bool) {
+	if r, ok := st.origins[v]; ok && len(r.all) > 0 {
+		return r.all[0], true // the walk for one stops where the walk for all finds the first
+	} else if ok {
+		if r.cut {
+			st.reportGlobalCut(v)
+		}
+		return ssautil.GlobalOrigin{}, false
+	}
 	g, ok, cut := ssautil.GlobalOriginOf(v, globalWalkBudget, st.returnsGlobal, st.mayHold)
 	if !ok && cut {
 		st.reportGlobalCut(v)

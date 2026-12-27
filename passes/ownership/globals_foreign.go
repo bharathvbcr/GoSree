@@ -49,7 +49,7 @@ func (st *state) checkForeignWrites() {
 	if len(st.foreignWrites) == 0 {
 		return
 	}
-	quiet := st.quietFuncs(st.globalFns)
+	quiet, carried := st.quietFuncs(st.globalFns, false), (*quietFuncs)(nil) // the second only if it is needed
 	type finding struct {
 		pos  token.Pos
 		name string
@@ -62,7 +62,15 @@ func (st *state) checkForeignWrites() {
 			}
 		}
 		if quiet.at(w.fn, w.ins) {
-			continue
+			if len(quiet.helped) == 0 {
+				continue
+			}
+			if carried == nil {
+				carried = st.quietFuncs(st.globalFns, true)
+			}
+			if carried.at(w.fn, w.ins) || !quiet.leftRunning(w.origin) {
+				continue
+			}
 		}
 		if pos := posOf(w.ins, w.ins); pos.IsValid() {
 			found = append(found, finding{pos, w.name()})
@@ -311,6 +319,14 @@ func (st *state) usesForeignGuarded(fns []*ssa.Function) bool {
 // exported.
 func (st *state) exportGlobalVarFacts() {
 	reset, set := st.assignedGlobals(st.initFuncs(st.globalFns)), st.assignedGlobals(nil)
+	fns := sourceFuncs(st.ssa)
+	if init := st.ssa.Pkg.Func("init"); init != nil {
+		fns = append(fns, init) // a variable may hold a function
+	}
+	guards := map[types.Object]bool{}
+	for _, mu := range st.ix.Guarded {
+		guards[mu] = true
+	}
 	for _, m := range st.ssa.Pkg.Members {
 		g, ok := m.(*ssa.Global)
 		if !ok {
@@ -326,7 +342,8 @@ func (st *state) exportGlobalVarFacts() {
 		}
 		// One with no value at all here is for others to set.
 		f.Reset = types.IsInterface(v.Type()) && (reset[g] || !set[g])
-		if f.Guarded || f.Unsafe || f.Reset {
+		f.Loose = guards[v] && st.mutexUses(st.ensureGuardSummaries(st.globalFns)).hidesUnlock(fns, g)
+		if f.Guarded || f.Unsafe || f.Reset || f.Loose {
 			st.pass.ExportObjectFact(v, &f)
 		}
 	}
@@ -364,6 +381,20 @@ func (st *state) assignedGlobals(except map[*ssa.Function]bool) map[*ssa.Global]
 	return out
 }
 
+// importsPkg is imports with an answer kept per pair: a walk asks for each type assertion on its way.
+func (st *state) importsPkg(p, q *types.Package) bool {
+	k := [2]*types.Package{p, q}
+	r, ok := st.importing[k]
+	if !ok {
+		r = imports(p, q, map[*types.Package]bool{})
+		if st.importing == nil {
+			st.importing = map[[2]*types.Package]bool{}
+		}
+		st.importing[k] = r
+	}
+	return r
+}
+
 // mayHold reports whether the interface variable g may hold a value of type t, which is no interface. The
 // package of io.Discard cannot name a type of a package that imports it, so only an assignment made outside
 // of its initialisation can put one there: a write through w.(*T) is then none to what io.Discard holds.
@@ -375,7 +406,7 @@ func (st *state) mayHold(g *ssa.Global, t types.Type) bool {
 		t = p.Elem()
 	}
 	n, ok := types.Unalias(t).(*types.Named)
-	if !ok || n.Obj().Pkg() == nil || !imports(n.Obj().Pkg(), g.Pkg.Pkg, map[*types.Package]bool{}) {
+	if !ok || n.Obj().Pkg() == nil || !st.importsPkg(n.Obj().Pkg(), g.Pkg.Pkg) {
 		return true
 	}
 	if st.assigned == nil {
