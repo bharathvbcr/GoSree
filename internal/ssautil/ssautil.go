@@ -149,16 +149,19 @@ func GlobalRootNoElems(v ssa.Value, budget int) (global *ssa.Global, found bool,
 	if budget <= 0 {
 		budget = DefaultGlobalWalkBudget
 	}
-	w := globalWalk{seen: map[ssa.Value]bool{}, budget: budget, noElems: true}
-	o, ok := w.root(v)
+	w := globalWalk{seen: map[walkKey]bool{}, budget: budget, noElems: true}
+	o, ok := w.root(v, walkState{})
 	return o.Global, ok, w.cut
 }
 
 // GlobalOrigin is where a walk back to a package variable ended: at the variable itself, or at a
-// function without a body here that returns memory of one. Exactly one field is set.
+// function without a body here that returns memory of one. Exactly one of Global and Getter is set.
 type GlobalOrigin struct {
 	Global *ssa.Global
 	Getter *ssa.Function
+	// Elem says that the walk came through a map lookup: what it started from is an element of a map
+	// that the variable holds, or memory reached from one. Only GlobalOriginsOf sets it.
+	Elem bool
 }
 
 // GlobalOriginOf is GlobalRoot for a caller that also knows functions of other packages: returnsGlobal
@@ -169,41 +172,72 @@ func GlobalOriginOf(v ssa.Value, budget int, returnsGlobal func(fn *ssa.Function
 		budget = DefaultGlobalWalkBudget
 	}
 	w := globalWalk{
-		seen:          map[ssa.Value]bool{},
+		seen:          map[walkKey]bool{},
 		budget:        budget,
 		returnsGlobal: returnsGlobal,
 	}
-	o, ok := w.root(v)
+	o, ok := w.root(v, walkState{})
 	return o, ok, w.cut
 }
 
+// OriginOptions is what a caller of GlobalOriginsOf and GlobalRootsNoElems knows besides the value.
+type OriginOptions struct {
+	// Budget is the number of values the walk may visit; DefaultGlobalWalkBudget if it is not positive.
+	Budget int
+	// Deep says that the question is also about memory that is reached from the value by a pointer in it.
+	Deep bool
+	// ReturnsGlobal is as for GlobalOriginOf.
+	ReturnsGlobal func(fn *ssa.Function, k int) bool
+	// Last ends the walk at the first variable it holds for. A nil Last holds for none.
+	Last func(GlobalOrigin) bool
+	Private
+}
+
 // GlobalOriginsOf is GlobalOriginOf for all the package variables that v may be memory of, in the order they are
-// met: pick returns over[k] or def. found is not empty where GlobalOriginOf finds one, and has that one first.
-// The walk ends at the first one that last holds for, which is then the last of found. A nil last holds for none.
-func GlobalOriginsOf(v ssa.Value, budget int, returnsGlobal func(fn *ssa.Function, k int) bool, last func(GlobalOrigin) bool) (found []GlobalOrigin, cut bool) {
-	if budget <= 0 {
-		budget = DefaultGlobalWalkBudget
-	}
-	w := globalWalk{seen: map[ssa.Value]bool{}, budget: budget, returnsGlobal: returnsGlobal, all: true, last: last}
-	w.root(v)
+// met: pick returns over[k] or def. found has the one GlobalOriginOf finds first, unless the memory is known to be
+// private (private.go). The walk ends at the first one that o.Last holds for, which is then the last of found.
+func GlobalOriginsOf(v ssa.Value, o OriginOptions) (found []GlobalOrigin, cut bool) {
+	w := newOriginWalk(o)
+	w.root(v, walkState{deep: o.Deep})
 	return w.found, w.cut
 }
 
 // GlobalRootsNoElems is GlobalOriginsOf with the steps of GlobalRootNoElems.
-func GlobalRootsNoElems(v ssa.Value, budget int, last func(GlobalOrigin) bool) (found []*ssa.Global, cut bool) {
-	if budget <= 0 {
-		budget = DefaultGlobalWalkBudget
-	}
-	w := globalWalk{seen: map[ssa.Value]bool{}, budget: budget, noElems: true, all: true, last: last}
-	w.root(v)
+func GlobalRootsNoElems(v ssa.Value, o OriginOptions) (found []*ssa.Global, cut bool) {
+	w := newOriginWalk(o)
+	w.noElems = true
+	w.root(v, walkState{deep: o.Deep})
 	for _, o := range w.found {
 		found = append(found, o.Global)
 	}
 	return found, w.cut
 }
 
+func newOriginWalk(o OriginOptions) *globalWalk {
+	w := &globalWalk{
+		seen: map[walkKey]bool{}, budget: o.Budget, returnsGlobal: o.ReturnsGlobal, all: true, last: o.Last, private: o.Private,
+	}
+	if w.budget <= 0 {
+		w.budget = DefaultGlobalWalkBudget
+	}
+	return w
+}
+
+// walkState is what globalWalk knows about the value it is at besides the value.
+type walkState struct {
+	// deep says that the walk is about memory that a pointer in the memory of the value leads to, or may be.
+	deep bool
+	// elem says that the walk came through a map lookup.
+	elem bool
+}
+
+type walkKey struct {
+	v ssa.Value
+	s walkState
+}
+
 type globalWalk struct {
-	seen   map[ssa.Value]bool
+	seen   map[walkKey]bool
 	budget int
 	cut    bool
 
@@ -212,6 +246,7 @@ type globalWalk struct {
 	returnsGlobal func(fn *ssa.Function, k int) bool
 
 	all     bool // go on after a package variable is found, and collect them in found
+	private Private
 	last    func(GlobalOrigin) bool
 	found   []GlobalOrigin
 	inFound map[GlobalOrigin]bool
@@ -233,17 +268,20 @@ func (w *globalWalk) at(o GlobalOrigin) (GlobalOrigin, bool) {
 	return o, w.last != nil && w.last(o)
 }
 
-func (w *globalWalk) root(v ssa.Value) (GlobalOrigin, bool) {
+func (w *globalWalk) root(v ssa.Value, s walkState) (GlobalOrigin, bool) {
 	seen := w.seen
 	for {
-		if v == nil || seen[v] {
+		if !w.all {
+			s = walkState{}
+		}
+		if v == nil || seen[walkKey{v, s}] {
 			return GlobalOrigin{}, false
 		}
 		if len(seen) >= w.budget {
 			w.cut = true
 			return GlobalOrigin{}, false
 		}
-		seen[v] = true
+		seen[walkKey{v, s}] = true
 		switch x := v.(type) {
 		case *ssa.Global:
 			// f returns ErrClosed or a new *PathError, and the caller writes to the error where it
@@ -251,12 +289,15 @@ func (w *globalWalk) root(v ssa.Value) (GlobalOrigin, bool) {
 			if w.oneOfSeveral && types.Identical(types.Unalias(x.Type().(*types.Pointer).Elem()), types.Universe.Lookup("error").Type()) {
 				return GlobalOrigin{}, false
 			}
-			return w.at(GlobalOrigin{Global: x})
+			return w.at(GlobalOrigin{Global: x, Elem: s.elem})
 		case *ssa.FieldAddr:
 			v = x.X
 		case *ssa.IndexAddr:
 			v = x.X
 		case *ssa.Field:
+			if w.all && w.private.field(x.X, x.Field, s.deep) {
+				return GlobalOrigin{}, false
+			}
 			v = x.X
 		case *ssa.Index:
 			v = x.X
@@ -264,7 +305,7 @@ func (w *globalWalk) root(v ssa.Value) (GlobalOrigin, bool) {
 			if w.noElems || isPlain(x.Type()) {
 				return GlobalOrigin{}, false
 			}
-			v = x.X
+			v, s = x.X, walkState{deep: true, elem: true}
 		case *ssa.Extract:
 			if w.noElems || isPlain(x.Type()) {
 				return GlobalOrigin{}, false
@@ -272,12 +313,12 @@ func (w *globalWalk) root(v ssa.Value) (GlobalOrigin, bool) {
 			w.oneOfSeveral = true
 			switch t := x.Tuple.(type) {
 			case *ssa.Call:
-				return w.callResult(t, x.Index)
+				return w.callResult(t, x.Index, s)
 			case *ssa.Lookup:
 				if x.Index != 0 {
 					return GlobalOrigin{}, false
 				}
-				v = t.X
+				v, s = t.X, walkState{deep: true, elem: true}
 			case *ssa.TypeAssert:
 				if x.Index != 0 {
 					return GlobalOrigin{}, false
@@ -307,7 +348,7 @@ func (w *globalWalk) root(v ssa.Value) (GlobalOrigin, bool) {
 			v = x.X
 		case *ssa.Phi:
 			for _, e := range x.Edges {
-				if g, ok := w.root(e); ok {
+				if g, ok := w.root(e, s); ok {
 					return g, true
 				}
 			}
@@ -326,17 +367,20 @@ func (w *globalWalk) root(v ssa.Value) (GlobalOrigin, bool) {
 				alloc, _ = fa.X.(*ssa.Alloc)
 				field = fa.Field
 			}
+			if w.all && alloc != nil && field >= 0 && w.private.fieldAt(alloc, field, x, s.deep) {
+				return GlobalOrigin{}, false
+			}
 			if alloc != nil && alloc.Referrers() != nil {
 				for _, ref := range *alloc.Referrers() {
 					if st, ok := ref.(*ssa.Store); ok && st.Addr == alloc {
-						if g, ok := w.root(st.Val); ok {
+						if g, ok := w.root(st.Val, s); ok {
 							return g, true
 						}
 					}
 					if fa, ok := ref.(*ssa.FieldAddr); ok && fa.Referrers() != nil && (field < 0 || fa.Field == field) {
 						for _, r2 := range *fa.Referrers() {
 							if st, ok := r2.(*ssa.Store); ok && st.Addr == fa {
-								if g, ok := w.root(st.Val); ok {
+								if g, ok := w.root(st.Val, s); ok {
 									return g, true
 								}
 							}
@@ -345,7 +389,7 @@ func (w *globalWalk) root(v ssa.Value) (GlobalOrigin, bool) {
 					if ia, ok := ref.(*ssa.IndexAddr); ok && ia.Referrers() != nil {
 						for _, r2 := range *ia.Referrers() {
 							if st, ok := r2.(*ssa.Store); ok && st.Addr == ia {
-								if g, ok := w.root(st.Val); ok {
+								if g, ok := w.root(st.Val, s); ok {
 									return g, true
 								}
 							}
@@ -354,11 +398,14 @@ func (w *globalWalk) root(v ssa.Value) (GlobalOrigin, bool) {
 				}
 			}
 			v = x.X
+			if alloc == nil {
+				s.deep = true
+			}
 		case *ssa.Call:
 			if x.Call.Signature().Results().Len() != 1 {
 				return GlobalOrigin{}, false
 			}
-			return w.callResult(x, 0)
+			return w.callResult(x, 0, s)
 		default:
 			return GlobalOrigin{}, false
 		}
@@ -371,14 +418,19 @@ func isPlain(t types.Type) bool {
 	return ok && b.Kind() != types.UnsafePointer
 }
 
-func (w *globalWalk) callResult(call *ssa.Call, idx int) (GlobalOrigin, bool) {
+func (w *globalWalk) callResult(call *ssa.Call, idx int, s walkState) (GlobalOrigin, bool) {
 	callee := call.Call.StaticCallee()
 	if callee == nil {
 		return GlobalOrigin{}, false
 	}
+	if w.all && !s.deep {
+		if arg := w.private.givenBack(call, callee, idx); arg != nil {
+			return w.root(arg, s)
+		}
+	}
 	if len(callee.Blocks) == 0 {
 		if w.returnsGlobal != nil && w.returnsGlobal(callee, idx) {
-			return w.at(GlobalOrigin{Getter: callee})
+			return w.at(GlobalOrigin{Getter: callee, Elem: s.elem})
 		}
 		return GlobalOrigin{}, false
 	}
@@ -388,7 +440,7 @@ func (w *globalWalk) callResult(call *ssa.Call, idx int) (GlobalOrigin, bool) {
 			if !ok || idx < 0 || idx >= len(ret.Results) {
 				continue
 			}
-			if g, ok := w.root(ret.Results[idx]); ok {
+			if g, ok := w.root(ret.Results[idx], s); ok {
 				return g, true
 			}
 			index := elemParamRootIndex
@@ -396,13 +448,26 @@ func (w *globalWalk) callResult(call *ssa.Call, idx int) (GlobalOrigin, bool) {
 				index = ParamRootIndex
 			}
 			if pi := index(ret.Results[idx], callee); pi >= 0 && pi < len(call.Call.Args) {
-				if g, ok := w.root(call.Call.Args[pi]); ok {
+				in := s
+				if ret.Results[idx] != ssa.Value(callee.Params[pi]) {
+					in = walkState{deep: true, elem: s.elem || lookedUp(ret.Results[idx])}
+				}
+				if g, ok := w.root(call.Call.Args[pi], in); ok {
 					return g, true
 				}
 			}
 		}
 	}
 	return GlobalOrigin{}, false
+}
+
+// lookedUp reports whether v is the result of a map lookup.
+func lookedUp(v ssa.Value) bool {
+	if x, ok := v.(*ssa.Extract); ok {
+		v = x.Tuple
+	}
+	_, ok := v.(*ssa.Lookup)
+	return ok
 }
 
 // ParamRootIndex returns the index of the parameter of callee that v is, or is

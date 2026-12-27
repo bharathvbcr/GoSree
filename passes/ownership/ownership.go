@@ -38,6 +38,7 @@ import (
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/kinds"
 	"github.com/bharathvbcr/gosree/internal/spawners"
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // Rule categories.
@@ -205,6 +206,8 @@ type state struct {
 	guardSums      *guardState
 	contracts      *contractIndex
 	globalWrites   map[*ssa.Global][]token.Pos
+	elemWrites     []elemWrite     // globals_locked.go
+	private        ssautil.Private // privateMemory
 	mutatedGlobals map[*ssa.Global]bool
 	foreignWrites  []foreignWrite            // writes to variables of other packages (globals_foreign.go)
 	stores         map[*ssa.Function][]bool  // storesTo
@@ -613,7 +616,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		if !s.pessimistic && slices.Contains(f.Crosses, true) {
 			f.Together, f.Apart = st.runsTogether(fn), st.runsApart(fn)
 		}
-		f.GlobalResult = st.globalResults(fn)
+		f.GlobalResult, f.OwnFields, f.GlobalIfNil = st.globalResults(fn)
 		if s := st.storesTo(fn); slices.Contains(s, true) {
 			f.Stores = slices.Clone(s)
 		}
