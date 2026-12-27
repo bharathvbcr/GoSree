@@ -551,19 +551,17 @@ func (a *applier) applyFrozen(lead, verb, args string, target ast.Node) {
 		idents = vs.Names
 	}
 
-	if filter != nil {
-		for name := range filter {
-			found := false
-			for _, id := range idents {
-				if id.Name == name {
-					found = true
-					break
-				}
+	for name := range filter {
+		found := false
+		for _, id := range idents {
+			if id.Name == name {
+				found = true
+				break
 			}
-			if !found {
-				a.malformed("%s%s names %q, which does not match any variable declared or assigned here", lead, verb, name)
-				return
-			}
+		}
+		if !found {
+			a.malformed("%s%s names %q, which does not match any variable declared or assigned here", lead, verb, name)
+			return
 		}
 	}
 

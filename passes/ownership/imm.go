@@ -1078,50 +1078,6 @@ func (st *state) isFrozenExtractResult(ext *ssa.Extract) bool {
 	return st.isFrozenCallResult(call)
 }
 
-// allocStoresOnlyFrozen reports whether a heap Alloc has at least one store and every store into
-// it writes a verified frozen constructor result or a verified frozen package variable.
-func (st *state) allocStoresOnlyFrozen(a *ssa.Alloc) bool {
-	if a == nil || a.Referrers() == nil {
-		return false
-	}
-	if len(st.frozenFuncs) == 0 && len(st.frozenGlobals) == 0 && !st.hasImportedFrozen {
-		return false
-	}
-	stores := 0
-	for _, ref := range *a.Referrers() {
-		s, ok := ref.(*ssa.Store)
-		if !ok || s.Addr != a {
-			continue
-		}
-		stores++
-		if !st.isFrozenSSAValue(s.Val) {
-			return false
-		}
-	}
-	return stores > 0
-}
-
-func (st *state) isFrozenSSAValue(v ssa.Value) bool {
-	if v == nil {
-		return false
-	}
-	switch x := v.(type) {
-	case *ssa.Call:
-		return st.isFrozenCallResult(x)
-	case *ssa.Extract:
-		return st.isFrozenExtractResult(x)
-	case *ssa.Global:
-		return st.isFrozenGlobal(x)
-	case *ssa.UnOp:
-		if x.Op == token.MUL {
-			if g, ok := x.X.(*ssa.Global); ok {
-				return st.isFrozenGlobal(g)
-			}
-		}
-	}
-	return false
-}
-
 // validateFrozenFuncs checks every function annotated //gosree:frozen. A frozen constructor must
 // return freshly constructed memory (no unverified foreign aliases, no mutable escapes, no
 // deferred writes to the return value, and no spawning of writing goroutines over it).
