@@ -582,3 +582,100 @@ func (r *registry) get(k string) *parser { r.mu.Lock(); defer r.mu.Unlock(); ret
 func set() { current = io.EOF }
 `, []string{`current = e; t.err = current`, `Last = e; t.err = Last`}, nil, nil)
 }
+
+// TestFrozenText: what is copied out of a parameter, and the text of an error, is new.
+func TestFrozenText(t *testing.T) {
+	const lib = `package lib
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+)
+
+type T struct {
+	Err error
+	m   sync.Map
+}
+
+func (t *T) Read() { if t.Err != nil { println(t.Err.Error()) }; v, _ := t.m.Load("a"); println(v != nil) }
+
+type E struct{ N int; Body []byte; Names []string; Es []error }
+
+func (e *E) Error() string { return "e" }
+
+var Def error = &E{}
+
+var ErrInit, ErrShared error
+
+func init() { ErrInit, ErrShared = errors.New("a"), &E{} }
+
+//gosree:frozen
+func ByInit() *T { return &T{Err: ErrInit} }
+
+//gosree:frozen
+func Shared() *T { return &T{Err: ErrShared} }
+
+func Poke() { if e, ok := Def.(*E); ok { e.N++ } }
+
+func describe(name string, err error) error { return fmt.Errorf("%-8s 100%%: %v", name, err) }
+
+//gosree:frozen
+func Text(err error) *T { return &T{Err: fmt.Errorf("a: %v", err)} }
+
+//gosree:frozen
+func Said(err error) *T { return &T{Err: describe("a", err)} }
+
+//gosree:frozen
+func Global() *T { return &T{Err: fmt.Errorf("a: %s", Def)} }
+
+//gosree:frozen
+func Other(err error) *T { return &T{Err: fmt.Errorf("%w: %v", errors.New("a"), err)} }
+
+//gosree:frozen
+func Body(b []byte) *T { return &T{Err: &E{Body: append([]byte(nil), b...)}} }
+
+//gosree:frozen
+func Copied(names []string) *T {
+	e := &E{Names: make([]string, len(names))}
+	copy(e.Names, names)
+	return &T{Err: e}
+}
+
+//gosree:frozen
+func Stored(names []string) *T { t := &T{}; t.m.Store("a", append([]string{}, names...)); return t }
+
+//gosree:frozen
+func Wrapped(err error) *T { return &T{Err: fmt.Errorf("%v: %w", 1, err)} }
+
+//gosree:frozen
+func Indexed(err error) *T { return &T{Err: fmt.Errorf("%[2]d: %[1]w", err, 1)} }
+
+//gosree:frozen
+func Errors(es []error) *T { return &T{Err: &E{Es: append([]error(nil), es...)}} }
+`
+	const main = `package main
+
+import (
+	"errors"
+	"sync"
+
+	"lib"
+)
+
+func text()   { var wg sync.WaitGroup; s := lib.Text(errors.New("a")); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() }
+func said()   { var wg sync.WaitGroup; s := lib.Said(errors.New("a")); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() }
+func global() { var wg sync.WaitGroup; s := lib.Global(); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() }
+func other()  { var wg sync.WaitGroup; s := lib.Other(errors.New("a")); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() }
+func byInit() { var wg sync.WaitGroup; s := lib.ByInit(); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() }
+func shared() { var wg sync.WaitGroup; s := lib.Shared(); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() } // want "SAFE003"
+func body()   { var wg sync.WaitGroup; s := lib.Body([]byte("a")); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() }
+func copied() { var wg sync.WaitGroup; s := lib.Copied([]string{"a"}); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() }
+func stored() { var wg sync.WaitGroup; s := lib.Stored([]string{"a"}); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() }
+
+func wrapped(e error) { var wg sync.WaitGroup; s := lib.Wrapped(e); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() } // want "SAFE003"
+func indexed(e error) { var wg sync.WaitGroup; s := lib.Indexed(e); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() } // want "SAFE003"
+func list(e error)    { var wg sync.WaitGroup; s := lib.Errors([]error{e}); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() } // want "SAFE003"
+`
+	runGiven(t, lib, main)
+}

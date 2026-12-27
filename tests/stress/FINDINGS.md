@@ -1721,7 +1721,8 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   - a channel, a `sync.Pool` or a logger that was a parameter, or a context derived from one, and what others keep of what is in it.
 - `//gosree:frozen`, reported although nobody writes, and not by `main`: a constructor that puts an error, a `*sync.Map` or an atomic
   pointer in the value that was a parameter, also if it is `nil` or one like `io.EOF` in every call, or an error out of a package
-  variable that the package writes somewhere, or whose type it writes.
+  variable that the package writes outside `init`, or whose type it writes; and one that also stores its error in a package
+  variable or in memory of a parameter (`last.Store(err)`).
 - SAFE002, reported although the result is a copy: a literal that fills the result with `maps.Clone(c.Labels)`, itself or by a
   method of an interface, when the result is given to a goroutine.
 - SAFE004 for a function that is run on several goroutines and writes what a getter returns (`twice(func() { v := c.View();

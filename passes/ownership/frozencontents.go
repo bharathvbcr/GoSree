@@ -2,6 +2,7 @@ package ownership
 
 import (
 	"errors"
+	"go/constant"
 	"go/token"
 	"go/types"
 	"maps"
@@ -359,7 +360,7 @@ func (c *contents) puts(ins ssa.Instruction) {
 			b, _ := cc.Value.(*ssa.Builtin)
 			switch callee := cc.StaticCallee(); {
 			case b != nil && b.Name() == "copy" && c.holds(cc.Args[0]):
-				c.take(cc.Args[1])
+				c.takeElems(cc.Args[1])
 			case putsInContainer(callee) && c.holds(cc.Args[0]):
 				for _, a := range cc.Args[1:] {
 					c.take(a)
@@ -487,12 +488,16 @@ func (c *contents) result(call *ssa.Call, i int, v ssa.Value, known bool) {
 	if b, ok := call.Call.Value.(*ssa.Builtin); ok {
 		if b.Name() == "append" {
 			c.take(call.Call.Args[0])
-			c.take(call.Call.Args[1])
+			c.takeElems(call.Call.Args[1])
 		}
 		return
 	}
 	if obj := ssaFuncObj(call.Call.StaticCallee()); obj != nil && obj.Pkg() != nil && (obj.Pkg().Path() == "errors" || obj.FullName() == "fmt.Errorf") {
-		for _, a := range call.Call.Args {
+		args := call.Call.Args
+		if wrapped, ok := wrappedBy(&call.Call); ok && obj.Name() == "Errorf" {
+			args = wrapped
+		}
+		for _, a := range args {
 			c.take(a)
 		}
 	}
@@ -500,6 +505,79 @@ func (c *contents) result(call *ssa.Call, i int, v ssa.Value, known bool) {
 	if fn, ops := operands(call); fn != nil {
 		c.apply(c.st.flowOf(flowKey{fn, -1 - i}), ops)
 	}
+}
+
+// takeElems is take for the elements of v, a slice or a string that is copied.
+func (c *contents) takeElems(v ssa.Value) {
+	if s, ok := v.Type().Underlying().(*types.Slice); ok && c.st.leadsBy(s.Elem(), useShared) != 0 {
+		c.take(v)
+	}
+}
+
+// wrappedBy returns what cc, a call of fmt.Errorf, puts in its result: the arguments of the verbs %w. Of the others it has
+// the text. ok is false if that is not known, as for a format that is not constant.
+func wrappedBy(cc *ssa.CallCommon) (wrapped []ssa.Value, ok bool) {
+	if len(cc.Args) != 2 {
+		return nil, false
+	}
+	format, ok := cc.Args[0].(*ssa.Const)
+	if !ok || format.Value == nil || format.Value.Kind() != constant.String {
+		return nil, false
+	}
+	verbs, ok := formatVerbs(constant.StringVal(format.Value))
+	if !ok {
+		return nil, false
+	}
+	if !slices.Contains(verbs, 'w') {
+		return nil, true
+	}
+	slice, ok := cc.Args[1].(*ssa.Slice)
+	if !ok {
+		return nil, false
+	}
+	args, ok := slice.X.(*ssa.Alloc)
+	if !ok || args.Comment != "varargs" {
+		return nil, false
+	}
+	for _, ref := range *args.Referrers() {
+		elem, ok := ref.(*ssa.IndexAddr)
+		if !ok {
+			continue
+		}
+		i, ok := elem.Index.(*ssa.Const)
+		if !ok {
+			return nil, false
+		}
+		if n := int(i.Int64()); n >= len(verbs) || verbs[n] != 'w' {
+			continue
+		}
+		for _, ref := range *elem.Referrers() {
+			if s, ok := ref.(*ssa.Store); ok {
+				wrapped = append(wrapped, s.Val)
+			}
+		}
+	}
+	return wrapped, true
+}
+
+// formatVerbs returns the verb for each argument of a format of package fmt. ok is false if the arguments are not taken
+// in order, one for each verb (%[1]d, %*d).
+func formatVerbs(format string) (verbs []rune, ok bool) {
+	inVerb := false
+	for _, r := range format {
+		switch {
+		case !inVerb:
+			inVerb = r == '%'
+		case r == '[' || r == '*':
+			return nil, false
+		case strings.ContainsRune("+-# 0123456789.", r):
+		default:
+			if inVerb = false; r != '%' {
+				verbs = append(verbs, r)
+			}
+		}
+	}
+	return verbs, true
 }
 
 // fieldStore is a value that is stored in a field, or in no field if that is -1.
@@ -662,7 +740,7 @@ func (c *contents) runs(ins ssa.Instruction, v ssa.Value) {
 }
 
 // isSentinel reports whether an error, a value of type t, that is read from the package variable gl is taken for one that is
-// only compared and printed: gl is not written after it is declared, and is not seen to have an error of a type that the
+// only compared and printed: gl is only written where it is declared and in init functions, and is not seen to have an error of a type that the
 // package writes. Of another package nothing is seen.
 func (st *state) isSentinel(gl *ssa.Global, t types.Type) bool {
 	if st.notSentinels == nil {
@@ -674,7 +752,12 @@ func (st *state) isSentinel(gl *ssa.Global, t types.Type) bool {
 func (st *state) findSentinels() {
 	st.notSentinels = map[*ssa.Global]bool{}
 	written := map[types.Object]bool{}
+	inits := []*ssa.Function{st.ssa.Pkg.Func("init")}
 	for _, fn := range st.fns {
+		if isInit(fn) {
+			inits = append(inits, fn) // no goroutine of a caller runs yet
+			continue
+		}
 		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			w, _ := writeOf(ins)
 			for v := w.addr; v != nil; v = partOf(v) {
@@ -689,19 +772,25 @@ func (st *state) findSentinels() {
 			}
 		})
 	}
-	ssautil.ForEachInstr(st.ssa.Pkg.Func("init"), func(ins ssa.Instruction) {
-		if s, ok := ins.(*ssa.Store); ok {
-			if gl, ok := s.Addr.(*ssa.Global); ok {
-				v := s.Val
-				if mi, ok := v.(*ssa.MakeInterface); ok {
-					v = mi.X
-				}
-				if t := typeBehind(v.Type()); t != nil && written[t] {
-					st.notSentinels[gl] = true
-				}
+	for _, fn := range inits {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			s, ok := ins.(*ssa.Store)
+			if !ok {
+				return
 			}
-		}
-	})
+			gl, ok := s.Addr.(*ssa.Global)
+			if !ok {
+				return
+			}
+			v := s.Val
+			if mi, ok := v.(*ssa.MakeInterface); ok {
+				v = mi.X
+			}
+			if t := typeBehind(v.Type()); t != nil && written[t] {
+				st.notSentinels[gl] = true
+			}
+		})
+	}
 }
 
 // typeBehind returns the name of the type that t is, or points to, or nil.
