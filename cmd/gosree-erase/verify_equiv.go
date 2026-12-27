@@ -1033,7 +1033,9 @@ func buildGoPackageArchive(ctx context.Context, dir, overlayPath, archivePath st
 	runGo := func(args ...string) (string, error) {
 		cmd := exec.CommandContext(ctx, "go", args...)
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "GOWORK=off")
+		// Without PWD the go command works in the real path of dir, where the paths of an overlay
+		// below do not match if dir is reached through a symbolic link.
+		cmd.Env = append(os.Environ(), "GOWORK=off", "PWD="+dir)
 		out, err := cmd.CombinedOutput()
 		text := strings.TrimSpace(string(out))
 		if err != nil {
@@ -1049,7 +1051,7 @@ func buildGoPackageArchive(ctx context.Context, dir, overlayPath, archivePath st
 	if overlayPath != "" {
 		args = append(args, "-overlay", overlayPath)
 	}
-	line, err := runGo(append(args, "-f", `{{.Name}}|{{.ImportPath}}|{{join .Imports ","}}|{{join .GoFiles "/"}}|{{join .CgoFiles "/"}}`, ".")...)
+	line, err := runGo(append(args, "-f", `{{.Name}}|{{.ImportPath}}|{{join .Imports ","}}|{{join .GoFiles "/"}}/{{join .CgoFiles "/"}}|{{join .TestGoFiles "/"}}/{{join .XTestGoFiles "/"}}`, ".")...)
 	if err != nil {
 		return builtPackageArchive{}, err
 	}
@@ -1065,8 +1067,8 @@ func buildGoPackageArchive(ctx context.Context, dir, overlayPath, archivePath st
 	buildArgs := []string{"build", "-trimpath", "-o", archivePath}
 	if parts[0] == "main" {
 		// File names cannot contain a slash, so it separates them.
-		names := strings.FieldsFunc(parts[3]+"/"+parts[4], func(r rune) bool { return r == '/' })
-		overlayPath, err = overlayCommandAsLibrary(dir, names, overlayPath, archivePath+".overlay")
+		names := func(list string) []string { return strings.FieldsFunc(list, func(r rune) bool { return r == '/' }) }
+		overlayPath, err = overlayCommandAsLibrary(dir, names(parts[3]), names(parts[4]), overlayPath, archivePath+".overlay")
 		if err != nil {
 			return builtPackageArchive{}, fmt.Errorf("compiling the command as a library: %w", err)
 		}
@@ -1100,9 +1102,10 @@ type overlayFile struct {
 
 // overlayCommandAsLibrary writes copies of the files names of dir, a command, to outDir with their
 // package clauses naming a library, and returns the path of an overlay file that puts the copies in
-// place of the originals. The replacements of the overlay file basePath, if any, are kept, and the
-// copy of a file it replaces is made from its replacement.
-func overlayCommandAsLibrary(dir string, names []string, basePath, outDir string) (string, error) {
+// place of the originals and hides the files tests, whose package clauses would not match. The
+// replacements of the overlay file basePath, if any, are kept, and the copy of a file it replaces is
+// made from its replacement.
+func overlayCommandAsLibrary(dir string, names, tests []string, basePath, outDir string) (string, error) {
 	ov := overlayFile{Replace: map[string]string{}}
 	if basePath != "" {
 		data, err := os.ReadFile(basePath)
@@ -1138,6 +1141,9 @@ func overlayCommandAsLibrary(dir string, names []string, basePath, outDir string
 			return "", err
 		}
 		ov.Replace[path] = to
+	}
+	for _, name := range tests {
+		ov.Replace[filepath.Join(dir, name)] = "" // an empty path means that there is no such file
 	}
 	data, err := json.Marshal(ov)
 	if err != nil {

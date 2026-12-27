@@ -329,3 +329,75 @@ func TestVerifyDottedImportPath(t *testing.T) {
 		})
 	}
 }
+
+// commandModule returns the files of a module whose root package is a command that imports another
+// package of it, so that it is verified in place.
+func commandModule(src string) map[string]string {
+	return map[string]string{
+		"go.mod": "module example.com/cmdmod\n\ngo 1.27\n\nrequire github.com/bharathvbcr/gosree v0.0.0\n\n" +
+			"replace github.com/bharathvbcr/gosree => ./gosree_stub\n",
+		"main.go":                src,
+		"dep/dep.go":             "package dep\n\nfunc N() int { return 1 }\n",
+		"gosree_stub/go.mod":     "module github.com/bharathvbcr/gosree\n\ngo 1.27\n",
+		"gosree_stub/cap/cap.go": canonicalCapSource,
+	}
+}
+
+const (
+	commandSource = "package main\n\nimport (\n\t\"example.com/cmdmod/dep\"\n\t\"github.com/bharathvbcr/gosree/cap\"\n)\n\n" +
+		"func work(p cap.Mut[int]) int { return *cap.Move(p) + dep.N() }\n\nfunc main() { n := 1; println(work(&n)) }\n"
+	selfContainedCommand = "package main\n\nimport \"github.com/bharathvbcr/gosree/cap\"\n\n" +
+		"func work(p cap.Mut[int]) int { return *cap.Move(p) + 1 }\n\nfunc main() { n := 1; println(work(&n)) }\n"
+)
+
+// requireVerified verifies the command src in dir with Erase, and checks that an eraser that changes
+// the code is refused.
+func requireVerified(t *testing.T, dir, src string) {
+	t.Helper()
+	files := map[string][]byte{"main.go": []byte(src)}
+	rep, err := VerifyDirectoryEquivalence(dir, files, Erase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.DisassembledFuncs == 0 {
+		t.Error("no function was compared")
+	}
+	wrong := func(src []byte) ([]byte, error) {
+		out, err := Erase(src)
+		return bytes.Replace(out, []byte("n := 1"), []byte("n := 2"), 1), err
+	}
+	if _, err := VerifyDirectoryEquivalence(dir, files, wrong); err == nil {
+		t.Error("an eraser that changes the code was accepted")
+	}
+}
+
+// TestVerifyCommandWithTests: the _test.go files next to a command are not part of what is compiled,
+// and do not stop it from being compiled.
+func TestVerifyCommandWithTests(t *testing.T) {
+	dir := t.TempDir()
+	for name, data := range commandModule(commandSource) {
+		mustWrite(t, filepath.Join(dir, filepath.FromSlash(name)), data)
+	}
+	mustWrite(t, filepath.Join(dir, "main_test.go"), "package main\n\nimport \"testing\"\n\nfunc TestWork(t *testing.T) { n := 1; work(&n) }\n")
+	mustWrite(t, filepath.Join(dir, "ext_test.go"), "package main_test\n\nimport \"testing\"\n\nfunc TestNothing(t *testing.T) {}\n")
+	requireVerified(t, dir, commandSource)
+}
+
+// TestVerifyCommandThroughSymlinks: the default temporary directory of macOS is reached through a
+// symbolic link.
+func TestVerifyCommandThroughSymlinks(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(t.TempDir(), link); err != nil {
+		t.Skipf("no symbolic links: %v", err)
+	}
+	t.Setenv("TMPDIR", link)
+	for name, src := range map[string]string{"self_contained": selfContainedCommand, "with_import": commandSource} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(link, name)
+			for name, data := range commandModule(src) {
+				mustWrite(t, filepath.Join(dir, filepath.FromSlash(name)), data)
+			}
+			requireVerified(t, dir, src)
+		})
+	}
+}
