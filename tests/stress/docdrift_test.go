@@ -11,6 +11,7 @@ import (
 	"golang.org/x/tools/go/packages"
 
 	"github.com/bharathvbcr/gosree/internal/pipeline"
+	"github.com/bharathvbcr/gosree/tools/docgen"
 )
 
 type ledgerCounts struct {
@@ -51,6 +52,20 @@ var (
 		regexp.MustCompile(`(?i)\bsafestale\b[^\n.]{0,80}\b(?:cmd/)?gosree\b[^\n.]{0,40}\bdoes not register\b`),
 		regexp.MustCompile(`(?i)stale hatch is never printed by\s+` + "`?gosree`?"),
 	}
+
+	staleUnsafeScopingREs = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)//gosree:unsafe[^\n.]{0,60}on the registration mutes every\s+` + "`?SAFE008`?"),
+		regexp.MustCompile(`(?i)//gosree:unsafe[^\n.]{0,80}on a transfer[^\n.]{0,160}covers everything that transfer causes`),
+		regexp.MustCompile(`(?i)//gosree:unsafe[^\n.]{0,120}\bSAFE003\b[^\n.]{0,60}wherever they are`),
+	}
+
+	staleGateCacheRE      = regexp.MustCompile(`(?i)needs\s+` + "`?-a`?" + `\s+or its own\s+` + "`?GOCACHE`?")
+	staleLeanNotCheckedRE = regexp.MustCompile(`(?i)not machine-checked`)
+
+	readmeRemovedOverrideRE   = regexp.MustCompile(`(?i)(?:Shareable without ownership:|override table)[^\n]*(?:context\.Context|context\.CancelFunc|net\.Listener)`)
+	findingsRemovedOverrideRE = regexp.MustCompile(`(?i)(?:context\.Context|context\.CancelFunc|net\.Listener)[^\n]{0,80}are treated as\s+shareable\s*\(` + "`?internal/kinds/kinds\\.go`?")
+	findingsOpenRBRE          = regexp.MustCompile(`(?i)(?:\b[1-9]\d*\s+open\s+` + "`?RB-\\*`?" + `|\bOpen:\s*(?:one|two|three|four|[1-9]\d*)\s+` + "`?RB-\\*`?" + `)`)
+	safe011RE                 = regexp.MustCompile(`\bSAFE011\b`)
 )
 
 // TestDocDrift guards against documentation drift for three deterministic invariants:
@@ -155,6 +170,80 @@ func TestDocDrift(t *testing.T) {
 			t.Error(issue)
 		}
 	})
+
+	t.Run("GeneratedBlocksInSync", func(t *testing.T) {
+		diffs, err := docgen.Check(repoRoot)
+		if err != nil {
+			t.Fatalf("docgen.Check failed: %v", err)
+		}
+		for _, d := range diffs {
+			t.Error(d.String())
+		}
+	})
+
+	t.Run("ProseInvariants", func(t *testing.T) {
+		proseDocs := []string{
+			"README.md",
+			"PROJECT.md",
+			filepath.Join("docs", "ROADMAP.md"),
+			filepath.Join("tests", "stress", "FINDINGS.md"),
+		}
+		contents := make(map[string]string, len(proseDocs))
+		for _, rel := range proseDocs {
+			b, err := os.ReadFile(filepath.Join(repoRoot, rel))
+			if err != nil {
+				t.Fatalf("reading %s: %v", rel, err)
+			}
+			contents[rel] = string(b)
+		}
+		for _, issue := range checkProseInvariants(contents) {
+			t.Error(issue)
+		}
+	})
+}
+
+func checkProseInvariants(docs map[string]string) []string {
+	var issues []string
+
+	if readme, ok := docs["README.md"]; ok {
+		for _, re := range staleUnsafeScopingREs {
+			if match := re.FindString(readme); match != "" {
+				issues = append(issues, "README.md: contains pre-#109 broad //gosree:unsafe scoping claim "+strconv.Quote(match))
+			}
+		}
+		if match := readmeRemovedOverrideRE.FindString(readme); match != "" {
+			issues = append(issues, "README.md: lists removed #98 type override in active override summary "+strconv.Quote(match))
+		}
+	}
+
+	if project, ok := docs["PROJECT.md"]; ok {
+		if match := staleGateCacheRE.FindString(project); match != "" {
+			issues = append(issues, "PROJECT.md: contains stale gosree-gate -a/GOCACHE claim "+strconv.Quote(match))
+		}
+		if match := staleLeanNotCheckedRE.FindString(project); match != "" {
+			issues = append(issues, "PROJECT.md: contains stale Lean claim "+strconv.Quote(match))
+		}
+		if !safe011RE.MatchString(project) {
+			issues = append(issues, "PROJECT.md: missing SAFE011 rule code")
+		}
+	}
+
+	if roadmap, ok := docs[filepath.Join("docs", "ROADMAP.md")]; ok {
+		if match := staleLeanNotCheckedRE.FindString(roadmap); match != "" {
+			issues = append(issues, "docs/ROADMAP.md: contains stale Lean claim "+strconv.Quote(match))
+		}
+	}
+
+	if findings, ok := docs[filepath.Join("tests", "stress", "FINDINGS.md")]; ok {
+		if match := findingsRemovedOverrideRE.FindString(findings); match != "" {
+			issues = append(issues, "tests/stress/FINDINGS.md: lists removed #98 type override as active "+strconv.Quote(match))
+		}
+		if match := findingsOpenRBRE.FindString(findings); match != "" {
+			issues = append(issues, "tests/stress/FINDINGS.md: claims open RB-* scale bugs "+strconv.Quote(match))
+		}
+	}
+
+	return issues
 }
 
 func checkPipelineAndRuleCatalog(docs map[string]string, analyzerNames []string) []string {
@@ -252,6 +341,110 @@ func TestDocDriftPipelineAndRuleCatalogDetectsDrift(t *testing.T) {
 			t.Fatal("expected drift error when stale safestale claim is reintroduced")
 		}
 	})
+}
+
+func TestDocDriftProseInvariantsDetectsDrift(t *testing.T) {
+	makeCleanDocs := func() map[string]string {
+		return map[string]string{
+			"README.md":                         "Shareable without ownership: *sync.Mutex, error.\n",
+			"PROJECT.md":                        "passes/ownership/ enforces SAFE002-SAFE011.\nspecs/ verified in CI.\n",
+			filepath.Join("docs", "ROADMAP.md"): "specs/ verified in CI under leanprover/lean4:v4.16.0.\n",
+			filepath.Join("tests", "stress", "FINDINGS.md"): "Open: 0 `RB-*` scale assertions.\n",
+		}
+	}
+
+	if issues := checkProseInvariants(makeCleanDocs()); len(issues) != 0 {
+		t.Fatalf("clean baseline reported prose issues: %v", issues)
+	}
+
+	t.Run("pre-#109 handler unsafe scoping", func(t *testing.T) {
+		docs := makeCleanDocs()
+		docs["README.md"] += "A `//gosree:unsafe` on the registration mutes every `SAFE008` of that handler.\n"
+		if issues := checkProseInvariants(docs); len(issues) == 0 {
+			t.Fatal("expected drift error for pre-#109 handler //gosree:unsafe scoping")
+		}
+	})
+
+	t.Run("pre-#109 transfer unsafe scoping", func(t *testing.T) {
+		docs := makeCleanDocs()
+		docs["README.md"] += "A `//gosree:unsafe` on a transfer covers everything that transfer causes: the `SAFE003` uses after it, wherever they are.\n"
+		if issues := checkProseInvariants(docs); len(issues) == 0 {
+			t.Fatal("expected drift error for pre-#109 transfer //gosree:unsafe scoping")
+		}
+	})
+
+	t.Run("stale gosree-gate -a/GOCACHE claim", func(t *testing.T) {
+		docs := makeCleanDocs()
+		docs["PROJECT.md"] += "needs `-a` or its own `GOCACHE` to see cached packages\n"
+		if issues := checkProseInvariants(docs); len(issues) == 0 {
+			t.Fatal("expected drift error for stale -a/GOCACHE claim in PROJECT.md")
+		}
+	})
+
+	t.Run("missing SAFE011 in PROJECT.md", func(t *testing.T) {
+		docs := makeCleanDocs()
+		docs["PROJECT.md"] = strings.ReplaceAll(docs["PROJECT.md"], "SAFE011", "SAFE010")
+		if issues := checkProseInvariants(docs); len(issues) == 0 {
+			t.Fatal("expected drift error when SAFE011 is missing from PROJECT.md")
+		}
+	})
+
+	t.Run("removed override in README.md", func(t *testing.T) {
+		docs := makeCleanDocs()
+		docs["README.md"] = "Shareable without ownership: curated override table (`context.Context`, `context.CancelFunc`, `net.Listener`).\n"
+		if issues := checkProseInvariants(docs); len(issues) == 0 {
+			t.Fatal("expected drift error for removed overrides in README.md")
+		}
+	})
+
+	t.Run("removed override in FINDINGS.md", func(t *testing.T) {
+		docs := makeCleanDocs()
+		docs[filepath.Join("tests", "stress", "FINDINGS.md")] += "`error`, `context.Context`, `context.CancelFunc`, `net.Listener` and `testing.TB` are treated as shareable (`internal/kinds/kinds.go`).\n"
+		if issues := checkProseInvariants(docs); len(issues) == 0 {
+			t.Fatal("expected drift error for removed overrides in tests/stress/FINDINGS.md")
+		}
+	})
+
+	t.Run("open RB-* scale claim in FINDINGS.md", func(t *testing.T) {
+		docs := makeCleanDocs()
+		docs[filepath.Join("tests", "stress", "FINDINGS.md")] = "4 open `RB-*` scale assertions (`RB-DIAMOND`).\n"
+		if issues := checkProseInvariants(docs); len(issues) == 0 {
+			t.Fatal("expected drift error for open RB-* scale claim in tests/stress/FINDINGS.md")
+		}
+	})
+
+	t.Run("not machine-checked Lean wording", func(t *testing.T) {
+		docs := makeCleanDocs()
+		docs[filepath.Join("docs", "ROADMAP.md")] += "the Lean sketch in `specs/` is not machine-checked\n"
+		if issues := checkProseInvariants(docs); len(issues) == 0 {
+			t.Fatal("expected drift error for not machine-checked Lean wording in docs/ROADMAP.md")
+		}
+	})
+}
+
+func TestDocDriftGeneratedBlocksDetectsTampering(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolving repo root: %v", err)
+	}
+	facts, err := docgen.Collect(repoRoot)
+	if err != nil {
+		t.Fatalf("docgen.Collect: %v", err)
+	}
+
+	body, err := docgen.RenderBlock("readme-cap-contracts", facts)
+	if err != nil {
+		t.Fatalf("RenderBlock: %v", err)
+	}
+	synced := docgen.BeginMarker("readme-cap-contracts") + "\n" + body + "\n" + docgen.EndMarker("readme-cap-contracts") + "\n"
+	if _, diffs, err := docgen.SyncContent("README.md", synced, []string{"readme-cap-contracts"}, facts); err != nil || len(diffs) != 0 {
+		t.Fatalf("expected clean sync, got err=%v diffs=%v", err, diffs)
+	}
+
+	tampered := strings.Replace(synced, "29 `capContracts`", "15 `capContracts`", 1)
+	if _, diffs, err := docgen.SyncContent("README.md", tampered, []string{"readme-cap-contracts"}, facts); err != nil || len(diffs) == 0 {
+		t.Fatalf("expected tampering diff, got err=%v diffs=%v", err, diffs)
+	}
 }
 
 func countLiveStressLedger(t *testing.T) ledgerCounts {
