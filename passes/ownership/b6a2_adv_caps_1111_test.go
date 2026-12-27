@@ -27,8 +27,7 @@ func TestAdvImmBuriedInDeepChain(t *testing.T) {
 
 // A handler factory with many returns: the handler is built behind nine early returns that give
 // nothing, one that gives a non-closure, and a tuple-returning variant. Each real closure must be
-// followed. The tuple variant is a pre-existing miss (only single-result returns are followed) and
-// is asserted as such.
+// followed.
 func TestAdvHandlerFactoryManyReturns(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("package p\n\nimport \"net/http\"\n\n")
@@ -50,7 +49,7 @@ func TestAdvHandlerFactoryManyReturns(t *testing.T) {
 	if !sawK {
 		t.Errorf("the closure behind 9 early nil returns and a non-closure return was not followed: %v", got)
 	}
-	if sawT {
-		t.Errorf("PRE-EXISTING miss is gone (tuple factories now followed); update this test: %v", got)
+	if !sawT {
+		t.Errorf("the closure that comes with an error was not followed: %v", got)
 	}
 }

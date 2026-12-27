@@ -15,13 +15,11 @@ import (
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/passes/borrow"
 	"github.com/bharathvbcr/gosree/passes/ownership"
-	"github.com/bharathvbcr/gosree/passes/unsafeban"
 )
 
 // ActiveAnalyzers tracks the analyzers available in the current milestone.
 var (
 	annotAnalyzer     = annot.Analyzer
-	unsafebanAnalyzer = unsafeban.Analyzer
 	ownershipAnalyzer = ownership.Analyzer
 	// borrowAnalyzer is initialized with passes/borrow in Milestone 1.
 	borrowAnalyzer = borrow.Analyzer

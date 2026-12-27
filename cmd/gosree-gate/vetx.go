@@ -42,6 +42,9 @@ type compileArgs struct {
 	std          bool
 	versionQuery bool
 	goFiles      []string
+	// notSource holds the positional arguments that do not name a .go file. The compiler reads every
+	// positional argument as Go source, whatever its name, so the gate refuses these.
+	notSource []string
 }
 
 // compileValueFlags lists cmd/compile flags that consume the following argument
@@ -86,16 +89,14 @@ func normalizeFlag(a string) string {
 	return a
 }
 
+// parseCompileArgs splits a compile command line as the compiler's flag package does: flags end at
+// "--" or at the first positional argument, and everything after that is a source file.
 func parseCompileArgs(args []string) compileArgs {
 	var ca compileArgs
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			for _, rem := range args[i+1:] {
-				if strings.HasSuffix(rem, ".go") {
-					ca.goFiles = append(ca.goFiles, rem)
-				}
-			}
+			ca.addSources(args[i+1:])
 			break
 		}
 		if strings.HasPrefix(a, "-") && a != "-" {
@@ -149,11 +150,22 @@ func parseCompileArgs(args []string) compileArgs {
 			}
 			continue
 		}
-		if strings.HasSuffix(a, ".go") {
-			ca.goFiles = append(ca.goFiles, a)
-		}
+		ca.addSources(args[i:])
+		break
 	}
 	return ca
+}
+
+// addSources records positional arguments. "@name" is a response file the compiler expands into more
+// arguments, so it is never a source file, even when it ends in .go.
+func (ca *compileArgs) addSources(args []string) {
+	for _, a := range args {
+		if strings.HasSuffix(a, ".go") && !strings.HasPrefix(a, "@") {
+			ca.goFiles = append(ca.goFiles, a)
+		} else {
+			ca.notSource = append(ca.notSource, a)
+		}
+	}
 }
 
 func parseImportCfg(path string) (importMap map[string]string, pkgFiles map[string]string, err error) {
@@ -338,6 +350,7 @@ func synthesizeTypesOnlyVetx(archivePath, pkgPath, dstPath string) error {
 	}
 	defer f.Close()
 
+	//lint:ignore SA1019 archivePath is a compiler-produced .a archive requiring NewReader until Go 1.29
 	r, err := gcexportdata.NewReader(f)
 	if err != nil {
 		return fmt.Errorf("failed to locate export data in %q for %q: %w", archivePath, pkgPath, err)
@@ -445,6 +458,7 @@ func buildUnitcheckerConfig(
 	vetxOut string,
 	vetxOnly bool,
 ) (*unitchecker.Config, error) {
+	//lint:ignore SA1019 matches the active Go toolchain stdlib root without spawning a subprocess per compile
 	goroot := filepath.Clean(runtime.GOROOT())
 
 	var (

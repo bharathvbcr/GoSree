@@ -17,6 +17,7 @@ import (
 // the handler's own source that leads into the wrapper, once per call, including two calls of one
 // method, and a //gosree:unsafe on such a call mutes it.
 func TestHandlerWriteInSyntheticWrapperHasPosition(t *testing.T) {
+	t.Parallel()
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"nopos/dep/dep.go": `package dep
 

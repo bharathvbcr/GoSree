@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -215,5 +214,3 @@ func (p *Policy) CanonicalString() string {
 	}
 	return b.String()
 }
-
-var errPolicyFailed = errors.New("policy configuration error")

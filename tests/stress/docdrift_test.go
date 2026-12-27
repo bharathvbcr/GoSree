@@ -39,11 +39,11 @@ var (
 
 	requiredRuleCodes = []string{
 		"SAFE001", "SAFE002", "SAFE003", "SAFE004", "SAFE005",
-		"SAFE006", "SAFE007", "SAFE008", "SAFE009", "SAFE010",
+		"SAFE006", "SAFE007", "SAFE008", "SAFE009", "SAFE010", "SAFE011",
 		"BORROW001", "BORROW002", "BORROW003", "BORROW004",
 		"CAP003",
 		"ERR001", "ERR002", "ERR003", "ERR004", "ERR005",
-		"SYNC001", "SYNC002", "SYNC003",
+		"SYNC001", "SYNC002", "SYNC003", "SYNC004",
 	}
 
 	staleSafestaleClaimREs = []*regexp.Regexp{

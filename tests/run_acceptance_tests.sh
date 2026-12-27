@@ -86,19 +86,24 @@ DURATION_S=${SECONDS}
 TOTAL_PASS=0; TOTAL_FAIL=0; TOTAL_SKIP=0; TOTAL_WANT=0
 declare -a ROWS=()
 EMPTY_TIERS=""
+ZERO_PASS_TIERS=""
 for t in "${TIERS[@]}"; do
   p=$(count "^--- PASS: TestTier${t}_")
   f=$(count "^--- FAIL: TestTier${t}_")
   s=$(count "^--- SKIP: TestTier${t}_")
   w=$(want_lines "$t")
   ROWS+=("$t $p $f $s $w")
-  # A tier that ran nothing proved nothing, whatever the other tiers did.
-  if [[ $((p + f + s)) -eq 0 ]]; then EMPTY_TIERS="${EMPTY_TIERS:+${EMPTY_TIERS} }${t}"; fi
+  # A tier that ran nothing or passed zero tests (e.g. all skipped) proved nothing.
+  if [[ $((p + f + s)) -eq 0 ]]; then
+    EMPTY_TIERS="${EMPTY_TIERS:+${EMPTY_TIERS} }${t}"
+  elif [[ "$p" -eq 0 ]]; then
+    ZERO_PASS_TIERS="${ZERO_PASS_TIERS:+${ZERO_PASS_TIERS} }${t}"
+  fi
   TOTAL_PASS=$((TOTAL_PASS + p)); TOTAL_FAIL=$((TOTAL_FAIL + f))
   TOTAL_SKIP=$((TOTAL_SKIP + s)); TOTAL_WANT=$((TOTAL_WANT + w))
 done
 
-if [[ "${TEST_EXIT_CODE}" -eq 0 && "${TOTAL_FAIL}" -eq 0 && "${TOTAL_PASS}" -gt 0 && -z "${EMPTY_TIERS}" ]]; then
+if [[ "${TEST_EXIT_CODE}" -eq 0 && "${TOTAL_FAIL}" -eq 0 && "${TOTAL_PASS}" -gt 0 && -z "${EMPTY_TIERS}" && -z "${ZERO_PASS_TIERS}" ]]; then
   STATUS="PASSED"
 else
   STATUS="FAILED"
@@ -133,8 +138,12 @@ if [[ "${STATUS}" == "PASSED" ]]; then
   echo "PASSED"
   exit 0
 fi
-if [[ -n "${EMPTY_TIERS}" ]]; then
+if [[ -n "${EMPTY_TIERS}" && -n "${ZERO_PASS_TIERS}" ]]; then
+  echo "FAILED (tier(s) ${EMPTY_TIERS} ran no tests; tier(s) ${ZERO_PASS_TIERS} had zero passed tests; go test exit code ${TEST_EXIT_CODE})"
+elif [[ -n "${EMPTY_TIERS}" ]]; then
   echo "FAILED (tier(s) ${EMPTY_TIERS} ran no tests; go test exit code ${TEST_EXIT_CODE})"
+elif [[ -n "${ZERO_PASS_TIERS}" ]]; then
+  echo "FAILED (tier(s) ${ZERO_PASS_TIERS} had zero passed tests; go test exit code ${TEST_EXIT_CODE})"
 else
   echo "FAILED (go test exit code ${TEST_EXIT_CODE})"
 fi

@@ -199,11 +199,6 @@ func usesValueWithBuf(ins ssa.Instruction, w ssa.Value, buf []*ssa.Value) bool {
 	return false
 }
 
-func usesValue(ins ssa.Instruction, w ssa.Value) bool {
-	var buf [8]*ssa.Value
-	return usesValueWithBuf(ins, w, buf[:0])
-}
-
 // syncNames are calls after which another goroutine's earlier writes are visible.
 var syncNames = map[string]bool{
 	"(*sync.WaitGroup).Wait": true,
@@ -292,14 +287,6 @@ func (sc *useAfterScratch) markVisited(b *ssa.BasicBlock, synced bool, fallback 
 	return true
 }
 
-// useAfter finds a use of w that can execute after s without w being redefined first. It prefers a
-// path with no synchronisation (channel receive, select, WaitGroup.Wait, Lock) between s and the use;
-// if every such use is preceded by synchronisation, the returned use has synced set. A join (see
-// forkjoin.go) hands the moved memory back, so paths stop there like at a redefinition.
-func useAfter(s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins joinSet) (use, bool) {
-	return useAfterForGraph(nil, s, cb, w, joins, nil, nil, nil, nil)
-}
-
 // tier1MayHaveUseAfter is the fast location-insensitive Tier 1 filter for checkUseAfter.
 // It uses SSA dominance, w.Referrers(), and precomputed CFG reachability bitsets to rule out
 // values that cannot possibly have a post-transfer use (including phi-node incoming edges).
@@ -365,7 +352,13 @@ func tier1MayHaveUseAfter(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 	return false
 }
 
-func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins joinSet, reach *transferReach, sc *useAfterScratch, skipUse func(ssa.Instruction, ssa.Value) bool, ignoreUse func(ssa.Instruction) bool) (use, bool) {
+// useAfterForGraph finds a use of w that can execute after s without w being redefined first. It
+// prefers a path with no synchronisation (channel receive, select, WaitGroup.Wait, Lock) between s
+// and the use; if every such use is preceded by synchronisation, the returned use has synced set. A
+// join (see forkjoin.go) hands the moved memory back, so paths stop there like at a redefinition.
+// The walk uses g's caches, the caller's filters and g's step budget. The last result says the budget
+// ended the walk: uses other than the one returned, if any, may exist.
+func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Value, joins joinSet, reach *transferReach, sc *useAfterScratch, skipUse func(ssa.Instruction, ssa.Value) bool, ignoreUse func(ssa.Instruction) bool) (use, bool, bool) {
 	def, _ := w.(ssa.Instruction)
 	fn := s.Parent()
 	startBlock := s.Block()
@@ -374,7 +367,7 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 	}
 	if reach != nil {
 		if !tier1MayHaveUseAfter(g, s, cb, w, *reach) {
-			return use{}, false
+			return use{}, false, false
 		}
 	} else {
 		// By SSA dominance, every use of an instruction w is dominated by def; if def has not yet
@@ -382,10 +375,10 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 		if def != nil && def.Block() != nil && fn != nil && startBlock != fn.Recover {
 			if cb != nil {
 				if def.Block() == cb || !def.Block().Dominates(cb) {
-					return use{}, false
+					return use{}, false, false
 				}
 			} else if def != s && !g.dominates(def, s) {
-				return use{}, false
+				return use{}, false, false
 			}
 		}
 	}
@@ -408,6 +401,16 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 		sc.queue = append(sc.queue, useAfterItem{s.Block(), g.idxOf(s) + 1, false})
 	}
 	for head := 0; head < len(sc.queue); head++ {
+		if g != nil {
+			if g.bfsSteps >= useAfterStepBudget {
+				// A use already found behind a synchronisation is still a use.
+				if found != nil {
+					return *found, true, true
+				}
+				return use{}, false, true
+			}
+			g.bfsSteps++
+		}
 		it := sc.queue[head]
 		synced := it.synced
 		killed := false
@@ -433,7 +436,7 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 					}
 					u := use{at: ins, pos: posOfWithGraph(g, ins, s), synced: synced}
 					if !synced {
-						return u, true
+						return u, true, false
 					}
 					if found == nil {
 						found = &u
@@ -473,7 +476,7 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 					if phi.Edges[pi] == w {
 						u := use{at: phi, pos: posOfWithGraph(g, lastInstr(it.b), s), synced: synced}
 						if !synced {
-							return u, true
+							return u, true, false
 						}
 						if found == nil {
 							found = &u
@@ -487,9 +490,9 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 		}
 	}
 	if found != nil {
-		return *found, true
+		return *found, true, false
 	}
-	return use{}, false
+	return use{}, false, false
 }
 
 func lastInstr(b *ssa.BasicBlock) ssa.Instruction { return b.Instrs[len(b.Instrs)-1] }

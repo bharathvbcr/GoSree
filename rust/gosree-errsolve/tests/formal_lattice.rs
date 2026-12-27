@@ -1,6 +1,8 @@
 //! Formal semilattice, fixpoint quiescence, termination, and `GSE1`/`GSR1` frame
 //! verification for `gosree-errsolve`.
 
+#![allow(clippy::disallowed_methods)]
+
 use gosree_errsolve::{
     decode_package, encode_result, solve_frame, solve_package, BlockIR, Finding, FuncIR, OpIR,
     PackageResult, PhiIR, SolveError, Terminator, TupleMeta, ASSIGN_NIL_MUST_NIL,

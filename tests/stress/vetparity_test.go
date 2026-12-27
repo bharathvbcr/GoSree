@@ -450,9 +450,9 @@ func vetDump(m map[vetFinding]int) string {
 }
 
 // vetOwnRoots are this area's marker fixtures, also compared across drivers.
-var vetOwnRoots = []string{"rb_closures", "rb_controlflow", "rb_deadcode", "rb_directives", "rb_generics", "rb_misc", "rb_rangefunc"}
+var vetOwnRoots = []string{"rb_closures", "rb_controlflow", "rb_deadcode", "rb_directives", "rb_generics", "rb_misc", "rb_rangefunc", "dx_buildtag", "dx_reflect_xpkg"}
 
-var vetGoodPkgs = []string{"user", "lib", "store", "store/inner", "vetfacts/a", "vetfacts/b", "vetnopos", "rb_closures", "rb_controlflow", "rb_deadcode", "rb_directives", "rb_generics", "rb_misc", "rb_rangefunc"}
+var vetGoodPkgs = []string{"user", "lib", "store", "store/inner", "vetfacts/a", "vetfacts/b", "vetnopos", "rb_closures", "rb_controlflow", "rb_deadcode", "rb_directives", "rb_generics", "rb_misc", "rb_rangefunc", "dx_buildtag", "dx_reflect_xpkg"}
 
 // TestVetParity runs the standalone driver and go vet over the same packages and requires the same
 // findings. The packages carry test files, which go vet always analyses and the standalone driver

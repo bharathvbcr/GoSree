@@ -39,7 +39,7 @@ type Config struct {
 	}
 
 	out := string(res)
-	if strings.Contains(out, "//gosree:") || strings.Contains(out, "//gosree:") {
+	if strings.Contains(out, "//gosree:") {
 		t.Fatalf("output still contains directive comments:\n%s", out)
 	}
 
@@ -79,7 +79,7 @@ func Bar() {
 		t.Fatalf("Erase returned error: %v", err)
 	}
 	out := string(res)
-	if strings.Contains(out, "/*gosree:") || strings.Contains(out, "/*gosree:") {
+	if strings.Contains(out, "/*gosree:") {
 		t.Fatalf("output still contains inline block comments:\n%s", out)
 	}
 }

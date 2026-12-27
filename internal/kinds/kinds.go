@@ -26,6 +26,7 @@ var overrides = []Override{
 	{"sync.Cond", true, "synchronisation primitive"},
 	{"sync.Map", true, "documented safe for concurrent use"},
 	{"sync.Pool", true, "documented safe for concurrent use"},
+	{"sync.Counter", true, "documented safe for concurrent use"},
 	{"sync/atomic.Bool", true, "atomic"},
 	{"sync/atomic.Int32", true, "atomic"},
 	{"sync/atomic.Int64", true, "atomic"},

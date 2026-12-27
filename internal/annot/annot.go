@@ -16,6 +16,8 @@
 //	//gosree:frozen            on a constructor func, local binding/assignment, or package var: value is
 //	                           frozen after the directive point (no post-freeze writes or mutable aliases)
 //	//gosree:ro                on a struct field: field is read-only after construction/freeze
+//	//gosree:noescape p, q     on a method of a declared interface type: no method behind it keeps p or q;
+//	                           with no names, it is about the receiver and every parameter
 //
 // The inline block form (/*gosree:mut*/, /*gosree:rob*/) is read the same way.
 // A directive attaches to the declaration whose doc comment it is in, to the statement, spec or
@@ -122,6 +124,8 @@ type Index struct {
 	FrozenLocals map[*types.Var][]FrozenPoint
 	// ReadOnlyFields holds struct fields annotated //gosree:ro.
 	ReadOnlyFields map[*types.Var]token.Pos
+	// IfaceEffects maps an interface method to what //gosree:noescape promises for it.
+	IfaceEffects map[*types.Func]*IfaceEffect
 }
 
 // HoldsDirectives counts the //gosree:holds directives.
@@ -309,6 +313,7 @@ func run(pass *analysis.Pass) (any, error) {
 		FrozenVars:     map[*types.Var]token.Pos{},
 		FrozenLocals:   map[*types.Var][]FrozenPoint{},
 		ReadOnlyFields: map[*types.Var]token.Pos{},
+		IfaceEffects:   map[*types.Func]*IfaceEffect{},
 	}
 	a := &applier{
 		pass:   pass,
@@ -465,6 +470,12 @@ func (a *applier) apply(cg *ast.CommentGroup, lead, verb, args string, hasRulePa
 		a.applyFrozen(lead, verb, args, target)
 	case "ro":
 		a.applyReadOnly(lead, verb, args, target, structOf)
+	case "noescape":
+		if i := strings.Index(a.c.Text[len(Prefix):], "//") + len(Prefix); i > len(Prefix) && strings.HasPrefix(a.c.Text[i:], Prefix) {
+			a.malformed("%s%s has %s after it on the same line, where it is a remark: put it on a line of its own", lead, verb, quoted(a.c.Text[i:]))
+			return
+		}
+		a.applyIfaceEffect(lead, verb, args, target, ifaceOf)
 	default:
 		a.unknown(lead, verb)
 	}
@@ -657,54 +668,9 @@ func (a *applier) applyHatch(cg *ast.CommentGroup, lead, verb, args string, hasR
 		a.malformed("%s%s is not attached to a statement or declaration", lead, verb)
 		return
 	}
-	if !hasRuleParen {
-		a.malformed("%s%s requires explicit rule tag(s), e.g. //gosree:unsafe(SAFE001) <reason>", lead, verb)
-		return
-	}
-	closeIdx := strings.IndexByte(args, ')')
-	if closeIdx < 0 {
-		a.malformed("%s%s has unclosed rule list: write //gosree:unsafe(RULE) <reason>", lead, verb)
-		return
-	}
-	rawRules := args[1:closeIdx]
-	rest := args[closeIdx+1:]
-	if rest != "" {
-		if firstSpace := strings.IndexFunc(rest, unicode.IsSpace); firstSpace != 0 {
-			a.malformed("%s%s needs white space between rule list and reason", lead, verb)
-			return
-		}
-	}
-	reason := strings.TrimSpace(rest)
-	if strings.TrimSpace(rawRules) == "" {
-		a.malformed("%s%s requires at least one rule name inside ()", lead, verb)
-		return
-	}
-	var rules []string
-	seen := map[string]bool{}
-	for _, part := range strings.Split(rawRules, ",") {
-		tok := strings.TrimSpace(part)
-		if tok == "" {
-			a.malformed("%s%s has an empty rule entry in (%s)", lead, verb, rawRules)
-			return
-		}
-		norm := strings.ToUpper(tok)
-		if !validHatchRules[norm] {
-			a.malformed("%s%s names unknown rule %q", lead, verb, tok)
-			return
-		}
-		if seen[norm] {
-			a.malformed("%s%s repeats rule %s", lead, verb, norm)
-			return
-		}
-		seen[norm] = true
-		rules = append(rules, norm)
-	}
-	if reason == "" {
-		a.malformed("%s%s needs a reason after the directive", lead, verb)
-		return
-	}
-	if !visibleReason(reason) {
-		a.malformed("%s%s needs a reason after the directive: %q has no visible letter or digit", lead, verb, reason)
+	rules, problem := parseHatchRules(args, hasRuleParen)
+	if problem != "" {
+		a.malformed("%s%s %s", lead, verb, problem)
 		return
 	}
 	h, ok := newHatch(a.pass.Fset, target, cg, a.c, inline, rules)

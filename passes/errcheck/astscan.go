@@ -1,7 +1,6 @@
 package errcheck
 
 import (
-	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
@@ -835,7 +834,7 @@ func blockAlwaysExitsScope(b *ast.BlockStmt) bool {
 				return true
 			}
 			// Check for Fatal/FailNow/os.Exit style calls syntactically.
-			txt := fmt.Sprintf("%s", exprSummary(call.Fun))
+			txt := exprSummary(call.Fun)
 			if strings.HasSuffix(txt, ".Fatal") || strings.HasSuffix(txt, ".Fatalf") ||
 				strings.HasSuffix(txt, ".Fatalln") || strings.HasSuffix(txt, ".FailNow") ||
 				txt == "os.Exit" || txt == "runtime.Goexit" {

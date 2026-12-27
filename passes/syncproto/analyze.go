@@ -15,7 +15,7 @@ import (
 )
 
 // nonCopyableSyncTypes matches every pointer-override sync and sync/atomic type in
-// internal/kinds/kinds.go:L22-L36.
+// internal/kinds/kinds.go (TestNonCopyableMatchesOverrides).
 var nonCopyableSyncTypes = map[string]bool{
 	"sync.Mutex":          true,
 	"sync.RWMutex":        true,
@@ -24,6 +24,7 @@ var nonCopyableSyncTypes = map[string]bool{
 	"sync.Cond":           true,
 	"sync.Map":            true,
 	"sync.Pool":           true,
+	"sync.Counter":        true,
 	"sync/atomic.Bool":    true,
 	"sync/atomic.Int32":   true,
 	"sync/atomic.Int64":   true,
@@ -487,6 +488,8 @@ func (st *state) checkAll() {
 }
 
 func (st *state) checkFunction(parent *ssa.Function) {
+	st.checkValueParams(parent)
+
 	// Quick scan: does parent spawn any goroutines (or pass a non-copyable sync value by value)?
 	var spawns []*ssa.Go
 	for _, blk := range parent.Blocks {
@@ -552,7 +555,8 @@ func (st *state) checkFunction(parent *ssa.Function) {
 		for _, arg := range gi.goIns.Call.Args {
 			markShared(resolveKey(arg, nil), gi.id)
 			// Check if a non-copyable sync/atomic value is passed by value directly to `go f(mu)`.
-			if name := nonCopyableTypeName(arg.Type()); name != "" {
+			// A function literal started here has the copy reported at its parameter.
+			if name := nonCopyableTypeName(arg.Type()); name != "" && (gi.fn == nil || gi.fn.Parent() == nil) {
 				st.report(gi.goIns.Pos(), CategoryCopy,
 					fmt.Sprintf("non-copyable %s passed by value to goroutine", name))
 			}
@@ -1104,6 +1108,28 @@ func (st *state) checkSyncWrites(parent *ssa.Function, gors []*goroutineInfo, wr
 			st.report(w.pos, CategoryCopy,
 				fmt.Sprintf("overwrite of shared non-copyable %s", w.typeName))
 		}
+	}
+}
+
+// checkValueParams reports a receiver or parameter that is a copy of a sync or sync/atomic value.
+func (st *state) checkValueParams(fn *ssa.Function) {
+	if fn.Synthetic != "" {
+		return
+	}
+	for i, p := range fn.Params {
+		name := nonCopyableTypeName(p.Type())
+		if name == "" {
+			continue
+		}
+		pos := p.Pos()
+		if !pos.IsValid() {
+			pos = fn.Pos()
+		}
+		what := "parameter"
+		if i == 0 && fn.Signature.Recv() != nil {
+			what = "receiver"
+		}
+		st.report(pos, CategoryCopy, fmt.Sprintf("%s %s is passed by value, which copies its non-copyable %s", what, p.Name(), name))
 	}
 }
 

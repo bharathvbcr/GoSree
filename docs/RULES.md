@@ -24,6 +24,7 @@ This document provides a comprehensive reference for all diagnostic codes emitte
 | **[SAFE008](#safe008-self-racing-handler-writes)** | `passes/ownership` | HTTP handler writes shared receiver or captured memory |
 | **[SAFE009](#safe009-guarded-memory-access-violation)** | `passes/ownership` | Guarded memory accessed without holding required mutex |
 | **[SAFE010](#safe010-atomic-discipline-violation)** | `passes/ownership` | Plain read or write of memory that is also written through `sync/atomic` |
+| **[SAFE011](#safe011-broken-interface-promise)** | `passes/ownership` | A value gets into an interface type with a `//gosree:noescape` method, and its own method is not seen to keep that promise |
 | **[BORROW001](#borrow001-second-class-borrow-storage-violation)** | `passes/borrow` | Second-class borrow stored in struct field or package global |
 | **[BORROW002](#borrow002-conflicting-borrows)** | `passes/borrow` | Conflicting simultaneous mutable or aliased borrows (NLL) |
 | **[BORROW003](#borrow003-owner-mutation-during-active-borrow)** | `passes/borrow` | Owner mutated or moved while active borrow exists |
@@ -35,8 +36,9 @@ This document provides a comprehensive reference for all diagnostic codes emitte
 | **[ERR004](#err004-typed-nil-concrete-error-interface-boxing)** | `passes/errcheck` + `rust/gosree-errsolve` | Concrete `*T` error pointer that may be `nil` boxed into an `error` interface |
 | **[ERR005](#err005-writable-resource-close-error-discarded)** | `passes/errcheck` + `rust/gosree-errsolve` | `Close()` / `defer f.Close()` on writable or written resource discards flush error |
 | **[SYNC001](#sync001-concurrent-channel-send-or-close-violation)** | `passes/syncproto` | Concurrent channel send-vs-close or double-close across goroutines or helper callees |
-| **[SYNC002](#sync002-non-copyable-sync-primitive-overwrite-or-copy)** | `passes/syncproto` | Overwrite or by-value copy of a shared non-copyable `sync` or `sync/atomic` primitive |
-| **[SYNC003](#sync003-waitgroup-add-racing-with-wait)** | `passes/syncproto` | `sync.WaitGroup.Add` called in a child goroutine concurrently with `Wait` without a synchronization barrier |
+| **[SYNC002](#sync002-non-copyable-sync-primitive-overwrite-or-copy)** | `passes/syncproto` | Overwrite or by-value copy of a shared non-copyable `sync` or `sync/atomic` primitive, or a receiver or parameter that is one by value |
+| **[SYNC003](#sync003-waitgroup-add-racing-with-wait)** | `passes/syncproto` | `sync.WaitGroup.Add` called in a child goroutine concurrently with `Wait` without a synchronization barrier, or `Done` on a local `WaitGroup` that nothing calls `Add` on |
+| **[SYNC004](#sync004-mutex-locked-twice-or-unlocked-when-not-locked)** | `passes/syncproto` | `Lock` of a `sync.Mutex` or `sync.RWMutex` that the function already holds, or `Unlock` of one that is certainly not locked |
 
 Every finding makes the `gosree` driver exit with status 3 (`cmd/gosree/preflight.go`: 0 clean, 1 failed, 2 usage, 3 findings); diagnostics carry no separate severity levels.
 
@@ -50,8 +52,15 @@ Every finding makes the `gosree` driver exit with status 3 (`cmd/gosree/prefligh
 - Cross-package `unsafe.Pointer` exposure: exported type aliases of `unsafe.Pointer`, defined types whose underlying type is `unsafe.Pointer`, function parameters or return values carrying `unsafe.Pointer`, package variables exposing `unsafe.Pointer`, and map keys/values or interface method signatures that embed `unsafe.Pointer`.
 - Cgo invocations (`import "C"`). When the package is loaded, cgo has already replaced the import with generated files, so in a run against a cgo package the findings (`//go:linkname`, `//go:noescape`, functions without a body, `unsafe.Pointer`) are reported at positions inside cgo's generated files in the Go build cache, not at the `import "C"` line. The `cgo (import "C") bypasses Go's memory safety` message exists in `passes/unsafeban` but was not observed in this run.
 - Compiler directives that alter linkage or escape analysis (`//go:linkname`, `//go:noescape`).
+- Go 1.28 cgo bindings (`GOEXPERIMENT=cgobindings`): the pragmas `//cgo:dynload`, `//cgo:func` and `//cgo:var`, and uses of `runtime/cgo.Open` and `runtime/cgo.Library`. `runtime/cgo.Handle` stays allowed. As with other cgo code, the go command replaces the file before analysis and drops the pragmas, so a loaded package is reported at `cgo.Open`, `cgo.Library` and the generated files; the pragmas are reported where the source itself is analysed.
 - Assembly functions declared without a Go body (`func asmFunc()`).
-- Reflection that writes or exposes raw memory: `reflect.NewAt`, `Copy`, `Swapper`, `SliceAt`, `SliceHeader`/`StringHeader`, and the `reflect.Value` methods `Set*`, `UnsafeAddr`, `UnsafePointer`, `Pointer`, `Addr`, `Clear`, `Grow`, `Send`, `TrySend`.
+- Raw system calls: `syscall.Syscall*` and `syscall.RawSyscall*`, whose arguments are untyped addresses. The functions of the same names in `golang.org/x/sys` are not recognized.
+- Calls through reflection, which the other rules cannot follow: the `reflect.Value` methods `Call`, `CallSlice` and `MethodByName`.
+- Reflection that writes or exposes raw memory: `reflect.NewAt`, `Copy`, `Swapper`, `SliceAt`, `Select`, `SliceHeader`/`StringHeader`, and the `reflect.Value` methods `Set*`, `UnsafeAddr`, `UnsafePointer`, `Pointer`, `Addr`, `Clear`, `Grow`, `Send`, `TrySend`.
+
+The `reflect.Value` methods count on an interface receiver too, when `reflect.Value` implements the interface and the package imports `reflect`, or when another package visibly puts a `reflect.Value` there: it declares the interface and converts one to it (by assigning, returning, passing or sending it, or in a composite literal), or it returns one from a function this package uses.
+
+**Files the build leaves out.** Go files that a `//go:build` line, a `GOOS`/`GOARCH` suffix or a missing cgo keeps out of the package are checked for `SAFE001` as well, by syntax alone, in the standalone driver, `go vet` and `gosree-gate`. No other rule runs on them. A `reflect.Value` is recognized there only when the file itself declares the variable as one or assigns it from a `reflect` constructor. A file that does not parse is itself a finding, because it was not checked. A directory whose files are all left out is not covered: run with the `GOOS` or `-tags` that includes them.
 
 Unsafe memory operations bypass static capability guarantees and permit arbitrary memory corruption and type confusion.
 
@@ -127,6 +136,12 @@ func Forward(ch chan *Job, j *Job) {
 
 ### Semantics
 An owned value transferred to another goroutine (via `go`, channel send, or `//gosree:iso` call) or published into a concurrent standard-library container (`(*sync/atomic.Pointer[T]).Store`, `Swap`, `CompareAndSwap`, `(*sync/atomic.Value).Store`, `(*sync.Map).Store`, `LoadOrStore`, `Swap`, `(*sync.Pool).Put`, or `context.WithValue`) has moved. Any subsequent read, write, or call on that value in the sender/publisher is rejected as use-after-move.
+
+A value put into memory marked `//gosree:guarded_by` has moved as well, by a store into a variable, field or map or by `list = append(list, v)`: it may be used while the lock is held, and not after the unlock. Before that it may itself be stored in, or appended to, other memory guarded by the same lock, but not inside a literal (`[]*T{v}`, `Event{V: v}`) or through a function such as `slices.Insert`: that is reported. All it leads to has moved with it, also the object that holds the list, if `v` points back to that. Not seen are: the elements of another slice (`append(list, more...)`); structs and arrays, which are copied, though a pointer in them is not (`append(vals, v)` with `v.p`); an append to a local that is stored later only on some paths (`l := list; if ok { l = append(l, v) }; list = l`); `slices.Insert` and the like; and an append in a function that returns the slice.
+
+A value stored with `context.WithValue` has not moved if every use of the context is known to stay with this goroutine: it is in the function that makes the context, or in functions of the same package that the context is passed to, and none of them stores the context, returns it, starts a goroutine with it or passes it to other code. Contexts and requests made from it (`context.WithCancel`, `(*http.Request).WithContext`) are followed too. The function that made the value may then go on using it, but handing the value itself to another goroutine, or to code that may keep it, is still a use after the move. In a loop this holds only for a value that no variable takes from one round to the next. Ownership is checked as for any store: a value that others may hold already, such as one captured by a handler, loaded from a field or a map, or a parameter, is reported at `context.WithValue` (`SAFE002`).
+
+One thing is taken on trust, so that ordinary middleware is clean: an `http.Handler` or `http.HandlerFunc` that is not known, as in `next.ServeHTTP(w, r.WithContext(ctx))`, is done with the request when it returns. A race with a goroutine that such a handler leaves running with the request's context is not reported. A handler from a package variable, a map or a slice, or from `http.TimeoutHandler`, which does leave one running, is not trusted. One that is wrapped in another handler, by a struct that embeds it or by `http.StripPrefix`, is trusted, whatever it does. Nor is it seen when the value reaches another goroutine inside an error, as in `go show(errors.Join(&myErr{v}))`.
 
 > [!NOTE]
 > **Diagnostic Category: `SAFE003-forkjoin`**
@@ -289,7 +304,7 @@ func Increment() {
 
 ### Semantics
 Emitted when a `//gosree:` directive (see [DIRECTIVES.md](DIRECTIVES.md)) is syntactically invalid, misplaced, or refers to nonexistent symbols. A malformed directive has no effect at all:
-- Unknown verb (`unknown directive //gosree:isoo (known: unsafe, iso, imm, guarded_by, holds, mub, rob, mut, ref)`).
+- Unknown verb (`unknown directive //gosree:isoo (known: unsafe, iso, imm, guarded_by, holds, mub, rob, mut, ref, noescape)`).
 - Near-miss spelling: a comment whose text after the marker starts with `gosree:` in any letter case but is not a valid directive (`// gosree:iso p`, `//Gosree:holds mu`, `/* gosree:mut */`). The message is `"// gosree:iso p" is not a gosree directive, so it has no effect: write it as //gosree:iso p (no space after the slashes, lower case)`. Prose such as `// gosree: this lock is held` is left alone (`internal/annot/nearmiss.go`).
 - `unsafe` without a reason, or with a reason that has no letter or digit.
 - `iso`/`mub`/`rob` naming a name that is not a parameter, or two conflicting capabilities on one variable.
@@ -330,7 +345,7 @@ type Store struct {
 ## SAFE008: Self-Racing Handler Writes
 
 ### Semantics
-HTTP request handlers run concurrently across incoming requests. The check fires at the handler's **registration** (`http.Handle`, `http.HandleFunc`, `(*ServeMux).Handle/HandleFunc`, ...), not at a `ServeHTTP` declaration with no registration. A write to memory shared across invocations (the receiver, or variables the handler closure captured) is flagged as `SAFE008` unless the field is `//gosree:guarded_by` (then `SAFE009` governs). Passing shared memory to an interface method or a dynamic call is reported too (`captured variable count is passed to a dynamic function call, which may write it, by a handler registered with ...`). A write to a package variable is `SAFE006`, not `SAFE008`; an atomic update through a captured `atomic.Int64` is not flagged.
+HTTP request handlers run concurrently across incoming requests. The check fires at the handler's **registration** (`http.Handle`, `http.HandleFunc`, `(*ServeMux).Handle/HandleFunc`, ...), not at a `ServeHTTP` declaration with no registration. It also finds a handler that is registered from a map, a slice, an array or a local variable, or that a function returned together with an error. A write to memory shared across invocations (the receiver, or variables the handler closure captured) is flagged as `SAFE008` unless the field is `//gosree:guarded_by` (then `SAFE009` governs). Passing shared memory to an interface method or a dynamic call is reported too (`captured variable count is passed to a dynamic function call, which may write it, by a handler registered with ...`). A write to a package variable is `SAFE006`, not `SAFE008`; an atomic update through a captured `atomic.Int64` is not flagged.
 
 > [!NOTE]
 > **Diagnostic Category: `SAFE008-incomplete`**
@@ -475,6 +490,57 @@ func hit() { atomic.AddInt64(&hits, 1) }
 func report() int64 {
     return atomic.LoadInt64(&hits) // OK: every access goes through sync/atomic
 }
+```
+
+---
+
+## SAFE011: Broken Interface Promise
+
+### Semantics
+A call of an interface method may run code gosree does not see, so an argument is taken to be kept and written by it. `//gosree:noescape` on a method of a declared interface type (see [DIRECTIVES.md](DIRECTIVES.md)) promises that no method behind it keeps it, and every call through the type relies on it. `checkPromises` (`passes/ownership/iface.go`) therefore looks at each place where a value gets into the type:
+- A concrete value: its method must be seen not to keep, share, return or start a goroutine with each argument the promise is about. A method that is not known well enough breaks the promise.
+- A value of another interface type, a type assertion (`x.(Logger)`, `case Logger:`) and a value of type parameter type: the source type must make the same promise, because the method behind it is not known. Embedding the interface that promises (`interface{ Logger; Close() error }`) keeps its promises; `type J Logger` does not.
+- A concrete value that is only compared with the interface (`l == k`) is not put into it.
+- Not seen: a value put into the interface by reflection or package `unsafe`, and `x.(T)` in generic code where `T` is the interface.
+- Hatch a reviewed conversion with `//gosree:unsafe(SAFE011) <reason>`. Calls still rely on the promise.
+
+### Failing Example
+```go
+package example
+
+type Event struct{ Name string }
+
+type Logger interface {
+    //gosree:noescape e
+    Info(e *Event)
+}
+
+type history struct{ last *Event }
+
+func (h *history) Info(e *Event) { h.last = e }
+
+func newLogger() Logger {
+    // SAFE011: a value of type *history becomes Logger here, whose method Info is //gosree:noescape, but in (*example.history).Info parameter e may be kept in another argument or returned
+    return &history{}
+}
+```
+
+### Passing Remediation
+```go
+package example
+
+type Event struct{ Name string }
+
+type Logger interface {
+    //gosree:noescape e
+    Info(e *Event)
+}
+
+type history struct{ last Event }
+
+func (h *history) Info(e *Event) { h.last = *e } // OK: keeps a copy
+
+func newLogger() Logger { return &history{} }
 ```
 
 ---
@@ -911,9 +977,10 @@ func GoodCloseAfterSend() {
 ## SYNC002: Non-Copyable Sync Primitive Overwrite or Copy
 
 ### Semantics
-`SYNC002` (`passes/syncproto`) checks every non-copyable pointer-override `sync` and `sync/atomic` type from `internal/kinds/kinds.go` (`sync.Mutex`, `sync.RWMutex`, `sync.WaitGroup`, `sync.Once`, `sync.Cond`, `sync.Map`, `sync.Pool`, `sync/atomic.Bool`, `Int32`, `Int64`, `Uint32`, `Uint64`, `Uintptr`, `Pointer`, `Value`). It flags:
+`SYNC002` (`passes/syncproto`) checks every non-copyable pointer-override `sync` and `sync/atomic` type from `internal/kinds/kinds.go` (`sync.Mutex`, `sync.RWMutex`, `sync.WaitGroup`, `sync.Once`, `sync.Cond`, `sync.Map`, `sync.Pool`, `sync.Counter`, `sync/atomic.Bool`, `Int32`, `Int64`, `Uint32`, `Uint64`, `Uintptr`, `Pointer`, `Value`). It flags:
 - Overwriting (`*ssa.Store`) an instance that is shared across goroutines (directly or through a helper callee).
 - Copying an instance by value (`*ssa.UnOp` dereference, passing by value to `go f(mu)`, or sending by value over a channel).
+- A receiver or parameter that is, or has in it, such a primitive by value: each call copies it.
 
 Initial setup in the parent goroutine strictly before spawning any goroutine that shares the primitive (such as `&sync.Pool{New: ...}` or `cond := sync.Cond{L: &mu}`) is permitted.
 
@@ -947,6 +1014,8 @@ func GoodMutexSetup() {
 ### Semantics
 `SYNC003` (`passes/syncproto`) tracks `(*sync.WaitGroup).Add` (non-negative or unknown delta), `Done`, and `Wait` across goroutines and helper callees. Calling `wg.Add` inside a child goroutine when another goroutine calls `wg.Wait()` can race if the counter is zero. `SYNC003` reports the racy `Add` with a related position pointing to `Wait`, while recognizing channel handshakes that order `Add` before `Wait` (such as signaling a `waiting` channel after `wg.Add(1)` and draining `<-waiting` before `wg.Wait()`).
 
+It also reports `Done`, or `Add` of a negative constant, on a local `WaitGroup` that nothing calls `Add` on: the counter goes negative, which panics. Every use of the `WaitGroup` has to be in the function, its function literals or functions of the same package that it is passed to; otherwise nothing is reported. A `Done` in a function that is passed the `WaitGroup` counts only if every call reaches it.
+
 ### Failing Example
 ```go
 func BadWaitGroupAdd() {
@@ -973,6 +1042,37 @@ func GoodWaitGroupAdd() {
 
 ---
 
+## SYNC004: Mutex Locked Twice or Unlocked When Not Locked
+
+### Semantics
+`SYNC004` (`passes/syncproto/mutex.go`) reports calls on a `sync.Mutex` or `sync.RWMutex` whose outcome is certain:
+- `Lock` of a mutex that the same function has locked on every path and not unlocked, or `RLock` of one it has locked for writing: it blocks forever. Nested `RLock` calls are not reported. This needs a mutex that only the locking function ever unlocks: an unexported field or variable, or a local, that no other function, goroutine or function value of the package may unlock. Otherwise it is reported only where the function goes on to unlock the mutex twice as well.
+- `Unlock` of a mutex that the function has already unlocked, or has made and never locked; and an unlock in the wrong mode, `RUnlock` for `Lock` or `Unlock` for `RLock`. Each is a fatal error at run time.
+- `Unlock` of an unexported field or package variable that is never locked when the function is called: every `Lock` of it in the package is unlocked before its function returns, and no caller holds it. This needs a mutex that no function leaves locked if it panics, since whoever recovers may be there to unlock it: code between the two calls that may panic (an index, a call) needs a deferred `Unlock`. Going through a nil pointer counts as such a panic only in a package that calls `recover` itself.
+
+It does not report an `Unlock` whose `Lock` may be elsewhere, such as an exported `Unlock` method, a returned release function or a `//gosree:holds` function. Waiting (a channel operation, a read of an atomic flag, a call into code that is not known, which is any call out of the package but a few such as `strconv.Itoa`) ends what is known of a mutex, since another goroutine may lock or unlock it meanwhile. It misses a deadlock through a callee that locks the same mutex, a `Lock` in a loop that only the next round finds locked, two mutexes locked in opposite orders, and two elements of a slice or two loads of a field that are the same mutex.
+
+### Failing Example
+```go
+func (a *Account) Deposit(n int) {
+    a.mu.Lock()
+    a.mu.Lock() // SYNC004: Lock of a mutex that this function has already locked and not unlocked
+    a.balance += n
+    a.mu.Unlock()
+}
+```
+
+### Passing Remediation
+```go
+func (a *Account) Deposit(n int) {
+    a.mu.Lock()
+    defer a.mu.Unlock()
+    a.balance += n
+}
+```
+
+---
+
 ## Suppressing SYNC findings
 
-`syncproto` honors `//gosree:unsafe(SYNC001) <reason>` (or `SYNC002`, `SYNC003`) via `annot.Index.Mute`, which mutes only findings of a listed rule inside the code the hatch covers, and `internal/annot/stale` (`safestale`) requires `syncproto.Analyzer` so active suppressions are never reported as stale.
+`syncproto` honors `//gosree:unsafe(SYNC001) <reason>` (or `SYNC002`, `SYNC003`, `SYNC004`) via `annot.Index.Mute`, which mutes only findings of a listed rule inside the code the hatch covers, and `internal/annot/stale` (`safestale`) requires `syncproto.Analyzer` so active suppressions are never reported as stale.

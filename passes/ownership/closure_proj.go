@@ -412,7 +412,7 @@ func isSyncOrChanType(t types.Type) bool {
 	if ptr, ok := t.Underlying().(*types.Pointer); ok {
 		switch kinds.QualifiedName(ptr.Elem()) {
 		case "sync.Mutex", "sync.RWMutex", "sync.WaitGroup", "sync.Once", "sync.Cond",
-			"sync.Map", "sync.Pool",
+			"sync.Map", "sync.Pool", "sync.Counter",
 			"sync/atomic.Bool", "sync/atomic.Int32", "sync/atomic.Int64",
 			"sync/atomic.Uint32", "sync/atomic.Uint64", "sync/atomic.Uintptr",
 			"sync/atomic.Pointer", "sync/atomic.Value",
