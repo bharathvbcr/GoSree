@@ -1320,3 +1320,123 @@ func register(s *server, p *picker) {
 `,
 	}, "held")
 }
+
+// TestHandlerWriteInOnceGivenAway: what a Do stores is given to something else as well, or something else is put into it.
+// Each of the first 18 is a race if that writes it. The rest puts new memory together.
+func TestHandlerWriteInOnceGivenAway(t *testing.T) {
+	runHandlerFiles(t, map[string]string{
+		"given/given.go": `package given
+
+import (
+	"encoding/json"
+	"maps"
+	"net/http"
+	"sort"
+	"sync"
+)
+
+type opts struct { n int; tab map[string]int }
+
+type conf struct {
+	n      int
+	sub    opts
+	opts   *opts
+	tab    map[string]int
+	all    []*opts
+	names  []string
+	idx    map[string][]string
+	byName map[string]*opts
+}
+
+func (c *conf) set(m map[string]int) { c.tab = m }
+func (c *conf) def()                 { if c.n == 0 { c.n = 1 } }
+
+func defaults() *conf       { return &conf{n: 1} }
+func parse() (*conf, error) { return &conf{n: 1}, nil }
+
+type reg struct {
+	mu   sync.Mutex
+	all  []*conf
+	any  []any
+	tabs []map[string]int
+	subs []*opts
+	last *conf
+}
+
+func (r *reg) add(c *conf)            { r.mu.Lock(); r.all = append(r.all, c); r.mu.Unlock() } // want "SAFE008"
+func (r *reg) keep(c any)             { r.mu.Lock(); r.any = append(r.any, c); r.mu.Unlock() } // want "SAFE008"
+func (r *reg) track(m map[string]int) { r.mu.Lock(); r.tabs = append(r.tabs, m); r.mu.Unlock() } // want "SAFE008"
+func (r *reg) addSub(o *opts)         { r.mu.Lock(); r.subs = append(r.subs, o); r.mu.Unlock() } // want "SAFE008"
+func (r *reg) self() *reg             { return r }
+
+var (
+	mu   sync.Mutex
+	last *conf // want "SAFE006"
+)
+
+type server struct {
+	on     bool
+	reg    *reg
+	ch     chan *conf
+	sm     sync.Map
+	shared map[string]int
+	base   *opts
+	bases  map[string]*opts
+	words  []string
+	hook   func(*conf)
+	o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15, o16, o17, o18, o19, o20, o21, o22, o23, o24, o25 sync.Once
+	f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17, f18, f19, f20, f21, f22, f23, f24, f25 *conf
+}
+
+func (s *server) serve(http.ResponseWriter, *http.Request) {
+	// reg.add(call result)
+	s.o0.Do(func() { c := defaults(); s.reg.add(c); s.f0 = c }) // want "SAFE008"
+	// interface
+	s.o1.Do(func() { c := &conf{}; s.reg.keep(c); s.f1 = c }) // want "SAFE008"
+	// phi
+	s.o2.Do(func() { var c *conf; if s.on { c = &conf{} } else { c = defaults() }; s.reg.add(c); s.f2 = c }) // want "SAFE008"
+	// part
+	s.o3.Do(func() { c := defaults(); s.reg.track(c.tab); s.f3 = c }) // want "SAFE008"
+	// part address
+	s.o4.Do(func() { c := &conf{}; s.reg.addSub(&c.sub); s.f4 = c }) // want "SAFE008"
+	// part address, later
+	s.o5.Do(func() { c := &conf{}; s.f5 = c; s.reg.addSub(&c.sub) }) // want "SAFE008"
+	// global
+	s.o6.Do(func() { c := &conf{}; mu.Lock(); last = c; mu.Unlock(); s.f6 = c }) // want "SAFE008"
+	// channel
+	s.o7.Do(func() { c := &conf{}; s.f7 = c; s.ch <- c }) // want "SAFE008" "SAFE002"
+	// sync.Map
+	s.o8.Do(func() { c := &conf{}; s.sm.Store(1, c); s.f8 = c }) // want "SAFE008" "SAFE002" "SAFE003" "SAFE003"
+	// getter
+	s.o9.Do(func() { c := &conf{}; s.reg.self().last = c; s.f9 = c }) // want "SAFE008"
+	// put in a result
+	s.o10.Do(func() { c := defaults(); c.tab = s.shared; s.f10 = c }) // want "SAFE008"
+	// put in a result with an error
+	s.o11.Do(func() { c, err := parse(); if err != nil { return }; c.tab = s.shared; s.f11 = c }) // want "SAFE008"
+	// nested
+	s.o12.Do(func() { c := &conf{opts: &opts{}}; c.opts.tab = s.shared; s.f12 = c }) // want "SAFE008"
+	// element
+	s.o13.Do(func() { c := &conf{all: make([]*opts, 1)}; c.all[0] = s.base; s.f13 = c }) // want "SAFE008"
+	// setter
+	s.o14.Do(func() { c := defaults(); c.set(s.shared); s.f14 = c }) // want "SAFE008"
+	// in place
+	s.o15.Do(func() { c := &conf{}; func() { last = c }(); s.f15 = c }) // want "SAFE008"
+	// map of others
+	s.o16.Do(func() { m := map[string]*opts{}; maps.Copy(m, s.bases); s.f16 = &conf{byName: m} }) // want "SAFE008"
+	// dynamic
+	s.o17.Do(func() { c := &conf{}; s.hook(c); s.f17 = c }) // want "SAFE008"
+	s.o18.Do(func() { c := &conf{}; if json.Unmarshal(nil, c) != nil { return }; s.f18 = c })
+	s.o19.Do(func() { c, err := parse(); if err != nil { return }; c.def(); c.tab = map[string]int{}; s.f19 = c })
+	s.o20.Do(func() { l := []string{"b", "a"}; sort.Slice(l, func(i, j int) bool { return l[i] < l[j] }); s.f20 = &conf{names: l} })
+	s.o21.Do(func() { m := map[string][]string{}; for _, n := range s.words { m[n] = append(m[n], n) }; s.f21 = &conf{idx: m} })
+	s.o22.Do(func() { m := map[string]int{}; maps.Copy(m, s.shared); s.f22 = &conf{tab: m} })
+	s.o23.Do(func() { c := &conf{opts: &opts{}}; c.opts.tab = map[string]int{}; c.all = append(c.all, c.opts); s.f23 = c })
+	s.o24.Do(func() { m := map[string]*opts{}; for _, n := range s.words { o := &opts{}; m[n] = o; o.n = 2 }; s.f24 = &conf{byName: m} })
+	s.o25.Do(func() { c := &conf{}; func() { c.n = 1 }(); s.f25 = c })
+	println(s.f0.n, s.f1.n, s.f2.n, s.f3.n, s.f4.n, s.f5.n, s.f6.n, s.f7.n, s.f8.n, s.f9.n, s.f10.n, s.f11.n, s.f12.n, s.f13.n, s.f14.n, s.f15.n, s.f16.n, s.f17.n, s.f18.n, s.f19.n, s.f20.n, s.f21.n, s.f22.n, s.f23.n, s.f24.n, s.f25.n)
+}
+
+func register(s *server) { http.HandleFunc("/", s.serve) } // want "SAFE002"
+`,
+	}, "given")
+}
