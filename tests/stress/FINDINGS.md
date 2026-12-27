@@ -1623,16 +1623,21 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   path of more than 16 fields and loads, when only part of the struct at its end is loaded memory.
 - Reports on correct code that `main` did not have before #81, #99, #105, #137, #141, #142 and #145 were merged, each checked
   with the race detector (2026-12-27), and not fixed:
-  - SAFE006, elements under a lock: a lock that is reached through a pointer variable (`var reg = &registry{}`,
-    `reg.mu.Lock(); reg.m[k].n++`); a map or slice in an element (`s.mu.Lock(); s.data[k] = v`), or as the element; an element that
-    a function is called to write (`mu.Lock(); inc(m[k])`); an element of another package's map; one whose lock was taken by a function that returns it locked only on success; a
-    variable that is no element and is written under a lock without `//gosree:guarded_by`.
+  - SAFE006, elements under a lock: all but the simplest use of them (docs/RULES.md). The common ones are a lock that the
+    caller holds (`mu.Lock(); inc(m[k])`, a `sumLocked` method) or that is taken around a literal; an element put in the map after
+    initialisation (`m[k] = &session{}`, with `//gosree:guarded_by` on the map) or in `init`; a map, slice, struct or array in an
+    element (`s.mu.Lock(); s.data[k] = v`); `RLock` for the reads; an unlocked read of a field that nothing writes (`c.name`); a
+    test that reads an element after all goroutines ended; an element that is returned, or printed or marshalled under the lock; a
+    lock in a struct (`var reg = &registry{}`, `reg.mu.Lock(); reg.m[k].n++`); an exported variable; and a variable that is no
+    element and is written under a lock without `//gosree:guarded_by`.
   - SAFE006, copies: what was put into a new map, slice or struct and is new as well
     (`c.Retry = &Retry{Codes: slices.Clone(c.Retry.Codes)}; c.Retry.Codes[0]++`); a clone made as `append(s[:0:0], s...)`, by a
-    function of another package, or by a method that is given the address of the copy.
+    function of another package, or by a method that is given the address of the copy; a copy that is stored in a loop after the write (`tab.Set(k, c)`), since the next round is not told apart; a second copy (`d := c`, then
+    `d.Env[k] = v`); a copy that a closure reads; one from a function that also returns a map, slice or pointer.
   - SAFE006, results of functions of other packages: an element that was removed from its container (a free list, `Take(id)`
-    with `delete`), since another container may hold it or it may be put back before the write; a map in the argument that
-    was given back (`c := lib.OrDefault(&lib.Config{Env: m}); c.Env[k] = v`).
+    with `delete`), since another container may hold it or it may be put back before the write; the argument itself, from a
+    function that returns a variable only for `nil` (`c := lib.OrDefault(&lib.Config{}); c.Name = "n"`, also in one package),
+    since the function may have kept it.
   - SAFE006: setup in a subcommand that package `main` runs through a function value (`cmd.run(args)`), in its own types or in
     those of another package (cobra).
   - SAFE008 and SAFE009: `c := &http.Client{Transport: p.rt}` in a handler, at the use of the response, and what a constructor
@@ -1663,9 +1668,6 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
 - SAFE008 leaves out writes under a mutex, or in a `Do`, in a struct that lies in a generic container of another package
   (`lib.Box[shard]`, with the elements by value), and does not see that a method of the container copies them (`box.Snapshot()`).
   In a `Do`, it does not see that a function returns memory that others hold (`s.table = defaults()`) and that is written there.
-- SAFE006 leaves out writes to elements of a package map when one mutex is held at all of them and wherever this package uses
-  the same fields. Uses in tests, and in other packages of an exported variable or field, are not looked at, so an unlocked one
-  there is not seen.
 - SAFE006: a write through a field that a function of another package copied from its variable and returns in a new struct by
   pointer (`o := Default; return &o`, then `lib.New().Next.Name = "n"`) is not reported; the same by value is.
 - An error of a frozen value is followed, and a method that takes nothing and returns something (`Error`, `Unwrap`,

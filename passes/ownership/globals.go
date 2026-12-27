@@ -35,12 +35,6 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 	nonOnceWrite := map[*ssa.Global]bool{}
 	mutated := map[*ssa.Global]bool{}
 	var foreign []foreignWrite
-	st.elemWrites = nil
-	recordElem := func(origin ssautil.GlobalOrigin, addr ssa.Value, ins ssa.Instruction, fn *ssa.Function) {
-		if origin.Elem && onceOwner[fn] == nil {
-			st.elemWrites = append(st.elemWrites, elemWrite{g: origin.Global, addr: addr, ins: ins, fn: fn})
-		}
-	}
 	recordWrite := func(g *ssa.Global, pos token.Pos, fn *ssa.Function) {
 		if root := onceOwner[fn]; root != nil {
 			if onceWriters[g] == nil {
@@ -86,7 +80,6 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 						foreign = append(foreign, foreignWrite{origin: origin, ins: ins, fn: fn})
 						continue
 					}
-					recordElem(origin, addr, ins, fn)
 					recordWrite(origin.Global, posOf(ins, ins), fn)
 				}
 				return
@@ -152,7 +145,6 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 						foreign = append(foreign, foreignWrite{origin: origin, ins: ins, fn: fn})
 					} else if !slices.Contains(args, g) {
 						mutated[g] = true
-						recordElem(origin, a, ins, fn)
 						recordWrite(g, posOf(ins, ins), fn)
 					}
 				}
