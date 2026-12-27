@@ -7,7 +7,6 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
-	"strings"
 
 	"golang.org/x/tools/go/ssa"
 
@@ -17,29 +16,22 @@ import (
 // Functions of another package that hand an argument to a function they are given: Apply(start, p).
 //
 // Such a call counts as one that may keep p, whatever start is: that is all that its summary says, and what
-// moves, ownership and results are judged by. This file adds one thing. If start is known to use p on a
-// goroutine, and the caller uses the same memory of p after the call, with nothing between that may wait, the
-// two race (SAFE003). A use is a load or a store here, in this package's functions that p is given to, or on a
-// goroutine they start, and one of the two is a store. Handing p on, or using a part of it that the goroutine
-// leaves alone, is none. Where any of this is not known nothing is said, as before.
+// moves, ownership and results are judged by. This file adds one thing. If start uses p on a goroutine, and the
+// caller uses the same memory of p after the call, the two race (SAFE003). A use is a load or a store, and one of
+// the two is a store. Handing p on, or using a part of it that the goroutine leaves alone, is none.
+//
+// Two conditions that exclude each other, or a wait that is not seen, would make such a report wrong. So only
+// what is executed for certain counts, and only if nothing on the way may wait (follow): in Apply, in start, on
+// the goroutine up to its use, and in the caller from the call to its use. The one branch that is followed is on
+// an error, to where there is none. All else is left as it was before.
 
-// handover says that a function hands argument arg to argument slot of the function that is its argument
-// target.
+// handover says that a function, if it returns no error, has handed argument arg to argument slot of the
+// function that is its argument target, and that this one has returned no error either.
 type handover struct {
 	target, slot, arg int
-	// called: target has been called when the function returns, if it returns no error or none that is not nil.
-	// fails: it may return an error that is not nil, and then target may not have been called.
-	// heard: if it returns no error, neither did target.
-	called, fails, heard bool
 	// abroad: the call is in another package. It is not part of the fact.
 	abroad bool
 }
-
-const (
-	handoverCalled = 1 << iota
-	handoverFails
-	handoverHeard
-)
 
 func appendHandovers(buf []byte, hs []handover) []byte {
 	buf = binary.AppendUvarint(buf, uint64(len(hs)))
@@ -47,20 +39,13 @@ func appendHandovers(buf []byte, hs []handover) []byte {
 		for _, n := range []int{h.target, h.slot, h.arg} {
 			buf = binary.AppendUvarint(buf, uint64(n))
 		}
-		flags := byte(0)
-		for i, set := range []bool{h.called, h.fails, h.heard} {
-			if set {
-				flags |= 1 << i
-			}
-		}
-		buf = append(buf, flags)
 	}
 	return buf
 }
 
 func readHandovers(data []byte) ([]handover, []byte, error) {
 	n, used := binary.Uvarint(data)
-	if used <= 0 || n == 0 || n > uint64(len(data)-used)/4 {
+	if used <= 0 || n == 0 || n > uint64(len(data)-used)/3 {
 		return nil, nil, errors.New("corrupt FuncFact handovers length")
 	}
 	data = data[used:]
@@ -74,16 +59,107 @@ func readHandovers(data []byte) ([]handover, []byte, error) {
 			*to = int(v)
 			data = data[used:]
 		}
-		if len(data) == 0 || data[0] >= handoverHeard<<1 || data[0]&(handoverCalled|handoverHeard) == 0 {
-			return nil, nil, errors.New("corrupt FuncFact handover flags")
-		}
-		hs[i].called, hs[i].fails, hs[i].heard = data[0]&handoverCalled != 0, data[0]&handoverFails != 0, data[0]&handoverHeard != 0
-		data = data[1:]
 	}
 	return hs, data, nil
 }
 
-// handovers returns what fn, a canonicalBodyFn, does so, with nothing after it that may wait.
+// follow calls visit for the instructions that are executed for certain from number i of block b on: up to a
+// branch for which side returns nil, or a block that is reached in another way too, as a loop is. It returns the
+// return it gets to, or nil if it does not or if visit returned false.
+func follow(b *ssa.BasicBlock, i int, side func(*ssa.If) *ssa.BasicBlock, visit func(ssa.Instruction) bool) *ssa.Return {
+	for {
+		for _, ins := range b.Instrs[i:] {
+			if !visit(ins) {
+				return nil
+			}
+		}
+		var next *ssa.BasicBlock
+		switch last := b.Instrs[len(b.Instrs)-1].(type) {
+		case *ssa.Return:
+			return last
+		case *ssa.Jump:
+			next = b.Succs[0]
+		case *ssa.If:
+			next = side(last)
+		}
+		if next == nil || len(next.Preds) != 1 {
+			return nil
+		}
+		b, i = next, 0
+	}
+}
+
+func noSide(*ssa.If) *ssa.BasicBlock { return nil }
+
+// nilSide returns what branch compares with nil, and the blocks for where it is nil and where it is not.
+func nilSide(branch *ssa.If) (v ssa.Value, isNil, notNil *ssa.BasicBlock) {
+	cmp, ok := branch.Cond.(*ssa.BinOp)
+	if !ok {
+		return nil, nil, nil
+	}
+	for _, v := range []ssa.Value{cmp.X, cmp.Y} {
+		if _, c := v.(*ssa.Const); !c && isNilCheck(cmp, v) {
+			if succs := branch.Block().Succs; cmp.Op == token.EQL {
+				return v, succs[0], succs[1]
+			} else {
+				return v, succs[1], succs[0]
+			}
+		}
+	}
+	return nil, nil, nil
+}
+
+// surely calls visit for the calls and go statements that fn has done when it returns no error, if that is known
+// and none of them, but those for which visit returns true, may wait. ok is false otherwise, and then what visit
+// was told does not hold. A call that visit returns true for and that returns an error has not returned one if fn
+// does not.
+func (st *state) surely(fn *ssa.Function, visit func(ssa.CallInstruction) bool) (ok bool) {
+	if len(fn.Blocks) == 0 {
+		return false
+	}
+	var errs []ssa.Value // of calls that visit returned true for, not looked at yet
+	side := func(branch *ssa.If) *ssa.BasicBlock {
+		v, isNil, notNil := nilSide(branch)
+		for k, b := range branch.Block().Succs {
+			end := b.Instrs[len(b.Instrs)-1]
+			ret, returns := end.(*ssa.Return)
+			_, fails := end.(*ssa.Panic)
+			if returns && len(ret.Results) > 0 {
+				last := ret.Results[len(ret.Results)-1]
+				fails = isErrorType(last.Type()) && (isError(last) || newError(last) || v != nil && last == v && b == notNil)
+			}
+			if !fails {
+				continue
+			}
+			other := branch.Block().Succs[1-k]
+			if other == isNil {
+				errs = slices.DeleteFunc(errs, func(e ssa.Value) bool { return e == v })
+			}
+			return other
+		}
+		return nil
+	}
+	ret := follow(fn.Blocks[0], 0, side, func(ins ssa.Instruction) bool {
+		if _, deferred := ins.(*ssa.Defer); deferred {
+			return false
+		}
+		if c, ok := ins.(ssa.CallInstruction); ok && visit(c) {
+			if call, ok := ins.(*ssa.Call); ok {
+				if err, has := errorOf(call); has {
+					errs = append(errs, err) // nil if it is dropped
+				}
+			}
+			return true
+		}
+		return !st.mayWait(ins)
+	})
+	if ret == nil {
+		return false
+	}
+	return len(errs) == 0 || len(errs) == 1 && ret.Results != nil && ret.Results[len(ret.Results)-1] == errs[0]
+}
+
+// handovers returns what fn, a canonicalBodyFn, hands over.
 func (st *state) handovers(fn *ssa.Function) []handover {
 	if fn == nil {
 		return nil
@@ -110,39 +186,39 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 		st.handoverCache[fn] = out
 		return out
 	}
+	if !slices.ContainsFunc(fn.Params, func(p *ssa.Parameter) bool { _, f := p.Type().Underlying().(*types.Signature); return f }) {
+		return nil
+	}
 	param := func(v ssa.Value) int {
 		return slices.IndexFunc(fn.Params, func(p *ssa.Parameter) bool { return ssa.Value(p) == valueOf(v) })
 	}
-	add := func(call *ssa.Call, h handover) {
-		if h.target < 0 || h.arg < 0 || st.cls.Shareable(fn.Params[h.arg].Type()) || st.waitsAfter(fn, call, h.target) {
-			return
-		}
-		after, fails := st.returnsAfter(fn, call, h.fails)
-		heard, _ := st.returnsAfter(fn, call, true)
-		h.called, h.fails, h.heard = h.called && after, fails, h.heard && heard
-		if (h.called || h.heard) && !slices.Contains(out, h) {
-			out = append(out, h)
-		}
-	}
-	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-		call, ok := ins.(*ssa.Call)
+	if !st.surely(fn, func(c ssa.CallInstruction) bool {
+		call, ok := c.(*ssa.Call)
 		if !ok || call.Call.IsInvoke() {
-			return
+			return false
 		}
 		args := call.Call.Args
+		var hs []handover
 		if target := param(call.Call.Value); target >= 0 {
 			for slot, a := range args {
-				add(call, handover{target: target, slot: slot, arg: param(a), called: true, heard: true})
+				hs = append(hs, handover{target: target, slot: slot, arg: param(a)})
 			}
-			return
-		}
-		for _, h := range st.handovers(canonicalBodyFn(call.Call.StaticCallee())) {
-			if h.target < len(args) && h.arg < len(args) {
-				h.target, h.arg = param(args[h.target]), param(args[h.arg])
-				add(call, h)
+		} else {
+			for _, h := range st.handovers(canonicalBodyFn(call.Call.StaticCallee())) {
+				if h.target < len(args) && h.arg < len(args) {
+					h.target, h.arg = param(args[h.target]), param(args[h.arg])
+					hs = append(hs, h)
+				}
 			}
 		}
-	})
+		hs = slices.DeleteFunc(hs, func(h handover) bool {
+			return h.target < 0 || h.arg < 0 || st.cls.Shareable(fn.Params[h.arg].Type())
+		})
+		out = append(out, hs...)
+		return len(hs) > 0
+	}) {
+		out = nil
+	}
 	st.handoverCache[fn] = out
 	return out
 }
@@ -189,93 +265,6 @@ func errorOf(call *ssa.Call) (err ssa.Value, has bool) {
 
 func isErrorType(t types.Type) bool { return types.Identical(t, types.Universe.Lookup("error").Type()) }
 
-// whereNil returns the blocks that are reached only where comparisons found v nil, or not nil.
-func whereNil(v ssa.Value, isNil bool) []*ssa.BasicBlock {
-	var out []*ssa.BasicBlock
-	if v == nil || v.Referrers() == nil { // a constant has none
-		return nil
-	}
-	for _, r := range *v.Referrers() {
-		cmp, ok := r.(*ssa.BinOp)
-		if !ok || !isNilCheck(cmp, v) {
-			continue
-		}
-		for _, r := range *cmp.Referrers() {
-			if iff, ok := r.(*ssa.If); ok {
-				b := iff.Block().Succs[0]
-				if (cmp.Op == token.EQL) != isNil {
-					b = iff.Block().Succs[1]
-				}
-				if len(b.Preds) == 1 {
-					out = append(out, b)
-				}
-			}
-		}
-	}
-	return out
-}
-
-func under(blocks []*ssa.BasicBlock, b *ssa.BasicBlock) bool {
-	return slices.ContainsFunc(blocks, func(a *ssa.BasicBlock) bool { return a.Dominates(b) })
-}
-
-// returnsAfter reports whether call, in fn, has been done when fn returns, but for returns of an error that is
-// not nil, and whether there are any of those. If onlyNil, it counts as done only where its error was nil.
-func (st *state) returnsAfter(fn *ssa.Function, call ssa.Instruction, onlyNil bool) (after, fails bool) {
-	var err ssa.Value
-	has := false
-	if c, ok := call.(*ssa.Call); ok {
-		err, has = errorOf(c)
-	}
-	good := whereNil(err, true)
-	// mayBeErr: v is the error of call, or a variable that holds it unless call was never reached.
-	var mayBeErr func(v ssa.Value, seen map[ssa.Value]bool) (all, some bool)
-	mayBeErr = func(v ssa.Value, seen map[ssa.Value]bool) (bool, bool) {
-		if err != nil && v == err {
-			return true, true
-		}
-		if c, ok := v.(*ssa.Const); ok {
-			return c.IsNil(), false
-		}
-		phi, ok := v.(*ssa.Phi)
-		if !ok || seen[v] {
-			return ok, false
-		}
-		seen[v] = true
-		some := false
-		for _, e := range phi.Edges {
-			all, has := mayBeErr(e, seen)
-			if !all {
-				return false, false
-			}
-			some = some || has
-		}
-		return true, some
-	}
-	for _, b := range fn.Blocks {
-		ret, ok := b.Instrs[len(b.Instrs)-1].(*ssa.Return)
-		if !ok || b == fn.Recover {
-			continue
-		}
-		if ssautil.Dominates(call, ret) && (!onlyNil || !has || under(good, b)) {
-			continue
-		}
-		if len(ret.Results) == 0 {
-			return false, false
-		}
-		last := ret.Results[len(ret.Results)-1]
-		if !isErrorType(last.Type()) {
-			return false, false
-		}
-		all, some := mayBeErr(last, map[ssa.Value]bool{})
-		if !(all && some) && !isError(last) && !newError(last) && !under(whereNil(last, false), b) {
-			return false, false
-		}
-		fails = true
-	}
-	return true, fails
-}
-
 // newError reports whether v is made by errors.New or fmt.Errorf.
 func newError(v ssa.Value) bool {
 	call, ok := v.(*ssa.Call)
@@ -301,7 +290,9 @@ func (a touch) conflicts(b touch) bool {
 func accessAt(ins ssa.Instruction, v ssa.Value) (touch, bool) {
 	switch ins := ins.(type) {
 	case *ssa.UnOp:
-		if path, ok := pathFrom(ins.X, v); ok && ins.Op == token.MUL {
+		// A range over an array loads it for nothing.
+		unused := !slices.ContainsFunc(*ins.Referrers(), func(r ssa.Instruction) bool { _, dbg := r.(*ssa.DebugRef); return !dbg })
+		if path, ok := pathFrom(ins.X, v); ok && ins.Op == token.MUL && !unused {
 			return touch{path, false}, true
 		}
 	case *ssa.Store:
@@ -356,14 +347,13 @@ func pathFrom(addr, v ssa.Value) (string, bool) {
 	}
 }
 
-// What a function does with one of its parameters.
 type paramOf struct {
 	fn *ssa.Function
-	i  int
+	v  ssa.Value
 }
 
-// effects returns what ins does with the memory at v: itself, in a function of this package that it calls and
-// that may not wait, or on a goroutine that it starts. open holds the functions that are being looked into.
+// effects returns what ins does for certain with the memory at v: itself, in a function of this package that it
+// calls, or on a goroutine that it starts. open holds the functions that are being looked into.
 func (st *state) effects(ins ssa.Instruction, v ssa.Value, open map[paramOf]bool) []touch {
 	if a, ok := accessAt(ins, v); ok {
 		return []touch{a}
@@ -377,20 +367,19 @@ func (st *state) effects(ins ssa.Instruction, v ssa.Value, open map[paramOf]bool
 	default:
 		return nil
 	}
-	if fn := cc.StaticCallee(); fn != nil && startsNow(fn) && len(cc.Args) == 2 {
-		return st.effectsOf(cc.Args[1], nil, v, open)
+	f, args := cc.Value, cc.Args
+	if fn := cc.StaticCallee(); fn != nil && startsNow(fn) && len(args) == 2 {
+		f, args = args[1], nil
 	}
-	return st.effectsOf(cc.Value, cc.Args, v, open)
-}
-
-// effectsOf is effects for a call of f with args.
-func (st *state) effectsOf(f ssa.Value, args []ssa.Value, v ssa.Value, open map[paramOf]bool) []touch {
 	var out []touch
-	in := func(fn *ssa.Function, i int, v ssa.Value) {
-		if key := (paramOf{fn, i}); len(fn.Blocks) > 0 && !open[key] {
+	in := func(fn *ssa.Function, v ssa.Value) {
+		if key := (paramOf{fn, v}); len(fn.Blocks) > 0 && !open[key] {
 			open[key] = true
-			st.walkUses(fn.Blocks[0], 0, v, open, func(_ ssa.Instruction, as []touch) bool {
-				out = append(out, as...)
+			follow(fn.Blocks[0], 0, noSide, func(ins ssa.Instruction) bool {
+				if st.mayWait(ins) {
+					return false
+				}
+				out = append(out, st.effects(ins, v, open)...)
 				return true
 			})
 		}
@@ -405,142 +394,78 @@ func (st *state) effectsOf(f ssa.Value, args []ssa.Value, v ssa.Value, open map[
 			fn, args = m, append([]ssa.Value{f.Bindings[0]}, args...)
 			break
 		}
-		in(fn, -1, v)
+		in(fn, v)
 	}
 	if fn = canonicalBodyFn(fn); fn == nil {
 		return out
 	}
 	for k, a := range args {
 		if k < len(fn.Params) && valueOf(a) == v {
-			in(fn, k, fn.Params[k])
+			in(fn, fn.Params[k])
 		}
 	}
 	return out
 }
 
-// walkUses calls visit for each instruction from number i of block b on that does something with the memory at
-// v, up to where something may wait and to where v gets a new value. It ends when visit returns false.
-func (st *state) walkUses(b *ssa.BasicBlock, i int, v ssa.Value, open map[paramOf]bool, visit func(ssa.Instruction, []touch) bool) {
-	fn := b.Parent()
-	seen := map[*ssa.BasicBlock]bool{}
-	var walk func(b *ssa.BasicBlock, i int) bool
-	walk = func(b *ssa.BasicBlock, i int) bool {
-		for _, ins := range b.Instrs[i:] {
-			if def, ok := ins.(ssa.Value); ok && def == v {
-				return true
-			}
-			if call, ok := ins.(*ssa.Call); ok {
-				for _, m := range st.handedOver(call) {
-					if m.v == v && !visit(ins, m.does.accesses) {
-						return false
-					}
-				}
-			}
-			if st.mayWait(ins, fn, -1) {
-				return true
-			}
-			if as := st.effects(ins, v, open); len(as) > 0 && !visit(ins, as) {
-				return false
-			}
-		}
-		for _, next := range b.Succs {
-			if !seen[next] {
-				seen[next] = true
-				if !walk(next, 0) {
-					return false
-				}
-			}
-		}
-		return true
-	}
-	walk(b, i)
-}
-
-// started is what a function does with an argument on a goroutine that it starts.
-type started struct {
-	accesses []touch
-	// fails: the function may return an error that is not nil, and then it may not have started one.
-	fails bool
-}
-
-// startedWith returns what a goroutine does with argument i of fn that fn has surely started when it returns no
-// error, or nil. Nothing in fn after that may wait.
-func (st *state) startedWith(fn *ssa.Function, i int) *started {
-	key := paramOf{fn, i}
-	if s, known := st.startedCache[key]; known {
-		return s
-	}
-	if st.startedCache == nil {
-		st.startedCache = map[paramOf]*started{}
-	}
-	st.startedCache[key] = nil // of a function that calls itself nothing is known
+// startedWith returns what goroutines that fn has started when it returns no error do with its argument i.
+func (st *state) startedWith(fn *ssa.Function, i int) []touch {
 	if len(fn.Blocks) == 0 || i >= len(fn.Params) {
 		return nil
 	}
 	v := ssa.Value(fn.Params[i])
-	var out *started
-	add := func(ins ssa.Instruction, as []touch, fails bool) {
-		if len(as) == 0 || st.waitsAfter(fn, ins, -1) {
-			return
-		}
-		if after, may := st.returnsAfter(fn, ins, fails); after {
-			if out == nil {
-				out = &started{}
-			}
-			out.accesses = append(out.accesses, as...)
-			out.fails = out.fails || may
-		}
+	key := paramOf{fn, v}
+	if as, known := st.startedCache[key]; known {
+		return as
 	}
-	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-		switch ins := ins.(type) {
-		case *ssa.Go:
-			add(ins, st.effects(ins, v, map[paramOf]bool{}), false)
-		case *ssa.Call:
-			callee := ins.Call.StaticCallee()
-			if callee == nil {
-				return
-			}
-			if startsNow(callee) {
-				add(ins, st.effects(ins, v, map[paramOf]bool{}), false)
-				return
-			}
-			for k, a := range ins.Call.Args {
+	if st.startedCache == nil {
+		st.startedCache = map[paramOf][]touch{}
+	}
+	st.startedCache[key] = nil // of a function that calls itself nothing is known
+	var out []touch
+	if !st.surely(fn, func(c ssa.CallInstruction) bool {
+		callee := c.Common().StaticCallee()
+		if _, started := c.(*ssa.Go); started || callee != nil && startsNow(callee) {
+			out = append(out, st.effects(c, v, map[paramOf]bool{})...)
+			return true
+		}
+		found := false
+		if _, called := c.(*ssa.Call); called && callee != nil {
+			for k, a := range c.Common().Args {
 				if valueOf(a) == v {
-					if s := st.startedWith(canonicalBodyFn(callee), k); s != nil {
-						add(ins, s.accesses, s.fails)
-					}
+					as := st.startedWith(canonicalBodyFn(callee), k)
+					out = append(out, as...)
+					found = found || len(as) > 0
 				}
 			}
 		}
-	})
+		return found
+	}) {
+		out = nil
+	}
 	st.startedCache[key] = out
 	return out
 }
 
-// startsNow reports whether fn is a method that starts the function it is given on a goroutine.
+// startsNow reports whether fn starts the function it is given on a goroutine. The Go of an errgroup.Group is
+// left out: it may wait, for its limit.
 func startsNow(fn *ssa.Function) bool {
 	obj, ok := fn.Object().(*types.Func)
-	return ok && slices.Contains([]string{"(*sync.WaitGroup).Go", "(*golang.org/x/sync/errgroup.Group).Go"}, obj.FullName())
+	return ok && obj.FullName() == "(*sync.WaitGroup).Go"
 }
 
 // handedTo is an argument that a call hands to a function which uses it on a goroutine.
 type handedTo struct {
 	v    ssa.Value
 	to   *ssa.Function
-	does *started
-	// fails: the call may return an error that is not nil, and then the goroutine may not have been started.
-	fails bool
+	does []touch
 }
 
-// handedOver returns what call, of a function of another package, hands over so. The function it is handed to
-// is the only one that it may be.
+// handedOver returns what call, of a function of another package, hands over so when it returns no error. The
+// function it is handed to is the only one that it may be.
 func (st *state) handedOver(call *ssa.Call) []handedTo {
 	callee := canonicalBodyFn(call.Call.StaticCallee())
 	if callee == nil {
 		return nil
-	}
-	if out, known := st.handedCache[call]; known {
-		return out
 	}
 	var out []handedTo
 	args := call.Call.Args
@@ -559,15 +484,10 @@ func (st *state) handedOver(call *ssa.Call) []handedTo {
 			}
 			to = m
 		}
-		s := st.startedWith(canonicalBodyFn(to), slot)
-		if s != nil && (s.fails && h.heard || !s.fails && h.called) {
-			out = append(out, handedTo{valueOf(args[h.arg]), to, s, s.fails || h.fails})
+		if as := st.startedWith(canonicalBodyFn(to), slot); len(as) > 0 {
+			out = append(out, handedTo{valueOf(args[h.arg]), to, as})
 		}
 	}
-	if st.handedCache == nil {
-		st.handedCache = map[*ssa.Call][]handedTo{}
-	}
-	st.handedCache[call] = out
 	return out
 }
 
@@ -576,72 +496,51 @@ func (st *state) handedOver(call *ssa.Call) []handedTo {
 func (st *state) checkHandovers(fn *ssa.Function) {
 	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		if call, ok := ins.(*ssa.Call); ok {
-			for _, m := range st.handedOver(call) {
-				st.checkHandover(call, m)
+			for _, h := range st.handedOver(call) {
+				st.checkHandover(call, h)
 			}
 		}
 	})
 }
 
-func (st *state) checkHandover(call *ssa.Call, m handedTo) {
-	// Where the error of a call that may fail is looked at, only what is done where it is nil counts.
-	var good []*ssa.BasicBlock
-	looked := false
-	if err, _ := errorOf(call); m.fails && err != nil {
-		good = whereNil(err, true)
-		looked = slices.ContainsFunc(*err.Referrers(), func(r ssa.Instruction) bool {
-			switch r.(type) {
-			case *ssa.DebugRef, *ssa.Return:
-				return false
-			}
-			return true
-		})
+func (st *state) checkHandover(call *ssa.Call, h handedTo) {
+	err, has := errorOf(call)
+	done := !has // it is known that the call returned no error
+	side := func(branch *ssa.If) *ssa.BasicBlock {
+		if v, isNil, _ := nilSide(branch); err != nil && v == err {
+			done = true
+			return isNil
+		}
+		return nil
 	}
 	st.transferMuted, st.transferAt = false, call.Pos()
-	st.walkUses(call.Block(), ssautil.IndexIn(call)+1, m.v, map[paramOf]bool{}, func(ins ssa.Instruction, as []touch) bool {
-		if looked && !under(good, ins.Block()) ||
-			!slices.ContainsFunc(as, func(a touch) bool { return slices.ContainsFunc(m.does.accesses, a.conflicts) }) {
-			return true
+	follow(call.Block(), ssautil.IndexIn(call)+1, side, func(ins ssa.Instruction) bool {
+		var as []touch
+		if next, ok := ins.(*ssa.Call); ok {
+			for _, o := range st.handedOver(next) {
+				if _, fails := errorOf(next); o.v == h.v && !fails {
+					as = append(as, o.does...)
+				}
+			}
 		}
-		st.report(posOf(ins, call), UseAfter, fmt.Sprintf("%s is used after it was passed to %s, which uses it on a goroutine%s", describe(m.v), calleeName(m.to), st.at(call.Pos())))
-		return false
+		waits := st.mayWait(ins)
+		if !waits {
+			as = append(as, st.effects(ins, h.v, map[paramOf]bool{})...)
+		}
+		if done && slices.ContainsFunc(as, func(a touch) bool { return slices.ContainsFunc(h.does, a.conflicts) }) {
+			st.report(posOf(ins, call), UseAfter, fmt.Sprintf("%s is used after it was passed to %s, which uses it on a goroutine%s", describe(h.v), calleeName(h.to), st.at(call.Pos())))
+			return false
+		}
+		return !waits
 	})
 	st.transferMuted, st.transferAt = false, token.NoPos
 }
 
-// waitsAfter reports whether something fn does after ins, or has deferred, may wait for a goroutine.
-func (st *state) waitsAfter(fn *ssa.Function, ins ssa.Instruction, target int) bool {
-	seen := map[*ssa.BasicBlock]bool{}
-	var walk func(b *ssa.BasicBlock, i int) bool
-	walk = func(b *ssa.BasicBlock, i int) bool {
-		if slices.ContainsFunc(b.Instrs[i:], func(x ssa.Instruction) bool { return x != ins && st.mayWait(x, fn, target) }) {
-			return true
-		}
-		return slices.ContainsFunc(b.Succs, func(next *ssa.BasicBlock) bool {
-			if seen[next] {
-				return false
-			}
-			seen[next] = true
-			return walk(next, 0)
-		})
-	}
-	if walk(ins.Block(), ssautil.IndexIn(ins)+1) {
-		return true
-	}
-	deferred := false
-	ssautil.ForEachInstr(fn, func(x ssa.Instruction) {
-		if _, ok := x.(*ssa.Defer); ok {
-			deferred = deferred || st.mayWait(x, fn, target)
-		}
-	})
-	return deferred
-}
-
-// mayWait reports whether ins, an instruction of fn, may wait for a goroutine: a channel operation, a lock, an
-// atomic load, or a call of something that may. A call through a value, other than fn's parameter target, may,
-// and so may a function of another module, or of the standard library unless it is one of waitFree and is given
-// nothing to call and no channel.
-func (st *state) mayWait(ins ssa.Instruction, fn *ssa.Function, target int) bool {
+// mayWait reports whether ins may wait for a goroutine: a channel operation, a lock, an atomic operation, which
+// may be what a wait is made of, or a call of something that may. A call through a value or an interface may, and
+// so may a function of another package, unless it is one of waitFree and is given nothing that it could call and
+// no channel.
+func (st *state) mayWait(ins ssa.Instruction) bool {
 	if isSync(ins) {
 		return true
 	}
@@ -653,11 +552,10 @@ func (st *state) mayWait(ins ssa.Instruction, fn *ssa.Function, target int) bool
 		if _, ok := cc.Value.(*ssa.Builtin); ok {
 			return false
 		}
-		callee := cc.StaticCallee()
+		callee := canonicalBodyFn(cc.StaticCallee())
 		if callee == nil {
-			return cc.IsInvoke() || target < 0 || valueOf(cc.Value) != fn.Params[target]
+			return true
 		}
-		callee = canonicalBodyFn(callee)
 		if len(callee.Blocks) > 0 {
 			return st.bodyMayWait(callee, map[*ssa.Function]bool{})
 		}
@@ -665,23 +563,15 @@ func (st *state) mayWait(ins ssa.Instruction, fn *ssa.Function, target int) bool
 		if !ok || obj.Pkg() == nil {
 			return true
 		}
-		switch obj.Pkg().Path() {
-		case "sync":
+		if obj.Pkg().Path() == "sync" {
 			return !slices.Contains([]string{"Unlock", "RUnlock", "Add", "Done", "Go"}, obj.Name())
-		case "sync/atomic":
-			return !strings.HasPrefix(obj.Name(), "Add") && !strings.HasPrefix(obj.Name(), "Store")
-		}
-		if slices.ContainsFunc(st.handovers(callee), func(h handover) bool {
-			return h.abroad && target >= 0 && valueOf(cc.Args[h.target]) == fn.Params[target]
-		}) {
-			return false
 		}
 		return !waitFree[obj.Pkg().Path()] || slices.ContainsFunc(cc.Args, func(a ssa.Value) bool {
 			switch t := a.Type().Underlying().(type) {
-			case *types.Chan, *types.Signature:
+			case *types.Chan, *types.Signature, *types.Interface:
 				return true
-			case *types.Interface:
-				return t.NumMethods() > 0
+			case *types.Slice:
+				return types.IsInterface(t.Elem()) // fmt.Println(v) may call v.String
 			}
 			return false
 		})
@@ -689,12 +579,11 @@ func (st *state) mayWait(ins ssa.Instruction, fn *ssa.Function, target int) bool
 	return false
 }
 
-// waitFree are the packages of the standard library whose functions do not wait for anything but what they are
-// given.
+// waitFree are packages of the standard library whose functions do not wait for anything but what they are given.
 var waitFree = map[string]bool{
 	"bytes": true, "cmp": true, "errors": true, "fmt": true, "maps": true, "math": true, "math/bits": true, "math/rand": true,
 	"math/rand/v2": true, "path": true, "path/filepath": true, "slices": true, "sort": true, "strconv": true, "strings": true,
-	"time": true, "unicode": true, "unicode/utf8": true, "log": true,
+	"time": true, "unicode": true, "unicode/utf8": true,
 }
 
 // bodyMayWait reports whether something in the body of fn may wait. open holds the functions that are being
@@ -722,7 +611,7 @@ func (st *state) bodyMayWait(fn *ssa.Function, open map[*ssa.Function]bool) bool
 				return
 			}
 		}
-		waits = st.mayWait(ins, fn, -1)
+		waits = st.mayWait(ins)
 	})
 	if st.waiting == nil {
 		st.waiting = map[*ssa.Function]bool{}

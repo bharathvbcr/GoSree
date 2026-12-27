@@ -257,11 +257,10 @@ type state struct {
 	literalEffects map[*ssa.Function]*literalEffect
 	// wrappers, wgFields and plainFns cache wrapperOf, wgFieldOK and plain.
 	plainFns map[plainKey]bool
-	// These cache handovers, startedWith, bodyMayWait and handedOver.
+	// These cache handovers, startedWith and bodyMayWait.
 	handoverCache map[*ssa.Function][]handover
-	startedCache  map[paramOf]*started
+	startedCache  map[paramOf][]touch
 	waiting       map[*ssa.Function]bool
-	handedCache   map[*ssa.Call][]handedTo
 	wrappers      map[*ssa.Function]*wrapperEffects
 	wgFields      map[*types.Var]bool
 	// globalFacts caches imported GlobalFact for package-level function variables.
