@@ -760,7 +760,8 @@ func (st *state) whileDone() func(ssa.Instruction, bool) bool {
 }
 
 // readElsewhere reports whether v may lead to memory that something else holds: it is not new, not the result of a
-// call, and not a function, or it is new and also given to a call that may keep it, or something like that was put into it (&Cfg{table: s.tables[k]}). What is read from to, where v is stored, is not from elsewhere:
+// call, and not a function, or it is new and also given to a call that may keep it, or something like that was put
+// into it (&Cfg{table: s.tables[k]}). What is read from to, where v is stored, is not from elsewhere:
 // s.list = append(s.list, x).
 func (st *state) readElsewhere(v, to ssa.Value, seen map[ssa.Value]bool) bool {
 	if seen[v] || st.cls.Shareable(v.Type()) || !mayReferenceMemory(v.Type()) {
@@ -773,9 +774,9 @@ func (st *state) readElsewhere(v, to ssa.Value, seen map[ssa.Value]bool) bool {
 		return false
 	case *ssa.Alloc, *ssa.MakeMap, *ssa.MakeSlice:
 		return slices.ContainsFunc(*x.Referrers(), func(ref ssa.Instruction) bool { return st.givenToKeep(ref, x) }) ||
-			slices.ContainsFunc(putInto(x), elsewhere)
+			slices.ContainsFunc(st.putInto(x, map[ssa.Value]bool{}), elsewhere)
 	case *ssa.Call:
-		return isAppend(x) && slices.ContainsFunc(x.Call.Args, elsewhere)
+		return isAppend(x) && (elsewhere(x.Call.Args[0]) || st.leadsOn(x.Call.Args[1]) && elsewhere(x.Call.Args[1]))
 	case *ssa.Extract:
 		call, ok := x.Tuple.(*ssa.Call)
 		return !ok || elsewhere(call)
@@ -836,13 +837,24 @@ func (st *state) givenToKeep(ins ssa.Instruction, v ssa.Value) bool {
 	return false
 }
 
+// leadsOn reports whether the elements of v, a slice or string that is copied, may lead to memory themselves.
+func (st *state) leadsOn(v ssa.Value) bool {
+	s, ok := v.Type().Underlying().(*types.Slice)
+	return ok && mayReferenceMemory(s.Elem()) && !st.cls.Shareable(s.Elem())
+}
+
 func isAppend(c *ssa.Call) bool {
 	b, ok := c.Call.Value.(*ssa.Builtin)
 	return ok && b.Name() == "append"
 }
 
-// putInto returns the values that are stored in the memory v, or in a part of it, by its own function.
-func putInto(v ssa.Value) (out []ssa.Value) {
+// putInto returns the values that are stored in the memory v, or in a part of it, by its own function, and the
+// slices that are copied there. A literal that is called in place is not looked into.
+func (st *state) putInto(v ssa.Value, seen map[ssa.Value]bool) (out []ssa.Value) {
+	if seen[v] {
+		return nil
+	}
+	seen[v] = true
 	for _, ref := range *v.Referrers() {
 		switch r := ref.(type) {
 		case *ssa.Store:
@@ -851,10 +863,14 @@ func putInto(v ssa.Value) (out []ssa.Value) {
 			}
 		case *ssa.MapUpdate:
 			if r.Map == v {
-				out = append(out, r.Value)
+				out = append(out, r.Key, r.Value)
 			}
-		case *ssa.FieldAddr, *ssa.IndexAddr:
-			out = append(out, putInto(r.(ssa.Value))...)
+		case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Slice, *ssa.ChangeType, *ssa.Phi:
+			out = append(out, st.putInto(r.(ssa.Value), seen)...)
+		case *ssa.Call:
+			if b, ok := r.Call.Value.(*ssa.Builtin); ok && b.Name() == "copy" && r.Call.Args[0] == v && st.leadsOn(r.Call.Args[1]) {
+				out = append(out, r.Call.Args[1])
+			}
 		}
 	}
 	return out

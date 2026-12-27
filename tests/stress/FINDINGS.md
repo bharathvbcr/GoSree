@@ -1670,6 +1670,7 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
 - SAFE008 leaves out writes under a mutex, or in a `Do`, in a struct that lies in a generic container of another package
   (`lib.Box[shard]`, with the elements by value), and does not see that a method of the container copies them (`box.Snapshot()`).
   In a `Do`, it does not see that a function returns memory that others hold (`s.table = defaults()`) and that is written there.
+  Nor that a literal called in place puts such memory in the new value (`t := &T{}; func() { t.in = s.cur }(); s.v = t`).
 - SAFE006: a write through a field that a function of another package copied from its variable and returns in a new struct by
   pointer (`o := Default; return &o`, then `lib.New().Next.Name = "n"`) is not reported; the same by value is.
 - An error of a frozen value is followed, and a method that takes nothing and returns something (`Error`, `Unwrap`,

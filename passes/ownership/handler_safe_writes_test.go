@@ -1249,6 +1249,7 @@ type picker struct {
 	tables  map[string]map[string]int
 	all     []int
 	opt     *conf
+	confs   []*conf
 	names   []string
 	looked  map[string]int
 	checked map[string]int
@@ -1260,6 +1261,10 @@ type picker struct {
 	built   []string
 	reg     *registry
 	added   map[string]int
+	copied  []*conf
+	sized   []*conf
+	keys    map[*conf]bool
+	copied2 []int
 }
 
 type registry struct{ all []map[string]int }
@@ -1290,12 +1295,22 @@ func (s *picker) load() {
 		m := map[string]int{"a": 1}
 		s.reg.add(m)
 		s.added = m  // want "SAFE008"
+		some := make([]*conf, len(s.confs))
+		copy(some, s.confs)
+		s.copied = some // want "SAFE008"
+		one := make([]*conf, 1)
+		one[0] = s.confs[0]
+		s.sized = one                          // want "SAFE008"
+		s.keys = map[*conf]bool{s.opt: true} // want "SAFE008"
+		ints := make([]int, 2)
+		copy(ints, s.all)
+		s.copied2 = ints
 	})
 }
 
 func (s *picker) serve(http.ResponseWriter, *http.Request) {
 	s.load()
-	println(s.looked["a"], s.checked["a"], s.top[0], s.byDef.limit, s.inside.tab["a"], s.listed[0]["a"], s.fresh.tab["a"], s.built[0], s.added["a"])
+	println(s.looked["a"], s.checked["a"], s.top[0], s.byDef.limit, s.inside.tab["a"], s.listed[0]["a"], s.fresh.tab["a"], s.built[0], s.added["a"], s.copied[0].limit, s.sized[0].limit, len(s.keys), s.copied2[0])
 }
 
 func register(s *server, p *picker) {
