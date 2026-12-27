@@ -389,27 +389,56 @@ func storesItself(ins ssa.Instruction) bool {
 }
 
 // pathFrom returns how addr is reached from v by fields and constant indices.
-func pathFrom(addr, v ssa.Value) (string, bool) {
-	path := ""
-	for {
-		if valueOf(addr) == v {
-			return path, true
+func pathFrom(addr, v ssa.Value) (path string, ok bool) {
+	addr = valueOf(addr)
+	if addr == v {
+		return "", true
+	}
+	switch x := addr.(type) {
+	case *ssa.FieldAddr:
+		if path, ok = pathFrom(x.X, v); ok {
+			path += fmt.Sprintf(".%d;", x.Field)
 		}
-		switch x := addr.(type) {
-		case *ssa.FieldAddr:
-			path = fmt.Sprintf(".%d;%s", x.Field, path)
-			addr = x.X
-		case *ssa.IndexAddr:
-			i, ok := x.Index.(*ssa.Const)
-			if !ok {
-				return "", false
+	case *ssa.IndexAddr:
+		if i, constant := x.Index.(*ssa.Const); constant {
+			if path, ok = pathFrom(x.X, v); ok {
+				path += fmt.Sprintf("[%d;", i.Int64())
 			}
-			path = fmt.Sprintf("[%d;%s", i.Int64(), path)
-			addr = x.X
-		default:
-			return "", false
 		}
 	}
+	return path, ok
+}
+
+// rootOf returns the value that v is reached from by fields and constant indices, and how: w and the path of J for
+// &w.J. Any other value is its own root.
+func rootOf(v ssa.Value) (root ssa.Value, path string) {
+	root = valueOf(v)
+	for at := root; ; at = root {
+		switch x := at.(type) {
+		case *ssa.FieldAddr:
+			root = valueOf(x.X)
+		case *ssa.IndexAddr:
+			if _, ok := x.Index.(*ssa.Const); ok {
+				root = valueOf(x.X)
+			}
+		}
+		if root == at {
+			path, _ = pathFrom(v, root)
+			return root, path
+		}
+	}
+}
+
+// below returns as, which are of the memory at path, as seen from where path starts.
+func below(path string, as []touch) []touch {
+	if path == "" {
+		return as
+	}
+	out := make([]touch, len(as))
+	for i, a := range as {
+		out[i] = touch{path + a.path, a.write}
+	}
+	return out
 }
 
 type paramOf struct {
@@ -418,8 +447,8 @@ type paramOf struct {
 }
 
 // touches returns what ins does for certain with the memory at v: itself, in a function of this package that it
-// calls, or on a goroutine that it starts. open holds the functions that are being looked into.
-func (st *state) touches(ins ssa.Instruction, v ssa.Value, open map[paramOf]bool) []touch {
+// calls, or on a goroutine that it starts.
+func (st *state) touches(ins ssa.Instruction, v ssa.Value) []touch {
 	if a, ok := accessAt(ins, v); ok {
 		return []touch{a}
 	}
@@ -443,7 +472,6 @@ func (st *state) touches(ins ssa.Instruction, v ssa.Value, open map[paramOf]bool
 		return []touch{called}
 	}
 	var out []touch
-	in := func(fn *ssa.Function, v ssa.Value) { out = append(out, st.touchesIn(fn, v, open)...) }
 	var fn *ssa.Function
 	switch f := valueOf(f).(type) {
 	case *ssa.Function:
@@ -454,33 +482,45 @@ func (st *state) touches(ins ssa.Instruction, v ssa.Value, open map[paramOf]bool
 			fn, args = m, append([]ssa.Value{f.Bindings[0]}, args...)
 			break
 		}
-		in(fn, v)
+		out = slices.Clip(st.touchesIn(fn, v)) // which is kept there
+		for k, b := range f.Bindings {
+			if b == v { // a variable, which fn has another name for
+				out = append(out, st.touchesIn(fn, fn.FreeVars[k])...)
+			}
+		}
 	}
 	if fn = canonicalBodyFn(fn); fn == nil {
 		return out
 	}
 	for k, a := range args {
-		if k < len(fn.Params) && valueOf(a) == v {
-			in(fn, fn.Params[k])
+		if k >= len(fn.Params) {
+			break
+		}
+		if path, ok := pathFrom(a, v); ok {
+			out = append(out, below(path, st.touchesIn(fn, fn.Params[k]))...)
 		}
 	}
 	return out
 }
 
 // touchesIn returns what a call of fn does for certain with the memory at v, a value that fn has.
-func (st *state) touchesIn(fn *ssa.Function, v ssa.Value, open map[paramOf]bool) (out []touch) {
+func (st *state) touchesIn(fn *ssa.Function, v ssa.Value) (out []touch) {
 	key := paramOf{fn, v}
-	if len(fn.Blocks) == 0 || open[key] {
-		return nil
+	if as, known := st.touchCache[key]; known || len(fn.Blocks) == 0 {
+		return as
 	}
-	open[key] = true
+	if st.touchCache == nil {
+		st.touchCache = map[paramOf][]touch{}
+	}
+	st.touchCache[key] = nil // of a function that calls itself nothing is known
 	straight(fn.Blocks[0], 0, noSide, func(ins ssa.Instruction) bool {
 		waits := st.mayWait(ins)
 		if call, ok := ins.(*ssa.Call); !waits || ok && !call.Call.IsInvoke() && valueOf(call.Call.Value) == v {
-			out = append(out, st.touches(ins, v, open)...) // v itself may wait, but it is called
+			out = appendNew(out, st.touches(ins, v)) // v itself may wait, but it is called
 		}
 		return !waits
 	})
+	st.touchCache[key] = out
 	return out
 }
 
@@ -516,14 +556,14 @@ func (st *state) startedWith(fn *ssa.Function, i int) []touch {
 	if !st.surely(fn, func(c ssa.CallInstruction) bool {
 		callee := c.Common().StaticCallee()
 		if _, started := c.(*ssa.Go); started || callee != nil && startsNow(callee) {
-			out = appendNew(out, st.touches(c, v, map[paramOf]bool{}))
+			out = appendNew(out, st.touches(c, v))
 			return true
 		}
 		found := false
 		if _, called := c.(*ssa.Call); called && callee != nil {
 			for k, a := range c.Common().Args {
-				if valueOf(a) == v {
-					as := st.startedWith(canonicalBodyFn(callee), k)
+				if path, ok := pathFrom(a, v); ok {
+					as := below(path, st.startedWith(canonicalBodyFn(callee), k))
 					out = appendNew(out, as)
 					found = found || len(as) > 0
 				}
@@ -557,7 +597,7 @@ func startsNow(fn *ssa.Function) bool {
 }
 
 // handedTo is an argument that a call hands to a function which uses it on a goroutine, or what a closure that
-// is such an argument captures.
+// is such an argument captures. For the address of a field, v is what the field is part of.
 type handedTo struct {
 	v        ssa.Value
 	to       *ssa.Function
@@ -587,7 +627,8 @@ func (st *state) handedOver(call *ssa.Call) []handedTo {
 			out = append(out, st.capturedUses(args[h.arg], to)...)
 		}
 		if as = slices.DeleteFunc(slices.Clone(as), func(a touch) bool { return a == called }); len(as) > 0 {
-			out = append(out, handedTo{v: valueOf(args[h.arg]), to: to, does: as})
+			root, path := rootOf(args[h.arg])
+			out = append(out, handedTo{v: root, to: to, does: below(path, as)})
 		}
 	}
 	if st.handedCache == nil {
@@ -635,8 +676,9 @@ func (st *state) capturedUses(v ssa.Value, to *ssa.Function) (out []handedTo) {
 		return nil
 	}
 	add := func(fn *ssa.Function, inside, outside ssa.Value) {
-		if as := st.touchesIn(fn, inside, map[paramOf]bool{}); len(as) > 0 {
-			out = append(out, handedTo{v: outside, to: to, does: as, captured: true})
+		if as := st.touchesIn(fn, inside); len(as) > 0 {
+			root, path := rootOf(outside)
+			out = append(out, handedTo{v: root, to: to, does: below(path, as), captured: true})
 		}
 	}
 	fn := mc.Fn.(*ssa.Function)
@@ -687,7 +729,7 @@ func (st *state) checkHandover(call *ssa.Call, h handedTo) {
 		}
 		waits := st.mayWait(ins)
 		if !waits {
-			as = append(as, st.touches(ins, h.v, map[paramOf]bool{})...)
+			as = append(as, st.touches(ins, h.v)...)
 		}
 		if done && slices.ContainsFunc(as, func(a touch) bool { return slices.ContainsFunc(h.does, a.conflicts) }) {
 			how := "passed to %s, which uses it on a goroutine"
