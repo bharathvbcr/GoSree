@@ -983,7 +983,7 @@ func (w *effectWalk) closure(mc *ssa.MakeClosure) memEffect {
 		if use := w.uses[b]; use != 0 {
 			es := w.st.freeEffect(fn, j, use)
 			if w.new != nil && w.new.putLits[mc].frees>>j&1 != 0 { // literalNew has looked at what else is done with it
-				es = w.new.putLits[mc].effect(es)
+				es = w.new.putLits[mc].effect(es, true)
 			}
 			e |= es
 		}
@@ -1063,7 +1063,7 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 				e |= effectReturn // Swap and LoadOrStore hand back what was there
 			}
 		case putHere.params>>i&1 != 0: // argsNew has looked at what else is done with it
-			e |= putHere.effect(w.st.paramEffect(callee, i, use))
+			e |= putHere.effect(w.st.paramEffect(callee, i, use), use != useOpaque || w.st.errorMethodsWrite(calledByStd["fmt"]...))
 		case i == 0 && loadsAtomically(callee):
 			e |= effectReturn
 		case cc.IsInvoke() || callee == nil:

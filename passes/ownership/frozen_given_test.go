@@ -2,6 +2,7 @@ package ownership_test
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -315,6 +316,166 @@ func New() *T { return &T{&X{` + value + `}} }
 	run(false, "", "map[string][]int", `map[string][]int{"a": {1}}`, "%v")
 	run(false, "type pos struct{ line, col int }\n\nfunc (p *pos) String() string { return fmt.Sprint(p.line, p.col) }\n", "*pos", "&pos{1, 2}", "%v")
 	run(false, "", "*url.URL", "&url.URL{}", "%v")
+}
+
+// runCtors runs the analyzer on constructors of a T with the bodies racy and clean, which may use e, an error that was
+// given. The race detector convicts each program of the first list.
+func runCtors(t *testing.T, decls string, racy, clean []string) {
+	t.Helper()
+	lib := givenLib + "var _, _, _ = errors.New, fmt.Sprint, io.EOF\n\n" + decls
+	var pairs [2][]frozenPair
+	for i, list := range [][]string{racy, clean} {
+		for j, body := range list {
+			lib += fmt.Sprintf("//gosree:frozen\nfunc New%d_%d(n int, e error) *T { t := made(); %s; return t }\n\n", i, j, body)
+			pairs[i] = append(pairs[i], frozenPair{fmt.Sprintf(`e := &lib.E{}; s := lib.New%d_%d(2, e)`, i, j), `_ = s.Read()`, `_ = s.Name`})
+		}
+	}
+	for i := range pairs[0] {
+		pairs[0][i].body = `lib.Inc(e); if lib.Last != nil { lib.Inc(lib.Last) }; _ = s.Name`
+	}
+	runGiven(t, "package lib\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"io\"\n\t\"sync\"\n\t\"sync/atomic\"\n)\n\n"+lib,
+		frozenPairs("main", "\t\"lib\"\n", "", pairs[0], pairs[1]))
+}
+
+// TestFrozenRecursion: a constructor may use functions that call themselves, as parsers and deep copies do.
+func TestFrozenRecursion(t *testing.T) {
+	runCtors(t, `type Node interface{ Kids() []Node }
+type Bin struct { L, R Node; Err error }
+
+func (b *Bin) Kids() []Node { return []Node{b.L, b.R} }
+
+type parser struct{ n int; last error }
+
+var lastParser *parser
+
+func (p *parser) expr() Node {
+	if p.n--; p.n < 0 { return &Bin{Err: io.EOF} }
+	l := p.expr()
+	return &Bin{l, p.expr(), &E{p.n}}
+}
+func first(n Node) error { return n.(*Bin).Err }
+func keeps(n int) error {
+	if n == 0 { return &E{} }
+	e := keeps(n-1)
+	Last = e
+	return e
+}
+func twice(n int) (a, b error) { if n == 0 { return &E{}, nil }; e, _ := twice(n-1); return e, e }
+func inner(n int) error { e := &E{}; if n == 0 { Last = e; return e }; return inner(n-1) }
+func swap(n int, a, b error) error { if n == 0 { return a }; return swap(n-1, b, a) }
+func same(n int, e error) error { if n == 0 { return e }; return same(n-1, e) }
+func even(n int, e error) error { if n == 0 { return e }; return odd(n-1, e) }
+func odd(n int, e error) error { if n == 0 { return &E{} }; return even(n-1, e) }
+func (t *T) cross(n int, u *T, a error) { if n == 0 { t.m.Store("a", a); return }; u.cross(n-1, t, a) }
+func turn(n int, a, b, c, d, f, g, h, i, j, k, l, m error) error { if n == 0 { return a }; return turn(n-1, b, c, d, f, g, h, i, j, k, l, m, a) }
+
+`, []string{
+		`t.err = keeps(n)`,
+		`t.err = inner(n)`,
+		`t.err, Last = twice(n)`,
+		`t.err = swap(1, &E{}, e)`,
+		`t.err = even(n, e)`,
+		`t.down(n, e)`,
+		`t.cross(2, made(), e)`,
+		`u := made(); t.cross(2, u, &E{}); u.cross(1, t, e)`,
+		`t.err = turn(11, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, e)`,
+	}, []string{
+		`p := &parser{n: n}; t.err = first(p.expr())`,
+		`t.err = same(n, &E{})`,
+		`t.down(n, &E{})`,
+	})
+}
+
+// TestFrozenManySets: each function here could be asked about for every set of its parameters, which takes far too long. It is
+// given up instead, and so reported although nobody else has the error.
+func TestFrozenManySets(t *testing.T) {
+	const maps = 18
+	params := make([]string, maps)
+	for i := range params {
+		params[i] = fmt.Sprintf("p%d", i)
+	}
+	var lib strings.Builder
+	lib.WriteString("package lib\n\nimport \"sync\"\n\ntype E struct{ N int }\n\nfunc (*E) Error() string { return \"\" }\n\ntype T struct { Name string; m sync.Map }\n\n")
+	for i := range maps {
+		fmt.Fprintf(&lib, "func h%d(%s *sync.Map) {\n\tp0.Store(1, &E{})\n", i, strings.Join(params, ", "))
+		for j := 1; j < maps; j++ {
+			args := slices.Clone(params)
+			args[j] = "p0"
+			fmt.Fprintf(&lib, "\th%d(%s)\n", i+1, strings.Join(args, ", "))
+		}
+		fmt.Fprintf(&lib, "\th%d(%s)\n}\n\n", i+1, strings.Join(params, ", "))
+	}
+	fmt.Fprintf(&lib, "func h%d(%s *sync.Map) {}\n\n//gosree:frozen\nfunc New() *T { t := &T{}; var a sync.Map; h0(&t.m%s); return t }\n", maps, strings.Join(params, ", "), strings.Repeat(", &a", maps-1))
+	runGiven(t, lib.String(), frozenPairs("main", "\t\"lib\"\n", "", []frozenPair{{`s := lib.New()`, `_ = s.Name`, `_ = s.Name`}}, nil))
+}
+
+// TestFrozenErrorf: a constructor may make its errors by a function like errorf, as long as what that is given to print is
+// new too, and no method of it keeps it.
+func TestFrozenErrorf(t *testing.T) {
+	const decls = `func errorf(f string, xs ...any) error { if len(xs) == 0 { return errors.New(f) }; return fmt.Errorf(f, xs...) }
+func fresh() error { return &E{} }
+func (t *T) errorf(f string, xs ...any) { t.c <- fmt.Errorf(f, xs...) }
+func (t *T) both(f string, xs ...any) error { t.err = fmt.Errorf(f, xs...); return t.err }
+func (t *T) store(f string, xs ...any) { t.m.Store("a", xs[0]); t.err = fmt.Errorf(f, xs...) }
+func (t *T) scan(xs ...any) { _, t.err = fmt.Sscan("1", xs...) }
+func keepf(e error, f string, xs ...any) error { Last = e; return fmt.Errorf(f, xs...) }
+
+type own struct{ e *E }
+
+func (o own) String() string { Last = o.e; return "" }
+
+type sc struct{ t *T; e error }
+
+func (s *sc) Scan(fmt.ScanState, rune) error { s.t.m.Store("a", s.e); return nil }
+
+`
+	runCtors(t, decls, []string{
+		`t.err = errors.Unwrap(errorf("a: %w", e))`,
+		`t.errorf("a: %w", e); t.err = errors.Unwrap(<-t.c)`,
+		`t.store("a: %v", e)`,
+		`f := t.errorf; f("a: %w", e); t.err = errors.Unwrap(<-t.c)`,
+		`t.scan(&sc{t, e})`,
+		`x := &E{}; t.x = x; t.errorf("a: %v", own{x})`,
+		`x := &E{}; t.x = x; if errorf("a: %v", own{x}) == nil { t.Name = "a" }`,
+		`x := &E{}; t.err = errors.Unwrap(keepf(x, "a: %w", x))`,
+		`var x error = &E{}; t.errorf("a: %w", x); Last = x; t.err = x`,
+	}, []string{
+		`t.err = errorf("a: %s %d", t.Name, n)`,
+		`t.errorf("a: %s %d", t.Name, n); t.errorf("b")`,
+		`x := fresh(); t.errorf("a: %w", x); t.err = errorf("b: %w", x)`,
+		`if t.both("a: %d", n) != nil { t.Name = "a" }`,
+	})
+}
+
+// TestFrozenLocalComposite: what a constructor puts in its value may come out of a composite literal of its own.
+func TestFrozenLocalComposite(t *testing.T) {
+	const loop = `; for i, x := range l { if i == 0 { t.err = x } }`
+	runCtors(t, `func set(l []error, e error) { l[0] = e }
+func setAt(p *error, e error)   { *p = e }
+
+type ent struct{ k string; e error }
+
+`, []string{
+		`l := []error{e}` + loop,
+		`x := &E{}; Last = x; l := []error{x}` + loop,
+		`l := []error{io.EOF}; l[0] = e` + loop,
+		`l := []error{io.EOF}; u := l[:1]; u[0] = e` + loop,
+		`l := []error{io.EOF}; set(l, e)` + loop,
+		`l := []error{io.EOF}; setAt(&l[0], e)` + loop,
+		`l := []error{io.EOF}; copy(l, []error{e})` + loop,
+		`l := []error{io.EOF}; _ = append(l[:0], e)` + loop,
+		`l := []error{io.EOF}; func() { l[0] = e }()` + loop,
+		`l := [][]error{{io.EOF}}; l[0][0] = e; for _, x := range l { t.err = x[0] }`,
+		`l := []*ent{{"a", io.EOF}}; l[0].e = e; for _, x := range l { t.err = x.e }`,
+		`for _, x := range []ent{{"a", e}} { t.m.Store(x.k, x.e) }`,
+		`t.pool = sync.Pool{New: func() any { return e }}; t.err, _ = t.pool.Get().(error)`,
+		`p := &atomic.Pointer[E]{}; p.Store(e.(*E)); t.p = *p`,
+	}, []string{
+		`t.pool = sync.Pool{New: func() any { return new([64]byte) }}`,
+		`t.err = nil; for _, x := range []error{io.EOF, errors.New("a")} { t.c <- x }`,
+		`for _, x := range []ent{{"a", io.EOF}, {"b", &E{}}} { t.m.Store(x.k, x.e) }`,
+		`l := []ent{{"a", io.EOF}, {"b", &E{}}}; for i := range l { t.c <- l[i].e }`,
+	})
 }
 
 // runGiven runs the analyzer on package main, which may use package lib.

@@ -1694,7 +1694,21 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   a method of an interface returned, unless that is a `//gosree:frozen` constructor or of the standard library; an error or a
   channel that was a parameter; one from a package variable that is not set by `errors.New`, or `fmt.Errorf` of plain values, in
   the same package; a new error, or the constructor's own `*sync.Map` or channel, handed to a function of another package
-  (`h.Put(&t.m, &E{})`); a new value that `(*sql.Rows).Scan` filled by a pointer and a helper then stores in a `sync.Map`.
+  (`h.Put(&t.m, &E{})`); a new value that `(*sql.Rows).Scan` filled by a pointer and a helper then stores in a `sync.Map`;
+  a context that was a parameter or was derived from one (`context.WithTimeout(ctx, d)`), since `ctx.Value` may lead to an
+  error that others have; an error that `fmt.Errorf`, or a function like `errorf(f string, xs ...any)`, made of memory that is
+  no error by its type (`names []string`, `&MyErr{}`), also where such a function hands `xs` to another function of the program
+  or puts something before it (`append([]any{line}, xs...)`); a new error put in the value by a method value of its own
+  (`f := t.add; f(&E{})`); and an error or a container that functions which call each other
+  in turn hand on as a parameter, that one hands to itself as another parameter, or that a literal returns which calls itself
+  by its variable.
+- `//gosree:frozen`: a constructor may use functions that call themselves (`TestFrozenRecursion`), functions like `errorf`
+  (`TestFrozenErrorf`), and errors and pools out of its own composite literals (`TestFrozenLocalComposite`). For one
+  function at most 32 sets of parameters are looked at, and a recursion at most 10 times. With more the exemption ends,
+  which was seen only in code written for it (14 `*sync.Map` parameters that are swapped at each of 14 calls); without the
+  first limit that took 42 s, and far longer with 18 of them (`TestFrozenManySets`). A race that is left, and that `main`
+  does not report either: an error stored in an array by a slice of it when the array is then copied to the value (`a :=
+  [1]error{io.EOF}; u := a[:]; u[0] = err; s.Arr = a`).
 - `//gosree:frozen`: which methods of errors may write is known by name, not by type. One `Error` method that is not proved to
   read, in the package or one it imports, ends the exemption for all errors that are called or printed there, also where no
   error of that type can be in the value. Which types can be in an interface value is not known in general. Not proved are

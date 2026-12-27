@@ -206,17 +206,23 @@ type newContents struct {
 	putLits  map[*ssa.MakeClosure]putArgs
 	far      map[ssa.Instruction]bool // the calls that putFar found to put something in the memory
 	any      bool                     // something was put in the memory that may be an error or a container
+	prints   bool                     // put has a parameter that onlyPrinted holds for
 }
 
 // putArgs are arguments that a function puts in memory of others of its arguments, and whether it may write what they
-// lead to. any is set if it puts an error or a container there, from wherever it comes.
+// lead to. any is set if it puts an error or a container there, from wherever it comes, and prints if one of the arguments
+// is only printed (onlyPrinted), which was not looked at.
 type putArgs struct {
 	argSet
-	writes, any bool
+	writes, any, prints bool
 }
 
-// effect returns what is done with an argument of p that paramEffect has e for, other than to put it there.
-func (p putArgs) effect(e memEffect) memEffect {
+// effect returns what is done with an argument of p that paramEffect has e for, other than to put it there. asks is set if
+// methods may be called on it that are not known to read.
+func (p putArgs) effect(e memEffect, asks bool) memEffect {
+	if p.prints && asks {
+		return e
+	}
 	if e &= effectReturn | effectReturnOpaque; p.writes {
 		e |= effectWrite
 	}
@@ -255,8 +261,12 @@ func (c *newContents) resultAlone(ret *ssa.Return, r ssa.Value, reg map[*node]bo
 		_, lit := ins.(*ssa.MakeClosure)
 		starts, writes = starts || e&effectStart != 0, writes || lit && e&effectWrite != 0
 	}
+	times := 0
 	for _, other := range ret.Results {
-		if other != r && w.uses[other] != 0 {
+		if other == r {
+			times++
+		}
+		if (other != r || times > 1) && w.uses[other] != 0 {
 			return false // the caller gets it twice, and does not see that
 		}
 	}
@@ -583,6 +593,31 @@ func storedHere(v ssa.Value) (vals []ssa.Value) {
 	return vals
 }
 
+// storedInTable returns what is stored in a, the array behind a slice that is written out and only read, and whether that is
+// all. What is in the slice is loaded by its elements, and nothing else is done with it.
+func storedInTable(a *ssa.Alloc) (vals []ssa.Value, ok bool) {
+	var look func(ssa.Value) bool
+	look = func(v ssa.Value) bool {
+		return !slices.ContainsFunc(*v.Referrers(), func(ref ssa.Instruction) bool {
+			switch x := ref.(type) {
+			case *ssa.DebugRef, *ssa.UnOp:
+				return false
+			case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Slice:
+				return !look(x.(ssa.Value))
+			case *ssa.Store:
+				vals = append(vals, x.Val)
+				return x.Val == v
+			case *ssa.Call:
+				b, ok := x.Call.Value.(*ssa.Builtin)
+				return !ok || b.Name() != "len"
+			}
+			return true
+		})
+	}
+	ok = look(a)
+	return vals, ok
+}
+
 func isGlobal(v ssa.Value) bool {
 	_, ok := v.(*ssa.Global)
 	return ok
@@ -744,7 +779,7 @@ func (c *newContents) valueNew(v ssa.Value) bool {
 	}
 	c.vals[v] = true // a value that leads to itself adds nothing
 	ok := c.isNew(v)
-	if n := g.val(v); ok && n != nil {
+	if n := g.val(v); ok && n != nil && !c.copiesLocal(v) {
 		reg := g.region(n)
 		for m := range reg {
 			for _, e := range m.Data {
@@ -755,7 +790,7 @@ func (c *newContents) valueNew(v ssa.Value) bool {
 				case e.kind == evForeign && e.free >= 0:
 					c.takes(argSet{frees: 1 << e.free})
 				case e.kind == evForeign && e.global != nil && c.st.plainError(e.global):
-				case e.kind == evEscape && (wraps(e.instr) || c.far[e.instr]):
+				case e.kind == evEscape && (wraps(e.instr) || c.far[e.instr] || c.handsToPrint(e.instr, reg)):
 				default:
 					ok = false
 				}
@@ -764,6 +799,21 @@ func (c *newContents) valueNew(v ssa.Value) bool {
 		ok = ok && c.regionNew(reg)
 	}
 	c.vals[v] = ok
+	return ok
+}
+
+// copiesLocal reports whether v is a sync.Pool or the like, read as a whole from a local variable of which all stores are
+// known, such as that of the literal in &T{pool: sync.Pool{New: f}}. isNew has looked at what was stored. The graph takes
+// what is in such a type for shared, wherever it is.
+func (c *newContents) copiesLocal(v ssa.Value) bool {
+	x, ok := v.(*ssa.UnOp)
+	if !ok || !c.st.cls.Shareable(x.X.Type()) {
+		return false
+	}
+	if _, local := rootOf(x).(*ssa.Alloc); !local {
+		return false
+	}
+	_, ok = c.st.loadedLocal(c.g, x)
 	return ok
 }
 
@@ -810,7 +860,11 @@ func (c *newContents) isNew(v ssa.Value) bool {
 		if x.Parent() != g.fn {
 			return false
 		}
-		c.made = append(c.made, x)
+		if onlyPrinted(x) {
+			c.prints = true // where the arguments are known it is seen what their methods do
+		} else {
+			c.made = append(c.made, x)
+		}
 		c.takes(argSet{params: 1 << slices.Index(g.fn.Params, x)})
 		return true
 	case *ssa.FreeVar:
@@ -840,7 +894,11 @@ func (c *newContents) isNew(v ssa.Value) bool {
 		}
 		if fv, ok := rootOf(x).(*ssa.FreeVar); !ok || fv.Parent() != g.fn {
 			vals, ok := st.loadedLocal(g, x)
-			if _, local := rootOf(x).(*ssa.Alloc); ok || local {
+			a, local := rootOf(x).(*ssa.Alloc)
+			if !ok && local {
+				vals, ok = storedInTable(a)
+			}
+			if ok || local {
 				return ok && allNew(vals)
 			}
 		}
@@ -862,6 +920,45 @@ func wraps(ins ssa.Instruction) bool {
 	}
 	_, ok = errorEffect(callee)
 	return ok
+}
+
+// onlyPrinted reports whether all that is done with p, the parameter xs of a function like errorf(f string, xs ...any), is to
+// hand it to functions of package fmt that print it or make an error of it. They keep nothing, but call methods of what is in it.
+func onlyPrinted(p *ssa.Parameter) bool {
+	fn, v := p.Parent(), ssa.Value(p)
+	if !fn.Signature.Variadic() || p != fn.Params[len(fn.Params)-1] || !isInterface(elemType(p.Type())) {
+		return false
+	}
+	return !slices.ContainsFunc(*v.Referrers(), func(ref ssa.Instruction) bool {
+		if _, debug := ref.(*ssa.DebugRef); debug {
+			return false
+		}
+		call, ok := ref.(*ssa.Call)
+		if !ok || slices.Index(call.Call.Args, v) != len(call.Call.Args)-1 {
+			return true
+		}
+		if b, ok := call.Call.Value.(*ssa.Builtin); ok {
+			return b.Name() != "len"
+		}
+		obj := ssaFuncObj(call.Call.StaticCallee())
+		return obj == nil || obj.FullName() != "fmt.Errorf" && !isFmtPrint(obj)
+	})
+}
+
+// handsToPrint reports whether ins is a call that gets the memory of reg only as the parameter xs that onlyPrinted holds for.
+func (c *newContents) handsToPrint(ins ssa.Instruction, reg map[*node]bool) bool {
+	call, ok := ins.(*ssa.Call)
+	if !ok {
+		return false
+	}
+	args, fn := call.Call.Args, bodyBehind(call.Call.StaticCallee())
+	if fn == nil || len(args) == 0 || len(args) != len(fn.Params) || !onlyPrinted(fn.Params[len(args)-1]) {
+		return false
+	}
+	return !slices.ContainsFunc(args[:len(args)-1], func(a ssa.Value) bool {
+		n := c.g.val(a)
+		return n != nil && reg[n.Find()]
+	})
 }
 
 // aloneKey is a question to funcAlone, or to putsNew if result is -1.
@@ -887,30 +984,107 @@ func bodyBehind(fn *ssa.Function) *ssa.Function {
 	return fn
 }
 
+// aloneRound is what askBody has found of the questions it is asked while it answers the first one. A function that calls
+// itself is taken to do nothing that is not seen without that call. Where this turns out to be wrong all is asked again.
+type aloneRound struct {
+	answers map[aloneKey]aloneAnswer // put only grows, from one round to the next, and once it does not, ok only gets false
+	open    map[aloneKey]bool        // the questions of this round. It is true until there is an answer
+	used    map[aloneKey]bool        // was asked in this round while it was open
+	// put, or ok, of an answer is not what it was when it was used.
+	grew, fell bool
+}
+
+// So many rounds, and sets own of a function that is asked about, are enough for any code but that written to need more.
+// What takes more is not known.
+const (
+	maxAloneRounds = 10
+	maxAloneOwns   = 32
+)
+
 // askBody answers k for the function behind fn. What it says of the arguments is of those of fn.
 func (st *state) askBody(k aloneKey, answer func(*newContents) (writes, ok bool)) (putArgs, bool) {
 	bound := isBoundMethodWrapper(k.fn)
 	if k.fn = bodyBehind(k.fn); k.fn == nil || max(len(k.fn.Params), len(k.fn.FreeVars)) > argSetSize {
 		return putArgs{}, false
 	}
-	if bound { // the receiver is captured
+	if bound = bound && !isBoundMethodWrapper(k.fn); bound { // the receiver is captured
 		k.own = argSet{params: k.own.params<<1 | k.own.frees}
 	}
 	a, done := st.aloneFuncs[k]
-	if !done {
-		if st.aloneFuncs == nil {
-			st.aloneFuncs = map[aloneKey]aloneAnswer{}
-		}
-		st.aloneFuncs[k] = aloneAnswer{} // one that calls itself is not known
-		c := &newContents{st: st, g: st.graphOf(k.fn), own: k.own}
-		a.put.writes, a.ok = answer(c)
-		a.put.argSet, a.put.any = c.put, c.any
-		st.aloneFuncs[k] = a
+	switch {
+	case done:
+	case st.aloneRound != nil:
+		a = st.askInRound(k, answer)
+	default:
+		a = st.askFirst(k, answer)
 	}
 	if bound {
 		a.put.argSet = argSet{params: a.put.params >> 1, frees: a.put.params & 1}
 	}
 	return a.put, a.ok
+}
+
+// askFirst is askBody for a question that no other one led to.
+func (st *state) askFirst(k aloneKey, answer func(*newContents) (writes, ok bool)) aloneAnswer {
+	if st.aloneFuncs == nil {
+		st.aloneFuncs = map[aloneKey]aloneAnswer{}
+	}
+	r := &aloneRound{answers: map[aloneKey]aloneAnswer{}}
+	st.aloneRound = r
+	for n := 0; n == 0 || (r.grew || r.fell) && n < maxAloneRounds; n++ {
+		if r.grew { // what is known to be put somewhere is not taken to be kept, so ok may have been too strict
+			for q, a := range r.answers {
+				a.ok = true
+				r.answers[q] = a
+			}
+		}
+		r.open, r.used, r.grew, r.fell = map[aloneKey]bool{}, map[aloneKey]bool{}, false, false
+		st.askInRound(k, answer)
+	}
+	st.aloneRound = nil
+	for q := range r.open { // one that only an earlier round asked rests on what that took for granted
+		if r.grew || r.fell {
+			r.answers[q] = aloneAnswer{}
+		}
+		st.aloneFuncs[q] = r.answers[q]
+	}
+	return st.aloneFuncs[k]
+}
+
+// askInRound is askBody for a question of st.aloneRound.
+func (st *state) askInRound(k aloneKey, answer func(*newContents) (writes, ok bool)) aloneAnswer {
+	r := st.aloneRound
+	was, known := r.answers[k]
+	if open, asked := r.open[k]; asked {
+		if open {
+			r.used[k] = true
+		}
+		return was
+	}
+	if !known {
+		of := aloneKey{fn: k.fn, result: k.result}
+		if st.aloneOwns[of] >= maxAloneOwns {
+			return aloneAnswer{}
+		}
+		if st.aloneOwns == nil {
+			st.aloneOwns = map[aloneKey]int{}
+		}
+		st.aloneOwns[of]++
+		was = aloneAnswer{ok: true}
+	}
+	r.answers[k], r.open[k] = was, true
+	c := &newContents{st: st, g: st.graphOf(k.fn), own: k.own}
+	writes, ok := answer(c)
+	a := aloneAnswer{ok: ok && was.ok, put: putArgs{
+		argSet: argSet{params: c.put.params | was.put.params, frees: c.put.frees | was.put.frees},
+		writes: writes || was.put.writes,
+		any:    c.any || was.put.any,
+		prints: c.prints || was.put.prints,
+	}}
+	r.answers[k], r.open[k] = a, false
+	r.grew = r.grew || r.used[k] && a.put != was.put
+	r.fell = r.fell || r.used[k] && a.ok != was.ok
+	return a
 }
 
 // funcAlone reports whether nothing but its caller has the errors and containers that a result of fn leads to: the one
@@ -937,6 +1111,10 @@ func (st *state) putsNew(fn *ssa.Function, own argSet) (put putArgs, ok bool) {
 			if add(p); c.g.val(p) == nil { // an error or a container: where it goes is seen from here
 				c.made = append(c.made, p)
 				c.put.params |= 1 << i
+			}
+			if onlyPrinted(p) {
+				c.put.params |= 1 << i
+				c.prints = true
 			}
 		}
 		for j, fv := range c.g.fn.FreeVars {
@@ -1070,7 +1248,7 @@ func isPrinted(ins ssa.Instruction) bool {
 					return false
 				}
 				obj := ssaFuncObj(call.Common().StaticCallee())
-				if obj == nil || obj.Pkg() == nil || obj.Pkg().Path() != "fmt" || !strings.Contains(obj.Name(), "rint") {
+				if obj == nil || !isFmtPrint(obj) {
 					return false
 				}
 			}
@@ -1079,6 +1257,11 @@ func isPrinted(ins ssa.Instruction) bool {
 		}
 	}
 	return true
+}
+
+// isFmtPrint reports whether obj is fmt.Println or another function like it.
+func isFmtPrint(obj *types.Func) bool {
+	return obj.Pkg() != nil && obj.Pkg().Path() == "fmt" && strings.Contains(obj.Name(), "rint")
 }
 
 // printsAs adds to e what the methods do that package fmt may call on a value of type t. It reports whether they are known.

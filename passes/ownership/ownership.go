@@ -283,9 +283,12 @@ type state struct {
 	effectStack []effectKey
 	effectIns   map[*graph][]ssa.Instruction
 
-	// writingMethods is for errorMethodsWrite, and nil until it is asked. aloneFuncs is for funcAlone.
+	// writingMethods is for errorMethodsWrite, and nil until it is asked. aloneFuncs, aloneOwns and
+	// aloneRound are for askBody.
 	writingMethods map[string]bool
 	aloneFuncs     map[aloneKey]aloneAnswer
+	aloneOwns      map[aloneKey]int // how many sets own were asked about
+	aloneRound     *aloneRound
 	plainErrors    map[*ssa.Global]bool // plainError
 
 	// ifaceContracts caches InterfaceFact for local and imported named interfaces.
