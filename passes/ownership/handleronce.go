@@ -726,6 +726,12 @@ func (st *state) whileDone() func(ssa.Instruction, bool) bool {
 	return func(ins ssa.Instruction, call bool) bool {
 		if !call {
 			switch i := ins.(type) {
+			case *ssa.UnOp:
+				return i.Op != token.MUL || st.readStays(i, i.X)
+			case *ssa.Lookup:
+				return st.readStays(i, nil)
+			case *ssa.Next:
+				return st.readStays(i, nil)
 			case *ssa.Store:
 				return st.storesOwn(i, i.Val, i.Addr)
 			case *ssa.MapUpdate:
@@ -766,16 +772,34 @@ const maxNewSteps = 1000
 // may only lead to memory that nothing else holds, so each use of it has to be one that is known to put it nowhere else.
 type newMemory struct {
 	st *state
-	at ssa.Instruction
-	to ssa.Value // nil if at puts it in a map
+	in *ssa.Function   // the function that has the store: what is made or used outside it may be used after the Do
+	at ssa.Instruction // nil if a value is followed that was read from the memory
+	to ssa.Value       // nil if at puts it in a map
 	// from has the values whose origin is looked at, and used those whose uses are.
 	from, used map[ssa.Value]bool
 }
 
 // storesOwn reports whether at puts only new memory, or what was there before, in the memory to.
 func (st *state) storesOwn(at ssa.Instruction, v, to ssa.Value) bool {
-	n := &newMemory{st, at, to, map[ssa.Value]bool{}, map[ssa.Value]bool{}}
+	n := &newMemory{st, at.Parent(), at, to, map[ssa.Value]bool{}, map[ssa.Value]bool{}}
 	return n.own(v)
+}
+
+// readStays reports whether v, which the function of a Do reads from the memory (at address from, if that is known),
+// is put nowhere else.
+func (st *state) readStays(v ssa.Value, from ssa.Value) bool {
+	n := &newMemory{st, v.Parent(), nil, from, map[ssa.Value]bool{}, map[ssa.Value]bool{}}
+	return n.leadsNowhere(v.Type()) || n.stays(v)
+}
+
+// within reports whether v belongs to the function that has the store, or to a literal in it.
+func (n *newMemory) within(v ssa.Value) bool {
+	for fn := v.Parent(); fn != nil; fn = fn.Parent() {
+		if fn == n.in {
+			return true
+		}
+	}
+	return false
 }
 
 func (n *newMemory) leadsNowhere(t types.Type) bool {
@@ -854,9 +878,30 @@ func (n *newMemory) isPlace(addr ssa.Value) bool {
 	if n.to == nil {
 		return false
 	}
-	p, ok1 := pathOf(addr)
-	at, ok2 := pathOf(n.to)
-	return ok1 && ok2 && p == at
+	return samePlace(addr, n.to)
+}
+
+// samePlace reports whether two addresses are written the same way: s.cfg.names and s.cfg.names.
+func samePlace(a, b ssa.Value) bool {
+	x, y := a, b
+	for x != y {
+		switch u := x.(type) {
+		case *ssa.FieldAddr:
+			if v, ok := y.(*ssa.FieldAddr); ok && u.Field == v.Field {
+				x, y = u.X, v.X
+				continue
+			}
+		case *ssa.UnOp:
+			if v, ok := y.(*ssa.UnOp); ok && u.Op == token.MUL && v.Op == token.MUL {
+				x, y = u.X, v.X
+				continue
+			}
+		}
+		p, ok1 := pathOf(a)
+		q, ok2 := pathOf(b)
+		return ok1 && ok2 && p == q
+	}
+	return true
 }
 
 // stays reports whether no use of v, which leads to the new memory, may put it where something else sees it, and what
@@ -865,7 +910,7 @@ func (n *newMemory) stays(v ssa.Value) bool {
 	if n.used[v] {
 		return true
 	}
-	if v.Referrers() == nil || len(n.used) > maxNewSteps {
+	if v.Referrers() == nil || len(n.used) > maxNewSteps || !n.within(v) {
 		return false
 	}
 	n.used[v] = true
@@ -876,9 +921,9 @@ func (n *newMemory) staysIn(ref ssa.Instruction, v ssa.Value) bool {
 	switch r := ref.(type) {
 	case *ssa.DebugRef, *ssa.BinOp, *ssa.If:
 		return true
-	case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Slice, *ssa.SliceToArrayPointer:
+	case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Slice, *ssa.SliceToArrayPointer, *ssa.Range:
 		return n.stays(r.(ssa.Value))
-	case *ssa.UnOp, *ssa.Field, *ssa.Index, *ssa.Lookup, *ssa.Range, *ssa.Next, *ssa.Extract, *ssa.Phi,
+	case *ssa.UnOp, *ssa.Field, *ssa.Index, *ssa.Lookup, *ssa.Next, *ssa.Extract, *ssa.Phi,
 		*ssa.ChangeType, *ssa.Convert, *ssa.ChangeInterface, *ssa.MakeInterface, *ssa.TypeAssert:
 		val := r.(ssa.Value)
 		return n.leadsNowhere(val.Type()) || n.stays(val)
@@ -898,7 +943,18 @@ func (n *newMemory) staysIn(ref ssa.Instruction, v ssa.Value) bool {
 				return false
 			}
 		}
-		return true
+		// The literal or method value has the memory, so it may only be called here or given to what does not keep it.
+		return !slices.ContainsFunc(*r.Referrers(), func(use ssa.Instruction) bool {
+			switch u := use.(type) {
+			case *ssa.DebugRef:
+				return false
+			case *ssa.Call:
+				return !n.staysInCall(u, r)
+			case *ssa.Defer:
+				return !n.staysInCall(u, r)
+			}
+			return true
+		})
 	case *ssa.Call:
 		return n.staysInCall(r, v)
 	case *ssa.Defer:
@@ -910,6 +966,9 @@ func (n *newMemory) staysIn(ref ssa.Instruction, v ssa.Value) bool {
 // isInside reports whether the memory at addr is part of memory that is new too.
 func (n *newMemory) isInside(addr ssa.Value) bool {
 	for {
+		if n.used[addr] {
+			return true // it was followed as new memory
+		}
 		switch x := addr.(type) {
 		case *ssa.FieldAddr:
 			addr = x.X
@@ -990,6 +1049,9 @@ func (n *newMemory) staysInCall(call ssa.CallInstruction, v ssa.Value) bool {
 	callee := cc.StaticCallee()
 	if callee == nil {
 		return false
+	}
+	if cc.Value == v && !slices.Contains(cc.Args, v) { // a literal that is called in place
+		return true
 	}
 	if n.onlyFills(callee, v) {
 		return true
