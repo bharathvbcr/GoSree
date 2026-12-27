@@ -922,7 +922,7 @@ func (st *state) forwardedJoins(g *graph, t transfer) joinSet {
 		return out
 	}
 	fn := g.fnAt(m.call)
-	flow := st.flowOf(fn)
+	flow := st.exitsOf(fn)
 	for _, e := range flow.never {
 		out.addEdge(e)
 	}
@@ -1043,8 +1043,8 @@ func isErrorsIs(fn *ssa.Function) bool {
 	return ok && obj.FullName() == "errors.Is"
 }
 
-// flow is what the joins of every move in a function look at. It is collected once.
-type flow struct {
+// exitFlow is what the joins of every move in a function look at. It is collected once.
+type exitFlow struct {
 	// branches are the branches on a value: on whether it holds, or on whether it is nil.
 	branches map[ssa.Value][]*ssa.If
 	never    []cfgEdge // sides of branches on constants that are not taken
@@ -1062,14 +1062,14 @@ type waitAt struct {
 	args   []ssa.Value
 }
 
-func (st *state) flowOf(fn *ssa.Function) *flow {
+func (st *state) exitsOf(fn *ssa.Function) *exitFlow {
 	if f, known := st.flowCache[fn]; known {
 		return f
 	}
 	if st.flowCache == nil {
-		st.flowCache = map[*ssa.Function]*flow{}
+		st.flowCache = map[*ssa.Function]*exitFlow{}
 	}
-	f := &flow{branches: map[ssa.Value][]*ssa.If{}}
+	f := &exitFlow{branches: map[ssa.Value][]*ssa.If{}}
 	st.flowCache[fn] = f
 	wait := func(to []waitAt, at ssa.Instruction, c ssa.CallInstruction) []waitAt {
 		w := waitAt{ins: at, groups: st.waitedBy(c), inside: waitedIn(c), args: c.Common().Args}
@@ -1144,7 +1144,7 @@ func (st *state) waitsForAll(g *graph, t transfer, m *forwardedMove) []ssa.Instr
 		return slices.ContainsFunc(w.groups, in) || slices.ContainsFunc(w.inside, in) &&
 			!slices.ContainsFunc(w.args, func(a ssa.Value) bool { return g.meets(a, t.v) })
 	}
-	flow := st.flowOf(fn)
+	flow := st.exitsOf(fn)
 	var out []ssa.Instruction
 	for _, w := range flow.waits {
 		if waits(w) {

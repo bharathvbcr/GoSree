@@ -657,11 +657,16 @@ func (st *state) seenToRace(a, b *ssa.MakeClosure) bool {
 // writesFilled returns a function that the literal mc calls with memory it captured, and whose result a literal in that
 // function fills with it (fillsResult), if mc writes the memory that is in the result: two goroutines that run mc race.
 // The result itself is new for each of them, so a write to a field of it, or to what mc put in one, does not count
-// (heldPlaces, writesHeld). Neither does it if mc does anything that may order it with another goroutine.
+// (heldPlaces, writesHeld). Neither does it if mc does anything that may order it with another goroutine, nor if it uses
+// a parameter: that may pick another part for each goroutine, or one goroutine that writes.
 //
 //	f := func() { c.View().Labels["a"] = "b" }
 func (st *state) writesFilled(mc *ssa.MakeClosure) *ssa.Function {
-	g := st.graphOf(mc.Fn.(*ssa.Function))
+	fn := mc.Fn.(*ssa.Function)
+	if slices.ContainsFunc(fn.Params, func(p *ssa.Parameter) bool { return len(*p.Referrers()) > 0 }) {
+		return nil
+	}
+	g := st.graphOf(fn)
 	captured := func(fv *ssa.FreeVar) bool {
 		return !g.closureBindingSkipped(mc, slices.Index(g.fn.FreeVars, fv))
 	}
@@ -704,6 +709,7 @@ func (st *state) writesFilled(mc *ssa.MakeClosure) *ssa.Function {
 	if orders {
 		return nil
 	}
+	asked := map[heldAsk]bool{}
 	for _, c := range calls {
 		for k := range c.call.Call.Signature().Results().Len() {
 			var places []string
@@ -713,7 +719,7 @@ func (st *state) writesFilled(mc *ssa.MakeClosure) *ssa.Function {
 				}
 			}
 			for _, r := range resultsOf(c.call, k) {
-				if st.writesHeld(g, c.call, r, places, captured, map[*ssa.Function]bool{}) {
+				if st.writesHeld(g, c.call, r, places, captured, asked) {
 					return c.call.Call.StaticCallee()
 				}
 			}
@@ -858,6 +864,8 @@ type paramRun struct {
 	arg    int
 	// call is the call of the parameter, in fn or in the literal that ins starts, if it is not ins that calls it.
 	call ssa.CallInstruction
+	// given: call does not call the parameter, but a function that is given it.
+	given bool
 }
 
 // runsOfParam returns where fn runs parameter i. all is false if it may be run in some other way too.
@@ -908,7 +916,8 @@ func (st *state) runsOfParam(fn *ssa.Function, i int) (runs []paramRun, all bool
 				}
 			case ssa.CallInstruction:
 				if at != nil { // in a literal that fn starts
-					if ref.Common().Value != v || slices.Contains(ref.Common().Args, v) {
+					given := ref.Common().Value != v
+					if given || slices.Contains(ref.Common().Args, v) {
 						all = false
 					} else if _, ok := ref.(*ssa.Go); ok {
 						all = false
@@ -923,7 +932,7 @@ func (st *state) runsOfParam(fn *ssa.Function, i int) (runs []paramRun, all bool
 						}
 						waits = waits || ins != ref && insMayOrder(ins, map[*ssa.Function]bool{})
 					})
-					add(paramRun{ins: at, spawn: true, waits: waits, call: ref})
+					add(paramRun{ins: at, spawn: true, waits: waits, call: ref, given: given})
 					continue
 				}
 				cc := ref.Common()
@@ -1015,7 +1024,8 @@ func seenTogether(from, to []paramRun) bool {
 	})
 }
 
-// runsAtOnce returns FuncFact.AtOnce of fn.
+// runsAtOnce returns FuncFact.AtOnce of fn. A function that is given the parameter may lock, wait or use a sync.Once
+// around the call, so only a run by fn itself counts, or a callee that runs it at once in one call.
 func (st *state) runsAtOnce(fn *ssa.Function) []ParamPair {
 	fn = canonicalBodyFn(fn)
 	if len(fn.Blocks) == 0 {
@@ -1038,7 +1048,8 @@ func (st *state) runsAtOnce(fn *ssa.Function) []ParamPair {
 			continue
 		}
 		runs, _ := st.runsOfParam(fn, p.A)
-		if seenTogether(runs, runs) || slices.ContainsFunc(runs, func(r paramRun) bool {
+		direct := slices.DeleteFunc(slices.Clone(runs), func(r paramRun) bool { return r.callee != nil || r.given })
+		if seenTogether(direct, direct) || slices.ContainsFunc(runs, func(r paramRun) bool {
 			return r.callee != nil && slices.Contains(st.runsAtOnce(r.callee), ParamPair{r.arg, r.arg})
 		}) {
 			out = append(out, p)

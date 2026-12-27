@@ -48,7 +48,7 @@ func (w foreignWrite) name() string {
 // foreignFindings are the writes to variables of other packages that SAFE006 reports.
 type foreignFindings struct {
 	found   []foreignFinding
-	origins map[ssautil.GlobalOrigin]bool // the variables of those that no directive mutes, without Elem
+	origins map[ssautil.GlobalOrigin]bool // the variables of those that no directive mutes
 	muted   map[ssa.Instruction]bool      // the writes that one mutes
 }
 
@@ -96,9 +96,7 @@ func (st *state) foreignReported() *foreignFindings {
 			if st.ix.Muted(pos, GlobalUse) {
 				out.muted[w.ins] = true
 			} else {
-				of := w.origin
-				of.Elem = false // it says how the write got there, not to what
-				out.origins[of] = true
+				out.origins[w.origin] = true
 			}
 		}
 	}
@@ -495,23 +493,15 @@ func (st *state) privateMemory() ssautil.Private {
 				f := st.resultFact(fn)
 				return f != nil && slices.Contains(f.OwnFields, ParamPair{k, field})
 			},
-			GivenBack: func(fn *ssa.Function, k int) (params []int) {
-				if f := st.resultFact(fn); f != nil {
-					for _, p := range f.GlobalIfNil {
-						if p.A == k {
-							params = append(params, p.B)
-						}
-					}
-				}
-				return params
-			},
 			Address: func(cc *ssa.CallCommon, i int) (writes, keeps bool) {
 				callee := cc.StaticCallee()
 				if callee == nil {
 					return true, true
 				}
 				s := st.summary(callee)
-				return s.writes(i), s.leaks(i) || s.crosses(i)
+				linked := func(l Link) bool { return l.A == i || l.B == i } // it is also in a result or another argument
+				return s.writes(i), s.leaks(i) || s.crosses(i) || slices.ContainsFunc(s.links, linked) ||
+					slices.ContainsFunc(s.leftOut, linked)
 			},
 			Known: map[*ssa.UnOp]bool{},
 		}
@@ -520,8 +510,8 @@ func (st *state) privateMemory() ssautil.Private {
 }
 
 // globalResults is FuncFact.GlobalResult of fn, or nil if no result is memory of a package variable, with
-// FuncFact.OwnFields and FuncFact.GlobalIfNil.
-func (st *state) globalResults(fn *ssa.Function) (out []bool, own, ifNil []ParamPair) {
+// FuncFact.OwnFields.
+func (st *state) globalResults(fn *ssa.Function) (out []bool, own []ParamPair) {
 	for _, b := range fn.Blocks {
 		if len(b.Instrs) == 0 {
 			continue
@@ -552,13 +542,8 @@ func (st *state) globalResults(fn *ssa.Function) (out []bool, own, ifNil []Param
 				}
 			}
 		}
-		for i := range fn.Params {
-			if ssautil.ReturnsUnlessNil(fn, k, i) {
-				ifNil = append(ifNil, ParamPair{k, i})
-			}
-		}
 	}
-	return out, own, ifNil
+	return out, own
 }
 
 // returnsOpenGlobal reports whether v is memory of a package variable that is not guarded and whose

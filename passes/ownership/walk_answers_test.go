@@ -302,6 +302,7 @@ var walkBounds = map[string]string{
 	"onlyInOnce: maxOnceCalls":                         "the write is not taken to be in a sync.Once: errs toward reporting",
 	"afterOnce: maxOnceCalls":                          "the use is not taken to come after a Do: errs toward reporting",
 	"does: maxOnceCalls":                               "as afterOnce",
+	"does: maxHeldPlace":                               "a write that a function makes through a pointer that long is not said to be one: SAFE004 for a filled result may be missing, as it was before that rule (tests/stress/FINDINGS.md)",
 	"handsOut: depth > 3":                              "the function value is taken to hand out what it captured: errs toward reporting a broken promise",
 	"stays: contextUseBudget":                          "the context is taken as one that goes somewhere not known, so the value moves where it is stored: errs toward reporting",
 	"follow: originDepth":                              "answers incomplete and marks its question as cut; the checks that asked report SAFE002-incomplete or SAFE005-incomplete",
@@ -350,6 +351,7 @@ var walkBounds = map[string]string{
 	"sameForAll: maxHeldSteps":                         "the index is taken as one that is another for each caller, and what is there does not count: as heldPlaces",
 	"all: maxHeldPlaces":                               "the fields past the 32nd that lead to memory are left out: as heldPlaces",
 	"stored: maxHeldPlaces":                            "as all",
+	"elem: for range 4":                                "not a walk: a pointer to a map of pointers to a type is the longest type that is looked for",
 	"GobDecode: for range 4":                           "not a walk: a function fact holds four lists of bits and each is decoded",
 }
 
