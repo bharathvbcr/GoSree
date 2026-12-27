@@ -598,7 +598,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.FutureInit = s.futureInit
 			f.FutureWait = s.futureWait
 			f.Strict = st.strictDiff(fn, s)
-			f.Handovers = st.handovers(fn)
+			f.Handovers, f.Started = st.handovers(fn), st.startedUses(fn)
 			if w := st.wrapperOf(fn); w != nil {
 				f.Starts, f.Waits = w.starts, w.waits
 			}

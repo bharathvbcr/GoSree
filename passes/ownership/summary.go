@@ -142,6 +142,8 @@ type FuncFact struct {
 	Strict []byte
 	// Handovers are the arguments the function hands to a function that is an argument too (handover.go).
 	Handovers []handover
+	// Started is what goroutines that the function has started for certain do with its arguments (startedWith).
+	Started []startedUse
 	// GlobalResult[k]: result k may be memory of a package variable that nothing guards and no
 	// //gosree:unsafe accepts, so a write through it in another package is a write to that variable
 	// (globals.go).
@@ -165,7 +167,7 @@ type FuncFact struct {
 // The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
 // follows in this order.
 const (
-	factHandovers    = 1 << 0
+	factHandovers    = 1 << 0 // Handovers and Started
 	factStarts       = 1 << 1
 	factWaits        = 1 << 2
 	factTogether     = 1 << 3 // Together and Apart
@@ -288,7 +290,7 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = appendBoolBits(buf, f.Moves)
 	}
 	more := byte(0)
-	if len(f.Handovers) > 0 {
+	if len(f.Handovers)+len(f.Started) > 0 {
 		more |= factHandovers
 	}
 	if len(f.Starts) > 0 {
@@ -315,8 +317,8 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if more != 0 {
 		buf = append(buf, more)
 	}
-	if len(f.Handovers) > 0 {
-		buf = appendHandovers(buf, f.Handovers)
+	if len(f.Handovers)+len(f.Started) > 0 {
+		buf = appendHandovers(buf, f.Handovers, f.Started)
 	}
 	if len(f.Starts) > 0 {
 		buf = appendStarts(buf, f.Starts)
@@ -485,7 +487,7 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.Moves = nil
 	}
-	f.Handovers, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil
+	f.Handovers, f.Started, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil, nil
 	f.GlobalResult, f.Stores, f.Proven, f.Together, f.Apart = nil, nil, nil, nil, nil
 	if len(rest) == 0 {
 		return nil
@@ -496,7 +498,7 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		return errors.New("unknown FuncFact fields")
 	}
 	if more&factHandovers != 0 {
-		if f.Handovers, rest, err = readHandovers(rest); err != nil {
+		if f.Handovers, f.Started, rest, err = readHandovers(rest); err != nil {
 			return err
 		}
 	}

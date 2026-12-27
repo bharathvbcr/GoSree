@@ -272,8 +272,8 @@ func viaImportedApplyReadOnly() {
 }
 
 // What a helper of another package does with its callback, or with what it hands to a callback, is not reported
-// where the goroutine is waited for. Two races are missed: in unjoined, where what is handed on is a closure
-// and j is what it captures, and in owned, where it is handed to a method of an interface (handover.go).
+// where the goroutine is waited for. It is in unjoined, where what is handed on is a closure and j is what it
+// captures, and in owned, where it is handed to a method of an interface (handover.go).
 func TestImportedForwardThatMayBeJoined(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"fwh/h.go": `package fwh
@@ -335,11 +335,11 @@ func done() {
 	j.N = 1
 }
 
-func unjoined() { j := &Job{}; fwh.Run(func(f func()) { go f() }, func() { j.N++ }); j.N = 1 }
+func unjoined() { j := &Job{}; fwh.Run(func(f func()) { go f() }, func() { j.N++ }); j.N = 1 } // want "SAFE003"
 
 func read() { j := &Job{}; fwh.Put(reader{}, j); j.N = 1 }
 
-func owned() { j := &Job{}; fwh.Put(fwh.Own{}, j); j.N = 1 }
+func owned() { j := &Job{}; fwh.Put(fwh.Own{}, j); j.N = 1 } // want "SAFE003"
 
 func pool(p *sync.Pool) { j := &Job{}; fwh.Pool(p, func() { j.N++ }); j.N = 1 } // want "SAFE003"
 
