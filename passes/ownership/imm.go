@@ -1138,7 +1138,7 @@ func (st *state) validateFrozenFuncs(fns []*ssa.Function) {
 		}
 		if valid {
 			st.frozenFuncObjs[obj.Origin()] = true
-			if st.returnsAlone(g) {
+			if st.returnsAlone(g) && !st.returnsShared(g) {
 				if st.frozenAlone == nil {
 					st.frozenAlone = map[*types.Func]bool{}
 				}
@@ -1171,6 +1171,21 @@ func (st *state) returnsAlone(g *graph) bool {
 		}
 	}
 	return true
+}
+
+// returnsShared is sharesContents for what g.fn returns.
+func (st *state) returnsShared(g *graph) bool {
+	reg := map[*node]bool{}
+	for _, b := range g.fn.Blocks {
+		if ret, ok := lastInstr(b).(*ssa.Return); ok {
+			for _, r := range ret.Results {
+				if n := g.val(r); n != nil {
+					maps.Copy(reg, g.region(n))
+				}
+			}
+		}
+	}
+	return st.sharesContents(g, reg, nil)
 }
 
 // validateFrozenLocals verifies local //gosree:frozen bindings in g.fn using O(V + E) forward
@@ -1296,7 +1311,9 @@ func (st *state) validateFrozenLocals(g *graph) {
 
 		if valid {
 			st.recordFrozenLocal(g.fn, reg, fr)
-			st.shareFrozen(g, freezeIns, reg, fr)
+			if !st.sharesContents(g, reg, fr) {
+				st.shareFrozen(g, freezeIns, reg, fr)
+			}
 		}
 	}
 }
@@ -1340,7 +1357,9 @@ func (st *state) shareInlinedLocals(g *graph) {
 				continue
 			}
 			if n := g.val(frozenVals[pi]); n != nil {
-				st.shareFrozen(g, freezeInstrs[pi], g.region(n), newFrozenRegion(g, freezeInstrs[pi], fp.DirPos))
+				if fr := newFrozenRegion(g, freezeInstrs[pi], fp.DirPos); !st.sharesContents(g, g.region(n), fr) {
+					st.shareFrozen(g, freezeInstrs[pi], g.region(n), fr)
+				}
 			}
 		}
 	}

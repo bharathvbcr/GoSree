@@ -1,0 +1,635 @@
+Race-free //gosree:frozen constructors, each checked with go test -race. TestFrozenPlausible puts the prelude in front of
+each, and expects no SAFE003 where S is read. The first line of each has its imports.
+
+-- prelude --
+type E struct{ N int }
+func (*E) Error() string { return "e" }
+var Kept error = &E{}
+var Def error = &E{}
+func Poke() { for _, k := range []error{Kept, Def} { if e, ok := k.(*E); ok { e.N++ } } }
+func num(v any) int { if e, ok := v.(*E); ok && e != nil { return e.N }; return 0 }
+func numE(e error) int { return num(e) + num(errors.Unwrap(e)) }
+func numN(n Node) (r int) {
+	for b, _ := n.(*Bin); b != nil; b, _ = b.L.(*Bin) {
+		r += numE(b.E)
+		if x, _ := b.R.(*Bin); x != nil { r += numE(x.E); if y, _ := x.R.(*Bin); y != nil { r += numE(y.E) } }
+	}
+	return r
+}
+type Node interface{ node() }
+type Bin struct{ L, R Node; E error }
+func (*Bin) node() {}
+type S struct { Name string; Root Node; Err error; Es []error; M map[string]error; Arr [1]error; pool sync.Pool; ap atomic.Pointer[E]; m sync.Map; c chan error; x *X }
+func (s *S) Read() (n int) {
+	n = numN(s.Root) + numE(s.Err) + numE(s.Arr[0])
+	if p := s.ap.Load(); p != nil { n += p.N }
+	for _, e := range s.Es { n += numE(e) }
+	for _, e := range s.M { n += numE(e) }
+	if v, ok := s.m.Load("a"); ok { n += num(v) }
+	if s.x != nil { n += s.x.N }
+	return n
+}
+type X struct{ N int }
+var KX *X = &X{}
+func PokeX() { KX.N++ }
+var hook = func() {}
+func Hook() { hook() }
+-- copy_any --
+// errors sync sync/atomic
+type V struct{ v any }
+func cp(v any) any { switch x := v.(type) { case map[string]any: m := make(map[string]any, len(x)); for k, e := range x { m[k] = cp(e) }; return m; case []any: l := make([]any, len(x)); for i, e := range x { l[i] = cp(e) }; return l }; return v }
+func (s *S) set(k string, v any) { s.m.Store(k, cp(v)) }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.set("a", map[string]any{"a": 1, "b": []any{1, 2}}); return s }
+-- ctor_nested --
+// errors sync sync/atomic strings
+type reg struct{ mu sync.Mutex; m map[string]error; p sync.Pool }
+type S2 struct{ Name string; r reg }
+//gosree:frozen
+func New(n int) *S { s := &S{Name: "a", pool: sync.Pool{New: func() any { return &strings.Builder{} }}}; return s }
+-- errf_multi --
+// errors sync sync/atomic fmt strconv
+func (s *S) errorf(f string, xs ...any) { s.Es = append(s.Es, fmt.Errorf(f, xs...)) }
+func errf(f string, xs ...any) error { return fmt.Errorf(f, xs...) }
+//gosree:frozen
+func New(n int) *S { s := &S{}; _, err := strconv.Atoi("z"); s.errorf("a: %w", err); s.Err = err; return s }
+-- errf_named --
+// errors sync sync/atomic fmt strconv time
+func (s *S) errorf(f string, xs ...any) { s.Es = append(s.Es, fmt.Errorf(f, xs...)) }
+func errf(f string, xs ...any) error { return fmt.Errorf(f, xs...) }
+type Kind int
+func (k Kind) String() string { return strconv.Itoa(int(k)) }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.errorf("kind %v at %v", Kind(n), time.Second); return s }
+-- errf_ptrstruct --
+// errors sync sync/atomic fmt
+func (s *S) errorf(f string, xs ...any) { s.Es = append(s.Es, fmt.Errorf(f, xs...)) }
+func errf(f string, xs ...any) error { return fmt.Errorf(f, xs...) }
+type tok struct{ s string; pos int }
+//gosree:frozen
+func New(n int) *S { s := &S{}; t := tok{"a", 1}; s.errorf("tok %v", t); return s }
+-- errf_url --
+// errors sync sync/atomic fmt net/url
+func (s *S) errorf(f string, xs ...any) { s.Es = append(s.Es, fmt.Errorf(f, xs...)) }
+func errf(f string, xs ...any) error { return fmt.Errorf(f, xs...) }
+//gosree:frozen
+func New(n int) *S { s := &S{}; _, err := url.Parse(":"); s.errorf("url %s: %w", ":", err); return s }
+-- litrec_node --
+// errors sync sync/atomic
+//gosree:frozen
+func New(n int) *S { s := &S{}; var build func(int) Node; build = func(d int) Node { if d == 0 { return &Bin{} }; return &Bin{L: build(d-1), R: build(d-1)} }; s.Root = build(n); return s }
+-- must --
+// errors sync sync/atomic strconv
+func must[T any](v T, err error) T { if err != nil { panic(err) }; return v }
+//gosree:frozen
+func New(n int) *S { s := &S{Name: must(strconv.Unquote(`"a"`))}; s.Es = append(s.Es, must(errors.New("a"), nil)); return s }
+-- mval_each --
+// errors sync sync/atomic fmt
+func (s *S) add(k string) { s.M[k] = fmt.Errorf("bad %s", k) }
+func each(l []string, f func(string)) { for _, x := range l { f(x) } }
+//gosree:frozen
+func New(n int) *S { s := &S{M: map[string]error{}}; each([]string{"a", "b"}, s.add); return s }
+-- parse_ctxnode --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.errs = append(p.errs, fmt.Errorf(f, xs...)) }
+func (p *parser) block(parent *Bin) { for { t := p.next(); if t == "" || t == ")" { return }; c := &Bin{}; if t == "?" { c.E = fmt.Errorf("bad %d", p.pos) }; parent.R = c; if t == "(" { p.block(c) } } }
+//gosree:frozen
+func New(n int) *S { p := &parser{toks: strings.Fields("a ( b ? ) c")}; s := &S{}; r := &Bin{}; p.block(r); s.Root = r; return s }
+-- parse_err2 --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.errs = append(p.errs, fmt.Errorf(f, xs...)) }
+func (p *parser) expr() (Node, error) { l, err := p.term(); if err != nil { return nil, err }; for p.peek() == "+" { p.next(); r, err := p.term(); if err != nil { return nil, err }; l = &Bin{L: l, R: r} }; return l, nil }
+func (p *parser) term() (Node, error) { switch t := p.next(); t { case "(": e, err := p.expr(); if err != nil { return nil, fmt.Errorf("in parens: %w", err) }; p.next(); return e, nil; case "?", "": return nil, fmt.Errorf("bad %q at %d", t, p.pos) }; return &Bin{}, nil }
+//gosree:frozen
+func New(n int) *S { p := &parser{toks: strings.Fields("a + ( b + c ) + ?")}; s := &S{}; s.Root, s.Err = p.expr(); return s }
+-- parse_interr --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.errs = append(p.errs, fmt.Errorf(f, xs...)) }
+func (p *parser) expr() Node { l := p.term(); for p.peek() == "+" { p.next(); l = &Bin{L: l, R: p.term()} }; return l }
+func (p *parser) term() Node { l := p.fact(); for p.peek() == "*" { p.next(); l = &Bin{L: l, R: p.fact()} }; return l }
+func (p *parser) fact() Node { switch t := p.next(); t { case "(": e := p.expr(); if x := p.next(); x != ")" { p.errorf("want ), got %q", x) }; return e; case "?", "": p.errorf("bad %q at %d", t, p.pos); return nil; default: return &Bin{} } }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &parser{toks: strings.Fields("a + ( b * c")}; s.Root = p.expr(); if len(p.errs) > 0 { s.Err = errors.Join(p.errs...) }; return s }
+-- parse_mut_parent --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.errs = append(p.errs, fmt.Errorf(f, xs...)) }
+func (p *parser) block(parent *Bin) { for { t := p.next(); if t == "" || t == ")" { return }; p.item(parent, t) } }
+func (p *parser) item(parent *Bin, t string) { c := &Bin{}; if t == "?" { c.E = fmt.Errorf("bad %d", p.pos) }; parent.R = c; if t == "(" { p.block(c) } }
+//gosree:frozen
+func New(n int) *S { p := &parser{toks: strings.Fields("a ( b ? ) c")}; s := &S{}; r := &Bin{}; p.block(r); s.Root = r; return s }
+-- parse_panic --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { panic(fmt.Errorf(f, xs...)) }
+func (p *parser) expr() Node { l := p.term(); for p.peek() == "+" { p.next(); l = &Bin{L: l, R: p.term()} }; return l }
+func (p *parser) term() Node { l := p.fact(); for p.peek() == "*" { p.next(); l = &Bin{L: l, R: p.fact()} }; return l }
+func (p *parser) fact() Node { switch t := p.next(); t { case "(": e := p.expr(); if x := p.next(); x != ")" { p.errorf("want ), got %q", x) }; return e; case "?", "": p.errorf("bad %q at %d", t, p.pos); return nil; default: return &Bin{} } }
+func (p *parser) recover(err *error) { if r := recover(); r != nil { e, ok := r.(error); if !ok { panic(r) }; *err = e } }
+func parse(src string) (n Node, err error) { p := &parser{toks: strings.Fields(src)}; defer p.recover(&err); return p.expr(), nil }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.Root, s.Err = parse("a + b"); return s }
+-- tbl_append --
+// errors sync sync/atomic io
+//gosree:frozen
+func New(n int) *S { s := &S{}; t := []error{io.EOF}; if n > 1 { t = append(t, errors.New("x")) }; for _, e := range t { s.Es = append(s.Es, e) }; return s }
+-- tbl_checks --
+// errors sync sync/atomic fmt
+//gosree:frozen
+func New(n int) *S { s := &S{}; for _, c := range []struct{ ok bool; err error }{{n > 5, errors.New("small")}, {n < 0, fmt.Errorf("neg %d", n)}} { if c.ok { s.Es = append(s.Es, c.err) } }; return s }
+-- tbl_node --
+// errors sync sync/atomic io
+//gosree:frozen
+func New(n int) *S { s := &S{}; for _, c := range []struct{ k string; n Node }{{"a", &Bin{}}, {"b", &Bin{E: io.EOF}}} { if c.k == "b" { s.Root = c.n } }; return s }
+-- tbl_sorted --
+// errors sync sync/atomic io sort
+//gosree:frozen
+func New(n int) *S { s := &S{}; t := []error{io.EOF, errors.New("a")}; sort.Slice(t, func(i, j int) bool { return t[i].Error() < t[j].Error() }); for _, e := range t { s.Es = append(s.Es, e) }; return s }
+-- validate --
+// errors sync sync/atomic fmt
+func (s *S) errorf(f string, xs ...any) { s.Es = append(s.Es, fmt.Errorf(f, xs...)) }
+func errf(f string, xs ...any) error { return fmt.Errorf(f, xs...) }
+type Cfg struct{ Port int; Kids []*Cfg }
+func (s *S) check(c *Cfg, path string) { if c.Port < 0 { s.errorf("%s: port %d", path, c.Port) }; for i, k := range c.Kids { s.check(k, fmt.Sprintf("%s.%d", path, i)) } }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.check(&Cfg{Port: -1, Kids: []*Cfg{{Port: -2}}}, "root"); s.Err = errors.Join(s.Es...); return s }
+-- walkdir_mval --
+// errors sync sync/atomic fmt path/filepath io/fs
+func (s *S) visit(p string, d fs.DirEntry, err error) error { if err != nil { s.Es = append(s.Es, fmt.Errorf("walk %s", p)); return nil }; return nil }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.Err = filepath.WalkDir("/nonexist", s.visit); return s }
+-- cp_direct --
+// errors sync sync/atomic
+func cp(m map[string]any) map[string]any { o := make(map[string]any, len(m)); for k, v := range m { if x, ok := v.(map[string]any); ok { v = cp(x) }; o[k] = v }; return o }
+type C struct{ m map[string]any; c chan int }
+//gosree:frozen
+func New(n int) *S { s := &S{}; c := &C{m: cp(map[string]any{"a": 1})}; s.m.Store("c", len(c.m)); return s }
+-- cp_ret --
+// errors sync sync/atomic
+func cp(v any) any { switch x := v.(type) { case map[string]any: m := make(map[string]any, len(x)); for k, e := range x { m[k] = cp(e) }; return m; case []any: l := make([]any, len(x)); for i, e := range x { l[i] = cp(e) }; return l }; return v }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.m.Store("a", cp(map[string]any{"a": 1})); return s }
+-- i0 --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.errs = append(p.errs, fmt.Errorf(f, xs...)) }
+func (p *parser) expr() Node { l := p.term(); for p.peek() == "+" { p.next(); l = &Bin{L: l, R: p.term()} }; return l }
+func (p *parser) term() Node { l := p.fact(); for p.peek() == "*" { p.next(); l = &Bin{L: l, R: p.fact()} }; return l }
+func (p *parser) fact() Node { switch t := p.next(); t { case "(": e := p.expr(); if x := p.next(); x != ")" { p.errorf("want ), got %q", x) }; return e; case "?", "": p.errorf("bad %q at %d", t, p.pos); return nil; default: return &Bin{} } }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &parser{toks: strings.Fields("a + ( b * c")}; s.Root = p.expr(); if len(p.errs) > 0 { s.Err = errors.Join(p.errs...) }; return s }
+-- i_first --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.errs = append(p.errs, fmt.Errorf(f, xs...)) }
+func (p *parser) expr() Node { l := p.term(); for p.peek() == "+" { p.next(); l = &Bin{L: l, R: p.term()} }; return l }
+func (p *parser) term() Node { l := p.fact(); for p.peek() == "*" { p.next(); l = &Bin{L: l, R: p.fact()} }; return l }
+func (p *parser) fact() Node { switch t := p.next(); t { case "(": e := p.expr(); if x := p.next(); x != ")" { p.errorf("want ), got %q", x) }; return e; case "?", "": p.errorf("bad %q at %d", t, p.pos); return nil; default: return &Bin{} } }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &parser{toks: strings.Fields("a + ( b * c")}; s.Root = p.expr(); if len(p.errs) > 0 { s.Err = p.errs[0] }; return s }
+-- i_mut2 --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.errs = append(p.errs, fmt.Errorf(f, xs...)) }
+func (p *parser) expr() Node { if p.next() == "" { p.errorf("eof"); return nil }; return &Bin{L: p.term()} }
+func (p *parser) term() Node { if p.next() == "" { p.errorf("eof"); return nil }; return &Bin{L: p.expr()} }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &parser{toks: strings.Fields("a + ( b * c")}; s.Root = p.expr(); return s }
+-- i_mut2_loop --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.errs = append(p.errs, fmt.Errorf(f, xs...)) }
+func (p *parser) expr() Node { l := p.term(); for p.peek() == "+" { p.next(); l = &Bin{L: l, R: p.term()} }; return l }
+func (p *parser) term() Node { if p.next() == "(" { return p.expr() }; p.errorf("a"); return &Bin{} }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &parser{toks: strings.Fields("a + ( b * c")}; s.Root = p.expr(); return s }
+-- i_mut2_one --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.errs = append(p.errs, fmt.Errorf(f, xs...)) }
+func (p *parser) expr() Node { return &Bin{L: p.term()} }
+func (p *parser) term() Node { if p.next() == "(" { return p.expr() }; p.errorf("a"); return &Bin{} }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &parser{toks: strings.Fields("a + ( b * c")}; s.Root = p.expr(); return s }
+-- i_new --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.errs = append(p.errs, errors.New(fmt.Sprintf(f, xs...))) }
+func (p *parser) expr() Node { l := p.term(); for p.peek() == "+" { p.next(); l = &Bin{L: l, R: p.term()} }; return l }
+func (p *parser) term() Node { l := p.fact(); for p.peek() == "*" { p.next(); l = &Bin{L: l, R: p.fact()} }; return l }
+func (p *parser) fact() Node { switch t := p.next(); t { case "(": e := p.expr(); if x := p.next(); x != ")" { p.errorf("want ), got %q", x) }; return e; case "?", "": p.errorf("bad %q at %d", t, p.pos); return nil; default: return &Bin{} } }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &parser{toks: strings.Fields("a + ( b * c")}; s.Root = p.expr(); if len(p.errs) > 0 { s.Err = errors.Join(p.errs...) }; return s }
+-- i_noerr_expr --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.errs = append(p.errs, fmt.Errorf(f, xs...)) }
+func (p *parser) expr() Node { l := p.term(); for p.peek() == "+" { p.next(); l = &Bin{L: l, R: p.term()} }; return l }
+func (p *parser) term() Node { l := p.fact(); for p.peek() == "*" { p.next(); l = &Bin{L: l, R: p.fact()} }; return l }
+func (p *parser) fact() Node { switch t := p.next(); t { case "(": e := p.expr(); p.next(); return e; case "?", "": return nil; default: return &Bin{} } }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &parser{toks: strings.Fields("a + ( b * c")}; s.Root = p.expr(); if len(p.errs) > 0 { s.Err = errors.Join(p.errs...) }; return s }
+-- i_nojoin --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.errs = append(p.errs, fmt.Errorf(f, xs...)) }
+func (p *parser) expr() Node { l := p.term(); for p.peek() == "+" { p.next(); l = &Bin{L: l, R: p.term()} }; return l }
+func (p *parser) term() Node { l := p.fact(); for p.peek() == "*" { p.next(); l = &Bin{L: l, R: p.fact()} }; return l }
+func (p *parser) fact() Node { switch t := p.next(); t { case "(": e := p.expr(); if x := p.next(); x != ")" { p.errorf("want ), got %q", x) }; return e; case "?", "": p.errorf("bad %q at %d", t, p.pos); return nil; default: return &Bin{} } }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &parser{toks: strings.Fields("a + ( b * c")}; s.Root = p.expr(); return s }
+-- i_nojoin_n --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.errs = append(p.errs, fmt.Errorf(f, xs...)) }
+func (p *parser) expr() Node { l := p.term(); for p.peek() == "+" { p.next(); l = &Bin{L: l, R: p.term()} }; return l }
+func (p *parser) term() Node { l := p.fact(); for p.peek() == "*" { p.next(); l = &Bin{L: l, R: p.fact()} }; return l }
+func (p *parser) fact() Node { switch t := p.next(); t { case "(": e := p.expr(); if x := p.next(); x != ")" { p.errorf("want ), got %q", x) }; return e; case "?", "": p.errorf("bad %q at %d", t, p.pos); return nil; default: return &Bin{} } }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &parser{toks: strings.Fields("a + ( b * c")}; s.Root = p.expr(); if len(p.errs) > 0 { s.Name = "bad" }; return s }
+-- i_nonrec --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.errs = append(p.errs, fmt.Errorf(f, xs...)) }
+func (p *parser) expr() Node { if p.next() == "" { p.errorf("eof") }; return &Bin{} }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &parser{toks: strings.Fields("a + ( b * c")}; s.Root = p.expr(); if len(p.errs) > 0 { s.Err = errors.Join(p.errs...) }; return s }
+-- i_perr1 --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; err error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.err = fmt.Errorf(f, xs...) }
+func (p *parser) expr() Node { return &Bin{L: p.term()} }
+func (p *parser) term() Node { if p.next() == "(" { return p.expr() }; p.errorf("a"); return &Bin{} }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &parser{toks: strings.Fields("a + ( b * c")}; s.Root = p.expr(); return s }
+-- i_selfrec --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.errs = append(p.errs, fmt.Errorf(f, xs...)) }
+func (p *parser) expr() Node { if p.next() == "" { p.errorf("eof"); return nil }; return &Bin{L: p.expr()} }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &parser{toks: strings.Fields("a + ( b * c")}; s.Root = p.expr(); if len(p.errs) > 0 { s.Err = errors.Join(p.errs...) }; return s }
+-- i_selfrec_nojoin --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.errs = append(p.errs, fmt.Errorf(f, xs...)) }
+func (p *parser) expr() Node { if p.next() == "" { p.errorf("eof"); return nil }; return &Bin{L: p.expr()} }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &parser{toks: strings.Fields("a + ( b * c")}; s.Root = p.expr(); return s }
+-- i_syn --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []string }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { p.errs = append(p.errs, fmt.Sprintf(f, xs...)) }
+func (p *parser) expr() Node { l := p.term(); for p.peek() == "+" { p.next(); l = &Bin{L: l, R: p.term()} }; return l }
+func (p *parser) term() Node { l := p.fact(); for p.peek() == "*" { p.next(); l = &Bin{L: l, R: p.fact()} }; return l }
+func (p *parser) fact() Node { switch t := p.next(); t { case "(": e := p.expr(); if x := p.next(); x != ")" { p.errorf("want ), got %q", x) }; return e; case "?", "": p.errorf("bad %q at %d", t, p.pos); return nil; default: return &Bin{} } }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &parser{toks: strings.Fields("a + ( b * c")}; s.Root = p.expr(); if len(p.errs) > 0 { s.Err = errors.New(p.errs[0]) }; return s }
+-- p_inl --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { panic(fmt.Errorf(f, xs...)) }
+func (p *parser) expr() Node { l := p.term(); for p.peek() == "+" { p.next(); l = &Bin{L: l, R: p.term()} }; return l }
+func (p *parser) term() Node { l := p.fact(); for p.peek() == "*" { p.next(); l = &Bin{L: l, R: p.fact()} }; return l }
+func (p *parser) fact() Node { switch t := p.next(); t { case "(": e := p.expr(); if x := p.next(); x != ")" { p.errorf("want ), got %q", x) }; return e; case "?", "": p.errorf("bad %q at %d", t, p.pos); return nil; default: return &Bin{} } }
+func (p *parser) recover(err *error) { if r := recover(); r != nil { e, ok := r.(error); if !ok { panic(r) }; *err = e } }
+func parse(src string) (n Node, err error) { p := &parser{toks: strings.Fields(src)}; defer func() { if r := recover(); r != nil { err = fmt.Errorf("%v", r) } }(); return p.expr(), nil }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.Root, s.Err = parse("a + b"); return s }
+-- p_min --
+// errors sync sync/atomic
+func rec(err *error) { if r := recover(); r != nil { *err = r.(error) } }
+func parse(s string) (n Node, err error) { defer rec(&err); return &Bin{}, nil }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.Root, s.Err = parse("a"); return s }
+-- p_nopanicrec --
+// errors sync sync/atomic fmt strings
+type parser struct { toks []string; pos int; errs []error }
+func (p *parser) next() string { if p.pos >= len(p.toks) { return "" }; t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) peek() string { if p.pos >= len(p.toks) { return "" }; return p.toks[p.pos] }
+func (p *parser) errorf(f string, xs ...any) { panic(fmt.Errorf(f, xs...)) }
+func (p *parser) expr() Node { l := p.term(); for p.peek() == "+" { p.next(); l = &Bin{L: l, R: p.term()} }; return l }
+func (p *parser) term() Node { l := p.fact(); for p.peek() == "*" { p.next(); l = &Bin{L: l, R: p.fact()} }; return l }
+func (p *parser) fact() Node { switch t := p.next(); t { case "(": e := p.expr(); if x := p.next(); x != ")" { p.errorf("want ), got %q", x) }; return e; case "?", "": p.errorf("bad %q at %d", t, p.pos); return nil; default: return &Bin{} } }
+func (p *parser) recover(err *error) { if r := recover(); r != nil { e, ok := r.(error); if !ok { panic(r) }; *err = e } }
+func parse(src string) (n Node, err error) { p := &parser{toks: strings.Fields(src)}; return p.expr(), nil }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.Root, s.Err = parse("a + b"); return s }
+-- a_add --
+// errors sync sync/atomic
+type P struct{ toks []string; errs []error; last error }
+func (p *P) add(e error) { p.errs = append(p.errs, e) }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &P{}; p.add(errors.New("x")); s.Err = p.errs[0]; return s }
+-- a_builder --
+// errors sync sync/atomic
+type B struct{ s *S }
+func (b *B) run() { b.s.Err = errors.New("x") }
+//gosree:frozen
+func New(n int) *S { b := &B{s: &S{}}; b.run(); return b.s }
+-- a_clone --
+// errors sync sync/atomic
+type P struct{ toks []string; errs []error; last error }
+func (p *P) run() { p.errs = append(p.errs, errors.New("x")) }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &P{}; p.run(); s.Es = append(s.Es, p.errs...); return s }
+-- a_errm --
+// errors sync sync/atomic
+type P struct{ toks []string; errs []error; last error }
+func (p *P) run() { p.last = errors.New("x") }
+func (p *P) err() error { return p.last }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &P{}; p.run(); s.Err = p.err(); return s }
+-- a_errw --
+// errors sync sync/atomic io strings
+type ew struct{ w io.Writer; err error }
+func (e *ew) w1(s string) { if e.err != nil { return }; _, e.err = io.WriteString(e.w, s) }
+//gosree:frozen
+func New(n int) *S { s := &S{}; var b strings.Builder; e := &ew{w: &b}; e.w1("a"); e.w1("b"); s.Err = e.err; return s }
+-- a_fnbuild --
+// errors sync sync/atomic
+type P struct{ toks []string; errs []error; last error }
+func (p *P) run() { p.errs = append(p.errs, errors.New("x")) }
+func parse() (Node, error) { p := &P{}; p.run(); return &Bin{}, errors.Join(p.errs...) }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.Root, s.Err = parse(); return s }
+-- a_inline --
+// errors sync sync/atomic
+type P struct{ toks []string; errs []error; last error }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &P{}; p.errs = append(p.errs, errors.New("x")); s.Err = p.errs[0]; return s }
+-- a_join --
+// errors sync sync/atomic
+type P struct{ toks []string; errs []error; last error }
+func (p *P) run() { p.errs = append(p.errs, errors.New("x")) }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &P{}; p.run(); s.Err = errors.Join(p.errs...); return s }
+-- a_last --
+// errors sync sync/atomic
+type P struct{ toks []string; errs []error; last error }
+func (p *P) run() { p.last = errors.New("x") }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &P{}; p.run(); s.Err = p.last; return s }
+-- a_last_E --
+// errors sync sync/atomic
+type P struct{ toks []string; errs []error; last error }
+func (p *P) run() { p.last = &E{} }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &P{}; p.run(); s.Err = p.last; return s }
+-- a_local_slice --
+// errors sync sync/atomic
+type P struct{ toks []string; errs []error; last error }
+func collect(l *[]error) { *l = append(*l, errors.New("x")) }
+//gosree:frozen
+func New(n int) *S { s := &S{}; var l []error; collect(&l); s.Err = errors.Join(l...); return s }
+-- a_node --
+// errors sync sync/atomic
+type P struct{ toks []string; errs []error; last error }
+type PP struct{ root Node }
+func (p *PP) run() { p.root = &Bin{} }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &PP{}; p.run(); s.Root = p.root; return s }
+-- a_ret --
+// errors sync sync/atomic
+type P struct{ toks []string; errs []error; last error }
+func (p *P) run() error { p.last = errors.New("x"); return p.last }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &P{}; s.Err = p.run(); return s }
+-- a_run --
+// errors sync sync/atomic
+type P struct{ toks []string; errs []error; last error }
+func (p *P) run() { p.errs = append(p.errs, errors.New("x")) }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &P{}; p.run(); s.Err = p.errs[0]; return s }
+-- a_run_len --
+// errors sync sync/atomic
+type P struct{ toks []string; errs []error; last error }
+func (p *P) run() { p.errs = append(p.errs, errors.New("x")) }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &P{}; p.run(); if len(p.errs) > 0 { s.Err = p.errs[0] }; return s }
+-- a_scanner --
+// errors sync sync/atomic strings bufio
+func scan(t string) ([]string, error) { sc := bufio.NewScanner(strings.NewReader(t)); var l []string; for sc.Scan() { l = append(l, sc.Text()) }; return l, sc.Err() }
+//gosree:frozen
+func New(n int) *S { s := &S{}; _, s.Err = scan("a"); return s }
+-- a_slices --
+// errors sync sync/atomic slices
+type P struct{ toks []string; errs []error; last error }
+func (p *P) run() { p.errs = append(p.errs, errors.New("x")) }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &P{}; p.run(); s.Es = slices.Clone(p.errs); return s }
+-- a_whole --
+// errors sync sync/atomic
+type P struct{ toks []string; errs []error; last error }
+func (p *P) run() { p.errs = append(p.errs, errors.New("x")) }
+//gosree:frozen
+func New(n int) *S { s := &S{}; p := &P{}; p.run(); s.Es = p.errs; return s }
+-- r_close --
+// errors sync sync/atomic os
+func load() (n Node, err error) { f, err := os.Open("/dev/null"); if err != nil { return nil, err }; defer func() { if e := f.Close(); err == nil { err = e } }(); return &Bin{}, nil }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.Root, s.Err = load(); return s }
+-- r_named --
+// errors sync sync/atomic fmt
+func parse() (n Node, err error) { defer func() { if err != nil { err = fmt.Errorf("parse: %w", err) } }(); return &Bin{}, errors.New("a") }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.Root, s.Err = parse(); return s }
+-- r_recov --
+// errors sync sync/atomic fmt
+func parse() (n Node, err error) { defer func() { if r := recover(); r != nil { err = fmt.Errorf("panic: %v", r) } }(); return &Bin{}, nil }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.Root, s.Err = parse(); return s }
+-- r_recov_str --
+// errors sync sync/atomic
+func parse() (n Node, err error) { defer func() { if r := recover(); r != nil { err = errors.New("panic") } }(); return &Bin{}, nil }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.Root, s.Err = parse(); return s }
+-- d_as --
+// errors sync sync/atomic strconv
+//gosree:frozen
+func New(n int) *S { s := &S{}; _, err := strconv.Atoi("x"); var ne *strconv.NumError; if errors.As(err, &ne) { s.Err = ne.Err }; return s }
+-- d_cfg --
+// errors sync sync/atomic
+type C struct{ T int; Log func(string); Err error }
+type Opt func(*C)
+func WithT(t int) Opt { return func(c *C) { c.T = t } }
+type S9 struct{ c C }
+//gosree:frozen
+func New(n int) *S { var c C; for _, o := range []Opt{WithT(n)} { o(&c) }; return &S{Err: c.Err} }
+-- d_defaults --
+// errors sync sync/atomic
+type C struct{ T int; Err error }
+func (c *C) def() { if c.T == 0 { c.T = 1 }; if c.Err == nil { c.Err = errors.New("d") } }
+//gosree:frozen
+func New(n int) *S { c := C{T: n}; c.def(); return &S{Err: c.Err} }
+-- d_defaults_T --
+// errors sync sync/atomic
+type C struct{ T int; Err error }
+func (c *C) def() { if c.T == 0 { c.T = 1 } }
+//gosree:frozen
+func New(n int) *S { c := C{T: n, Err: errors.New("a")}; c.def(); return &S{Err: c.Err} }
+-- d_defaults_node --
+// errors sync sync/atomic
+type C struct{ T int; Root Node }
+func (c *C) def() { if c.Root == nil { c.Root = &Bin{} } }
+//gosree:frozen
+func New(n int) *S { c := C{T: n}; c.def(); return &S{Root: c.Root} }
+-- d_defaults_node0 --
+// errors sync sync/atomic
+type C struct{ T int; Root Node }
+func (c *C) def() { if c.T == 0 { c.T = 1 } }
+//gosree:frozen
+func New(n int) *S { c := C{T: n, Root: &Bin{}}; c.def(); return &S{Root: c.Root} }
+-- d_defer_reads --
+// errors sync sync/atomic
+func parse() (n Node, err error) { defer func() { if err != nil { println("x") } }(); return &Bin{}, errors.New("a") }
+//gosree:frozen
+func New(n int) *S { s := &S{}; _, s.Err = parse(); return s }
+-- d_defer_set --
+// errors sync sync/atomic
+func parse() (err error) { defer func() { err = errors.New("a") }(); return nil }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.Err = parse(); return s }
+-- d_lexer --
+// errors sync sync/atomic
+type tok struct{ k int; v any }
+type lx struct{ s string; cur tok }
+func (l *lx) next() { l.cur = tok{1, l.s} }
+func (l *lx) val() Node { v := l.cur.v; _ = v; l.next(); return &Bin{} }
+//gosree:frozen
+func New(n int) *S { l := &lx{s: "a"}; l.next(); return &S{Root: l.val()} }
+-- d_lexer_any --
+// errors sync sync/atomic
+type tok struct{ k int; v any }
+type lx struct{ s string; cur tok }
+func (l *lx) next() { l.cur = tok{1, l.s} }
+//gosree:frozen
+func New(n int) *S { l := &lx{s: "a"}; l.next(); s := &S{}; s.m.Store("b", l.cur.v); return s }
+-- d_lit_set --
+// errors sync sync/atomic
+func parse() error { var err error; func() { err = errors.New("a") }(); return err }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.Err = parse(); return s }
+-- d_lit_var --
+// errors sync sync/atomic
+func parse() error { var err error; f := func() { err = errors.New("a") }; f(); f(); return err }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.Err = parse(); return s }
+-- d_named_plain --
+// errors sync sync/atomic
+func parse() (n Node, err error) { n = &Bin{}; err = errors.New("a"); return }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.Root, s.Err = parse(); return s }
+-- d_noerrkept --
+// errors sync sync/atomic
+func parse() (n Node, err error) { defer func() { if r := recover(); r != nil { err = errors.New("x") } }(); return &Bin{}, nil }
+//gosree:frozen
+func New(n int) *S { r, err := parse(); if err != nil { panic(err) }; return &S{Root: r} }
+-- d_once --
+// errors sync sync/atomic
+func parse() error { var err error; var o sync.Once; o.Do(func() { err = errors.New("a") }); return err }
+//gosree:frozen
+func New(n int) *S { s := &S{}; s.Err = parse(); return s }
+-- d_rootonly --
+// errors sync sync/atomic
+func parse() (n Node, err error) { defer func() { if r := recover(); r != nil { n, err = nil, errors.New("x") } }(); return &Bin{}, nil }
+//gosree:frozen
+func New(n int) *S { r, err := parse(); if err != nil { panic(err) }; return &S{Root: r} }
+-- d_tree --
+// errors sync sync/atomic
+type P struct{ cur *Bin; root Node }
+func (p *P) push() { b := &Bin{}; p.cur.R = b; p.cur = b }
+//gosree:frozen
+func New(n int) *S { r := &Bin{}; p := &P{cur: r, root: r}; p.push(); p.push(); return &S{Root: p.root} }
+-- d_unmarshal --
+// errors sync sync/atomic encoding/json
+type C struct{ V any }
+//gosree:frozen
+func New(n int) *S { var c C; if err := json.Unmarshal([]byte(`{"V":1}`), &c); err != nil { panic(err) }; s := &S{}; s.m.Store("b", c.V); return s }
+-- d_walk --
+// errors sync sync/atomic fmt path/filepath io/fs
+//gosree:frozen
+func New(n int) *S { s := &S{}; var errs []error; filepath.WalkDir("/nonexist", func(p string, d fs.DirEntry, err error) error { if err != nil { errs = append(errs, fmt.Errorf("bad %s", p)) }; return nil }); s.Err = errors.Join(errs...); return s }
+-- h_def_struct --
+// errors sync sync/atomic
+type opts struct{ N int; OnErr error; F func() }
+func (o *opts) defaults() { if o.N == 0 { o.N = 4 } }
+type S6 struct{ *S; o opts }
+//gosree:frozen
+func New(n int) *S6 { o := opts{N: n}; o.defaults(); return &S6{S: &S{}, o: o} }
+-- h_fill_any --
+// errors sync sync/atomic strconv
+type row struct{ k string; v any }
+func read(r *row, i int) { r.k = strconv.Itoa(i); r.v = i }
+type C struct{ Name string; V any; M map[string]any; Inner struct{ M map[string]any } }
+type S5 struct{ *S; m map[string]any; v any; c C; cp *C }
+//gosree:frozen
+func New(n int) *S5 { s := &S5{S: &S{}}; s.m = map[string]any{}; for i := range 3 { var r row; read(&r, i); s.m[r.k] = r.v }; return s }
+-- h_token --
+// errors sync sync/atomic
+type token struct{ kind int; val any }
+type lexer struct{ in []string; tok token }
+func (l *lexer) next() { if len(l.in) == 0 { l.tok = token{}; return }; l.tok = token{1, l.in[0]}; l.in = l.in[1:] }
+type C struct{ Name string; V any; M map[string]any; Inner struct{ M map[string]any } }
+type S5 struct{ *S; m map[string]any; v any; c C; cp *C }
+//gosree:frozen
+func New(n int) *S5 { s := &S5{S: &S{}}; l := &lexer{in: []string{"a", "b"}}; s.m = map[string]any{}; for l.next(); l.tok.kind != 0; l.next() { s.m["x"] = l.tok.val }; return s }
+-- h_validate --
+// errors sync sync/atomic fmt
+type opts struct{ N int; errs []error }
+func (o *opts) check() { if o.N > 0 { o.errs = append(o.errs, fmt.Errorf("n %d", o.N)) } }
+//gosree:frozen
+func New(n int) *S { o := &opts{N: n}; o.check(); s := &S{}; for _, e := range o.errs { s.Es = append(s.Es, e) }; return s }
+-- p_recov_err --
+// errors sync sync/atomic fmt
+func parse() (n Node, err error) { defer func() { if r := recover(); r != nil { err = fmt.Errorf("%v", r) } }(); return &Bin{}, nil }
+//gosree:frozen
+func New(n int) *S { r, err := parse(); if err != nil { return nil }; return &S{Root: r} }
+-- p_recov_nil --
+// errors sync sync/atomic fmt
+func parse() (n Node, err error) { defer func() { if r := recover(); r != nil { n = nil; err = fmt.Errorf("%v", r) } }(); return &Bin{}, nil }
+//gosree:frozen
+func New(n int) *S { r, err := parse(); if err != nil { return nil }; return &S{Root: r} }

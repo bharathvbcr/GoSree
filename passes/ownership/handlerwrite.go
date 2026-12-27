@@ -333,7 +333,9 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 	var queue []frame
 	queued := map[frame]bool{}
 	bodies, proven := st.handlerRoots(sp)
+	started := map[*ssa.Function]bool{}
 	for _, h := range bodies {
+		started[h.fn] = true
 		sum := st.summary(h.fn)
 		for v := range h.roots {
 			if i := slices.IndexFunc(h.fn.Params, func(p *ssa.Parameter) bool { return p == v }); i >= 0 && sum.writes(i) {
@@ -409,6 +411,10 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 		queued[cur] = false
 		fn := cur.fn
 		at := func(ins ssa.Instruction) token.Pos { return cur.at(ins, regPos) }
+		// safe reports whether ins may write the shared memory v points to: see handleronce.go.
+		safe := func(ins ssa.Instruction, v ssa.Value) bool {
+			return !started[fn] && st.lockedWrite(fn, ins, v) || st.onceWrite(fn, v)
+		}
 		into := func(callee *ssa.Function, ins ssa.Instruction) frame { return cur.into(callee, ins, regPos) }
 		// Guarded memory found inside new memory (a copy of a guarded list, say) is left to SAFE009.
 		// Where v itself is guarded memory the caller has decided that already.
@@ -493,7 +499,7 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 				if _, guarded := st.slotOf(acc.addr); guarded {
 					return // SAFE009 checks guarded memory at every access
 				}
-				if desc, ok := root(acc.addr); ok && once(at(ins)) {
+				if desc, ok := root(acc.addr); ok && !safe(ins, acc.addr) && once(at(ins)) {
 					st.report(at(ins), HandlerWrite, fmt.Sprintf(
 						"%s is written here by a handler registered with %s%s, which shares it with every concurrent request",
 						desc, sp.via, st.at(regPos)))
@@ -588,7 +594,19 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 			for _, t := range targets {
 				callee := t.fn
 				if len(callee.Blocks) == 0 || !st.followable(callee) {
-					st.checkCalleeWrites(at(ins), cc, callee, func(v ssa.Value) (string, bool) { return given(v, ins) }, sp, regPos, once)
+					sum := st.summary(callee)
+					st.checkCalleeWrites(at(ins), cc, callee, func(v ssa.Value) (string, bool) {
+						desc, ok := given(v, ins)
+						// What the callee keeps it may write later.
+						kept := false
+						for i, a := range cc.Args {
+							kept = kept || a == v && sum.leaks(i)
+						}
+						if ok && !kept && safe(ins, v) {
+							return "", false
+						}
+						return desc, ok
+					}, sp, regPos, once)
 					continue
 				}
 				for i, a := range cc.Args {

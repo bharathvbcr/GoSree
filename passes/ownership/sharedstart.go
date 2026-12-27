@@ -72,6 +72,15 @@ func (st *state) checkSharedStart(g *graph, t transfer) {
 			return
 		}
 	}
+	if callee := call.Common().StaticCallee(); callee != nil && slices.Contains(st.runsAtOnce(callee), ParamPair{t.index, t.index}) {
+		for _, mc := range started {
+			if callee := st.writesFilled(mc); callee != nil {
+				st.report(t.pos, Escapes, fmt.Sprintf("%s is %s but also escapes: it writes what %s returns, which leads to memory that it captured, and the call may run it on more than one goroutine",
+					what, t.what, calleeName(callee)))
+				return
+			}
+		}
+	}
 	if !inlined {
 		return
 	}
@@ -587,6 +596,80 @@ func (st *state) seenToRace(a, b *ssa.MakeClosure) bool {
 	return races && !mayOrder(a.Fn.(*ssa.Function), seen) && !mayOrder(b.Fn.(*ssa.Function), seen)
 }
 
+// writesFilled returns a function that the literal mc calls with memory it captured, and whose result a literal in that
+// function fills with it (fillsResult), if mc writes the memory that is in the result: two goroutines that run mc race.
+// The result itself is new for each of them, so a write to a field of it, or to what mc put in one, does not count
+// (heldPlaces, writesHeld). Neither does it if mc does anything that may order it with another goroutine, nor if it uses
+// a parameter: that may pick another part for each goroutine, or one goroutine that writes.
+//
+//	f := func() { c.View().Labels["a"] = "b" }
+func (st *state) writesFilled(mc *ssa.MakeClosure) *ssa.Function {
+	fn := mc.Fn.(*ssa.Function)
+	if slices.ContainsFunc(fn.Params, func(p *ssa.Parameter) bool { return len(*p.Referrers()) > 0 }) {
+		return nil
+	}
+	g := st.graphOf(fn)
+	captured := func(fv *ssa.FreeVar) bool {
+		return !g.closureBindingSkipped(mc, slices.Index(g.fn.FreeVars, fv))
+	}
+	w := &heldWalk{st: st, active: map[ssa.Value]bool{}, captured: captured}
+	type filled struct {
+		call *ssa.Call
+		held []HeldPlace
+	}
+	var calls []filled
+	orders := false
+	for _, fn := range g.funcs() {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			call, ok := ins.(*ssa.Call)
+			if ok && g.inlineSites[ins] != nil || orders {
+				return
+			}
+			if ok && call.Call.StaticCallee() != nil {
+				callee, args := call.Call.StaticCallee(), call.Call.Args
+				fills := false
+				for i, a := range args {
+					fills = fills || !st.cls.Shareable(a.Type()) && st.fillsResult(callee, i)
+				}
+				var held []HeldPlace
+				for k := range call.Call.Signature().Results().Len() {
+					if fills {
+						for _, h := range w.fromCallee(g, callee, k, args) {
+							h.Result = k
+							held = append(held, h)
+						}
+					}
+				}
+				if len(held) > 0 {
+					calls = append(calls, filled{call, held})
+					return
+				}
+			}
+			orders = insMayOrder(ins, map[*ssa.Function]bool{})
+		})
+	}
+	if orders {
+		return nil
+	}
+	asked := map[heldAsk]bool{}
+	for _, c := range calls {
+		for k := range c.call.Call.Signature().Results().Len() {
+			var places []string
+			for _, h := range c.held {
+				if h.Result == k {
+					places = append(places, h.Path)
+				}
+			}
+			for _, r := range resultsOf(c.call, k) {
+				if st.writesHeld(g, c.call, r, places, captured, asked) {
+					return c.call.Call.StaticCallee()
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // placeUsed is memory that a function literal uses: the steps from a variable it captured.
 type placeUsed struct {
 	root  ssa.Value // as the function that makes the literal has it
@@ -723,6 +806,8 @@ type paramRun struct {
 	arg    int
 	// call is the call of the parameter, in fn or in the literal that ins starts, if it is not ins that calls it.
 	call ssa.CallInstruction
+	// given: call does not call the parameter, but a function that is given it.
+	given bool
 }
 
 // runsOfParam returns where fn runs parameter i. all is false if it may be run in some other way too.
@@ -773,7 +858,8 @@ func (st *state) runsOfParam(fn *ssa.Function, i int) (runs []paramRun, all bool
 				}
 			case ssa.CallInstruction:
 				if at != nil { // in a literal that fn starts
-					if ref.Common().Value != v || slices.Contains(ref.Common().Args, v) {
+					given := ref.Common().Value != v
+					if given || slices.Contains(ref.Common().Args, v) {
 						all = false
 					} else if _, ok := ref.(*ssa.Go); ok {
 						all = false
@@ -788,7 +874,7 @@ func (st *state) runsOfParam(fn *ssa.Function, i int) (runs []paramRun, all bool
 						}
 						waits = waits || ins != ref && insMayOrder(ins, map[*ssa.Function]bool{})
 					})
-					add(paramRun{ins: at, spawn: true, waits: waits, call: ref})
+					add(paramRun{ins: at, spawn: true, waits: waits, call: ref, given: given})
 					continue
 				}
 				cc := ref.Common()
@@ -878,6 +964,41 @@ func seenTogether(from, to []paramRun) bool {
 	return slices.ContainsFunc(from, func(a paramRun) bool {
 		return a.spawn && !a.waits && slices.ContainsFunc(to, func(b paramRun) bool { return !b.waits && reachesUnsynced(a.ins, b.ins) })
 	})
+}
+
+// runsAtOnce returns FuncFact.AtOnce of fn. A function that is given the parameter may lock, wait or use a sync.Once
+// around the call, so only a run by fn itself counts, or a callee that runs it at once in one call.
+func (st *state) runsAtOnce(fn *ssa.Function) []ParamPair {
+	fn = canonicalBodyFn(fn)
+	if len(fn.Blocks) == 0 {
+		var f FuncFact
+		if obj, ok := fn.Object().(*types.Func); ok && obj.Pkg() != st.pass.Pkg && st.pass.ImportObjectFact(obj.Origin(), &f) && !f.Unknown {
+			return f.AtOnce
+		}
+		return nil
+	}
+	if out, ok := st.atOnce[fn]; ok {
+		return out
+	}
+	if st.atOnce == nil {
+		st.atOnce = map[*ssa.Function][]ParamPair{}
+	}
+	st.atOnce[fn] = nil // what a recursive call finds
+	var out []ParamPair
+	for _, p := range st.runsTogether(fn) {
+		if p.A != p.B {
+			continue
+		}
+		runs, _ := st.runsOfParam(fn, p.A)
+		direct := slices.DeleteFunc(slices.Clone(runs), func(r paramRun) bool { return r.callee != nil || r.given })
+		if seenTogether(direct, direct) || slices.ContainsFunc(runs, func(r paramRun) bool {
+			return r.callee != nil && slices.Contains(st.runsAtOnce(r.callee), ParamPair{r.arg, r.arg})
+		}) {
+			out = append(out, p)
+		}
+	}
+	st.atOnce[fn] = out
+	return out
 }
 
 // calleeRunsBoth reports whether one call hands on both parameters to a function that runs them at the same time.

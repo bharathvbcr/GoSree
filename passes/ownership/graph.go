@@ -131,6 +131,8 @@ func (s *inlineSite) iterates(v ssa.Value) bool { return s.isRange && s.call.Cal
 
 type graph struct {
 	localReaches map[*ssa.Function]*cfgReach // see localReach
+	// leftOut are pairs of classes that a call of an interface method joins, which the graph leaves apart (leaveOut).
+	leftOut [][2]*node
 	// strict: the graph is for strictSummary.
 	strict     bool
 	st         *state
@@ -2147,8 +2149,20 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			g.read(ins, a, "passed to interface method "+cc.Method.Name()+", which may read it")
 		}
 		wantsResult := result != nil && (!hasContract || !rc.freshResult)
-		if !g.strict {
+		inLiteral := g.inlineCallee[ins.Parent()] != nil
+		if !g.strict && complete {
+			for k, s := range sums {
+				sums[k] = g.st.withoutCopies(targets[k], s)
+			}
+		}
+		if !g.strict && !(inLiteral && complete) {
 			// What the methods join is left out: sb would count as p after io.Writer(&sb).Write(p), which copies p.
+			// In a literal that is called in place it is not, or what the literal does would go unseen.
+			if complete {
+				for _, s := range sums {
+					g.leaveOut(append([]ssa.Value{cc.Value}, cc.Args...), cc.Signature().Results().Len(), s, result)
+				}
+			}
 			if wantsResult {
 				g.add(g.val(result), ev(evForeign, ins, "result of interface method "+cc.Method.Name()))
 			}
@@ -2156,6 +2170,9 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		}
 		indirect := g.st.ifaceCallCache[cc].indirect
 		for k, s := range sums {
+			if !g.strict {
+				s = g.withoutNil(ins, cc.Args, s)
+			}
 			g.linkInvoke(ins, cc, s, indirect[targets[k]], result, desc, func(pos int) bool {
 				if pos == 0 || pos > len(cc.Args) {
 					return pos == 0 && !promised.leaks(0)
@@ -2333,6 +2350,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		g.releasesGlobal = true
 	}
 	g.link(cc, sum, result, skipSpawned, published, rc)
+	g.linkLeftOut(ins, cc, sum, result, skipSpawned)
 	var ranHere *literalEffect
 	if mc, ok := cc.Value.(*ssa.MakeClosure); ok {
 		ranHere = g.onlyRun(mc)
@@ -2521,6 +2539,7 @@ func (g *graph) callOfKnown(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.
 			g.releasesGlobal = true
 		}
 		g.link(cc, sums[k], result, nil, published, rc)
+		g.linkLeftOut(ins, cc, sums[k], result, nil)
 		if obj, ok := t.fn.Object().(*types.Func); ok {
 			if name, sp, ok := spawners.LookupFunc(obj); ok && sp.CallbackArg < len(cc.Args) {
 				if _, exists := spawned[sp.CallbackArg]; !exists {
@@ -3318,6 +3337,189 @@ func (g *graph) linkArgs(args []ssa.Value, results int, sum *summary, result ssa
 			g.union(a, b)
 		}
 	}
+}
+
+// linkLeftOut deals with what a callee with summary sum joins by calls of interface methods (summary.leftOut). A
+// literal that is called in place joins it. Elsewhere it stays left out, and is handed on to the callers.
+func (g *graph) linkLeftOut(ins ssa.Instruction, cc *ssa.CallCommon, sum *summary, result ssa.Value, skip func(int) bool) {
+	if g.strict || len(sum.leftOut) == 0 {
+		return
+	}
+	only := &summary{links: sum.leftOut, transferParam: sum.transferParam}
+	if g.inlineCallee[ins.Parent()] == nil {
+		g.leaveOut(cc.Args, cc.Signature().Results().Len(), only, result)
+		return
+	}
+	g.linkArgs(cc.Args, cc.Signature().Results().Len(), only, result, func(pos int) bool { return skip != nil && skip(pos) })
+}
+
+// leaveOut takes note of what a callee given args would join (linkArgs), without joining it.
+func (g *graph) leaveOut(args []ssa.Value, results int, sum *summary, result ssa.Value) {
+	at := func(pos, depth int) *node {
+		var v ssa.Value
+		switch {
+		case pos < len(args):
+			v = args[pos]
+		case pos >= len(args)+results || result == nil:
+		case results > 1:
+			v = extractOfResult(result, pos-len(args))
+		default:
+			v = result
+		}
+		if v == nil {
+			return nil
+		}
+		return g.valAt(v, depth)
+	}
+	for _, l := range sum.links {
+		if a, b := at(l.A, l.DepthA), at(l.B, l.DepthB); a != nil && b != nil && l.A != l.B {
+			g.leftOut = append(g.leftOut, [2]*node{a, b})
+		}
+	}
+}
+
+// leftOutLinks returns what was left out (leaveOut) as links of the parameters and results of g's function.
+func (g *graph) leftOutLinks() []Link {
+	if len(g.leftOut) == 0 {
+		return nil
+	}
+	type place struct{ pos, depth int }
+	places := map[*node][]place{}
+	add := func(pos int, v ssa.Value) {
+		for d, n := range g.pointsTo(g.val(v)) {
+			places[n.Find()] = append(places[n.Find()], place{pos, d})
+		}
+	}
+	for i, p := range g.fn.Params {
+		if g.val(p) != nil {
+			add(i, p)
+		}
+	}
+	for _, b := range g.fn.Blocks {
+		if ret, ok := lastInstr(b).(*ssa.Return); ok {
+			for k, r := range ret.Results {
+				if g.val(r) != nil {
+					add(len(g.fn.Params)+k, r)
+				}
+			}
+		}
+	}
+	var out []Link
+	for _, pair := range g.leftOut {
+		for _, a := range places[pair[0].Find()] {
+			for _, b := range places[pair[1].Find()] {
+				if a.pos != b.pos {
+					out = append(out, newLink(a.pos, a.depth, b.pos, b.depth))
+				}
+			}
+		}
+	}
+	return mergeLinks(nil, out)
+}
+
+// withoutCopies returns s, the summary of fn, with all that fn joins, also by calls of interface methods, but for
+// arguments of which it only copies the elements.
+func (st *state) withoutCopies(fn *ssa.Function, s *summary) *summary {
+	if s.pessimistic || len(s.links)+len(s.leftOut) == 0 {
+		return s
+	}
+	c := *s
+	c.links = slices.DeleteFunc(mergeLinks(s.links, s.leftOut), func(l Link) bool {
+		return l.A != l.B && (st.onlyCopies(fn, l.A) || st.onlyCopies(fn, l.B))
+	})
+	c.leftOut = nil
+	return &c
+}
+
+// withoutNil returns sum, the summary of a method that ins calls with args, without the links to what the fields of a new
+// struct lead to that has none set. A method that stores a copy of the struct (c := *j; s.m[j.ID] = &c) shares only that.
+func (g *graph) withoutNil(ins ssa.Instruction, args []ssa.Value, sum *summary) *summary {
+	empty := func(pos, depth int) bool {
+		return depth > 0 && pos > 0 && pos <= len(args) && !sum.writes(pos) && g.st.fieldsAllNil(args[pos-1], ins)
+	}
+	c := *sum
+	c.links = slices.DeleteFunc(slices.Clone(sum.links), func(l Link) bool { return empty(l.A, l.DepthA) || empty(l.B, l.DepthB) })
+	return &c
+}
+
+// fieldsAllNil reports whether v is a new struct whose fields that can lead to memory are all left nil: nothing is stored
+// in them, and v goes nowhere but to at, the call it is asked for, and to other goroutines.
+func (st *state) fieldsAllNil(v ssa.Value, at ssa.Instruction) bool {
+	a, ok := v.(*ssa.Alloc)
+	if !ok || !isStructType(pointedTo(a.Type())) {
+		return false
+	}
+	return !slices.ContainsFunc(*a.Referrers(), func(ref ssa.Instruction) bool {
+		switch x := ref.(type) {
+		case *ssa.DebugRef, *ssa.Send:
+			return false
+		case *ssa.FieldAddr:
+			return slices.ContainsFunc(*x.Referrers(), func(ref ssa.Instruction) bool {
+				switch u := ref.(type) {
+				case *ssa.DebugRef, *ssa.UnOp:
+					return false
+				case *ssa.Store:
+					return u.Addr != x || !st.cls.Shareable(u.Val.Type())
+				}
+				return true
+			})
+		}
+		return ref != at
+	})
+}
+
+// onlyCopies reports whether parameter i of fn is a slice whose elements lead to no memory, and fn does no more with
+// it than to read and copy them, as (*strings.Builder).Write does. The graph takes the copy for the slice.
+func (st *state) onlyCopies(fn *ssa.Function, i int) bool {
+	fn = fillBody(fn)
+	if len(fn.Blocks) == 0 { // and no Params
+		strict, k := st.summary(fn).strict, i
+		if fn.Signature.Recv() != nil {
+			k--
+		}
+		return i < len(strict) && strict[i] == strictClean && k >= 0 && k < fn.Signature.Params().Len() &&
+			st.plainSlice(fn.Signature.Params().At(k).Type())
+	}
+	if i >= len(fn.Params) || !st.plainSlice(fn.Params[i].Type()) {
+		return false
+	}
+	p := fn.Params[i]
+	if copies, ok := st.copies[p]; ok {
+		return copies
+	}
+	if st.copies == nil {
+		st.copies = map[*ssa.Parameter]bool{}
+	}
+	st.copies[p] = false              // for a function that calls itself
+	var copied func(v ssa.Value) bool // v is the slice, or a part of it
+	copied = func(v ssa.Value) bool {
+		return !slices.ContainsFunc(*v.Referrers(), func(ref ssa.Instruction) bool {
+			switch ref := ref.(type) {
+			case *ssa.DebugRef, *ssa.IndexAddr, *ssa.BinOp:
+				return false
+			case *ssa.Slice:
+				return !copied(ref)
+			case *ssa.Convert:
+				return false // to a string
+			case *ssa.Call:
+				k := slices.Index(ref.Call.Args, v)
+				if b, ok := ref.Call.Value.(*ssa.Builtin); ok {
+					return b.Name() == "append" && k == 0
+				}
+				callee := ref.Call.StaticCallee()
+				return callee == nil || k < 0 || slices.Contains(ref.Call.Args[k+1:], v) || !st.onlyCopies(callee, k)
+			}
+			return true
+		})
+	}
+	st.copies[p] = copied(p)
+	return st.copies[p]
+}
+
+// plainSlice reports whether t is a slice whose elements lead to no memory.
+func (st *state) plainSlice(t types.Type) bool {
+	_, ok := t.Underlying().(*types.Slice)
+	return ok && st.plainElems(t)
 }
 
 // linkInvoke is link for the interface call cc of method target with summary sum. The receiver is argument 0.

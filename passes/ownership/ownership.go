@@ -38,6 +38,7 @@ import (
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/kinds"
 	"github.com/bharathvbcr/gosree/internal/spawners"
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // Rule categories.
@@ -95,7 +96,7 @@ var Analyzer = &analysis.Analyzer{
 	Doc:       "check moves of memory between goroutines, package-variable mutation, //gosree:imm types, handler writes, atomic discipline, promises of interface methods, and borrow escapes (SAFE002-SAFE006, SAFE008-SAFE011, CAP003)",
 	Run:       run,
 	Requires:  []*analysis.Analyzer{annot.Analyzer, buildssa.Analyzer},
-	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(FrozenFact), new(InterfaceFact), new(GlobalFact), new(IfaceEffectFact), new(GlobalVarFact)},
+	FactTypes: []analysis.Fact{new(FuncFact), new(ImmFact), new(FrozenFact), new(InterfaceFact), new(GlobalFact), new(IfaceEffectFact), new(GlobalVarFact), new(ErrorsFact)},
 	// Stats is returned so harnesses can count escape hatches without parsing output.
 	ResultType: reflect.TypeFor[*Stats](),
 }
@@ -205,11 +206,13 @@ type state struct {
 	guardSums      *guardState
 	contracts      *contractIndex
 	globalWrites   map[*ssa.Global][]token.Pos
+	private        ssautil.Private // privateMemory
 	mutatedGlobals map[*ssa.Global]bool
-	foreignWrites  []foreignWrite            // writes to variables of other packages (globals_foreign.go)
-	stores         map[*ssa.Function][]bool  // storesTo
-	fills          *fillState                // fillsResult
-	localUses      map[*ssa.Alloc]*localUses // localstores.go
+	foreignWrites  []foreignWrite                // writes to variables of other packages (globals_foreign.go)
+	stores         map[*ssa.Function][]bool      // storesTo
+	fills          *fillState                    // fillsResult
+	held           map[*ssa.Function][]HeldPlace // heldPlaces
+	localUses      map[*ssa.Alloc]*localUses     // localstores.go
 	localLoads     map[localLoadKey]localValues
 	openGlobals    map[*ssa.Global]bool // openOrigin
 	leads          map[leadKey]memUse   // leadsBy
@@ -279,6 +282,11 @@ type state struct {
 	effectStack []effectKey
 	effectIns   map[*graph][]ssa.Instruction
 
+	// flows is for flowOf, notSentinels for isSentinel and writingMethods for errorMethodsWrite.
+	flows          map[flowKey]flow
+	notSentinels   map[*ssa.Global]bool
+	writingMethods map[string]bool
+
 	// ifaceContracts caches InterfaceFact for local and imported named interfaces.
 	ifaceContracts map[*types.TypeName]*InterfaceFact
 	// ifaceEffects caches the promises of other packages' interface methods; nil for none.
@@ -304,12 +312,17 @@ type state struct {
 	wrappers      map[*ssa.Function]*wrapperEffects
 	// together and apart cache runsTogether and runsApart.
 	together map[*ssa.Function][]ParamPair
+	atOnce   map[*ssa.Function][]ParamPair // runsAtOnce
 	apart    map[*ssa.Function][]ParamPair
+	copies   map[*ssa.Parameter]bool // onlyCopies
 	wgFields map[*types.Var]bool
 	// globalFacts caches imported GlobalFact for package-level function variables.
 	globalFacts map[*types.Var]*GlobalFact
 	// ifaceCallCache memoizes interfaceCallTargets per CallCommon.
 	ifaceCallCache map[*ssa.CallCommon]ifaceCallRes
+	// fns are the functions of the package. onces is for onceWrite and lockedWrite.
+	fns   []*ssa.Function
+	onces *onceIndex
 }
 
 func (st *state) usesOfAddress(addr ssa.Value) cellUses {
@@ -418,9 +431,11 @@ func run(pass *analysis.Pass) (any, error) {
 	}
 
 	fns := sourceFuncs(st.ssa)
+	st.fns = fns
 	st.localGuards = st.guardedCells(fns)
 	st.contracts = st.buildContractIndex(fns)
 	st.computeSummaries(fns)
+	st.findWritingMethods()
 	st.buildLocalInterfaceContracts()
 	st.collectGlobalMutations(fns)
 	st.validateFrozenGlobals()
@@ -605,18 +620,21 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 				f.Starts, f.Waits = w.starts, w.waits
 			}
 			if acq != nil {
-				f.Acquires = append([]acquire(nil), acq[fn]...)
+				f.Acquires = append(append([]acquire(nil), acq[fn]...), st.locksForCallbacks(fn, s)...)
 			}
 		}
 		if !s.pessimistic && slices.Contains(f.Crosses, true) {
-			f.Together, f.Apart = st.runsTogether(fn), st.runsApart(fn)
+			f.Together, f.Apart, f.AtOnce = st.runsTogether(fn), st.runsApart(fn), st.runsAtOnce(fn)
 		}
-		f.GlobalResult = st.globalResults(fn)
+		f.GlobalResult, f.OwnFields = st.globalResults(fn)
 		if s := st.storesTo(fn); slices.Contains(s, true) {
 			f.Stores = slices.Clone(s)
 		}
 		if !s.pessimistic {
 			f.Proven = st.proven(fn, s)
+			if slices.ContainsFunc(f.Proven, func(b byte) bool { return b&argFills != 0 }) {
+				f.Held = st.heldPlaces(fn)
+			}
 		}
 		st.pass.ExportObjectFact(obj, f)
 	}

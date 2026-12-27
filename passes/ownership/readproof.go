@@ -111,6 +111,9 @@ func (st *state) paramEffect(fn *ssa.Function, i int, use memUse) memEffect {
 	use = use.strongest()
 	if use == useOpaque {
 		if e, ok := errorEffect(fn); ok {
+			if st.errorMethodsWrite(calledByStd[ssaFuncObj(fn).Pkg().Path()]...) {
+				return effectAll
+			}
 			return e
 		}
 	}
@@ -121,7 +124,7 @@ func (st *state) paramEffect(fn *ssa.Function, i int, use memUse) memEffect {
 }
 
 // errorEffect returns what fn may do with an error, or with a value that holds some, if fn is an exported function of a
-// package that only prints, compares and wraps them. It calls their methods, which are taken to be reads.
+// package that only prints, compares and wraps them. It calls their methods: see errorMethodsWrite.
 // errors.As stores the error in its other argument (effectWalk.call).
 func errorEffect(fn *ssa.Function) (memEffect, bool) {
 	obj := ssaFuncObj(fn)
@@ -731,8 +734,16 @@ func (st *state) opaqueEffects(g *graph, reg map[*node]bool) map[ssa.Instruction
 					}
 					return
 				}
-				if leads(x.Type()) != 0 && st.callEffect(g, fn, x.Common(), reg)&(effectReturn|effectReturnOpaque) != 0 {
+				_, value := x.Call.Value.(*ssa.Call)
+				value = value && !in(x) && !st.cls.Shareable(x.Type())
+				if leads(x.Type()) == 0 && !value {
+					return
+				}
+				if e := st.callEffect(g, fn, x.Common(), reg); e&(effectReturn|effectReturnOpaque) != 0 {
 					read(x)
+					if value && e&effectReturn != 0 {
+						w.mark(x, useShared) // the graph does not join what comes out of a function that another one returned
+					}
 				}
 			}
 		})
@@ -930,11 +941,15 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 	} else if use := w.uses[cc.Value]; use&^(useClosure|useOpaque) != 0 {
 		e = effectAll // a method of an interface value, or a function value, that leads to the memory
 	} else if use&useOpaque != 0 {
-		if e = effectReturnOpaque; cc.IsInvoke() && !onlyAsks(cc) {
+		if e = effectReturnOpaque; cc.IsInvoke() && (!onlyAsks(cc) || w.st.errorMethodsWrite(cc.Method.Name())) {
 			e = effectAll
 		}
 	}
 	if len(cc.Args) > 1 && w.uses[cc.Args[0]] == useOpaque && isErrorsAs(callee) {
+		if w.st.errorMethodsWrite(calledByStd["errors"]...) {
+			w.found = effectAll
+			return effectAll
+		}
 		// The error is stored in the variable of the caller that the other argument points to.
 		use := useShared
 		if b, ok := cc.Args[1].(*ssa.MakeInterface); ok {
@@ -949,6 +964,8 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 		use := w.uses[a]
 		switch {
 		case use == 0 || w.st.locksOnly(callee, a):
+		case i == 0 && result != nil && len(*result.Referrers()) == 0 && putsInContainer(callee):
+			// It is no write to the value, and what Swap and LoadOrStore hand back is not used.
 		case i == 0 && loadsAtomically(callee):
 			e |= effectReturn
 		case cc.IsInvoke() || callee == nil:
@@ -967,7 +984,7 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 }
 
 // onlyAsks reports whether the interface method that cc calls takes nothing and returns something, as Error, Unwrap
-// and Timeout do. Such a method is taken to be a read.
+// and Timeout do. Such a method is a read unless errorMethodsWrite holds for it.
 func onlyAsks(cc *ssa.CallCommon) bool {
 	sig := cc.Signature()
 	return sig.Params().Len() == 0 && sig.Results().Len() > 0

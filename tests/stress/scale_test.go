@@ -464,6 +464,36 @@ func scaleShapes() []scaleShape {
 			b.WriteString("}\n")
 			return map[string]string{"p/p.go": strings.Replace(scalePrelude, "\n\ntype Job", "\n\nimport \"sync\"\n\n"+b.String()+"\ntype Job", 1)}
 		}},
+		// A parser that a getter filled, run on several goroutines: each method that writes it was looked at
+		// again on every way there, so 18 of them took over 90 s.
+		{name: "N methods that call each other on what a getter returns", sizes: []int{20, 40, 80}, maxRatio: 10, gen: func(n int) map[string]string {
+			var b strings.Builder
+			b.WriteString("package p\n\nimport \"sync\"\n\ntype Env struct {\n\tmu    sync.Mutex\n\tnames map[string]int\n}\n\n")
+			b.WriteString("type P struct {\n\tnames map[string]int\n\ttoks  []int\n\tpos   int\n}\n\n")
+			b.WriteString("func (e *Env) Parser(t []int) *P {\n\tp := &P{toks: t}\n\tfunc() { e.mu.Lock(); defer e.mu.Unlock(); p.names = e.names }()\n\treturn p\n}\n\n")
+			b.WriteString("func run(n int, f func()) { var wg sync.WaitGroup; for range n { wg.Go(f) }; wg.Wait() }\n\n")
+			for i := range n {
+				fmt.Fprintf(&b, "func (p *P) x%d() int {\n\tp.pos++\n\tswitch p.toks[p.pos] {\n", i)
+				for k := range 5 {
+					fmt.Fprintf(&b, "\tcase %d:\n\t\treturn p.x%d() + 1\n", k, (i*3+k*k+1)%n)
+				}
+				fmt.Fprintf(&b, "\t}\n\treturn p.x%d()\n}\n\n", (i+1)%n)
+			}
+			b.WriteString("func Use() {\n\te := &Env{names: map[string]int{}}\n\trun(4, func() { p := e.Parser(nil); p.x0() })\n}\n")
+			return map[string]string{"p/p.go": b.String()}
+		}},
+		// Functions that pass both halves of a []byte on: each was looked at once for every way there.
+		{name: "N functions that each pass a []byte on twice", sizes: []int{25, 50, 100}, maxRatio: 10, gen: func(n int) map[string]string {
+			var b strings.Builder
+			b.WriteString("type B struct{ b []byte }\n\ntype putter interface{ put(p []byte) }\n\n")
+			b.WriteString("func (b *B) h0(p []byte) { b.b = append(b.b, p...) }\n\n")
+			for i := 1; i < n; i++ {
+				fmt.Fprintf(&b, "func (b *B) h%d(p []byte) {\n\tb.h%d(p[:1])\n\tb.h%d(p[1:])\n}\n\n", i, i-1, i-1)
+			}
+			fmt.Fprintf(&b, "func (b *B) put(p []byte) { b.h%d(p) }\n\n", n-1)
+			b.WriteString("func Use(p []byte, ch chan *Job) {\n\tvar w putter = &B{}\n\tw.put(p)\n\tj := &Job{}\n\tch <- j\n\tj.ID = 1\n}\n")
+			return scaleOne(b.String())
+		}},
 		{name: "N small functions (baseline)", sizes: []int{100, 200, 400}, maxRatio: 10, gen: func(n int) map[string]string {
 			var b strings.Builder
 			for i := range n {
