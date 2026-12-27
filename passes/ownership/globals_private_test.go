@@ -821,3 +821,92 @@ func publishedLast() *server {
 `,
 	}, "use")
 }
+
+// A map or slice that a method stores in a shared struct, or that a function of package slices gives back, is
+// published too.
+func TestPrivateCopyIsPublishedByACall(t *testing.T) {
+	checkPackages(t, map[string]string{
+		"lib/lib.go": `package lib
+
+type C struct {
+	Env   map[string]string
+	Hosts []string
+}
+
+var Default = C{Env: map[string]string{}, Hosts: []string{"a", "b"}}
+`,
+		"use/use.go": `package use
+
+import (
+	"lib"
+	"maps"
+	"slices"
+	"sync"
+)
+
+type Server struct {
+	mu    sync.Mutex
+	cfg   lib.C
+	env   map[string]string
+	hosts []string
+}
+
+func (s *Server) SetConfig(c lib.C)          { s.mu.Lock(); s.cfg = c; s.mu.Unlock() } // want SetConfig:"ownership summary"
+func (s *Server) SetEnv(m map[string]string) { s.mu.Lock(); s.env = m; s.mu.Unlock() } // want SetEnv:"ownership summary"
+func (s *Server) SetHosts(h []string)        { s.mu.Lock(); s.hosts = h; s.mu.Unlock() } // want SetHosts:"ownership summary"
+
+type setter interface{ SetEnv(map[string]string) }
+
+func setVia(s setter, m map[string]string) { s.SetEnv(m) }
+
+func wholeStruct(s *Server) {
+	c := lib.Default
+	c.Env = maps.Clone(c.Env)
+	s.SetConfig(c)
+	c.Env["a"] = "b" // want "SAFE006"
+}
+
+func field(s *Server) {
+	c := lib.Default
+	c.Env = maps.Clone(c.Env)
+	s.SetEnv(c.Env)
+	c.Env["a"] = "b" // want "SAFE006"
+}
+
+func byInterface(s *Server) {
+	c := lib.Default
+	c.Env = maps.Clone(c.Env)
+	setVia(s, c.Env)
+	c.Env["a"] = "b" // want "SAFE006"
+}
+
+func clipped(s *Server) {
+	c := lib.Default
+	c.Hosts = slices.Clone(c.Hosts)
+	s.SetHosts(slices.Clip(c.Hosts))
+	c.Hosts[0] = "b" // want "SAFE006"
+}
+
+func chunked(s *Server) [][]string {
+	c := lib.Default
+	c.Hosts = slices.Clone(c.Hosts)
+	parts := slices.Collect(slices.Chunk(c.Hosts, 2))
+	s.SetHosts(parts[0])
+	c.Hosts[0] = "b" // want "SAFE006"
+	return nil
+}
+
+func cloned(s *Server) {
+	c := lib.Default
+	c.Env = maps.Clone(c.Env)
+	c.Hosts = slices.Clone(c.Hosts)
+	s.SetEnv(maps.Clone(c.Env))
+	s.SetHosts(slices.Clone(c.Hosts))
+	slices.Sort(c.Hosts)
+	println(len(slices.Sorted(maps.Keys(c.Env))))
+	c.Env["a"] = "b"
+	c.Hosts[0] = "b"
+}
+`,
+	}, "use")
+}

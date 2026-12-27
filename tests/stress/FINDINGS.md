@@ -1632,7 +1632,7 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
     element and is written under a lock without `//gosree:guarded_by`.
   - SAFE006, copies: what was put into a new map, slice or struct and is new as well
     (`c.Retry = &Retry{Codes: slices.Clone(c.Retry.Codes)}; c.Retry.Codes[0]++`); a clone made as `append(s[:0:0], s...)`, by a
-    function of another package, or by a method that is given the address of the copy; a second copy (`d := c`, then
+    function of another package, or by a method that is given the address of the copy; a copy that is stored in a loop after the write (`tab.Set(k, c)`), since the next round is not told apart; a second copy (`d := c`, then
     `d.Env[k] = v`); a copy that a closure reads; one from a function that also returns a map, slice or pointer.
   - SAFE006, results of functions of other packages: an element that was removed from its container (a free list, `Take(id)`
     with `delete`), since another container may hold it or it may be put back before the write; the argument itself, from a

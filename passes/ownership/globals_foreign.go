@@ -366,7 +366,8 @@ func (st *state) privateMemory() ssautil.Private {
 				}
 				s := st.summary(callee)
 				linked := func(l Link) bool { return l.A == i || l.B == i } // it is also in a result or another argument
-				return s.writes(i), s.leaks(i) || s.crosses(i) || slices.ContainsFunc(s.links, linked)
+				return s.writes(i), s.leaks(i) || s.crosses(i) || slices.ContainsFunc(s.links, linked) ||
+					slices.ContainsFunc(s.leftOut, linked)
 			},
 			Known: map[*ssa.UnOp]bool{},
 		}

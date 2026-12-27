@@ -335,6 +335,10 @@ func (p *Private) keptIn(v ssa.Value, cell *ssa.Alloc, f int, seen map[ssa.Value
 					return false
 				}
 			case slices.Contains([]string{"maps", "slices", "sort"}, pkgPathOf(callee)): // maps.Copy(out, m)
+				// slices.Clip(v) gives v back, slices.Chunk(v, n) parts of it, and maps.Keys(v) reads it later.
+				if t := x.Type(); !isStdClone(callee) && !allPlain(t) && (!flat(t) && !yieldsPlain(t) || !p.keptIn(x, cell, f, seen)) {
+					return false
+				}
 			case p.Address == nil:
 				return false
 			default:
@@ -392,6 +396,37 @@ func flat(t types.Type) bool {
 		return pointerFree(u.Elem())
 	}
 	return false
+}
+
+// allPlain reports whether t, the type of a call, leads to no memory.
+func allPlain(t types.Type) bool {
+	if results, ok := t.(*types.Tuple); ok {
+		for r := range results.Variables() {
+			if !isPlain(r.Type()) {
+				return false
+			}
+		}
+		return true
+	}
+	return isPlain(t)
+}
+
+// yieldsPlain reports whether t is an iterator over values that lead to no memory.
+func yieldsPlain(t types.Type) bool {
+	seq, ok := t.Underlying().(*types.Signature)
+	if !ok || seq.Params().Len() != 1 {
+		return false
+	}
+	yield, ok := seq.Params().At(0).Type().Underlying().(*types.Signature)
+	if !ok {
+		return false
+	}
+	for p := range yield.Params().Variables() {
+		if !pointerFree(p.Type()) {
+			return false
+		}
+	}
+	return true
 }
 
 func pointerFree(t types.Type) bool {
