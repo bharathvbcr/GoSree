@@ -381,11 +381,9 @@ func (st *state) writtenSlots(v ssa.Value) (out []slot, cut bool) {
 	if len(st.ix.Guarded) == 0 && !st.foreignGuarded {
 		return out, false
 	}
-	if st.slotWalk == nil {
-		st.slotWalk = newRootWalk(st.summary)
-	}
-	st.slotWalk.begin()
-	pw := st.slotWalk.newWalk(func(v ssa.Value, _ *accessPath) (done, stop bool) {
+	w := st.summaryWalk()
+	w.begin()
+	pw := w.newWalk(func(v ssa.Value, _ *accessPath) (done, stop bool) {
 		if s, ok := st.guardedAt(v); ok {
 			if !slices.Contains(out, s) {
 				out = append(out, s)
@@ -396,6 +394,16 @@ func (st *state) writtenSlots(v ssa.Value) (out []slot, cut bool) {
 	})
 	pw.walk(v, nil, nil)
 	return out, pw.cutBelow()
+}
+
+// summaryWalk is the walk that reads callee summaries. The package has one: what a function returns or
+// stores does not depend on the handler or the write that is asked about, so each question is answered
+// once.
+func (st *state) summaryWalk() *rootWalk {
+	if st.sumWalk == nil {
+		st.sumWalk = newRootWalk(st.summary)
+	}
+	return st.sumWalk
 }
 
 // hasOwnMutex reports whether t points to a struct with a sync.Mutex or sync.RWMutex field.

@@ -225,8 +225,9 @@ type state struct {
 	// loadWalk is the walk the shared-load check follows values back with, and forwardedCalls are
 	// the calls inside synthesised wrappers that it checked at the calls entering them (forward.go).
 	loadWalk *rootWalk
-	// slotWalk is the walk writtenSlots asks: it reads summaries, which loadWalk does not.
-	slotWalk       *rootWalk
+	// sumWalk is the walk SAFE008 and writtenSlots ask (summaryWalk): it reads summaries, which
+	// loadWalk does not.
+	sumWalk        *rootWalk
 	forwardedCalls map[ssa.Instruction]bool
 
 	// litBindings and litBorrows memoise the closure lookups of findBorrowsInLitInSyntax, so the
