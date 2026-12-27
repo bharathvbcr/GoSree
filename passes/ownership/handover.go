@@ -127,6 +127,23 @@ func appendNew[T comparable](to, from []T) []T {
 	return to
 }
 
+const (
+	// handoverLimit is how much one function may hand over. Of one that hands over more nothing is known: what is left
+	// out could be a call that waits.
+	handoverLimit = 256
+	// touchLimit is how many uses of one value are kept for a function. Others are left out, so that no race with them
+	// is seen.
+	touchLimit = 1024
+)
+
+// addTouches is appendNew up to touchLimit.
+func addTouches(to, from []touch) []touch {
+	if to = appendNew(to, from); len(to) > touchLimit {
+		to = to[:touchLimit]
+	}
+	return to
+}
+
 func noSide(*ssa.If) *ssa.BasicBlock { return nil }
 
 // nilSide returns what branch compares with nil, and the blocks for where it is nil and where it is not.
@@ -264,7 +281,7 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 			return h.target < 0 || h.arg < 0 || st.cls.Shareable(fn.Params[h.arg].Type())
 		})
 		out = appendNew(out, hs)
-		return len(hs) > 0
+		return len(hs) > 0 && len(out) <= handoverLimit
 	}) || slices.ContainsFunc(out, func(h handover) bool { return h.target != out[0].target || h.method != out[0].method }) {
 		// One of two functions may wait for what the other starts, as in Run(start, stop, v), and so may one
 		// of two methods.
@@ -525,7 +542,7 @@ func (st *state) touchesIn(fn *ssa.Function, v ssa.Value) (out []touch) {
 	straight(fn.Blocks[0], 0, noSide, func(ins ssa.Instruction) bool {
 		waits := st.mayWait(ins)
 		if call, ok := ins.(*ssa.Call); !waits || ok && !call.Call.IsInvoke() && valueOf(call.Call.Value) == v {
-			out = appendNew(out, st.touches(ins, v)) // v itself may wait, but it is called
+			out = addTouches(out, st.touches(ins, v)) // v itself may wait, but it is called
 		}
 		return !waits
 	})
@@ -565,7 +582,7 @@ func (st *state) startedWith(fn *ssa.Function, i int) []touch {
 	if !st.surely(fn, func(c ssa.CallInstruction) bool {
 		callee := c.Common().StaticCallee()
 		if _, started := c.(*ssa.Go); started || callee != nil && startsNow(callee) {
-			out = appendNew(out, st.touches(c, v))
+			out = addTouches(out, st.touches(c, v))
 			return true
 		}
 		found := false
@@ -573,7 +590,7 @@ func (st *state) startedWith(fn *ssa.Function, i int) []touch {
 			for k, a := range c.Common().Args {
 				if path, ok := pathFrom(a, v); ok {
 					as := below(path, st.startedWith(canonicalBodyFn(callee), k))
-					out = appendNew(out, as)
+					out = addTouches(out, as)
 					found = found || len(as) > 0
 				}
 			}
