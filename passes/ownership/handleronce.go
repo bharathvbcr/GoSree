@@ -705,7 +705,7 @@ func (st *state) onlyReads(ref ssa.Instruction, v ssa.Value, seen map[ssa.Value]
 		sum := st.summary(callee)
 		for i, a := range r.Call.Args {
 			if a == v && !st.cls.Shareable(a.Type()) && (sum.writes(i) || sum.leaks(i) || sum.linked(i) ||
-				st.paramEffect(callee, i, useShared)&^effectAsk != 0) { // also what a literal in it does
+				st.paramEffect(callee, i, useShared) != 0) { // also what a literal in it does
 				return false
 			}
 		}
