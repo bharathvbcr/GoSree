@@ -93,7 +93,8 @@ func TestSameAsPackageChecker(t *testing.T) {
 			"go.mod": "module m\n\ngo 1.27\n", "p/p.go": racy,
 			"p/p_windows.go": "package p\n\nimport \"syscall\"\n\nvar _ syscall.Handle\n",
 		}},
-		{name: "sizes", env: []string{"GOARCH=386", "CGO_ENABLED=0"}, files: map[string]string{
+		// There is no darwin/386.
+		{name: "sizes", env: []string{"GOOS=linux", "GOARCH=386", "CGO_ENABLED=0"}, files: map[string]string{
 			"go.mod": "module m\n\ngo 1.27\n", "p/p.go": racy,
 			"p/s.go": "package p\n\nimport \"unsafe\"\n\nvar _ [unsafe.Sizeof(uintptr(0)) - 4]int = [0]int{}\n",
 		}},

@@ -3,6 +3,7 @@ package ownership
 import (
 	"go/token"
 	"go/types"
+	"maps"
 	"slices"
 	"strings"
 
@@ -86,6 +87,10 @@ const (
 	// (fillsArgument).
 	provenOpaque   = provenRunNoWrite
 	provenNoReturn = provenRunNoKeep
+
+	// writesGlobal is of the one byte behind all of these, which is there only if this holds: the function is seen to
+	// write a package variable of its package (globalWrittenBy).
+	writesGlobal = 1
 )
 
 // provenResults are the bits about results for the effect e.
@@ -300,6 +305,9 @@ func (st *state) proven(fn *ssa.Function, s *summary) []byte {
 			out[i] |= bits(st.paramEffect(fn, i, useClosure)) * provenRunNoWrite
 		}
 	}
+	if !isStdPath(st.pass.Pkg.Path()) && st.globalWrittenBy(fn) != "" {
+		return append(out, writesGlobal)
+	}
 	some := func(b byte) bool { return b != 0 }
 	if !slices.ContainsFunc(out[n:], some) {
 		out = out[:n]
@@ -328,6 +336,11 @@ type effectWalk struct {
 	// what was found, for each instruction.
 	g  *graph
 	at map[ssa.Instruction]memEffect
+	// into has the values that intoKnown said yes to, for each holder. That stays so.
+	into map[memUse]map[ssa.Value]bool
+	// lists has the answers of loadedLocal, by their first element, that this call of putIn has gone through. All loads
+	// of one variable have the same.
+	lists map[*ssa.Value]bool
 }
 
 // run follows the marked values to the end.
@@ -766,9 +779,20 @@ func (w *effectWalk) write(addr ssa.Value) {
 // where dst is new memory of this function, all of whose uses are then followed too, or where dst is what the
 // function was given.
 func (w *effectWalk) putIn(dst ssa.Value, use memUse) {
-	if !w.intoKnown(dst, holderOf(use), map[ssa.Value]bool{}) {
+	holder, seen := holderOf(use), map[ssa.Value]bool{}
+	w.lists = map[*ssa.Value]bool{}
+	if !w.intoKnown(dst, holder, seen) {
 		w.found |= effectKeep
+		return
 	}
+	if w.into == nil {
+		w.into = map[memUse]map[ssa.Value]bool{}
+	}
+	if w.into[holder] == nil {
+		w.into[holder] = seen
+		return
+	}
+	maps.Copy(w.into[holder], seen)
 }
 
 // holderOf returns what new memory has to do with the memory asked about once a value that use is of is in it.
@@ -782,7 +806,7 @@ func holderOf(use memUse) memUse {
 // intoKnown marks the memory that dst leads to as holder, which holderOf returned, and reports whether that is all
 // of it.
 func (w *effectWalk) intoKnown(dst ssa.Value, holder memUse, seen map[ssa.Value]bool) bool {
-	if seen[dst] {
+	if seen[dst] || w.into[holder][dst] {
 		return true
 	}
 	seen[dst] = true
@@ -824,6 +848,12 @@ func (w *effectWalk) intoKnown(dst ssa.Value, holder memUse, seen map[ssa.Value]
 		return true
 	case *ssa.UnOp:
 		vals, ok := w.st.loadedLocal(nil, x)
+		if ok && len(vals) > 0 {
+			if w.lists[&vals[0]] {
+				return true
+			}
+			w.lists[&vals[0]] = true
+		}
 		return ok && !slices.ContainsFunc(vals, func(v ssa.Value) bool { return !w.intoKnown(v, holder, seen) })
 	case *ssa.Call:
 		if b, ok := x.Call.Value.(*ssa.Builtin); ok && b.Name() == "append" {

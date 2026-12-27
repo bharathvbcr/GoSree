@@ -45,16 +45,35 @@ func (w foreignWrite) name() string {
 	return "returned by " + f.Pkg.Pkg.Name() + "." + f.Name()
 }
 
-func (st *state) checkForeignWrites() {
+// foreignFindings are the writes to variables of other packages that SAFE006 reports.
+type foreignFindings struct {
+	found   []foreignFinding
+	origins map[ssautil.GlobalOrigin]bool // the variables of those that no directive mutes, without Elem
+	muted   map[ssa.Instruction]bool      // the writes that one mutes
+}
+
+type foreignFinding struct {
+	pos  token.Pos
+	name string
+}
+
+// acceptedWrite reports whether ins is a write to a variable of another package that a directive accepts there. It
+// says nothing of other writes to the variable.
+func (st *state) acceptedWrite(ins ssa.Instruction) bool {
+	return len(st.foreignWrites) > 0 && st.foreignReported().muted[ins]
+}
+
+// foreignReported finds the writes of foreignWrites that are reported: not the quiet ones.
+func (st *state) foreignReported() *foreignFindings {
+	if st.foreignFound != nil {
+		return st.foreignFound
+	}
+	out := &foreignFindings{origins: map[ssautil.GlobalOrigin]bool{}, muted: map[ssa.Instruction]bool{}}
+	st.foreignFound = out
 	if len(st.foreignWrites) == 0 {
-		return
+		return out
 	}
-	quiet := st.quietFuncs(st.globalFns)
-	type finding struct {
-		pos  token.Pos
-		name string
-	}
-	var found []finding
+	quiet, carried := st.quietFuncs(st.globalFns, false), (*quietFuncs)(nil) // the second only if it is needed
 	for _, w := range st.foreignWrites {
 		if g := w.origin.Global; g != nil {
 			if f := st.globalVarFact(g); f.Guarded || f.Unsafe {
@@ -62,12 +81,30 @@ func (st *state) checkForeignWrites() {
 			}
 		}
 		if quiet.at(w.fn, w.ins) {
-			continue
+			if len(quiet.helped) == 0 {
+				continue
+			}
+			if carried == nil {
+				carried = st.quietFuncs(st.globalFns, true)
+			}
+			if carried.at(w.fn, w.ins) || !quiet.leftRunning(w.origin) {
+				continue
+			}
 		}
 		if pos := posOf(w.ins, w.ins); pos.IsValid() {
-			found = append(found, finding{pos, w.name()})
+			out.found = append(out.found, foreignFinding{pos, w.name()})
+			if st.ix.Muted(pos, GlobalUse) {
+				out.muted[w.ins] = true
+			} else {
+				out.origins[w.origin] = true
+			}
 		}
 	}
+	return out
+}
+
+func (st *state) checkForeignWrites() {
+	found := st.foreignReported().found
 	sort.Slice(found, func(i, j int) bool {
 		if c := st.comparePos(found[i].pos, found[j].pos); c != 0 {
 			return c < 0
@@ -310,6 +347,15 @@ func (st *state) usesForeignGuarded(fns []*ssa.Function) bool {
 // that a //gosree:unsafe accepts is not seen from here, so the hatch counts as used (safestale) by being
 // exported.
 func (st *state) exportGlobalVarFacts() {
+	reset, set := st.assignedGlobals(st.initFuncs(st.globalFns)), st.assignedGlobals(nil)
+	fns := sourceFuncs(st.ssa)
+	if init := st.ssa.Pkg.Func("init"); init != nil {
+		fns = append(fns, init) // a variable may hold a function
+	}
+	guards := map[types.Object]bool{}
+	for _, mu := range st.ix.Guarded {
+		guards[mu] = true
+	}
 	for _, m := range st.ssa.Pkg.Members {
 		g, ok := m.(*ssa.Global)
 		if !ok {
@@ -323,10 +369,98 @@ func (st *state) exportGlobalVarFacts() {
 		if mu := st.ix.Guarded[v]; mu != nil {
 			f.Guarded, f.GuardName = true, mu.Name()
 		}
-		if f.Guarded || f.Unsafe {
+		// One with no value at all here is for others to set.
+		f.Reset = types.IsInterface(v.Type()) && (reset[g] || !set[g])
+		f.Loose = guards[v] && st.mutexUses(st.ensureGuardSummaries(st.globalFns)).hidesUnlock(fns, g)
+		if f.Guarded || f.Unsafe || f.Reset || f.Loose {
 			st.pass.ExportObjectFact(v, &f)
 		}
 	}
+}
+
+// assignedGlobals returns the package variables that a function not in except assigns, and those that any function
+// takes the address of for something else than to load or assign them: var E = setter{&Out} can set Out later.
+func (st *state) assignedGlobals(except map[*ssa.Function]bool) map[*ssa.Global]bool {
+	out := map[*ssa.Global]bool{}
+	fns := sourceFuncs(st.ssa)
+	if varInit := st.ssa.Pkg.Func("init"); varInit != nil {
+		fns = append(fns, varInit)
+	}
+	var opBuf [8]*ssa.Value
+	for _, fn := range fns {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			switch x := ins.(type) {
+			case *ssa.DebugRef:
+				return
+			case *ssa.UnOp:
+				if x.Op == token.MUL {
+					return
+				}
+			case *ssa.Store:
+				if g, ok := x.Addr.(*ssa.Global); ok && !except[fn] {
+					out[g] = true
+				}
+				if g, ok := x.Val.(*ssa.Global); ok {
+					out[g] = true
+				}
+				return
+			}
+			for _, op := range ins.Operands(opBuf[:0]) {
+				if g, ok := (*op).(*ssa.Global); ok {
+					out[g] = true
+				}
+			}
+		})
+	}
+	return out
+}
+
+// importsPkg is imports with an answer kept per pair: a walk asks for each type assertion on its way.
+func (st *state) importsPkg(p, q *types.Package) bool {
+	k := [2]*types.Package{p, q}
+	r, ok := st.importing[k]
+	if !ok {
+		r = imports(p, q, map[*types.Package]bool{})
+		if st.importing == nil {
+			st.importing = map[[2]*types.Package]bool{}
+		}
+		st.importing[k] = r
+	}
+	return r
+}
+
+// mayHold reports whether the interface variable g may hold a value of type t, which is no interface. The
+// package of io.Discard cannot name a type of a package that imports it, so only an assignment made outside
+// of its initialisation can put one there: a write through w.(*T) is then none to what io.Discard holds.
+func (st *state) mayHold(g *ssa.Global, t types.Type) bool {
+	if g.Pkg == st.ssa.Pkg {
+		return true
+	}
+	if p, ok := types.Unalias(t).(*types.Pointer); ok {
+		t = p.Elem()
+	}
+	n, ok := types.Unalias(t).(*types.Named)
+	if !ok || n.Obj().Pkg() == nil || !st.importsPkg(n.Obj().Pkg(), g.Pkg.Pkg) {
+		return true
+	}
+	if st.assigned == nil {
+		st.assigned = st.assignedGlobals(nil)
+	}
+	return st.assigned[g] || st.globalVarFact(g).Reset
+}
+
+// imports reports whether p imports q, itself or through what it imports.
+func imports(p, q *types.Package, seen map[*types.Package]bool) bool {
+	if seen[p] {
+		return false
+	}
+	seen[p] = true
+	for _, i := range p.Imports() {
+		if i.Path() == q.Path() || imports(i, q, seen) {
+			return true
+		}
+	}
+	return false
 }
 
 // returnsGlobal reports whether result k of fn, a function of another package, is memory of a
