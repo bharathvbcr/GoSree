@@ -6,20 +6,20 @@ This directory holds benchmark methodology and recorded results.
 
 `BenchmarkSolvePackageAB` in [`internal/gusseterr/bench_test.go`](../../internal/gusseterr/bench_test.go) benchmarks both the pure-Go reference oracle (`GoOracle`) and the Rust-over-Gusset native engine (`RustGusset`) on deterministic synthetic packages seeded per test case with `rand.NewPCG(42, 99)`.
 
-The sweep covers both sides of `maxInlineFrame = 4096` bytes (`internal/gusseterr/engine_unix.go`):
+The sweep covers both sides of `gusset.MaxInlineBytes` (4096 bytes). Every frame goes through `Handle.CallBytes` (`internal/gusseterr/engine_unix.go`), and gusset picks the path by size:
 
 | Sub-benchmark | `(nFuncs, blocks)` | Encoded Frame Size | Gusset Transport Path |
 | --- | --- | ---: | --- |
-| `TinyPkg_1Func` | `(1, 4)` | 271 B | Inline (`h.Call`, `<= 4096 B`) |
-| `SmallPkg_5Funcs` | `(5, 8)` | 2,045 B (~2.0 KB) | Inline (`h.Call`, `<= 4096 B`) |
-| `InlinePkg_12Funcs` | `(12, 10)` | 3,701 B (~3.7 KB) | Inline (`h.Call`, `<= 4096 B`) |
-| `SmallPkg_4Funcs` | `(4, 12)` | 2,461 B (~2.5 KB) | Inline (`h.Call`, `<= 4096 B`) |
-| `SmallPkg_8Funcs` | `(8, 12)` | 3,868 B (~3.9 KB) | Inline (`h.Call`, `<= 4096 B`) |
-| `SmallPkg_10Funcs` | `(10, 12)` | 4,812 B (~4.8 KB) | Buffer (`h.CallBuffer`, `> 4096 B`) |
-| `Crossover8K_18Funcs` | `(18, 12)` | 8,460 B (~8.5 KB) | Buffer (`h.CallBuffer`, `> 4096 B`) |
-| `Crossover16K_28Funcs` | `(28, 16)` | 16,207 B (~16.2 KB) | Buffer (`h.CallBuffer`, `> 4096 B`) |
-| `MediumPkg_50Funcs` | `(50, 16)` | 28,904 B (~28.9 KB) | Buffer (`h.CallBuffer`, `> 4096 B`) |
-| `LargePkg_200Funcs` | `(200, 20)` | 132,063 B (~132 KB) | Buffer (`h.CallBuffer`, `> 4096 B`) |
+| `TinyPkg_1Func` | `(1, 4)` | 271 B | Inline (`<= 4096 B`) |
+| `SmallPkg_5Funcs` | `(5, 8)` | 2,045 B (~2.0 KB) | Inline (`<= 4096 B`) |
+| `InlinePkg_12Funcs` | `(12, 10)` | 3,701 B (~3.7 KB) | Inline (`<= 4096 B`) |
+| `SmallPkg_4Funcs` | `(4, 12)` | 2,461 B (~2.5 KB) | Inline (`<= 4096 B`) |
+| `SmallPkg_8Funcs` | `(8, 12)` | 3,868 B (~3.9 KB) | Inline (`<= 4096 B`) |
+| `SmallPkg_10Funcs` | `(10, 12)` | 4,812 B (~4.8 KB) | Temporary Rust buffer (`> 4096 B`) |
+| `Crossover8K_18Funcs` | `(18, 12)` | 8,460 B (~8.5 KB) | Temporary Rust buffer (`> 4096 B`) |
+| `Crossover16K_28Funcs` | `(28, 16)` | 16,207 B (~16.2 KB) | Temporary Rust buffer (`> 4096 B`) |
+| `MediumPkg_50Funcs` | `(50, 16)` | 28,904 B (~28.9 KB) | Temporary Rust buffer (`> 4096 B`) |
+| `LargePkg_200Funcs` | `(200, 20)` | 132,063 B (~132 KB) | Temporary Rust buffer (`> 4096 B`) |
 
 To run the sweep directly (after building and staging `libgusset.a` with `cargo build --manifest-path rust/Cargo.toml --locked --release && bash scripts/stage-gusset.sh`):
 

@@ -7,7 +7,7 @@
 **Go + श्री (*Śrī*) · Static Race & Escape Enforcer**  
 *Ownership checking, reference capabilities, and second-class borrows for ordinary Go.*
 
-[![Go 1.27+](https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
+[![Go 1.27.5+](https://img.shields.io/badge/Go-1.27.5+-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![Static Analysis](https://img.shields.io/badge/golang.org%2Fx%2Ftools-go%2Fanalysis%20%2B%20go%2Fssa-007D9C?style=flat-square)](docs/ARCHITECTURE.md)
 [![Runtime Overhead](https://img.shields.io/badge/runtime%20overhead-0%20bytes%20%2F%200%20instrs-2ea44f?style=flat-square)](docs/TOOLING_AND_ERASURE.md)
 [![Go Race Corpus](https://img.shields.io/badge/race%20corpus%20recall-229%2F234%20(97.9%25)-00ADD8?style=flat-square)](#measured-on-the-go-race-detectors-corpus)
