@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"golang.org/x/tools/go/analysis/analysistest"
+	"github.com/bharathvbcr/gosree/internal/sharedstd/analysistest"
 )
 
 // analyseEach analyses several packages in one run: net/http is analysed once for all of them. libs are

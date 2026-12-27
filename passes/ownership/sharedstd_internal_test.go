@@ -17,6 +17,7 @@ import (
 var limits = map[string]*int{
 	"globalWalkBudget":   &globalWalkBudget,
 	"handlerStepLimit":   &handlerStepLimit,
+	"rootSolveBudget":    &rootSolveBudget,
 	"rootWalkBudget":     &rootWalkBudget,
 	"summaryIterBudget":  &summaryIterBudget,
 	"useAfterStepBudget": &useAfterStepBudget,
@@ -34,7 +35,7 @@ func init() {
 	usual := limitValues()
 	sharedstd.SetState(func() (string, bool) {
 		observeBudgetsMu.RLock()
-		watched := observeBudgets != nil || observeRelease != nil
+		watched := observeBudgets != nil || observeRelease != nil || observeWalk != nil
 		observeBudgetsMu.RUnlock()
 		now := limitValues()
 		if now == usual {
@@ -48,7 +49,7 @@ func init() {
 // or leave behind, results made under another value. The observers are the exception: while one is
 // set nothing is shared.
 func TestChangedLimitsAreKnown(t *testing.T) {
-	known := map[string]bool{"observeBudgets": true, "observeRelease": true}
+	known := map[string]bool{"observeBudgets": true, "observeRelease": true, "observeWalk": true}
 	for name := range limits {
 		known[name] = true
 	}
