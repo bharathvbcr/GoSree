@@ -65,6 +65,25 @@ func (st *state) forgetting(gs *guardState, fn *ssa.Function) map[ssa.Instructio
 	return st.locksOf(gs, fn)
 }
 
+// keeping returns the locks held before each instruction of fn by a walk in which no builtin of fn forgets any.
+// The append that puts a value in a guarded slice forgets the mutex if the value leads to it, though that
+// is held for as long as after a store into a guarded map.
+func (st *state) keeping(gs *guardState, fn *ssa.Function) map[ssa.Instruction]lockset {
+	if r, ok := gs.kept[fn]; ok {
+		return r
+	}
+	r := st.flowBy(fn, st.entryLocks(gs, fn), func(s lockset, ins ssa.Instruction) {
+		if c, ok := ins.(*ssa.Call); ok {
+			if _, ok := c.Call.Value.(*ssa.Builtin); ok {
+				return
+			}
+		}
+		st.lockStep(gs, s, ins)
+	})
+	gs.kept[fn] = r
+	return r
+}
+
 // exitLeaksForgetting is exitLeaks with every package mutex forgotten at a builtin, called or deferred.
 // A function that never unlocks what it locked holds it at every return, which exitLeaks takes for a
 // helper that locks for its caller, unless a builtin on the way to one return makes them differ. That

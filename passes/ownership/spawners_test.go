@@ -65,6 +65,7 @@ func runOwnershipTempModule(t *testing.T, src string) []string {
 }
 
 func TestSharedSpawnersAndUniqueHandle(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		src      string

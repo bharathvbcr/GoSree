@@ -12,6 +12,7 @@ import (
 // where it comes from a function that also returns an error. The SAFE003 reports are about the table, which
 // is read while handlers from it are already registered.
 func TestHandlerTables(t *testing.T) {
+	t.Parallel()
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"tables/tables.go": `package tables
 

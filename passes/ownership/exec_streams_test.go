@@ -352,6 +352,31 @@ func ra2() {
 	log.Print(in.Size())
 	_ = cmd.Wait()
 }
+func rat1(b []byte) {
+	in := strings.NewReader("x")
+	cmd := exec.Command("a")
+	cmd.Stdin = in
+	_ = cmd.Start()
+	_, _ = in.ReadAt(b, 0)
+	_ = cmd.Wait()
+}
+func rat2(b []byte) {
+	in := bytes.NewReader([]byte("x"))
+	cmd := exec.Command("a")
+	cmd.Stdin = in
+	_ = cmd.Start()
+	_, _ = in.ReadAt(b, 0)
+	_ = cmd.Wait()
+}
+func rat3(b []byte) {
+	in := bytes.NewReader([]byte("x"))
+	cmd := exec.Command("a")
+	cmd.Stdin = in
+	_ = cmd.Start()
+	_, _ = in.ReadAt(b, 0)
+	log.Print(in.Len()) // want "SAFE003"
+	_ = cmd.Wait()
+}
 func ra3(names []string) (err error) {
 	defer func() {
 		if err != nil {
