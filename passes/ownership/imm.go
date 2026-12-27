@@ -1526,7 +1526,40 @@ func (st *state) sharedFrozen(g *graph, freezeIns ssa.Instruction, reg map[*node
 			}
 		}
 	}
+	// The same for the errors that are read from reg, and what they are asserted to be.
+	for ins, e := range st.opaqueEffects(g, reg) {
+		if st.onlyStarts(g, ins) {
+			e &= effectStart // what the literal does is counted where it is made
+		}
+		if e&(effectKeep|effectReturn|effectReturnOpaque) != 0 || e&effectStart != 0 && !startsAfter(ins) {
+			return false
+		}
+		if e&effectWrite != 0 {
+			switch ins.(type) {
+			case *ssa.Go, *ssa.Defer, *ssa.MakeClosure:
+				return false // when it runs is not known
+			}
+			if e&effectStart != 0 || fr.isAfter(g, ins) {
+				return false
+			}
+		}
+	}
 	return true
+}
+
+// onlyStarts reports whether ins is a call like (*sync.WaitGroup).Go that is handed function literals that it runs on
+// goroutines, and nothing else that could be an error or hold one.
+func (st *state) onlyStarts(g *graph, ins ssa.Instruction) bool {
+	call, ok := ins.(*ssa.Call)
+	if !ok || !slices.ContainsFunc(g.transfers, func(t transfer) bool { return t.instr == ins }) {
+		return false
+	}
+	return !slices.ContainsFunc(call.Call.Args, func(a ssa.Value) bool {
+		if _, ok := a.(*ssa.MakeClosure); ok {
+			return !slices.ContainsFunc(g.transfers, func(t transfer) bool { return t.instr == ins && t.v == a })
+		}
+		return st.holdsInterface(a.Type(), true, map[types.Type]bool{})
+	})
 }
 
 // storedAnew returns the variable that ins stores to, if there is a new one each time ins runs, or nil.

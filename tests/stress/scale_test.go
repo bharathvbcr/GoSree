@@ -425,6 +425,20 @@ func scaleShapes() []scaleShape {
 			b.WriteString("\tgo func() { j.ID++ }()\n\treturn j.ID\n}\n")
 			return scaleOne(b.String())
 		}},
+		// The origins of the pointer were looked for once a write and once a variable, and the writes that were found
+		// were all sorted for each variable, though every variable has the directive.
+		{name: "one of N variables with //gosree:unsafe written N times through a pointer", sizes: []int{100, 200, 400}, maxRatio: 6, gen: func(n int) map[string]string {
+			var b strings.Builder
+			for i := range n {
+				fmt.Fprintf(&b, "var g%d = &Job{} //gosree:unsafe(SAFE006) test\n", i)
+			}
+			b.WriteString("\nfunc F(k int) {\n\tp := g0\n\tswitch k {\n")
+			for i := 1; i < n; i++ {
+				fmt.Fprintf(&b, "\tcase %d:\n\t\tp = g%d\n", i, i)
+			}
+			b.WriteString("\t}\n" + strings.Repeat("\tp.ID++\n", n) + "}\n")
+			return scaleOne(b.String())
+		}},
 		{name: "package variable written through N pointers", sizes: []int{100, 200, 400}, maxRatio: 10, gen: func(n int) map[string]string {
 			return scaleOne("func F() {\n\tsink" + strings.Repeat(".Next", n) + ".ID = 1\n}\n")
 		}},

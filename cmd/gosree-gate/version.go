@@ -2,13 +2,18 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"go/version"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/bharathvbcr/gosree/internal/pipeline"
@@ -106,7 +111,44 @@ func foldContentID(origContentID, fingerprint string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:15])
 }
 
-func handleCompileVersionQuery(tool string, args []string, fingerprint string) {
+// saltCgoVersionOutput salts the stdout of `cgo -V=full`. From Go 1.28 the go command caches the
+// files a cgo run generates and does not run cgo again for them, so they must never come from a run
+// that this gate did not attest. The salt therefore also names the directory of the attestations by
+// an ID kept in it: files attested in a directory that is gone, or not the one in use, are not
+// reused. Before Go 1.28 the files are only cached as part of the compiled package.
+func saltCgoVersionOutput(raw, fingerprint, attestDir string) (string, error) {
+	if f := strings.Fields(raw); len(f) >= 3 && version.IsValid(f[2]) && version.Compare(version.Lang(f[2]), "go1.28") < 0 {
+		return raw, nil
+	}
+	if fingerprint == "" {
+		return "", errors.New("cannot compute the gate fingerprint")
+	}
+	id, err := attestDirID(attestDir)
+	if err != nil {
+		return "", fmt.Errorf("the directory for cgo attestations: %w", err)
+	}
+	return saltVersionOutput(raw, fingerprint+"-"+id)
+}
+
+// attestDirID returns the random ID of a directory for cgo attestations, giving it one if it has
+// none. When two builds do that at once, one of them can use an ID that is then replaced: the next
+// build runs cgo again for what that one generated.
+func attestDirID(dir string) (string, error) {
+	path := filepath.Join(dir, "cgo-attest", "id")
+	id, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		id = []byte(rand.Text())
+		err = writeFileAtomic(path, id)
+	}
+	if err == nil && len(id) == 0 {
+		err = fmt.Errorf("%s is empty", path)
+	}
+	return hex.EncodeToString(id), err
+}
+
+// handleVersionQuery runs a version query of tool, prints the output that salt makes of the tool's,
+// and exits.
+func handleVersionQuery(tool string, args []string, salt func(raw string) (string, error)) {
 	cmd := exec.Command(tool, args...)
 	cmd.Stdin = os.Stdin
 	var stdout bytes.Buffer
@@ -120,7 +162,7 @@ func handleCompileVersionQuery(tool string, args []string, fingerprint string) {
 		os.Exit(pipeline.ExitFailed)
 	}
 
-	salted, err := saltVersionOutput(stdout.String(), fingerprint)
+	salted, err := salt(stdout.String())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gosree-gate: %v\n", err)
 		os.Exit(pipeline.ExitFailed)

@@ -5,7 +5,6 @@ package ssautil
 import (
 	"go/token"
 	"go/types"
-	"slices"
 
 	"golang.org/x/tools/go/ssa"
 )
@@ -181,21 +180,22 @@ func GlobalOriginOf(v ssa.Value, budget int, returnsGlobal func(fn *ssa.Function
 
 // GlobalOriginsOf is GlobalOriginOf for all the package variables that v may be memory of, in the order they are
 // met: pick returns over[k] or def. found is not empty where GlobalOriginOf finds one, and has that one first.
-func GlobalOriginsOf(v ssa.Value, budget int, returnsGlobal func(fn *ssa.Function, k int) bool, mayHold func(g *ssa.Global, t types.Type) bool) (found []GlobalOrigin, cut bool) {
+// The walk ends at the first one that last holds for, which is then the last of found. A nil last holds for none.
+func GlobalOriginsOf(v ssa.Value, budget int, returnsGlobal func(fn *ssa.Function, k int) bool, mayHold func(g *ssa.Global, t types.Type) bool, last func(GlobalOrigin) bool) (found []GlobalOrigin, cut bool) {
 	if budget <= 0 {
 		budget = DefaultGlobalWalkBudget
 	}
-	w := globalWalk{budget: budget, returnsGlobal: returnsGlobal, mayHold: mayHold, all: true}
+	w := globalWalk{budget: budget, returnsGlobal: returnsGlobal, mayHold: mayHold, all: true, last: last}
 	w.root(v, nil)
 	return w.found, w.cut
 }
 
 // GlobalRootsNoElems is GlobalOriginsOf with the steps of GlobalRootNoElems.
-func GlobalRootsNoElems(v ssa.Value, budget int) (found []*ssa.Global, cut bool) {
+func GlobalRootsNoElems(v ssa.Value, budget int, last func(GlobalOrigin) bool) (found []*ssa.Global, cut bool) {
 	if budget <= 0 {
 		budget = DefaultGlobalWalkBudget
 	}
-	w := globalWalk{budget: budget, noElems: true, all: true}
+	w := globalWalk{budget: budget, noElems: true, all: true, last: last}
 	w.root(v, nil)
 	for _, o := range w.found {
 		found = append(found, o.Global)
@@ -248,8 +248,10 @@ type globalWalk struct {
 	returnsGlobal func(fn *ssa.Function, k int) bool
 	mayHold       func(g *ssa.Global, t types.Type) bool
 
-	all   bool // go on after a package variable is found, and collect them in found
-	found []GlobalOrigin
+	all     bool // go on after a package variable is found, and collect them in found
+	last    func(GlobalOrigin) bool
+	found   []GlobalOrigin
+	inFound map[GlobalOrigin]bool
 }
 
 // at is what root returns when it has come to o.
@@ -257,10 +259,15 @@ func (w *globalWalk) at(o GlobalOrigin) (GlobalOrigin, bool) {
 	if !w.all {
 		return o, true
 	}
-	if !slices.Contains(w.found, o) {
-		w.found = append(w.found, o)
+	if w.inFound[o] {
+		return GlobalOrigin{}, false
 	}
-	return GlobalOrigin{}, false
+	if w.inFound == nil {
+		w.inFound = map[GlobalOrigin]bool{}
+	}
+	w.inFound[o] = true
+	w.found = append(w.found, o)
+	return o, w.last != nil && w.last(o)
 }
 
 // root follows v back. as is nil, or the type that an assertion on the way found the interface value v to

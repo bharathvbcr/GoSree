@@ -477,7 +477,7 @@ func (st *state) returnsOpenGlobal(v ssa.Value) bool {
 		return false
 	}
 	// Not writtenOrigins: a walk that is cut here is one of a return, not of a write.
-	all, _ := ssautil.GlobalOriginsOf(v, globalWalkBudget, st.returnsGlobal, st.mayHold)
+	all, _ := ssautil.GlobalOriginsOf(v, globalWalkBudget, st.returnsGlobal, st.mayHold, nil)
 	open := false
 	for _, o := range all {
 		if st.openOrigin(o) {

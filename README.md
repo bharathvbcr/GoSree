@@ -212,7 +212,7 @@ go build -o build/gosree-gate ./cmd/gosree-gate
 go build -toolexec=$(pwd)/build/gosree-gate ./...
 ```
 
-- **Salted `GOCACHE` keys (no `-a` required).** `gosree-gate` salts `compile -V=full` with a deterministic fingerprint of `gosree-gate`, `gosree`, and the active policy, so gated builds never reuse ungated `GOCACHE` artifacts while unchanged gated builds remain incremental.
+- **Salted `GOCACHE` keys (no `-a` required).** `gosree-gate` salts `compile -V=full` with a deterministic fingerprint of `gosree-gate`, `gosree`, and the active policy, and from Go 1.28 also `cgo -V=full`, because the `go` command then caches what `cgo` generates. So gated builds never reuse packages compiled, or cgo files generated, without this gate, while unchanged gated builds remain incremental.
 - **Single-pass `unitchecker` with sidecar `.vetx` fact reuse.** Each compiled package is analysed once using `-importcfg` and cached `.vetx` facts (`$GOSREE_GATE_CACHE` or `$GOCACHE/gosree-vetx`), avoiding transitive re-analysis. Missing sidecar `.vetx` entries fail closed with a rebuild diagnostic.
 - **Finds the checker** at `$GOSREE_BIN`, next to `gosree-gate`, or on `PATH` (invoked in `unitchecker` mode). With none, it runs its built-in `unitchecker` driver with the same seven analyzers.
 - **Fails closed.** A finding, policy error, missing sidecar `.vetx` entry, or analysis failure makes the compile step exit 3 before any object file is written, and `go build` then exits 1.

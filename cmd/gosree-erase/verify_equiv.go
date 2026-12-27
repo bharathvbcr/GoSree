@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"go/ast"
@@ -498,11 +500,6 @@ func VerifyCompiledTextEquivalenceContext(ctx context.Context, files map[string]
 		return nil, err
 	}
 	defer os.RemoveAll(tmpDir)
-	// The go command finds the files of an overlay by the real path of its directory, and macOS's
-	// $TMPDIR goes through a symlink.
-	if tmpDir, err = filepath.EvalSymlinks(tmpDir); err != nil {
-		return nil, err
-	}
 
 	const probeModulePath = "example.com/equivprobe"
 	origDir := filepath.Join(tmpDir, "orig")
@@ -1038,7 +1035,9 @@ func buildGoPackageArchive(ctx context.Context, dir, overlayPath, archivePath st
 	runGo := func(args ...string) (string, error) {
 		cmd := exec.CommandContext(ctx, "go", args...)
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "GOWORK=off")
+		// Without PWD the go command works in the real path of dir, where the paths of an overlay
+		// below do not match if dir is reached through a symbolic link.
+		cmd.Env = append(os.Environ(), "GOWORK=off", "PWD="+dir)
 		out, err := cmd.CombinedOutput()
 		text := strings.TrimSpace(string(out))
 		if err != nil {
@@ -1054,7 +1053,7 @@ func buildGoPackageArchive(ctx context.Context, dir, overlayPath, archivePath st
 	if overlayPath != "" {
 		args = append(args, "-overlay", overlayPath)
 	}
-	line, err := runGo(append(args, "-f", `{{.Name}}|{{.ImportPath}}|{{join .Imports ","}}|{{join .GoFiles "/"}}|{{join .CgoFiles "/"}}`, ".")...)
+	line, err := runGo(append(args, "-f", `{{.Name}}|{{.ImportPath}}|{{join .Imports ","}}|{{join .GoFiles "/"}}/{{join .CgoFiles "/"}}|{{join .TestGoFiles "/"}}/{{join .XTestGoFiles "/"}}`, ".")...)
 	if err != nil {
 		return builtPackageArchive{}, err
 	}
@@ -1070,8 +1069,8 @@ func buildGoPackageArchive(ctx context.Context, dir, overlayPath, archivePath st
 	buildArgs := []string{"build", "-trimpath", "-o", archivePath}
 	if parts[0] == "main" {
 		// File names cannot contain a slash, so it separates them.
-		names := strings.FieldsFunc(parts[3]+"/"+parts[4], func(r rune) bool { return r == '/' })
-		overlayPath, err = overlayCommandAsLibrary(dir, names, overlayPath, archivePath+".overlay")
+		names := func(list string) []string { return strings.FieldsFunc(list, func(r rune) bool { return r == '/' }) }
+		overlayPath, err = overlayCommandAsLibrary(dir, names(parts[3]), names(parts[4]), overlayPath, archivePath+".overlay")
 		if err != nil {
 			return builtPackageArchive{}, fmt.Errorf("compiling the command as a library: %w", err)
 		}
@@ -1105,9 +1104,10 @@ type overlayFile struct {
 
 // overlayCommandAsLibrary writes copies of the files names of dir, a command, to outDir with their
 // package clauses naming a library, and returns the path of an overlay file that puts the copies in
-// place of the originals. The replacements of the overlay file basePath, if any, are kept, and the
-// copy of a file it replaces is made from its replacement.
-func overlayCommandAsLibrary(dir string, names []string, basePath, outDir string) (string, error) {
+// place of the originals and hides the files tests, whose package clauses would not match. The
+// replacements of the overlay file basePath, if any, are kept, and the copy of a file it replaces is
+// made from its replacement.
+func overlayCommandAsLibrary(dir string, names, tests []string, basePath, outDir string) (string, error) {
 	ov := overlayFile{Replace: map[string]string{}}
 	if basePath != "" {
 		data, err := os.ReadFile(basePath)
@@ -1143,6 +1143,9 @@ func overlayCommandAsLibrary(dir string, names []string, basePath, outDir string
 			return "", err
 		}
 		ov.Replace[path] = to
+	}
+	for _, name := range tests {
+		ov.Replace[filepath.Join(dir, name)] = "" // an empty path means that there is no such file
 	}
 	data, err := json.Marshal(ov)
 	if err != nil {
@@ -1330,8 +1333,8 @@ type disasmInsn struct {
 	relocs   string
 	mnemonic string
 	asm      string
-	// branch is, for a jump inside its function, the instruction with the place it goes to instead of the
-	// distance; "" for any other instruction. See resolveBranches.
+	// branch is, for a jump inside its function, what it does with the place it goes to instead of the distance;
+	// "" for any other instruction. See resolveBranches.
 	branch string
 }
 
@@ -1575,18 +1578,44 @@ func disassemblePackageText(ctx context.Context, archivePath, symPrefix string, 
 		}
 		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
-	return parseObjdumpOutput(string(out), symPrefix, forbidCapSymbols, forbidGosreeRoot)
+	goarch, err := archiveGoarch(archivePath)
+	if err != nil {
+		return nil, err
+	}
+	return parseObjdumpOutput(string(out), goarch, symPrefix, forbidCapSymbols, forbidGosreeRoot)
 }
 
-func parseObjdumpOutput(out, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]disasmInsn, error) {
+var goObjectRe = regexp.MustCompile(`(?m)^go object \S+ (\S+) `)
+
+// archiveGoarch returns the GOARCH that a compiler archive was built for, which its first entry names.
+func archiveGoarch(archivePath string) (string, error) {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	head := make([]byte, 512)
+	n, err := io.ReadFull(f, head)
+	if err != nil && err != io.ErrUnexpectedEOF {
+		return "", err
+	}
+	m := goObjectRe.FindSubmatch(head[:n])
+	if m == nil {
+		return "", fmt.Errorf("%s does not name its GOARCH", archivePath)
+	}
+	return string(m[1]), nil
+}
+
+func parseObjdumpOutput(out, goarch, symPrefix string, forbidCapSymbols, forbidGosreeRoot bool) (map[string][]disasmInsn, error) {
 	funcs := make(map[string][]disasmInsn)
 	var curFn string
 	var start int            // the first instruction of the text being read, in funcs[curFn]
 	var addrs []uint64       // of the instructions from start on
-	var place map[uint64]int // the instruction at an address, or the next one that is compared
+	var place map[uint64]int // the number of the line at an address, NOPs not counted: one has that of the next line
+	var lines int            // the lines so far that are not NOPs, with those that are not compared
 	resolve := func() {
 		if curFn != "" {
-			resolveBranches(funcs[curFn][start:], symPrefix+curFn, addrs, place)
+			resolveBranches(funcs[curFn][start:], goarch, addrs, place)
 		}
 	}
 	for _, raw := range strings.Split(out, "\n") {
@@ -1608,15 +1637,18 @@ func parseObjdumpOutput(out, symPrefix string, forbidCapSymbols, forbidGosreeRoo
 			if _, exists := funcs[curFn]; !exists {
 				funcs[curFn] = nil
 			}
-			start, addrs, place = len(funcs[curFn]), nil, map[uint64]int{}
+			start, addrs, place, lines = len(funcs[curFn]), nil, map[uint64]int{}, 0
 			continue
 		}
 		if curFn == "" {
 			continue
 		}
-		addr, hasAddr := objdumpAddr(raw)
+		addr, nop, hasAddr := objdumpAddr(raw)
 		if hasAddr {
-			place[addr] = len(addrs)
+			place[addr] = lines
+			if !nop {
+				lines++
+			}
 		}
 		insn, ok := parseObjdumpInsnLine(raw)
 		if !ok {
@@ -1629,58 +1661,83 @@ func parseObjdumpOutput(out, symPrefix string, forbidCapSymbols, forbidGosreeRoo
 	return funcs, nil
 }
 
-// objdumpAddr returns the address of an instruction line of `go tool objdump`.
-func objdumpAddr(raw string) (uint64, bool) {
-	f := strings.Fields(raw)
-	if len(f) < 2 || !strings.HasPrefix(f[1], "0x") {
-		return 0, false
+// objdumpAddr returns the address of an instruction line of `go tool objdump`, and whether it is a NOP.
+func objdumpAddr(raw string) (addr uint64, nop, ok bool) {
+	cols := strings.FieldsFunc(raw, func(r rune) bool { return r == '\t' })
+	if len(cols) < 4 {
+		cols = strings.Fields(raw)
 	}
-	addr, err := strconv.ParseUint(f[1][2:], 16, 64)
-	return addr, err == nil
+	if len(cols) < 4 {
+		return 0, false, false
+	}
+	digits, ok := strings.CutPrefix(strings.TrimSpace(cols[1]), "0x")
+	if !ok {
+		return 0, false, false
+	}
+	addr, err := strconv.ParseUint(digits, 16, 64)
+	mnemonic, _, _ := strings.Cut(strings.TrimSpace(cols[3]), " ")
+	return addr, isNop(mnemonic), err == nil
 }
-
-// jumpOperandRe matches the last operand of a jump: an address (x86), or a number of 4-byte instructions from
-// the jump itself (arm64).
-var jumpOperandRe = regexp.MustCompile(`^(.*?)(?:0x([0-9a-f]+)|(-?\d+)\(PC\))$`)
 
 // resolveBranches writes the jumps of one function with the number of the instruction they go to. The NOPs that
 // the compiler leaves for the position of an inlined call are not compared, and a jump over one is longer by
-// it. A jump whose target is not the start of an instruction of the function keeps its encoding.
-func resolveBranches(insns []disasmInsn, sym string, addrs []uint64, place map[uint64]int) {
+// it. An instruction that objdump cannot decode is not compared either, but it counts: a jump to it and one past
+// it differ. A jump that jumpTarget does not know, or whose target is not the start of an instruction of the
+// function, keeps its encoding.
+func resolveBranches(insns []disasmInsn, goarch string, addrs []uint64, place map[uint64]int) {
 	for i := range insns {
 		insn := &insns[i]
 		if insn.relocs != "" {
 			continue // the linker decides where it goes
 		}
-		if insn.mnemonic == "JMP" && insn.asm == "JMP "+sym+"(SB)" { // arm64, to the start of the function
-			insn.branch = "JMP insn#0"
-			continue
-		}
-		m := jumpOperandRe.FindStringSubmatch(insn.asm)
-		if m == nil {
-			continue
-		}
-		var target uint64
-		if m[2] != "" {
-			if !strings.HasPrefix(insn.mnemonic, "J") {
-				continue
+		if what, target, ok := jumpTarget(goarch, *insn, addrs[i]); ok {
+			if to, ok := place[target]; ok {
+				insn.branch = fmt.Sprintf("%s insn#%d", what, to)
 			}
-			t, err := strconv.ParseUint(m[2], 16, 64)
-			if err != nil {
-				continue
-			}
-			target = t
-		} else {
-			n, err := strconv.ParseInt(m[3], 10, 32)
-			if err != nil {
-				continue
-			}
-			target = addrs[i] + uint64(4*n)
-		}
-		if to, ok := place[target]; ok {
-			insn.branch = fmt.Sprintf("%sinsn#%d", m[1], to)
 		}
 	}
+}
+
+// jumpTarget decodes a jump at addr on amd64, 386 and arm64: what it does apart from the distance, and the address
+// it goes to. It does not read the target that objdump prints, which can be the name of a variable: in an archive
+// one may have the address of an instruction.
+func jumpTarget(goarch string, insn disasmInsn, addr uint64) (what string, target uint64, ok bool) {
+	code, err := hex.DecodeString(insn.opcode)
+	if err != nil {
+		return "", 0, false
+	}
+	switch goarch {
+	case "amd64", "386":
+		var dist int64
+		switch {
+		case len(code) == 2 && (code[0] == 0xeb || code[0]&0xf0 == 0x70 || code[0] == 0xe3):
+			dist = int64(int8(code[1]))
+		case len(code) == 5 && code[0] == 0xe9, len(code) == 6 && code[0] == 0x0f && code[1]&0xf0 == 0x80:
+			dist = int64(int32(binary.LittleEndian.Uint32(code[len(code)-4:])))
+		default:
+			return "", 0, false
+		}
+		return insn.mnemonic, addr + uint64(len(code)) + uint64(dist), true
+	case "arm64":
+		if len(code) != 4 {
+			return "", 0, false
+		}
+		word := binary.BigEndian.Uint32(code) // as objdump prints it
+		var low, bits uint                    // where the distance is, in instructions
+		switch {
+		case word>>26 == 0b000101: // B
+			low, bits = 0, 26
+		case word>>24 == 0b01010100, word>>25&0x3f == 0b011010: // B.cond, CBZ, CBNZ
+			low, bits = 5, 19
+		case word>>25&0x3f == 0b011011: // TBZ, TBNZ
+			low, bits = 5, 14
+		default:
+			return "", 0, false
+		}
+		dist := int64(int32(word<<(32-low-bits))>>(32-bits)) * 4
+		return fmt.Sprintf("%s %08x", insn.mnemonic, word&^((1<<bits-1)<<low)), addr + uint64(dist), true
+	}
+	return "", 0, false
 }
 
 // isNop reports whether mnemonic does nothing. arm64 writes NOOP.

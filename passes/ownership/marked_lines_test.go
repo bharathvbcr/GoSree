@@ -348,6 +348,82 @@ func TestHandlerWritesOutOfSight(t *testing.T) {
 	}, "SAFE002: ", "SAFE008: ")
 }
 
+// The same for what an error leads to, which is written once it is asserted to be a type that is no interface.
+func TestHandlerWritesErrorOutOfSight(t *testing.T) {
+	racy := []string{
+		"var e *E; if errors.As(s.err, &e) { e.N++ }", "if e, ok := errors.AsType[*E](s.err); ok { e.N++ }",
+		"lib.Wrap(s.err).(*E).N++", "lib.BumpErr(s.err)", `var m sync.Map; m.Store("a", s.err); v, _ := m.Load("a"); v.(*E).N++`,
+		// The function has an error among its arguments, and writes a package variable.
+		"lib.Count(1, nil)",
+	}
+	clean := []string{
+		"println(s.err.Error(), errors.Is(s.err, context.Canceled))", "lib.Msg(s.err)", "logErr(s.err)", "stop(s.err)",
+		`_ = fmt.Errorf("x: %w", s.err); _ = errors.Join(s.errs...)`, "logErrs([]error{s.err})", "to.Put(s.err)",
+		"var e *E; if errors.As(s.err, &e) { println(e.N) }", "println(lib.Wrap(s.err).(*E).N)", "h := &S{err: s.err}; h.err = nil",
+		"mu.Lock(); lib.BumpErr(s.err); mu.Unlock()", "println(v.Get())",
+	}
+	const vars = "s, m, v := &S{err: &E{}, errs: []error{&E{}}}, http.NewServeMux(), val{p: &atomic.Pointer[E]{}}; _ = v; "
+	checkMarkedLines(t, map[string]string{
+		"lib/lib.go": `package lib
+
+import "errors"
+
+type E struct{ N int }
+
+func (e *E) Error() string { return "e" }
+
+func Wrap(err error) error { return errors.Join(err) }
+
+func Msg(err error) string { return err.Error() }
+
+func BumpErr(err error) {
+	var e *E
+	if errors.As(err, &e) {
+		e.N++
+	}
+}
+
+var counts = map[int]int{}
+
+func Count(n int, err error) { m := counts; func() { m[n]++ }() }
+`,
+		"p/p.go": `package p
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"sync"
+	"sync/atomic"
+
+	"testmod/lib"
+)
+
+type (
+	E = lib.E
+	S struct {
+		err  error
+		errs []error
+	}
+	val struct{ p *atomic.Pointer[E] }
+)
+
+// Get has a receiver that is no pointer, and keeps memory behind one of sync/atomic.
+func (v val) Get() int { return v.p.Load().N }
+
+var (
+	mu      sync.Mutex
+	logErr  func(error)
+	logErrs func([]error)
+	stop    context.CancelCauseFunc
+	to      interface{ Put(error) }
+)
+
+` + perLine(vars+`func() { m.HandleFunc("/", func(http.ResponseWriter, *http.Request) { _ = *s; %s }) }()`, racy, clean),
+	}, "SAFE002: ", "SAFE008: ")
+}
+
 // A handler that a literal passes on to another package is reported where the literal has it from outside, also if it is
 // checked in place.
 func TestHandlerPassedOnInACallback(t *testing.T) {

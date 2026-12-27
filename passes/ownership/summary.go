@@ -161,8 +161,9 @@ type FuncFact struct {
 	// this says that it was seen to.
 	Stores []bool
 	// Proven[i] is what the function is proved not to do with argument i (provenNoWrite and so on, readproof.go).
-	// Writes and Leaks say what was seen, and miss some; this has no bit where that may be so. One byte more than there
-	// are arguments is about package variables (writesGlobal).
+	// Writes and Leaks say what was seen, and miss some; this has no bit where that may be so. As many bytes
+	// again say it of each argument in another way (provenOpaque), and one more behind them is about package variables
+	// (writesGlobal).
 	Proven []byte
 	// Together are the pairs of parameters, functions that Spawns starts among them, that one call runs at the
 	// same time (sharedstart.go). A parameter paired with itself may be started, or given to a goroutine, more than
