@@ -661,6 +661,15 @@ func r20()     { w := newW(); lib.Apply(startJ, &w.J); j := &w.J; f := func() { 
 
 func c34() { w := newW(); gen.Apply((*W).start, w); w.M++; w.N++; w.J.N++; wg.Wait() }
 
+func read(j *J) int       { return j.N }
+func startRead(w *W)      { wg.Go(func() { println(read(&w.J)) }) } // want "SAFE002"
+func startBoth(w *W)      { wg.Go(func() { set(&w.J); set(&w.J2) }) } // want "SAFE002"
+func c35()                { w := newW(); gen.Apply(startRead, w); println(w.J.N, read(&w.J)); wg.Wait() }
+func c36()                { w, i := newW(), len(newW().S)-1; lib.Apply(startJ, &w.A[i]); w.K.N++; wg.Wait() }
+func c37()                { w := newW(); gen.Apply(startBoth, w); w.J2.M++; w.A[0].N++; wg.Wait() }
+func r26() { w := newW(); gen.Apply(startBoth, w); w.J2.N++ } // want "SAFE003: .* on a goroutine"
+func r27() { var v, w W; lib.Apply(startJ, &w.J); func() { v.N++; w.J.N++ }() } // want "SAFE003: .* on a goroutine"
+
 type Deep struct {
 	W
 	In struct{ J, Q J }

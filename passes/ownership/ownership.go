@@ -299,6 +299,7 @@ type state struct {
 	handoverCache map[*ssa.Function][]handover
 	handedCache   map[*ssa.Call][]handedTo
 	startedCache  map[paramOf][]touch
+	touchCache    map[paramOf][]touch
 	waiting       map[*ssa.Function]bool
 	wrappers      map[*ssa.Function]*wrapperEffects
 	// together and apart cache runsTogether and runsApart.
