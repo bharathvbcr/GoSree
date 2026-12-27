@@ -265,6 +265,18 @@ func (*unsteadyFact) GobEncode() ([]byte, error) { unsteady++; return []byte{uns
 
 func (*unsteadyFact) GobDecode([]byte) error { return nil }
 
+// onceFact is lost when it is encoded after it was decoded.
+type onceFact struct{ decoded bool }
+
+func (*onceFact) AFact() {}
+func (f *onceFact) GobEncode() ([]byte, error) {
+	if f.decoded {
+		return nil, nil
+	}
+	return []byte{1}, nil
+}
+func (f *onceFact) GobDecode([]byte) error { f.decoded = true; return nil }
+
 // TestFactsAreEncoded: an importer gets what gob gives back, and an encoding that differs from one
 // time to the next is refused.
 func TestFactsAreEncoded(t *testing.T) {
@@ -287,6 +299,9 @@ func TestFactsAreEncoded(t *testing.T) {
 	}
 	if _, err := roundTrip(new(unsteadyFact)); err == nil || !strings.Contains(err.Error(), "nondeterministic") {
 		t.Errorf("a fact encoded differently each time: %v", err)
+	}
+	if _, err := roundTrip(new(onceFact)); err == nil || !strings.Contains(err.Error(), "once decoded") {
+		t.Errorf("a fact lost when it is encoded again: got error %v", err)
 	}
 }
 

@@ -501,7 +501,8 @@ func leaves(obj types.Object) bool {
 
 var seed = maphash.MakeSeed()
 
-// roundTrip returns f as gob gives it back, after checking that it is encoded the same way twice.
+// roundTrip returns f as gob gives it back, after checking that it is encoded the same way twice, and that what
+// comes back is too: a package that imports a fact encodes it again for the packages that import it.
 func roundTrip(f analysis.Fact) (analysis.Fact, error) {
 	enc, err := encode(f)
 	if err != nil {
@@ -515,7 +516,16 @@ func roundTrip(f analysis.Fact) (analysis.Fact, error) {
 		return nil, fmt.Errorf("encoding of %T fact is nondeterministic", f)
 	}
 	got := reflect.New(reflect.TypeOf(f).Elem()).Interface().(analysis.Fact)
-	return got, gob.NewDecoder(bytes.NewReader(enc)).Decode(got)
+	if err := gob.NewDecoder(bytes.NewReader(enc)).Decode(got); err != nil {
+		return nil, err
+	}
+	if again, err = encode(got); err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(enc, again) {
+		return nil, fmt.Errorf("%T fact is encoded differently once decoded", f)
+	}
+	return got, nil
 }
 
 func sum(f analysis.Fact) (uint64, error) {
