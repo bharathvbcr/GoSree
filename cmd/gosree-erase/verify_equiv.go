@@ -498,6 +498,11 @@ func VerifyCompiledTextEquivalenceContext(ctx context.Context, files map[string]
 		return nil, err
 	}
 	defer os.RemoveAll(tmpDir)
+	// The go command finds the files of an overlay by the real path of its directory, and macOS's
+	// $TMPDIR goes through a symlink.
+	if tmpDir, err = filepath.EvalSymlinks(tmpDir); err != nil {
+		return nil, err
+	}
 
 	const probeModulePath = "example.com/equivprobe"
 	origDir := filepath.Join(tmpDir, "orig")

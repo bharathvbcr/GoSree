@@ -808,6 +808,32 @@ func TestIsStandardLibrary_CgoHardening(t *testing.T) {
 	if !isStandardLibrary(makeCA("net", stdNetFile, validCgo1, glueGoTypes, split), cacheDir, fp) {
 		t.Error("expected a stdlib unit with _cgo_import.go in a directory of its own to return true")
 	}
+	// macOS's $TMPDIR goes through a symlink. A _cgo_import.go that is itself a symlink is not cgo's.
+	linkDir := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(t.TempDir(), linkDir); err != nil {
+		t.Fatal(err)
+	}
+	linked := filepath.Join(linkDir, "_cgo_import.go")
+	attestLinked := func() {
+		attestCgoOutputs(parseCgoArgs([]string{"-dynpackage", "net", "-dynimport", "_cgo_.o", "-dynout", linked}), cacheDir, fp)
+	}
+	if err := os.Symlink(writeImport("", "package net\n\n//go:cgo_import_dynamic c\n"), linked); err != nil {
+		t.Fatal(err)
+	}
+	attestLinked()
+	if isStandardLibrary(makeCA("net", stdNetFile, validCgo1, glueGoTypes, linked), cacheDir, fp) {
+		t.Error("expected a _cgo_import.go that is a symlink to a file elsewhere to return false")
+	}
+	if err := os.Remove(linked); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(linked, []byte("package net\n\n//go:cgo_import_dynamic d\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	attestLinked()
+	if !isStandardLibrary(makeCA("net", stdNetFile, validCgo1, glueGoTypes, linked), cacheDir, fp) {
+		t.Error("expected a stdlib unit with _cgo_import.go in a directory reached through a symlink to return true")
+	}
 	if isStandardLibrary(makeCA("net", stdNetFile, split), cacheDir, fp) {
 		t.Error("expected _cgo_import.go without another cgo output of the package to return false")
 	}

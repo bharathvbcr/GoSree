@@ -377,3 +377,16 @@ func TestJumpsAreComparedByWhereTheyGo(t *testing.T) {
 		})
 	}
 }
+
+// TestVerifyCommandUnderSymlinkedTempDir: macOS's $TMPDIR goes through a symlink.
+func TestVerifyCommandUnderSymlinkedTempDir(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(t.TempDir(), link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", link)
+	files := map[string][]byte{"main.go": []byte("package main\n\nimport \"github.com/bharathvbcr/gosree/cap\"\n\nfunc main() {\n\tx := cap.Move(1)\n\tprintln(x)\n}\n")}
+	if _, err := VerifyCompiledTextEquivalence(files, Erase); err != nil {
+		t.Fatal(err)
+	}
+}
