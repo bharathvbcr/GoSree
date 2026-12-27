@@ -1655,10 +1655,21 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   `errors.Is` on a field of an interface type that is not safe to share (`s.ne.Error()`), and `maps.Keys`, `json.Marshal` and
   `reflect.TypeOf` of an error or of a part of what it was asserted to be.
 - `//gosree:frozen`: an error or a container that the constructor was given or lets out ends the exemption
-  (`TestFrozenGivenAway`). Left are an error that the standard library returns and a reader or driver of the program also holds
-  (`_, err := io.ReadAll(r)`), and what is stored in a `sync.Map` that the constructor reaches only through another variable.
-  Reported although nobody writes: an error that another package's function returned, unless that is a `//gosree:frozen`
-  constructor, one that was a parameter, and one from a package variable that is not set by `errors.New` in the same package.
+  (`TestFrozenGivenAway`), and so does one that it puts in a channel or container of its own, also by a helper, a literal or
+  `CompareAndSwap` (`TestFrozenGivenThrough`). Races that are left, and that `main` does not report either:
+  - an error that the standard library returns and that a reader, a driver or a callback of the program also holds
+    (`_, err := io.ReadAll(r)`), or that went through an `io.Pipe` (`w.CloseWithError(e)`, then `r.Read`);
+  - a method of another package that puts a package variable of its own in the value (`t.Base.Init()`).
+- `//gosree:frozen`, reported although nobody writes, and not by `main`: an error that another package's function, a callback or
+  a method of an interface returned, unless that is a `//gosree:frozen` constructor or of the standard library; an error or a
+  channel that was a parameter; one from a package variable that is not set by `errors.New`, or `fmt.Errorf` of plain values, in
+  the same package; a new error, or the constructor's own `*sync.Map` or channel, handed to a function of another package
+  (`h.Put(&t.m, &E{})`); a new value that `(*sql.Rows).Scan` filled by a pointer and a helper then stores in a `sync.Map`.
+- `//gosree:frozen`: which methods of errors may write is known by name, not by type. One `Error` method that is not proved to
+  read, in the package or one it imports, ends the exemption for all errors that are called or printed there, also where no
+  error of that type can be in the value. Which types can be in an interface value is not known in general. Not proved are
+  `json.Marshal`, `reflect.TypeOf`, `slices.Sorted(maps.Keys(m))` and `fmt.Sprint` of a value of type `any`; `fmt` of plain
+  data is (`TestFrozenErrorPrints`).
 - SAFE009, more races of that kind: a literal that fills the result through a method of an interface
   (`func() { var s setter = v; s.setL(c.L) }()`), or that ranges over an iterator which a function of the package makes of the
   guarded memory.

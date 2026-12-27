@@ -1138,7 +1138,7 @@ func (st *state) validateFrozenFuncs(fns []*ssa.Function) {
 		}
 		if valid {
 			st.frozenFuncObjs[obj.Origin()] = true
-			if st.returnsAlone(g, -1, false) {
+			if c := (&newContents{st: st, g: g}); st.returnsAlone(c, -1) && c.put.empty() {
 				if st.frozenAlone == nil {
 					st.frozenAlone = map[*types.Func]bool{}
 				}
@@ -1148,10 +1148,11 @@ func (st *state) validateFrozenFuncs(fns []*ssa.Function) {
 	}
 }
 
-// returnsAlone reports whether nothing g.fn did can write or find what it returns once it has returned. That is
+// returnsAlone reports whether nothing the function of c did can write or find what it returns once it has returned. That is
 // more than validateFrozenFuncs asks, which reports what is seen to. It looks at the result with
-// index result, or at all but errors if that is -1. given is as for funcAlone.
-func (st *state) returnsAlone(g *graph, result int, given bool) bool {
+// index result, or at all but errors if that is -1. What came from the arguments c.put does not count.
+func (st *state) returnsAlone(c *newContents, result int) bool {
+	g := c.g
 	for _, b := range g.fn.Blocks {
 		ret, ok := lastInstr(b).(*ssa.Return)
 		if !ok {
@@ -1163,7 +1164,7 @@ func (st *state) returnsAlone(g *graph, result int, given bool) bool {
 			}
 			n := g.val(r)
 			if n == nil {
-				if result >= 0 && !st.resultAlone(g, ret, r, nil, given) {
+				if result >= 0 && !c.resultAlone(ret, r, nil) {
 					return false
 				}
 				continue
@@ -1175,7 +1176,7 @@ func (st *state) returnsAlone(g *graph, result int, given bool) bool {
 					return false
 				}
 			}
-			if !st.resultAlone(g, ret, r, reg, given) {
+			if !c.resultAlone(ret, r, reg) {
 				return false
 			}
 		}
@@ -1539,10 +1540,10 @@ func (st *state) sharedFrozen(g *graph, freezeIns ssa.Instruction, reg map[*node
 	// The same for the errors that are read from reg, and what they are asserted to be. Nobody else may have those that
 	// were put there.
 	in := &newContents{st: st, g: g, frozenAt: fr}
-	if !in.regionNew(reg) {
+	if !in.regionNew(reg) || !in.fillsNew() || !in.put.empty() {
 		return false
 	}
-	for ins, e := range st.opaqueEffects(g, reg, in.made).at {
+	for ins, e := range st.opaqueEffects(g, reg, in).at {
 		if st.onlyStarts(g, ins) {
 			e &= effectStart // what the literal does is counted where it is made
 		}

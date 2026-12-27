@@ -372,8 +372,10 @@ type effectWalk struct {
 	// what was found, for each instruction.
 	g  *graph
 	at map[ssa.Instruction]memEffect
-	// reg is the memory whose errors and sync.Maps that walk follows. What is put back there is not kept elsewhere.
+	// reg is the memory whose errors and sync.Maps that walk follows. What is put back there, or in a container that new
+	// owns, is not kept elsewhere.
 	reg map[*node]bool
+	new *newContents
 }
 
 // run follows the marked values to the end.
@@ -450,7 +452,7 @@ type leadKey struct {
 
 // holdsInterface reports whether a value of type t can hold, or point to, a value of an interface type or a function.
 // If shareable is set, or t counts as shareable, then only an interface type that does too is one, and what a type
-// of the standard library does not export is not looked at: nobody else gets there. A channel is not followed.
+// of the standard library does not export is not looked at: nobody else gets there. A channel is for holdsUnseen.
 func (st *state) holdsInterface(t types.Type, shareable bool, seen map[types.Type]bool) bool {
 	t = types.Unalias(t)
 	if seen[t] {
@@ -554,6 +556,10 @@ func (w *effectWalk) instr(ins ssa.Instruction) {
 	case *ssa.ChangeInterface:
 		w.mark(x, w.uses[x.X])
 	case *ssa.MakeInterface:
+		if e, ok := w.st.printEffect(x); ok {
+			w.found |= e
+			return
+		}
 		w.mark(x, w.uses[x.X])
 	case *ssa.TypeAssert:
 		use := w.uses[x.X]
@@ -582,7 +588,7 @@ func (w *effectWalk) instr(ins ssa.Instruction) {
 		w.loaded(x, w.uses[x.X])
 	case *ssa.Select:
 		for _, s := range x.States {
-			if w.uses[s.Send] != 0 {
+			if w.uses[s.Send] != 0 && (w.new == nil || !w.new.holds(s.Chan)) {
 				w.found = effectAll
 				return
 			}
@@ -665,7 +671,7 @@ func (w *effectWalk) instr(ins ssa.Instruction) {
 		w.call(x.Common(), nil)
 		w.found |= effectStart
 	case *ssa.Send:
-		if use := w.uses[x.X]; use != 0 && !w.sent(x.Chan, holderOf(use), map[ssa.Value]bool{}) {
+		if use := w.uses[x.X]; use != 0 && (w.new == nil || !w.new.holds(x.Chan)) && !w.sent(x.Chan, holderOf(use), map[ssa.Value]bool{}) {
 			w.found = effectAll
 		}
 	default: // a panic, and whatever is not known here
@@ -711,15 +717,15 @@ func (w *effectWalk) site(fn *ssa.Function) *inlineSite {
 // with the sync.Maps and the like (holdsUnseen), that are read from the memory of reg. The graph takes such a value for
 // one that leads to no memory.
 //
-// made are values that were put in the memory as such, and are followed from where they are made (newContents).
-func (st *state) opaqueEffects(g *graph, reg map[*node]bool, made []ssa.Value) *effectWalk {
+// The values c.made were put in the memory as such, and are followed from where they are made.
+func (st *state) opaqueEffects(g *graph, reg map[*node]bool, c *newContents) *effectWalk {
 	in := func(v ssa.Value) bool {
 		n := g.val(v)
 		return n != nil && reg[n.Find()]
 	}
-	w := &effectWalk{st: st, uses: map[ssa.Value]memUse{}, g: g, at: map[ssa.Instruction]memEffect{}, reg: reg}
+	w := &effectWalk{st: st, uses: map[ssa.Value]memUse{}, g: g, at: map[ssa.Instruction]memEffect{}, reg: reg, new: c}
 	leads := st.unseenBy
-	for _, v := range made {
+	for _, v := range c.made {
 		w.mark(v, st.leadsBy(v.Type(), useShared))
 	}
 	// read marks v, which was read from the memory, if it is one of those values or, being none of reg, holds some.
@@ -731,7 +737,7 @@ func (st *state) opaqueEffects(g *graph, reg map[*node]bool, made []ssa.Value) *
 	// Each kind of instruction with a value is here, but for those whose value does not come from an operand (BinOp,
 	// Alloc, MakeChan, MakeMap, MakeSlice), MultiConvert, which makes new memory of strings and slices, MakeClosure
 	// (closureEffect), Phi, whose operands have its type, Range and Next, which Extract looks through, and a receive,
-	// also by Select: a channel is not followed.
+	// also by Select, from a channel that was read itself and is followed (holdsUnseen).
 	from := func(v ssa.Value, of ssa.Value) {
 		if in(of) {
 			read(v)
@@ -815,7 +821,10 @@ func (st *state) unseenBy(t types.Type) memUse {
 	if st.cls.Shareable(t) {
 		return st.leadsBy(t, useShared)
 	}
-	return st.leadsBy(t, useOpaque)
+	if use := st.leadsBy(t, useOpaque); use != 0 || !st.holdsUnseen(t, map[types.Type]bool{}) {
+		return use
+	}
+	return useShared
 }
 
 // write takes note of a write to what addr points to, a map or a variable.
@@ -972,7 +981,11 @@ func (w *effectWalk) closure(mc *ssa.MakeClosure) memEffect {
 	var e memEffect
 	for j, b := range mc.Bindings {
 		if use := w.uses[b]; use != 0 {
-			e |= w.st.freeEffect(fn, j, use)
+			es := w.st.freeEffect(fn, j, use)
+			if w.new != nil && w.new.putLits[mc].frees>>j&1 != 0 { // literalNew has looked at what else is done with it
+				es = w.new.putLits[mc].effect(es)
+			}
+			e |= es
 		}
 	}
 	w.found |= e &^ (effectReturn | effectReturnOpaque)
@@ -1035,11 +1048,22 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 		w.putIn(cc.Args[1], use)
 		return e
 	}
-	storesHere := w.g != nil && isContainerStore(callee) && (w.uses[cc.Args[0]] != 0 || w.g.within(cc.Args[0], w.reg))
+	puts := putsInContainer(callee)
+	storesHere := w.new != nil && puts && (w.uses[cc.Args[0]] != 0 || w.new.holds(cc.Args[0]))
+	var putHere putArgs
+	if w.new != nil {
+		putHere = w.new.putCalls[cc]
+	}
 	for i, a := range cc.Args {
 		use := w.uses[a]
 		switch {
-		case use == 0 || storesHere || w.st.locksOnly(callee, a):
+		case use == 0:
+		case storesHere || w.st.locksOnly(callee, a):
+			if puts {
+				e |= effectReturn // Swap and LoadOrStore hand back what was there
+			}
+		case putHere.params>>i&1 != 0: // argsNew has looked at what else is done with it
+			e |= putHere.effect(w.st.paramEffect(callee, i, use))
 		case i == 0 && loadsAtomically(callee):
 			e |= effectReturn
 		case cc.IsInvoke() || callee == nil:

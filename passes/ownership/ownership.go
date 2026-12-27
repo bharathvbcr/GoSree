@@ -281,7 +281,8 @@ type state struct {
 
 	// writingMethods is for errorMethodsWrite, and nil until it is asked. aloneFuncs is for funcAlone.
 	writingMethods map[string]bool
-	aloneFuncs     map[aloneKey]bool
+	aloneFuncs     map[aloneKey]aloneAnswer
+	plainErrors    map[*ssa.Global]bool // plainError
 
 	// ifaceContracts caches InterfaceFact for local and imported named interfaces.
 	ifaceContracts map[*types.TypeName]*InterfaceFact
