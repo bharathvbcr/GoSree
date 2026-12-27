@@ -246,10 +246,14 @@ type state struct {
 	// ifaceEffects caches the promises of other packages' interface methods; nil for none.
 	ifaceEffects map[*types.Func]*annot.IfaceEffect
 	// These cache strictSummary, strictGraph, needsStrict and literalEffect.
-	strictSums     map[*ssa.Function]*summary
-	strictGraphs   map[*ssa.Function]*graph
-	strictRound    []*ssa.Function
-	strictNeeds    map[*ssa.Function]bool
+	strictSums   map[*ssa.Function]*summary
+	strictGraphs map[*ssa.Function]*graph
+	strictRound  []*ssa.Function
+	strictNeeds  map[*ssa.Function]bool
+	// assumed is what is found so far of the literals of assumedOf, whose effect was needed for itself.
+	assumed        map[*ssa.Function]*literalEffect
+	assumedOf      []*ssa.Function
+	strictCut      bool
 	literalEffects map[*ssa.Function]*literalEffect
 	// wrappers, wgFields and plainFns cache wrapperOf, wgFieldOK and plain.
 	plainFns map[plainKey]bool
