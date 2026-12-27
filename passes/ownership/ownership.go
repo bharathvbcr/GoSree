@@ -295,7 +295,11 @@ type state struct {
 	literalEffects map[*ssa.Function]*literalEffect
 	// wrappers, wgFields and plainFns cache wrapperOf, wgFieldOK and plain.
 	plainFns map[plainKey]bool
-	wrappers map[*ssa.Function]*wrapperEffects
+	// These cache handovers, startedWith and bodyMayWait.
+	handoverCache map[*ssa.Function][]handover
+	startedCache  map[paramOf][]touch
+	waiting       map[*ssa.Function]bool
+	wrappers      map[*ssa.Function]*wrapperEffects
 	// together and apart cache runsTogether and runsApart.
 	together map[*ssa.Function][]ParamPair
 	apart    map[*ssa.Function][]ParamPair
@@ -304,8 +308,6 @@ type state struct {
 	globalFacts map[*types.Var]*GlobalFact
 	// ifaceCallCache memoizes interfaceCallTargets per CallCommon.
 	ifaceCallCache map[*ssa.CallCommon]ifaceCallRes
-	// forwardsSeen memoizes importedCallForwards.
-	forwardsSeen map[*ssa.Function][]CallForwardRule
 }
 
 func (st *state) usesOfAddress(addr ssa.Value) cellUses {
@@ -441,6 +443,7 @@ func run(pass *analysis.Pass) (any, error) {
 		} else if len(st.ix.FrozenLocals) > 0 {
 			st.validateFrozenLocals(st.graphOf(fn)) // the function around it leaves these to the literal
 		}
+		st.checkHandovers(fn)
 		st.checkImmStores(fn)
 		st.checkInterfaceConformance(fn)
 		st.checkPromises(fn)
@@ -595,17 +598,12 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.FutureInit = s.futureInit
 			f.FutureWait = s.futureWait
 			f.Strict = st.strictDiff(fn, s)
+			f.Handovers = st.handovers(fn)
 			if w := st.wrapperOf(fn); w != nil {
 				f.Starts, f.Waits = w.starts, w.waits
 			}
 			if acq != nil {
 				f.Acquires = append([]acquire(nil), acq[fn]...)
-			}
-			for _, r := range st.callForwardsOf(fn) {
-				// Nothing is moved with a value that is safe to share, such as the string of io.WriteString.
-				if r.ArgParam < len(fn.Params) && !st.cls.Shareable(fn.Params[r.ArgParam].Type()) {
-					f.CallForwards = append(f.CallForwards, r)
-				}
 			}
 		}
 		if !s.pessimistic && slices.Contains(f.Crosses, true) {

@@ -52,12 +52,9 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"no strict":        append(append([]byte{}, factPrefix...), 0, factStrict, 0),
 		"strict value":     append(append([]byte{}, factPrefix...), 0, factStrict, 1, 4),
 		"huge strict":      append(append(append([]byte{}, factPrefix...), 0, factStrict), huge...),
-		"no forwards":      append(append([]byte{}, factPrefix...), 0, factForwards, 0),
-		"forwards count":   append(append([]byte{}, factPrefix...), 0, factForwards, 2, 0, 0, 0, 1),
-		"forward cut":      append(append([]byte{}, factPrefix...), 0, factForwards, 1, 0, 2, 'G', 'o', 0),
-		"forward name":     append(append([]byte{}, factPrefix...), 0, factForwards, 1, 0, 9, 'G', 0, 1),
-		"forward too big":  append(append([]byte{}, factPrefix...), 0, factForwards, 1, 0xff, 0xff, 0xff, 0x7f, 0, 0, 1),
-		"huge forwards":    append(append(append([]byte{}, factPrefix...), 0, factForwards), huge...),
+		"no handovers":     append(append([]byte{}, factPrefix...), 0, factHandovers, 0),
+		"handover cut":     append(append([]byte{}, factPrefix...), 0, factHandovers, 1, 0, 1),
+		"huge handovers":   append(append(append([]byte{}, factPrefix...), 0, factHandovers), huge...),
 		"no results":       append(append([]byte{}, factPrefix...), 0, factGlobalResult, 0),
 		"results cut":      append(append([]byte{}, factPrefix...), 0, factGlobalResult, 2),
 		"no stores":        append(append([]byte{}, factPrefix...), 0, factStores, 0),
@@ -126,6 +123,7 @@ func TestGlobalVarFactDecodeRoundTripAndCorrupt(t *testing.T) {
 func FuzzFuncFactDecode(f *testing.F) {
 	seeds := []*FuncFact{
 		{},
+		{Leaks: []bool{true, true}, Handovers: []handover{{target: 1, slot: 2, arg: 0}, {target: 0, slot: 0, arg: 1}}},
 		{Fresh: true, Unknown: true, Leaks: []bool{true, false, true}, Writes: []bool{true}, GlobalResult: []bool{false, true}, Stores: []bool{true}, Together: []ParamPair{{0, 0}, {0, 2}}, Apart: []ParamPair{{0, 1}}},
 		{
 			Leaks: []bool{true, false, false, true, false, false, false, false, true}, Iso: []bool{false, true},
@@ -138,7 +136,7 @@ func FuzzFuncFactDecode(f *testing.F) {
 		},
 		{Starts: []startEffect{{callback: 1, sync: 0, field: "wg"}, {callback: 200, sync: 3}}},
 		{Leaks: []bool{true}, Waits: []waitEffect{{sync: 0, field: "wg"}, {sync: 1}}},
-		{Moves: []bool{true}, CallForwards: []CallForwardRule{{TargetParam: 0, Slot: 1, ArgParam: 2}, {TargetParam: 2, MethodName: "Go", ArgParam: 1}}, Starts: []startEffect{{callback: 1}}},
+		{Moves: []bool{true}, Starts: []startEffect{{callback: 1}}},
 	}
 	for _, s := range seeds {
 		raw, err := s.GobEncode()

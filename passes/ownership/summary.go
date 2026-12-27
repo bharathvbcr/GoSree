@@ -15,15 +15,6 @@ import (
 	"github.com/bharathvbcr/gosree/internal/kinds"
 )
 
-// CallForwardRule says a function forwards argument ArgParam to slot Slot of the callable
-// (or method MethodName on the receiver) passed in TargetParam.
-type CallForwardRule struct {
-	TargetParam int
-	MethodName  string
-	Slot        int
-	ArgParam    int
-}
-
 // transferKind classifies how a callee parameter transfers ownership across a boundary.
 type transferKind uint8
 
@@ -131,9 +122,6 @@ type FuncFact struct {
 	Links []Link
 	// Acquires are the parameter mutexes the function returns holding (lockset.go).
 	Acquires []acquire
-	// CallForwards are higher-order forwarding rules so callers in other packages can specialize
-	// calls to helpers without inspecting their bodies.
-	CallForwards []CallForwardRule
 	// ChanReleases[i]: parameter i is a channel that this function cleanly releases (sends or
 	// closes after all accesses to other parameters, without receiving from or leaking it).
 	ChanReleases []bool
@@ -152,6 +140,8 @@ type FuncFact struct {
 	Waits  []waitEffect
 	// Strict says, for each argument, where strictSummary differs from what is above (strictSame and so on).
 	Strict []byte
+	// Handovers are the arguments the function hands to a function that is an argument too (handover.go).
+	Handovers []handover
 	// GlobalResult[k]: result k may be memory of a package variable that nothing guards and no
 	// //gosree:unsafe accepts, so a write through it in another package is a write to that variable
 	// (globals.go).
@@ -175,7 +165,7 @@ type FuncFact struct {
 // The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
 // follows in this order.
 const (
-	factForwards     = 1 << 0
+	factHandovers    = 1 << 0
 	factStarts       = 1 << 1
 	factWaits        = 1 << 2
 	factTogether     = 1 << 3 // Together and Apart
@@ -298,8 +288,8 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = appendBoolBits(buf, f.Moves)
 	}
 	more := byte(0)
-	if len(f.CallForwards) > 0 {
-		more |= factForwards
+	if len(f.Handovers) > 0 {
+		more |= factHandovers
 	}
 	if len(f.Starts) > 0 {
 		more |= factStarts
@@ -325,8 +315,8 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if more != 0 {
 		buf = append(buf, more)
 	}
-	if len(f.CallForwards) > 0 {
-		buf = appendForwards(buf, f.CallForwards)
+	if len(f.Handovers) > 0 {
+		buf = appendHandovers(buf, f.Handovers)
 	}
 	if len(f.Starts) > 0 {
 		buf = appendStarts(buf, f.Starts)
@@ -495,18 +485,18 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.Moves = nil
 	}
-	f.CallForwards, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil
+	f.Handovers, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil
 	f.GlobalResult, f.Stores, f.Proven, f.Together, f.Apart = nil, nil, nil, nil, nil
 	if len(rest) == 0 {
 		return nil
 	}
 	more := rest[0]
 	rest = rest[1:]
-	if more == 0 || more&^(factForwards|factStarts|factWaits|factStrict|factGlobalResult|factStores|factProven|factTogether) != 0 {
+	if more == 0 || more&^(factHandovers|factStarts|factWaits|factStrict|factGlobalResult|factStores|factProven|factTogether) != 0 {
 		return errors.New("unknown FuncFact fields")
 	}
-	if more&factForwards != 0 {
-		if f.CallForwards, rest, err = readForwards(rest); err != nil {
+	if more&factHandovers != 0 {
+		if f.Handovers, rest, err = readHandovers(rest); err != nil {
 			return err
 		}
 	}
@@ -701,29 +691,6 @@ func appendStringBytes(buf []byte, s string) []byte {
 	return append(buf, s...)
 }
 
-func appendForwards(buf []byte, rules []CallForwardRule) []byte {
-	buf = binary.AppendUvarint(buf, uint64(len(rules)))
-	for _, r := range rules {
-		buf = binary.AppendUvarint(buf, uint64(r.TargetParam))
-		buf = appendStringBytes(buf, r.MethodName)
-		buf = binary.AppendUvarint(buf, uint64(r.Slot))
-		buf = binary.AppendUvarint(buf, uint64(r.ArgParam))
-	}
-	return buf
-}
-
-func readForwards(data []byte) ([]CallForwardRule, []byte, error) {
-	r := &effectReader{data: data}
-	out := make([]CallForwardRule, r.number(uint64(len(data)/4)))
-	for i := range out {
-		out[i] = CallForwardRule{TargetParam: r.number(1 << 20), MethodName: r.text(), Slot: r.number(1 << 20), ArgParam: r.number(1 << 20)}
-	}
-	if r.bad || len(out) == 0 {
-		return nil, nil, errors.New("corrupt FuncFact call forwards")
-	}
-	return out, r.data, nil
-}
-
 func appendPairs(buf []byte, pairs []ParamPair) []byte {
 	buf = binary.AppendUvarint(buf, uint64(len(pairs)))
 	for _, p := range pairs {
@@ -911,9 +878,8 @@ type summary struct {
 	fresh          bool
 	freshResult    []bool
 	// links are the parameters and results the function joins (FuncFact.Links).
-	links        []Link
-	acquires     []acquire
-	callForwards []CallForwardRule
+	links    []Link
+	acquires []acquire
 	// chanReleaseParam[i]: parameter i is cleanly released by this function (FuncFact.ChanReleases).
 	chanReleaseParam  []bool
 	chanMayCloseParam []bool
@@ -1220,7 +1186,6 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		freshResult:      f.FreshResult,
 		links:            f.Links,
 		acquires:         f.Acquires,
-		callForwards:     f.CallForwards,
 		chanReleaseParam: f.ChanReleases,
 		futureInit:       f.FutureInit,
 		futureWait:       f.FutureWait,
@@ -1324,18 +1289,6 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 			}
 			s.chanReleaseParam[i] = true
 			s.chanMayCloseParam[i] = ms.chanMayClose(i + shift)
-		}
-	}
-	for _, cf := range ms.callForwards {
-		tp := cf.TargetParam - shift
-		ap := cf.ArgParam - shift
-		if tp >= 0 && tp < n && ap >= 0 && ap < n {
-			s.callForwards = append(s.callForwards, CallForwardRule{
-				TargetParam: tp,
-				MethodName:  cf.MethodName,
-				Slot:        cf.Slot,
-				ArgParam:    ap,
-			})
 		}
 	}
 	keepReceiver := func() {
@@ -1846,7 +1799,6 @@ func sameSummary(a, b *summary) bool {
 		slices.Equal(a.reflectParam, b.reflectParam) && slices.Equal(a.reflectFree, b.reflectFree) &&
 		slices.Equal(a.releaseParam, b.releaseParam) && slices.Equal(a.releaseFree, b.releaseFree) &&
 		slices.Equal(a.links, b.links) &&
-		slices.Equal(a.callForwards, b.callForwards) &&
 		slices.Equal(a.chanReleaseParam, b.chanReleaseParam) && slices.Equal(a.chanMayCloseParam, b.chanMayCloseParam) &&
 		a.futureInit == b.futureInit && a.futureWait == b.futureWait
 }
