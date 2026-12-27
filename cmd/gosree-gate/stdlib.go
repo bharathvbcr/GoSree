@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"go/token"
 	"os"
 	"os/exec"
@@ -204,6 +205,12 @@ func cgoAttestObjDirPath(cacheDir, fingerprint, objDir string) string {
 	return filepath.Join(cacheDir, "cgo-objdir", key[:2], key+".pkg")
 }
 
+// dynImportKey stands in for the import path in the attestation of a _cgo_import.go whose object
+// directory names no package. It contains a NUL, so it is never an import path.
+func dynImportKey(pkgName string) string {
+	return "dynimport\x00" + pkgName
+}
+
 func isGeneratedCgoFile(base string) bool {
 	return strings.HasSuffix(base, ".cgo1.go") || isCgoGlueFile(base)
 }
@@ -217,39 +224,44 @@ func isCgoGlueFile(base string) bool {
 	}
 }
 
-func attestCgoGeneratedFile(filePath, pkgPath, cacheDir string, fingerprints ...string) {
-	fi, err := os.Stat(filePath)
-	if err != nil || !fi.Mode().IsRegular() {
-		return
+func attestCgoGeneratedFile(filePath, pkgPath, cacheDir string, fingerprints ...string) error {
+	if fi, err := os.Stat(filePath); err != nil {
+		return err
+	} else if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", filePath)
 	}
 	digest, err := hashFileSHA256(filePath)
 	if err != nil {
-		return
+		return err
 	}
 	for _, fp := range fingerprints {
 		if fp == "" {
 			continue
 		}
-		_ = writeFileAtomic(cgoAttestFilePath(cacheDir, fp, pkgPath, digest), []byte("ok\n"))
+		if err := writeFileAtomic(cgoAttestFilePath(cacheDir, fp, pkgPath, digest), []byte("ok\n")); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // attestCgoOutputs records cryptographic SHA-256 attestations for generated Go
-// files emitted by cmd/cgo for genuine standard library packages.
-func attestCgoOutputs(ca cgoArgs, cacheDir string, fingerprints ...string) {
+// files emitted by cmd/cgo for genuine standard library packages. The error is one that left a
+// file of the primary invocation, which the go command would cache, without its attestation.
+func attestCgoOutputs(ca cgoArgs, cacheDir string, fingerprints ...string) error {
 	if !ca.isAttestationCandidate() || cacheDir == "" || len(fingerprints) == 0 {
-		return
+		return nil
 	}
 	goroot := resolveGOROOT()
 	if goroot == "" {
-		return
+		return nil
 	}
 	cleanRoot := filepath.Clean(goroot)
 
 	// Pass 1: primary cgo invocation with -objdir, -importpath, and input .go files.
 	if ca.objDir != "" && ca.importPath != "" && len(ca.goFiles) > 0 {
 		if !isStdlibPackage(ca.importPath, cleanRoot) {
-			return
+			return nil
 		}
 		pkgDir := filepath.Join(cleanRoot, "src", filepath.FromSlash(ca.importPath))
 		for _, input := range ca.goFiles {
@@ -257,24 +269,26 @@ func attestCgoOutputs(ca cgoArgs, cacheDir string, fingerprints ...string) {
 				input = filepath.Join(ca.srcDir, input)
 			}
 			if !fileOriginatesInDir(input, pkgDir) {
-				return
+				return nil
 			}
 		}
 
 		canonObjDir, ok := canonicalDir(ca.objDir)
 		if !ok {
-			return
+			return nil
 		}
 		for _, fp := range fingerprints {
 			if fp == "" {
 				continue
 			}
-			_ = writeFileAtomic(cgoAttestObjDirPath(cacheDir, fp, canonObjDir), []byte(ca.importPath))
+			if err := writeFileAtomic(cgoAttestObjDirPath(cacheDir, fp, canonObjDir), []byte(ca.importPath)); err != nil {
+				return err
+			}
 		}
 
 		entries, err := os.ReadDir(canonObjDir)
 		if err != nil {
-			return
+			return err
 		}
 		for _, entry := range entries {
 			if entry.IsDir() {
@@ -288,23 +302,27 @@ func attestCgoOutputs(ca cgoArgs, cacheDir string, fingerprints ...string) {
 			if !fileOriginatesInDir(fullPath, canonObjDir) {
 				continue
 			}
-			attestCgoGeneratedFile(fullPath, ca.importPath, cacheDir, fingerprints...)
+			if err := attestCgoGeneratedFile(fullPath, ca.importPath, cacheDir, fingerprints...); err != nil {
+				return err
+			}
 		}
-		return
+		return nil
 	}
 
-	// Pass 2: secondary cgo -dynimport invocation emitting _cgo_import.go into an
-	// already-attested stdlib objdir.
+	// Pass 2: secondary cgo -dynimport invocation emitting _cgo_import.go. Before Go 1.28 it goes
+	// into the already-attested stdlib objdir of pass 1. From Go 1.28 it goes into the directory of
+	// the compile step, which nothing ties to a package yet, so the attestation says only that cgo
+	// wrote the file for a package of this name; isStandardLibrary ties it to one.
 	if ca.objDir == "" && ca.dynOut != "" && ca.dynImport != "" {
 		if filepath.Base(ca.dynOut) != "_cgo_import.go" {
-			return
+			return nil
 		}
 		if ca.dynPackage == "" || !token.IsIdentifier(ca.dynPackage) {
-			return
+			return nil
 		}
 		canonObjDir, ok := canonicalDir(filepath.Dir(ca.dynOut))
 		if !ok {
-			return
+			return nil
 		}
 		var importPath string
 		for _, fp := range fingerprints {
@@ -319,17 +337,20 @@ func attestCgoOutputs(ca cgoArgs, cacheDir string, fingerprints ...string) {
 				}
 			}
 		}
-		if importPath == "" || !isStdlibPackage(importPath, cleanRoot) {
-			return
+		// The directory as cgo was given it: the path may go through a symlink, as macOS's $TMPDIR does.
+		if !fileOriginatesInDir(ca.dynOut, filepath.Dir(ca.dynOut)) {
+			return nil
 		}
-		if ca.dynPackage != path.Base(importPath) {
-			return
+		if importPath == "" {
+			_ = attestCgoGeneratedFile(ca.dynOut, dynImportKey(ca.dynPackage), cacheDir, fingerprints...)
+			return nil
 		}
-		if !fileOriginatesInDir(ca.dynOut, canonObjDir) {
-			return
+		if !isStdlibPackage(importPath, cleanRoot) || ca.dynPackage != path.Base(importPath) {
+			return nil
 		}
-		attestCgoGeneratedFile(ca.dynOut, importPath, cacheDir, fingerprints...)
+		_ = attestCgoGeneratedFile(ca.dynOut, importPath, cacheDir, fingerprints...)
 	}
+	return nil
 }
 
 func isAttestedCgoFile(filePath, pkgPath, cacheDir string, fingerprints ...string) bool {
@@ -362,7 +383,9 @@ func isAttestedCgoFile(filePath, pkgPath, cacheDir string, fingerprints ...strin
 //     under $GOROOT/src containing at least one non-test .go source file.
 //   - Every file in ca.goFiles must either originate inside $GOROOT/src/<ca.pkgPath>
 //     or be a generated cgo output whose SHA-256 digest was attested by an
-//     intercepted cmd/cgo invocation for (fingerprint, ca.pkgPath).
+//     intercepted cmd/cgo invocation for (fingerprint, ca.pkgPath). A _cgo_import.go attested
+//     for the package's name only counts next to a cgo output attested for ca.pkgPath. It holds
+//     no Go code, only the //go:cgo_ directives cgo derives from the package's object files.
 func isStandardLibrary(ca compileArgs, cacheDir string, fingerprints ...string) bool {
 	if !ca.std || len(ca.goFiles) == 0 {
 		return false
@@ -381,16 +404,20 @@ func isStandardLibrary(ca compileArgs, cacheDir string, fingerprints ...string) 
 	}
 
 	pkgDir := filepath.Join(cleanRoot, "src", filepath.FromSlash(ca.pkgPath))
+	attested, byName := false, false
 	for _, f := range ca.goFiles {
-		if fileOriginatesInDir(f, pkgDir) {
-			continue
+		switch {
+		case fileOriginatesInDir(f, pkgDir):
+		case isAttestedCgoFile(f, ca.pkgPath, cacheDir, fingerprints...):
+			attested = true
+		case filepath.Base(f) == "_cgo_import.go" &&
+			isAttestedCgoFile(f, dynImportKey(path.Base(ca.pkgPath)), cacheDir, fingerprints...):
+			byName = true
+		default:
+			return false
 		}
-		if isAttestedCgoFile(f, ca.pkgPath, cacheDir, fingerprints...) {
-			continue
-		}
-		return false
 	}
-	return true
+	return attested || !byName
 }
 
 // isToolchainCommand reports whether goFiles are all in one directory under $GOROOT/src/cmd.

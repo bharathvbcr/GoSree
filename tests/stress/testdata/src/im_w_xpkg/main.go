@@ -1,8 +1,7 @@
 // WITNESS: race
 //
-// A package variable written from another package. SAFE006 looks, in each package, for writes to
-// that package's own variables: the importer's write is to someone else's variable, and the owner
-// has no write to find. The variable is mutated outside init, unguarded, and nobody reports it.
+// A package variable written from another package. The owner is analysed without its importers and has
+// no write to find, so SAFE006 is reported at the write. It is in main, but after a go statement.
 package main
 
 import (
@@ -23,7 +22,7 @@ func main() {
 		_ = s
 	}()
 	for i := 0; i < 1000; i++ {
-		sub.Limit = i // MISS(SAFE006): a package variable written outside init and unguarded, from an importing package
+		sub.Limit = i // HIT(SAFE006): a package variable written outside init and unguarded, from an importing package
 	}
 	wg.Wait()
 }

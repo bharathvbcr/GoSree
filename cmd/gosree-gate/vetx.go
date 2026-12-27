@@ -7,15 +7,20 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"go/types"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +33,7 @@ const (
 	gateCacheEnvVar      = "GOSREE_GATE_CACHE"
 	unitcheckerChildEnv  = "GOSREE_GATE_UNITCHECKER"
 	vetxMagic            = "vetx"
+	vetxHeaderSize       = len(vetxMagic) + 8 // the magic and the sizes of the types and the facts
 	arArchiveMagic       = "!<arch>\n"
 	arHeaderSize         = 60
 	maxPkgDefHeaderBytes = 8192
@@ -41,6 +47,9 @@ type compileArgs struct {
 	buildID      string
 	std          bool
 	versionQuery bool
+	race         bool
+	msan         bool
+	asan         bool
 	goFiles      []string
 	// notSource holds the positional arguments that do not name a .go file. The compiler reads every
 	// positional argument as Go source, whatever its name, so the gate refuses these.
@@ -62,6 +71,7 @@ var compileValueFlags = map[string]bool{
 	"-d":              true,
 	"-embedcfg":       true,
 	"-env":            true,
+	"-exportpipe":     true,
 	"-gendwarfinl":    true,
 	"-goversion":      true,
 	"-importcfg":      true,
@@ -107,9 +117,9 @@ func parseCompileArgs(args []string) compileArgs {
 				switch flagName {
 				case "-V":
 					ca.versionQuery = true
-				case "-std":
+				case "-std", "-race", "-msan", "-asan":
 					if b, err := strconv.ParseBool(val); err == nil {
-						ca.std = b
+						ca.setBool(flagName, b)
 					}
 				case "-p":
 					ca.pkgPath = val
@@ -124,8 +134,7 @@ func parseCompileArgs(args []string) compileArgs {
 				}
 				continue
 			}
-			if norm == "-std" {
-				ca.std = true
+			if ca.setBool(norm, true) {
 				continue
 			}
 			if norm == "-V" {
@@ -154,6 +163,23 @@ func parseCompileArgs(args []string) compileArgs {
 		break
 	}
 	return ca
+}
+
+// setBool sets the boolean flag name to v and reports whether the gate uses that flag.
+func (ca *compileArgs) setBool(name string, v bool) bool {
+	switch name {
+	case "-std":
+		ca.std = v
+	case "-race":
+		ca.race = v
+	case "-msan":
+		ca.msan = v
+	case "-asan":
+		ca.asan = v
+	default:
+		return false
+	}
+	return true
 }
 
 // addSources records positional arguments. "@name" is a response file the compiler expands into more
@@ -339,62 +365,268 @@ func commitFileAtomic(srcPath, dstPath string) error {
 	return writeFileAtomic(dstPath, data)
 }
 
-// synthesizeTypesOnlyVetx reads Go compiler export data from archivePath (.a)
-// and writes a valid unitchecker .vetx file containing those types and empty
-// facts atomically to dstPath. Used for exempt standard library packages and
-// explicitly skipped third-party modules.
-func synthesizeTypesOnlyVetx(archivePath, pkgPath, dstPath string) error {
-	f, err := os.Open(archivePath)
-	if err != nil {
-		return fmt.Errorf("failed to open archive %q for %q: %w", archivePath, pkgPath, err)
-	}
-	defer f.Close()
+// errPrivateExportData reports that an archive holds export data only the compiler can read. From Go
+// 1.28 that is every archive the compiler writes: the go command has a separate file of type
+// information for other tools, the one "go list -export" names.
+var errPrivateExportData = errors.New("the compiler's archive has no type information for other tools")
 
-	//lint:ignore SA1019 archivePath is a compiler-produced .a archive requiring NewReader until Go 1.29
-	r, err := gcexportdata.NewReader(f)
+// synthesizeTypesOnlyVetx reads the export data in path, an archive of the Go compiler (.a) or a file
+// named by "go list -export", and writes a valid unitchecker .vetx file containing those types and
+// empty facts atomically to dstPath. Used for exempt standard library packages and explicitly
+// skipped third-party modules. The error is errPrivateExportData when path is an archive without
+// type information for other tools.
+func synthesizeTypesOnlyVetx(path, pkgPath, dstPath string) error {
+	r, close, err := openExportData(path)
 	if err != nil {
-		return fmt.Errorf("failed to locate export data in %q for %q: %w", archivePath, pkgPath, err)
+		return fmt.Errorf("failed to locate export data in %q for %q: %w", path, pkgPath, err)
 	}
+	defer close()
 
 	fset := token.NewFileSet()
-	imports := make(map[string]*types.Package)
-	pkg, err := gcexportdata.Read(r, fset, imports, pkgPath)
+	pkg, err := gcexportdata.Read(r, fset, make(map[string]*types.Package), pkgPath)
 	if err != nil {
-		return fmt.Errorf("failed to read export data from %q for %q: %w", archivePath, pkgPath, err)
+		return fmt.Errorf("failed to read export data from %q for %q: %w", path, pkgPath, err)
 	}
+	return writeTypesOnlyVetx(fset, pkg, dstPath)
+}
 
+// openExportData positions a reader at the export data of the file path.
+func openExportData(path string) (r io.Reader, close func(), err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		if err != nil {
+			_ = f.Close()
+		}
+	}()
+	//lint:ignore SA1019 path can be a compiler-produced .a archive, which requires NewReader until Go 1.29
+	data, err := gcexportdata.NewReader(f)
+	if err != nil {
+		return nil, nil, err
+	}
+	// 'i' is the indexed format, which gcexportdata.Write and "go list -export" write, and 'u' the
+	// unified format of the compilers before Go 1.28.
+	var kind [1]byte
+	if _, err := io.ReadFull(data, kind[:]); err != nil {
+		return nil, nil, err
+	}
+	if kind[0] != 'i' && kind[0] != 'u' {
+		return nil, nil, errPrivateExportData
+	}
+	return io.MultiReader(bytes.NewReader(kind[:]), data), func() { _ = f.Close() }, nil
+}
+
+// writeTypesOnlyVetx writes a unitchecker .vetx file with the types of pkg and no facts. The types
+// are what gcexportdata.Write writes, the encoding unitchecker of the same x/tools version reads.
+func writeTypesOnlyVetx(fset *token.FileSet, pkg *types.Package, dstPath string) error {
 	var encoded bytes.Buffer
 	if err := gcexportdata.Write(&encoded, fset, pkg); err != nil {
-		return fmt.Errorf("failed to encode export data for %q: %w", pkgPath, err)
+		return fmt.Errorf("failed to encode export data for %q: %w", pkg.Path(), err)
 	}
-	raw := encoded.Bytes()
-	if len(raw) == 0 || raw[0] != 'i' {
-		return fmt.Errorf("unexpected gcexportdata.Write output for %q", pkgPath)
+	data := make([]byte, 0, vetxHeaderSize+encoded.Len())
+	data = append(data, vetxMagic...)
+	data = binary.LittleEndian.AppendUint32(data, uint32(encoded.Len()))
+	data = binary.LittleEndian.AppendUint32(data, 0)
+	data = append(data, encoded.Bytes()...)
+	return writeFileAtomic(dstPath, data)
+}
+
+// readVetxTypes reads the types of a .vetx file, written by unitchecker or by writeTypesOnlyVetx.
+func readVetxTypes(path string, fset *token.FileSet, imports map[string]*types.Package, pkgPath string) (*types.Package, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
 	}
-	typesData := raw[1:]
+	if len(data) < vetxHeaderSize || string(data[:len(vetxMagic)]) != vetxMagic {
+		return nil, fmt.Errorf("%s is not a .vetx file", path)
+	}
+	size := binary.LittleEndian.Uint32(data[len(vetxMagic):])
+	data = data[vetxHeaderSize:]
+	if uint64(size) > uint64(len(data)) {
+		return nil, fmt.Errorf("%s is truncated", path)
+	}
+	return gcexportdata.Read(bytes.NewReader(data[:size]), fset, imports, pkgPath)
+}
 
-	var out bytes.Buffer
-	out.Grow(12 + len(typesData))
-	out.WriteString(vetxMagic)
-	var hdr [8]byte
-	binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(typesData)))
-	binary.LittleEndian.PutUint32(hdr[4:8], 0)
-	out.Write(hdr[:])
-	out.Write(typesData)
+// goCommand returns the go command of the toolchain at goroot, or "go" when it has none.
+func goCommand(goroot string) string {
+	name := filepath.Join(goroot, "bin", "go")
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	if fi, err := os.Stat(name); err == nil && fi.Mode().IsRegular() {
+		return name
+	}
+	return "go"
+}
 
-	return writeFileAtomic(dstPath, out.Bytes())
+// listExports asks the go command for the files with the export data of the packages pkgPaths, by
+// package path, in the build that ca is a step of. The sanitizer flags of that build decide whether
+// runtime/asan and runtime/msan exist. The compiler is told of them, but not of -tags.
+//
+// All of pkgPaths are in the standard library, so the module of the build has no say: the build may
+// have been told to use another one, or none, on a command line that the gate does not see. With
+// GO111MODULE=off the go command reads no go.mod, go.work or vendor directory and does not switch to
+// another toolchain. It still runs in the directory of the build, for relative paths in GOFLAGS.
+func listExports(goroot string, ca compileArgs, pkgPaths []string) (map[string]string, error) {
+	args := []string{
+		"list", "-export", "-f", "{{.ImportPath}}={{.Export}}",
+		fmt.Sprintf("-race=%t", ca.race), fmt.Sprintf("-msan=%t", ca.msan), fmt.Sprintf("-asan=%t", ca.asan),
+		// GOFLAGS can hold flags meant for other commands. Undo those that change what this one prints.
+		"-json=false", "-n=false", "-m=false", "-find=false", "-test=false", "-u=false", "-versions=false", "-retracted=false", "-reuse=",
+		"-mod=", "-modfile=",
+		"--",
+	}
+	cmd := exec.Command(goCommand(goroot), append(args, pkgPaths...)...)
+	cmd.Env = append(cleanEnv(), "GO111MODULE=off")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("go list -export: %w\n%s", err, bytes.TrimSpace(stderr.Bytes()))
+	}
+	exports := make(map[string]string, len(pkgPaths))
+	for line := range strings.Lines(string(out)) {
+		if p, file, ok := strings.Cut(strings.TrimSpace(line), "="); ok && p != "" && file != "" {
+			exports[p] = file
+		}
+	}
+	return exports, nil
+}
+
+// synthesizeStdVetx writes the .vetx files of standard library packages whose archives have no type
+// information for other tools: dst has the path of the file to write for each package path.
+func synthesizeStdVetx(goroot string, ca compileArgs, dst map[string]string) error {
+	if len(dst) == 0 {
+		return nil
+	}
+	pkgPaths := slices.Sorted(maps.Keys(dst))
+	exports, err := listExports(goroot, ca, pkgPaths)
+	if err != nil {
+		return fmt.Errorf("failed to prepare export data for %q: %w", pkgPaths, err)
+	}
+	for _, p := range pkgPaths {
+		file := exports[p]
+		if file == "" {
+			return fmt.Errorf("failed to prepare export data for %q: go list -export names no file", p)
+		}
+		if err := synthesizeTypesOnlyVetx(file, p, dst[p]); err != nil {
+			return fmt.Errorf("failed to prepare export data for %q: %w", p, err)
+		}
+	}
+	return nil
+}
+
+// hasTestFiles reports whether ca compiles a package together with the tests in it. The go command
+// lists only the types of the package without them.
+func (ca compileArgs) hasTestFiles() bool {
+	return slices.ContainsFunc(ca.goFiles, func(f string) bool { return strings.HasSuffix(f, "_test.go") })
+}
+
+// recordTypes records the types of a package that ca has compiled without analysis, where its
+// importers need that.
+func recordTypes(ca compileArgs, pol *Policy, fingerprint, cacheDir string) {
+	if !skippedNeedsVetx(ca) {
+		return
+	}
+	if err := writeSkippedVetx(ca, pol, fingerprint, cacheDir); err != nil {
+		// Only an analyzed package that imports this one needs its types. The gate stops at that
+		// package, so say here why it will.
+		fmt.Fprintf(os.Stderr, "gosree-gate: no type information for package %s: %v\n", ca.pkgPath, err)
+	}
+}
+
+// skippedNeedsVetx reports whether the types of the package that ca has compiled unanalyzed must be
+// recorded now, because its importers cannot read them from its archive.
+func skippedNeedsVetx(ca compileArgs) bool {
+	if ca.outFile == "" || ca.pkgPath == "" || ca.pkgPath == "main" {
+		return false
+	}
+	_, close, err := openExportData(ca.outFile)
+	if err == nil {
+		close()
+	}
+	return errors.Is(err, errPrivateExportData)
+}
+
+// writeSkippedVetx type-checks the declarations of a package that is not analyzed, from the source
+// files the compiler was given, and writes its types, without facts, to the sidecar cache.
+func writeSkippedVetx(ca compileArgs, pol *Policy, fingerprint, cacheDir string) error {
+	dst := sidecarPath(ca, fingerprint, cacheDir)
+	if dst == "" {
+		return errors.New("its archive has no key")
+	}
+	cfg, err := buildUnitcheckerConfig(ca, pol, fingerprint, cacheDir, dst, true)
+	if err != nil {
+		return err
+	}
+	fset := token.NewFileSet()
+	files := make([]*ast.File, len(cfg.GoFiles))
+	for i, name := range cfg.GoFiles {
+		if files[i], err = parser.ParseFile(fset, name, nil, parser.SkipObjectResolution); err != nil {
+			return err
+		}
+	}
+	imports := make(map[string]*types.Package)
+	conf := types.Config{
+		GoVersion:        cfg.GoVersion,
+		Sizes:            types.SizesFor("gc", build.Default.GOARCH),
+		IgnoreFuncBodies: true, // export data has none
+		Importer: importerFunc(func(path string) (*types.Package, error) {
+			if path == "unsafe" {
+				return types.Unsafe, nil
+			}
+			pkgPath, ok := cfg.ImportMap[path]
+			if !ok {
+				return nil, fmt.Errorf("cannot resolve import %q", path)
+			}
+			if pkg := imports[pkgPath]; pkg != nil && pkg.Complete() {
+				return pkg, nil
+			}
+			return readVetxTypes(cfg.PackageVetx[pkgPath], fset, imports, pkgPath)
+		}),
+	}
+	pkg, err := conf.Check(cfg.ImportPath, fset, files, nil)
+	if err != nil {
+		return err
+	}
+	return writeTypesOnlyVetx(fset, pkg, dst)
+}
+
+type importerFunc func(path string) (*types.Package, error)
+
+func (f importerFunc) Import(path string) (*types.Package, error) { return f(path) }
+
+// sidecarPath returns the sidecar cache file of the package that ca has compiled, or "" when
+// neither its build ID nor its archive gives a key.
+func sidecarPath(ca compileArgs, fingerprint, cacheDir string) string {
+	pkgPath := ca.pkgPath
+	if pkgPath == "" {
+		pkgPath = "main"
+	}
+	if aid := actionIDPrefix(ca.buildID); aid != "" {
+		return vetxCachePath(cacheDir, fingerprint, pkgPath, "bid:"+aid)
+	}
+	if ca.outFile != "" {
+		if k, err := readArchiveKey(ca.outFile); err == nil {
+			return vetxCachePath(cacheDir, fingerprint, pkgPath, k)
+		}
+	}
+	return ""
 }
 
 // resolveImportsWithoutImportCfg handles direct `compile` invocations that do
 // not pass -importcfg (such as standalone unit tests) by parsing imports from
-// goFiles and resolving standard library export archives via `go list -export`.
-func resolveImportsWithoutImportCfg(goFiles []string, goroot string) (map[string]string, map[string]string, error) {
+// ca.goFiles and resolving standard library export archives via `go list -export`.
+func resolveImportsWithoutImportCfg(ca compileArgs, goroot string) (map[string]string, map[string]string, error) {
 	importMap := make(map[string]string)
 	pkgFiles := make(map[string]string)
 	fset := token.NewFileSet()
 
 	needSet := make(map[string]bool)
-	for _, f := range goFiles {
+	for _, f := range ca.goFiles {
 		astFile, err := parser.ParseFile(fset, f, nil, parser.ImportsOnly)
 		if err != nil {
 			// Let unitchecker report the syntax error cleanly.
@@ -429,23 +661,13 @@ func resolveImportsWithoutImportCfg(goFiles []string, goroot string) (map[string
 		return importMap, pkgFiles, nil
 	}
 
-	args := append([]string{"list", "-export", "-f", "{{.ImportPath}}={{.Export}}"}, stdNeed...)
-	cmd := exec.Command("go", args...)
-	cmd.Env = cleanEnv()
-	out, err := cmd.Output()
+	exports, err := listExports(goroot, ca, stdNeed)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to resolve standard library exports without -importcfg: %w", err)
 	}
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		p, exp, ok := strings.Cut(line, "=")
-		if ok && p != "" && exp != "" {
-			importMap[p] = p
-			pkgFiles[p] = exp
-		}
+	for p, file := range exports {
+		importMap[p] = p
+		pkgFiles[p] = file
 	}
 	return importMap, pkgFiles, nil
 }
@@ -472,7 +694,7 @@ func buildUnitcheckerConfig(
 			return nil, err
 		}
 	} else {
-		importMap, pkgFiles, err = resolveImportsWithoutImportCfg(ca.goFiles, goroot)
+		importMap, pkgFiles, err = resolveImportsWithoutImportCfg(ca, goroot)
 		if err != nil {
 			return nil, err
 		}
@@ -492,6 +714,7 @@ func buildUnitcheckerConfig(
 	}
 	sort.Strings(pkgPaths)
 
+	stdVetx := make(map[string]string) // standard library packages to ask the go command for
 	for _, dep := range pkgPaths {
 		archivePath := pkgFiles[dep]
 		if _, exists := importMap[dep]; !exists {
@@ -514,21 +737,35 @@ func buildUnitcheckerConfig(
 		}
 
 		// Cache miss: standard library and explicitly skipped packages have no
-		// analyzer facts by design, so synthesize a types-only .vetx from their .a.
+		// analyzer facts by design, so synthesize a types-only .vetx from their .a. If only the
+		// compiler can read that archive, the go command has the types of a standard library
+		// package; those of a skipped package depend on the flags of this build, which the gate
+		// does not know, and were recorded when it was compiled (writeSkippedVetx).
 		if isStd || pol.ModeFor(dep) == ModeSkip {
-			if err := synthesizeTypesOnlyVetx(archivePath, dep, cachedPath); err != nil {
+			err := synthesizeTypesOnlyVetx(archivePath, dep, cachedPath)
+			if isStd && errors.Is(err, errPrivateExportData) {
+				stdVetx[dep] = cachedPath
+				err = nil
+			}
+			if err != nil && !errors.Is(err, errPrivateExportData) {
 				return nil, fmt.Errorf("failed to prepare export data for %q: %w", dep, err)
 			}
-			packageVetx[dep] = cachedPath
-			continue
+			if err == nil {
+				packageVetx[dep] = cachedPath
+				continue
+			}
 		}
 
 		// Fail closed on missing sidecar facts for analyzed packages (e.g., evicted
-		// sidecar cache while GOCACHE still retained the compiled .a file).
+		// sidecar cache while GOCACHE still retained the compiled .a file), and on missing
+		// types of skipped ones.
 		return nil, fmt.Errorf(
 			"missing cached facts (.vetx) for imported package %q (archive %s, cache path %s); rebuild with 'go build -a' or clear GOCACHE to regenerate facts",
 			dep, archivePath, cachedPath,
 		)
+	}
+	if err := synthesizeStdVetx(goroot, ca, stdVetx); err != nil {
+		return nil, err
 	}
 
 	pkgPath := ca.pkgPath

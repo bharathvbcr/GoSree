@@ -26,7 +26,7 @@ func (st *state) checkTransfers(g *graph) {
 	}
 	reportedBorrows := map[borrowCallKey]bool{}
 	for _, t := range g.transfers {
-		if t.guardedStore && st.isGuardedStoreExempt(g.fn, t) {
+		if t.guardedStore && st.isGuardedStoreExempt(g.fnAt(t.instr), t) {
 			continue
 		}
 		st.stats.Transfers++
@@ -74,14 +74,20 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 		return false
 	}
 	borrowEscaped := t.lent == nil && st.checkBorrowEscape(g, t)
-	if sp, ok := st.spawnOf(g.fn, t.instr); ok && sp.Repeated && t.v == sp.fn && !borrowEscaped {
-		st.checkHandlerWrites(sp, t.pos)
+	// unproven: t registers a handler that may write what it shares, and SAFE008 says nothing of it.
+	unproven := false
+	if sp, ok := st.spawnOf(g.fnAt(t.instr), t.instr); ok && sp.Repeated && t.v == sp.fn && !borrowEscaped {
+		before := st.findings
+		unproven = !st.checkHandlerWrites(sp, t.pos) && st.findings == before
 	}
 	if borrowEscaped && t.what != "captured by a goroutine" {
 		return true
 	}
 	n := g.val(t.v)
 	if n == nil {
+		return borrowEscaped
+	}
+	if st.frozenShared[n.Find()] {
 		return borrowEscaped
 	}
 	reg := g.region(n)
@@ -110,7 +116,10 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 				foreign = append(foreign, e)
 			case evEscape:
 				// An escape after the move is itself a use after the move; SAFE003 reports it.
-				if e.instr != nil && reach.after(e.instr) {
+				if e.instr != nil && reach.afterInCall(t, e.instr) {
+					continue
+				}
+				if t.heldMC != nil && e.instr == ssa.Instruction(t.heldMC) {
 					continue
 				}
 				escape = append(escape, e)
@@ -143,6 +152,15 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 		e := st.earliest(escape)
 		st.report(t.pos, Escapes, fmt.Sprintf("%s is %s but also escapes: %s%s",
 			what, t.what, e.desc, st.at(e.pos)))
+	}
+	if !borrowEscaped && len(foreign) == 0 && len(escape) == 0 {
+		st.checkSharedStart(g, t)
+		if v := g.capturedAround(t.instr, t.v); unproven && v != nil {
+			// As in a literal that is not inlined. The function around it owns the variable, and a handler shares
+			// it with every request.
+			st.report(t.pos, NotOwned, fmt.Sprintf("%s is %s but is not owned here: it may alias %s%s, which the handler may write",
+				what, t.what, describe(v), st.at(v.Pos())))
+		}
 	}
 	if t.kept && len(foreign) == 0 && len(escape) == 0 && !g.goesRound(reg) {
 		st.checkKept(g, t, reg)
@@ -178,13 +196,17 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 	if t.lent != nil {
 		vals = []ssa.Value{t.v}
 	}
-	var locksBefore map[ssa.Instruction]lockset
+	var locksBefore func(ssa.Instruction) (lockset, bool)
 	var gs *guardState
 	if t.guardedStore && t.guardedSlot.known {
 		gs = st.ensureGuardSummaries(st.globalFns)
-		locksBefore = st.locksOf(gs, g.fn)
-		if t.appended {
-			locksBefore = st.keeping(gs, g.fn)
+		locksBefore = func(ins ssa.Instruction) (lockset, bool) {
+			before := st.locksOf
+			if t.appended {
+				before = st.keeping
+			}
+			ls, ok := before(gs, g.fnAt(ins))[ins]
+			return ls, ok
 		}
 	}
 	var joins joinSet
@@ -215,15 +237,28 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			ignoreUse = func(ins ssa.Instruction) bool { return !t.lent.calledBy(ins) }
 		}
 		if t.guardedStore && locksBefore != nil {
-			muPath := t.guardedSlot.muPath
+			storePath := t.guardedSlot.muPath
 			curW := w
 			ignoreUse = func(ins ssa.Instruction) bool {
-				ls, ok := locksBefore[ins]
+				ls, ok := locksBefore(ins)
 				if !ok {
 					return false
 				}
+				muPath := storePath
+				if ins.Parent() != t.instr.Parent() {
+					// The literal and the function around it reach the mutex by paths of their own.
+					found := false
+					for p := range ls {
+						if g.samePath(p, storePath) {
+							muPath, found = p, true
+						}
+					}
+					if !found {
+						return false
+					}
+				}
 				held := ls[muPath]
-				if held == 0 || st.runsLate(gs, g.fn, ins, muPath) {
+				if held == 0 || st.runsLate(gs, g.fnAt(ins), ins, muPath) {
 					return false
 				}
 				switch x := ins.(type) {
@@ -280,7 +315,7 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 			cat = UseAfterSynced
 			note = " (after a synchronisation point, but not one that joins the goroutine it was moved to)"
 		}
-		st.report(u.pos, cat, fmt.Sprintf("%s is used after it was %s%s%s",
+		st.report(g.usePos(u, t), cat, fmt.Sprintf("%s is used after it was %s%s%s",
 			describe(w), t.what, st.at(t.pos), note))
 		if cut {
 			break
@@ -345,7 +380,12 @@ func (st *state) checkDeferredUse(g *graph, t transfer, reg map[*node]bool, reac
 	}
 	var opBuf [8]*ssa.Value
 	for _, d := range g.defers {
-		if reach.after(d) {
+		if reach.afterInCall(t, d) {
+			continue
+		}
+		// d runs when the function that registered it returns. For an inlined literal that is before the function
+		// around it goes on, so only what the literal itself moves, or a literal it calls, moves before d runs.
+		if g.hasInlined() && g.siteIn(g.deferredTo(d), t.instr) == nil {
 			continue
 		}
 		for _, op := range d.Operands(opBuf[:0]) {
@@ -478,7 +518,7 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 	}
 
 	// 2. Goroutine closure capture (go statement or spawner callback)
-	if sp, ok := st.spawnOf(g.fn, t.instr); ok {
+	if sp, ok := st.spawnOf(g.fnAt(t.instr), t.instr); ok {
 		isCallback := t.index == sp.arg || t.v == sp.fn
 		if isCallback && (t.what == "captured by a goroutine" || t.what == "started as a goroutine" || sp.via != "") {
 			borrows := st.identifyCapturedBorrowsSpawn(g, sp)
@@ -512,6 +552,15 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 		}
 	}
 
+	// 3b. Passing a borrow to an unannotated spawning helper (transferSpawn).
+	if strings.HasPrefix(t.what, "transferred to a goroutine by ") {
+		if vr, name, kindStr := st.identifyBorrow(g, t); vr != nil {
+			msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: %s", name, kindStr, t.what)
+			st.report(t.pos, BorrowEscape, msg)
+			return true
+		}
+	}
+
 	// 4. Moving a local borrow via cap.Move, passing to an owned (iso) parameter, or publishing via a capability contract
 	if _, isParam := t.v.(*ssa.Parameter); !isParam || isCapContractTransferWhat(t.what) {
 		if t.what == "moved by cap.Move" || strings.HasPrefix(t.what, "passed to owned parameter ") || isCapContractTransferWhat(t.what) {
@@ -522,7 +571,7 @@ func (st *state) checkBorrowEscape(g *graph, t transfer) bool {
 			}
 		}
 	}
-	if strings.HasSuffix(t.what, ", which passes it to a goroutine") {
+	if strings.Contains(t.what, ", which passes it to a goroutine") {
 		if vr, name, kindStr := st.borrowFromVal(t.v); vr != nil {
 			msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: %s", name, kindStr, t.what)
 			st.report(t.pos, BorrowEscape, msg)
@@ -1344,10 +1393,18 @@ type borrowCallKey struct {
 
 // checkBorrowCalls reports CAP003 when a stack-scoped borrow is passed to a callee parameter
 // whose summary indicates the callee transfers that parameter across a goroutine boundary
-// (FuncFact.Crosses), such as unannotated spawning helpers and generic spawning helpers.
+// (transferMove or transferCrosses), such as unannotated spawning helpers and generic spawning helpers.
 func (st *state) checkBorrowCalls(g *graph, alreadyReported map[borrowCallKey]bool) {
 	if g == nil || g.fn == nil {
 		return
+	}
+	type callTransferKey struct {
+		ins ssa.Instruction
+		v   ssa.Value
+	}
+	transferred := make(map[callTransferKey]bool, len(g.transfers))
+	for _, t := range g.transfers {
+		transferred[callTransferKey{t.instr, t.v}] = true
 	}
 	checkArg := func(callIns *ssa.Call, sum *summary, paramIdx, argIdx int, arg ssa.Value, calleeDesc string) {
 		if alreadyReported[borrowCallKey{ins: callIns, argIdx: argIdx}] {
@@ -1361,56 +1418,56 @@ func (st *state) checkBorrowCalls(g *graph, alreadyReported map[borrowCallKey]bo
 			st.report(posOf(callIns, callIns), BorrowEscape, msg)
 			return
 		}
-		if len(closureCandidates(arg)) > 0 {
+		if !transferred[callTransferKey{callIns, arg}] && len(closureCandidates(arg)) > 0 {
 			for _, b := range st.borrowsInClosureValue(g, arg) {
 				msg := fmt.Sprintf("stack-scoped borrow '%s' (%s) cannot cross goroutine boundary: passed to %s, which starts a goroutine with it", b.name, b.kindStr, calleeDesc)
 				st.report(posOf(callIns, callIns), BorrowEscape, msg)
 			}
 		}
 	}
-	for _, blk := range g.fn.Blocks {
-		for _, ins := range blk.Instrs {
-			callIns, ok := ins.(*ssa.Call)
-			if !ok {
-				continue
-			}
-			cc := callIns.Common()
-			if cc.IsInvoke() {
-				targets, _, _, _ := st.interfaceCallTargets(g.fn, cc)
-				for _, mFn := range targets {
-					sum := st.summary(mFn)
-					for i, a := range cc.Args {
-						checkArg(callIns, sum, i+1, i, a, calleeName(mFn))
+	for _, fn := range g.funcs() {
+		for _, blk := range fn.Blocks {
+			for _, ins := range blk.Instrs {
+				callIns, ok := ins.(*ssa.Call)
+				if !ok {
+					continue
+				}
+				cc := callIns.Common()
+				if cc.IsInvoke() {
+					targets, _, _, _ := st.interfaceCallTargets(fn, cc)
+					for _, mFn := range targets {
+						sum := st.summary(mFn)
+						for i, a := range cc.Args {
+							checkArg(callIns, sum, i+1, i, a, calleeName(mFn))
+						}
 					}
+					continue
 				}
-				continue
-			}
-			if _, isBuiltin := cc.Value.(*ssa.Builtin); isBuiltin {
-				continue
-			}
-			if fn := cc.StaticCallee(); fn != nil {
-				sum := st.summary(fn)
-				for i, a := range cc.Args {
-					checkArg(callIns, sum, i, i, a, calleeName(fn))
+				if _, isBuiltin := cc.Value.(*ssa.Builtin); isBuiltin {
+					continue
 				}
-				continue
-			}
-			if targets, all := st.calledFunctions(g.fn, cc.Value); all {
-				for _, t := range targets {
-					sum := st.summary(t.fn)
+				if callee := cc.StaticCallee(); callee != nil {
+					sum := st.summary(callee)
 					for i, a := range cc.Args {
-						checkArg(callIns, sum, i, i, a, calleeName(t.fn))
+						checkArg(callIns, sum, i, i, a, calleeName(callee))
 					}
+					continue
 				}
-			} else if gf, gv := st.globalFuncFact(cc.Value); gf != nil {
-				sum := &summary{
-					isoParam:     gf.Summary.Iso,
-					spawnParam:   gf.Summary.Spawns,
-					crossesParam: gf.Summary.Crosses,
-					pessimistic:  gf.Summary.Unknown,
-				}
-				for i, a := range cc.Args {
-					checkArg(callIns, sum, i, i, a, gv.Name())
+				if targets, all := st.calledFunctions(fn, cc.Value); all {
+					for _, t := range targets {
+						sum := st.summary(t.fn)
+						for i, a := range cc.Args {
+							checkArg(callIns, sum, i, i, a, calleeName(t.fn))
+						}
+					}
+				} else if gf, gv := st.globalFuncFact(cc.Value); gf != nil {
+					sum := &summary{
+						transferParam: transferKindsFromFact(gf.Summary),
+						pessimistic:   gf.Summary.Unknown,
+					}
+					for i, a := range cc.Args {
+						checkArg(callIns, sum, i, i, a, gv.Name())
+					}
 				}
 			}
 		}

@@ -204,3 +204,69 @@ var (
 		}
 	}
 }
+
+// TestShareableThroughOwnTypeArgument: a type that has a unique.Handle of itself leads back to itself,
+// and deciding it never ended. What such types are does not depend on which of them is asked about
+// first: Up and Down are only unshareable because of the pointer in Up, and Down asked about alone,
+// or while Up is being decided, looks shareable until that field is read.
+func TestShareableThroughOwnTypeArgument(t *testing.T) {
+	const src = `package p
+
+import "unique"
+
+type Path struct {
+	parent unique.Handle[Path]
+	name   string
+}
+
+type Up struct {
+	down unique.Handle[Down]
+	n    *int
+}
+
+type Down struct {
+	up   unique.Handle[Up]
+	name string
+}
+
+type Left struct{ right [2]unique.Handle[Right] }
+type Right struct{ left unique.Handle[Left] }
+
+type Node[T comparable] struct {
+	next unique.Handle[Node[T]]
+	v    T
+}
+
+var (
+	Ints     Node[int]
+	Pointers Node[*int]
+	Handle   unique.Handle[Path]
+	Both     struct { l Left; d Down }
+)
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "p.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{
+		"Path": true, "Handle": true, "Up": false, "Down": false, "Left": true, "Right": true,
+		"Ints": true, "Pointers": false, "Both": false,
+	}
+	for first := range want {
+		for second := range want {
+			// A new package each time: types.Type values are the memo's keys.
+			conf := types.Config{Importer: importer.Default()}
+			pkg, err := conf.Check("example.com/p", fset, []*ast.File{f}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := NewClassifier(nil)
+			for _, name := range []string{first, second, first} {
+				if got := c.Shareable(pkg.Scope().Lookup(name).Type()); got != want[name] {
+					t.Errorf("asked %s, then %s: %s shareable = %v, want %v", first, second, name, got, want[name])
+				}
+			}
+		}
+	}
+}

@@ -223,7 +223,8 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 		})
 		out = appendNew(out, hs)
 		return len(hs) > 0
-	}) {
+	}) || slices.ContainsFunc(out, func(h handover) bool { return h.target != out[0].target }) {
+		// One of two functions may wait for what the other starts, as in Run(start, stop, v).
 		out = nil
 	}
 	st.handoverCache[fn] = out
@@ -379,9 +380,9 @@ type paramOf struct {
 	v  ssa.Value
 }
 
-// effects returns what ins does for certain with the memory at v: itself, in a function of this package that it
+// touches returns what ins does for certain with the memory at v: itself, in a function of this package that it
 // calls, or on a goroutine that it starts. open holds the functions that are being looked into.
-func (st *state) effects(ins ssa.Instruction, v ssa.Value, open map[paramOf]bool) []touch {
+func (st *state) touches(ins ssa.Instruction, v ssa.Value, open map[paramOf]bool) []touch {
 	if a, ok := accessAt(ins, v); ok {
 		return []touch{a}
 	}
@@ -406,7 +407,7 @@ func (st *state) effects(ins ssa.Instruction, v ssa.Value, open map[paramOf]bool
 				if st.mayWait(ins) {
 					return false
 				}
-				out = append(out, st.effects(ins, v, open)...)
+				out = append(out, st.touches(ins, v, open)...)
 				return true
 			})
 		}
@@ -452,7 +453,7 @@ func (st *state) startedWith(fn *ssa.Function, i int) []touch {
 	if !st.surely(fn, func(c ssa.CallInstruction) bool {
 		callee := c.Common().StaticCallee()
 		if _, started := c.(*ssa.Go); started || callee != nil && startsNow(callee) {
-			out = appendNew(out, st.effects(c, v, map[paramOf]bool{}))
+			out = appendNew(out, st.touches(c, v, map[paramOf]bool{}))
 			return true
 		}
 		found := false
@@ -551,7 +552,7 @@ func (st *state) checkHandover(call *ssa.Call, h handedTo) {
 		}
 		waits := st.mayWait(ins)
 		if !waits {
-			as = append(as, st.effects(ins, h.v, map[paramOf]bool{})...)
+			as = append(as, st.touches(ins, h.v, map[paramOf]bool{})...)
 		}
 		if done && slices.ContainsFunc(as, func(a touch) bool { return slices.ContainsFunc(h.does, a.conflicts) }) {
 			st.report(posOf(ins, call), UseAfter, fmt.Sprintf("%s is used after it was passed to %s, which uses it on a goroutine%s", describe(h.v), calleeName(h.to), st.at(call.Pos())))

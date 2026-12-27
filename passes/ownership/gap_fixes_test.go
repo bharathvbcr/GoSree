@@ -8,10 +8,11 @@ import (
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/analysis/analysistest"
-	"golang.org/x/tools/go/analysis/checker"
 	"golang.org/x/tools/go/packages"
 
+	"github.com/bharathvbcr/gosree/internal/sharedstd"
+	"github.com/bharathvbcr/gosree/internal/sharedstd/analysistest"
+	"github.com/bharathvbcr/gosree/internal/sharedstd/checker"
 	"github.com/bharathvbcr/gosree/passes/ownership"
 )
 
@@ -47,7 +48,7 @@ func loadTempModule(t *testing.T, goVer string, files map[string]string) []*pack
 		Env: append(os.Environ(),
 			"GO111MODULE=on", "GOFLAGS=-mod=mod", "GOPROXY=off", "GOWORK=off", "GOTOOLCHAIN=local"),
 	}
-	pkgs, err := packages.Load(cfg, "./...")
+	pkgs, err := sharedstd.Load(cfg, "./...")
 	if err != nil {
 		t.Fatalf("packages.Load: %v", err)
 	}

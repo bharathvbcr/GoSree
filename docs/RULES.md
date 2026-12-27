@@ -98,6 +98,14 @@ A value crossing to another goroutine (via `go f(x)`, channel send `ch <- x`, or
 - Aliases a package-level global variable.
 - Aliases a return value that the callee may still reference.
 
+A function literal does not own what it captured, unless it is itself the body of a goroutine. But a literal that is called in one place and otherwise unused (`func() { ch <- j }()`, or `send := func() { ch <- j }; send()`), and the body of a `range` over a function that is known to run it there and then, are checked as part of the function around them: what they move is moved in that function, and a later use is reported there as [`SAFE003`](#safe003-use-after-move). A `Wait` or a receive ends such a move only if the goroutine was started in the same function or literal. A literal that is called in several places, deferred, or called through a variable that another literal captured is checked alone. So is what lies deeper than 16 literals, or beyond 512 blocks of them in one function (`maxInlineDepth`, `maxInlineBlocks`).
+
+The function around such a literal owns what the literal captured for one goroutine only. A call in the literal that starts a function literal which may write that memory, or uses it while the call also runs something that writes it, is still `SAFE002` unless the call is seen to start it once and to hand the memory to nothing else (`func() { each(8, func(int) { x.N++ }) }()`). The same holds for a value the call is given and hands to a goroutine (`func() { two(x, x) }()`), for what the literal was passed instead of capturing it, and for a function that is itself started with `go` and starts more (`func() { go par(f, g) }()`). So is the registration of a handler that may write it where `SAFE008` finds no write to report.
+
+What such a call shares is ruled out in two ways. Two callbacks that use different fields of one captured variable share nothing, but only while no other pointer is followed: `x.P.N` and `x.Q.N` may be the same variable, unless their types say that they cannot be. And a callback that is started many times may use the element of a captured slice whose index is its own parameter (`each(n, func(i int) { out[i] = f(i) })`), if the helper is seen to call it once in each goroutine, with the count of a loop that takes no value twice; if the element, where it leads to other memory, is only stored to (`ps[i].N++` may write one `T` for two values of `i`); and if the callback uses nothing else that may lead to the same slice.
+
+A `range` over a function also does what the iterator does to what it captured, which for `range t.each` is `t`: what the iterator writes, reads, keeps, unlocks or moves counts as done by the loop. If the body moves `t` and leaves the loop, the iterator may still use `t` before it returns, and that is `SAFE003` at the `range`.
+
 Known miss: a goroutine that only uses a channel, `sync` or `sync/atomic` pointer, `testing.TB`, `*log.Logger`, `*slog.Logger` or `*regexp.Regexp` field of memory the function does not own (`go func() { <-p.ch }()`) is not reported, so a caller reassigning that field while the goroutine reads it is missed (pinned in `TestSyncOrChanFieldOfAParameterIsAKnownMiss`).
 
 > [!NOTE]
@@ -141,7 +149,7 @@ A value put into memory marked `//gosree:guarded_by` has moved as well, by a sto
 
 A value stored with `context.WithValue` has not moved if every use of the context is known to stay with this goroutine: it is in the function that makes the context, or in functions of the same package that the context is passed to, and none of them stores the context, returns it, starts a goroutine with it or passes it to other code. Contexts and requests made from it (`context.WithCancel`, `(*http.Request).WithContext`) are followed too. The function that made the value may then go on using it, but handing the value itself to another goroutine, or to code that may keep it, is still a use after the move. In a loop this holds only for a value that no variable takes from one round to the next. Ownership is checked as for any store: a value that others may hold already, such as one captured by a handler, loaded from a field or a map, or a parameter, is reported at `context.WithValue` (`SAFE002`).
 
-A function of another package may hand its argument to a function it is given (`lib.Apply(start, j)`). If that one uses the argument on a goroutine it starts, and the caller then uses the same part of it, that is reported: a load or a store of the same field, where one of the two stores. Only what is executed for certain counts. There may be no branch on the way, in the two functions, on the goroutine or from the call to the use, but one on the error, to where there is none; no loop back to the use; and nothing that may wait (a channel operation, a lock, an atomic operation, `Wait`, a call through a value or an interface, a call that is given one, or the end of a function with a deferred call). So a race is missed where the use or the start of the goroutine depends on a condition, where the function returns an error that the caller does not test, and where a lock is taken that does not help.
+A function of another package may hand its argument to a function it is given (`lib.Apply(start, j)`). If that one uses the argument on a goroutine it starts, and the caller then uses the same part of it, that is reported: a load or a store of the same field, where one of the two stores. Only what is executed for certain counts. There may be no branch on the way, in the two functions, on the goroutine or from the call to the use, but one on the error, to where there is none; no loop back to the use; and nothing that may wait (a channel operation, a lock, an atomic operation, `Wait`, a call through a value or an interface, a call that is given one, or the end of a function with a deferred call). So a race is missed where the use or the start of the goroutine depends on a condition, where the helper also calls another function it is given (`lib.Run(start, stop, j)`), where the function returns an error that the caller does not test, and where a lock is taken that does not help.
 
 One thing is taken on trust, so that ordinary middleware is clean: an `http.Handler` or `http.HandlerFunc` that is not known, as in `next.ServeHTTP(w, r.WithContext(ctx))`, is done with the request when it returns. A race with a goroutine that such a handler leaves running with the request's context is not reported. A handler from a package variable, a map or a slice, or from `http.TimeoutHandler`, which does leave one running, is not trusted. One that is wrapped in another handler, by a struct that embeds it or by `http.StripPrefix`, is trusted, whatever it does. Nor is it seen when the value reaches another goroutine inside an error, as in `go show(errors.Join(&myErr{v}))`.
 
@@ -185,6 +193,7 @@ A value moved to another goroutine must not simultaneously escape through other 
 - Stored into a package global variable.
 - Retained by a callee function.
 - Returned to the caller.
+- Used by another function literal that the same call runs at the same time, where one of the two writes it: `par(func() { x.N++ }, func() { x.N++ })`, with a `par` that starts both. It is reported only if it is seen to race: both reach the same field, constant element or variable by the same path from the same captured variable, and nothing in either literal, nor in `par` between the two, may order them. A lock, a channel, a call of a function value or an interface method, and a call of a function of another package (its body is not in sight; `fmt`, `strings`, `time` and a few like them are known to order nothing) all may. A helper that starts one literal several times is reported in the helper, or under `SAFE002` where the call is in a literal, and not at a call written directly.
 
 ### Failing Example
 ```go
@@ -227,11 +236,12 @@ Types declared `//gosree:imm` must be deeply immutable:
 - Field types must be pointer-free primitives, strings, channels of shareable types, or pointers to other verified `//gosree:imm` types.
 - Slices, maps, and interface fields are disallowed unless guarded by `//gosree:guarded_by`.
 - Values of an `imm` type are only written by their composite literal; any other field write is reported as `SAFE005`.
+- A value frozen by [`//gosree:frozen`](DIRECTIVES.md#29-gosreefrozen-frozen-value), or a field marked [`//gosree:ro`](DIRECTIVES.md#210-gosreero-read-only-field), is not written afterwards. Neither makes a type or a value shareable. Reading a frozen value beside goroutines that read it is not `SAFE003` in the function that froze it, where it is proved that none of them, and nothing they call, can write or keep it.
 - Memory loaded from concurrent containers (`(*sync/atomic.Pointer[T]).Load`, `(*sync/atomic.Value).Load`, `(*sync.Map).Load`) carries an `\imm` read-only capability: attempting to modify loaded fields, slice elements, or map entries without synchronization is reported as `SAFE005`.
 
 > [!NOTE]
 > **Diagnostic Category: `SAFE005-incomplete`**
-> Emitted with `Diagnostic.Category = "SAFE005-incomplete"` (message prefix `SAFE005: `) where the check gave up before it had an answer: the walk back from a written value to the `Load` it may have come from visited 4096 values without reaching an end. The check found no write through loaded memory there and did not rule one out, and says so at that line instead of passing it. Split the expression, or mark the line `//gosree:unsafe` with the reason it is safe.
+> Emitted with `Diagnostic.Category = "SAFE005-incomplete"` (message prefix `SAFE005: `) where the check gave up before it had an answer: the walk back from a written value to the `Load` it may have come from visited 4096 values, or took 16,777,216 steps through the functions it met, or met more than 256 structs held in interfaces, without reaching an end. The check found no write through loaded memory there and did not rule one out, and says so at that line instead of passing it. Split the expression, or mark the line `//gosree:unsafe` with the reason it is safe.
 > The same category is reported at a function whose returns the check could not settle: a function that calls itself with two pointer parameters swapped gives a different answer for "what does it return" on every pass, and after 8 passes the last answer is used. A write to `imm` memory through that function's result may then be missed or reported against the wrong value.
 > And it is reported at a call through a function value that passes shared loaded memory, where the trace of which functions the value may be was cut (it comes through more than 14 steps or from more than 96 values): the ones found are checked for writes, the others are not. A callee the trace cannot find for any other reason is not reported. The same holds for a call of an interface method that passes shared loaded memory, as an argument or as its receiver: the check follows it into the method of each type the receiver may be, reports a trace of the receiver that was cut, and says nothing about types it cannot see (a receiver that comes in from outside the package).
 > The same cut is reported at a call whose result one of the callees not reached may have loaded from a shared container: writes through that result are then not checked. It is reported only where the result is of a type that is not safe to share, and for an interface method only where a loading method of that name and signature exists: a container's, or one of the package under analysis that returns loaded memory (compared under the same condition as for `SAFE002-incomplete`). A method of the package that returns what a container holds makes its result loaded memory when it is called through an interface as when it is called directly.
@@ -265,6 +275,12 @@ type ServerConfig struct {
 
 ### Semantics
 Package-level global variables must not be mutated outside package `init()` functions unless protected by a declared mutex guard (`//gosree:guarded_by <mu>`). The diagnostic is reported once at the global variable's declaration, with all mutation sites listed as related positions.
+
+A write to a variable of **another package** (`http.DefaultClient.Timeout = d`, `lib.Table[k] = v`, `lib.Shared().Name = s` where `Shared` returns a package variable) is reported where it is written, because the package that declares the variable is analysed without the ones that import it:
+
+- `//gosree:guarded_by` on an exported variable is checked in importers by `SAFE009`, and `//gosree:unsafe(SAFE006)` at the declaration accepts their writes.
+- A call that is handed the variable counts as a write only if the callee is known and was seen to write it. Interface methods, unknown functions, variables of the standard library, and types that hold a `sync` or `sync/atomic` value are left out.
+- A write that runs before the package has started a goroutine is not reported: `flag.Usage = usage` or `http.DefaultClient.Timeout = t` at the start of `main` or in a function only called from there. In a test file this goes for all code that is not started on another goroutine, up to the first `go` statement or `t.Parallel()`, and a write in a `defer` or `t.Cleanup` counts as made where that is registered. A goroutine that a function of another package starts for itself is not seen, so a write after such a call is not reported either.
 
 A package variable written only during initialisation can be published in a composite literal through a concurrent container (`liveCfg.Store(&Config{Table: routes})`) without `SAFE002`/`SAFE004`. This holds only while the variable stays init-only: if its memory escapes anywhere outside `init` (returned, stored in another package variable, or passed to a callee that may keep it), it is treated as mutable and the publish is reported (`markEscapedGlobals` in `passes/ownership/globals.go`). Passing it to a `fmt` or `log` printing call does not count as an escape, unless a type the call would reach has a `String`, `Error`, `Format`, `GoString` or `Write` method, or is an interface. Fmt could run such a method, and the method could keep the value.
 
@@ -306,13 +322,13 @@ func Increment() {
 
 ### Semantics
 Emitted when a `//gosree:` directive (see [DIRECTIVES.md](DIRECTIVES.md)) is syntactically invalid, misplaced, or refers to nonexistent symbols. A malformed directive has no effect at all:
-- Unknown verb (`unknown directive //gosree:isoo (known: unsafe, iso, imm, guarded_by, holds, mub, rob, mut, ref, noescape)`).
+- Unknown verb (`unknown directive //gosree:isoo (known: unsafe, iso, imm, guarded_by, holds, mub, rob, mut, ref, noescape, frozen, ro)`).
 - Near-miss spelling: a comment whose text after the marker starts with `gosree:` in any letter case but is not a valid directive (`// gosree:iso p`, `//Gosree:holds mu`, `/* gosree:mut */`). The message is `"// gosree:iso p" is not a gosree directive, so it has no effect: write it as //gosree:iso p (no space after the slashes, lower case)`. Prose such as `// gosree: this lock is held` is left alone (`internal/annot/nearmiss.go`).
 - `unsafe` without a reason, or with a reason that has no letter or digit.
 - `iso`/`mub`/`rob` naming a name that is not a parameter, or two conflicting capabilities on one variable.
 - A borrow directive attached to something other than a function or assignment (for example a struct field).
 - Stale `//gosree:unsafe` (it mutes no finding): produced by the `safestale` analyzer (`internal/annot/stale`), which requires the six preceding analyzers and is registered and run by default by `cmd/gosree` and `cmd/gosree-gate`.
-- Guarded-by referencing a nonexistent mutex, a non-mutex, or guarding an exported field or variable.
+- Guarded-by referencing a nonexistent mutex, a non-mutex, or guarding an exported field.
 - Guarded-by target variable is not in scope.
 - Directive attached to a node it does not support (`//gosree:iso` above a `var`: `must be in a function's doc comment`; `//gosree:imm` outside a type declaration; `//gosree:unsafe` with nothing to attach to: `is not attached to a statement or declaration`).
 - `//gosree:holds` naming a selector path (`in.mu`): `//gosree:holds needs one mutex name`.
@@ -347,12 +363,22 @@ type Store struct {
 ## SAFE008: Self-Racing Handler Writes
 
 ### Semantics
-HTTP request handlers run concurrently across incoming requests. The check fires at the handler's **registration** (`http.Handle`, `http.HandleFunc`, `(*ServeMux).Handle/HandleFunc`, ...), not at a `ServeHTTP` declaration with no registration. It also finds a handler that is registered from a map, a slice, an array or a local variable, or that a function returned together with an error. A write to memory shared across invocations (the receiver, or variables the handler closure captured) is flagged as `SAFE008` unless the field is `//gosree:guarded_by` (then `SAFE009` governs). Passing shared memory to an interface method or a dynamic call is reported too (`captured variable count is passed to a dynamic function call, which may write it, by a handler registered with ...`). A write to a package variable is `SAFE006`, not `SAFE008`; an atomic update through a captured `atomic.Int64` is not flagged.
+HTTP request handlers run concurrently across incoming requests. The check fires at the handler's **registration** (`http.Handle`, `http.HandleFunc`, `(*ServeMux).Handle/HandleFunc`, ...), not at a `ServeHTTP` declaration with no registration. It also finds a handler that is registered from a map, a slice, an array or a local variable, or that a function returned together with an error, and one that a function literal registers which captured it or is called with it (`reg := func(p string, h http.HandlerFunc) { mux.HandleFunc(p, h) }`). A write to memory shared across invocations (the receiver, or variables the handler closure captured) is flagged as `SAFE008` unless the field is `//gosree:guarded_by` (then `SAFE009` governs). Passing shared memory to an interface method or a dynamic call is reported too (`captured variable count is passed to a dynamic function call, which may write it, by a handler registered with ...`). A write to a package variable is `SAFE006`, not `SAFE008`; an atomic update through a captured `atomic.Int64` is not flagged.
+
+Shared memory is followed by the fields it goes through. A struct the handler makes for the request is its own, and so are its other fields; what one of its fields points to is still shared:
+
+```go
+st := &state{cfg: h.cfg, seen: map[string]bool{}}
+st.seen["a"] = true // the request's own map
+st.cfg.limit++      // SAFE008
+```
+
+The same holds for a slice, map or struct that a getter, constructor or closure of the package filled in. Behind a call into another package only its summary is known, which does not name fields: a wrapper that holds the shared pointer in one of two fields of the same type is not followed. More than three containers inside each other are not followed either.
 
 > [!NOTE]
 > **Diagnostic Category: `SAFE008-incomplete`**
-> Emitted with `Diagnostic.Category = "SAFE008-incomplete"` (message prefix `SAFE008: `) where the handler check reached one of its two bounds before it finished, so a write may be unreported:
-> - at a line of the handler or of a function it calls, when the walk back from a value used there visited 4096 values without reaching an end (`where a value used here comes from could not be followed to the end`);
+> Emitted with `Diagnostic.Category = "SAFE008-incomplete"` (message prefix `SAFE008: `) where the handler check reached one of its bounds before it finished, so a write may be unreported:
+> - at a line of the handler or of a function it calls, when the walk back from a value used there visited 4096 values, or took 16,777,216 steps through the functions it met, without reaching an end (`where a value used here comes from could not be followed to the end`);
 > - at the registration, when the check scanned 10000 function bodies with shared memory still to follow (`the write check of the handler registered with ... stopped after scanning ...`).
 >
 > A check that stopped early is reported, never passed as clean. It is a separate category so it is counted apart from the writes the check did find, and never merged with one of them at the same position.
@@ -414,7 +440,12 @@ Memory marked with `//gosree:guarded_by <mu>` may only be accessed while `<mu>` 
 - Writes require `mu.Lock()`.
 - Functions marked `//gosree:holds <mu>` must be invoked with `<mu>` held.
 - Unlocked references to non-shareable guarded memory must not escape the critical section.
+- A write counts also where the memory was found in a new container, such as a copy of the guarded map made under the lock: `snap[k].n++` after the `Unlock` is reported. A read there is not, and neither is a write to an object with a `sync.Mutex` or `sync.RWMutex` field of its own, which is taken to guard it.
 - Forward dataflow lockset analysis implements path-prefix widening (`maxReleaseSteps = 8`, `maxReleasesPerFn = 32`) and post-order DAG worklist iteration (`maxAcquireRounds = 16`), preventing exponential path blowups or infinite loops during self-hosting.
+
+> [!NOTE]
+> **Diagnostic Category: `SAFE009-incomplete`**
+> Emitted with `Diagnostic.Category = "SAFE009-incomplete"` (message prefix `SAFE009: `) at a write where the walk back to the memory written visited 4096 values, or took 16,777,216 steps through the functions it met, without reaching an end, so a write to guarded memory without its mutex may be unreported there.
 
 ### Failing Example
 ```go

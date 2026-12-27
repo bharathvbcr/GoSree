@@ -48,6 +48,7 @@ import (
 
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/annot/stale"
+	"github.com/bharathvbcr/gosree/internal/goload"
 	"github.com/bharathvbcr/gosree/passes/ownership"
 	"github.com/bharathvbcr/gosree/passes/syncproto"
 	"github.com/bharathvbcr/gosree/passes/unsafeban"
@@ -178,7 +179,7 @@ const packageLoadMode = packages.NeedName |
 func measureCorpus(dir string) Report {
 	// The corpus calls runtime.RaceDisable, which only exists in race builds.
 	cfg := &packages.Config{Mode: packageLoadMode, Tests: true, Dir: dir, BuildFlags: []string{"-race"}}
-	pkgs, err := packages.Load(cfg, "./...")
+	pkgs, err := goload.Load(cfg, "./...")
 	if err != nil {
 		log.Fatalf("load corpus: %v", err)
 	}

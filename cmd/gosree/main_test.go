@@ -189,6 +189,76 @@ func TestGoVetIntegration(t *testing.T) {
 	}
 }
 
+// TestVetHiddenGuardOfImportedVariable: export data does not name an unexported mutex, so an importer knows
+// the guard of an exported variable only by the name in the fact. The importer has no directives of its own.
+func TestVetHiddenGuardOfImportedVariable(t *testing.T) {
+	bin := getGosreeBin(t)
+	dir := t.TempDir()
+	for name, src := range map[string]string{
+		"go.mod": "module xg\n\ngo 1.27\n",
+		"lib/lib.go": `package lib
+
+import "sync"
+
+type T struct{ N int }
+
+var hiddenMu sync.Mutex
+
+var N int64 //gosree:guarded_by hiddenMu
+
+var M = map[string]*T{} //gosree:guarded_by hiddenMu
+
+func With(f func()) { hiddenMu.Lock(); defer hiddenMu.Unlock(); f() }
+`,
+		"use/use.go": `package use
+
+import (
+	"sync/atomic"
+
+	"xg/lib"
+)
+
+func Atomic() { atomic.StoreInt64(&lib.N, 1) }
+
+func Put() {
+	t := &lib.T{}
+	lib.M["a"] = t
+	t.N++
+}
+
+func Late() { defer func() { lib.N = 2 }() }
+
+func Through() { lib.M["a"].N = 3 }
+`,
+	} {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("go", "vet", "-vettool="+bin, "./use")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("go vet reported nothing:\n%s", out)
+	}
+	for _, want := range []string{
+		"use.go:9:", "written atomically via sync/atomic.StoreInt64",
+		"use.go:13:", "use.go:14:", "stored into package variable M (guarded by hiddenMu)",
+		"use.go:17:", "use.go:19:", "package variable M is guarded by hiddenMu but is written here",
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("no %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(string(out), "panic") {
+		t.Errorf("the analyzer panicked:\n%s", out)
+	}
+}
+
 // TestGosreeChallengerM4Coverage verifies that gosree CLI catches all BORROW001-004 categories on challenger_m4_coverage.
 func TestGosreeChallengerM4Coverage(t *testing.T) {
 	bin := getGosreeBin(t)

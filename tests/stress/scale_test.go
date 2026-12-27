@@ -4,7 +4,8 @@ package stress_test
 // into a temporary module (nothing generated is committed), loaded once, and analysed with the CLI's
 // analyzer set through the same go/analysis checker the multichecker uses. Only checker.Analyze is
 // timed, never loading; each size is the minimum of several runs, and each shape is measured at
-// three sizes so its growth exponent can be read. Wall-time bounds flake on a loaded machine, so the
+// three sizes so its growth exponent can be read. Other programs on the machine must not count, so the
+// time is the CPU time of this process where the system reports it (cputime_unix_test.go). The
 // assertions are on the RATIO between sizes, with a wide margin, and every timing test is skipped in
 // -short mode.
 //
@@ -87,8 +88,8 @@ func scaleLoad(t *testing.T, dir string) []*packages.Package {
 
 // scaleRun is one analysis run.
 type scaleRun struct {
-	dur        time.Duration
-	alloc      uint64 // bytes allocated during the run (MemStats.TotalAlloc delta): volume, not peak
+	dur        time.Duration // processTime
+	alloc      uint64        // bytes allocated during the run (MemStats.TotalAlloc delta): volume, not peak
 	diags      int
 	budgetCuts int
 	errors     []string
@@ -105,9 +106,9 @@ func scaleAnalyze(t *testing.T, as []*analysis.Analyzer, pkgs []*packages.Packag
 	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	start := time.Now()
+	start := processTime()
 	g, err := checker.Analyze(as, pkgs, opts)
-	d := time.Since(start)
+	d := processTime() - start
 	runtime.ReadMemStats(&after)
 	if err != nil {
 		t.Fatalf("checker.Analyze: %v", err)
@@ -424,6 +425,20 @@ func scaleShapes() []scaleShape {
 			b.WriteString("\tgo func() { j.ID++ }()\n\treturn j.ID\n}\n")
 			return scaleOne(b.String())
 		}},
+		// The origins of the pointer were looked for once a write and once a variable, and the writes that were found
+		// were all sorted for each variable, though every variable has the directive.
+		{name: "one of N variables with //gosree:unsafe written N times through a pointer", sizes: []int{100, 200, 400}, maxRatio: 6, gen: func(n int) map[string]string {
+			var b strings.Builder
+			for i := range n {
+				fmt.Fprintf(&b, "var g%d = &Job{} //gosree:unsafe(SAFE006) test\n", i)
+			}
+			b.WriteString("\nfunc F(k int) {\n\tp := g0\n\tswitch k {\n")
+			for i := 1; i < n; i++ {
+				fmt.Fprintf(&b, "\tcase %d:\n\t\tp = g%d\n", i, i)
+			}
+			b.WriteString("\t}\n" + strings.Repeat("\tp.ID++\n", n) + "}\n")
+			return scaleOne(b.String())
+		}},
 		{name: "package variable written through N pointers", sizes: []int{100, 200, 400}, maxRatio: 10, gen: func(n int) map[string]string {
 			return scaleOne("func F() {\n\tsink" + strings.Repeat(".Next", n) + ".ID = 1\n}\n")
 		}},
@@ -599,7 +614,7 @@ func TestScale(t *testing.T) {
 			above := func(r scaleRow) time.Duration { return max(r.gosree-r.ssa, 20*time.Millisecond) }
 			ratio := float64(above(b)) / float64(above(a))
 			if ratio > sh.maxRatio {
-				// Wall time on a busy machine overshoots; a real blowup overshoots again. Measure the
+				// Noise overshoots once; a real blowup overshoots again. Measure the
 				// two sizes once more, with more repetitions, before calling it one.
 				again := scaleMeasureShape(t, sh, []int{a.n, b.n}, 7)
 				t.Log(scaleTable(sh.name+" (re-measured, min of 7)", again))

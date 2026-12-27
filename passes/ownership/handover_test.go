@@ -908,6 +908,10 @@ func Measure[T, R any](f func(T) R, v T) (R, time.Duration) {
 	return r, time.Since(t)
 }
 func Call[T, R any](f func(T) R, v T) R                { return f(v) }
+func Run[T any](start, stop func(T), v T) { start(v); stop(v) }
+
+func Run2[T any](start, stop func(T), v T) { Run(start, stop, v) }
+
 func Call2[T, R any](f func(T) (int, R), v T) (int, R) { return f(v) }
 `,
 		"third/third.go": `package third
@@ -983,6 +987,11 @@ func c1(p *pool) {
 func c2(p *pool) error { r := &R{}; err, _ := lib3.Measure(p.try, r); r.N = 2; return err }
 func c3(p *pool) error { r := &R{}; err := lib3.Call(p.try, r); r.N = 2; return err }
 func c4(p *pool) error { r := &R{}; _, err := lib3.Call2(p.try2, r); r.N = 2; return err }
+
+// stop waits for what start started.
+func d1(p *pool) int { r := &R{}; lib3.Run(p.load, func(*R) { p.shut() }, r); return r.N }
+
+func d2(p *pool) int { r := &R{}; lib3.Run2(p.load, func(*R) { p.shut() }, r); return r.N }
 
 func race1() { j := &Job{}; lib3.Apply((*Job).start, j); j.done = false }
 func race2() { r := &runner{}; lib3.Apply((*runner).start, r); r.done = false } // want "SAFE003: .* which uses it on a goroutine"

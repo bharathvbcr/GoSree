@@ -14,6 +14,11 @@ func decodeFact(data []byte) (*FuncFact, error) {
 	return f, f.GobDecode(data)
 }
 
+func decodeGlobalVarFact(data []byte) (*GlobalVarFact, error) {
+	f := &GlobalVarFact{}
+	return f, f.GobDecode(data)
+}
+
 // A corrupt fact must be rejected, never panic the analysis that imports it.
 func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 	huge := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01} // uvarint 2^64-1
@@ -50,6 +55,17 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"no handovers":     append(append([]byte{}, factPrefix...), 0, factHandovers, 0),
 		"handover cut":     append(append([]byte{}, factPrefix...), 0, factHandovers, 1, 0, 1),
 		"huge handovers":   append(append(append([]byte{}, factPrefix...), 0, factHandovers), huge...),
+		"no results":       append(append([]byte{}, factPrefix...), 0, factGlobalResult, 0),
+		"results cut":      append(append([]byte{}, factPrefix...), 0, factGlobalResult, 2),
+		"no stores":        append(append([]byte{}, factPrefix...), 0, factStores, 0),
+		"stores cut":       append(append([]byte{}, factPrefix...), 0, factStores, 2),
+		"no proven":        append(append([]byte{}, factPrefix...), 0, factProven, 0),
+		"proven cut":       append(append([]byte{}, factPrefix...), 0, factProven, 2, 1),
+		"proven value":     append(append([]byte{}, factPrefix...), 0, factProven, 1, provenBits+1),
+		"no pairs":         append(append([]byte{}, factPrefix...), 0, factTogether, 0),
+		"pairs cut":        append(append([]byte{}, factPrefix...), 0, factTogether, 1, 0),
+		"no apart pairs":   append(append([]byte{}, factPrefix...), 0, factTogether, 1, 0, 0),
+		"left over result": append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, 0),
 		"empty":            {},
 		"flags only":       {0},
 	}
@@ -62,13 +78,53 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 	}
 }
 
+func TestGlobalVarFactDecodeRoundTripAndCorrupt(t *testing.T) {
+	valid := []*GlobalVarFact{
+		{},
+		{Guarded: true, GuardName: "Mu"},
+		{Unsafe: true},
+		{Guarded: true, Unsafe: true, GuardName: "mu"},
+	}
+	for _, want := range valid {
+		raw, err := want.GobEncode()
+		if err != nil {
+			t.Fatalf("GobEncode(%+v): %v", want, err)
+		}
+		got, err := decodeGlobalVarFact(raw)
+		if err != nil {
+			t.Fatalf("GobDecode(%+v): %v", want, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("round trip mismatch: got %+v, want %+v", got, want)
+		}
+	}
+	huge := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01}
+	corrupt := map[string][]byte{
+		"nil":            nil,
+		"empty":          {},
+		"flags only":     {1},
+		"truncated name": {1, 5, 'a', 'b'},
+		"trailing byte":  {1, 0, 99},
+		"unknown flag":   {4, 0},
+		"huge length":    append([]byte{1}, huge...),
+		"2^20 length":    {1, 0x80, 0x80, 0x40},
+	}
+	for name, data := range corrupt {
+		t.Run(name, func(t *testing.T) {
+			if _, err := decodeGlobalVarFact(data); err == nil {
+				t.Fatalf("GobDecode accepted corrupt GlobalVarFact payload %v", data)
+			}
+		})
+	}
+}
+
 // FuzzFuncFactDecode: decoding arbitrary bytes never panics, and whatever decodes re-encodes to a
 // payload that decodes to the same fact.
 func FuzzFuncFactDecode(f *testing.F) {
 	seeds := []*FuncFact{
 		{},
 		{Leaks: []bool{true, true}, Handovers: []handover{{target: 1, slot: 2, arg: 0}, {target: 0, slot: 0, arg: 1}}},
-		{Fresh: true, Unknown: true, Leaks: []bool{true, false, true}, Writes: []bool{true}},
+		{Fresh: true, Unknown: true, Leaks: []bool{true, false, true}, Writes: []bool{true}, GlobalResult: []bool{false, true}, Stores: []bool{true}, Together: []ParamPair{{0, 0}, {0, 2}}, Apart: []ParamPair{{0, 1}}},
 		{
 			Leaks: []bool{true, false, false, true, false, false, false, false, true}, Iso: []bool{false, true},
 			Spawns: []bool{false, false, true}, FreshResult: []bool{true, false}, Writes: []bool{true, false, true},
@@ -80,6 +136,7 @@ func FuzzFuncFactDecode(f *testing.F) {
 		},
 		{Starts: []startEffect{{callback: 1, sync: 0, field: "wg"}, {callback: 200, sync: 3}}},
 		{Leaks: []bool{true}, Waits: []waitEffect{{sync: 0, field: "wg"}, {sync: 1}}},
+		{Moves: []bool{true}, Starts: []startEffect{{callback: 1}}},
 	}
 	for _, s := range seeds {
 		raw, err := s.GobEncode()
@@ -128,4 +185,32 @@ func TestFuncFactStartsAndWaits(t *testing.T) {
 			t.Errorf("the first %d of %d bytes decode to %+v", n, len(raw), got)
 		}
 	}
+}
+
+func FuzzGlobalVarFactDecode(f *testing.F) {
+	for _, s := range []*GlobalVarFact{{}, {Guarded: true, GuardName: "Mu"}, {Unsafe: true}, {Guarded: true, Unsafe: true, GuardName: "mu"}} {
+		raw, err := s.GobEncode()
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(raw)
+	}
+	f.Add([]byte{1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		first, err := decodeGlobalVarFact(data)
+		if err != nil {
+			return
+		}
+		raw, err := first.GobEncode()
+		if err != nil {
+			t.Fatalf("GobEncode of a decoded GlobalVarFact: %v", err)
+		}
+		second, err := decodeGlobalVarFact(raw)
+		if err != nil {
+			t.Fatalf("re-decoding an encoded GlobalVarFact: %v", err)
+		}
+		if !reflect.DeepEqual(first, second) {
+			t.Fatalf("round trip changed GlobalVarFact:\n first %+v\nsecond %+v", first, second)
+		}
+	})
 }
