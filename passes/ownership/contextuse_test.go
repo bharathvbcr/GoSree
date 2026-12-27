@@ -18,6 +18,7 @@ import (
 // that go on using the value after the handler returned. The reports in h5, k9 and l6 are false alarms,
 // as they are for any stored value.
 func TestContextUses(t *testing.T) {
+	t.Parallel()
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"ordinary/ordinary.go": `package ordinary
 
@@ -817,6 +818,7 @@ func m8() {
 }
 
 func TestContextWithValueEscapeGating(t *testing.T) {
+	t.Parallel()
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"ctxescape/ctxescape.go": `package ctxescape
 
