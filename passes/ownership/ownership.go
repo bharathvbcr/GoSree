@@ -306,6 +306,10 @@ type state struct {
 	ifaceCallCache map[*ssa.CallCommon]ifaceCallRes
 	// forwardsSeen memoizes importedCallForwards.
 	forwardsSeen map[*ssa.Function][]CallForwardRule
+	// fns are the functions of the package. onces and trial are for onceWrite and lockedWrite.
+	fns   []*ssa.Function
+	onces *onceIndex
+	trial *lockTrial
 }
 
 func (st *state) usesOfAddress(addr ssa.Value) cellUses {
@@ -414,6 +418,7 @@ func run(pass *analysis.Pass) (any, error) {
 	}
 
 	fns := sourceFuncs(st.ssa)
+	st.fns = fns
 	st.localGuards = st.guardedCells(fns)
 	st.contracts = st.buildContractIndex(fns)
 	st.computeSummaries(fns)
@@ -599,7 +604,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 				f.Starts, f.Waits = w.starts, w.waits
 			}
 			if acq != nil {
-				f.Acquires = append([]acquire(nil), acq[fn]...)
+				f.Acquires = append(append([]acquire(nil), acq[fn]...), st.locksForCallbacks(fn, s)...)
 			}
 			for _, r := range st.callForwardsOf(fn) {
 				// Nothing is moved with a value that is safe to share, such as the string of io.WriteString.
@@ -904,6 +909,10 @@ func (st *state) report(pos token.Pos, cat, msg string) {
 // package clause, says so, and keeps its message in its key, since that position does not tell two
 // findings apart.
 func (st *state) reportRelated(pos token.Pos, cat, msg string, related []analysis.RelatedInformation) {
+	if st.trial != nil {
+		st.trial.failed = true
+		return
+	}
 	located := pos.IsValid()
 	if !located {
 		where := "the transfer that causes it"

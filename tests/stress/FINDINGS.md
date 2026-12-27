@@ -1622,9 +1622,12 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
     `//gosree:guarded_by`; a copy of another package's variable whose map or slice was replaced by a clone; what a function
     of another package returns after it took it out of its own container (a free list, `Take(id)` with `delete`), or returns
     as it was given (`lib.OrDefault(&lib.Config{})`); setup in a subcommand that is run by a function value.
-  - SAFE008 and SAFE009: `c := &http.Client{Transport: p.rt}` in a handler, at the use of the response; a deep copy with a nil
-    check (`if c.TLS != nil { t := *c.TLS; d.TLS = &t }`); elements taken out of a guarded container before the unlock and
-    written after it; a handler that writes in a literal given to a helper that locks (`c.locked(func() { ... })`).
+  - SAFE008 and SAFE009: `c := &http.Client{Transport: p.rt}` in a handler, at the use of the response, and what a constructor
+    of another package returns that was given a shared interface value (`lib.NewSession(s.log)`); a deep copy that a function of
+    another package makes, at a field it replaces (`g.m[k].Clone()`), and a field replaced by `slices.Clone` of itself;
+    elements taken out of a guarded container before the unlock and written after it.
+  - SAFE008: a method that locks and writes without `//gosree:guarded_by`, where a handler gets to it through a literal
+    (`db.retry(func() error { return db.exec() })`). A handler that calls it directly was reported before as well.
   - SAFE003: `out[i] = ...` on goroutines started in a loop over an iterator (`slices.All`), at the use of `out` after the
     `Wait`.
 - `//gosree:frozen`: what a goroutine or the function around it gets out of a frozen value by a receive from a channel field,

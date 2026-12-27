@@ -348,6 +348,16 @@ func (st *state) guardedAt(v ssa.Value) (slot, bool) {
 
 func (st *state) fieldSlot(s *types.Struct, i int, base ssa.Value) (slot, bool) {
 	f := s.Field(i).Origin()
+	if t := st.trial; t != nil {
+		if f != t.f {
+			return slot{}, false
+		}
+		out := slot{v: f}
+		if out.base, out.known = pathOf(base); out.known {
+			out.muPath = guardPath{out.base.root, out.base.steps + t.steps}
+		}
+		return out, true
+	}
 	mu := st.ix.Guarded[f]
 	if mu == nil {
 		return slot{}, false
@@ -378,7 +388,7 @@ func (st *state) fieldSlot(s *types.Struct, i int, base ssa.Value) (slot, bool) 
 // taken to be guarded by that one. cut is set when the walk ran out of its budget.
 func (st *state) writtenSlots(v ssa.Value) (out []slot, cut bool) {
 	out = st.slotsOf(v)
-	if len(st.ix.Guarded) == 0 && !st.foreignGuarded {
+	if len(st.ix.Guarded) == 0 && !st.foreignGuarded && st.trial == nil {
 		return out, false
 	}
 	w := st.summaryWalk()
@@ -577,6 +587,14 @@ func (st *state) guardedFieldsOf(v ssa.Value) []slot {
 		seenTypes[s] = true
 		for i := range s.NumFields() {
 			f := s.Field(i).Origin()
+			if t := st.trial; t != nil && f == t.f {
+				sl := slot{v: f, known: bpOK}
+				if bpOK {
+					sl.base = guardPath{bp.root, bp.steps + prefix}
+					sl.muPath = guardPath{bp.root, bp.steps + prefix + t.steps}
+				}
+				out = append(out, sl)
+			}
 			if mu := st.ix.Guarded[f]; mu != nil {
 				sl := slot{v: f, mu: mu}
 				if bpOK {
@@ -1284,8 +1302,22 @@ func (st *state) syncCallEntryLocks(gs *guardState, parent *ssa.Function, c *ssa
 					killFor(at, a)
 				}
 			}
-			calleeHeld = lockset{}
-			haveCalleeHeld = true
+			for _, i := range argIdxs {
+				inner := lockset{}
+				for _, a := range st.summary(t.fn).acquires {
+					if a.Free == i && a.Param >= 0 && a.Param < len(cc.Args) {
+						if p, ok := pathOf(cc.Args[a.Param]); ok {
+							k := guardPath{p.root, p.steps + a.Steps}
+							inner[k] = max(inner[k], a.Mode)
+						}
+					}
+				}
+				if !haveCalleeHeld {
+					calleeHeld, haveCalleeHeld = inner, true
+				} else {
+					calleeHeld = meet(calleeHeld, inner)
+				}
+			}
 		}
 	}
 	for k, m := range calleeHeld {
@@ -1297,6 +1329,47 @@ func (st *state) syncCallEntryLocks(gs *guardState, parent *ssa.Function, c *ssa
 // calleeHeldAtSyncParam returns the locks that same-package callee provably holds at every
 // invocation of its SyncCall parameter paramIdx, translated to the caller's argument paths.
 func (st *state) calleeHeldAtSyncParam(gs *guardState, callee *ssa.Function, paramIdx int, args []ssa.Value) lockset {
+	mapped := lockset{}
+	for gp, m := range st.heldAtSyncParam(gs, callee, paramIdx) {
+		switch root := gp.root.(type) {
+		case *ssa.Global:
+			mapped[gp] = max(mapped[gp], m)
+		case *ssa.Parameter:
+			if k := slices.Index(callee.Params, root); k >= 0 && k < len(args) {
+				if ap, ok := pathOf(args[k]); ok {
+					k2 := guardPath{ap.root, ap.steps + gp.steps}
+					mapped[k2] = max(mapped[k2], m)
+				}
+			}
+		}
+	}
+	return mapped
+}
+
+// locksForCallbacks returns the parameter mutexes that fn, with summary s, holds whenever it calls a
+// SyncCall parameter, in the form FuncFact.Acquires has them in.
+func (st *state) locksForCallbacks(fn *ssa.Function, s *summary) []acquire {
+	var out []acquire
+	for i := range fn.Params {
+		if !s.syncCalls(i) {
+			continue
+		}
+		for p, m := range st.heldAtSyncParam(st.ensureGuardSummaries(st.fns), fn, i) {
+			if root, ok := p.root.(*ssa.Parameter); ok {
+				if k := slices.Index(fn.Params, root); k >= 0 {
+					out = append(out, acquire{Param: k, Free: i, Steps: p.steps, Mode: m})
+				}
+			}
+		}
+	}
+	slices.SortFunc(out, func(x, y acquire) int {
+		return cmp.Or(cmp.Compare(x.Free, y.Free), cmp.Compare(x.Param, y.Param), strings.Compare(x.Steps, y.Steps))
+	})
+	return out
+}
+
+// heldAtSyncParam is calleeHeldAtSyncParam with the paths as they are in the callee.
+func (st *state) heldAtSyncParam(gs *guardState, callee *ssa.Function, paramIdx int) lockset {
 	if callee == nil || callee.Pkg != st.ssa.Pkg || len(callee.Blocks) == 0 || paramIdx < 0 || paramIdx >= len(callee.Params) {
 		return lockset{}
 	}
@@ -1337,21 +1410,7 @@ func (st *state) calleeHeldAtSyncParam(gs *guardState, callee *ssa.Function, par
 					continue
 				}
 				calls++
-				mapped := lockset{}
-				for gp, m := range at {
-					switch root := gp.root.(type) {
-					case *ssa.Global:
-						mapped[gp] = max(mapped[gp], m)
-					case *ssa.Parameter:
-						if k := slices.Index(callee.Params, root); k >= 0 && k < len(args) {
-							if ap, ok := pathOf(args[k]); ok {
-								k2 := guardPath{ap.root, ap.steps + gp.steps}
-								mapped[k2] = max(mapped[k2], m)
-							}
-						}
-					}
-				}
-				held = meet(held, mapped)
+				held = meet(held, at)
 			default:
 				return false
 			}
@@ -1944,7 +2003,7 @@ func (st *state) callStep(gs *guardState, s lockset, ins ssa.Instruction, cc *ss
 				killGlobals(s)
 			}
 			for _, a := range sum.acquires {
-				if a.Param >= 0 && a.Param < len(t.args) {
+				if a.Free < 0 && a.Param >= 0 && a.Param < len(t.args) {
 					if p, ok := pathOf(t.args[a.Param]); ok {
 						k := guardPath{p.root, p.steps + a.Steps}
 						got[k] = max(got[k], a.Mode)
@@ -2456,7 +2515,7 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 		}
 		// Accesses via shared accessesOf classifier.
 		for _, acc := range accessesOf(ins) {
-			if acc.copied {
+			if acc.copied && st.trial == nil {
 				// A slice taken out under the lock is often this function's alone by now: the field
 				// was cleared, or a writer always stores a new one. A callee that copies what it is
 				// given is still checked, by its summary (below).
@@ -2479,6 +2538,9 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 					}
 				}
 			}
+		}
+		if st.trial != nil && !st.trial.failed {
+			st.trial.failed = st.trialLeaves(ins, func(s slot) bool { return held(ins, s, lockRead) })
 		}
 		// Call-site guarded reads, writes, and struct reflection checks via FuncFact summaries.
 		if ci, ok := ins.(ssa.CallInstruction); ok {
@@ -2522,8 +2584,14 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 							// A sync/atomic write to guarded memory is reported by checkAtomicDiscipline
 							// (atomic.go), which names the atomic operation; reporting it here as well
 							// would put a second, less precise SAFE009 at the same position.
+							if st.trial != nil {
+								checkArg(cc.Args[0], true, true, false)
+							}
 						} else if callee != nil {
 							sum := st.summary(callee)
+							if st.trial != nil && callee.Pkg != nil && callee.Pkg.Pkg.Path() == "sync/atomic" {
+								checkArg(cc.Args[0], false, true, false) // a read beside the locked writes
+							}
 							for i, a := range cc.Args {
 								checkArg(a, sum.writes(i), sum.reads(i), sum.reflectsStruct(i))
 							}

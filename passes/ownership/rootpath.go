@@ -8,6 +8,8 @@ import (
 
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/types/typeutil"
+
+	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
 // The walk back from an access to the memory it reaches (rootWalk) carries the access path: the
@@ -374,8 +376,14 @@ func (pw *pathWalk) walk(v ssa.Value, p *accessPath, by ssa.Instruction) (stop b
 		case *ssa.ChangeType:
 			v = x.X
 		case *ssa.Convert:
+			if convertCopies(x.X.Type(), x.Type()) {
+				return false
+			}
 			v = x.X
 		case *ssa.MultiConvert:
+			if convertCopies(x.X.Type(), x.Type()) {
+				return false
+			}
 			v = x.X
 		case *ssa.MakeInterface:
 			v = x.X
@@ -407,6 +415,58 @@ func (pw *pathWalk) walk(v ssa.Value, p *accessPath, by ssa.Instruction) (stop b
 			return false
 		}
 	}
+}
+
+// convertCopies reports whether a conversion makes new memory: one between a string and a slice of bytes or
+// runes does. Where a type parameter may be both, or neither, the memory may be the same.
+func convertCopies(from, to types.Type) bool {
+	return isStringType(from) && isSliceType(to) || isSliceType(from) && isStringType(to)
+}
+
+func isStringType(t types.Type) bool {
+	return everyTerm(t, func(t types.Type) bool {
+		b, ok := t.(*types.Basic)
+		return ok && b.Info()&types.IsString != 0
+	})
+}
+
+func isSliceType(t types.Type) bool {
+	return everyTerm(t, func(t types.Type) bool {
+		_, ok := t.(*types.Slice)
+		return ok
+	})
+}
+
+// everyTerm reports whether is holds for the underlying type of t, and for a type parameter for that of
+// each type in its constraint.
+func everyTerm(t types.Type, is func(types.Type) bool) bool {
+	tp, ok := types.Unalias(t).(*types.TypeParam)
+	if !ok {
+		return is(t.Underlying())
+	}
+	return constrained(tp.Constraint(), is)
+}
+
+// constrained reports whether some part of constraint t that every type must meet has only types is holds
+// for.
+func constrained(t types.Type, is func(types.Type) bool) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Interface:
+		for e := range u.EmbeddedTypes() {
+			if constrained(e, is) {
+				return true
+			}
+		}
+		return false
+	case *types.Union:
+		for term := range u.Terms() {
+			if !constrained(term.Type(), is) {
+				return false
+			}
+		}
+		return u.Len() > 0
+	}
+	return is(t.Underlying())
 }
 
 // derived reports whether v only names a place in the memory of its operand: a store through it is
@@ -635,15 +695,96 @@ func inStored(at, want []*accessPath, rest *accessPath) (p *accessPath, ok bool)
 //	d := *c
 //	d.tags = slices.Clone(c.tags)
 //
-// Only a later store of the same block to exactly want counts, when by comes after it.
+// Only a later store of the same block to exactly want counts, when by comes after it, or one that is made
+// unless there is nothing to replace (replacedUnlessNil).
 func overwritten(s *ssa.Store, mem ssa.Value, at, want []*accessPath, by ssa.Instruction) bool {
-	return len(at) < len(want) && replacedAfter(s, mem, want, by)
+	if len(at) >= len(want) {
+		return false
+	}
+	if replacedAfter(s, mem, want, by) {
+		return true
+	}
+	var src ssa.Value
+	if load, ok := s.Val.(*ssa.UnOp); ok && load.Op == token.MUL {
+		src = load.X
+	}
+	return replacedUnlessNil(s, mem, want, src, want[len(at):], by)
+}
+
+// replacedUnlessNil reports whether what was put at steps want of mem at made is nil or replaced when by runs:
+//
+//	d := *c
+//	if c.TLS != nil {
+//		t := *c.TLS
+//		d.TLS = &t
+//	}
+//
+// src is what mem was copied from, and from are the steps in it to the same value. It may be nil.
+func replacedUnlessNil(made ssa.Instruction, mem ssa.Value, want []*accessPath, src ssa.Value, from []*accessPath, by ssa.Instruction) bool {
+	if by == nil || by.Parent() != made.Parent() {
+		return false
+	}
+	for _, b := range made.Parent().Blocks {
+		branch, ok := lastInstr(b).(*ssa.If)
+		if !ok || b == by.Block() || !b.Dominates(by.Block()) {
+			continue
+		}
+		cond, ok := branch.Cond.(*ssa.BinOp)
+		if !ok {
+			continue
+		}
+		load, ok := cond.X.(*ssa.UnOp)
+		if !ok || load.Op != token.MUL || !isNilCheck(cond, load) || !ssautil.Dominates(made, load) {
+			continue
+		}
+		if !addressedBy(load.X, mem, want) && (src == nil || !addressedBy(load.X, src, from) || changedBetween(made, load, src, mem)) {
+			continue
+		}
+		set := b.Succs[0]
+		if cond.Op == token.EQL {
+			set = b.Succs[1]
+		}
+		if len(set.Preds) != 1 {
+			continue
+		}
+		for _, ins := range set.Instrs {
+			if ins == by {
+				break
+			}
+			if later, ok := ins.(*ssa.Store); ok && addressedBy(later.Addr, mem, want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// changedBetween reports whether this function may change the memory src points to after made and before
+// load: a call gets src, or a store is to the field load reads, of another object than mem.
+func changedBetween(made, load ssa.Instruction, src, mem ssa.Value) bool {
+	read, _ := load.(*ssa.UnOp).X.(*ssa.FieldAddr)
+	changed := false
+	ssautil.ForEachInstr(made.Parent(), func(ins ssa.Instruction) {
+		switch ins := ins.(type) {
+		case *ssa.Store:
+			if fa, ok := ins.Addr.(*ssa.FieldAddr); ok && read != nil {
+				changed = changed || fa.X != mem && fa.Field == read.Field && types.Identical(fa.X.Type(), read.X.Type())
+			} else {
+				changed = changed || ins.Addr == src
+			}
+		case ssa.CallInstruction:
+			if usedAsArg(ins, src, -1) {
+				changed = changed || ssautil.ReachableAfter(made)(ins) && ssautil.ReachableAfter(ins)(load)
+			}
+		}
+	})
+	return changed
 }
 
 // replaced is overwritten for what the memory mem points to held when v was made.
 func replaced(v, mem ssa.Value, want []*accessPath, by ssa.Instruction) bool {
 	made, ok := v.(ssa.Instruction)
-	return ok && replacedAfter(made, mem, want, by)
+	return ok && (replacedAfter(made, mem, want, by) || replacedUnlessNil(made, mem, want, nil, nil, by))
 }
 
 func replacedAfter(made ssa.Instruction, mem ssa.Value, want []*accessPath, by ssa.Instruction) bool {

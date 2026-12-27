@@ -129,7 +129,9 @@ type FuncFact struct {
 	// Links are the parameters and results whose memory the function joins, as root.Add(child) or
 	// root.First() do (see Link).
 	Links []Link
-	// Acquires are the parameter mutexes the function returns holding (lockset.go).
+	// Acquires are the parameter mutexes the function returns holding (lockset.go). One whose Free is not
+	// negative says instead that the function holds the mutex whenever it calls its argument Free, which
+	// is a SyncCall one.
 	Acquires []acquire
 	// CallForwards are higher-order forwarding rules so callers in other packages can specialize
 	// calls to helpers without inspecting their bodies.

@@ -371,7 +371,12 @@ st.seen["a"] = true // the request's own map
 st.cfg.limit++      // SAFE008
 ```
 
-The same holds for a slice, map or struct that a getter, constructor or closure of the package filled in. Behind a call into another package only its summary is known, which does not name fields: a wrapper that holds the shared pointer in one of two fields of the same type is not followed. More than three containers inside each other are not followed either.
+The same holds for a slice, map or struct that a getter, constructor or closure of the package filled in. Behind a call into another package only its summary is known, which does not name fields: a wrapper that holds the shared pointer in one of two fields of the same type is not followed. More than three containers inside each other are not followed either. A conversion between a string and a `[]byte` or `[]rune` makes new memory, so `w.Write([]byte(h.name))` hands over nothing shared.
+
+Two kinds of writes need no directive ([`handleronce.go`](../passes/ownership/handleronce.go)). Both are about an unexported field, the first also about a local variable, and both look at every use of it in the package. What a field points to counts when the package only ever stores new memory in it, which nothing else holds.
+
+- **`sync.Once`:** what the function given to `(*sync.Once).Do` writes, when the Once is a field of the same struct, a package variable, or a local variable next to the one that is written, and every other use comes after a `Do` of that Once. Functions that are only called from there count as part of it. It is reported when something reads the memory without a `Do` first, and when the Once is made for the request. A function that `sync.OnceFunc` returned is called like any other function value: the call is reported.
+- **Under a mutex, in a function literal:** what a literal writes while it holds a mutex of the same struct, when `SAFE009` would find nothing if the field had a `//gosree:guarded_by`. The literal may take the lock itself or be handed to a helper, also of another package, that calls it only while it holds the lock (`c.locked(func() { c.hits[k]++ })`). The same write outside a literal is reported: declare the guard.
 
 > [!NOTE]
 > **Diagnostic Category: `SAFE008-incomplete`**
