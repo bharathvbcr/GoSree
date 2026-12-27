@@ -1138,7 +1138,7 @@ func (st *state) validateFrozenFuncs(fns []*ssa.Function) {
 		}
 		if valid {
 			st.frozenFuncObjs[obj.Origin()] = true
-			if st.returnsAlone(g) {
+			if st.returnsAlone(g, -1, false) {
 				if st.frozenAlone == nil {
 					st.frozenAlone = map[*types.Func]bool{}
 				}
@@ -1149,16 +1149,23 @@ func (st *state) validateFrozenFuncs(fns []*ssa.Function) {
 }
 
 // returnsAlone reports whether nothing g.fn did can write or find what it returns once it has returned. That is
-// more than validateFrozenFuncs asks, which reports what is seen to.
-func (st *state) returnsAlone(g *graph) bool {
+// more than validateFrozenFuncs asks, which reports what is seen to. It looks at the result with
+// index result, or at all but errors if that is -1. given is as for funcAlone.
+func (st *state) returnsAlone(g *graph, result int, given bool) bool {
 	for _, b := range g.fn.Blocks {
 		ret, ok := lastInstr(b).(*ssa.Return)
 		if !ok {
 			continue
 		}
-		for _, r := range ret.Results {
+		for i, r := range ret.Results {
+			if result >= 0 && i != result {
+				continue
+			}
 			n := g.val(r)
 			if n == nil {
+				if result >= 0 && !st.resultAlone(g, ret, r, nil, given) {
+					return false
+				}
 				continue
 			}
 			reg := g.region(n)
@@ -1167,6 +1174,9 @@ func (st *state) returnsAlone(g *graph) bool {
 				if e&effectKeep != 0 || e&effectStart != 0 && e&effectWrite != 0 {
 					return false
 				}
+			}
+			if !st.resultAlone(g, ret, r, reg, given) {
+				return false
 			}
 		}
 	}
@@ -1526,8 +1536,13 @@ func (st *state) sharedFrozen(g *graph, freezeIns ssa.Instruction, reg map[*node
 			}
 		}
 	}
-	// The same for the errors that are read from reg, and what they are asserted to be.
-	for ins, e := range st.opaqueEffects(g, reg) {
+	// The same for the errors that are read from reg, and what they are asserted to be. Nobody else may have those that
+	// were put there.
+	in := &newContents{st: st, g: g, frozenAt: fr}
+	if !in.regionNew(reg) {
+		return false
+	}
+	for ins, e := range st.opaqueEffects(g, reg, in.made).at {
 		if st.onlyStarts(g, ins) {
 			e &= effectStart // what the literal does is counted where it is made
 		}

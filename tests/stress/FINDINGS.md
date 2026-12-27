@@ -1627,11 +1627,10 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
     written after it; a handler that writes in a literal given to a helper that locks (`c.locked(func() { ... })`).
   - SAFE003: `out[i] = ...` on goroutines started in a loop over an iterator (`slices.All`), at the use of `out` after the
     `Wait`.
-- `//gosree:frozen`: what a goroutine or the function around it gets out of a frozen value by a receive from a channel field,
-  or through `sync.Cond.L`, is not followed, so a write to it there is not seen (`e := <-s.ch; e.n++`, `s.c.L.(*mu).n++`).
-  `main` reported every use of such a value while goroutines run.
 - An error of a frozen value is followed, and a method that takes nothing and returns something (`Error`, `Unwrap`,
-  `Timeout`) is taken to be a read, like the functions of `fmt`, `log`, `log/slog` and `errors`. One that writes is not seen.
+  `Timeout`) is a read, like the functions of `fmt`, `log`, `log/slog` and `errors`, unless an error type of the package or of
+  one it imports has such a method that is not proved to read (`ErrorsFact`, `TestFrozenErrorMethodWrites`). An error of a type
+  that no imported package has, which gets there through a registry or a driver, is not seen to write.
   Reported although it may only read: a method of an interface without a result or with parameters (`s.tb.Errorf("x")`),
   `slices.Clone` and `slices.All` of a frozen `[]error`, `(*sync.Pool).Get`, and memory out of a frozen `sync.Map` handed
   to `fmt.Println`.
@@ -1655,10 +1654,11 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   channel or assigned by a goroutine or a callback and leaves the function or is handed on with the channel, a method call or
   `errors.Is` on a field of an interface type that is not safe to share (`s.ne.Error()`), and `maps.Keys`, `json.Marshal` and
   `reflect.TypeOf` of an error or of a part of what it was asserted to be.
-- `//gosree:frozen`, races that `main` reports, as it does every use beside a goroutine, and this does not: an error that the
-  constructor was given or lets out (`func New(err error) *P { return &P{err: err} }`, `go inc(s.err)` in the constructor, or an
-  error it puts in a package variable, a channel or an out parameter) and that is written through the other name. A field
-  of a pointer type is seen.
+- `//gosree:frozen`: an error or a container that the constructor was given or lets out ends the exemption
+  (`TestFrozenGivenAway`). Left are an error that the standard library returns and a reader or driver of the program also holds
+  (`_, err := io.ReadAll(r)`), and what is stored in a `sync.Map` that the constructor reaches only through another variable.
+  Reported although nobody writes: an error that another package's function returned, unless that is a `//gosree:frozen`
+  constructor, one that was a parameter, and one from a package variable that is not set by `errors.New` in the same package.
 - SAFE009, more races of that kind: a literal that fills the result through a method of an interface
   (`func() { var s setter = v; s.setL(c.L) }()`), or that ranges over an iterator which a function of the package makes of the
   guarded memory.
