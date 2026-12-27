@@ -2,19 +2,29 @@ package ownership_test
 
 import (
 	"flag"
+	"fmt"
 	"os"
 	"runtime"
+	"strconv"
 	"testing"
+
+	"github.com/bharathvbcr/gosree/internal/sharedstd"
 )
 
-// Four of the parallel tests together hold about 8 GB, since each loads and analyses net/http. A machine with
-// fewer CPUs than that, such as a hosted macOS runner, has 7 GB: there they run one after the other.
+// The tests share one loaded and analysed standard library (package sharedstd), and with that the whole
+// package peaks at 1.6 GB on Linux, whether one or two tests run at a time (GOMAXPROCS=3). A hosted
+// macOS runner has 3 CPUs and 7 GB. More than two at a time was not measured there, so two is the limit.
 func TestMain(m *testing.M) {
 	flag.Parse()
-	if runtime.GOMAXPROCS(0) < 4 {
-		if err := flag.Set("test.parallel", "1"); err != nil {
+	if cpus := runtime.GOMAXPROCS(0); cpus < 4 {
+		if err := flag.Set("test.parallel", strconv.Itoa(min(cpus, 2))); err != nil {
 			panic(err)
 		}
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	if err := sharedstd.CheckKept(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		code = 1
+	}
+	os.Exit(code)
 }

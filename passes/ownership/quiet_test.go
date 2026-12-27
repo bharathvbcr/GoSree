@@ -7,10 +7,10 @@ import (
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/analysis/analysistest"
-	"golang.org/x/tools/go/analysis/checker"
 	"golang.org/x/tools/go/packages"
 
+	"github.com/bharathvbcr/gosree/internal/sharedstd"
+	"github.com/bharathvbcr/gosree/internal/sharedstd/analysistest"
 	"github.com/bharathvbcr/gosree/passes/ownership"
 )
 
@@ -105,7 +105,7 @@ func TestForeignWrites(t *testing.T) {
 	for name, src := range quietFiles {
 		write(name, src)
 	}
-	pkgs, err := packages.Load(&packages.Config{
+	pkgs, err := sharedstd.Load(&packages.Config{
 		Mode:  packages.LoadAllSyntax,
 		Dir:   dir,
 		Tests: true,
@@ -117,7 +117,7 @@ func TestForeignWrites(t *testing.T) {
 	if packages.PrintErrors(pkgs) > 0 {
 		t.Fatal("the programs do not compile")
 	}
-	res, err := checker.Analyze([]*analysis.Analyzer{ownership.Analyzer}, pkgs, nil)
+	res, err := sharedstd.Analyze([]*analysis.Analyzer{ownership.Analyzer}, pkgs, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

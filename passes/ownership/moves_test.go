@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"testing"
 
-	"golang.org/x/tools/go/analysis/analysistest"
+	"github.com/bharathvbcr/gosree/internal/sharedstd/analysistest"
 )
 
 // TestMovesOnlyWhatIsHandedOver: a call makes an argument a goroutine's only when the callee hands

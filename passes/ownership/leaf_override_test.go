@@ -3,7 +3,7 @@ package ownership
 import (
 	"testing"
 
-	"golang.org/x/tools/go/analysis/analysistest"
+	"github.com/bharathvbcr/gosree/internal/sharedstd/analysistest"
 )
 
 // TestLeafOverrides: the entries of funcOverrides for functions of bytes and time that end in code without a Go
