@@ -420,6 +420,11 @@ func TestJumpsAreComparedByWhereTheyGo(t *testing.T) {
 		"0x110\td503201f\tNOOP", "0x114\tf1\tMOVD R1, R0", "0x118\tf2\tMOVD R2, R0", "0x11c\td65f03c0\tRET", "0x120\t17fffff8\tJMP main.f(SB)")
 	x86 := keys(t, "0x100\t493b\tCMPQ SP, 0x10(R14)", "0x104\t7607\tJBE 0x10d", "0x106\t90\tNOPL", "0x107\t90\tNOPL", "0x108\tb805\tMOVL $0x5, AX",
 		"0x10d\tc3\tRET", "0x10e\tebf0\tJMP 0x100")
+	// SWPALD, which objdump does not decode, inside the condition and after it.
+	unknown := keys(t, "0x100\t360000c0\tTBZ $0, R0, 3(PC)", "0x104\tf1\tMOVD R1, R0", "0x108\tf8e18042\t?", "0x10c\td65f03c0\tRET")
+	// riscv64: both offsets, 8 and 10, are written 2(PC).
+	short := keys(t, "0x100\t00048463\tBEQZ X9, 2(PC)", "0x104\te10c\tMOV X11, (X10)", "0x106\te50c\tMOV X11, 8(X10)", "0x108\te90c\tMOV X11, 16(X10)",
+		"0x10a\ted0c\tMOV X11, 24(X10)")
 	for _, c := range []struct {
 		name, orig string
 		same       bool
@@ -441,6 +446,12 @@ func TestJumpsAreComparedByWhereTheyGo(t *testing.T) {
 			"0x20b\tc3\tRET", "0x20c\tebf6\tJMP 0x204"}},
 		{"x86/into an instruction", x86, false, []string{"0x200\t493b\tCMPQ SP, 0x10(R14)", "0x204\t7604\tJBE 0x20a", "0x206\tb805\tMOVL $0x5, AX",
 			"0x20b\tc3\tRET", "0x20c\tebf2\tJMP 0x200"}},
+		{"arm64/before an unknown instruction", unknown, false, []string{"0x200\t360000a0\tTBZ $0, R0, 2(PC)", "0x204\tf1\tMOVD R1, R0",
+			"0x208\tf8e18042\t?", "0x20c\td65f03c0\tRET"}},
+		{"arm64/NOP and an unknown instruction", unknown, true, []string{"0x200\t360000e0\tTBZ $0, R0, 4(PC)", "0x204\td503201f\tNOOP",
+			"0x208\tf1\tMOVD R1, R0", "0x20c\tf8e18042\t?", "0x210\td65f03c0\tRET"}},
+		{"riscv64/rounded distance", short, false, []string{"0x200\t00048563\tBEQZ X9, 2(PC)", "0x204\te10c\tMOV X11, (X10)",
+			"0x206\te50c\tMOV X11, 8(X10)", "0x208\te90c\tMOV X11, 16(X10)", "0x20a\ted0c\tMOV X11, 24(X10)"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if got := keys(t, c.lines...); (got == c.orig) != c.same {

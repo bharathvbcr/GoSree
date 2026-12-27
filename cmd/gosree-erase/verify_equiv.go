@@ -1584,10 +1584,13 @@ func parseObjdumpOutput(out, symPrefix string, forbidCapSymbols, forbidGosreeRoo
 	var curFn string
 	var start int            // the first instruction of the text being read, in funcs[curFn]
 	var addrs []uint64       // of the instructions from start on
-	var place map[uint64]int // the instruction at an address, or the next one that is compared
+	var place map[uint64]int // the number of the line at an address, NOPs not counted: one has that of the next line
+	var lines int            // the lines so far that are not NOPs, with those that are not compared
+	var last uint64          // the address of the line before
+	var fixed bool           // each line is 4 bytes after the one before
 	resolve := func() {
 		if curFn != "" {
-			resolveBranches(funcs[curFn][start:], symPrefix+curFn, addrs, place)
+			resolveBranches(funcs[curFn][start:], symPrefix+curFn, addrs, place, fixed)
 		}
 	}
 	for _, raw := range strings.Split(out, "\n") {
@@ -1609,15 +1612,20 @@ func parseObjdumpOutput(out, symPrefix string, forbidCapSymbols, forbidGosreeRoo
 			if _, exists := funcs[curFn]; !exists {
 				funcs[curFn] = nil
 			}
-			start, addrs, place = len(funcs[curFn]), nil, map[uint64]int{}
+			start, addrs, place, lines, fixed = len(funcs[curFn]), nil, map[uint64]int{}, 0, true
 			continue
 		}
 		if curFn == "" {
 			continue
 		}
-		addr, hasAddr := objdumpAddr(raw)
+		addr, nop, hasAddr := objdumpAddr(raw)
 		if hasAddr {
-			place[addr] = len(addrs)
+			fixed = fixed && (len(place) == 0 || addr == last+4)
+			last = addr
+			place[addr] = lines
+			if !nop {
+				lines++
+			}
 		}
 		insn, ok := parseObjdumpInsnLine(raw)
 		if !ok {
@@ -1630,24 +1638,34 @@ func parseObjdumpOutput(out, symPrefix string, forbidCapSymbols, forbidGosreeRoo
 	return funcs, nil
 }
 
-// objdumpAddr returns the address of an instruction line of `go tool objdump`.
-func objdumpAddr(raw string) (uint64, bool) {
-	f := strings.Fields(raw)
-	if len(f) < 2 || !strings.HasPrefix(f[1], "0x") {
-		return 0, false
+// objdumpAddr returns the address of an instruction line of `go tool objdump`, and whether it is a NOP.
+func objdumpAddr(raw string) (addr uint64, nop, ok bool) {
+	cols := strings.FieldsFunc(raw, func(r rune) bool { return r == '\t' })
+	if len(cols) < 4 {
+		cols = strings.Fields(raw)
 	}
-	addr, err := strconv.ParseUint(f[1][2:], 16, 64)
-	return addr, err == nil
+	if len(cols) < 4 {
+		return 0, false, false
+	}
+	hex, ok := strings.CutPrefix(strings.TrimSpace(cols[1]), "0x")
+	if !ok {
+		return 0, false, false
+	}
+	addr, err := strconv.ParseUint(hex, 16, 64)
+	mnemonic, _, _ := strings.Cut(strings.TrimSpace(cols[3]), " ")
+	return addr, isNop(mnemonic), err == nil
 }
 
-// jumpOperandRe matches the last operand of a jump: an address (x86), or a number of 4-byte instructions from
-// the jump itself (arm64).
+// jumpOperandRe matches the last operand of a jump: an address (x86), or the distance from the jump itself in
+// units of 4 bytes (arm64, riscv64).
 var jumpOperandRe = regexp.MustCompile(`^(.*?)(?:0x([0-9a-f]+)|(-?\d+)\(PC\))$`)
 
 // resolveBranches writes the jumps of one function with the number of the instruction they go to. The NOPs that
 // the compiler leaves for the position of an inlined call are not compared, and a jump over one is longer by
-// it. A jump whose target is not the start of an instruction of the function keeps its encoding.
-func resolveBranches(insns []disasmInsn, sym string, addrs []uint64, place map[uint64]int) {
+// it. An instruction that objdump cannot decode is not compared either, but it counts: a jump to it and one past
+// it differ. A jump whose target is not the start of an instruction of the function keeps its encoding, and so
+// does one with a distance unless fixed: with 2-byte instructions objdump rounds the distance.
+func resolveBranches(insns []disasmInsn, sym string, addrs []uint64, place map[uint64]int, fixed bool) {
 	for i := range insns {
 		insn := &insns[i]
 		if insn.relocs != "" {
@@ -1671,6 +1689,8 @@ func resolveBranches(insns []disasmInsn, sym string, addrs []uint64, place map[u
 				continue
 			}
 			target = t
+		} else if !fixed {
+			continue
 		} else {
 			n, err := strconv.ParseInt(m[3], 10, 32)
 			if err != nil {
