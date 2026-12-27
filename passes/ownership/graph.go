@@ -92,6 +92,9 @@ type transfer struct {
 	// holding guardedSlot's mutex, skipping exempt stores (guardExempt) and SAFE002/SAFE004.
 	guardedStore bool
 	guardedSlot  slot
+	// byHelper: v is started by a function of the program (transferSpawn), which may start it more than once, or
+	// something else with it (checkSharedStart).
+	byHelper bool
 	// appended: v is an argument of the append whose result is stored.
 	appended bool
 	// kept: context.WithValue stores the value in a context that stays with this goroutine
@@ -119,7 +122,12 @@ type inlineSite struct {
 	callee      *ssa.Function
 	isRange     bool
 	jumpTargets map[int64]*ssa.BasicBlock // range-over-func jump code -> parent dispatch target
+	onStop      map[ssa.Value]bool        // see usedOnStop; nil until asked
 }
+
+// iterates reports whether the site is a range over the iterator v: the call uses it, though the loop body is
+// inlined.
+func (s *inlineSite) iterates(v ssa.Value) bool { return s.isRange && s.call.Call.Value == v }
 
 type graph struct {
 	localReaches map[*ssa.Function]*cfgReach // see localReach
@@ -1926,6 +1934,7 @@ func (g *graph) emitTransferEffect(ins ssa.Instruction, argIdx int, a ssa.Value,
 			what += " via " + viaHelper
 		}
 		g.transferWithOp(ins, a, token.NoPos, argIdx, what)
+		g.transfers[len(g.transfers)-1].byHelper = true
 		g.writtenCaptures(ins, a, "captured by a callback started by "+targetName+", which may write it")
 	case transferMove:
 		what := "passed to " + targetName + ", which passes it to a goroutine"
@@ -2176,18 +2185,14 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 	// Lift verified-synchronous range-over-func handling before fn == nil so both static
 	// iterators (e.g. seq) and verified dynamic iterators (e.g. slices.Values) are virtually
 	// inlined or summarized, while unverified/spawning/retaining iterators fail closed below.
-	// A strict graph takes a static iterator as any other static callee: see onlyRuns.
-	if mc := rangeOverFuncClosure(cc); mc != nil && (!g.strict || cc.StaticCallee() == nil) && g.isSyncRangeOverFuncIter(ins.Parent(), cc.Value) {
+	// A strict graph takes a static iterator as any other static callee (see onlyRuns), if that applies the
+	// loop body: the iterator may call it in a way that is not SyncCall, as from a literal of its own.
+	if mc := rangeOverFuncClosure(cc); mc != nil && (!g.strict || cc.StaticCallee() == nil || !g.st.summary(cc.StaticCallee()).syncCalls(0)) && g.isSyncRangeOverFuncIter(ins.Parent(), cc.Value) {
+		g.iteratorRuns(ins, cc)
 		if callIns, ok := ins.(*ssa.Call); ok && g.tryInlineClosure(callIns, cc, result, mc, true) {
-			if cc.StaticCallee() == nil {
-				g.written(ins, cc.Value, "called dynamically; its captures may be written")
-			}
 			return
 		}
-		if g.skippedMCs[mc] {
-			delete(g.skippedMCs, mc)
-			g.recordMakeClosure(mc)
-		}
+		g.recordSkipped(mc)
 		if g.strict {
 			targets, _ := g.st.calledFunctions(g.fnAt(ins), cc.Value)
 			for _, t := range targets {
@@ -2224,9 +2229,6 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		if yieldSum.releasesGlobal {
 			g.releasesGlobal = true
 		}
-		if cc.StaticCallee() == nil {
-			g.written(ins, cc.Value, "called dynamically; its captures may be written")
-		}
 		return
 	}
 	if callIns, ok := ins.(*ssa.Call); ok {
@@ -2234,10 +2236,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			if g.tryInlineClosure(callIns, cc, result, mc, false) {
 				return
 			}
-			if g.skippedMCs[mc] {
-				delete(g.skippedMCs, mc)
-				g.recordMakeClosure(mc)
-			}
+			g.recordSkipped(mc)
 		}
 	}
 	fn := cc.StaticCallee()
@@ -2375,53 +2374,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 		}
 	}
 	if mc, ok := cc.Value.(*ssa.MakeClosure); ok {
-		// What the closure publishes of what it captured is published here, by this call, and the
-		// publish stands for what the closure does with that variable (what else it does with
-		// it is reported in the closure, where the publish is). A deferred closure runs when
-		// the function returns, not here: it stays a closure that may keep its captures, and
-		// what it publishes is still accounted to the parameter the variable holds.
-		var publishes []pubArgSpec
-		if g.st.contracts != nil {
-			publishes = g.st.contracts.freePublish[canonicalBodyFn(fn)]
-		}
-		run := g.onlyRun(mc)
-		_, deferred := ins.(*ssa.Defer)
-		// A literal past the bounds on inlining. One called in several places moves nothing here: it is checked by
-		// itself, as one that does not own what it captured.
-		_, called := ins.(*ssa.Call)
-		once := called && g.soleCall(mc)
-		for j, b := range mc.Bindings {
-			published := false
-			for _, spec := range publishes {
-				if spec.argIdx == j && !deferred {
-					g.transferHeld(ins, b, spec.what, spec.freezesToImm)
-					published = true
-				}
-			}
-			if !published && once && !g.strict && sum.transfersFree(j) {
-				g.transferHeldFrom(ins, b, "transferred by a closure", false, mc)
-				published = true
-			}
-			if run.keeps(sum, j) && !published {
-				e := ev(evEscape, ins, "captured by a closure that may retain or share it")
-				if slices.ContainsFunc(publishes, func(s pubArgSpec) bool { return s.argIdx == j }) {
-					e.byContract = g.publishedHeld(b)
-				}
-				g.add(g.val(b), e)
-			}
-			if sum.writesFree(j) {
-				g.written(ins, b, "captured by a closure that may write it")
-			}
-			if sum.readsFree(j) {
-				g.read(ins, b, "captured by a closure that may read it")
-			}
-			if sum.reflectsStructFree(j) {
-				g.reflectStruct(ins, b, "captured by a closure that may reflect on it")
-			}
-			if sum.releasesFree(j) {
-				g.released(ins, b, "captured by a closure that may unlock it")
-			}
-		}
+		g.calledCaptures(ins, mc, sum)
 	}
 	if result != nil {
 		if cc.Signature().Results().Len() > 1 && result.Referrers() != nil {
@@ -2432,6 +2385,58 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			}
 		} else if !sum.fresh && (!hasContract || !rc.freshResult) {
 			g.add(g.val(result), ev(evForeign, ins, "result of "+name+" (not known to return a fresh value)"+note))
+		}
+	}
+}
+
+// calledCaptures applies what closure mc, called at ins, does to what it captured. sum is the summary of its
+// function. A method value captured its receiver.
+func (g *graph) calledCaptures(ins ssa.Instruction, mc *ssa.MakeClosure, sum *summary) {
+	// What the closure publishes of what it captured is published here, by this call, and the
+	// publish stands for what the closure does with that variable (what else it does with
+	// it is reported in the closure, where the publish is). A deferred closure runs when
+	// the function returns, not here: it stays a closure that may keep its captures, and
+	// what it publishes is still accounted to the parameter the variable holds.
+	var publishes []pubArgSpec
+	if g.st.contracts != nil {
+		publishes = g.st.contracts.freePublish[canonicalBodyFn(mc.Fn.(*ssa.Function))]
+	}
+	run := g.onlyRun(mc)
+	_, deferred := ins.(*ssa.Defer)
+	// A literal past the bounds on inlining. One called in several places moves nothing here: it is checked by
+	// itself, as one that does not own what it captured.
+	_, called := ins.(*ssa.Call)
+	once := called && g.soleCall(mc)
+	for j, b := range mc.Bindings {
+		published := false
+		for _, spec := range publishes {
+			if spec.argIdx == j && !deferred {
+				g.transferHeld(ins, b, spec.what, spec.freezesToImm)
+				published = true
+			}
+		}
+		if !published && once && !g.strict && sum.transfersFree(j) {
+			g.transferHeldFrom(ins, b, "transferred by a closure", false, mc)
+			published = true
+		}
+		if run.keeps(sum, j) && !published {
+			e := ev(evEscape, ins, "captured by a closure that may retain or share it")
+			if slices.ContainsFunc(publishes, func(s pubArgSpec) bool { return s.argIdx == j }) {
+				e.byContract = g.publishedHeld(b)
+			}
+			g.add(g.val(b), e)
+		}
+		if sum.writesFree(j) {
+			g.written(ins, b, "captured by a closure that may write it")
+		}
+		if sum.readsFree(j) {
+			g.read(ins, b, "captured by a closure that may read it")
+		}
+		if sum.reflectsStructFree(j) {
+			g.reflectStruct(ins, b, "captured by a closure that may reflect on it")
+		}
+		if sum.releasesFree(j) {
+			g.released(ins, b, "captured by a closure that may unlock it")
 		}
 	}
 }
@@ -2634,6 +2639,173 @@ func (g *graph) recordMakeClosure(mc *ssa.MakeClosure) {
 	c := g.val(mc)
 	g.bindClosureCaptures(mc, c)
 	g.closureRetains(mc)
+}
+
+// recordSkipped records mc if willInlineMakeClosure left it out and it is not inlined after all.
+func (g *graph) recordSkipped(mc *ssa.MakeClosure) {
+	if g.skippedMCs[mc] {
+		delete(g.skippedMCs, mc)
+		g.recordMakeClosure(mc)
+	}
+}
+
+// iteratorRuns applies what the iterator of a range over a function, called at ins, does besides calling the
+// loop body: to what it captured (its receiver, for t.each) and to the mutexes of package variables.
+func (g *graph) iteratorRuns(ins ssa.Instruction, cc *ssa.CallCommon) {
+	fn := cc.StaticCallee()
+	if fn == nil {
+		if targets, all := g.st.calledFunctions(g.fnAt(ins), cc.Value); all {
+			for _, t := range targets {
+				if g.summary(t.fn).releasesGlobal {
+					g.releasesGlobal = true
+				}
+			}
+		}
+		g.written(ins, cc.Value, "called dynamically; its captures may be written")
+		return
+	}
+	sum := g.summary(fn)
+	if sum.releasesGlobal {
+		g.releasesGlobal = true
+	}
+	if mc, ok := cc.Value.(*ssa.MakeClosure); ok {
+		g.recordSkipped(mc)
+		g.calledCaptures(ins, mc, sum)
+		// A parameter that a literal captured is in a variable of its own, and a write of that is none of the parameter.
+		for j, b := range mc.Bindings {
+			if _, cell := b.(*ssa.Alloc); !cell {
+				if _, cell = b.(*ssa.FreeVar); !cell {
+					continue
+				}
+			}
+			if j < len(sum.writeHeld) && sum.writeHeld[j] {
+				g.add(g.valAt(b, 1), ev(evWrite, ins, "captured by a closure that may write it"))
+			}
+			if j < len(sum.readHeld) && sum.readHeld[j] {
+				g.add(g.valAt(b, 1), ev(evRead, ins, "captured by a closure that may read it"))
+			}
+		}
+	}
+}
+
+// usedOnStop reports whether the iterator of site may use v after the loop body has told it to stop: v is
+// something it captured, or the iterator itself where what that captured is not made here. The body may have moved v
+// before a break. (After a body that goes on, the next round uses v again.)
+func (g *graph) usedOnStop(site *inlineSite, v ssa.Value) bool {
+	if !site.isRange {
+		return false
+	}
+	if site.onStop == nil {
+		site.onStop = map[ssa.Value]bool{}
+		cc := site.call.Common()
+		if mc, ok := cc.Value.(*ssa.MakeClosure); ok {
+			used, all := usesAfterStop(mc.Fn.(*ssa.Function))
+			for j, b := range mc.Bindings {
+				if all || used[j] {
+					site.onStop[b] = true
+				}
+			}
+		} else if targets, known := g.st.calledFunctions(g.fnAt(site.call), cc.Value); known {
+			for _, t := range targets {
+				if used, all := usesAfterStop(t.fn); len(t.fn.FreeVars) > 0 && (all || len(used) > 0) {
+					site.onStop[cc.Value] = true
+				}
+			}
+		}
+	}
+	return site.onStop[v]
+}
+
+// usesAfterStop returns the captured variables of iterator fn (0 is the receiver, for a method value) that it may
+// use after a call of the loop body that returned false. all says that it may be any of them: something is called
+// then, or what is used is not followed to one of them.
+func usesAfterStop(fn *ssa.Function) (used map[int]bool, all bool) {
+	var captured []ssa.Value
+	for _, fv := range fn.FreeVars {
+		captured = append(captured, fv)
+	}
+	if isBoundMethodWrapper(fn) {
+		if fn = methodBehind(fn); fn == nil || len(fn.Params) < 2 {
+			return nil, true
+		}
+		captured = []ssa.Value{fn.Params[0]}
+	}
+	if len(fn.Blocks) == 0 || len(fn.Params) == 0 {
+		return nil, true
+	}
+	used = map[int]bool{}
+	use := func(v ssa.Value) {
+		for loaded := false; ; {
+			if j := slices.Index(captured, v); j >= 0 {
+				used[j] = true
+				return
+			}
+			switch x := v.(type) {
+			case *ssa.FieldAddr:
+				v = x.X
+			case *ssa.IndexAddr:
+				v = x.X
+			case *ssa.UnOp:
+				v, loaded = x.X, true
+			case *ssa.Global:
+				return
+			case *ssa.Alloc:
+				if x.Heap || loaded {
+					all = true
+				}
+				return
+			default:
+				all = true
+				return
+			}
+		}
+	}
+	yield := ssa.Value(fn.Params[len(fn.Params)-1])
+	seen := map[*ssa.BasicBlock]bool{}
+	var walk func(b *ssa.BasicBlock, from int, stop ssa.Value)
+	walk = func(b *ssa.BasicBlock, from int, stop ssa.Value) {
+		for _, ins := range b.Instrs[from:] {
+			switch ins := ins.(type) {
+			case ssa.CallInstruction:
+				if _, builtin := ins.Common().Value.(*ssa.Builtin); !builtin && ins.Common().Value != yield {
+					all = true
+				}
+			case *ssa.RunDefers:
+				all = true
+			}
+			for _, acc := range accessesOf(ins) {
+				use(acc.addr)
+			}
+		}
+		succs := b.Succs
+		if iff, ok := lastInstr(b).(*ssa.If); ok && stop != nil {
+			if cond, negated := unwrapBoolCond(iff.Cond); cond == stop {
+				succs = succs[1:]
+				if negated {
+					succs = b.Succs[:1]
+				}
+			}
+		}
+		for _, succ := range succs {
+			if !seen[succ] {
+				seen[succ] = true
+				walk(succ, 0, nil)
+			}
+		}
+	}
+	for _, ref := range *yield.Referrers() {
+		switch ref := ref.(type) {
+		case *ssa.DebugRef:
+		case *ssa.Call:
+			if ref.Call.Value != yield {
+				return used, true // called by something else, which may use what it likes afterwards
+			}
+			walk(ref.Block(), slices.Index(ref.Block().Instrs, ssa.Instruction(ref))+1, ref)
+		default:
+			return used, true
+		}
+	}
+	return used, all
 }
 
 // soleCall reports whether the one thing done with mc is to call it, in one place.

@@ -163,10 +163,13 @@ type FuncFact struct {
 	// Proven[i] is what the function is proved not to do with argument i (provenNoWrite and so on, readproof.go).
 	// Writes and Leaks say what was seen, and miss some; this has no bit where that may be so.
 	Proven []byte
+	// Together are the pairs of parameters, functions that Spawns starts among them, that one call runs at the
+	// same time (sharedstart.go). A parameter paired with itself may be started more than once.
+	Together []ParamPair
 }
 
 // The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
-// follows in this order. 1 << 3 is unused.
+// follows in this order.
 const (
 	factForwards     = 1 << 0
 	factStarts       = 1 << 1
@@ -175,6 +178,7 @@ const (
 	factGlobalResult = 1 << 5
 	factStores       = 1 << 6
 	factProven       = 1 << 7
+	factTogether     = 1 << 3
 )
 
 // AFact marks FuncFact as an analysis fact.
@@ -311,6 +315,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if len(f.Proven) > 0 {
 		more |= factProven
 	}
+	if len(f.Together) > 0 {
+		more |= factTogether
+	}
 	if more != 0 {
 		buf = append(buf, more)
 	}
@@ -334,6 +341,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	}
 	if len(f.Proven) > 0 {
 		buf = append(binary.AppendUvarint(buf, uint64(len(f.Proven))), f.Proven...)
+	}
+	if len(f.Together) > 0 {
+		buf = appendPairs(buf, f.Together)
 	}
 	return buf, nil
 }
@@ -482,13 +492,13 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		f.Moves = nil
 	}
 	f.CallForwards, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil
-	f.GlobalResult, f.Stores, f.Proven = nil, nil, nil
+	f.GlobalResult, f.Stores, f.Proven, f.Together = nil, nil, nil, nil
 	if len(rest) == 0 {
 		return nil
 	}
 	more := rest[0]
 	rest = rest[1:]
-	if more == 0 || more&^(factForwards|factStarts|factWaits|factStrict|factGlobalResult|factStores|factProven) != 0 {
+	if more == 0 || more&^(factForwards|factStarts|factWaits|factStrict|factGlobalResult|factStores|factProven|factTogether) != 0 {
 		return errors.New("unknown FuncFact fields")
 	}
 	if more&factForwards != 0 {
@@ -542,6 +552,11 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		rest = rest[used+int(n):]
 		if slices.ContainsFunc(f.Proven, func(b byte) bool { return b > provenBits }) {
 			return errors.New("corrupt FuncFact Proven")
+		}
+	}
+	if more&factTogether != 0 {
+		if f.Together, rest, err = readPairs(rest); err != nil {
+			return err
 		}
 	}
 	if len(rest) != 0 {
@@ -699,6 +714,27 @@ func readForwards(data []byte) ([]CallForwardRule, []byte, error) {
 	return out, r.data, nil
 }
 
+func appendPairs(buf []byte, pairs []ParamPair) []byte {
+	buf = binary.AppendUvarint(buf, uint64(len(pairs)))
+	for _, p := range pairs {
+		buf = binary.AppendUvarint(buf, uint64(p.A))
+		buf = binary.AppendUvarint(buf, uint64(p.B))
+	}
+	return buf
+}
+
+func readPairs(data []byte) ([]ParamPair, []byte, error) {
+	r := &effectReader{data: data}
+	out := make([]ParamPair, r.number(uint64(len(data)/2)))
+	for i := range out {
+		out[i] = ParamPair{A: r.number(1 << 20), B: r.number(1 << 20)}
+	}
+	if r.bad || len(out) == 0 {
+		return nil, nil, errors.New("corrupt FuncFact pairs")
+	}
+	return out, r.data, nil
+}
+
 func readStringBytes(data []byte) (string, []byte, error) {
 	n, r := binary.Uvarint(data)
 	if r <= 0 || n > 1<<20 || n > uint64(len(data)-r) {
@@ -846,6 +882,10 @@ type summary struct {
 	// variable j.
 	writeParam []bool
 	writeFree  []bool
+	// writeHeld[j] / readHeld[j]: free variable j is a pointer to a variable of the function around the closure, and
+	// the closure may write or read the memory that variable points to, not only the variable itself.
+	writeHeld []bool
+	readHeld  []bool
 	// strict is FuncFact.Strict, for a function of another package.
 	strict         []byte
 	readParam      []bool
@@ -1037,6 +1077,8 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 
 		writeParam:   make([]bool, len(fn.Params)),
 		writeFree:    make([]bool, len(fn.FreeVars)),
+		writeHeld:    make([]bool, len(fn.FreeVars)),
+		readHeld:     make([]bool, len(fn.FreeVars)),
 		readParam:    make([]bool, len(fn.Params)),
 		readFree:     make([]bool, len(fn.FreeVars)),
 		reflectParam: make([]bool, len(fn.Params)),
@@ -1543,6 +1585,10 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			})
 			s.writeFree[j] = fwdHas(g, n, isWrite)
 			s.readFree[j] = fwdHas(g, n, isRead)
+			if held := g.valAt(fv, 1); held != nil {
+				s.writeHeld[j] = fwdHas(g, held, isWrite)
+				s.readHeld[j] = fwdHas(g, held, isRead)
+			}
 			s.reflectFree[j] = fwdHas(g, n, isReflect)
 			s.releaseFree[j] = s.releaseFree[j] || fwdHas(g, n, isRelease)
 			s.transferFree[j] = regionHas(g, n, func(e event) bool { return e.kind == evTransfer && !st.handsBack(g, e.instr) })
@@ -1765,6 +1811,7 @@ func sameSummary(a, b *summary) bool {
 		slices.Equal(a.leakFree, b.leakFree) &&
 		slices.Equal(a.transferFree, b.transferFree) &&
 		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) &&
+		slices.Equal(a.writeHeld, b.writeHeld) && slices.Equal(a.readHeld, b.readHeld) &&
 		slices.Equal(a.readParam, b.readParam) && slices.Equal(a.readFree, b.readFree) &&
 		slices.Equal(a.reflectParam, b.reflectParam) && slices.Equal(a.reflectFree, b.reflectFree) &&
 		slices.Equal(a.releaseParam, b.releaseParam) && slices.Equal(a.releaseFree, b.releaseFree) &&
@@ -1956,6 +2003,8 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.transferFree = orInto(prev.transferFree, next.transferFree)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)
+	out.writeHeld = orInto(prev.writeHeld, next.writeHeld)
+	out.readHeld = orInto(prev.readHeld, next.readHeld)
 	out.readParam = orInto(prev.readParam, next.readParam)
 	out.readFree = orInto(prev.readFree, next.readFree)
 	out.reflectParam = orInto(prev.reflectParam, next.reflectParam)
