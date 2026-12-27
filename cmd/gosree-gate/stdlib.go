@@ -337,7 +337,8 @@ func attestCgoOutputs(ca cgoArgs, cacheDir string, fingerprints ...string) error
 				}
 			}
 		}
-		if !fileOriginatesInDir(ca.dynOut, canonObjDir) {
+		// The directory as cgo was given it: the path may go through a symlink, as macOS's $TMPDIR does.
+		if !fileOriginatesInDir(ca.dynOut, filepath.Dir(ca.dynOut)) {
 			return nil
 		}
 		if importPath == "" {
