@@ -119,7 +119,7 @@ A join point restores ownership to the parent only when all of the following con
 3. **No Secondary Leaks:** The child neither moves the memory on to another goroutine or owned parameter nor lets it escape (stored in a global, returned, retained by a callee).
 4. **Locally Visible Sync Object:** The synchronization object is a channel made in the parent whose only sender or closer is the child, or a `sync.WaitGroup` local to the parent whose `Add` and `Done` calls are balanced.
 
-The join is then a plain receive from that channel, or `Wait()` on that `WaitGroup`, in the parent. A callback started by `sync.WaitGroup.Go` or `errgroup.Group.Go` / `TryGo` is joined by `Wait()` on the same receiver. A `time.AfterFunc` or `context.AfterFunc` callback is also joined on the branch where `Stop()` (or the `stop` function) returned true, because the callback then never runs. A use reached only through a synchronization point that is not a join is reported with category `SAFE003-forkjoin`.
+The join is then a plain receive from that channel, or `Wait()` on that `WaitGroup`, in the parent. A callback started by `sync.WaitGroup.Go` or `errgroup.Group.Go` / `TryGo` is joined by `Wait()` on the same receiver. A function of the program that starts its callback on a goroutine, and one that calls `Wait` before every return, count the same way if the count of the `WaitGroup` can be relied on (see [Fork-join](../README.md#fork-join)). A `time.AfterFunc` or `context.AfterFunc` callback is also joined on the branch where `Stop()` (or the `stop` function) returned true, because the callback then never runs. A use reached only through a synchronization point that is not a join is reported with category `SAFE003-forkjoin`.
 
 ---
 
