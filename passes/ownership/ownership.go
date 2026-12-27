@@ -66,7 +66,7 @@ const (
 	// HandlerWriteCut, ImmCut, GlobalCut and GuardCut are reported, under SAFE008, SAFE005, SAFE006 and
 	// SAFE009, where
 	// the check reached one of its bounds before it finished (handlerStepLimit, rootWalkBudget,
-	// immMaxRounds, globalWalkBudget): it found nothing there and did not rule anything out. A check
+	// rootSolveBudget, immMaxRounds, globalWalkBudget): it found nothing there and did not rule anything out. A check
 	// that stopped early must not read as one that passed. The separate categories keep these apart
 	// from the findings, in the counts and in de-duplication.
 	HandlerWriteCut = "SAFE008-incomplete"

@@ -478,9 +478,18 @@ Fixed, each locked by a regression assertion:
   - 64 values in one walk back from a write to shared memory (a pointer chosen among 71), and 64
     steps along one chain (a write 70 pointers from the receiver). The budget is 4096, and the same
     in the SAFE005 check.
-  Two bounds remain, the 4096 and the 10000, and reaching either is now a finding of its own
+  Two of these bounds remain, the 4096 and the 10000, and reaching either is now a finding of its own
   (`SAFE008-incomplete`, `SAFE005-incomplete`) at the line or the registration where the check
   stopped. Locked by `TestHandlerStepLimitIsReported` and `TestRootWalkBudgetIsReported`.
+  - The 4096 is for the values of one walk, and a walk asks questions about the functions it meets.
+    In mutually recursive functions the walks repeated each other: the check of `encoding/xml` with
+    its tests took 23 s and that of a recursive parser of 2,200 lines 86 s. A search that finds
+    nothing is now kept and not walked again, and a question is asked once at each call. A third
+    bound, 1,048,576 steps for a walk with everything it goes into, is reported the same way.
+    Locked by `TestHandlerWalkInRecursiveParser` and `TestRootSolveBudgetIsReported`.
+  - A walk that met a question while the same question was still being answered was given only the
+    answers found so far, and a write behind a later one was missed without a word. Locked by
+    `TestHandlerWriteThroughQuestionAskedTwice`.
 - Twenty more fixed sizes in the ownership pass, outside the handler write check, at which a walk
   stopped and answered "nothing here". Each is locked by a program just past the old size
   (`passes/ownership/walk_caps_test.go`, `walk_internal_test.go`), and each of those tests fails

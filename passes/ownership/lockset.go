@@ -384,6 +384,7 @@ func (st *state) writtenSlots(v ssa.Value) (out []slot, cut bool) {
 	if st.slotWalk == nil {
 		st.slotWalk = newRootWalk(st.summary)
 	}
+	st.slotWalk.begin()
 	pw := st.slotWalk.newWalk(func(v ssa.Value, _ *accessPath) (done, stop bool) {
 		if s, ok := st.guardedAt(v); ok {
 			if !slices.Contains(out, s) {
@@ -2385,8 +2386,8 @@ func (st *state) checkGuardedFunc(gs *guardState, fn *ssa.Function) {
 		slots, cut := st.writtenSlots(v)
 		if cut {
 			st.report(posOf(ins, ins), GuardCut, fmt.Sprintf(
-				"where the memory written here comes from could not be followed to the end (more than %d values lead to it), so a write to guarded memory without its mutex may be unreported",
-				rootWalkBudget))
+				"where the memory written here comes from could not be followed to the end (%s), so a write to guarded memory without its mutex may be unreported",
+				rootWalkLimits()))
 		}
 		return slots
 	}

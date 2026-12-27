@@ -1,6 +1,7 @@
 package ownership
 
 import (
+	"fmt"
 	"go/token"
 	"go/types"
 	"slices"
@@ -170,14 +171,83 @@ type pathVisit struct {
 type pathWalk struct {
 	w      *rootWalk
 	at     func(v ssa.Value, p *accessPath) (done, stop bool)
-	seen   map[pathVisit]bool
-	asked  []*resultQuery // the callee results it went into
-	cut    bool           // it stopped on rootWalkBudget
+	been   *walked
+	clear  *walked        // what earlier walks with the same at found nothing behind; may be nil
+	visits int            // the values this walk added to been
+	below  []*resultQuery // the questions it asked
+	cut    bool           // it stopped on rootWalkBudget or rootSolveBudget
 	halted bool           // at said stop
 }
 
+// walked is where walks in one function have been, and the questions they asked. In a clear one the
+// values say whether a walk was cut on the way.
+type walked struct {
+	seen  map[pathVisit]bool
+	asked map[askedAt]bool
+}
+
+func newWalked() *walked {
+	return &walked{map[pathVisit]bool{}, map[askedAt]bool{}}
+}
+
+// askedAt is a question and the call or closure it was asked at. What a walk does with an answer
+// depends on these two alone, so it asks once.
+type askedAt struct {
+	key  resultKey
+	site ssa.Instruction
+}
+
 func (w *rootWalk) newWalk(at func(v ssa.Value, p *accessPath) (done, stop bool)) *pathWalk {
-	return &pathWalk{w: w, at: at, seen: map[pathVisit]bool{}}
+	return &pathWalk{w: w, at: at, been: newWalked()}
+}
+
+// visit records that the walk is at k and reports whether it goes on from there.
+func (pw *pathWalk) visit(k pathVisit) bool {
+	if pw.been.seen[k] {
+		return false
+	}
+	if pw.clear != nil {
+		if cut, ok := pw.clear.seen[k]; ok {
+			pw.cut = pw.cut || cut
+			return false
+		}
+	}
+	if !pw.step() {
+		return false
+	}
+	if pw.visits >= rootWalkBudget {
+		pw.cut = true
+		return false
+	}
+	pw.visits++
+	pw.been.seen[k] = true
+	return true
+}
+
+// asks is visit for a question.
+func (pw *pathWalk) asks(a askedAt) bool {
+	if pw.halted || pw.been.asked[a] {
+		return false
+	}
+	if pw.clear != nil {
+		if cut, ok := pw.clear.asked[a]; ok {
+			pw.cut = pw.cut || cut
+			return false
+		}
+	}
+	pw.been.asked[a] = true
+	return true
+}
+
+// step counts one step of the walk that was begun last and reports whether it may go on.
+func (pw *pathWalk) step() bool {
+	pw.w.steps++
+	pw.w.total++
+	if pw.w.steps > rootSolveBudget {
+		pw.cut, pw.w.spent = true, true
+		return false
+	}
+	return true
 }
 
 // walk goes on from v. by is the instruction the walk read the memory v leads to with, nil when it
@@ -191,15 +261,9 @@ func (pw *pathWalk) walk(v ssa.Value, p *accessPath, by ssa.Instruction) (stop b
 		if done || stop {
 			return stop
 		}
-		k := pathVisit{v, p.keyOf(), by}
-		if pw.seen[k] {
+		if !pw.visit(pathVisit{v, p.keyOf(), by}) {
 			return false
 		}
-		if len(pw.seen) >= rootWalkBudget {
-			pw.cut = true
-			return false
-		}
-		pw.seen[k] = true
 		if !derived(v) {
 			if pw.through(v, p, by) {
 				return true
@@ -318,7 +382,7 @@ func mapElem(t types.Type) types.Type {
 func (pw *pathWalk) stored(mem, base ssa.Value, under []*accessPath, p *accessPath, by ssa.Instruction) bool {
 	want, rest := p.splitAddr()
 	some := len(want) == 0 && rest.is(stepSome)
-	if base.Referrers() == nil || (!rest.is(stepLoad) && !some) {
+	if base.Referrers() == nil || (!rest.is(stepLoad) && !some) || !pw.step() {
 		return false
 	}
 	for _, ref := range *base.Referrers() {
@@ -356,11 +420,11 @@ func (pw *pathWalk) stored(mem, base ssa.Value, under []*accessPath, p *accessPa
 				return true
 			}
 		case *ssa.FieldAddr:
-			if r.X == base && pw.stored(mem, r, append(slices.Clip(under), &accessPath{kind: stepFieldAddr, field: r.Field}), p, by) {
+			if r.X == base && (some || onWay(under, want, stepFieldAddr, r.Field)) && pw.stored(mem, r, append(slices.Clip(under), &accessPath{kind: stepFieldAddr, field: r.Field}), p, by) {
 				return true
 			}
 		case *ssa.IndexAddr:
-			if r.X == base && pw.stored(mem, r, append(slices.Clip(under), &accessPath{kind: stepElemAddr}), p, by) {
+			if r.X == base && (some || onWay(under, want, stepElemAddr, 0)) && pw.stored(mem, r, append(slices.Clip(under), &accessPath{kind: stepElemAddr}), p, by) {
 				return true
 			}
 		case *ssa.Call:
@@ -385,6 +449,12 @@ func (pw *pathWalk) stored(mem, base ssa.Value, under []*accessPath, p *accessPa
 		}
 	}
 	return false
+}
+
+// onWay reports whether the address step that follows under on the way want is the one given: what is
+// stored at another is not what a read at want reads.
+func onWay(under, want []*accessPath, kind stepKind, field int) bool {
+	return len(under) < len(want) && want[len(under)].kind == kind && want[len(under)].field == field
 }
 
 // under returns the path from an address at steps at to what p, which starts with the address steps
@@ -435,7 +505,7 @@ func (pw *pathWalk) calleeStores(call *ssa.Call, base ssa.Value, p *accessPath) 
 		return false
 	}
 	for i, a := range call.Call.Args {
-		if a == base && i < len(callee.Params) && pw.ask(callee, callee.Params[i], 0, p, func(r paramPath) bool {
+		if a == base && i < len(callee.Params) && pw.ask(callee, callee.Params[i], 0, p, call, func(r paramPath) bool {
 			return pw.walk(passedAt(call, callee, r.param), r.path, call)
 		}) {
 			return true
@@ -449,7 +519,7 @@ func (pw *pathWalk) calleeStores(call *ssa.Call, base ssa.Value, p *accessPath) 
 func (pw *pathWalk) closureStores(mc *ssa.MakeClosure, base ssa.Value, p *accessPath) bool {
 	fn := mc.Fn.(*ssa.Function)
 	for i, b := range mc.Bindings {
-		if b == base && i < len(fn.FreeVars) && pw.ask(fn, fn.FreeVars[i], 0, p, func(r paramPath) bool {
+		if b == base && i < len(fn.FreeVars) && pw.ask(fn, fn.FreeVars[i], 0, p, mc, func(r paramPath) bool {
 			if j := r.param - len(fn.Params); j >= 0 {
 				return pw.walk(mc.Bindings[j], r.path, nil)
 			}
@@ -620,7 +690,7 @@ func (pw *pathWalk) callResult(call *ssa.Call, k int, p *accessPath) bool {
 	}
 	args := call.Call.Args
 	if len(callee.Blocks) > 0 {
-		return pw.ask(callee, nil, k, p, func(r paramPath) bool {
+		return pw.ask(callee, nil, k, p, call, func(r paramPath) bool {
 			return pw.walk(passedAt(call, callee, r.param), r.path, call)
 		})
 	}
@@ -728,13 +798,19 @@ func loadedTypes(t types.Type) []types.Type {
 }
 
 // ask goes on into fn: from its result k, or when place is set from the memory that place, a parameter
-// or captured variable of fn, points to. use goes on from an answer in the calling function.
-func (pw *pathWalk) ask(fn *ssa.Function, place ssa.Value, k int, p *accessPath, use func(paramPath) (stop bool)) (stop bool) {
-	pw.asked = append(pw.asked, pw.w.resultPaths(resultKey{fn, place, k, p.keyOf()}, p, func(r paramPath) {
-		if !pw.halted && use(r) {
+// or captured variable of fn, points to. use goes on from an answer in the calling function, at site.
+func (pw *pathWalk) ask(fn *ssa.Function, place ssa.Value, k int, p *accessPath, site ssa.Instruction, use func(paramPath) (stop bool)) (stop bool) {
+	at := askedAt{resultKey{fn, place, k, p.keyOf()}, site}
+	if !pw.asks(at) || !pw.step() { // a question is not begun with no steps left: it would stay cut
+		return pw.halted
+	}
+	hand := func(r paramPath) {
+		if !pw.halted && pw.step() && use(r) {
 			pw.halted = true
 		}
-	}))
+	}
+	q := pw.w.resultPaths(at.key, p, hand)
+	pw.below = append(pw.below, q)
 	return pw.halted
 }
 
@@ -752,8 +828,8 @@ type resultQuery struct {
 	answers []paramPath
 	have    map[pathVisit]bool
 	waiting []func(paramPath)
-	marked  bool // cutBelow has settled cutIn
-	cutIn   bool
+	done    bool // the answers are all there are, unless cut
+	cut     bool // a walk its answers rest on was cut
 }
 
 // resultPaths gives use the parameters of fn that path p into its result k leads back to, with the
@@ -761,32 +837,40 @@ type resultQuery struct {
 // parameter's memory (a new wrapper around it) leads back to it where p goes through the wrapper.
 // With a place it does so from what fn stores there instead of from a result.
 //
-// Each question is walked once. Whoever asks is given the answers there are and then each later one
-// as it is found, so a recursive call gets the answers its own function finds after it, and f(x, y)
-// that returns f(y, x) finds both. All of it happens before the outermost question returns.
+// Each question is walked once. A question asked by the walk of another is given the answers there
+// are and then each later one as it is found, so a recursive call gets the answers its own function
+// finds after it, and f(x, y) that returns f(y, x) finds both. A walk that is not itself part of a
+// question gets its answers when they are all there: it may start further walks from one.
 func (w *rootWalk) resultPaths(key resultKey, p *accessPath, use func(paramPath)) *resultQuery {
-	fn, k := key.fn, key.k
 	q, known := w.results[key]
 	if !known {
 		q = &resultQuery{have: map[pathVisit]bool{}}
 		w.results[key] = q
+		w.open = append(w.open, q)
 	}
-	if known && !w.solving {
-		for _, r := range q.answers {
-			use(r)
+	if w.solving && !q.done {
+		q.waiting = append(q.waiting, use)
+	}
+	if !known {
+		outermost := !w.solving
+		w.solving = true
+		w.solve(q, key, p)
+		if outermost {
+			w.solving = false
+			w.close()
+		} else {
+			return q // use was waiting
 		}
-		return q
 	}
-	q.waiting = append(q.waiting, use)
-	w.waited = append(w.waited, q)
 	for _, r := range slices.Clone(q.answers) {
 		use(r)
 	}
-	if known {
-		return q
-	}
-	outermost := !w.solving
-	w.solving = true
+	return q
+}
+
+// solve walks question q.
+func (w *rootWalk) solve(q *resultQuery, key resultKey, p *accessPath) {
+	fn := key.fn
 	q.walk = w.newWalk(func(v ssa.Value, p *accessPath) (done, stop bool) {
 		i := -1
 		switch v := v.(type) {
@@ -812,42 +896,67 @@ func (w *rootWalk) resultPaths(key resultKey, p *accessPath, use func(paramPath)
 	})
 	if key.place != nil {
 		q.walk.through(key.place, p, nil)
-	} else {
-		for _, b := range fn.Blocks {
-			if ret, ok := lastInstr(b).(*ssa.Return); ok && k < len(ret.Results) {
-				q.walk.walk(ret.Results[k], p, ret)
+		return
+	}
+	for _, b := range fn.Blocks {
+		if ret, ok := lastInstr(b).(*ssa.Return); ok && key.k < len(ret.Results) {
+			q.walk.walk(ret.Results[key.k], p, ret)
+		}
+	}
+}
+
+// close ends the questions that were answered together. A walk that was cut leaves the answers of
+// every question that asked for its own, directly or through others, incomplete.
+func (w *rootWalk) close() {
+	var cut []*resultQuery
+	for _, q := range w.open {
+		q.done, q.have, q.waiting = true, nil, nil
+		if w.spent || q.walk.cutBelow() {
+			q.cut = true
+			cut = append(cut, q)
+		}
+	}
+	if len(cut) > 0 && len(cut) < len(w.open) {
+		askers := map[*resultQuery][]*resultQuery{}
+		for _, q := range w.open {
+			for _, b := range q.walk.below {
+				askers[b] = append(askers[b], q)
+			}
+		}
+		for len(cut) > 0 {
+			q := cut[len(cut)-1]
+			cut = cut[:len(cut)-1]
+			for _, a := range askers[q] {
+				if !a.cut {
+					a.cut = true
+					cut = append(cut, a)
+				}
 			}
 		}
 	}
-	if outermost {
-		w.solving = false
-		for _, q := range w.waited {
-			q.waiting = nil
-		}
-		w.waited = nil
+	for _, q := range w.open {
+		q.walk = nil
 	}
-	return q
+	w.open = nil
 }
 
-// cutBelow reports whether pw, or a walk of a callee's result it went into, stopped on its budget.
+// cutBelow reports whether pw, or a walk that found answers it asked for, was cut.
 func (pw *pathWalk) cutBelow() bool {
-	if pw.cut {
-		return true
-	}
-	for _, q := range pw.asked {
-		if !q.marked {
-			q.marked = true
-			q.cutIn = q.walk.cutBelow()
-		}
-		if q.cutIn {
-			return true
-		}
-	}
-	return false
+	return pw.cut || slices.ContainsFunc(pw.below, func(q *resultQuery) bool { return q.cut })
+}
+
+// begin is called before each walk that is not part of another: rootSolveBudget is for what the walk
+// and everything it goes into take together.
+func (w *rootWalk) begin() { w.steps, w.spent = 0, false }
+
+// rootWalkLimits says, for a report, what a walk that was cut ran into.
+func rootWalkLimits() string {
+	return fmt.Sprintf("more than %d values lead to it, or finding them takes more than %d steps", rootWalkBudget, rootSolveBudget)
 }
 
 // root follows v back through derivations, loads and call results to one of roots.
 func (w *rootWalk) root(v ssa.Value, roots map[ssa.Value]string) (ssa.Value, bool) {
+	w.begin()
 	var found ssa.Value
 	pw := w.newWalk(func(v ssa.Value, _ *accessPath) (done, stop bool) {
 		if _, ok := roots[v]; ok {

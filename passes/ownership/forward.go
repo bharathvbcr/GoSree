@@ -135,8 +135,8 @@ func (st *state) sharedLoadCut(ins ssa.Instruction) func() {
 	return func() {
 		if w.cut {
 			st.report(posOf(ins, ins), ImmCut, fmt.Sprintf(
-				"where a value used here comes from could not be followed to the end (more than %d values lead to it), so a write here through a value loaded from a shared container may be unreported",
-				rootWalkBudget))
+				"where a value used here comes from could not be followed to the end (%s), so a write here through a value loaded from a shared container may be unreported",
+				rootWalkLimits()))
 		}
 	}
 }

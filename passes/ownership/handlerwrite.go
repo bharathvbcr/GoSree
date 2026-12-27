@@ -32,7 +32,7 @@ import (
 // mutes a finding only when it covers the position the finding is reported at (#109), so a hatch on
 // the registration mutes what is reported inside that statement and nothing reported elsewhere.
 
-// The check is bounded in two places, and says so when it reaches either bound: a handler it could
+// The check is bounded in three places, and says so when it reaches any bound: a handler it could
 // not check to the end is reported (HandlerWriteCut), never passed as clean. They are variables so a
 // test can lower them.
 var (
@@ -42,10 +42,16 @@ var (
 	// rootWalkBudget is how many values one walk back from a value to shared memory visits. The
 	// largest walk in the standard library and the reference service visits 110.
 	rootWalkBudget = 4096
+	// rootSolveBudget is how many steps a walk back takes together with all it goes into: the
+	// questions about the functions called on the way, and the calls that hand a parameter over.
+	rootSolveBudget = 1 << 20
 	// rootWalkLoads and rootWalkSteps are how much of an access path a walk back keeps (accessPath).
 	rootWalkLoads = 3
 	rootWalkSteps = 16
 )
+
+// observeWalk, when set (by tests only), receives the steps that the walks back for one handler took.
+var observeWalk func(pkg *types.Package, steps int)
 
 // A frame is a function the check follows the shared memory into. A function go/ssa synthesises (a
 // bound-method or instantiation wrapper) has instructions with no source position, so it is followed
@@ -86,45 +92,217 @@ type heldAt struct {
 	site ssa.Instruction
 }
 
-type heldVisit struct {
-	fr   frame
-	v    ssa.Value
+// frameParam is a parameter, or a captured variable, of a frame.
+type frameParam struct {
+	fr frame
+	v  ssa.Value
+}
+
+// paramVisit is a parameter the search came to, and with which path.
+type paramVisit struct {
+	frameParam
 	path string
+}
+
+// handlerMemory is what the check of one handler knows: per frame, the values that are shared, and
+// the parameters that hold shared memory with the calls that hand them over.
+type handlerMemory struct {
+	walk   *rootWalk
+	shared map[frame]map[ssa.Value]string
+	held   map[frame]map[ssa.Value]map[heldAt]int
+	// clear is where searches that found nothing have been, one for searches that end at guarded
+	// memory and one for those that do not. Without it every access in a set of recursive functions
+	// walks through all of the calls between them.
+	clear [2]*searched
+	// leads are the parameters a search found shared memory behind, one map for each kind of search
+	// as in clear. What was found stays found.
+	leads [2]map[paramVisit]bool
+}
+
+// searched is where the walks of a search have been, by frame, and the parameters they came to. In a
+// clear one the values say whether a walk was cut on the way.
+type searched struct {
+	frames map[frame]*walked
+	params map[paramVisit]bool
+	paths  map[frameParam][]*accessPath // the paths of params
+	calls  []newCall                    // calls recorded (hold) since, that a parameter in params was not followed to
+}
+
+// newCall is a call that hands param over, found after a search came to param.
+type newCall struct {
+	param frameParam
+	from  heldAt
+}
+
+func newSearched() *searched {
+	return &searched{frames: map[frame]*walked{}, params: map[paramVisit]bool{}, paths: map[frameParam][]*accessPath{}}
+}
+
+func (s *searched) came(k paramVisit, p *accessPath, cut bool) {
+	if _, ok := s.params[k]; !ok {
+		s.paths[k.frameParam] = append(s.paths[k.frameParam], p)
+	}
+	s.params[k] = cut
+}
+
+// merge adds where another search that found nothing has been.
+func (s *searched) merge(t *searched, cut bool) {
+	for fr, been := range t.frames {
+		all := s.frames[fr]
+		if all == nil {
+			all = newWalked()
+			s.frames[fr] = all
+		}
+		for k := range been.seen {
+			all.seen[k] = cut
+		}
+		for k := range been.asked {
+			all.asked[k] = cut
+		}
+	}
+	for at, paths := range t.paths {
+		for _, p := range paths {
+			s.came(paramVisit{at, p.keyOf()}, p, cut)
+		}
+	}
+}
+
+// nowShared is called when at has become shared: a search that came to it would find that now.
+func (m *handlerMemory) nowShared(at frameParam) {
+	for i, c := range m.clear {
+		if c != nil && len(c.paths[at]) > 0 {
+			m.clear[i] = nil
+		}
+	}
+}
+
+// nowHeld is called when from was found to hand at over.
+func (m *handlerMemory) nowHeld(at frameParam, from heldAt) {
+	for _, c := range m.clear {
+		if c != nil {
+			c.calls = append(c.calls, newCall{at, from})
+		}
+	}
+}
+
+// handlerSearch is one search of rootIn. The walks in one frame share where they have been, so the
+// search follows each step once, and a recursive function ends it.
+type handlerSearch struct {
+	*handlerMemory
+	ends  func(ssa.Value) bool // the walk does not go on from a value it says yes to; may be nil
+	clear *searched
+	been  *searched
+	leads map[paramVisit]bool
+	named bool // the description is asked for: go on to the memory itself, not only to a parameter in leads
+	cut   bool
+}
+
+// search returns a new search. kind is 0 when ends is nil and 1 when it is not.
+func (m *handlerMemory) search(kind int, ends func(ssa.Value) bool, named bool) *handlerSearch {
+	m.walk.begin()
+	if m.leads[kind] == nil {
+		m.leads[kind] = map[paramVisit]bool{}
+	}
+	return &handlerSearch{handlerMemory: m, ends: ends, clear: m.clear[kind], been: newSearched(), leads: m.leads[kind], named: named}
+}
+
+// followNew brings clear up to date with the calls found since: they are followed from the paths their
+// parameter was come to with. If one leads to shared memory, which of the other places lead there too
+// is not known, and all of them are forgotten.
+func (m *handlerMemory) followNew(kind int, ends func(ssa.Value) bool) {
+	if m.clear[kind] == nil {
+		m.clear[kind] = newSearched()
+	}
+	c := m.clear[kind]
+	for len(c.calls) > 0 {
+		n := c.calls[0]
+		c.calls = c.calls[1:]
+		for _, p := range slices.Clone(c.paths[n.param]) {
+			s := m.search(kind, ends, false)
+			if _, ok := s.rootIn(n.from.fr, n.from.v, p, n.from.site); ok || s.cut {
+				m.clear[kind] = newSearched()
+				return
+			}
+			c.merge(s.been, false)
+		}
+	}
 }
 
 // rootIn follows path p into v, a value of frame fr, back to memory every request shares, and
 // returns its description. A parameter that holds shared memory is followed to the calls that hand
-// it over; seen ends that in a recursive function. The walk does not go on from a value ends says yes
-// to.
-func (w *rootWalk) rootIn(fr frame, v ssa.Value, p *accessPath, by ssa.Instruction, ends func(ssa.Value) bool, shared map[frame]map[ssa.Value]string, held map[frame]map[ssa.Value]map[heldAt]int, seen map[heldVisit]bool) (desc string, ok bool) {
-	pw := w.newWalk(func(v ssa.Value, p *accessPath) (done, stop bool) {
-		if ends(v) {
+// it over. The walk does not go on from a value ends, which may be nil, says yes to: guarded memory,
+// for every ends it is called with. walk.cut is set when it found nothing and was cut.
+func (m *handlerMemory) rootIn(fr frame, v ssa.Value, p *accessPath, by ssa.Instruction, ends func(ssa.Value) bool) (desc string, ok bool) {
+	return m.find(fr, v, p, by, ends, true)
+}
+
+// leadsToRoot is rootIn without the description.
+func (m *handlerMemory) leadsToRoot(fr frame, v ssa.Value, p *accessPath, by ssa.Instruction, ends func(ssa.Value) bool) bool {
+	_, ok := m.find(fr, v, p, by, ends, false)
+	return ok
+}
+
+func (m *handlerMemory) find(fr frame, v ssa.Value, p *accessPath, by ssa.Instruction, ends func(ssa.Value) bool, named bool) (desc string, ok bool) {
+	kind := 0
+	if ends != nil {
+		kind = 1
+	}
+	m.followNew(kind, ends)
+	s := m.search(kind, ends, named)
+	if desc, ok = s.rootIn(fr, v, p, by); ok {
+		return desc, true
+	}
+	s.clear.merge(s.been, s.cut)
+	m.walk.cut = m.walk.cut || s.cut
+	return "", false
+}
+
+func (s *handlerSearch) rootIn(fr frame, v ssa.Value, p *accessPath, by ssa.Instruction) (desc string, ok bool) {
+	been := s.been.frames[fr]
+	if been == nil {
+		been = newWalked()
+		s.been.frames[fr] = been
+	}
+	pw := &pathWalk{w: s.walk, been: been, clear: s.clear.frames[fr], at: func(v ssa.Value, p *accessPath) (done, stop bool) {
+		if s.ends != nil && s.ends(v) {
 			return true, false
 		}
-		if d, ok := shared[fr][v]; ok {
+		if d, ok := s.shared[fr][v]; ok {
 			desc = d
 			return true, true
 		}
-		calls := held[fr][v]
-		if visit := (heldVisit{fr, v, p.keyOf()}); len(calls) == 0 || seen[visit] {
-			return false, false
-		} else {
-			seen[visit] = true
+		switch v.(type) {
+		case *ssa.Parameter, *ssa.FreeVar:
+		default:
+			return false, false // no call hands it over
 		}
+		visit := paramVisit{frameParam{fr, v}, p.keyOf()}
+		if cut, ok := s.clear.params[visit]; ok {
+			s.cut = s.cut || cut
+			return false, false
+		}
+		if _, ok := s.been.params[visit]; ok {
+			return false, false
+		}
+		if !s.named && s.leads[visit] {
+			return true, true
+		}
+		s.been.came(visit, p, false)
 		// In source order, so that the same root is named on every run.
-		for _, c := range slices.SortedFunc(maps.Keys(calls), func(a, b heldAt) int {
+		for _, c := range slices.SortedFunc(maps.Keys(s.held[fr][v]), func(a, b heldAt) int {
 			return cmp.Or(cmp.Compare(a.site.Pos(), b.site.Pos()), cmp.Compare(a.v.Name(), b.v.Name()), cmp.Compare(a.fr.site, b.fr.site))
 		}) {
-			if d, ok := w.rootIn(c.fr, c.v, p, c.site, ends, shared, held, seen); ok {
+			if d, ok := s.rootIn(c.fr, c.v, p, c.site); ok {
 				desc = d
+				s.leads[visit] = true
 				return true, true
 			}
 		}
 		return false, false
-	})
+	}}
 	ok = pw.walk(v, p, by)
 	if !ok && pw.cutBelow() {
-		w.cut = true
+		s.cut = true
 	}
 	return desc, ok
 }
@@ -142,6 +320,10 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 	walk := newRootWalk(st.summary)
 	shared := map[frame]map[ssa.Value]string{}
 	held := map[frame]map[ssa.Value]map[heldAt]int{}
+	mem := &handlerMemory{walk: walk, shared: shared, held: held}
+	if observeWalk != nil {
+		defer func() { observeWalk(st.pass.Pkg, walk.total) }()
+	}
 	// A frame waits in the queue once however many values are added to it meanwhile: queueing it
 	// per value scanned a function with a hundred shared parameters a hundred times.
 	var queue []frame
@@ -174,6 +356,7 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 			return
 		}
 		shared[fr][v] = desc
+		mem.nowShared(frameParam{fr, v})
 		if !queued[fr] {
 			queued[fr] = true
 			queue = append(queue, fr)
@@ -191,6 +374,9 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 		}
 		if was, ok := held[fr][param][from]; ok && was >= know(from.fr) {
 			return
+		}
+		if _, ok := held[fr][param][from]; !ok {
+			mem.nowHeld(frameParam{fr, param}, from)
 		}
 		held[fr][param][from] = know(from.fr)
 		if !queued[fr] {
@@ -224,7 +410,7 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 		// Where v itself is guarded memory the caller has decided that already.
 		guardEnds := func(v ssa.Value) func(ssa.Value) bool {
 			if _, guarded := st.slotOf(v); guarded {
-				return func(ssa.Value) bool { return false }
+				return nil
 			}
 			return func(v ssa.Value) bool {
 				_, guarded := st.guardedAt(v)
@@ -232,7 +418,7 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 			}
 		}
 		root := func(v ssa.Value) (string, bool) {
-			return walk.rootIn(cur, v, nil, nil, guardEnds(v), shared, held, map[heldVisit]bool{})
+			return mem.rootIn(cur, v, nil, nil, guardEnds(v))
 		}
 		// given is root for a value handed to a call: a struct handed over by value gives the callee
 		// the shared memory its fields point to. Shareable memory is left out.
@@ -254,7 +440,7 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 				if st.cls.Shareable(part.t) {
 					continue
 				}
-				if desc, ok := walk.rootIn(cur, v, part.path, ins, ends, shared, held, map[heldVisit]bool{}); ok {
+				if desc, ok := mem.rootIn(cur, v, part.path, ins, ends); ok {
 					return desc, true
 				}
 			}
@@ -274,7 +460,7 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 			ends := guardEnds(v)
 			for range rootWalkLoads {
 				inside = inside.before(stepSome, 0, nil)
-				if _, ok := walk.rootIn(cur, v, inside, ins, ends, shared, held, map[heldVisit]bool{}); ok {
+				if mem.leadsToRoot(cur, v, inside, ins, ends) {
 					hold(into(callee, ins), param, heldAt{cur, v, ins})
 					return
 				}
@@ -287,8 +473,8 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 			defer func() {
 				if walk.cut {
 					st.report(at(ins), HandlerWriteCut, fmt.Sprintf(
-						"where a value used here comes from could not be followed to the end (more than %d values lead to it), so a write here to memory a handler shares with every concurrent request may be unreported",
-						rootWalkBudget))
+						"where a value used here comes from could not be followed to the end (%s), so a write here to memory a handler shares with every concurrent request may be unreported",
+						rootWalkLimits()))
 				}
 			}()
 			if _, ok := spawnOf(ins); ok {
@@ -934,11 +1120,16 @@ type rootWalk struct {
 	// into another package ends the walk.
 	sums    func(*ssa.Function) *summary
 	results map[resultKey]*resultQuery
-	// solving is set while a question about a result is being answered; waited are the questions
-	// asked meanwhile.
+	// solving is set while a question about a result is being answered; open are the questions
+	// first asked meanwhile.
 	solving bool
-	waited  []*resultQuery
-	// cut is set when a walk stopped on its budget (rootWalkBudget) instead of at an answer: its
+	open    []*resultQuery
+	// steps are those taken since begin, and spent is set when they reached rootSolveBudget.
+	steps int
+	spent bool
+	// total are the steps taken by everything that was asked of this rootWalk.
+	total int
+	// cut is set when a walk stopped on a budget (rootWalkLimits) instead of at an answer: its
 	// "no" then means "not found", not "not there". The caller clears it before the walks it asks
 	// about and reads it after.
 	cut bool
