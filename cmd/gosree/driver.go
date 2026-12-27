@@ -25,10 +25,11 @@ import (
 	"golang.org/x/tools/go/analysis/checker"
 	"golang.org/x/tools/go/packages"
 
+	"github.com/bharathvbcr/gosree/internal/goload"
 	"github.com/bharathvbcr/gosree/internal/pipeline"
 )
 
-// runStandalone executes gosree in standalone mode using packages.Load (with explicit BuildFlags
+// runStandalone executes gosree in standalone mode using goload.Load (with explicit BuildFlags
 // for any validated -tags) and golang.org/x/tools/go/analysis/checker.Analyze for action graph
 // execution and fact propagation. It never mutates GOFLAGS.
 func runStandalone(progname string, args, tags []string, allAnalyzers []*analysis.Analyzer) int {
@@ -198,7 +199,7 @@ Run '%[1]s help' for more detail,
 		conf.BuildFlags = []string{"-tags=" + strings.Join(tags, ",")}
 	}
 
-	initial, err := packages.Load(conf, posArgs...)
+	initial, err := goload.Load(conf, posArgs...)
 	if err == nil && len(initial) == 0 {
 		err = fmt.Errorf("%s matched no packages", strings.Join(posArgs, " "))
 	}

@@ -488,11 +488,11 @@ func TestFormalEraseObjdumpOpcodeAndRelocations(t *testing.T) {
 		"  main.go:16\t\t0x4bbe\t\t488b0d00000000\t\tMOVQ 0(IP), CX\t\t[3:7]R_PCREL:main.demo.func2·f\t",
 	}, "\n")
 
-	origParsed, err := parseObjdumpOutput(origDump, "main.", false, false)
+	origParsed, err := parseObjdumpOutput(origDump, "amd64", "main.", false, false)
 	if err != nil {
 		t.Fatalf("parseObjdumpOutput(origDump) failed: %v", err)
 	}
-	shiftedParsed, err := parseObjdumpOutput(shiftedDump, "main.", false, false)
+	shiftedParsed, err := parseObjdumpOutput(shiftedDump, "amd64", "main.", false, false)
 	if err != nil {
 		t.Fatalf("parseObjdumpOutput(shiftedDump) failed: %v", err)
 	}
@@ -523,7 +523,7 @@ func TestFormalEraseObjdumpOpcodeAndRelocations(t *testing.T) {
 	// Mutated immediate (`5` -> `6`) and mutated branch displacement (`0x10` -> `0x14`)
 	// must produce distinct opcode bytes and readable diagnostics with mnemonics.
 	mutatedImmDump := strings.Replace(shiftedDump, "b805000000\t\tMOVL $0x5, AX", "b806000000\t\tMOVL $0x6, AX", 1)
-	mutatedImmParsed, err := parseObjdumpOutput(mutatedImmDump, "main.", false, false)
+	mutatedImmParsed, err := parseObjdumpOutput(mutatedImmDump, "amd64", "main.", false, false)
 	if err != nil {
 		t.Fatalf("parseObjdumpOutput(mutatedImmDump) failed: %v", err)
 	}
@@ -537,7 +537,7 @@ func TestFormalEraseObjdumpOpcodeAndRelocations(t *testing.T) {
 	}
 
 	mutatedBranchDump := strings.Replace(shiftedDump, "0f8610000000\t\tJBE 0x4bb6", "0f8614000000\t\tJBE 0x4bba", 1)
-	mutatedBranchParsed, err := parseObjdumpOutput(mutatedBranchDump, "main.", false, false)
+	mutatedBranchParsed, err := parseObjdumpOutput(mutatedBranchDump, "amd64", "main.", false, false)
 	if err != nil {
 		t.Fatalf("parseObjdumpOutput(mutatedBranchDump) failed: %v", err)
 	}
@@ -558,7 +558,7 @@ func TestFormalEraseObjdumpOpcodeAndRelocations(t *testing.T) {
 
 	// Forbidden symbol checks remain enforced.
 	forbiddenDump := "TEXT github.com/bharathvbcr/gosree/cap.Move(SB) /tmp/cap.go\n  cap.go:1\t0x10\tc3\tRET\t\n"
-	if _, err := parseObjdumpOutput(forbiddenDump, "main.", true, true); err == nil {
+	if _, err := parseObjdumpOutput(forbiddenDump, "amd64", "main.", true, true); err == nil {
 		t.Fatal("expected parseObjdumpOutput to reject forbidden cap symbol")
 	}
 }

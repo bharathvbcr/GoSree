@@ -336,10 +336,10 @@ func (st *state) checkKept(g *graph, t transfer, reg map[*node]bool) {
 		return
 	}
 	made := g.madeAgainAt(t.instr, reg)
-	after := reached(t.instr, made)
+	after := g.reached(t.instr, made)
 	for ins, e := range leaves {
 		_, deferred := ins.(*ssa.Defer)
-		if after(ins) || deferred && reached(ins, made)(t.instr) {
+		if after(ins) || deferred && g.reached(ins, made)(t.instr) {
 			st.report(posOfWithGraph(g, ins, t.instr), UseAfter, fmt.Sprintf("%s is used after it was %s%s: it is %s while the context may still lead to it",
 				describe(t.v), t.what, st.at(t.pos), e.desc))
 		}
@@ -390,9 +390,30 @@ func (g *graph) madeAgainAt(s ssa.Instruction, reg map[*node]bool) ssa.Instructi
 }
 
 // reached tells which instructions control can get to from just after from without passing stop.
-func reached(from, stop ssa.Instruction) func(ssa.Instruction) bool {
-	seen := map[*ssa.BasicBlock]bool{}
+func (g *graph) reached(from, stop ssa.Instruction) func(ssa.Instruction) bool {
 	got := map[ssa.Instruction]bool{}
+	if g.hasInlined() {
+		cfg := g.ensureReach()
+		seen := map[int]bool{}
+		var visit func(seg, at int)
+		visit = func(seg, at int) {
+			for _, ins := range cfg.segs[seg].b.Instrs[at:cfg.segs[seg].to] {
+				got[ins] = true
+				if ins == stop {
+					return
+				}
+			}
+			for _, s := range cfg.segSuccs[seg] {
+				if !seen[s] {
+					seen[s] = true
+					visit(s, cfg.segs[s].from)
+				}
+			}
+		}
+		visit(cfg.segOfInstr(g, from), g.idxOf(from)+1)
+		return func(ins ssa.Instruction) bool { return got[ins] }
+	}
+	seen := map[*ssa.BasicBlock]bool{}
 	var work []*ssa.BasicBlock
 	scan := func(b *ssa.BasicBlock, instrs []ssa.Instruction) {
 		for _, ins := range instrs {

@@ -3,8 +3,7 @@ package ownership_test
 import (
 	"testing"
 
-	"golang.org/x/tools/go/analysis/analysistest"
-
+	"github.com/bharathvbcr/gosree/internal/sharedstd/analysistest"
 	"github.com/bharathvbcr/gosree/passes/ownership"
 )
 
@@ -295,11 +294,11 @@ func n8(ctx context.Context, c bool) {
 func n9(ctx context.Context, ch chan *T) {
 	t := &T{}
 	use(context.WithValue(ctx, K{}, t))
-	defer func() { ch <- t }() // want "SAFE003"
+	defer func() { ch <- t }() // want "SAFE003" "SAFE002"
 }
 func o1(ctx context.Context) {
 	t := &T{}
-	defer func() { go work(t) }() // want "SAFE003"
+	defer func() { go work(t) }() // want "SAFE002" "SAFE003"
 	use(context.WithValue(ctx, K{}, t)) // want "SAFE004"
 }
 
@@ -442,7 +441,7 @@ func a3b() {
 	var ctx context.Context
 	set := func(c context.Context) { ctx = c }
 	set(context.WithValue(bg, K{}, t))
-	go use(ctx) // want "SAFE004"
+	go use(ctx)
 	t.N = 1 // want "SAFE003"
 }
 func a4() {
@@ -507,7 +506,7 @@ func a6e(ch chan context.Context) {
 	func() { ch <- context.WithValue(bg, K{}, t) }()
 	t.N = 1 // want "SAFE003"
 }
-func a6f() { t := &T{}; c := context.WithValue(bg, K{}, t); f := func() { go use(c) }; f(); t.N = 1 } // want "SAFE002" "SAFE003"
+func a6f() { t := &T{}; c := context.WithValue(bg, K{}, t); f := func() { go use(c) }; f(); t.N = 1 } // want "SAFE003"
 func a6g() {
 	t := &T{}
 	c := context.WithValue(bg, K{}, t)
@@ -771,7 +770,7 @@ func m2() { t := &T{}; c := context.WithValue(bg, K{}, t); func() { c = bg; use(
 func m3() {
 	t := &T{}
 	var c context.Context
-	f := func() { go use(c) } // want "SAFE002"
+	f := func() { go use(c) }
 	c = context.WithValue(bg, K{}, t)
 	f()
 	t.N = 1 // want "SAFE003"
@@ -794,7 +793,7 @@ func m7() {
 	t := &T{}
 	var c context.Context
 	func() { c = context.WithValue(bg, K{}, t) }()
-	go use(c) // want "SAFE003"
+	go use(c)
 	t.N = 1 // want "SAFE003"
 }
 func m8() {

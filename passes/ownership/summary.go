@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"go/constant"
 	"go/token"
 	"go/types"
 	"slices"
@@ -14,8 +13,76 @@ import (
 	"golang.org/x/tools/go/ssa"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
-	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
+
+// CallForwardRule says a function forwards argument ArgParam to slot Slot of the callable
+// (or method MethodName on the receiver) passed in TargetParam.
+type CallForwardRule struct {
+	TargetParam int
+	MethodName  string
+	Slot        int
+	ArgParam    int
+}
+
+// transferKind classifies how a callee parameter transfers ownership across a boundary.
+type transferKind uint8
+
+const (
+	transferNone transferKind = iota
+	transferIso
+	transferSpawn
+	transferMove
+	transferCrosses
+)
+
+// transferRank orders transfer kinds from weakest (0) to strongest (4) for monotone merging:
+// transferNone < transferCrosses < transferMove < transferSpawn < transferIso.
+func transferRank(k transferKind) int {
+	switch k {
+	case transferIso:
+		return 4
+	case transferSpawn:
+		return 3
+	case transferMove:
+		return 2
+	case transferCrosses:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (k transferKind) emitsTransfer() bool {
+	return k == transferIso || k == transferSpawn || k == transferMove
+}
+
+func mergeTransferKind(a, b transferKind) transferKind {
+	if transferRank(b) > transferRank(a) {
+		return b
+	}
+	return a
+}
+
+func transferKindsFromFact(f FuncFact) []transferKind {
+	n := max(len(f.Iso), len(f.Spawns), len(f.Moves), len(f.Crosses))
+	if n == 0 {
+		return nil
+	}
+	out := make([]transferKind, n)
+	for i := range out {
+		switch {
+		case i < len(f.Iso) && f.Iso[i]:
+			out[i] = transferIso
+		case i < len(f.Spawns) && f.Spawns[i]:
+			out[i] = transferSpawn
+		case i < len(f.Moves) && f.Moves[i]:
+			out[i] = transferMove
+		case i < len(f.Crosses) && f.Crosses[i]:
+			out[i] = transferCrosses
+		}
+	}
+	return out
+}
 
 // FuncFact summarises how a function treats its arguments, so callers in other packages can check
 // moves across the call. Index i follows SSA parameter order: the receiver, when there is one, is 0.
@@ -64,6 +131,9 @@ type FuncFact struct {
 	Links []Link
 	// Acquires are the parameter mutexes the function returns holding (lockset.go).
 	Acquires []acquire
+	// CallForwards are higher-order forwarding rules so callers in other packages can specialize
+	// calls to helpers without inspecting their bodies.
+	CallForwards []CallForwardRule
 	// ChanReleases[i]: parameter i is a channel that this function cleanly releases (sends or
 	// closes after all accesses to other parameters, without receiving from or leaking it).
 	ChanReleases []bool
@@ -82,14 +152,37 @@ type FuncFact struct {
 	Waits  []waitEffect
 	// Strict says, for each argument, where strictSummary differs from what is above (strictSame and so on).
 	Strict []byte
+	// GlobalResult[k]: result k may be memory of a package variable that nothing guards and no
+	// //gosree:unsafe accepts, so a write through it in another package is a write to that variable
+	// (globals.go).
+	GlobalResult []bool
+	// Stores[i]: a store in the function, or in one it calls, goes to argument i or to memory reached
+	// from it step by step (storesTo). Where Writes says the function may write what argument i leads to,
+	// this says that it was seen to.
+	Stores []bool
+	// Proven[i] is what the function is proved not to do with argument i (provenNoWrite and so on, readproof.go).
+	// Writes and Leaks say what was seen, and miss some; this has no bit where that may be so.
+	Proven []byte
+	// Together are the pairs of parameters, functions that Spawns starts among them, that one call runs at the
+	// same time (sharedstart.go). A parameter paired with itself may be started, or given to a goroutine, more than
+	// once.
+	Together []ParamPair
+	// Apart says of a function that Together pairs with itself that each goroutine calls it once, and with a number
+	// that no other of them has: A is the function, and B is which argument of it that is.
+	Apart []ParamPair
 }
 
 // The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
-// follows in this order. 1 << 0 and 1 << 3 are taken by work that is not merged yet.
+// follows in this order.
 const (
-	factStarts = 1 << 1
-	factWaits  = 1 << 2
-	factStrict = 1 << 4
+	factForwards     = 1 << 0
+	factStarts       = 1 << 1
+	factWaits        = 1 << 2
+	factTogether     = 1 << 3 // Together and Apart
+	factStrict       = 1 << 4
+	factGlobalResult = 1 << 5
+	factStores       = 1 << 6
+	factProven       = 1 << 7
 )
 
 // AFact marks FuncFact as an analysis fact.
@@ -205,6 +298,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = appendBoolBits(buf, f.Moves)
 	}
 	more := byte(0)
+	if len(f.CallForwards) > 0 {
+		more |= factForwards
+	}
 	if len(f.Starts) > 0 {
 		more |= factStarts
 	}
@@ -214,8 +310,23 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if len(f.Strict) > 0 {
 		more |= factStrict
 	}
+	if len(f.GlobalResult) > 0 {
+		more |= factGlobalResult
+	}
+	if len(f.Stores) > 0 {
+		more |= factStores
+	}
+	if len(f.Proven) > 0 {
+		more |= factProven
+	}
+	if len(f.Together) > 0 {
+		more |= factTogether
+	}
 	if more != 0 {
 		buf = append(buf, more)
+	}
+	if len(f.CallForwards) > 0 {
+		buf = appendForwards(buf, f.CallForwards)
 	}
 	if len(f.Starts) > 0 {
 		buf = appendStarts(buf, f.Starts)
@@ -223,8 +334,20 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if len(f.Waits) > 0 {
 		buf = appendWaits(buf, f.Waits)
 	}
+	if len(f.Together) > 0 {
+		buf = appendPairs(appendPairs(buf, f.Together), f.Apart)
+	}
 	if len(f.Strict) > 0 {
 		buf = append(binary.AppendUvarint(buf, uint64(len(f.Strict))), f.Strict...)
+	}
+	if len(f.GlobalResult) > 0 {
+		buf = appendBoolBits(buf, f.GlobalResult)
+	}
+	if len(f.Stores) > 0 {
+		buf = appendBoolBits(buf, f.Stores)
+	}
+	if len(f.Proven) > 0 {
+		buf = append(binary.AppendUvarint(buf, uint64(len(f.Proven))), f.Proven...)
 	}
 	return buf, nil
 }
@@ -372,14 +495,20 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.Moves = nil
 	}
-	f.Starts, f.Waits, f.Strict = nil, nil, nil
+	f.CallForwards, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil
+	f.GlobalResult, f.Stores, f.Proven, f.Together, f.Apart = nil, nil, nil, nil, nil
 	if len(rest) == 0 {
 		return nil
 	}
 	more := rest[0]
 	rest = rest[1:]
-	if more == 0 || more&^(factStarts|factWaits|factStrict) != 0 {
+	if more == 0 || more&^(factForwards|factStarts|factWaits|factStrict|factGlobalResult|factStores|factProven|factTogether) != 0 {
 		return errors.New("unknown FuncFact fields")
+	}
+	if more&factForwards != 0 {
+		if f.CallForwards, rest, err = readForwards(rest); err != nil {
+			return err
+		}
 	}
 	if more&factStarts != 0 {
 		if f.Starts, rest, err = readStarts(rest); err != nil {
@@ -388,6 +517,17 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	}
 	if more&factWaits != 0 {
 		if f.Waits, rest, err = readWaits(rest); err != nil {
+			return err
+		}
+	}
+	if more&factTogether != 0 {
+		if f.Together, rest, err = readPairs(rest); err != nil {
+			return err
+		}
+		if len(f.Together) == 0 {
+			return errors.New("corrupt FuncFact Together length")
+		}
+		if f.Apart, rest, err = readPairs(rest); err != nil {
 			return err
 		}
 	}
@@ -400,6 +540,33 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		rest = rest[used+int(n):]
 		if slices.ContainsFunc(f.Strict, func(b byte) bool { return b > strictLinks }) {
 			return errors.New("corrupt FuncFact Strict")
+		}
+	}
+	if more&factGlobalResult != 0 {
+		if f.GlobalResult, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if len(f.GlobalResult) == 0 {
+			return errors.New("corrupt FuncFact GlobalResult length")
+		}
+	}
+	if more&factStores != 0 {
+		if f.Stores, rest, err = readBoolBits(rest); err != nil {
+			return err
+		}
+		if len(f.Stores) == 0 {
+			return errors.New("corrupt FuncFact Stores length")
+		}
+	}
+	if more&factProven != 0 {
+		n, used := binary.Uvarint(rest)
+		if used <= 0 || n == 0 || n > uint64(len(rest)-used) {
+			return errors.New("corrupt FuncFact Proven length")
+		}
+		f.Proven = slices.Clone(rest[used : used+int(n)])
+		rest = rest[used+int(n):]
+		if slices.ContainsFunc(f.Proven, func(b byte) bool { return b > provenBits }) {
+			return errors.New("corrupt FuncFact Proven")
 		}
 	}
 	if len(rest) != 0 {
@@ -431,6 +598,83 @@ func (f *ImmFact) GobDecode(data []byte) error {
 	return nil
 }
 
+// GlobalVarFact carries the directives on an exported package variable to the packages that import
+// it: //gosree:guarded_by, so that SAFE009 checks their accesses, and //gosree:unsafe(SAFE006), so
+// that their writes are accepted as the owner's are.
+type GlobalVarFact struct {
+	Guarded bool
+	Unsafe  bool
+	// GuardName is the package variable of the same package that guards it, or "".
+	GuardName string
+}
+
+// AFact marks GlobalVarFact as an analysis fact.
+func (*GlobalVarFact) AFact() {}
+
+func (f *GlobalVarFact) String() string { return "global var" }
+
+func (f *GlobalVarFact) GobEncode() ([]byte, error) {
+	var flags byte
+	if f.Guarded {
+		flags |= 1 << 0
+	}
+	if f.Unsafe {
+		flags |= 1 << 1
+	}
+	return appendStringBytes([]byte{flags}, f.GuardName), nil
+}
+
+func (f *GlobalVarFact) GobDecode(data []byte) error {
+	if len(data) < 2 {
+		return errors.New("empty GlobalVarFact payload")
+	}
+	flags := data[0]
+	if flags&^3 != 0 {
+		return errors.New("unknown GlobalVarFact flags")
+	}
+	n, r := binary.Uvarint(data[1:])
+	if r <= 0 || n != uint64(len(data)-1-r) {
+		return errors.New("corrupt GlobalVarFact guard name length")
+	}
+	f.Guarded, f.Unsafe = flags&1 != 0, flags&2 != 0
+	f.GuardName = string(data[1+r:])
+	return nil
+}
+
+// FrozenFact marks a function (constructor) or package variable whose //gosree:frozen
+// annotation passed verification, or an exported //gosree:ro field. Importing packages use it to
+// report writes; it never makes a value shareable.
+type FrozenFact struct {
+	Frozen bool
+	// Alone: nothing else can write or find what the constructor returns, by the proof of readproof.go. Only
+	// then may the caller read it while goroutines do (shareFrozenResults).
+	Alone bool
+}
+
+// AFact marks FrozenFact as an analysis fact.
+func (*FrozenFact) AFact() {}
+
+func (f *FrozenFact) String() string { return "frozen" }
+
+func (f *FrozenFact) GobEncode() ([]byte, error) {
+	var b byte
+	if f.Frozen {
+		b |= 1 << 0
+	}
+	if f.Alone {
+		b |= 1 << 1
+	}
+	return []byte{b}, nil
+}
+
+func (f *FrozenFact) GobDecode(data []byte) error {
+	if len(data) != 1 || data[0] > 3 {
+		return errors.New("invalid FrozenFact payload")
+	}
+	f.Frozen, f.Alone = data[0]&(1<<0) != 0, data[0]&(1<<1) != 0
+	return nil
+}
+
 // InterfaceMethodFact summarizes ownership and lock contracts on one interface method.
 // Parameter indices are 0-based (excluding the receiver).
 type InterfaceMethodFact struct {
@@ -455,6 +699,50 @@ func (f *InterfaceFact) String() string { return "interface contract" }
 func appendStringBytes(buf []byte, s string) []byte {
 	buf = binary.AppendUvarint(buf, uint64(len(s)))
 	return append(buf, s...)
+}
+
+func appendForwards(buf []byte, rules []CallForwardRule) []byte {
+	buf = binary.AppendUvarint(buf, uint64(len(rules)))
+	for _, r := range rules {
+		buf = binary.AppendUvarint(buf, uint64(r.TargetParam))
+		buf = appendStringBytes(buf, r.MethodName)
+		buf = binary.AppendUvarint(buf, uint64(r.Slot))
+		buf = binary.AppendUvarint(buf, uint64(r.ArgParam))
+	}
+	return buf
+}
+
+func readForwards(data []byte) ([]CallForwardRule, []byte, error) {
+	r := &effectReader{data: data}
+	out := make([]CallForwardRule, r.number(uint64(len(data)/4)))
+	for i := range out {
+		out[i] = CallForwardRule{TargetParam: r.number(1 << 20), MethodName: r.text(), Slot: r.number(1 << 20), ArgParam: r.number(1 << 20)}
+	}
+	if r.bad || len(out) == 0 {
+		return nil, nil, errors.New("corrupt FuncFact call forwards")
+	}
+	return out, r.data, nil
+}
+
+func appendPairs(buf []byte, pairs []ParamPair) []byte {
+	buf = binary.AppendUvarint(buf, uint64(len(pairs)))
+	for _, p := range pairs {
+		buf = binary.AppendUvarint(buf, uint64(p.A))
+		buf = binary.AppendUvarint(buf, uint64(p.B))
+	}
+	return buf
+}
+
+func readPairs(data []byte) ([]ParamPair, []byte, error) {
+	r := &effectReader{data: data}
+	var out []ParamPair
+	for range r.number(uint64(len(data) / 2)) {
+		out = append(out, ParamPair{A: r.number(1 << 20), B: r.number(1 << 20)})
+	}
+	if r.bad {
+		return nil, nil, errors.New("corrupt FuncFact pairs")
+	}
+	return out, r.data, nil
 }
 
 func readStringBytes(data []byte) (string, []byte, error) {
@@ -595,24 +883,22 @@ type summary struct {
 	// contract at a call does not account for (event.byContract). Only a function of this package
 	// has it: no other function has a contract worked out from its body.
 	leakBesides   []bool
-	isoParam      []bool
-	spawnParam    []bool
+	transferParam []transferKind
 	syncCallParam []bool
-	crossesParam  []bool
-	movesParam    []bool
 	leakFree      []bool
-	// transferFree[j]: free variable j reaches an evTransfer event in the closure.
+	// transferFree[j]: the closure moves memory of free variable j, and is not seen to get it back (handsBack).
 	transferFree []bool
-	// transferFreeWhat[j]: description of the transfer for free variable j (not part of equality).
-	transferFreeWhat []string
-	// transferFreeExits[j]: for a synthetic range-over-func yield closure, if every evTransfer of
-	// free variable j only exits via return false with known positive jump$ codes, this holds the
-	// sorted deduplicated codes; nil means the transfer may continue or exit normally.
-	transferFreeExits [][]int
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
 	writeParam []bool
 	writeFree  []bool
+	// severalParam[i]: the function may give memory of argument i to more than one goroutine. What a call does with a
+	// function it is given is asked of runsTogether, which sees more; this is for while the summaries are worked out.
+	severalParam []bool
+	// writeHeld[j] / readHeld[j]: free variable j is a pointer to a variable of the function around the closure, and
+	// the closure may write or read the memory that variable points to, not only the variable itself.
+	writeHeld []bool
+	readHeld  []bool
 	// strict is FuncFact.Strict, for a function of another package.
 	strict         []byte
 	readParam      []bool
@@ -625,8 +911,9 @@ type summary struct {
 	fresh          bool
 	freshResult    []bool
 	// links are the parameters and results the function joins (FuncFact.Links).
-	links    []Link
-	acquires []acquire
+	links        []Link
+	acquires     []acquire
+	callForwards []CallForwardRule
 	// chanReleaseParam[i]: parameter i is cleanly released by this function (FuncFact.ChanReleases).
 	chanReleaseParam  []bool
 	chanMayCloseParam []bool
@@ -651,9 +938,37 @@ func (s *summary) leaksBesidesContract(i int) bool {
 	return i < len(s.leakBesides) && s.leakBesides[i]
 }
 
-func (s *summary) isIso(i int) bool { return i < len(s.isoParam) && s.isoParam[i] }
+// transferKind is what the function does with parameter i. It holds for a function that could not be
+// analysed too: //gosree:iso on a function with no body is still a promise its callers rely on.
+func (s *summary) transferKind(i int) transferKind {
+	if i < 0 || i >= len(s.transferParam) {
+		return transferNone
+	}
+	return s.transferParam[i]
+}
 
-func (s *summary) spawns(i int) bool { return i < len(s.spawnParam) && s.spawnParam[i] }
+func (s *summary) hasAnyTransfer() bool {
+	for _, tk := range s.transferParam {
+		if tk.emitsTransfer() {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *summary) hasAnySpawn() bool {
+	return slices.Contains(s.transferParam, transferSpawn)
+}
+
+func (s *summary) isIso(i int) bool { return s.transferKind(i) == transferIso }
+
+func (s *summary) spawns(i int) bool { return s.transferKind(i) == transferSpawn }
+
+func (s *summary) moves(i int) bool { return s.transferKind(i) == transferMove }
+
+func (s *summary) handsToSeveral(i int) bool {
+	return s.pessimistic || i < len(s.severalParam) && s.severalParam[i]
+}
 
 func (s *summary) syncCalls(i int) bool {
 	if s.pessimistic || i >= len(s.syncCallParam) {
@@ -670,8 +985,7 @@ func (s *summary) chanMayClose(i int) bool {
 	return i >= 0 && i < len(s.chanMayCloseParam) && s.chanMayCloseParam[i]
 }
 
-func (s *summary) crosses(i int) bool { return i < len(s.crossesParam) && s.crossesParam[i] }
-func (s *summary) moves(i int) bool   { return i < len(s.movesParam) && s.movesParam[i] }
+func (s *summary) crosses(i int) bool { return s.transferKind(i) != transferNone }
 
 func (s *summary) freeLeaks(j int) bool {
 	if s.pessimistic || j >= len(s.leakFree) {
@@ -680,22 +994,10 @@ func (s *summary) freeLeaks(j int) bool {
 	return s.leakFree[j]
 }
 
+// transfersFree reports whether a call of the closure is a move of what captured variable j holds. It says less
+// than freeLeaks, and only adds to it: the closure is still checked as one that does not own what it captured.
 func (s *summary) transfersFree(j int) bool {
 	return !s.pessimistic && j < len(s.transferFree) && s.transferFree[j]
-}
-
-func (s *summary) transferFreeDesc(j int) string {
-	if j < len(s.transferFreeWhat) && s.transferFreeWhat[j] != "" {
-		return s.transferFreeWhat[j]
-	}
-	return "transferred by a closure"
-}
-
-func (s *summary) transferFreeJumpCodes(j int) []int {
-	if s.pessimistic || j >= len(s.transferFreeExits) {
-		return nil
-	}
-	return s.transferFreeExits[j]
 }
 
 // writes reports whether calling the function may write memory reachable from argument i.
@@ -783,21 +1085,18 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		fr[k] = true
 	}
 	s := &summary{
-		leakParam: make([]bool, len(fn.Params)),
-		isoParam:  make([]bool, len(fn.Params)),
+		leakParam:     make([]bool, len(fn.Params)),
+		leakBesides:   make([]bool, len(fn.Params)),
+		transferParam: make([]transferKind, len(fn.Params)),
+		syncCallParam: make([]bool, len(fn.Params)),
+		leakFree:      make([]bool, len(fn.FreeVars)),
+		transferFree:  make([]bool, len(fn.FreeVars)),
 
-		leakBesides:       make([]bool, len(fn.Params)),
-		spawnParam:        make([]bool, len(fn.Params)),
-		syncCallParam:     make([]bool, len(fn.Params)),
-		crossesParam:      make([]bool, len(fn.Params)),
-		movesParam:        make([]bool, len(fn.Params)),
-		leakFree:          make([]bool, len(fn.FreeVars)),
-		transferFree:      make([]bool, len(fn.FreeVars)),
-		transferFreeWhat:  make([]string, len(fn.FreeVars)),
-		transferFreeExits: make([][]int, len(fn.FreeVars)),
-
+		severalParam: make([]bool, len(fn.Params)),
 		writeParam:   make([]bool, len(fn.Params)),
 		writeFree:    make([]bool, len(fn.FreeVars)),
+		writeHeld:    make([]bool, len(fn.FreeVars)),
+		readHeld:     make([]bool, len(fn.FreeVars)),
 		readParam:    make([]bool, len(fn.Params)),
 		readFree:     make([]bool, len(fn.FreeVars)),
 		reflectParam: make([]bool, len(fn.Params)),
@@ -808,8 +1107,9 @@ func optimistic(fn *ssa.Function, st *state) *summary {
 		freshResult:  fr,
 	}
 	for i, p := range fn.Params {
-		s.isoParam[i] = st.isIsoParam(p)
-		if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
+		if st.isIsoParam(p) {
+			s.transferParam[i] = transferIso
+		} else if _, isSig := p.Type().Underlying().(*types.Signature); isSig {
 			s.syncCallParam[i] = true
 		}
 	}
@@ -908,11 +1208,8 @@ func (st *state) summary(fn *ssa.Function) *summary {
 	}
 	s := &summary{
 		leakParam:        f.Leaks,
-		isoParam:         f.Iso,
-		spawnParam:       f.Spawns,
+		transferParam:    transferKindsFromFact(f),
 		syncCallParam:    f.SyncCall,
-		crossesParam:     f.Crosses,
-		movesParam:       f.Moves,
 		writeParam:       f.Writes,
 		strict:           f.Strict,
 		readParam:        f.Reads,
@@ -923,9 +1220,18 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		freshResult:      f.FreshResult,
 		links:            f.Links,
 		acquires:         f.Acquires,
+		callForwards:     f.CallForwards,
 		chanReleaseParam: f.ChanReleases,
 		futureInit:       f.FutureInit,
 		futureWait:       f.FutureWait,
+	}
+	for _, p := range f.Together {
+		if p.A == p.B && p.A < len(f.Leaks) {
+			if s.severalParam == nil {
+				s.severalParam = make([]bool, len(f.Leaks))
+			}
+			s.severalParam[p.A] = true
+		}
 	}
 	if len(f.ChanReleases) > 0 {
 		// Cross-package facts do not distinguish send vs close; assume a released channel may close
@@ -983,37 +1289,30 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 	}
 	n := len(w.Params)
 	s := &summary{
-		leakParam:         make([]bool, n),
-		leakBesides:       make([]bool, n),
-		isoParam:          make([]bool, n),
-		spawnParam:        make([]bool, n),
-		syncCallParam:     make([]bool, n),
-		crossesParam:      make([]bool, n),
-		movesParam:        make([]bool, n),
-		writeParam:        make([]bool, n),
-		readParam:         make([]bool, n),
-		reflectParam:      make([]bool, n),
-		releaseParam:      make([]bool, n),
-		leakFree:          make([]bool, len(w.FreeVars)),
-		transferFree:      make([]bool, len(w.FreeVars)),
-		transferFreeWhat:  make([]string, len(w.FreeVars)),
-		transferFreeExits: make([][]int, len(w.FreeVars)),
-		writeFree:         make([]bool, len(w.FreeVars)),
-		readFree:          make([]bool, len(w.FreeVars)),
-		reflectFree:       make([]bool, len(w.FreeVars)),
-		releaseFree:       make([]bool, len(w.FreeVars)),
-		releasesGlobal:    ms.releasesGlobal,
-		fresh:             ms.fresh,
-		freshResult:       slices.Clone(ms.freshResult),
+		leakParam:      make([]bool, n),
+		leakBesides:    make([]bool, n),
+		transferParam:  make([]transferKind, n),
+		syncCallParam:  make([]bool, n),
+		severalParam:   make([]bool, n),
+		writeParam:     make([]bool, n),
+		readParam:      make([]bool, n),
+		reflectParam:   make([]bool, n),
+		releaseParam:   make([]bool, n),
+		leakFree:       make([]bool, len(w.FreeVars)),
+		writeFree:      make([]bool, len(w.FreeVars)),
+		readFree:       make([]bool, len(w.FreeVars)),
+		reflectFree:    make([]bool, len(w.FreeVars)),
+		releaseFree:    make([]bool, len(w.FreeVars)),
+		releasesGlobal: ms.releasesGlobal,
+		fresh:          ms.fresh,
+		freshResult:    slices.Clone(ms.freshResult),
 	}
 	for i := range n {
 		s.leakParam[i] = ms.leaks(i + shift)
 		s.leakBesides[i] = ms.leaksBesidesContract(i + shift)
-		s.isoParam[i] = ms.isIso(i + shift)
-		s.spawnParam[i] = ms.spawns(i + shift)
+		s.transferParam[i] = ms.transferKind(i + shift)
 		s.syncCallParam[i] = ms.syncCalls(i + shift)
-		s.crossesParam[i] = ms.crosses(i + shift)
-		s.movesParam[i] = ms.moves(i + shift)
+		s.severalParam[i] = ms.handsToSeveral(i + shift)
 		s.writeParam[i] = ms.writes(i + shift)
 		s.readParam[i] = ms.reads(i + shift)
 		s.reflectParam[i] = ms.reflectsStruct(i + shift)
@@ -1027,6 +1326,18 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 			s.chanMayCloseParam[i] = ms.chanMayClose(i + shift)
 		}
 	}
+	for _, cf := range ms.callForwards {
+		tp := cf.TargetParam - shift
+		ap := cf.ArgParam - shift
+		if tp >= 0 && tp < n && ap >= 0 && ap < n {
+			s.callForwards = append(s.callForwards, CallForwardRule{
+				TargetParam: tp,
+				MethodName:  cf.MethodName,
+				Slot:        cf.Slot,
+				ArgParam:    ap,
+			})
+		}
+	}
 	keepReceiver := func() {
 		switch {
 		case shift == 1 && len(s.leakFree) > 0:
@@ -1038,7 +1349,7 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 	if shift == 1 && len(s.leakFree) > 0 {
 		// A receiver the method owns or starts a goroutine with is handed over when the value is
 		// called; a captured variable has no such fact, so it is retained.
-		s.leakFree[0] = ms.leaks(0) || ms.isIso(0) || ms.spawns(0)
+		s.leakFree[0] = ms.leaks(0) || ms.transferKind(0) != transferNone
 		s.writeFree[0] = ms.writes(0)
 		s.readFree[0] = ms.reads(0)
 		s.reflectFree[0] = ms.reflectsStruct(0)
@@ -1121,7 +1432,7 @@ func (st *state) summaryRead(fn *ssa.Function) *summary {
 	if !ok {
 		return nil
 	}
-	if st.sumFor != nil && st.sumFor != fn {
+	if st.sumFor != nil {
 		if idx, hasIdx := st.sumFnIdx[st.sumFor]; hasIdx {
 			if st.sumReaders == nil {
 				st.sumReaders = map[*ssa.Function]*readerList{}
@@ -1206,7 +1517,8 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 		return k == evWrite || k == evRead || k == evReflectStruct || k == evRelease
 	}
 	s.releasesGlobal = g.releasesGlobal
-	st.movesParams(fn, g, s.movesParam)
+	moves := make([]bool, len(fn.Params))
+	st.movesParams(fn, g, moves)
 	for i, p := range fn.Params {
 		s.releaseParam[i] = i < len(g.releaseParams) && g.releaseParams[i]
 		if n := g.val(p); n != nil {
@@ -1220,7 +1532,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 					// Returned memory of the parameter links it to the result (the result's region
 					// holds the parameter's foreign event). An owned parameter has no foreign event to
 					// link by, so returning it stays a leak.
-					return s.isoParam[i]
+					return s.isIso(i)
 				}
 				return true
 			}
@@ -1235,8 +1547,16 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			// argument's event is in this parameter's region.
 			publishedAt := map[ssa.Instruction]bool{}
 			forwardedAt := map[ssa.Instruction]bool{}
+			hasCrosses := false
+			hasTransfer := false
 			for c := range g.region(n) {
 				for _, e := range c.Data {
+					if e.kind == evTransfer {
+						if !e.accountedTo(i) && !isCapContractTransferWhat(e.desc) {
+							hasCrosses = true
+						}
+						hasTransfer = true
+					}
 					if e.accountedTo(i) && e.instr != nil {
 						switch e.kind {
 						case evTransfer:
@@ -1261,13 +1581,20 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			s.readParam[i] = fwdHas(g, n, isRead)
 			s.reflectParam[i] = fwdHas(g, n, isReflect)
 			s.releaseParam[i] = s.releaseParam[i] || fwdHas(g, n, isRelease)
-			hasTransfer := regionHas(g, n, func(e event) bool { return e.kind == evTransfer })
-			s.crossesParam[i] = regionHas(g, n, func(e event) bool {
-				return e.kind == evTransfer && !e.accountedTo(i) && !isCapContractTransferWhat(e.desc)
-			})
-			if _, isSig := p.Type().Underlying().(*types.Signature); isSig && !s.isoParam[i] {
-				s.spawnParam[i] = hasTransfer
-				s.syncCallParam[i] = !s.spawnParam[i] && !s.leakParam[i] && isSyncCallParam(fn, p, st)
+			_, isSig := p.Type().Underlying().(*types.Signature)
+			if s.transferParam[i] == transferNone {
+				switch {
+				case isSig && hasTransfer:
+					s.transferParam[i] = transferSpawn
+				case moves[i]:
+					s.transferParam[i] = transferMove
+				case hasCrosses:
+					s.transferParam[i] = transferCrosses
+				}
+			}
+			s.severalParam[i] = hasTransfer && g.handsToSeveral(n)
+			if isSig && !s.isIso(i) {
+				s.syncCallParam[i] = !s.spawns(i) && !s.leakParam[i] && isSyncCallParam(fn, p, st)
 			}
 		} else {
 			s.syncCallParam[i] = false
@@ -1287,21 +1614,13 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			})
 			s.writeFree[j] = fwdHas(g, n, isWrite)
 			s.readFree[j] = fwdHas(g, n, isRead)
+			if held := g.valAt(fv, 1); held != nil {
+				s.writeHeld[j] = fwdHas(g, held, isWrite)
+				s.readHeld[j] = fwdHas(g, held, isRead)
+			}
 			s.reflectFree[j] = fwdHas(g, n, isReflect)
 			s.releaseFree[j] = s.releaseFree[j] || fwdHas(g, n, isRelease)
-			var xfers []event
-			regionScan(g, n, func(e event) bool {
-				if e.kind == evTransfer {
-					xfers = append(xfers, e)
-					return true
-				}
-				return false
-			})
-			if len(xfers) > 0 {
-				s.transferFree[j] = true
-				s.transferFreeWhat[j] = st.earliest(xfers).desc
-				s.transferFreeExits[j] = rangeOverFuncTransferExits(fn, g, xfers)
-			}
+			s.transferFree[j] = regionHas(g, n, func(e event) bool { return e.kind == evTransfer && !st.handsBack(g, e.instr) })
 		}
 	}
 	if obj, ok := fn.Object().(*types.Func); ok {
@@ -1515,135 +1834,31 @@ func fwdHas(g *graph, n *node, bad func(event) bool) bool {
 func sameSummary(a, b *summary) bool {
 	return a.fresh == b.fresh && a.releasesGlobal == b.releasesGlobal &&
 		slices.Equal(a.freshResult, b.freshResult) &&
-		slices.Equal(a.leakParam, b.leakParam) && slices.Equal(a.spawnParam, b.spawnParam) &&
+		slices.Equal(a.leakParam, b.leakParam) && slices.Equal(a.transferParam, b.transferParam) &&
 		slices.Equal(a.syncCallParam, b.syncCallParam) &&
-		slices.Equal(a.crossesParam, b.crossesParam) && slices.Equal(a.movesParam, b.movesParam) &&
 		slices.Equal(a.leakBesides, b.leakBesides) &&
 		slices.Equal(a.leakFree, b.leakFree) &&
 		slices.Equal(a.transferFree, b.transferFree) &&
-		sameExitSlices(a.transferFreeExits, b.transferFreeExits) &&
 		slices.Equal(a.writeParam, b.writeParam) && slices.Equal(a.writeFree, b.writeFree) &&
+		slices.Equal(a.severalParam, b.severalParam) &&
+		slices.Equal(a.writeHeld, b.writeHeld) && slices.Equal(a.readHeld, b.readHeld) &&
 		slices.Equal(a.readParam, b.readParam) && slices.Equal(a.readFree, b.readFree) &&
 		slices.Equal(a.reflectParam, b.reflectParam) && slices.Equal(a.reflectFree, b.reflectFree) &&
 		slices.Equal(a.releaseParam, b.releaseParam) && slices.Equal(a.releaseFree, b.releaseFree) &&
 		slices.Equal(a.links, b.links) &&
+		slices.Equal(a.callForwards, b.callForwards) &&
 		slices.Equal(a.chanReleaseParam, b.chanReleaseParam) && slices.Equal(a.chanMayCloseParam, b.chanMayCloseParam) &&
 		a.futureInit == b.futureInit && a.futureWait == b.futureWait
 }
 
-func sameExitSlices(a, b [][]int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !slices.Equal(a[i], b[i]) {
-			return false
+func mergeTransferKinds(prev, next []transferKind) []transferKind {
+	out := append([]transferKind(nil), next...)
+	for i := range out {
+		if i < len(prev) {
+			out[i] = mergeTransferKind(prev[i], out[i])
 		}
 	}
-	return true
-}
-
-// rangeOverFuncTransferExits returns the sorted positive jump$ exit codes reachable from xfers
-// inside a synthetic range-over-func yield closure when every path from every transfer exits via
-// `return false` with a known positive constant stored into the jump$ free variable. Returning nil
-// means a transfer may continue the loop (return true) or exit in an unknown way.
-func rangeOverFuncTransferExits(fn *ssa.Function, g *graph, xfers []event) []int {
-	if fn == nil || !strings.HasPrefix(fn.Synthetic, "range-over-func") || len(fn.FreeVars) == 0 {
-		return nil
-	}
-	jumpVar := fn.FreeVars[0]
-	if !strings.HasPrefix(jumpVar.Name(), "jump$") {
-		return nil
-	}
-	ptr, ok := jumpVar.Type().Underlying().(*types.Pointer)
-	if !ok || ptr.Elem().Underlying() != types.Typ[types.Int] {
-		return nil
-	}
-	codes := map[int]bool{}
-	type stateKey struct {
-		b       *ssa.BasicBlock
-		hasCode bool
-		code    int
-	}
-	for _, e := range xfers {
-		if e.instr == nil {
-			return nil
-		}
-		var startBlock *ssa.BasicBlock
-		var startIdx int
-		if e.caseBlock != nil {
-			startBlock = e.caseBlock
-			startIdx = 0
-		} else {
-			startBlock = e.instr.Block()
-			startIdx = g.idxOf(e.instr) + 1
-		}
-		if startBlock == nil {
-			return nil
-		}
-		type item struct {
-			b       *ssa.BasicBlock
-			from    int
-			hasCode bool
-			code    int
-		}
-		queue := []item{{b: startBlock, from: startIdx}}
-		seen := map[stateKey]bool{}
-		for head := 0; head < len(queue); head++ {
-			cur := queue[head]
-			hasCode, code := cur.hasCode, cur.code
-			for i := cur.from; i < len(cur.b.Instrs); i++ {
-				switch ins := cur.b.Instrs[i].(type) {
-				case *ssa.Store:
-					if ins.Addr == jumpVar {
-						if k, ok := constInt(ins.Val); ok {
-							hasCode, code = true, k
-						} else {
-							hasCode, code = false, 0
-						}
-					}
-				case *ssa.Return:
-					if len(ins.Results) != 1 || !isConstFalse(ins.Results[0]) {
-						return nil
-					}
-					if !hasCode || code <= 0 {
-						return nil
-					}
-					codes[code] = true
-				}
-			}
-			for _, succ := range cur.b.Succs {
-				k := stateKey{b: succ, hasCode: hasCode, code: code}
-				if !seen[k] {
-					seen[k] = true
-					queue = append(queue, item{b: succ, from: 0, hasCode: hasCode, code: code})
-				}
-			}
-		}
-	}
-	if len(codes) == 0 {
-		return nil
-	}
-	out := make([]int, 0, len(codes))
-	for c := range codes {
-		out = append(out, c)
-	}
-	slices.Sort(out)
 	return out
-}
-
-func constInt(v ssa.Value) (int, bool) {
-	c, ok := v.(*ssa.Const)
-	if !ok || c.Value == nil || c.Value.Kind() != constant.Int {
-		return 0, false
-	}
-	n, ok := constant.Int64Val(c.Value)
-	return int(n), ok
-}
-
-func isConstFalse(v ssa.Value) bool {
-	c, ok := v.(*ssa.Const)
-	return ok && c.Value != nil && c.Value.Kind() == constant.Bool && !constant.BoolVal(c.Value)
 }
 
 // orInto returns next with every flag prev set also set.
@@ -1772,7 +1987,11 @@ func (st *state) computeSummaries(fns []*ssa.Function) {
 				again := func(reader *ssa.Function) {
 					if !inQueue[reader] && len(reader.Blocks) > 0 {
 						inQueue[reader] = true
-						queue = append(queue, reader)
+						if reader == fn {
+							queue = slices.Insert(queue, 0, reader)
+						} else {
+							queue = append(queue, reader)
+						}
 					}
 				}
 				for _, caller := range callers[fn] {
@@ -1808,16 +2027,15 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.freshResult = andInto(prev.freshResult, next.freshResult)
 	out.leakParam = orInto(prev.leakParam, next.leakParam)
 	out.leakBesides = orInto(prev.leakBesides, next.leakBesides)
-	out.spawnParam = orInto(prev.spawnParam, next.spawnParam)
+	out.transferParam = mergeTransferKinds(prev.transferParam, next.transferParam)
 	out.syncCallParam = andInto(prev.syncCallParam, next.syncCallParam)
-	out.crossesParam = orInto(prev.crossesParam, next.crossesParam)
-	out.movesParam = orInto(prev.movesParam, next.movesParam)
 	out.leakFree = orInto(prev.leakFree, next.leakFree)
 	out.transferFree = orInto(prev.transferFree, next.transferFree)
-	out.transferFreeWhat = mergeTransferWhat(prev.transferFreeWhat, next.transferFreeWhat)
-	out.transferFreeExits = mergeTransferExits(prev.transferFree, prev.transferFreeExits, next.transferFree, next.transferFreeExits)
 	out.writeParam = orInto(prev.writeParam, next.writeParam)
 	out.writeFree = orInto(prev.writeFree, next.writeFree)
+	out.severalParam = orInto(prev.severalParam, next.severalParam)
+	out.writeHeld = orInto(prev.writeHeld, next.writeHeld)
+	out.readHeld = orInto(prev.readHeld, next.readHeld)
 	out.readParam = orInto(prev.readParam, next.readParam)
 	out.readFree = orInto(prev.readFree, next.readFree)
 	out.reflectParam = orInto(prev.reflectParam, next.reflectParam)
@@ -1840,48 +2058,6 @@ func mergePessimistic(prev, next *summary) *summary {
 		out.futureWait = ""
 	}
 	return &out
-}
-
-func mergeTransferWhat(prev, next []string) []string {
-	out := append([]string(nil), next...)
-	for i := range out {
-		if out[i] == "" && i < len(prev) {
-			out[i] = prev[i]
-		}
-	}
-	return out
-}
-
-func mergeTransferExits(prevHas []bool, prevExits [][]int, nextHas []bool, nextExits [][]int) [][]int {
-	out := make([][]int, len(nextExits))
-	for i := range out {
-		pHas := i < len(prevHas) && prevHas[i]
-		nHas := i < len(nextHas) && nextHas[i]
-		if !pHas && !nHas {
-			continue
-		}
-		var pe, ne []int
-		if i < len(prevExits) {
-			pe = prevExits[i]
-		}
-		if i < len(nextExits) {
-			ne = nextExits[i]
-		}
-		switch {
-		case pHas && !nHas:
-			out[i] = slices.Clone(pe)
-		case !pHas && nHas:
-			out[i] = slices.Clone(ne)
-		case len(pe) == 0 || len(ne) == 0:
-			// Either side may continue or exit in an unknown way -> top of lattice (nil).
-			out[i] = nil
-		default:
-			merged := slices.Concat(pe, ne)
-			slices.Sort(merged)
-			out[i] = slices.Compact(merged)
-		}
-	}
-	return out
 }
 
 // computeChanReleases finds channel parameters of fn that fn cleanly releases (sends or closes
@@ -1971,29 +2147,8 @@ func computeChanReleases(fn *ssa.Function, g *graph, st *state) ([]bool, []bool)
 				}
 			}
 		}
-		var accesses []ssa.Instruction
-		var defers []*ssa.Defer
-		if len(otherRegion) > 0 {
-			ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-				if _, dbg := ins.(*ssa.DebugRef); dbg {
-					return
-				}
-				var opBuf [8]*ssa.Value
-				for _, op := range ins.Operands(opBuf[:0]) {
-					if op == nil || *op == nil {
-						continue
-					}
-					if n := g.alias.Lookup(*op); n != nil && otherRegion[n] {
-						accesses = append(accesses, ins)
-						if d, ok := ins.(*ssa.Defer); ok {
-							defers = append(defers, d)
-						}
-						return
-					}
-				}
-			})
-		}
-		if !releasedClean(rels, accesses, defers) {
+		accesses, defers, ok := g.accessesTo(otherRegion)
+		if !ok || !releasedClean(rels, accesses, defers) {
 			continue
 		}
 		if releases == nil {

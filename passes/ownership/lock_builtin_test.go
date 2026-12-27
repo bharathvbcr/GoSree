@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/analysis/checker"
 
+	"github.com/bharathvbcr/gosree/internal/sharedstd/checker"
 	"github.com/bharathvbcr/gosree/passes/ownership"
 )
 

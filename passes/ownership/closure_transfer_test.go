@@ -149,7 +149,8 @@ func sendBeforeUseInBody(ch chan *Job) {
 }
 `
 		got3 := advDiagLines(t, src, "SAFE003")
-		wantLines := []string{"21:", "29:", "36:"}
+		// 27: the second element sends own again.
+		wantLines := []string{"21:", "27:", "29:", "36:"}
 		if len(got3) != len(wantLines) {
 			t.Fatalf("expected %d SAFE003 diagnostics, got %d: %v", len(wantLines), len(got3), got3)
 		}

@@ -77,9 +77,9 @@ func closureMove(ch chan *Job) {
 // closure that moves, invoked twice.
 func closureTwice(ch chan *Job) {
 	j := &Job{}
-	send := func() { ch <- j }
+	send := func() { ch <- j } // HIT(SAFE002): a closure that is not a goroutine body does not own its captures
 	send()
-	send() // HIT(SAFE003)
+	send()
 }
 
 // select with default: the send may not happen, but on the path where it does, the use races.

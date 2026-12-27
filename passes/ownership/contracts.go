@@ -516,7 +516,9 @@ type pubArgSpec struct {
 
 type transferArgSpec struct {
 	argIdx             int
-	what               string
+	kind               transferKind
+	slot               int
+	targetName         string
 	delegatedToCallers bool
 }
 
@@ -537,17 +539,21 @@ type resolvedCallContract struct {
 
 func (rc resolvedCallContract) alsoEscapes(i int) bool { return slices.Contains(rc.escapeArgs, i) }
 
+func (rc resolvedCallContract) transferArg(i int) (transferArgSpec, bool) {
+	for _, spec := range rc.transferArgs {
+		if spec.argIdx == i && !spec.delegatedToCallers {
+			return spec, true
+		}
+	}
+	return transferArgSpec{}, false
+}
+
 type indexedCallSite struct {
 	caller *ssa.Function
 	ins    ssa.CallInstruction
 }
 
-type callForwardRule struct {
-	targetParam int
-	methodName  string
-	slot        int
-	argParam    int
-}
+type callForwardRule = CallForwardRule
 
 type retForwardRule struct {
 	targetParam int
@@ -1018,10 +1024,10 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 					for slot, a := range cc.Args {
 						if pArg := paramFlowIndex(a, bodyFn); pArg >= 0 {
 							addCallForward(bodyFn, callForwardRule{
-								targetParam: pRecv,
-								methodName:  mName,
-								slot:        slot,
-								argParam:    pArg,
+								TargetParam: pRecv,
+								MethodName:  mName,
+								Slot:        slot,
+								ArgParam:    pArg,
 							})
 						}
 					}
@@ -1036,10 +1042,10 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 							for slot, a := range cc.Args {
 								if pArg := paramFlowIndex(a, bodyFn); pArg >= 0 {
 									addCallForward(bodyFn, callForwardRule{
-										targetParam: pRecv,
-										methodName:  mName,
-										slot:        slot,
-										argParam:    pArg,
+										TargetParam: pRecv,
+										MethodName:  mName,
+										Slot:        slot,
+										ArgParam:    pArg,
 									})
 								}
 							}
@@ -1052,10 +1058,10 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 				for slot, a := range cc.Args {
 					if pArg := paramFlowIndex(a, bodyFn); pArg >= 0 {
 						addCallForward(bodyFn, callForwardRule{
-							targetParam: pFn,
-							methodName:  "",
-							slot:        slot,
-							argParam:    pArg,
+							TargetParam: pFn,
+							MethodName:  "",
+							Slot:        slot,
+							ArgParam:    pArg,
 						})
 					}
 				}
@@ -1153,18 +1159,22 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 						}
 					}
 				}
-				for _, cf := range ci.callForwards[calleeBody] {
-					if cf.targetParam >= len(cc.Args) || cf.argParam >= len(cc.Args) {
+				calleeForwards := ci.callForwards[calleeBody]
+				if len(calleeForwards) == 0 {
+					calleeForwards = st.importedCallForwards(calleeBody)
+				}
+				for _, cf := range calleeForwards {
+					if cf.TargetParam >= len(cc.Args) || cf.ArgParam >= len(cc.Args) {
 						continue
 					}
-					outerTP := paramFlowIndex(cc.Args[cf.targetParam], bodyFn)
-					outerAP := paramFlowIndex(cc.Args[cf.argParam], bodyFn)
+					outerTP := paramFlowIndex(cc.Args[cf.TargetParam], bodyFn)
+					outerAP := paramFlowIndex(cc.Args[cf.ArgParam], bodyFn)
 					if outerTP >= 0 && outerAP >= 0 {
 						if addCallForward(bodyFn, callForwardRule{
-							targetParam: outerTP,
-							methodName:  cf.methodName,
-							slot:        cf.slot,
-							argParam:    outerAP,
+							TargetParam: outerTP,
+							MethodName:  cf.MethodName,
+							Slot:        cf.Slot,
+							ArgParam:    outerAP,
 						}) {
 							changed = true
 						}
@@ -1666,7 +1676,7 @@ func mergeCandidateOutcomes(cands []candOutcome, incomplete bool) (resolvedCallC
 	pubByIdx := map[int]pubAcc{}
 	var pubOrder []int
 
-	transferByIdx := map[int]string{}
+	transferByIdx := map[int]transferArgSpec{}
 	var transferOrder []int
 
 	for _, c := range cands {
@@ -1703,8 +1713,12 @@ func mergeCandidateOutcomes(cands []candOutcome, incomplete bool) (resolvedCallC
 			}
 		}
 		for _, tr := range c.transferArgs {
-			if _, exists := transferByIdx[tr.argIdx]; !exists {
-				transferByIdx[tr.argIdx] = tr.what
+			if prev, exists := transferByIdx[tr.argIdx]; exists {
+				if transferRank(tr.kind) > transferRank(prev.kind) {
+					transferByIdx[tr.argIdx] = tr
+				}
+			} else {
+				transferByIdx[tr.argIdx] = tr
 				transferOrder = append(transferOrder, tr.argIdx)
 			}
 		}
@@ -1724,16 +1738,13 @@ func mergeCandidateOutcomes(cands []candOutcome, incomplete bool) (resolvedCallC
 		})
 	}
 	sort.Ints(transferOrder)
-	transfers := make([]transferArgSpec, 0, len(transferOrder))
+	trSpecs := make([]transferArgSpec, 0, len(transferOrder))
 	for _, idx := range transferOrder {
-		transfers = append(transfers, transferArgSpec{
-			argIdx: idx,
-			what:   transferByIdx[idx],
-		})
+		trSpecs = append(trSpecs, transferByIdx[idx])
 	}
 	return resolvedCallContract{
 		publishArgs:        specs,
-		transferArgs:       transfers,
+		transferArgs:       trSpecs,
 		freshResult:        allFresh,
 		sharedReadOnlyLoad: sharedLoad,
 		suppressWrite:      allAtomic,
@@ -1893,12 +1904,163 @@ func (st *question) evalValueAsCallable(caller *ssa.Function, fnVal ssa.Value, c
 	return mergeCandidateOutcomes(cands, incomplete)
 }
 
-// forwardEffect reports what the callable target does with an argument handed to it in slot:
-// transferWhat is non-empty when any resolved target moves the argument (via spawners, //gosree:iso,
-// spawning, or crossing a goroutine boundary); keeps is true when any target may retain it or when
-// the target could not be followed to the end. Unknown targets only set keeps and never emit a
-// transfer.
-func (st *question) forwardEffect(caller *ssa.Function, target ssa.Value, slot int) (transferWhat string, keeps bool) {
+// importedCallForwards returns CallForwards imported from another package's FuncFact for fn.
+func (st *state) importedCallForwards(fn *ssa.Function) []CallForwardRule {
+	if st == nil || fn == nil {
+		return nil
+	}
+	bodyFn := canonicalBodyFn(fn)
+	if m := methodBehind(fn); m != nil {
+		bodyFn = canonicalBodyFn(m)
+	}
+	obj, ok := bodyFn.Object().(*types.Func)
+	if !ok || obj == nil {
+		return nil
+	}
+	origObj := obj.Origin()
+	if origObj.Pkg() == nil || origObj.Pkg() == st.pass.Pkg {
+		return nil
+	}
+	rules, known := st.forwardsSeen[bodyFn]
+	if !known {
+		rules = st.summary(bodyFn).callForwards
+		if st.forwardsSeen == nil {
+			st.forwardsSeen = map[*ssa.Function][]CallForwardRule{}
+		}
+		st.forwardsSeen[bodyFn] = rules
+	}
+	return rules
+}
+
+// callForwardsOf returns the callForwardRules for fn, consulting local contractIndex first and
+// falling back to imported FuncFact.CallForwards for cross-package helpers.
+func (st *state) callForwardsOf(fn *ssa.Function) []CallForwardRule {
+	if st == nil || fn == nil {
+		return nil
+	}
+	bodyFn := canonicalBodyFn(fn)
+	if m := methodBehind(fn); m != nil {
+		bodyFn = canonicalBodyFn(m)
+	}
+	if st.contracts != nil {
+		if rules := st.contracts.callForwards[bodyFn]; len(rules) > 0 {
+			return rules
+		}
+	}
+	return st.importedCallForwards(bodyFn)
+}
+
+// mayBeWaitedFor reports whether v, a value that starts a goroutine or a callback that one runs, has something
+// a caller can wait on for that goroutine: it is or captures a channel or a WaitGroup, or a struct with one, or
+// it is a function that uses such a package variable.
+func (st *state) mayBeWaitedFor(v ssa.Value) bool {
+	v = spawners.UnwrapBoxed(v)
+	waits := func(t types.Type) bool {
+		for {
+			if isJoinObject(t) || carriesSync(t, nil) {
+				return true
+			}
+			p, ok := t.Underlying().(*types.Pointer)
+			if !ok {
+				return false
+			}
+			t = p.Elem()
+		}
+	}
+	if waits(v.Type()) {
+		return true
+	}
+	fn, _ := v.(*ssa.Function)
+	if mc, ok := v.(*ssa.MakeClosure); ok {
+		fn, _ = mc.Fn.(*ssa.Function)
+		if slices.ContainsFunc(mc.Bindings, func(b ssa.Value) bool { return waits(b.Type()) }) {
+			return true
+		}
+	}
+	if fn == nil {
+		return true
+	}
+	found := false
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+		for _, op := range ins.Operands(nil) {
+			if g, ok := (*op).(*ssa.Global); ok && waits(g.Type()) {
+				found = true
+			}
+		}
+	})
+	return found
+}
+
+// forwardTargetEffect evaluates what invoking target (or methodName on target) does to the
+// argument passed at slot: whether any resolved callee transfers it (and with what transferKind
+// and target name) and whether any callee may keep/escape it.
+func (st *question) forwardTargetEffect(caller *ssa.Function, target ssa.Value, methodName string, slot int) (kind transferKind, targetName string, keeps bool) {
+	if methodName != "" {
+		keeps = true
+		if target != nil {
+			allFound := false
+			if st.ssa != nil && st.ssa.Pkg != nil && st.ssa.Pkg.Prog != nil {
+				q := st.ask()
+				concretes, incomplete := q.resolveInterfaceTypes(caller, target)
+				if q.cut && st.interfaceMethodMayTransfer(target.Type(), methodName) {
+					// Worth a report only if something suggests that the method transfers.
+					st.cut = true
+				}
+				allFound = !incomplete && len(concretes) > 0
+				anyLeaks := false
+				for _, ct := range concretes {
+					sel := st.ssa.Pkg.Prog.MethodSets.MethodSet(ct).Lookup(st.pass.Pkg, methodName)
+					if sel == nil {
+						allFound = false
+						continue
+					}
+					mObj, ok := sel.Obj().(*types.Func)
+					if !ok {
+						allFound = false
+						continue
+					}
+					if fullName, sp, isSp := spawners.LookupFunc(mObj); isSp && (sp.CallbackArg-1 == slot || slices.Contains(sp.PayloadArgs, slot+1)) {
+						if transferRank(transferSpawn) > transferRank(kind) {
+							kind = transferSpawn
+							targetName = fullName
+						}
+						anyLeaks = true
+					}
+					if mFn := st.ssa.Pkg.Prog.FuncValue(mObj.Origin()); mFn != nil {
+						s := st.summary(mFn)
+						tk := s.transferKind(slot + 1)
+						if tk == transferMove && isStdlibFunc(mFn) {
+							tk = transferCrosses
+						}
+						if tk.emitsTransfer() && transferRank(tk) > transferRank(kind) {
+							kind = tk
+							targetName = calleeName(mFn)
+						}
+						if s.leaks(slot+1) || tk.emitsTransfer() {
+							anyLeaks = true
+						}
+					} else {
+						allFound = false
+					}
+				}
+				keeps = !allFound || anyLeaks || kind != transferNone
+			}
+			// What the interface says is the sum of what every method behind it does, so it is for a
+			// receiver that is not known.
+			if imf := st.interfaceMethodContract(target.Type(), methodName); imf != nil && !allFound && kind == transferNone {
+				switch {
+				case slot >= 0 && slot < len(imf.Iso) && imf.Iso[slot]:
+					kind = transferIso
+					targetName = methodName
+				case slot >= 0 && slot < len(imf.Spawns) && imf.Spawns[slot]:
+					kind = transferSpawn
+					targetName = methodName
+				}
+			}
+		}
+		return kind, targetName, keeps
+	}
+
 	leaves, incomplete := st.origins(caller, target)
 	if incomplete || len(leaves) == 0 {
 		keeps = true
@@ -1920,45 +2082,33 @@ func (st *question) forwardEffect(caller *ssa.Function, target ssa.Value, slot i
 			shift = 1
 		}
 		if obj, ok := fn.Object().(*types.Func); ok {
-			if spName, sp, ok := spawners.LookupFunc(obj); ok {
-				if sp.CallbackArg == slot+shift {
-					if transferWhat == "" {
-						transferWhat = "started on a goroutine by " + spName
-					}
-					continue
+			if fullName, sp, isSp := spawners.LookupFunc(obj); isSp && (sp.CallbackArg == slot+shift || slices.Contains(sp.PayloadArgs, slot+shift)) {
+				if transferRank(transferSpawn) > transferRank(kind) {
+					kind = transferSpawn
+					targetName = fullName
 				}
-				if slices.Contains(sp.PayloadArgs, slot+shift) {
-					if transferWhat == "" {
-						transferWhat = "passed to a goroutine started by " + spName
-					}
-					continue
-				}
+				keeps = true
+				continue
 			}
 		}
 		targetFn := fn
 		if m := methodBehind(fn); m != nil {
 			targetFn = m
 		}
-		name := calleeName(targetFn)
 		s := st.summary(fn)
-		switch {
-		case s.isIso(slot):
-			if transferWhat == "" {
-				transferWhat = fmt.Sprintf("passed to owned parameter %d of %s", slot+shift, name)
-			}
-		case s.spawns(slot):
-			if transferWhat == "" {
-				transferWhat = "started on a goroutine by " + name
-			}
-		case s.moves(slot) && !isStdlibFunc(fn):
-			if transferWhat == "" {
-				transferWhat = "passed to " + name + ", which passes it to a goroutine"
-			}
-		case isBoundMethodWrapper(fn) || isMethodThunk(fn) || s.leaks(slot):
+		tk := s.transferKind(slot)
+		if tk == transferMove && isStdlibFunc(fn) {
+			tk = transferCrosses
+		}
+		if tk.emitsTransfer() && transferRank(tk) > transferRank(kind) {
+			kind = tk
+			targetName = calleeName(targetFn)
+		}
+		if isBoundMethodWrapper(fn) || isMethodThunk(fn) || s.leaks(slot) || tk.emitsTransfer() {
 			keeps = true
 		}
 	}
-	return transferWhat, keeps
+	return kind, targetName, keeps
 }
 
 func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, callArgs []ssa.Value, bound bool, depth int) candOutcome {
@@ -1994,7 +2144,7 @@ func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, 
 	if m := methodBehind(fn); m != nil {
 		bodyFn = canonicalBodyFn(m)
 	}
-	if st.contracts == nil || bodyFn == nil {
+	if bodyFn == nil {
 		return candOutcome{}
 	}
 
@@ -2003,11 +2153,14 @@ func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, 
 	// may return is fresh or a forward's result (retFreshButForwards), and every forward returns
 	// a fresh value at this call. A forward that has no answer here counts against it.
 	forwardsFresh := false
-	// Forwarded higher-order/interface parameter contracts evaluated against caller's actual arguments.
+	// Forwarded higher-order/interface parameter contracts and transfer effects evaluated against
+	// caller's actual arguments (for both local and imported helpers).
 	if len(callArgs) > 0 {
-		for _, cf := range st.contracts.callForwards[bodyFn] {
-			tIdx := cf.targetParam
-			aIdx := cf.argParam
+		cb := canonicalBodyFn(caller)
+		imported := st.contracts == nil || len(st.contracts.callForwards[bodyFn]) == 0
+		for _, cf := range st.callForwardsOf(bodyFn) {
+			tIdx := cf.TargetParam
+			aIdx := cf.ArgParam
 			if bound {
 				tIdx--
 				aIdx--
@@ -2018,114 +2171,127 @@ func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, 
 				}
 				continue
 			}
-			var inner resolvedCallContract
-			var hasInner bool
-			if cf.methodName != "" {
-				if io, ok := st.evalInterfaceMethodContract(caller, callArgs[tIdx], cf.methodName, nil, 1); ok {
-					inner, hasInner = mergeCandidateOutcomes([]candOutcome{io}, false)
-				}
-			} else {
-				inner, hasInner = st.evalValueAsCallable(caller, callArgs[tIdx], nil, depth+1)
-			}
-			// When the target and the argument are both parameters of caller, and the index holds
-			// the rule that follows for caller, the question is not caller's to answer: each call
-			// of caller answers it for its own target, by that rule.
-			cb := canonicalBodyFn(caller)
+			// When the target and argument are both parameters of caller and caller itself holds
+			// the forwarded rule, delegate resolution to caller's callers.
 			delegated := false
 			if outerT, outerA := paramFlowIndex(callArgs[tIdx], cb), paramFlowIndex(callArgs[aIdx], cb); outerT >= 0 && outerA >= 0 &&
-				slices.Contains(st.contracts.callForwards[cb], callForwardRule{targetParam: outerT, methodName: cf.methodName, slot: cf.slot, argParam: outerA}) {
+				slices.Contains(st.callForwardsOf(cb), callForwardRule{TargetParam: outerT, MethodName: cf.MethodName, Slot: cf.Slot, ArgParam: outerA}) {
 				delegated = true
 			}
-			applyForwardEffect := func() {
-				if delegated {
-					return
-				}
-				if cf.methodName != "" {
-					out.escapeArgs = append(out.escapeArgs, aIdx)
-					return
-				}
-				transferWhat, keeps := st.forwardEffect(caller, callArgs[tIdx], cf.slot)
-				if transferWhat != "" {
-					out.transferArgs = append(out.transferArgs, transferArgSpec{
-						argIdx: aIdx,
-						what:   transferWhat,
-					})
-					out.matched = true
-				} else if keeps {
-					out.escapeArgs = append(out.escapeArgs, aIdx)
-				}
-			}
-			if !hasInner {
-				applyForwardEffect()
-				continue
-			}
-			publishes := false
-			for _, p := range inner.publishArgs {
-				if p.argIdx == cf.slot {
-					out.publishArgs = append(out.publishArgs, pubArgSpec{
-						argIdx:       aIdx,
-						what:         p.what,
-						freezesToImm: p.freezesToImm,
-					})
-					out.matched = true
-					publishes = true
-				}
-			}
-			transfers := false
-			for _, tr := range inner.transferArgs {
-				if tr.argIdx == cf.slot {
-					out.transferArgs = append(out.transferArgs, transferArgSpec{
-						argIdx: aIdx,
-						what:   tr.what,
-					})
-					out.matched = true
-					transfers = true
-				}
-			}
-			if inner.alsoEscapes(cf.slot) {
-				out.escapeArgs = append(out.escapeArgs, aIdx)
-			} else if !publishes && !transfers {
-				applyForwardEffect()
-			}
-		}
-		forwardsFresh = st.contracts.retFreshButForwards[bodyFn] && len(st.contracts.retForwards[bodyFn]) > 0
-		for _, rf := range st.contracts.retForwards[bodyFn] {
-			tIdx := rf.targetParam
-			if bound {
-				tIdx--
-			}
-			if tIdx < 0 || tIdx >= len(callArgs) {
-				forwardsFresh = false
-				continue
+			// Where a trace for a helper of another package is cut, the argument is taken as kept, as it
+			// is where a helper has no rules. The cut is no reason for a report of its own.
+			q := st
+			if imported {
+				q = st.ask()
 			}
 			var inner resolvedCallContract
 			var hasInner bool
-			if rf.methodName != "" {
-				if io, ok := st.evalInterfaceMethodContract(caller, callArgs[tIdx], rf.methodName, nil, 1); ok {
+			if cf.MethodName != "" {
+				if io, ok := q.evalInterfaceMethodContract(caller, callArgs[tIdx], cf.MethodName, nil, 1); ok {
 					inner, hasInner = mergeCandidateOutcomes([]candOutcome{io}, false)
 				}
 			} else {
-				inner, hasInner = st.evalValueAsCallable(caller, callArgs[tIdx], nil, depth+1)
+				inner, hasInner = q.evalValueAsCallable(caller, callArgs[tIdx], nil, depth+1)
 			}
-			if !hasInner {
-				forwardsFresh = false
+			publishes := false
+			transferred := false
+			if hasInner {
+				for _, p := range inner.publishArgs {
+					if p.argIdx == cf.Slot {
+						out.publishArgs = append(out.publishArgs, pubArgSpec{
+							argIdx:       aIdx,
+							what:         p.what,
+							freezesToImm: p.freezesToImm,
+						})
+						out.matched = true
+						publishes = true
+					}
+				}
+				for _, tr := range inner.transferArgs {
+					if tr.argIdx == cf.Slot {
+						out.transferArgs = append(out.transferArgs, transferArgSpec{
+							argIdx:     aIdx,
+							kind:       tr.kind,
+							slot:       tr.slot,
+							targetName: tr.targetName,
+						})
+						out.matched = true
+						transferred = true
+					}
+				}
+			}
+			if delegated {
+				if hasInner && inner.alsoEscapes(cf.Slot) {
+					out.escapeArgs = append(out.escapeArgs, aIdx)
+				}
 				continue
 			}
-			if inner.sharedReadOnlyLoad {
-				out.sharedReadOnlyLoad = true
-				if out.displayName == "" {
-					out.displayName = inner.displayName
+			if !publishes && !transferred {
+				fwdKind, fwdTarget, fwdKeeps := q.forwardTargetEffect(caller, callArgs[tIdx], cf.MethodName, cf.Slot)
+				if fwdKind == transferSpawn && (cf.MethodName != "" || imported) && (st.mayBeWaitedFor(callArgs[tIdx]) || st.mayBeWaitedFor(callArgs[aIdx])) {
+					// joins does not follow a forward, so it cannot tell whether this goroutine is waited for.
+					fwdKind, fwdKeeps = transferNone, true
 				}
-				out.matched = true
+				if fwdKind != transferNone {
+					out.transferArgs = append(out.transferArgs, transferArgSpec{
+						argIdx:     aIdx,
+						kind:       fwdKind,
+						slot:       cf.Slot,
+						targetName: fwdTarget,
+					})
+					out.matched = true
+					transferred = true
+				}
+				if !transferred && (fwdKeeps || (hasInner && inner.alsoEscapes(cf.Slot))) {
+					out.escapeArgs = append(out.escapeArgs, aIdx)
+				}
+			} else if (hasInner && inner.alsoEscapes(cf.Slot)) || (imported && q.cut) {
+				out.escapeArgs = append(out.escapeArgs, aIdx)
 			}
-			if !inner.freshResult {
-				forwardsFresh = false
+		}
+		if st.contracts != nil {
+			forwardsFresh = st.contracts.retFreshButForwards[bodyFn] && len(st.contracts.retForwards[bodyFn]) > 0
+			for _, rf := range st.contracts.retForwards[bodyFn] {
+				tIdx := rf.targetParam
+				if bound {
+					tIdx--
+				}
+				if tIdx < 0 || tIdx >= len(callArgs) {
+					forwardsFresh = false
+					continue
+				}
+				var inner resolvedCallContract
+				var hasInner bool
+				if rf.methodName != "" {
+					if io, ok := st.evalInterfaceMethodContract(caller, callArgs[tIdx], rf.methodName, nil, 1); ok {
+						inner, hasInner = mergeCandidateOutcomes([]candOutcome{io}, false)
+					}
+				} else {
+					inner, hasInner = st.evalValueAsCallable(caller, callArgs[tIdx], nil, depth+1)
+				}
+				if !hasInner {
+					forwardsFresh = false
+					continue
+				}
+				if inner.sharedReadOnlyLoad {
+					out.sharedReadOnlyLoad = true
+					if out.displayName == "" {
+						out.displayName = inner.displayName
+					}
+					out.matched = true
+				}
+				if !inner.freshResult {
+					forwardsFresh = false
+				}
 			}
 		}
 	}
 	if forwardsFresh {
 		out.freshResult = true
 		out.matched = true
+	}
+	if st.contracts == nil {
+		return out
 	}
 	for _, dp := range st.contracts.directPublish[bodyFn] {
 		idx := dp.argIdx
@@ -2243,47 +2409,81 @@ type sharedLoadOrigin struct {
 	pos  token.Pos
 }
 
+// sharedPart is loaded shared memory that a value leads to: what the value itself points to when path
+// is nil, else what the field or element of it that path selects points to.
+//
+//	count(entry{"index", current.Load()}) // the argument has a part with the path to its field
+type sharedPart struct {
+	path *accessPath
+	orig sharedLoadOrigin
+}
+
+// sharedAt answers what loaded shared memory path p from v leads to. A part with a nil path is what p
+// itself leads to; another says which part of a struct at the end of p it is, where p ends at an
+// interface that holds the struct.
+type sharedAt func(v ssa.Value, p *accessPath) []sharedPart
+
+// sharedPartBudget is how many parts are kept for one value, and how many interface values one question
+// is followed into (boxes). A recursive function that puts its argument into two fields of a new struct
+// doubles the parts at every turn:
+//
+//	func grow(x any, n int) any { ...; return grow(node{l: x, r: x}, n-1) }
+//
+// Past the budget the whole value is taken to be shared, which reports more and never less; a question
+// that has more interface values to look into is reported as cut (sharedLoadCut).
+var sharedPartBudget = 256
+
 // checkSharedLoadWrites enforces the read-only `\imm` capability on values loaded from shared
 // concurrent containers (`(*sync/atomic.Pointer[T]).Load`/`Swap`, `(*sync/atomic.Value).Load`/`Swap`,
 // `(*sync.Map).Load`/`LoadAndDelete`/`LoadOrStore`/`Swap`) across static, closure, higher-order,
 // and interface dispatch.
 func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
-	shared := map[*ssa.Function]map[ssa.Value]sharedLoadOrigin{}
+	shared := map[*ssa.Function]map[ssa.Value][]sharedPart{}
 	var order []*ssa.Function // the functions that hold shared values, as they first did
 	var queue []*ssa.Function
 	enqueued := map[*ssa.Function]bool{}
 
-	add := func(fn *ssa.Function, v ssa.Value, orig sharedLoadOrigin) {
-		if fn == nil || v == nil || st.cls.Shareable(v.Type()) {
+	add := func(fn *ssa.Function, v ssa.Value, parts []sharedPart) {
+		if fn == nil || v == nil || len(parts) == 0 || st.cls.Shareable(v.Type()) {
 			return
 		}
 		if shared[fn] == nil {
-			shared[fn] = map[ssa.Value]sharedLoadOrigin{}
+			shared[fn] = map[ssa.Value][]sharedPart{}
 			order = append(order, fn)
 		}
-		if _, exists := shared[fn][v]; exists {
+		known := len(shared[fn][v])
+		for _, part := range parts {
+			// The first origin found for a part is the one reported.
+			if !slices.ContainsFunc(shared[fn][v], func(have sharedPart) bool {
+				_, in := part.path.under(have.path)
+				return in
+			}) {
+				shared[fn][v] = append(shared[fn][v], part)
+			}
+		}
+		if len(shared[fn][v]) == known {
 			return
 		}
-		shared[fn][v] = orig
+		shared[fn][v] = foldParts(shared[fn][v])
 		if !enqueued[fn] {
 			enqueued[fn] = true
 			queue = append(queue, fn)
 		}
 	}
 
-	seedCallResult := func(fn *ssa.Function, callIns *ssa.Call, orig sharedLoadOrigin) {
+	seedCallResult := func(fn *ssa.Function, callIns *ssa.Call, parts []sharedPart) {
 		if _, isTuple := callIns.Type().(*types.Tuple); isTuple {
 			if callIns.Referrers() == nil {
 				return
 			}
 			for _, ref := range *callIns.Referrers() {
 				if ext, ok := ref.(*ssa.Extract); ok && ext.Tuple == callIns && ext.Index == 0 {
-					add(fn, ext, orig)
+					add(fn, ext, parts)
 				}
 			}
 			return
 		}
-		add(fn, callIns, orig)
+		add(fn, callIns, parts)
 	}
 
 	for _, fn := range fns {
@@ -2314,10 +2514,10 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 			if desc == "" {
 				desc = "shared atomic load"
 			}
-			seedCallResult(fn, callIns, sharedLoadOrigin{
+			seedCallResult(fn, callIns, []sharedPart{{orig: sharedLoadOrigin{
 				desc: desc,
 				pos:  callIns.Pos(),
-			})
+			}}})
 		})
 	}
 	if len(queue) == 0 {
@@ -2362,18 +2562,13 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 	process := func(fn *ssa.Function, emitting bool) {
 		add, emit, seedCallResult := add, emit, seedCallResult
 		if emitting {
-			add = func(*ssa.Function, ssa.Value, sharedLoadOrigin) {}
-			seedCallResult = func(*ssa.Function, *ssa.Call, sharedLoadOrigin) {}
+			add = func(*ssa.Function, ssa.Value, []sharedPart) {}
+			seedCallResult = func(*ssa.Function, *ssa.Call, []sharedPart) {}
 		} else {
 			emit = func(ssa.Instruction, sharedLoadOrigin, string) {}
 		}
-		origins := shared[fn]
-		roots := make(map[ssa.Value]string, len(origins))
-		for v, o := range origins {
-			roots[v] = o.desc
-		}
-		rootOf := func(v ssa.Value) (ssa.Value, bool) {
-			return st.sharedLoadRoot(v, roots)
+		at := func(v ssa.Value, p *accessPath) []sharedPart {
+			return st.sharedLoadAt(v, p, shared[fn])
 		}
 
 		bodyFn := canonicalBodyFn(fn)
@@ -2388,8 +2583,7 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 				if _, guarded := st.slotOf(w.addr); guarded {
 					return
 				}
-				if root, ok := rootOf(w.addr); ok {
-					orig := origins[root]
+				if orig, ok := written(at(w.addr, nil)); ok {
 					emit(ins, orig, fmt.Sprintf(
 						"write through shared value loaded from %s%s; published atomic values are read-only once shared",
 						orig.desc, st.at(orig.pos)))
@@ -2397,11 +2591,10 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 				return
 			}
 			if ret, ok := ins.(*ssa.Return); ok && len(ret.Results) > 0 && !hasRetForward && st.contracts != nil {
-				if root, ok := rootOf(ret.Results[0]); ok {
-					orig := origins[root]
+				if parts := st.sharedParts(ret.Results[0], at); len(parts) > 0 {
 					for _, site := range st.contracts.callSitesOf[bodyFn] {
 						if callIns, ok := site.ins.(*ssa.Call); ok {
-							seedCallResult(site.caller, callIns, orig)
+							seedCallResult(site.caller, callIns, parts)
 						}
 					}
 				}
@@ -2416,27 +2609,27 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 				// Every closure the argument may be: the callee may call any of them.
 				for _, mc := range closureCandidates(a) {
 					if argFn, ok := mc.Fn.(*ssa.Function); ok && len(argFn.Blocks) > 0 && st.followable(argFn) {
-						st.forwardShared(ins, argFn, nil, mc.Bindings, origins, rootOf, add, emit)
+						st.forwardShared(ins, argFn, nil, mc.Bindings, at, add, emit)
 						for j, b := range mc.Bindings {
-							if root, ok := rootOf(b); ok && j < len(argFn.FreeVars) {
-								add(argFn, argFn.FreeVars[j], origins[root])
+							if j < len(argFn.FreeVars) {
+								add(argFn, argFn.FreeVars[j], st.sharedParts(b, at))
 							}
 						}
 					}
 				}
 			}
 			if cc.IsInvoke() {
-				st.propagateSharedToMethods(ins, fn, cc, origins, rootOf, add, emit)
+				st.propagateSharedToMethods(ins, fn, cc, at, add, emit)
 				return
 			}
 			callee, bindings := directCallee(cc.Value)
 			if callee != nil {
-				st.propagateSharedToCallee(ins, cc, callee, bindings, origins, rootOf, add, emit)
+				st.propagateSharedToCallee(ins, cc, callee, bindings, at, add, emit)
 				return
 			}
 			q := st.ask()
 			leaves, _ := q.origins(fn, cc.Value)
-			if q.cut && slices.ContainsFunc(cc.Args, func(a ssa.Value) bool { _, shared := rootOf(a); return shared }) {
+			if q.cut && slices.ContainsFunc(cc.Args, func(a ssa.Value) bool { return len(st.sharedParts(a, at)) > 0 }) {
 				// The callees found are checked below; the ones the trace did not get to are not.
 				st.report(posOf(ins, ins), ImmCut, fmt.Sprintf(
 					"which functions the value called here may be could not be followed to the end (it comes through more than %d steps or from more than %d values), so what the ones not reached write through the shared value passed to them is not checked",
@@ -2445,10 +2638,10 @@ func (st *state) checkSharedLoadWrites(fns []*ssa.Function) {
 			for _, lf := range leaves {
 				switch x := lf.v.(type) {
 				case *ssa.Function:
-					st.propagateSharedToCallee(ins, cc, x, nil, origins, rootOf, add, emit)
+					st.propagateSharedToCallee(ins, cc, x, nil, at, add, emit)
 				case *ssa.MakeClosure:
 					if mcFn, ok := x.Fn.(*ssa.Function); ok {
-						st.propagateSharedToCallee(ins, cc, mcFn, x.Bindings, origins, rootOf, add, emit)
+						st.propagateSharedToCallee(ins, cc, mcFn, x.Bindings, at, add, emit)
 					}
 				}
 			}
@@ -2473,9 +2666,8 @@ func (st *state) propagateSharedToCallee(
 	cc *ssa.CallCommon,
 	callee *ssa.Function,
 	bindings []ssa.Value,
-	origins map[ssa.Value]sharedLoadOrigin,
-	rootOf func(ssa.Value) (ssa.Value, bool),
-	add func(*ssa.Function, ssa.Value, sharedLoadOrigin),
+	at sharedAt,
+	add func(*ssa.Function, ssa.Value, []sharedPart),
 	emit func(ssa.Instruction, sharedLoadOrigin, string),
 ) {
 	callee = canonicalBodyFn(callee)
@@ -2483,7 +2675,7 @@ func (st *state) propagateSharedToCallee(
 		return
 	}
 	// What a synthesised wrapper forwards to is checked here, at the call that enters it.
-	st.forwardShared(ins, callee, cc.Args, bindings, origins, rootOf, add, emit)
+	st.forwardShared(ins, callee, cc.Args, bindings, at, add, emit)
 	if len(callee.Blocks) == 0 || !st.followable(callee) {
 		sum := st.summary(callee)
 		if sum.pessimistic {
@@ -2496,8 +2688,9 @@ func (st *state) propagateSharedToCallee(
 			if _, guarded := st.slotOf(a); guarded {
 				continue
 			}
-			if root, ok := rootOf(a); ok {
-				orig := origins[root]
+			// The summary does not say which part of a struct the callee writes through.
+			if parts := st.sharedParts(a, at); len(parts) > 0 {
+				orig := parts[0].orig
 				emit(ins, orig, fmt.Sprintf(
 					"shared value loaded from %s%s is passed to %s, which writes it; published atomic values are read-only once shared",
 					orig.desc, st.at(orig.pos), calleeName(callee)))
@@ -2510,18 +2703,123 @@ func (st *state) propagateSharedToCallee(
 		if i >= len(callee.Params) {
 			break
 		}
-		if root, ok := rootOf(a); ok {
-			add(callee, callee.Params[i], origins[root])
-		}
+		add(callee, callee.Params[i], st.sharedParts(a, at))
 	}
 	for j, b := range bindings {
-		if root, ok := rootOf(b); ok && j < len(callee.FreeVars) {
-			add(callee, callee.FreeVars[j], origins[root])
+		if j < len(callee.FreeVars) {
+			add(callee, callee.FreeVars[j], st.sharedParts(b, at))
 		}
 	}
 }
 
-func (st *state) sharedLoadRoot(v ssa.Value, roots map[ssa.Value]string) (ssa.Value, bool) {
+// written returns the origin of the memory a write goes to, from what sharedAt says of its address.
+func written(parts []sharedPart) (sharedLoadOrigin, bool) {
+	for _, part := range parts {
+		if part.path == nil {
+			return part.orig, true
+		}
+	}
+	return sharedLoadOrigin{}, false
+}
+
+// sharedParts returns the loaded shared memory that v, a value handed on, gives whoever gets it: what v
+// points to, or for a struct or array what its fields and elements point to, also in an interface.
+func (st *state) sharedParts(v ssa.Value, at sharedAt) []sharedPart {
+	if st.sharedLoadExempt(v) {
+		return nil
+	}
+	for {
+		if m, ok := v.(*ssa.MakeInterface); ok {
+			v = m.X
+		} else if c, ok := v.(*ssa.ChangeInterface); ok {
+			v = c.X
+		} else {
+			break
+		}
+	}
+	parts := valueParts(v.Type())
+	if len(parts) > sharedPartBudget {
+		if orig, ok := written(at(v, nil)); ok {
+			return []sharedPart{{orig: orig}}
+		}
+	}
+	var out []sharedPart
+	for _, part := range parts {
+		// An interface that is taken for shareable, such as error, may hold memory that is not, and so
+		// may a struct made of such interfaces.
+		if !types.IsInterface(part.t) && st.cls.Shareable(part.t) {
+			continue
+		}
+		for _, s := range at(v, part.path) {
+			out = append(out, sharedPart{part.then(s.path), s.orig})
+		}
+		if len(out) > sharedPartBudget {
+			break
+		}
+	}
+	return foldParts(out)
+}
+
+// foldParts returns parts, or the whole value for them when there are more than sharedPartBudget.
+func foldParts(parts []sharedPart) []sharedPart {
+	if len(parts) > sharedPartBudget {
+		return []sharedPart{{orig: parts[0].orig}}
+	}
+	return parts
+}
+
+// sharedLoadAt is sharedAt for a function in which shared holds what is known to lead to loaded shared
+// memory.
+func (st *state) sharedLoadAt(v ssa.Value, p *accessPath, shared map[ssa.Value][]sharedPart) []sharedPart {
+	left := sharedPartBudget
+	return st.sharedLoadIn(v, p, shared, map[*ssa.MakeInterface]bool{}, &left)
+}
+
+// sharedLoadIn is sharedLoadAt with the interface values that are being looked into, so that a loop ends,
+// and how many more may be.
+func (st *state) sharedLoadIn(v ssa.Value, p *accessPath, shared map[ssa.Value][]sharedPart, in map[*ssa.MakeInterface]bool, left *int) []sharedPart {
+	if st.sharedLoadExempt(v) {
+		return nil
+	}
+	var out []sharedPart
+	// The structs put in an interface that p ends at. A walk goes on into one for the whole struct, and
+	// not for what its fields point to.
+	var boxes []*ssa.MakeInterface
+	st.sharedLoadWalk().each(v, p, func(v ssa.Value, p *accessPath) (done, stop bool) {
+		if m, ok := v.(*ssa.MakeInterface); ok && p == nil && !in[m] && composite(m.X.Type()) && !slices.Contains(boxes, m) {
+			boxes = append(boxes, m)
+		}
+		for _, part := range shared[v] {
+			if _, ok := p.under(part.path); ok {
+				out = []sharedPart{{orig: part.orig}}
+				return true, true
+			}
+			if rest, ok := part.path.under(p); ok {
+				out = append(out, sharedPart{rest, part.orig})
+			}
+		}
+		return false, false
+	})
+	if _, whole := written(out); whole {
+		return out
+	}
+	for _, m := range boxes {
+		if *left == 0 {
+			st.sharedLoadWalk().cut = true
+			break
+		}
+		*left--
+		in[m] = true
+		out = append(out, st.sharedParts(m.X, func(v ssa.Value, p *accessPath) []sharedPart {
+			return st.sharedLoadIn(v, p, shared, in, left)
+		})...)
+		delete(in, m)
+	}
+	return foldParts(out)
+}
+
+// sharedLoadExempt reports whether writes through v are left to other checks.
+func (st *state) sharedLoadExempt(v ssa.Value) bool {
 	// If v passes through an interface assertion/extraction to a shareable or //gosree:imm type,
 	// stop here: shareable payloads are safe to use concurrently and checkImmStores already owns
 	// //gosree:imm field checks.
@@ -2533,13 +2831,13 @@ func (st *state) sharedLoadRoot(v ssa.Value, roots map[ssa.Value]string) (ssa.Va
 		switch cur.(type) {
 		case *ssa.TypeAssert, *ssa.ChangeInterface, *ssa.Extract:
 			if st.cls.Shareable(cur.Type()) {
-				return nil, false
+				return true
 			}
 		}
 		switch x := cur.(type) {
 		case *ssa.FieldAddr:
 			if _, guarded := st.guardedAt(x); guarded {
-				return nil, false
+				return true
 			}
 			cur = x.X
 		case *ssa.IndexAddr:
@@ -2556,7 +2854,7 @@ func (st *state) sharedLoadRoot(v ssa.Value, roots map[ssa.Value]string) (ssa.Va
 			cur = nil
 		}
 	}
-	return st.sharedLoadWalk().root(v, roots)
+	return false
 }
 
 // takesAddress reports whether ins uses addr, the address of a variable or of a part of one, for

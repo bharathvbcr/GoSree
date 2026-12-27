@@ -273,7 +273,7 @@ func TestParseObjdumpOutputMethodAndGenericHeaders(t *testing.T) {
 		"TEXT main.(*Box[go.shape.struct { ID int }]).Get(SB) /tmp/main.go",
 		"  main.go:7\t\t0x30\t\t488b00\t\tMOVQ 0(AX), AX\t",
 	}, "\n")
-	parsed, err := parseObjdumpOutput(dump, "main.", false, false)
+	parsed, err := parseObjdumpOutput(dump, "amd64", "main.", false, false)
 	if err != nil {
 		t.Fatalf("parseObjdumpOutput failed: %v", err)
 	}
@@ -296,7 +296,197 @@ func TestParseObjdumpOutputMethodAndGenericHeaders(t *testing.T) {
 		"  main.go:3\t0x10\tc3\tRET\t\n" +
 		"TEXT github.com/bharathvbcr/gosree/cap.(*Token).Move(SB) /tmp/cap.go\n" +
 		"  cap.go:1\t0x20\tc3\tRET\t\n"
-	if _, err := parseObjdumpOutput(forbidden, "main.", true, true); err == nil {
+	if _, err := parseObjdumpOutput(forbidden, "amd64", "main.", true, true); err == nil {
 		t.Fatal("expected parseObjdumpOutput to reject a forbidden pointer-receiver cap method")
+	}
+}
+
+// TestVerifyDottedImportPath: the compiler writes the dots after the last slash of an import path as
+// %2e in symbol names, for a command and for a library.
+func TestVerifyDottedImportPath(t *testing.T) {
+	for _, pkg := range []string{"main", "p"} {
+		t.Run(pkg, func(t *testing.T) {
+			dir := t.TempDir()
+			src := "package " + pkg + "\n\nimport (\n\t\"example.com/mod.v2/dep\"\n\t\"github.com/bharathvbcr/gosree/cap\"\n)\n\n" +
+				"func work(p cap.Mut[int]) int { return *cap.Move(p) + dep.N() }\n\nfunc main() { n := 1; println(work(&n)) }\n"
+			for name, data := range map[string]string{
+				"go.mod": "module example.com/mod.v2\n\ngo 1.27\n\nrequire github.com/bharathvbcr/gosree v0.0.0\n\n" +
+					"replace github.com/bharathvbcr/gosree => ./gosree_stub\n",
+				"main.go":                src,
+				"dep/dep.go":             "package dep\n\nfunc N() int { return 1 }\n",
+				"gosree_stub/go.mod":     "module github.com/bharathvbcr/gosree\n\ngo 1.27\n",
+				"gosree_stub/cap/cap.go": canonicalCapSource,
+			} {
+				mustWrite(t, filepath.Join(dir, filepath.FromSlash(name)), data)
+			}
+			rep, err := VerifyDirectoryEquivalence(dir, map[string][]byte{"main.go": []byte(src)}, Erase)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.DisassembledFuncs == 0 {
+				t.Error("no function was compared")
+			}
+		})
+	}
+}
+
+// commandModule returns the files of a module whose root package is a command that imports another
+// package of it, so that it is verified in place.
+func commandModule(src string) map[string]string {
+	return map[string]string{
+		"go.mod": "module example.com/cmdmod\n\ngo 1.27\n\nrequire github.com/bharathvbcr/gosree v0.0.0\n\n" +
+			"replace github.com/bharathvbcr/gosree => ./gosree_stub\n",
+		"main.go":                src,
+		"dep/dep.go":             "package dep\n\nfunc N() int { return 1 }\n",
+		"gosree_stub/go.mod":     "module github.com/bharathvbcr/gosree\n\ngo 1.27\n",
+		"gosree_stub/cap/cap.go": canonicalCapSource,
+	}
+}
+
+const (
+	commandSource = "package main\n\nimport (\n\t\"example.com/cmdmod/dep\"\n\t\"github.com/bharathvbcr/gosree/cap\"\n)\n\n" +
+		"func work(p cap.Mut[int]) int { return *cap.Move(p) + dep.N() }\n\nfunc main() { n := 1; println(work(&n)) }\n"
+	selfContainedCommand = "package main\n\nimport \"github.com/bharathvbcr/gosree/cap\"\n\n" +
+		"func work(p cap.Mut[int]) int { return *cap.Move(p) + 1 }\n\nfunc main() { n := 1; println(work(&n)) }\n"
+)
+
+// requireVerified verifies the command src in dir with Erase, and checks that an eraser that changes
+// the code is refused.
+func requireVerified(t *testing.T, dir, src string) {
+	t.Helper()
+	files := map[string][]byte{"main.go": []byte(src)}
+	rep, err := VerifyDirectoryEquivalence(dir, files, Erase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.DisassembledFuncs == 0 {
+		t.Error("no function was compared")
+	}
+	wrong := func(src []byte) ([]byte, error) {
+		out, err := Erase(src)
+		return bytes.Replace(out, []byte("n := 1"), []byte("n := 2"), 1), err
+	}
+	if _, err := VerifyDirectoryEquivalence(dir, files, wrong); err == nil {
+		t.Error("an eraser that changes the code was accepted")
+	}
+}
+
+// TestVerifyCommandWithTests: the _test.go files next to a command are not part of what is compiled,
+// and do not stop it from being compiled.
+func TestVerifyCommandWithTests(t *testing.T) {
+	dir := t.TempDir()
+	for name, data := range commandModule(commandSource) {
+		mustWrite(t, filepath.Join(dir, filepath.FromSlash(name)), data)
+	}
+	mustWrite(t, filepath.Join(dir, "main_test.go"), "package main\n\nimport \"testing\"\n\nfunc TestWork(t *testing.T) { n := 1; work(&n) }\n")
+	mustWrite(t, filepath.Join(dir, "ext_test.go"), "package main_test\n\nimport \"testing\"\n\nfunc TestNothing(t *testing.T) {}\n")
+	requireVerified(t, dir, commandSource)
+}
+
+// TestVerifyCommandThroughSymlinks: the default temporary directory of macOS is reached through a
+// symbolic link.
+func TestVerifyCommandThroughSymlinks(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(t.TempDir(), link); err != nil {
+		t.Skipf("no symbolic links: %v", err)
+	}
+	t.Setenv("TMPDIR", link)
+	for name, src := range map[string]string{"self_contained": selfContainedCommand, "with_import": commandSource} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(link, name)
+			for name, data := range commandModule(src) {
+				mustWrite(t, filepath.Join(dir, filepath.FromSlash(name)), data)
+			}
+			requireVerified(t, dir, src)
+		})
+	}
+}
+
+// TestJumpsAreComparedByWhereTheyGo: a NOP that is not compared makes the jumps over it longer. The same jump to
+// another instruction, and one with another condition or register, still differ.
+func TestJumpsAreComparedByWhereTheyGo(t *testing.T) {
+	keys := func(t *testing.T, goarch string, lines ...string) string {
+		t.Helper()
+		parsed, err := parseObjdumpOutput("TEXT main.f(SB) /tmp/a.go\n  a.go:1\t"+strings.Join(lines, "\n  a.go:1\t"), goarch, "main.", false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(parsed["f"]) == 0 {
+			t.Fatal("no instructions")
+		}
+		return strings.Join(insnKeys(parsed["f"]), "\n")
+	}
+	arm := keys(t, "arm64", "0x100\teb1\tCMP R16, RSP", "0x104\t54000089\tBLS 4(PC)", "0x108\td503201f\tNOOP", "0x10c\tb4000060\tCBZ R0, 3(PC)",
+		"0x110\td503201f\tNOOP", "0x114\tf1\tMOVD R1, R0", "0x118\tf2\tMOVD R2, R0", "0x11c\td65f03c0\tRET", "0x120\t17fffff8\tJMP main.f(SB)")
+	x86 := keys(t, "amd64", "0x100\t493b\tCMPQ SP, 0x10(R14)", "0x104\t7607\tJBE 0x10d", "0x106\t90\tNOPL", "0x107\t90\tNOPL", "0x108\tb805\tMOVL $0x5, AX",
+		"0x10d\tc3\tRET", "0x10e\tebf0\tJMP 0x100")
+	// SWPALD, which objdump does not decode, inside the condition and after it.
+	unknown := keys(t, "arm64", "0x100\t36000060\tTBZ $0, R0, 3(PC)", "0x104\tf1\tMOVD R1, R0", "0x108\tf8e18042\t?", "0x10c\td65f03c0\tRET")
+	// riscv64: both offsets, 8 and 10, are written 2(PC).
+	short := keys(t, "riscv64", "0x100\t00048463\tBEQZ X9, 2(PC)", "0x104\te10c\tMOV X11, (X10)", "0x106\te50c\tMOV X11, 8(X10)", "0x108\te90c\tMOV X11, 16(X10)",
+		"0x10a\ted0c\tMOV X11, 24(X10)")
+	back := keys(t, "arm64", "0x100\tf1\tMOVD R1, R0", "0x104\tf2\tMOVD R2, R0", "0x108\td503201f\tNOOP", "0x10c\t3607ffc0\tTBZ $0, R0, -2(PC)", "0x110\td65f03c0\tRET")
+	far := keys(t, "arm64", "0x100\t36020020\tTBZ $0, R0, 4097(PC)", "0x104\td503201f\tNOOP", "0x4104\td65f03c0\tRET")
+	near := keys(t, "amd64", "0x100\t31c0\tXORL AX, AX", "0x102\tffc0\tINCL AX", "0x104\t90\tNOPL", "0x105\t0f85f7ffffff\tJNE 0x102", "0x10b\tc3\tRET")
+	for _, c := range []struct {
+		name, orig string
+		same       bool
+		lines      []string
+	}{
+		{"arm64/no NOPs", arm, true, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000049\tBLS 2(PC)", "0x208\tb4000040\tCBZ R0, 2(PC)",
+			"0x20c\tf1\tMOVD R1, R0", "0x210\tf2\tMOVD R2, R0", "0x214\td65f03c0\tRET", "0x218\t17fffffa\tJMP main.f(SB)"}},
+		{"arm64/other target", arm, false, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000049\tBLS 2(PC)", "0x208\tb4000060\tCBZ R0, 3(PC)",
+			"0x20c\tf1\tMOVD R1, R0", "0x210\tf2\tMOVD R2, R0", "0x214\td65f03c0\tRET", "0x218\t17fffffa\tJMP main.f(SB)"}},
+		{"arm64/other register", arm, false, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000049\tBLS 2(PC)", "0x208\tb4000041\tCBZ R1, 2(PC)",
+			"0x20c\tf1\tMOVD R1, R0", "0x210\tf2\tMOVD R2, R0", "0x214\td65f03c0\tRET", "0x218\t17fffffa\tJMP main.f(SB)"}},
+		{"arm64/other function", arm, false, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000049\tBLS 2(PC)", "0x208\tb4000040\tCBZ R0, 2(PC)",
+			"0x20c\tf1\tMOVD R1, R0", "0x210\tf2\tMOVD R2, R0", "0x214\td65f03c0\tRET", "0x218\t17fffffa\tJMP main.g(SB)\t[0:4]R_CALLARM64:main.g"}},
+		{"arm64/a variable at the start", arm, true, []string{"0x200\teb1\tCMP R16, RSP", "0x204\t54000049\tBLS main.V1(SB)", "0x208\tb4000040\tCBZ R0, 2(PC)",
+			"0x20c\tf1\tMOVD R1, R0", "0x210\tf2\tMOVD R2, R0", "0x214\td65f03c0\tRET", "0x218\t17fffffa\tJMP main.V2(SB)"}},
+		{"x86/a variable at the start", x86, true, []string{"0x200\t493b\tCMPQ SP, 0x10(R14)", "0x204\t7605\tJBE main.V1(SB)", "0x206\tb805\tMOVL $0x5, AX",
+			"0x20b\tc3\tRET", "0x20c\tebf2\tJMP main.V2(SB)"}},
+		{"x86/no NOPs", x86, true, []string{"0x200\t493b\tCMPQ SP, 0x10(R14)", "0x204\t7605\tJBE 0x20b", "0x206\tb805\tMOVL $0x5, AX",
+			"0x20b\tc3\tRET", "0x20c\tebf2\tJMP 0x200"}},
+		{"x86/other condition", x86, false, []string{"0x200\t493b\tCMPQ SP, 0x10(R14)", "0x204\t7705\tJA 0x20b", "0x206\tb805\tMOVL $0x5, AX",
+			"0x20b\tc3\tRET", "0x20c\tebf2\tJMP 0x200"}},
+		{"x86/other target", x86, false, []string{"0x200\t493b\tCMPQ SP, 0x10(R14)", "0x204\t7605\tJBE 0x20b", "0x206\tb805\tMOVL $0x5, AX",
+			"0x20b\tc3\tRET", "0x20c\tebf6\tJMP 0x204"}},
+		{"x86/into an instruction", x86, false, []string{"0x200\t493b\tCMPQ SP, 0x10(R14)", "0x204\t7604\tJBE 0x20a", "0x206\tb805\tMOVL $0x5, AX",
+			"0x20b\tc3\tRET", "0x20c\tebf2\tJMP 0x200"}},
+		{"arm64/before an unknown instruction", unknown, false, []string{"0x200\t36000040\tTBZ $0, R0, 2(PC)", "0x204\tf1\tMOVD R1, R0",
+			"0x208\tf8e18042\t?", "0x20c\td65f03c0\tRET"}},
+		{"arm64/NOP and an unknown instruction", unknown, true, []string{"0x200\t36000080\tTBZ $0, R0, 4(PC)", "0x204\td503201f\tNOOP",
+			"0x208\tf1\tMOVD R1, R0", "0x20c\tf8e18042\t?", "0x210\td65f03c0\tRET"}},
+		{"arm64/TBZ far", far, true, []string{"0x200\t36020000\tTBZ $0, R0, 4096(PC)", "0x4200\td65f03c0\tRET"}},
+		{"arm64/TBZ backwards", back, true, []string{"0x200\tf1\tMOVD R1, R0", "0x204\tf2\tMOVD R2, R0", "0x208\t3607ffe0\tTBZ $0, R0, -1(PC)", "0x20c\td65f03c0\tRET"}},
+		{"arm64/TBZ backwards, other target", back, false, []string{"0x200\tf1\tMOVD R1, R0", "0x204\tf2\tMOVD R2, R0", "0x208\t3607ffc0\tTBZ $0, R0, -2(PC)", "0x20c\td65f03c0\tRET"}},
+		{"x86/near backwards", near, true, []string{"0x200\t31c0\tXORL AX, AX", "0x202\tffc0\tINCL AX", "0x204\t0f85f8ffffff\tJNE 0x202", "0x20a\tc3\tRET"}},
+		{"x86/near backwards, other target", near, false, []string{"0x200\t31c0\tXORL AX, AX", "0x202\tffc0\tINCL AX", "0x204\t0f85f6ffffff\tJNE 0x200", "0x20a\tc3\tRET"}},
+		{"386/near backwards", near, true, []string{"0x200\t31c0\tXORL AX, AX", "0x202\tffc0\tINCL AX", "0x204\t0f85f8ffffff\tJNE 0x202", "0x20a\tc3\tRET"}},
+		{"riscv64/rounded distance", short, false, []string{"0x200\t00048563\tBEQZ X9, 2(PC)", "0x204\te10c\tMOV X11, (X10)",
+			"0x206\te50c\tMOV X11, 8(X10)", "0x208\te90c\tMOV X11, 16(X10)", "0x20a\ted0c\tMOV X11, 24(X10)"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			goarch, _, _ := strings.Cut(c.name, "/")
+			if goarch == "x86" {
+				goarch = "amd64"
+			}
+			if got := keys(t, goarch, c.lines...); (got == c.orig) != c.same {
+				t.Errorf("same = %v, want %v:\n%s\n--- original\n%s", got == c.orig, c.same, got, c.orig)
+			}
+		})
+	}
+}
+
+// TestVerifyCommandUnderSymlinkedTempDir: macOS's $TMPDIR goes through a symlink.
+func TestVerifyCommandUnderSymlinkedTempDir(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(t.TempDir(), link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", link)
+	files := map[string][]byte{"main.go": []byte("package main\n\nimport \"github.com/bharathvbcr/gosree/cap\"\n\nfunc main() {\n\tx := cap.Move(1)\n\tprintln(x)\n}\n")}
+	if _, err := VerifyCompiledTextEquivalence(files, Erase); err != nil {
+		t.Fatal(err)
 	}
 }

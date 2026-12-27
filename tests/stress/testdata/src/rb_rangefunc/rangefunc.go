@@ -129,7 +129,7 @@ func slicesAll(ch chan *Job, js []*Job) {
 	}
 	own := &Job{}
 	for range slices.Values([]int{1}) {
-		ch <- own
+		ch <- own // HIT(SAFE003)
 	}
 	own.ID = 4 // HIT(SAFE003)
 }

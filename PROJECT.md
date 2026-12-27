@@ -166,6 +166,7 @@ A milestone is complete when its check command exits 0. The stress suite takes m
 ├── internal/
 │   ├── annot/              # Directive parser (//gosree: prefix); stale/ reports unused escape hatches
 │   ├── formal/             # Go reference model of the container hook rules (not used by the analyzers)
+│   ├── goload/             # go/packages loads with the go command that a directory selects
 │   ├── gusseterr/          # Error-solver wire format, Gusset engine (unix and cgo), pure-Go oracle
 │   └── kinds/              # Type classification & immutability helpers
 ├── passes/
