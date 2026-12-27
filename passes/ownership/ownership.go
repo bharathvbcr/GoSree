@@ -297,6 +297,7 @@ type state struct {
 	plainFns map[plainKey]bool
 	// These cache handovers, startedWith and bodyMayWait.
 	handoverCache map[*ssa.Function][]handover
+	handedCache   map[*ssa.Call][]handedTo
 	startedCache  map[paramOf][]touch
 	waiting       map[*ssa.Function]bool
 	wrappers      map[*ssa.Function]*wrapperEffects
@@ -598,7 +599,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.FutureInit = s.futureInit
 			f.FutureWait = s.futureWait
 			f.Strict = st.strictDiff(fn, s)
-			f.Handovers = st.handovers(fn)
+			f.Handovers, f.Started = st.handovers(fn), st.startedUses(fn)
 			if w := st.wrapperOf(fn); w != nil {
 				f.Starts, f.Waits = w.starts, w.waits
 			}

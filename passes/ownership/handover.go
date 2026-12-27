@@ -13,54 +13,82 @@ import (
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
-// Functions of another package that hand an argument to a function they are given: Apply(start, p).
+// Functions of another package that hand an argument to a function they are given, Apply(start, p), or to a method
+// of an interface they are given, Put(starter, p).
 //
 // Such a call counts as one that may keep p, whatever start is: that is all that its summary says, and what
 // moves, ownership and results are judged by. This file adds one thing. If start uses p on a goroutine, and the
 // caller uses the same memory of p after the call, the two race (SAFE003). A use is a load or a store, and one of
-// the two is a store. Handing p on, or using a part of it that the goroutine leaves alone, is none.
+// the two is a store. Handing p on, or using a part of it that the goroutine leaves alone, is none. If p is a
+// closure that start calls on a goroutine, what it does with the variables that it captures counts instead.
 //
 // Two conditions that exclude each other, or a wait that is not seen, would make such a report wrong. So only
 // what is executed for certain counts, and only if nothing on the way may wait (straight): in Apply, in start, on
-// the goroutine up to its use, and in the caller from the call to its use. The one branch that is followed is on
-// an error, to where there is none. All else is left as it was before.
+// the goroutine up to its use, and in the caller from the call to its use. The caller's branch on the error of the
+// call is followed to where there is none, and in Apply and start a branch whose other side panics or returns an
+// error. All else is left as it was before.
 
 // handover says that a function, if it returns no error, has handed argument arg to argument slot of the
-// function that is its argument target, and that this one has returned no error either.
+// function that is its argument target, or of the method of that argument, whose receiver is its argument 0, and
+// that this one has returned no error either.
 type handover struct {
 	target, slot, arg int
+	method            string
 	// abroad: the call is in another package. It is not part of the fact.
 	abroad bool
 }
 
-func appendHandovers(buf []byte, hs []handover) []byte {
+// startedUse is what a goroutine that a function has started, if it returns no error, does with argument arg.
+type startedUse struct {
+	arg int
+	touch
+}
+
+func appendHandovers(buf []byte, hs []handover, uses []startedUse) []byte {
 	buf = binary.AppendUvarint(buf, uint64(len(hs)))
 	for _, h := range hs {
 		for _, n := range []int{h.target, h.slot, h.arg} {
 			buf = binary.AppendUvarint(buf, uint64(n))
 		}
+		buf = appendStringBytes(buf, h.method)
+	}
+	buf = binary.AppendUvarint(buf, uint64(len(uses)))
+	for _, u := range uses {
+		write := uint64(0)
+		if u.write {
+			write = 1
+		}
+		buf = binary.AppendUvarint(binary.AppendUvarint(buf, uint64(u.arg)), write)
+		buf = appendStringBytes(buf, u.path)
 	}
 	return buf
 }
 
-func readHandovers(data []byte) ([]handover, []byte, error) {
-	n, used := binary.Uvarint(data)
-	if used <= 0 || n == 0 || n > uint64(len(data)-used)/3 {
-		return nil, nil, errors.New("corrupt FuncFact handovers length")
+func readHandovers(data []byte) (hs []handover, uses []startedUse, rest []byte, err error) {
+	r := &effectReader{data: data}
+	for range r.number(uint64(len(data) / 4)) {
+		hs = append(hs, handover{target: r.number(1 << 20), slot: r.number(1 << 20), arg: r.number(1 << 20), method: r.text()})
 	}
-	data = data[used:]
-	hs := make([]handover, n)
-	for i := range hs {
-		for _, to := range []*int{&hs[i].target, &hs[i].slot, &hs[i].arg} {
-			v, used := binary.Uvarint(data)
-			if used <= 0 || v > 1<<20 {
-				return nil, nil, errors.New("corrupt FuncFact handover")
-			}
-			*to = int(v)
-			data = data[used:]
-		}
+	for range r.number(uint64(len(data) / 3)) {
+		uses = append(uses, startedUse{r.number(1 << 20), touch{write: r.number(1) == 1, path: r.text()}})
 	}
-	return hs, data, nil
+	if r.bad || len(hs)+len(uses) == 0 {
+		return nil, nil, nil, errors.New("corrupt FuncFact handovers")
+	}
+	return hs, uses, r.data, nil
+}
+
+// importedFact returns the fact of fn, a function of another package that has one, or nil.
+func (st *state) importedFact(fn *ssa.Function) *FuncFact {
+	obj, ok := fn.Object().(*types.Func)
+	if !ok || isBoundMethodWrapper(fn) || isMethodThunk(fn) || obj.Pkg() == nil || obj.Pkg() == st.pass.Pkg || st.pass.ImportObjectFact == nil {
+		return nil
+	}
+	var f FuncFact
+	if !st.pass.ImportObjectFact(obj.Origin(), &f) || f.Unknown {
+		return nil
+	}
+	return &f
 }
 
 // straight calls visit for the instructions that are executed for certain from number i of block b on: up to a
@@ -180,20 +208,19 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 	st.handoverCache[fn] = nil // of a function that calls itself nothing is known
 	var out []handover
 	if len(fn.Blocks) == 0 {
-		obj, ok := fn.Object().(*types.Func)
-		if ok && !isBoundMethodWrapper(fn) && !isMethodThunk(fn) && obj.Pkg() != nil && obj.Pkg() != st.pass.Pkg && st.pass.ImportObjectFact != nil {
-			var f FuncFact
-			if st.pass.ImportObjectFact(obj.Origin(), &f) && !f.Unknown {
-				for _, h := range f.Handovers {
-					h.abroad = true
-					out = append(out, h)
-				}
+		if f := st.importedFact(fn); f != nil {
+			for _, h := range f.Handovers {
+				h.abroad = true
+				out = append(out, h)
 			}
 		}
 		st.handoverCache[fn] = out
 		return out
 	}
-	if !slices.ContainsFunc(fn.Params, func(p *ssa.Parameter) bool { _, f := p.Type().Underlying().(*types.Signature); return f }) {
+	if !slices.ContainsFunc(fn.Params, func(p *ssa.Parameter) bool {
+		_, f := p.Type().Underlying().(*types.Signature)
+		return f || types.IsInterface(p.Type())
+	}) {
 		return nil
 	}
 	param := func(v ssa.Value) int {
@@ -201,12 +228,18 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 	}
 	if !st.surely(fn, func(c ssa.CallInstruction) bool {
 		call, ok := c.(*ssa.Call)
-		if !ok || call.Call.IsInvoke() {
+		if !ok {
 			return false
 		}
 		args := call.Call.Args
 		var hs []handover
-		if target := param(call.Call.Value); target >= 0 {
+		if target := param(call.Call.Value); call.Call.IsInvoke() {
+			for i, a := range args {
+				if m := call.Call.Method; m.Exported() {
+					hs = append(hs, handover{target: target, slot: i + 1, arg: param(a), method: m.Name()})
+				}
+			}
+		} else if target >= 0 {
 			for slot, a := range args {
 				hs = append(hs, handover{target: target, slot: slot, arg: param(a)})
 			}
@@ -223,8 +256,9 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 		})
 		out = appendNew(out, hs)
 		return len(hs) > 0
-	}) || slices.ContainsFunc(out, func(h handover) bool { return h.target != out[0].target }) {
-		// One of two functions may wait for what the other starts, as in Run(start, stop, v).
+	}) || slices.ContainsFunc(out, func(h handover) bool { return h.target != out[0].target || h.method != out[0].method }) {
+		// One of two functions may wait for what the other starts, as in Run(start, stop, v), and so may one
+		// of two methods.
 		out = nil
 	}
 	st.handoverCache[fn] = out
@@ -295,6 +329,9 @@ type touch struct {
 	path  string
 	write bool
 }
+
+// called is what a goroutine does with a function that it calls.
+var called = touch{path: "()"}
 
 func (a touch) conflicts(b touch) bool {
 	return (a.write || b.write) && (a.path == b.path || len(a.path) < len(b.path) && b.path[:len(a.path)] == a.path || len(b.path) < len(a.path) && a.path[:len(b.path)] == b.path)
@@ -396,22 +433,17 @@ func (st *state) touches(ins ssa.Instruction, v ssa.Value, open map[paramOf]bool
 		return nil
 	}
 	f, args := cc.Value, cc.Args
+	if cc.IsInvoke() {
+		return nil
+	}
 	if fn := cc.StaticCallee(); fn != nil && startsNow(fn) && len(args) == 2 {
 		f, args = args[1], nil
 	}
-	var out []touch
-	in := func(fn *ssa.Function, v ssa.Value) {
-		if key := (paramOf{fn, v}); len(fn.Blocks) > 0 && !open[key] {
-			open[key] = true
-			straight(fn.Blocks[0], 0, noSide, func(ins ssa.Instruction) bool {
-				if st.mayWait(ins) {
-					return false
-				}
-				out = append(out, st.touches(ins, v, open)...)
-				return true
-			})
-		}
+	if valueOf(f) == v {
+		return []touch{called}
 	}
+	var out []touch
+	in := func(fn *ssa.Function, v ssa.Value) { out = append(out, st.touchesIn(fn, v, open)...) }
 	var fn *ssa.Function
 	switch f := valueOf(f).(type) {
 	case *ssa.Function:
@@ -435,9 +467,40 @@ func (st *state) touches(ins ssa.Instruction, v ssa.Value, open map[paramOf]bool
 	return out
 }
 
+// touchesIn returns what a call of fn does for certain with the memory at v, a value that fn has.
+func (st *state) touchesIn(fn *ssa.Function, v ssa.Value, open map[paramOf]bool) (out []touch) {
+	key := paramOf{fn, v}
+	if len(fn.Blocks) == 0 || open[key] {
+		return nil
+	}
+	open[key] = true
+	straight(fn.Blocks[0], 0, noSide, func(ins ssa.Instruction) bool {
+		waits := st.mayWait(ins)
+		if call, ok := ins.(*ssa.Call); !waits || ok && !call.Call.IsInvoke() && valueOf(call.Call.Value) == v {
+			out = append(out, st.touches(ins, v, open)...) // v itself may wait, but it is called
+		}
+		return !waits
+	})
+	return out
+}
+
 // startedWith returns what goroutines that fn has started when it returns no error do with its argument i.
 func (st *state) startedWith(fn *ssa.Function, i int) []touch {
-	if len(fn.Blocks) == 0 || i >= len(fn.Params) {
+	if fn == nil {
+		return nil
+	}
+	if len(fn.Blocks) == 0 {
+		var out []touch
+		if f := st.importedFact(fn); f != nil {
+			for _, u := range f.Started {
+				if u.arg == i {
+					out = append(out, u.touch)
+				}
+			}
+		}
+		return out
+	}
+	if i >= len(fn.Params) {
 		return nil
 	}
 	v := ssa.Value(fn.Params[i])
@@ -474,6 +537,18 @@ func (st *state) startedWith(fn *ssa.Function, i int) []touch {
 	return out
 }
 
+// startedUses returns startedWith for every argument of fn.
+func (st *state) startedUses(fn *ssa.Function) (uses []startedUse) {
+	for i, p := range fn.Params {
+		if !st.cls.Shareable(p.Type()) {
+			for _, a := range st.startedWith(fn, i) {
+				uses = append(uses, startedUse{i, a})
+			}
+		}
+	}
+	return uses
+}
+
 // startsNow reports whether fn starts the function it is given on a goroutine. The Go of an errgroup.Group is
 // left out: it may wait, for its limit.
 func startsNow(fn *ssa.Function) bool {
@@ -481,11 +556,13 @@ func startsNow(fn *ssa.Function) bool {
 	return ok && obj.FullName() == "(*sync.WaitGroup).Go"
 }
 
-// handedTo is an argument that a call hands to a function which uses it on a goroutine.
+// handedTo is an argument that a call hands to a function which uses it on a goroutine, or what a closure that
+// is such an argument captures.
 type handedTo struct {
-	v    ssa.Value
-	to   *ssa.Function
-	does []touch
+	v        ssa.Value
+	to       *ssa.Function
+	does     []touch
+	captured bool
 }
 
 // handedOver returns what call, of a function of another package, hands over so when it returns no error. The
@@ -495,24 +572,82 @@ func (st *state) handedOver(call *ssa.Call) []handedTo {
 	if callee == nil {
 		return nil
 	}
+	if out, known := st.handedCache[call]; known {
+		return out
+	}
 	var out []handedTo
 	args := call.Call.Args
 	for _, h := range st.handovers(callee) {
 		if !h.abroad || h.target >= len(args) || h.arg >= len(args) || st.cls.Shareable(args[h.arg].Type()) {
 			continue
 		}
-		targets, all := st.calledFunctions(call.Parent(), args[h.target])
+		to, slot := st.handedTarget(call, args[h.target], h)
+		as := st.startedWith(canonicalBodyFn(to), slot)
+		if slices.Contains(as, called) {
+			out = append(out, st.capturedUses(args[h.arg], to)...)
+		}
+		if as = slices.DeleteFunc(slices.Clone(as), func(a touch) bool { return a == called }); len(as) > 0 {
+			out = append(out, handedTo{v: valueOf(args[h.arg]), to: to, does: as})
+		}
+	}
+	if st.handedCache == nil {
+		st.handedCache = map[*ssa.Call][]handedTo{}
+	}
+	st.handedCache[call] = out // asked again for every call before this one
+	return out
+}
+
+// handedTarget returns the function that h is handed to at call, where the target is v, and which of its arguments
+// it is there; nil if it is not known to be the only one.
+func (st *state) handedTarget(call *ssa.Call, v ssa.Value, h handover) (*ssa.Function, int) {
+	if h.method == "" {
+		targets, all := st.calledFunctions(call.Parent(), v)
 		if !all || len(targets) != 1 {
-			continue
+			return nil, 0
 		}
-		to, slot := targets[0].fn, h.slot
 		// A thunk ((*T).m) stays: its body says which part of its argument a promoted method is called on.
-		if m := methodBehind(to); m != nil && isBoundMethodWrapper(to) {
-			to = m
-			slot++
+		if m := methodBehind(targets[0].fn); m != nil && isBoundMethodWrapper(targets[0].fn) {
+			return m, h.slot + 1
 		}
-		if as := st.startedWith(canonicalBodyFn(to), slot); len(as) > 0 {
-			out = append(out, handedTo{valueOf(args[h.arg]), to, as})
+		return targets[0].fn, h.slot
+	}
+	t := v.Type()
+	if types.IsInterface(t) {
+		concretes, incomplete := st.ask().resolveInterfaceTypes(call.Parent(), v)
+		if incomplete || len(concretes) != 1 || types.IsInterface(concretes[0]) {
+			return nil, 0
+		}
+		t = concretes[0]
+	}
+	prog := call.Parent().Prog
+	sel := prog.MethodSets.MethodSet(t).Lookup(nil, h.method)
+	if sel == nil {
+		return nil, 0
+	}
+	return prog.MethodValue(sel), h.slot
+}
+
+// capturedUses returns what a call of v, if that is a closure made here, does for certain with each variable that it
+// captures and with what such a variable holds, if it is set once.
+func (st *state) capturedUses(v ssa.Value, to *ssa.Function) (out []handedTo) {
+	mc, ok := valueOf(v).(*ssa.MakeClosure)
+	if !ok {
+		return nil
+	}
+	add := func(fn *ssa.Function, inside, outside ssa.Value) {
+		if as := st.touchesIn(fn, inside, map[paramOf]bool{}); len(as) > 0 {
+			out = append(out, handedTo{v: outside, to: to, does: as, captured: true})
+		}
+	}
+	fn := mc.Fn.(*ssa.Function)
+	if m := canonicalBodyFn(methodBehind(fn)); m != nil && len(m.Params) > 0 { // p.work
+		add(m, m.Params[0], valueOf(mc.Bindings[0]))
+		return out
+	}
+	for i, b := range mc.Bindings {
+		add(fn, fn.FreeVars[i], b)
+		if set := setOnce(boundValue(b)); set != nil {
+			add(fn, valueOf(set), valueOf(set))
 		}
 	}
 	return out
@@ -555,7 +690,11 @@ func (st *state) checkHandover(call *ssa.Call, h handedTo) {
 			as = append(as, st.touches(ins, h.v, map[paramOf]bool{})...)
 		}
 		if done && slices.ContainsFunc(as, func(a touch) bool { return slices.ContainsFunc(h.does, a.conflicts) }) {
-			st.report(posOf(ins, call), UseAfter, fmt.Sprintf("%s is used after it was passed to %s, which uses it on a goroutine%s", describe(h.v), calleeName(h.to), st.at(call.Pos())))
+			how := "passed to %s, which uses it on a goroutine"
+			if h.captured {
+				how = "captured by a function passed to %s, which calls it on a goroutine"
+			}
+			st.report(posOf(ins, call), UseAfter, describe(h.v)+" is used after it was "+fmt.Sprintf(how, calleeName(h.to))+st.at(call.Pos()))
 			return false
 		}
 		return !waits
