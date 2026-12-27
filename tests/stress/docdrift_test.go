@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -51,9 +52,29 @@ var (
 		regexp.MustCompile(`(?i)\bsafestale\b[^\n.]{0,80}\b(?:cmd/)?gosree\b[^\n.]{0,40}\bdoes not register\b`),
 		regexp.MustCompile(`(?i)stale hatch is never printed by\s+` + "`?gosree`?"),
 	}
+
+	benchSweepCaseRE     = regexp.MustCompile(`\{\s*"([A-Za-z0-9_]+)"\s*,\s*\d+\s*,\s*\d+\s*\}`)
+	legacySolverBenchRE  = regexp.MustCompile(`BenchmarkSolvePackageAB/[^/\s]+/(?:GoOracle|RustGusset)(?:-\d+)?\b`)
+	benchSpreadStatRE    = regexp.MustCompile(`(?:±|\+/-)\s*\d+(?:\.\d+)?%|\bIQR\b`)
+	benchSingleBestRE    = regexp.MustCompile(`(?i)\bfastest\s+of\s+\d+\b`)
+	benchNoReportClaimRE = regexp.MustCompile(`(?i)\bno\s+(?:toolchain\s+or\s+profile\s+)?report\s+is\s+committed\s+under\s+` + "`?docs/benchmarks/?`?")
+	benchReportLinkRE    = regexp.MustCompile(`docs/benchmarks/([A-Za-z0-9._-]+\.txt)\b`)
+
+	requiredSolverBenchModes = []string{
+		"/SolveFrame/",
+		"/EndToEndSolve/",
+		"/ParallelSolveFrame/",
+		"/ParallelEndToEndSolve/",
+	}
+
+	requiredBenchSuites = []string{
+		"internal/gusseterr/bench_test.go",
+		"rust/gosree-errsolve/benches/solver.rs",
+		"passes/errcheck/bench_test.go",
+	}
 )
 
-// TestDocDrift guards against documentation drift for three deterministic invariants:
+// TestDocDrift guards against documentation drift for four deterministic invariants:
 //  1. Build docs (README.md, PROJECT.md, docs/TOOLING_AND_ERASURE.md, docs/ERROR_DISCIPLINE.md)
 //     must reference scripts/stage-gusset.sh and the -L archive path declared in
 //     internal/gusseterr/engine_unix.go.
@@ -61,6 +82,10 @@ var (
 //     live fixture markers checked by TestStress.
 //  3. Core pipeline and rules docs must list every registered analyzer from pipeline.Analyzers(),
 //     every required rule code, and must not claim that cmd/gosree omits safestale.
+//  4. Committed benchmark reports under docs/benchmarks/ must be indexed by docs/benchmarks/README.md,
+//     use current mode-qualified sub-benchmark names covering all sweep sizes and custom metrics,
+//     record median and spread statistics rather than single-best timing, and match README.md and
+//     docs/ERROR_DISCIPLINE.md references.
 func TestDocDrift(t *testing.T) {
 	if os.Getenv(rootsEnv) != "" {
 		t.Skip("doc drift check requires the full stress suite (GOSREE_STRESS_ROOTS is set)")
@@ -152,6 +177,54 @@ func TestDocDrift(t *testing.T) {
 		}
 
 		for _, issue := range checkPipelineAndRuleCatalog(contents, analyzerNames) {
+			t.Error(issue)
+		}
+	})
+
+	t.Run("BenchmarkDocs", func(t *testing.T) {
+		benchHarnessPath := filepath.Join(repoRoot, "internal", "gusseterr", "bench_test.go")
+		benchHarnessBytes, err := os.ReadFile(benchHarnessPath)
+		if err != nil {
+			t.Fatalf("reading %s: %v", benchHarnessPath, err)
+		}
+		sweepSizes := extractBenchmarkSweepSizes(string(benchHarnessBytes))
+		if len(sweepSizes) == 0 {
+			t.Fatalf("%s: failed to extract BenchmarkSolvePackageAB sweep sizes", benchHarnessPath)
+		}
+
+		benchDir := filepath.Join(repoRoot, "docs", "benchmarks")
+		entries, err := os.ReadDir(benchDir)
+		if err != nil {
+			t.Fatalf("reading %s: %v", benchDir, err)
+		}
+		reports := make(map[string]string)
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".txt") {
+				continue
+			}
+			b, err := os.ReadFile(filepath.Join(benchDir, ent.Name()))
+			if err != nil {
+				t.Fatalf("reading %s: %v", filepath.Join(benchDir, ent.Name()), err)
+			}
+			reports[ent.Name()] = string(b)
+		}
+
+		readDoc := func(rel string) string {
+			b, err := os.ReadFile(filepath.Join(repoRoot, rel))
+			if err != nil {
+				t.Fatalf("reading %s: %v", rel, err)
+			}
+			return string(b)
+		}
+
+		in := benchmarkDocsInput{
+			benchReadme:     readDoc(filepath.Join("docs", "benchmarks", "README.md")),
+			readme:          readDoc("README.md"),
+			errorDiscipline: readDoc(filepath.Join("docs", "ERROR_DISCIPLINE.md")),
+			reports:         reports,
+			sweepSizes:      sweepSizes,
+		}
+		for _, issue := range checkBenchmarkDocs(in) {
 			t.Error(issue)
 		}
 	})
@@ -250,6 +323,220 @@ func TestDocDriftPipelineAndRuleCatalogDetectsDrift(t *testing.T) {
 		docs[filepath.Join("docs", "RULES.md")] += "\ncmd/gosree does not register safestale.\n"
 		if issues := checkPipelineAndRuleCatalog(docs, analyzerNames); len(issues) == 0 {
 			t.Fatal("expected drift error when stale safestale claim is reintroduced")
+		}
+	})
+}
+
+type benchmarkDocsInput struct {
+	benchReadme     string
+	readme          string
+	errorDiscipline string
+	reports         map[string]string
+	sweepSizes      []string
+}
+
+func extractBenchmarkSweepSizes(benchTestSrc string) []string {
+	matches := benchSweepCaseRE.FindAllStringSubmatch(benchTestSrc, -1)
+	sizes := make([]string, 0, len(matches))
+	for _, m := range matches {
+		sizes = append(sizes, m[1])
+	}
+	return sizes
+}
+
+func checkBenchmarkDocs(in benchmarkDocsInput) []string {
+	var issues []string
+
+	reportNames := make([]string, 0, len(in.reports))
+	for name := range in.reports {
+		reportNames = append(reportNames, name)
+	}
+	slices.Sort(reportNames)
+
+	if len(reportNames) == 0 {
+		issues = append(issues, "docs/benchmarks: no committed benchmark report (*.txt) found")
+	}
+
+	if m := benchNoReportClaimRE.FindString(in.benchReadme); m != "" {
+		issues = append(issues, "docs/benchmarks/README.md: contains false no-report claim "+strconv.Quote(m))
+	}
+
+	for _, suite := range requiredBenchSuites {
+		if !strings.Contains(in.benchReadme, suite) {
+			issues = append(issues, "docs/benchmarks/README.md: missing benchmark suite link "+strconv.Quote(suite))
+		}
+	}
+
+	solverReportCount := 0
+	for _, name := range reportNames {
+		if !strings.Contains(in.benchReadme, name) {
+			issues = append(issues, "docs/benchmarks/README.md: does not reference committed report "+strconv.Quote(name))
+		}
+
+		content := in.reports[name]
+		if !strings.Contains(content, "BenchmarkSolvePackageAB") {
+			continue
+		}
+		solverReportCount++
+		rel := "docs/benchmarks/" + name
+
+		if m := legacySolverBenchRE.FindString(content); m != "" {
+			issues = append(issues, rel+": contains legacy unqualified sub-benchmark name "+strconv.Quote(m))
+		}
+		for _, mode := range requiredSolverBenchModes {
+			if !strings.Contains(content, mode) {
+				issues = append(issues, rel+": missing execution-mode path "+strconv.Quote(mode))
+			}
+		}
+		for _, size := range in.sweepSizes {
+			if !strings.Contains(content, "BenchmarkSolvePackageAB/"+size+"/") {
+				issues = append(issues, rel+": missing sweep size "+strconv.Quote(size))
+			}
+		}
+		if !strings.Contains(content, "frame-B") {
+			issues = append(issues, rel+": missing custom metric \"frame-B\"")
+		}
+		if !strings.Contains(content, "rust-live-B") {
+			issues = append(issues, rel+": missing custom metric \"rust-live-B\"")
+		}
+		if !benchSpreadStatRE.MatchString(content) {
+			issues = append(issues, rel+": missing median/spread statistics (±, +/-, or IQR)")
+		}
+		if m := benchSingleBestRE.FindString(content); m != "" {
+			issues = append(issues, rel+": reports single-best timing "+strconv.Quote(m))
+		}
+	}
+
+	if solverReportCount == 0 {
+		issues = append(issues, "docs/benchmarks: no committed BenchmarkSolvePackageAB report found")
+	}
+
+	checkReportRefs := func(docRel, content string) {
+		matches := benchReportLinkRE.FindAllStringSubmatch(content, -1)
+		if len(matches) == 0 {
+			issues = append(issues, docRel+": missing reference to a committed report under docs/benchmarks/")
+			return
+		}
+		for _, m := range matches {
+			if _, ok := in.reports[m[1]]; !ok {
+				issues = append(issues, docRel+": references missing report "+strconv.Quote("docs/benchmarks/"+m[1]))
+			}
+		}
+	}
+
+	checkReportRefs("README.md", in.readme)
+	checkReportRefs("docs/ERROR_DISCIPLINE.md", in.errorDiscipline)
+
+	if m := benchSingleBestRE.FindString(in.readme); m != "" {
+		issues = append(issues, "README.md: reports single-best timing "+strconv.Quote(m)+" instead of median and spread")
+	}
+
+	return issues
+}
+
+func TestDocDriftBenchmarkDocsDetectsDrift(t *testing.T) {
+	sweepSizes := []string{"TinyPkg_1Func", "MediumPkg_50Funcs", "LargePkg_200Funcs"}
+	const reportName = "solver-ab-2026-12-27.txt"
+
+	makeCleanReport := func() string {
+		var b strings.Builder
+		b.WriteString("# benchstat summary\n")
+		b.WriteString("# SolvePackageAB/MediumPkg_50Funcs/SolveFrame/RustGusset-4  1.343m ± 6%\n")
+		for _, sz := range sweepSizes {
+			for _, mode := range requiredSolverBenchModes {
+				b.WriteString("BenchmarkSolvePackageAB/" + sz + mode + "GoOracle-4\t10\t1000 ns/op\t100 frame-B\t100 B/op\t1 allocs/op\n")
+				b.WriteString("BenchmarkSolvePackageAB/" + sz + mode + "RustGusset-4\t10\t500 ns/op\t100 frame-B\t7164 rust-live-B\t10 B/op\t1 allocs/op\n")
+			}
+		}
+		return b.String()
+	}
+
+	makeInput := func() benchmarkDocsInput {
+		return benchmarkDocsInput{
+			benchReadme: strings.Join(append([]string{reportName}, requiredBenchSuites...), "\n"),
+			readme:      "See [recorded output](docs/benchmarks/" + reportName + "): median 1.34 ms (± 6%).",
+			errorDiscipline: "Current numbers live in [docs/benchmarks/" + reportName +
+				"](benchmarks/" + reportName + ").",
+			reports: map[string]string{
+				reportName: makeCleanReport(),
+			},
+			sweepSizes: sweepSizes,
+		}
+	}
+
+	if issues := checkBenchmarkDocs(makeInput()); len(issues) != 0 {
+		t.Fatalf("clean baseline reported issues: %v", issues)
+	}
+
+	t.Run("unindexed committed report", func(t *testing.T) {
+		in := makeInput()
+		in.benchReadme = strings.ReplaceAll(in.benchReadme, reportName, "")
+		if issues := checkBenchmarkDocs(in); len(issues) == 0 {
+			t.Fatal("expected drift error when committed report is not referenced in docs/benchmarks/README.md")
+		}
+	})
+
+	t.Run("legacy unqualified sub-benchmark name", func(t *testing.T) {
+		in := makeInput()
+		in.reports[reportName] += "BenchmarkSolvePackageAB/MediumPkg_50Funcs/GoOracle-18\t10\t1000 ns/op\n"
+		if issues := checkBenchmarkDocs(in); len(issues) == 0 {
+			t.Fatal("expected drift error when legacy unqualified sub-benchmark name is present")
+		}
+	})
+
+	t.Run("missing sweep size", func(t *testing.T) {
+		in := makeInput()
+		in.reports[reportName] = strings.ReplaceAll(in.reports[reportName], "TinyPkg_1Func", "OtherPkg")
+		if issues := checkBenchmarkDocs(in); len(issues) == 0 {
+			t.Fatal("expected drift error when a sweep size is omitted from the report")
+		}
+	})
+
+	t.Run("missing median and spread statistics", func(t *testing.T) {
+		in := makeInput()
+		in.reports[reportName] = strings.ReplaceAll(in.reports[reportName], "± 6%", "")
+		if issues := checkBenchmarkDocs(in); len(issues) == 0 {
+			t.Fatal("expected drift error when median/spread statistics are absent")
+		}
+	})
+
+	t.Run("missing custom metric", func(t *testing.T) {
+		in := makeInput()
+		in.reports[reportName] = strings.ReplaceAll(in.reports[reportName], "rust-live-B", "other-metric")
+		if issues := checkBenchmarkDocs(in); len(issues) == 0 {
+			t.Fatal("expected drift error when rust-live-B metric is omitted")
+		}
+	})
+
+	t.Run("false no-report claim in benchmarks README", func(t *testing.T) {
+		in := makeInput()
+		in.benchReadme += "\nNo toolchain or profile report is committed under `docs/benchmarks/`.\n"
+		if issues := checkBenchmarkDocs(in); len(issues) == 0 {
+			t.Fatal("expected drift error when docs/benchmarks/README.md claims no report is committed")
+		}
+	})
+
+	t.Run("missing benchmark suite link", func(t *testing.T) {
+		in := makeInput()
+		in.benchReadme = strings.ReplaceAll(in.benchReadme, "passes/errcheck/bench_test.go", "")
+		if issues := checkBenchmarkDocs(in); len(issues) == 0 {
+			t.Fatal("expected drift error when a benchmark suite link is omitted")
+		}
+	})
+
+	t.Run("dangling report link in README", func(t *testing.T) {
+		in := makeInput()
+		in.readme = "See docs/benchmarks/solver-ab-2026-11-10.txt"
+		if issues := checkBenchmarkDocs(in); len(issues) == 0 {
+			t.Fatal("expected drift error when README.md references a non-existent report")
+		}
+	})
+
+	t.Run("single-best timing in README", func(t *testing.T) {
+		in := makeInput()
+		in.readme += " fastest of 6 runs: 9.4 ms."
+		if issues := checkBenchmarkDocs(in); len(issues) == 0 {
+			t.Fatal("expected drift error when README.md reports fastest-of-N timing")
 		}
 	})
 }
