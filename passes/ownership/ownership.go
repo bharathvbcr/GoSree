@@ -210,6 +210,7 @@ type state struct {
 	stores         map[*ssa.Function][]bool // storesTo
 	assigned       map[*ssa.Global]bool     // assignedGlobals, of every function
 	initRun        map[*ssa.Function]bool   // initFuncs, for heldAtInit
+	fills          map[*ssa.Function][]bool // fillsResult
 	// globalFns are the functions collectGlobalMutations read; escapedGlobals is built from them
 	// the first time globalEscapes is asked, and is nil until then.
 	globalFns      []*ssa.Function

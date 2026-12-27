@@ -5,6 +5,7 @@ package ssautil
 import (
 	"go/token"
 	"go/types"
+	"slices"
 
 	"golang.org/x/tools/go/ssa"
 )
@@ -179,6 +180,30 @@ func GlobalOriginOf(v ssa.Value, budget int, returnsGlobal func(fn *ssa.Function
 	return o, ok, w.cut
 }
 
+// GlobalOriginsOf is GlobalOriginOf for all the package variables that v may be memory of, in the order they are
+// met: pick returns over[k] or def. found is not empty where GlobalOriginOf finds one, and has that one first.
+func GlobalOriginsOf(v ssa.Value, budget int, returnsGlobal func(fn *ssa.Function, k int) bool, mayHold func(g *ssa.Global, t types.Type) bool) (found []GlobalOrigin, cut bool) {
+	if budget <= 0 {
+		budget = DefaultGlobalWalkBudget
+	}
+	w := globalWalk{seen: map[globalVisit]bool{}, budget: budget, returnsGlobal: returnsGlobal, mayHold: mayHold, all: true}
+	w.root(v, nil)
+	return w.found, w.cut
+}
+
+// GlobalRootsNoElems is GlobalOriginsOf with the steps of GlobalRootNoElems.
+func GlobalRootsNoElems(v ssa.Value, budget int) (found []*ssa.Global, cut bool) {
+	if budget <= 0 {
+		budget = DefaultGlobalWalkBudget
+	}
+	w := globalWalk{seen: map[globalVisit]bool{}, budget: budget, noElems: true, all: true}
+	w.root(v, nil)
+	for _, o := range w.found {
+		found = append(found, o.Global)
+	}
+	return found, w.cut
+}
+
 // globalVisit is a value a walk came to, and the type it was asserted to have on the way, or nil.
 type globalVisit struct {
 	v  ssa.Value
@@ -194,6 +219,20 @@ type globalWalk struct {
 	oneOfSeveral  bool // the walk went through one of several results
 	returnsGlobal func(fn *ssa.Function, k int) bool
 	mayHold       func(g *ssa.Global, t types.Type) bool
+
+	all   bool // go on after a package variable is found, and collect them in found
+	found []GlobalOrigin
+}
+
+// at is what root returns when it has come to o.
+func (w *globalWalk) at(o GlobalOrigin) (GlobalOrigin, bool) {
+	if !w.all {
+		return o, true
+	}
+	if !slices.Contains(w.found, o) {
+		w.found = append(w.found, o)
+	}
+	return GlobalOrigin{}, false
 }
 
 // root follows v back. as is nil, or the type that an assertion on the way found the interface value v to
@@ -219,7 +258,7 @@ func (w *globalWalk) root(v ssa.Value, as types.Type) (GlobalOrigin, bool) {
 			if w.oneOfSeveral && types.Identical(types.Unalias(x.Type().(*types.Pointer).Elem()), types.Universe.Lookup("error").Type()) {
 				return GlobalOrigin{}, false
 			}
-			return GlobalOrigin{Global: x}, true
+			return w.at(GlobalOrigin{Global: x})
 		case *ssa.FieldAddr:
 			v = x.X
 		case *ssa.IndexAddr:
@@ -411,7 +450,7 @@ func (w *globalWalk) callResult(call *ssa.Call, idx int, as types.Type) (GlobalO
 	}
 	if len(callee.Blocks) == 0 {
 		if w.returnsGlobal != nil && w.returnsGlobal(callee, idx) {
-			return GlobalOrigin{Getter: callee}, true
+			return w.at(GlobalOrigin{Getter: callee})
 		}
 		return GlobalOrigin{}, false
 	}

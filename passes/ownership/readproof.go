@@ -68,6 +68,9 @@ const (
 	provenRunNoWrite
 	provenRunNoKeep
 	provenRunNoStart
+	// argFills is no such proof: a literal that the function calls where it is written puts memory of the argument
+	// into a result (fillsResult).
+	argFills
 
 	provenBits = 1<<iota - 1
 )
@@ -298,7 +301,7 @@ func (st *state) importedEffect(fn *ssa.Function, i int, use memUse) memEffect {
 	}
 	p, e := f.Proven[i], effectReturn
 	if use == useClosure {
-		p /= provenRunNoWrite
+		p /= provenRunNoWrite // argFills is then of no meaning
 	}
 	if p&provenNoWrite == 0 {
 		e |= effectWrite
@@ -332,8 +335,11 @@ func (st *state) proven(fn *ssa.Function, s *summary) []byte {
 		if st.cls.Shareable(p.Type()) {
 			continue
 		}
+		if !s.leaks(i) && st.fillsResult(fn, i) {
+			out[i] = argFills
+		}
 		if !s.writes(i) || !s.leaks(i) { // else both are seen, and there is nothing to prove
-			out[i] = bits(st.paramEffect(fn, i, useShared))
+			out[i] |= bits(st.paramEffect(fn, i, useShared))
 		}
 		if _, isFunc := p.Type().Underlying().(*types.Signature); isFunc {
 			out[i] |= bits(st.paramEffect(fn, i, useClosure)) * provenRunNoWrite
@@ -353,6 +359,9 @@ type effectWalk struct {
 	uses  map[ssa.Value]memUse
 	todo  []ssa.Value
 	found memEffect
+	// opaque are the values of an interface type that counts as shareable, such as error, which were loaded from
+	// the memory. They matter only where one is asserted to be of a type that can be written.
+	opaque map[ssa.Value]bool
 }
 
 func (w *effectWalk) mark(v ssa.Value, use memUse) {
@@ -365,7 +374,7 @@ func (w *effectWalk) mark(v ssa.Value, use memUse) {
 
 // loaded marks v, which was read from memory or handed back by a call, unless nothing of its type can be written.
 func (w *effectWalk) loaded(v ssa.Value, use memUse) {
-	if use == 0 || w.st.cls.Shareable(v.Type()) {
+	if use == 0 {
 		return
 	}
 	if w.seen {
@@ -379,12 +388,70 @@ func (w *effectWalk) loaded(v ssa.Value, use memUse) {
 			return // SAFE009 checks what is done with it
 		}
 	}
-	w.mark(v, useShared)
+	switch {
+	case !w.st.cls.Shareable(v.Type()) || holdsUnseen(v.Type(), map[types.Type]bool{}):
+		w.mark(v, useShared)
+	case types.IsInterface(v.Type()):
+		w.markOpaque(v)
+	}
 }
 
 // effect is effectOf for what w asks, use with memory that parameter or captured variable i of fn leads to.
 func (w *effectWalk) effect(fn *ssa.Function, i int, free bool, use memUse) memEffect {
 	return w.st.effectOf(effectKey{canonicalBodyFn(fn), i, free, use.strongest(), w.seen})
+}
+
+func (w *effectWalk) markOpaque(v ssa.Value) {
+	if w.opaque[v] {
+		return
+	}
+	if w.opaque == nil {
+		w.opaque = map[ssa.Value]bool{}
+	}
+	w.opaque[v] = true
+	for _, ref := range *v.Referrers() {
+		switch x := ref.(type) {
+		case *ssa.TypeAssert:
+			if x.CommaOk {
+				w.mark(x, useShared)
+			} else {
+				w.loaded(x, useShared)
+			}
+		case *ssa.Phi:
+			w.markOpaque(x)
+		}
+	}
+}
+
+// holdsUnseen reports whether t holds, or points to, a type of sync or sync/atomic that is safe to share and keeps
+// values that need not be.
+func holdsUnseen(t types.Type, seen map[types.Type]bool) bool {
+	t = types.Unalias(t)
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	switch kinds.QualifiedName(t) {
+	case "sync.Map", "sync.Pool", atomicPkg + ".Pointer", atomicPkg + ".Value":
+		return true
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Pointer:
+		return holdsUnseen(u.Elem(), seen)
+	case *types.Slice:
+		return holdsUnseen(u.Elem(), seen)
+	case *types.Array:
+		return holdsUnseen(u.Elem(), seen)
+	case *types.Map:
+		return holdsUnseen(u.Elem(), seen)
+	case *types.Struct:
+		for f := range u.Fields() {
+			if holdsUnseen(f.Type(), seen) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (w *effectWalk) instr(ins ssa.Instruction) {
@@ -543,6 +610,10 @@ func (w *effectWalk) closure(mc *ssa.MakeClosure) memEffect {
 		w.found = effectAll
 		return effectAll
 	}
+	if onlyRangesMap(mc) {
+		w.mark(mc, useClosure)
+		return 0 // counted at the calls (mapRange)
+	}
 	var e memEffect
 	for j, b := range mc.Bindings {
 		if use := w.uses[b]; use != 0 {
@@ -567,6 +638,12 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 		return e
 	}
 	callee := cc.StaticCallee()
+	if m, f := mapRange(cc); m != nil && w.uses[m] != 0 {
+		e = w.mapRangeEffect(f)
+		w.found |= e
+		// What the callback captured is counted where it is made.
+		return e
+	}
 	if callee == nil && w.seen && !cc.IsInvoke() {
 		if targets, all := w.st.calledFunctions(w.fn, cc.Value); all {
 			return w.callOf(cc, targets)
@@ -580,7 +657,9 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 	for i, a := range cc.Args {
 		use := w.uses[a]
 		switch {
-		case use == 0 || w.st.locksOnly(callee, a) || w.seen && w.st.cls.Shareable(a.Type()):
+		case use == 0 || w.st.locksOnly(callee, a):
+		case w.seen && w.st.cls.Shareable(a.Type()):
+			e |= w.unseenEffect(callee, i, a, use)
 		case cc.IsInvoke() || callee == nil:
 			e = effectAll
 		default:
@@ -589,6 +668,24 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 	}
 	w.found |= e &^ effectReturn
 	return e
+}
+
+// unseenEffect is effect where w.seen, for argument a of a type that is safe to share: all that counts is what is done
+// with the values that it keeps. What sync.Pool hands out has one user at a time.
+func (w *effectWalk) unseenEffect(callee *ssa.Function, i int, a ssa.Value, use memUse) memEffect {
+	if callee == nil || !holdsUnseen(a.Type(), map[types.Type]bool{}) {
+		return 0
+	}
+	if obj := ssaFuncObj(callee); obj != nil && obj.Pkg() != nil && (obj.Pkg().Path() == "sync" || obj.Pkg().Path() == atomicPkg) {
+		if i == 0 && obj.FullName() != "(*sync.Pool).Get" {
+			return effectReturn
+		}
+		return 0
+	}
+	if len(canonicalBodyFn(callee).Blocks) == 0 {
+		return 0
+	}
+	return w.effect(callee, i, false, use)
 }
 
 // callOf is call for a function value, where targets are all that it may be. Where the value leads to the memory, so
@@ -609,6 +706,61 @@ func (w *effectWalk) callOf(cc *ssa.CallCommon, targets []calledFunc) memEffect 
 	}
 	w.found |= e &^ effectReturn
 	return e
+}
+
+// mapRange returns the map m and the callback f of m.Range(f), where m is a sync.Map, or nil. for k, v := range m.Range
+// calls it too.
+func mapRange(cc *ssa.CallCommon) (m, f ssa.Value) {
+	isRange := func(fn *ssa.Function) bool {
+		obj := ssaFuncObj(fn)
+		return obj != nil && obj.FullName() == "(*sync.Map).Range"
+	}
+	switch v := cc.Value.(type) {
+	case *ssa.Function:
+		if len(cc.Args) == 2 && isRange(v) {
+			return cc.Args[0], cc.Args[1]
+		}
+	case *ssa.MakeClosure:
+		if fn := methodBehind(v.Fn.(*ssa.Function)); fn != nil && len(v.Bindings) == 1 && len(cc.Args) == 1 && isRange(fn) {
+			return v.Bindings[0], cc.Args[0]
+		}
+	}
+	return nil, nil
+}
+
+// onlyRangesMap reports whether mc is m.Range of a sync.Map, and all that is done with it is to call it.
+func onlyRangesMap(mc *ssa.MakeClosure) bool {
+	for _, ref := range *mc.Referrers() {
+		switch x := ref.(type) {
+		case *ssa.DebugRef:
+		case ssa.CallInstruction:
+			if m, _ := mapRange(x.Common()); m == nil || x.Common().Value != mc {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return len(*mc.Referrers()) > 0
+}
+
+// mapRangeEffect returns what the callback f of (*sync.Map).Range may do with the keys and values it is given, which
+// are memory of the map.
+func (w *effectWalk) mapRangeEffect(f ssa.Value) memEffect {
+	if c, ok := f.(*ssa.ChangeType); ok {
+		f = c.X
+	}
+	var fn *ssa.Function
+	switch f := f.(type) {
+	case *ssa.Function:
+		fn = f
+	case *ssa.MakeClosure:
+		fn, _ = f.Fn.(*ssa.Function)
+	}
+	if fn == nil {
+		return effectAll
+	}
+	return (w.effect(fn, 0, false, useShared) | w.effect(fn, 1, false, useShared)) &^ effectReturn // it returns a bool
 }
 
 // locksOnly reports whether callee is a method of sync or sync/atomic on a, a mutex or an atomic number: it
@@ -714,6 +866,7 @@ func (st *state) globalWrittenBy(fn *ssa.Function) string {
 		})
 		for _, v := range values {
 			clear(w.uses)
+			clear(w.opaque)
 			w.todo, w.found = nil, 0
 			if g, ok := v.(*ssa.Global); ok { // which has no list of its uses
 				w.uses[g] = useShared
