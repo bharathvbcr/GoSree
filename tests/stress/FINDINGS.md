@@ -1741,6 +1741,11 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   left out, as `main` leaves out all of it. Until 2026-12-27 this branch reported what it could not prove to be harmless, and with that
   ordinary code: a sentinel error that is a pointer and wrapped by `fmt.Errorf`, `slices.Concat`, a `url.Values` filled from defaults,
   groups and filtered copies, a channel as a lock (`TestSharedThroughLocalLiteral`).
+  This is about memory of a package variable that the body reaches out of sight. The general rule of SAFE002 still holds for what the body
+  captures: where `run` hands its parameter straight on (`run := func(f func()) { wg.Go(f) }`, `go f()`), a captured parameter, receiver or
+  result of a function that is not known to be fresh is reported as not owned, also if the body only reads or locks correctly
+  (`run(func() { s.inc() })`, where `inc` locks `s.mu`). The directly written `wg.Go(func() { s.inc() })` is reported for the same
+  reason, by `main` too; the form through `run` is not reported by `main` if `run` starts it once.
 - The same, races that are not reported, by `main` at `0f66584` neither:
   - the way to the write goes through a function of another package (`lib.Global().Inc()`, `slices.Values`, `iter.Pull`,
     `maps.Values`, `atomic.Pointer`, `sync.Map`, `errors.As`), through an interface that may hold more than one type or is asserted to be another
