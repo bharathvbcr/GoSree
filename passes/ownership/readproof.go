@@ -677,6 +677,10 @@ type effectWalk struct {
 	locks  []guardPath
 	// dyn has the type of what an interface value that leads to the memory holds, where that is known (markAs).
 	dyn map[ssa.Value]types.Type
+	// self, if it is not nil, is a variable. To store the memory in what that leads to is not to keep it. With
+	// assigns, to assign the variable or a field of it is no write.
+	self    ssa.Value
+	assigns bool
 	// into has the values that intoKnown said yes to, for each holder. That stays so.
 	into map[memUse]map[ssa.Value]bool
 	// lists has the answers of loadedLocal, by their first element, that this call of putIn has gone through. All loads
@@ -1277,6 +1281,11 @@ func (w *effectWalk) write(addr ssa.Value) {
 	if w.uses[addr]&^(useHolder|useOpaque) == 0 {
 		return
 	}
+	if w.assigns {
+		if p, ok := pathOf(addr); ok && p.root == w.self && !strings.Contains(p.steps, "*") {
+			return
+		}
+	}
 	if _, guarded := w.st.slotOf(addr); !guarded { // SAFE009 checks every access to guarded memory
 		w.found |= effectWrite
 	}
@@ -1317,6 +1326,9 @@ func (w *effectWalk) intoKnown(dst ssa.Value, holder memUse, seen map[ssa.Value]
 		return true
 	}
 	seen[dst] = true
+	if w.self != nil && memoryIn(dst) == w.self {
+		return true
+	}
 	switch x := dst.(type) {
 	case *ssa.Alloc, *ssa.MakeMap, *ssa.MakeSlice:
 		w.mark(dst, holder)
@@ -1529,7 +1541,12 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 				w.mark(mc, useClosure)
 				continue
 			}
-			e |= w.argument(callee, i, a)
+			here := w.argument(callee, i, a)
+			if here&effectKeep != 0 && w.self != nil && !w.st.summary(callee).leaks(i) &&
+				slices.ContainsFunc(cc.Args, func(b ssa.Value) bool { return b != a && memoryIn(b) == w.self }) {
+				here &^= effectKeep // it is put in what another argument leads to
+			}
+			e |= here
 		}
 	}
 	w.found |= e &^ effectReturns

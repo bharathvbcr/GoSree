@@ -222,6 +222,9 @@ type state struct {
 	globalUses      map[*ssa.Function]globalUse                   // globalUse
 	types           typeutil.Map                                  // oneType
 	helperLocks     map[*ssa.Function]map[ssa.Instruction]lockset // locksWithHelpers
+	under           map[underKey]bool                             // unlocksItself, alwaysUnder
+	globalUsers     map[*ssa.Global][]globalUser                  // usersOf
+	takenLocks      map[*ssa.Function]map[ssa.Instruction]lockset // what locksWithHelpers adds, for each call
 	noLockOps       bool                                          // no function of the package takes a lock (underLock)
 	returnedGlobals map[*ssa.Function][]returnedGlobal            // globalsReturned
 	writtenGlobal   map[*ssa.Function]string                      // globalWrittenBy

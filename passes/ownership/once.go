@@ -8,6 +8,7 @@ import (
 
 	"golang.org/x/tools/go/ssa"
 
+	"github.com/bharathvbcr/gosree/internal/kinds"
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
@@ -78,36 +79,109 @@ func (st *state) usedAfterOnce(g *ssa.Global, root *ssa.Function) bool {
 	if token.IsExported(g.Name()) && g.Pkg.Pkg.Name() != "main" {
 		return false
 	}
+	if !st.runsOnce(st.once.onceOf[root]) || !st.oneName(g, !st.fillsFurther(g, root)) {
+		return false
+	}
 	calls := &onceCalls{st: st, root: root, does: map[*ssa.Function]bool{}, after: map[*ssa.Function]bool{}}
-	var opBuf [8]*ssa.Value
-	for _, fn := range st.globalFns {
-		if st.once.initOnly[fn] || st.once.owner[fn] == root {
+	for _, u := range st.usersOf(g) {
+		if st.once.initOnly[u.fn] || st.once.owner[u.fn] == root {
 			continue
 		}
-		ok := true
-		w := st.walkOf(fn, true)
+		w := st.walkOf(u.fn, true)
 		w.uses[g] = useShared
-		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-			if _, dbg := ins.(*ssa.DebugRef); dbg || !ok {
-				return
+		for _, ins := range u.at {
+			if _, dbg := ins.(*ssa.DebugRef); dbg || isOnceField(ins) {
+				continue
 			}
-			for _, op := range ins.Operands(opBuf[:0]) {
-				if *op == ssa.Value(g) {
-					ok = ok && calls.before(ins)
-					w.step(ins)
-				}
+			if !calls.before(ins) {
+				return false
 			}
-		})
-		for _, r := range st.globalsReturned(fn) {
-			if r.origin.Global == g {
-				w.mark(r.v, useShared)
-			}
+			w.step(ins)
 		}
-		if !ok || w.run()&effectWrite != 0 {
+		for _, v := range u.returned {
+			w.mark(v, useShared)
+		}
+		if w.run()&effectWrite != 0 {
 			return false
 		}
 	}
 	return true
+}
+
+// fillsFurther reports whether the function root of a Once does more with g than to assign it: it may write what it has
+// stored there, which others may know by another name.
+func (st *state) fillsFurther(g *ssa.Global, root *ssa.Function) bool {
+	for _, u := range st.usersOf(g) {
+		if st.once.owner[u.fn] != root {
+			continue
+		}
+		w := st.walkOf(u.fn, true)
+		w.self, w.assigns = g, true
+		w.uses[g] = useShared
+		for _, ins := range u.at {
+			w.step(ins)
+		}
+		if w.run()&effectWrite != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// runsOnce reports whether the Once in the package variable g, which is one, points to one or is a struct with one,
+// is only used to call its methods. A function that gets its address may replace it, and then it runs again.
+func (st *state) runsOnce(g *ssa.Global) bool {
+	if token.IsExported(g.Name()) && g.Pkg.Pkg.Name() != "main" {
+		return false
+	}
+	t := g.Type().(*types.Pointer).Elem()
+	_, isStruct := t.Underlying().(*types.Struct)
+	isStruct = isStruct && !isOnce(t)
+	only := func(ins ssa.Instruction) bool {
+		switch x := ins.(type) {
+		case *ssa.DebugRef:
+			return true
+		case *ssa.FieldAddr:
+			return isStruct && (!isOnce(deref(x.Type())) || onlyDoes(x))
+		case *ssa.UnOp: // a pointer
+			return isPointer(x.Type()) && isOnce(deref(x.Type())) && onlyDoes(x)
+		case *ssa.Store: // one that initialises a pointer (onceWrites.others), with a Once of its own
+			a, isNew := x.Val.(*ssa.Alloc)
+			return isNew && !slices.ContainsFunc(*a.Referrers(), func(r ssa.Instruction) bool {
+				_, dbg := r.(*ssa.DebugRef)
+				return !dbg && r != ins
+			})
+		}
+		return !isStruct && doesOnly(ins, g)
+	}
+	return !slices.ContainsFunc(st.usersOf(g), func(u globalUser) bool {
+		return slices.ContainsFunc(u.at, func(ins ssa.Instruction) bool { return !only(ins) })
+	})
+}
+
+func isOnce(t types.Type) bool { return kinds.QualifiedName(t) == "sync.Once" }
+
+// onlyDoes reports whether v, the address of a Once, is only used to call its Do.
+func onlyDoes(v ssa.Value) bool {
+	return !slices.ContainsFunc(*v.Referrers(), func(r ssa.Instruction) bool { return !doesOnly(r, v) })
+}
+
+// doesOnly reports whether ins does no more with v, the address of a Once, than to call its Do.
+func doesOnly(ins ssa.Instruction, v ssa.Value) bool {
+	switch x := ins.(type) {
+	case *ssa.DebugRef:
+		return true
+	case ssa.CallInstruction:
+		callee := x.Common().StaticCallee()
+		return callee != nil && calleeFullName(callee) == "(*sync.Once).Do" && x.Common().Args[0] == v
+	}
+	return false
+}
+
+// isOnceField reports whether ins only takes the address of a Once in a struct, to call its Do.
+func isOnceField(ins ssa.Instruction) bool {
+	f, ok := ins.(*ssa.FieldAddr)
+	return ok && isOnce(deref(f.Type())) && onlyDoes(f)
 }
 
 // onceCalls finds what comes after the call of (*sync.Once).Do that is given root. The answers for a function that
@@ -235,7 +309,7 @@ func (st *state) findOnceFill(mc *ssa.MakeClosure) bool {
 	if !ok || !isNamed || named.Obj().Pkg() != st.pass.Pkg || named.TypeArgs().Len()+named.TypeParams().Len() > 0 {
 		return false
 	}
-	filled := map[int]bool{}
+	f := &onceFill{st: st, filled: map[int]bool{}}
 	for j, b := range mc.Bindings {
 		if b != base.root {
 			if !st.cls.Shareable(deref(b.Type())) {
@@ -243,9 +317,14 @@ func (st *state) findOnceFill(mc *ssa.MakeClosure) bool {
 			}
 			continue
 		}
-		if !st.assignsOnly(lit.FreeVars[j], guardPath{lit.FreeVars[j], base.steps}, filled) {
+		f.of = lit.FreeVars[j]
+		if !f.assignsOnly(lit.FreeVars[j], guardPath{lit.FreeVars[j], base.steps}) {
 			return false
 		}
+	}
+	filled := f.filled
+	if !f.writesItsOwn() {
+		return false
 	}
 	s := named.Underlying().(*types.Struct)
 	for f := range filled {
@@ -272,9 +351,19 @@ func onceField(call *ssa.Call) *ssa.FieldAddr {
 	return f
 }
 
+// onceFill is what a literal, given to Do, does with the struct that has the Once.
+type onceFill struct {
+	st     *state
+	of     *ssa.FreeVar // which leads to the struct
+	filled map[int]bool // the fields that it assigns
+	stores []*ssa.Store // to them
+	loads  []*ssa.UnOp  // of a field that leads to memory
+}
+
 // assignsOnly reports whether v, a captured variable or what is loaded from it on the way to the struct at base, is only
-// used to assign fields of the struct, which it adds to filled, and to read values that are safe to share.
-func (st *state) assignsOnly(v ssa.Value, base guardPath, filled map[int]bool) bool {
+// used to assign fields of the struct, to read them, and to call functions of the package that do not write the struct
+// or hand it on.
+func (f *onceFill) assignsOnly(v ssa.Value, base guardPath) bool {
 	here, ok := pathOf(v)
 	if !ok {
 		return false
@@ -283,8 +372,18 @@ func (st *state) assignsOnly(v ssa.Value, base guardPath, filled map[int]bool) b
 		switch x := r.(type) {
 		case *ssa.DebugRef:
 		case *ssa.UnOp:
-			if here == base || x.Op != token.MUL || !st.assignsOnly(x, base, filled) {
+			if here == base || x.Op != token.MUL || !f.assignsOnly(x, base) {
 				return false
+			}
+		case *ssa.Call:
+			callee := x.Call.StaticCallee()
+			if here != base || callee == nil || callee.Pkg != f.st.ssa.Pkg || len(callee.Blocks) == 0 || x.Call.Value == v {
+				return false
+			}
+			for i, a := range x.Call.Args {
+				if a == v && f.st.argEffect(callee, i, useShared, true, nil) != 0 {
+					return false
+				}
 			}
 		case *ssa.FieldAddr:
 			if here != base {
@@ -297,16 +396,40 @@ func (st *state) assignsOnly(v ssa.Value, base guardPath, filled map[int]bool) b
 					if u.Addr != ssa.Value(x) {
 						return false
 					}
-					filled[x.Field] = true
+					f.filled[x.Field] = true
+					f.stores = append(f.stores, u)
 				case *ssa.UnOp:
-					if !st.cls.Shareable(u.Type()) {
-						return false
+					if !f.st.cls.Shareable(u.Type()) {
+						f.loads = append(f.loads, u)
 					}
 				default:
 					return false
 				}
 			}
 		default:
+			return false
+		}
+	}
+	return true
+}
+
+// writesItsOwn reports whether what the literal loads from a field again, to fill it further, is what it has stored
+// there before, all of which is new and has no other name (nameWalk).
+func (f *onceFill) writesItsOwn() bool {
+	n := &nameWalk{st: f.st, g: f.of, made: map[ssa.Value]bool{}, given: map[ssa.Value]bool{}}
+	for _, l := range f.loads {
+		field, stored := l.X.(*ssa.FieldAddr).Field, false
+		for _, s := range f.stores {
+			if s.Addr.(*ssa.FieldAddr).Field != field {
+				continue
+			}
+			if !n.madeFor(s.Val) {
+				return false
+			}
+			stored = stored || s.Block() == l.Block() && slices.Index(l.Block().Instrs, ssa.Instruction(s)) < slices.Index(l.Block().Instrs, ssa.Instruction(l)) ||
+				s.Block() != l.Block() && s.Block().Dominates(l.Block())
+		}
+		if !stored || !n.onlyHere(l) {
 			return false
 		}
 	}
@@ -369,6 +492,10 @@ func (st *state) fieldsAfterOnce(named *types.Named, fields map[int]bool, once i
 				ok = ok && (fresh || !types.Identical(x.Val.Type(), named))
 			case *ssa.Field:
 				ok = ok && !types.Identical(x.X.Type(), named)
+			case *ssa.ChangeType: // what has another type is not looked for
+				ok = ok && !types.Identical(deref(x.X.Type()), named) && !types.Identical(deref(x.Type()), named)
+			case *ssa.Convert:
+				ok = ok && !types.Identical(deref(x.X.Type()), named) && !types.Identical(deref(x.Type()), named)
 			case *ssa.FieldAddr:
 				if !ok || !types.Identical(deref(x.X.Type()), named) {
 					return

@@ -1123,3 +1123,261 @@ func e() { if t, ok := lib.InInit.(*T); ok { t.n++ } }
 `,
 	}, "SAFE006: package variable lib.")
 }
+
+// The exemptions for a lock that a helper takes and for a sync.Once hold only for memory that has no other name.
+func TestExemptMemoryHasOneName(t *testing.T) {
+	src := `package p
+
+import (
+	"net/http"
+	"sync"
+)
+
+type U struct{ n int }
+
+type T struct {
+	n  int
+	in *U
+	m  map[string]int
+}
+
+func (t *T) Inc()        { t.n++ }
+func (t *T) IncIn()      { t.in.n++ }
+func (t *T) Put()        { t.m["a"]++ }
+func (t *T) Get() int    { return t.n }
+func (t *T) set(u *U)    { t.in = u }
+func (t *T) useShared()  { t.in = shared }
+
+func newT() *T            { return &T{in: &U{}, m: map[string]int{}} }
+func with(u *U) *T        { return &T{in: u} }
+func listed() *T          { t := newT(); all = append(all, t); return t }
+
+type Srv struct{ stats *T }
+
+func newSrv(t *T) *Srv { return &Srv{t} }
+
+var (
+	mu, mu2 sync.Mutex
+	all     []*T
+	shared  = &U{}
+	hits    = map[string]int{}
+
+	a, b, c, d, e, f, g, h, i, j, k = newT(), newT(), newT(), newT(), listed(), &T{m: hits}, T{in: shared}, with(shared), newT(), newT(), newT()
+
+	srv   = &Srv{stats: a}
+	built = newSrv(b)
+	bb    = c
+	count = &d.n
+
+	own   = newT()
+	given = with(&U{})
+	val   = T{in: &U{}, m: map[string]int{}}
+
+	one, two = pair()
+	viaIface = newT()
+	started  = newT()
+
+	late  *T
+)
+
+func init() { j.set(shared); k.useShared(); reg(i); late = newT(); late.set(&U{n: 1}) }
+
+func init() { var s interface{ set(*U) } = viaIface; s.set(shared) }
+func init() { t := started; go func() { println(t.n) }() } // REPORT
+
+func pair() (*T, *T) { t := newT(); return t, t }
+
+func reg(t *T) { all = append(all, t) }
+
+func locked(f func()) { mu.Lock(); defer mu.Unlock(); f() }
+func lock() func()    { mu.Lock(); return mu.Unlock }
+
+var (
+	once, once2, once3, once4, once5, once6, once7, once8 sync.Once
+
+	oa, ob, oc, od, oe, of, og *T
+	tab                        []string
+	def, def2, def3            = newT(), newT(), newT()
+	kept                       *T
+	ptr                        = new(sync.Once)
+)
+
+func getA() *T { once.Do(func() { oa = def; oa.n = 5 }); return oa }
+func getB() *T { once2.Do(func() { ob = def2; f := ob.Inc; f() }); return ob }
+func getC() *T { once3.Do(func() { oc = &T{in: def3.in}; oc.in.n = 3 }); return oc }
+func getD() *T { once4.Do(func() { od = newT(); kept = od; od.n = 3 }); return od }
+
+func getE() *T { once5.Do(func() { oe = newT() }); return oe }
+func again()   { reset(&once5) }
+
+func reset(o *sync.Once) { *o = sync.Once{} }
+
+func getF() *T       { once6.Do(func() { of = newT(); of.n = 3; of.set(&U{}); of.m["a"] = 1 }); return of }
+func getG() *T       { ptr.Do(func() { og = with(&U{}); og.in.n = 3 }); return og }
+func names() []string { once7.Do(func() { tab = append(tab, "a", "b") }); return tab }
+
+`
+	checkMarkedLines(t, map[string]string{
+		"p/p.go": src + perLine(inHandler, []string{
+			"locked(a.Inc)", "locked(b.Inc)", "locked(c.Inc)", "locked(d.Inc)", "locked(e.Inc)", "locked(f.Put)", "defer lock()(); p := f.Put; p()",
+			"locked(g.IncIn)", "locked(h.IncIn)", "locked(i.Inc)", "locked(j.IncIn)", "locked(k.IncIn)",
+			"locked(one.Inc)", "locked(viaIface.IncIn)", "locked(started.Inc)",
+			"_ = getA().n", "_ = getB().n", "_ = getC().in.n", "_ = getD().n", "_ = getE().n",
+		}, []string{
+			"locked(own.Inc)", "defer lock()(); p := own.Put; p()", "locked(given.IncIn)", "locked(val.IncIn)", "locked(late.Put)",
+			"_ = getF().n", "_ = getG().in.n", "_ = names()[0]",
+		}),
+	}, "SAFE002: ")
+}
+
+// A lock that a helper takes counts only where the function that calls the helper, or the helper that runs the function,
+// unlocks it by a plain or deferred call.
+func TestHelperLockIsReleasedInPlace(t *testing.T) {
+	src := `package p
+
+import (
+	"net/http"
+	"sync"
+)
+
+type T struct{ n int }
+
+func (t *T) Inc() { t.n++ }
+
+var (
+	mu sync.Mutex
+	mp = &mu
+
+	a, b, c, d, e, f, g, h, ok = &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}, &T{}
+)
+
+func lk()                { mu.Lock() }
+func lock() func()       { mu.Lock(); return mu.Unlock }
+func locker() sync.Locker { mu.Lock(); return &mu }
+func done(l sync.Locker) { l.Unlock() }
+func run(f func())       { f() }
+func early(f func())     { mu.Lock(); run(mu.Unlock); f() }
+func locked(f func())    { mu.Lock(); f(); mu.Unlock() }
+
+`
+	checkMarkedLines(t, map[string]string{
+		"p/p.go": src + perLine(inHandler, []string{
+			"un := lock(); func() { defer un() }(); f := a.Inc; f()", "un := lock(); run(un); f := b.Inc; f()", "lk(); run(mu.Unlock); f := c.Inc; f()",
+			"lk(); mp.Unlock(); f := d.Inc; f()", "lk(); d := make(chan int); go func() { mu.Unlock(); close(d) }(); <-d; f := e.Inc; f()",
+			"l := locker(); done(l); p := f.Inc; p()", "early(g.Inc)", "un := lock(); un(); f := h.Inc; f()",
+		}, []string{
+			"defer lock()(); f := ok.Inc; f()", "un := lock(); f := ok.Inc; f(); un()", "un := lock(); defer un(); f := ok.Inc; f()",
+			"lk(); defer mu.Unlock(); f := ok.Inc; f()", "lk(); f := ok.Inc; f(); mu.Unlock()", "locked(ok.Inc)",
+		}),
+	}, "SAFE002: ")
+}
+
+// A struct that is filled under its sync.Once: the literal may fill the new value further, call methods of the struct
+// that only read it, and the struct may be a variable of a type without a name.
+func TestHandlerFillsStructOnce(t *testing.T) {
+	src := `package p
+
+import (
+	"net/http"
+	"sync"
+)
+
+type T struct {
+	n int
+	m map[string]int
+}
+
+func (t *T) Inc() { t.n++ }
+
+func newT() *T { return &T{m: map[string]int{}} }
+
+type set struct {
+	once sync.Once
+	t    *T
+}
+
+func (s *set) get() *T { s.once.Do(func() { s.t = &T{}; s.t.n = 4; s.t.m = map[string]int{"a": 1}; s.t.Inc() }); return s.t }
+
+type loads struct {
+	once sync.Once
+	t    *T
+	err  error
+	name string
+}
+
+func (l *loads) load() (*T, error) { return &T{n: len(l.name)}, nil }
+func (l *loads) get() *T           { l.once.Do(func() { l.t, l.err = l.load() }); return l.t }
+
+var (
+	def  = newT()
+	last *loadsKept
+)
+
+type setDef struct {
+	once sync.Once
+	t    *T
+}
+
+func (s *setDef) get() *T { s.once.Do(func() { s.t = def; s.t.n = 4 }); return s.t }
+
+type setOld struct {
+	once sync.Once
+	t    *T
+}
+
+func (s *setOld) get() *T { s.once.Do(func() { s.t.n = 4; s.t = newT() }); return s.t }
+
+type loadsKept struct {
+	once sync.Once
+	t    *T
+}
+
+func (l *loadsKept) load() *T { last = l; return newT() }
+func (l *loadsKept) get() *T  { l.once.Do(func() { l.t = l.load() }); return l.t }
+
+type setEarly struct {
+	once sync.Once
+	t    *T
+}
+
+func (s *setEarly) get() *T   { s.once.Do(func() { s.t = &T{}; s.t.n = 4 }); return s.t }
+func (s *setEarly) has() bool { return s.t != nil }
+
+type turned struct {
+	once sync.Once
+	t    *T
+}
+
+func (s *turned) get() *T { s.once.Do(func() { s.t = &T{} }); return s.t }
+
+type bare turned
+
+func (b *bare) has() bool { return b.t != nil }
+
+var (
+	vs, vl, vd, vo, vk, ve, vt = &set{}, &loads{name: "a"}, &setDef{}, &setOld{t: newT()}, &loadsKept{}, &setEarly{}, &turned{}
+
+	anon, anonEarly, anonReset struct {
+		once sync.Once
+		t    *T
+	}
+)
+
+func getAnon() *T  { anon.once.Do(func() { anon.t = &T{} }); return anon.t }
+func getEarly() *T { anonEarly.once.Do(func() { anonEarly.t = &T{} }); return anonEarly.t }
+func hasEarly() bool { return anonEarly.t != nil }
+func getReset() *T { anonReset.once.Do(func() { anonReset.t = &T{} }); return anonReset.t }
+func reset(o *sync.Once) { *o = sync.Once{} }
+func resetAnon()   { reset(&anonReset.once) }
+
+func isSet(s *turned) bool { return (*bare)(s).has() }
+
+`
+	checkMarkedLines(t, map[string]string{
+		"p/p.go": src + perLine(inHandler, []string{
+			"_ = vd.get().n", "_ = vo.get().n", "_ = vk.get().n", "_ = ve.get().n", "_ = vt.get().n", "_ = getEarly().n", "_ = getReset().n",
+		}, []string{
+			"_ = vs.get().n", "_ = vl.get().n", "_ = getAnon().n",
+		}),
+	}, "SAFE002: ")
+}

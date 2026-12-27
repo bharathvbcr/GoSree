@@ -16,7 +16,8 @@ import (
 //
 // underLock does not credit these: the first is a method value that is made before the mutex is locked, and what a
 // function of the package holds at its return is known for the mutexes of its parameters only. Here they are, and more
-// is asked: such a write is left out only if all of the package uses the variable under the same mutex.
+// is asked: such a write is left out only if all of the package uses the variable under the same mutex, the memory has no
+// other name (oneName), and the function that takes the lock is seen to release it itself (unlocksItself).
 
 // heldByHelper returns the package mutexes that are locked for writing where ins runs, or where it is called if ins makes
 // a function that is only called in place or by helpers.
@@ -27,7 +28,8 @@ func (st *state) heldByHelper(ins ssa.Instruction) []guardPath {
 	case *ssa.MakeClosure:
 		return st.heldForCalls(x, *x.Referrers())
 	}
-	return packageLocks(st.locksWithHelpers(ins.Parent())[ins])
+	fn := ins.Parent()
+	return slices.DeleteFunc(packageLocks(st.locksWithHelpers(fn)[ins]), func(p guardPath) bool { return !st.unlocksItself(fn, p) })
 }
 
 // heldForCalls is heldByHelper for the function value f, which the instructions refs use.
@@ -45,7 +47,13 @@ func (st *state) heldForCalls(f ssa.Value, refs []ssa.Instruction) (out []guardP
 		if c.Call.Value == f && !slices.Contains(c.Call.Args, f) {
 			here = st.heldByHelper(c)
 		} else if at, ok := st.syncCallEntryLocks(st.ensureGuardSummaries(st.globalFns), c.Parent(), c, f); ok {
-			here = packageLocks(at)
+			here = slices.DeleteFunc(packageLocks(at), func(p guardPath) bool {
+				if _, before := st.locksWithHelpers(c.Parent())[c][p]; before {
+					return !st.unlocksItself(c.Parent(), p)
+				}
+				callee := c.Call.StaticCallee()
+				return callee == nil || !st.locksHere(callee, p) || !st.unlocksItself(callee, p)
+			})
 		}
 		if first {
 			out, first = here, false
@@ -102,6 +110,10 @@ func (st *state) locksWithHelpers(fn *ssa.Function) map[ssa.Instruction]lockset 
 	})
 	r := st.locksOf(gs, fn)
 	if len(taken) > 0 {
+		if st.takenLocks == nil {
+			st.takenLocks = map[*ssa.Function]map[ssa.Instruction]lockset{}
+		}
+		st.takenLocks[fn] = taken
 		r = st.flowBy(fn, st.entryLocks(gs, fn), func(s lockset, ins ssa.Instruction) {
 			st.lockStep(gs, s, ins)
 			for p, mode := range taken[ins] {
@@ -111,6 +123,96 @@ func (st *state) locksWithHelpers(fn *ssa.Function) map[ssa.Instruction]lockset 
 	}
 	st.helperLocks[fn] = r
 	return r
+}
+
+// locksHere reports whether fn itself has a call that locks p.
+func (st *state) locksHere(fn *ssa.Function, p guardPath) bool {
+	found := false
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+		if c, ok := ins.(*ssa.Call); ok && !found {
+			if k, recv := lockOp(c.Common()); k == opLock {
+				at, known := pathOf(recv)
+				found = known && at == p
+			}
+		}
+	})
+	return found
+}
+
+// unlocksItself reports whether fn, if it locks p or calls a helper that does, only unlocks it by a plain or deferred
+// call of its own: of Unlock, or of the function that the helper returned. A lock that it hands on in another way may be
+// released by whoever gets it.
+func (st *state) unlocksItself(fn *ssa.Function, p guardPath) bool {
+	k := underKey{fn, p}
+	itself, known := st.under[k]
+	if !known {
+		itself = st.findUnlocks(fn, p)
+		if st.under == nil {
+			st.under = map[underKey]bool{}
+		}
+		st.under[k] = itself
+	}
+	return itself
+}
+
+// underKey is a question about the mutex p: to unlocksItself of a function, to alwaysUnder of a package variable.
+type underKey struct {
+	of ssa.Value
+	p  guardPath
+}
+
+func (st *state) findUnlocks(fn *ssa.Function, p guardPath) bool {
+	locks, unlocks, other := false, false, false
+	var opBuf [8]*ssa.Value
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+		var recv ssa.Value
+		if c, ok := ins.(ssa.CallInstruction); ok {
+			if _, isGo := ins.(*ssa.Go); !isGo {
+				var k lockOpKind
+				if k, recv = lockOp(c.Common()); recv != nil {
+					if at, ok := pathOf(recv); ok && at == p {
+						locks, unlocks = locks || k == opLock || k == opRLock, unlocks || k == opUnlock
+					}
+				}
+			}
+			if _, helper := st.takenLocks[fn][ins][p]; helper {
+				locks = true
+				call := ins.(*ssa.Call)
+				if isFunc(call.Type()) {
+					for _, r := range *call.Referrers() {
+						switch r := r.(type) {
+						case *ssa.DebugRef:
+						case *ssa.Call:
+							unlocks, other = true, other || r.Call.Value != ssa.Value(call)
+						case *ssa.Defer:
+							unlocks, other = true, other || r.Call.Value != ssa.Value(call)
+						default:
+							other = true
+						}
+					}
+				}
+			}
+		}
+		switch x := ins.(type) {
+		case *ssa.DebugRef:
+			return
+		case *ssa.FieldAddr:
+			if at, ok := pathOf(x); !ok || at != p {
+				return // on the way to it
+			}
+		}
+		for _, op := range ins.Operands(opBuf[:0]) {
+			if *op == nil || *op == recv {
+				continue
+			}
+			switch (*op).(type) {
+			case *ssa.Global, *ssa.FieldAddr:
+				at, ok := pathOf(*op)
+				other = other || ok && at == p
+			}
+		}
+	})
+	return !locks || unlocks && !other
 }
 
 // returnsLocked returns the package mutexes that fn holds at each return, after its deferred calls.
@@ -149,24 +251,25 @@ func (st *state) alwaysUnder(g *ssa.Global, locks []guardPath) bool {
 		return false
 	}
 	return slices.ContainsFunc(locks, func(p guardPath) bool {
-		var opBuf [8]*ssa.Value
-		for _, fn := range st.globalFns {
-			if st.once.initOnly[fn] {
-				continue
+		k := underKey{g, p}
+		under, known := st.under[k]
+		if !known {
+			under = st.allUnder(g, p) && st.oneName(g, false)
+			if st.under == nil {
+				st.under = map[underKey]bool{}
 			}
-			ok := true
-			ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-				for _, op := range ins.Operands(opBuf[:0]) {
-					if *op == ssa.Value(g) {
-						ok = ok && st.usedUnder(ins, g, p, map[ssa.Value]bool{})
-					}
-				}
-			})
-			if !ok {
-				return false
-			}
+			st.under[k] = under
 		}
-		return true
+		return under
+	})
+}
+
+// allUnder is alwaysUnder for one mutex, where g may have another name.
+func (st *state) allUnder(g *ssa.Global, p guardPath) bool {
+	return !slices.ContainsFunc(st.usersOf(g), func(u globalUser) bool {
+		return !st.once.initOnly[u.fn] && slices.ContainsFunc(u.at, func(ins ssa.Instruction) bool {
+			return !st.usedUnder(ins, g, p, map[ssa.Value]bool{})
+		})
 	})
 }
 
@@ -202,7 +305,8 @@ func (st *state) usedUnder(ins ssa.Instruction, v ssa.Value, p guardPath, seen m
 		}
 		return slices.Contains(st.heldByHelper(x), p)
 	}
-	if _, held := st.locksWithHelpers(ins.Parent())[ins][p]; !held && !slices.Contains(st.heldForLiteral(ins.Parent()), p) {
+	fn := ins.Parent()
+	if _, held := st.locksWithHelpers(fn)[ins][p]; (!held || !st.unlocksItself(fn, p)) && !slices.Contains(st.heldForLiteral(fn), p) {
 		return false
 	}
 	switch x := ins.(type) {
