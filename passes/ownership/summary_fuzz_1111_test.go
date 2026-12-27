@@ -69,6 +69,15 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"pairs cut":        append(append([]byte{}, factPrefix...), 0, factTogether, 1, 0),
 		"no apart pairs":   append(append([]byte{}, factPrefix...), 0, factTogether, 1, 0, 0),
 		"left over result": append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, 0),
+		"no last flags":    append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, 0),
+		"last flag":        append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, 1<<2, 1, 0, 0),
+		"last flags alone": append(append([]byte{}, factPrefix...), 0, factStores, 1, 1, factOwnFields, 1, 0, 0),
+		"no own fields":    append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, factOwnFields, 0),
+		"own fields cut":   append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, factOwnFields, 1, 0),
+		"own field huge":   append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, factOwnFields, 1, 0, 0xff, 0xff, 0xff, 0x7f),
+		"no if-nil pairs":  append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, factGlobalIfNil, 0),
+		"if-nil cut":       append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, factGlobalIfNil, 2, 0, 0),
+		"left over if-nil": append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, factGlobalIfNil, 1, 0, 0, 0),
 		"empty":            {},
 		"flags only":       {0},
 	}
@@ -127,6 +136,8 @@ func FuzzFuncFactDecode(f *testing.F) {
 	seeds := []*FuncFact{
 		{},
 		{Fresh: true, Unknown: true, Leaks: []bool{true, false, true}, Writes: []bool{true}, GlobalResult: []bool{false, true}, Stores: []bool{true}, Together: []ParamPair{{0, 0}, {0, 2}}, Apart: []ParamPair{{0, 1}}},
+		{GlobalResult: []bool{true}, OwnFields: []ParamPair{{0, 1}, {0, 300}}},
+		{GlobalResult: []bool{false, true}, GlobalIfNil: []ParamPair{{1, 0}}, OwnFields: []ParamPair{{1, 2}}, Proven: []byte{provenNoKeep}},
 		{
 			Leaks: []bool{true, false, false, true, false, false, false, false, true}, Iso: []bool{false, true},
 			Spawns: []bool{false, false, true}, FreshResult: []bool{true, false}, Writes: []bool{true, false, true},
@@ -215,4 +226,28 @@ func FuzzGlobalVarFactDecode(f *testing.F) {
 			t.Fatalf("round trip changed GlobalVarFact:\n first %+v\nsecond %+v", first, second)
 		}
 	})
+}
+
+// A fact of before OwnFields and GlobalIfNil has nothing after what it says of the results, and one cut there reads the
+// same. The result then counts as a package variable whole and for every argument, as it did.
+func TestFuncFactWithoutLastFlags(t *testing.T) {
+	want := &FuncFact{GlobalResult: []bool{true}, Stores: []bool{true}, OwnFields: []ParamPair{{0, 1}}, GlobalIfNil: []ParamPair{{0, 2}}}
+	raw, err := want.GobEncode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := 0
+	for n := range raw {
+		got := &FuncFact{OwnFields: []ParamPair{{5, 5}}, GlobalIfNil: []ParamPair{{5, 5}}}
+		if got.GobDecode(raw[:n]) != nil {
+			continue
+		}
+		accepted++
+		if got.OwnFields != nil || got.GlobalIfNil != nil {
+			t.Errorf("cut at %d: read OwnFields %v and GlobalIfNil %v", n, got.OwnFields, got.GlobalIfNil)
+		}
+	}
+	if accepted != 2 { // before the second flags byte, and before the last
+		t.Errorf("%d cuts were accepted, want 2", accepted)
+	}
 }

@@ -150,6 +150,8 @@ func TestFuncFactRoundTripEveryField(t *testing.T) {
 		SyncCall:       []bool{false, true, false, false, false, true},
 		Moves:          []bool{false, true},
 		GlobalResult:   []bool{true, false, true, false},
+		OwnFields:      []ParamPair{{0, 3}, {2, 1}},
+		GlobalIfNil:    []ParamPair{{2, 0}},
 		Stores:         []bool{false, true},
 		Proven:         []byte{0, provenBits, provenNoKeep},
 		Together:       []ParamPair{{0, 1}, {1, 1}},

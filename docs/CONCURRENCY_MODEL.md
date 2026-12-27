@@ -185,6 +185,8 @@ A package variable is touched in place by whichever goroutine reads or writes it
 
 A write to a variable of another package is reported in the package that writes it, at the write ([`passes/ownership/globals_foreign.go`](../passes/ownership/globals_foreign.go)), since the owner is analysed without its importers. `//gosree:guarded_by` and `//gosree:unsafe(SAFE006)` at the declaration hold for importers as well. Code that runs before the package has started a goroutine of its own is left out ([`quiet.go`](../passes/ownership/quiet.go)).
 
+Not all memory reached through a package variable is shared. A field of a copied struct that was replaced before the write is the copy's own ([`originstate.go`](../internal/ssautil/originstate.go)), and so is an element that was removed from its container before it was returned ([`globals_taken.go`](../passes/ownership/globals_taken.go)). Facts carry both to importers (`FuncFact.OwnFields`, `FuncFact.GlobalResult`). Elements of a map are shared, but writes to them are left out when one mutex is held at every use this package makes of them ([`globals_locked.go`](../passes/ownership/globals_locked.go)).
+
 What counts as initialisation is deliberately narrow (`initFuncs` in `globals.go`):
 - top-level `init` functions (not methods named `init`) and the package initialiser;
 - functions and closures whose every caller is a synchronous call or `defer` inside initialisation, and whose value is never spawned or stored.

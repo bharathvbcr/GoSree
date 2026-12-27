@@ -3,9 +3,11 @@ package ownership
 import (
 	"go/token"
 	"go/types"
+	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
+	"golang.org/x/tools/go/types/typeutil"
 
 	"github.com/bharathvbcr/gosree/internal/kinds"
 	"github.com/bharathvbcr/gosree/internal/ssautil"
@@ -23,6 +25,9 @@ import (
 //   - a function runs on the test's goroutine unless it is seen to be started on another one,
 //   - a deferred function and one given to Cleanup count as run where they are handed over,
 //   - and what a subtest starts is not carried over to what follows it.
+//
+// A program with subcommands calls them through a function value: a field of a type of its own, or a table. In
+// package main such a function counts as called wherever the package calls a function value of its type (keptFuncs).
 
 // quietFuncs are the functions that only run while nothing else does, each up to its own first start.
 type quietFuncs struct {
@@ -83,6 +88,10 @@ func (st *state) quietFuncs(fns []*ssa.Function) *quietFuncs {
 			}
 		})
 	}
+	for f, uses := range st.keptFuncs(fns) {
+		delete(unknown, f)
+		sites[f] = append(sites[f], uses...)
+	}
 	// What a function starts, its callers start. A subtest is waited for.
 	for changed := true; changed; {
 		changed = false
@@ -127,6 +136,127 @@ func (st *state) quietFuncs(fns []*ssa.Function) *quietFuncs {
 		}
 	}
 	return q
+}
+
+// keptFuncs returns, for the functions of package main that are only called or kept in memory of types
+// of this package, the calls that may be of them: all calls of a function value of that type. There are none if such
+// a value may leave the package or be started on a goroutine.
+func (st *state) keptFuncs(fns []*ssa.Function) map[*ssa.Function][]useSite {
+	if st.ssa.Pkg.Pkg.Name() != "main" {
+		return nil
+	}
+	type kind struct {
+		calls []useSite
+		away  bool
+	}
+	kept := map[*ssa.Function]*kind{}
+	away := map[*ssa.Function]bool{}
+	var kinds typeutil.Map // of *kind, by signature
+	kindOf := func(v ssa.Value) *kind {
+		sig, ok := v.Type().Underlying().(*types.Signature)
+		if !ok {
+			return nil
+		}
+		k, _ := kinds.At(sig).(*kind)
+		if k == nil {
+			k = &kind{}
+			kinds.Set(sig, k)
+		}
+		return k
+	}
+	scan := fns
+	if init := st.ssa.Pkg.Func("init"); init != nil {
+		scan = append(slices.Clone(fns), init) // var commands = []command{{"serve", serve}}
+	}
+	var opBuf [8]*ssa.Value
+	for _, fn := range scan {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			for _, op := range ins.Operands(opBuf[:0]) {
+				if *op == nil {
+					continue
+				}
+				v := *op
+				k := kindOf(v)
+				if k == nil {
+					continue
+				}
+				f := funcOf(v)
+				if _, isConst := v.(*ssa.Const); isConst {
+					continue
+				}
+				switch x := ins.(type) {
+				case *ssa.DebugRef, *ssa.MakeClosure, *ssa.ChangeType, *ssa.Phi, *ssa.BinOp, *ssa.Return:
+					continue
+				case *ssa.Store:
+					if x.Val == v && st.keepsOwn(x.Addr) {
+						if f != nil {
+							kept[f] = k
+						}
+						continue
+					}
+				case *ssa.MapUpdate:
+					if x.Value == v && st.keepsOwn(x.Map) {
+						if f != nil {
+							kept[f] = k
+						}
+						continue
+					}
+				case *ssa.Call, *ssa.Defer:
+					cc := x.(ssa.CallInstruction).Common()
+					if !cc.IsInvoke() && cc.Value == v && !usedAsArg(ins, v, -1) {
+						if f == nil {
+							k.calls = append(k.calls, useSite{fn, ins})
+						}
+						continue
+					}
+					if callee := cc.StaticCallee(); callee != nil && callee.Pkg == st.ssa.Pkg && len(callee.Blocks) > 0 {
+						if f != nil {
+							kept[f] = k
+						}
+						continue // as a parameter it is followed like any value of the type
+					}
+				}
+				if f != nil {
+					away[f] = true
+				} else {
+					k.away = true
+				}
+			}
+		})
+	}
+	out := map[*ssa.Function][]useSite{}
+	for f, k := range kept {
+		if !k.away && !away[f] && len(k.calls) > 0 {
+			out[f] = k.calls
+		}
+	}
+	return out
+}
+
+// keepsOwn reports whether addr, or the map addr, is memory that only this package looks into: a variable, or a part
+// of a type declared here.
+func (st *state) keepsOwn(addr ssa.Value) bool {
+	for {
+		switch x := addr.(type) {
+		case *ssa.Alloc, *ssa.FreeVar, *ssa.MakeMap:
+			return true
+		case *ssa.Global:
+			return x.Pkg == st.ssa.Pkg
+		case *ssa.FieldAddr:
+			ptr, ok := x.X.Type().Underlying().(*types.Pointer)
+			if !ok {
+				return false
+			}
+			n, ok := types.Unalias(ptr.Elem()).(*types.Named)
+			return ok && n.Obj().Pkg() == st.pass.Pkg
+		case *ssa.IndexAddr:
+			addr = x.X
+		case *ssa.UnOp:
+			addr = x.X
+		default:
+			return false
+		}
+	}
 }
 
 // servesHTTP reports whether fn has the parameters of an HTTP handler, which a test server runs on

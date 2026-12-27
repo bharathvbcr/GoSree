@@ -1618,15 +1618,21 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   path of more than 16 fields and loads, when only part of the struct at its end is loaded memory.
 - Reports on correct code that `main` did not have before #81, #99, #105, #137, #141, #142 and #145 were merged, each checked
   with the race detector (2026-12-27), and not fixed:
-  - SAFE006: elements of a package map that have a mutex of their own, or that are written under the lock of a map without
-    `//gosree:guarded_by`; a copy of another package's variable whose map or slice was replaced by a clone; what a function
-    of another package returns after it took it out of its own container (a free list, `Take(id)` with `delete`), or returns
-    as it was given (`lib.OrDefault(&lib.Config{})`); setup in a subcommand that is run by a function value.
+  - SAFE006: elements of a package map that are written under a lock which is reached through a pointer variable
+    (`var reg = &registry{}`, `reg.mu.Lock(); reg.m[k].n++`); a variable that is no element and is written under a lock
+    without `//gosree:guarded_by`; what is taken out of a container by replacing all of it (`old := m; m = nil`), out of a
+    linked list, or out of a slice and then kept elsewhere for a time; setup in a subcommand whose function is stored in a type of
+    another package (cobra) when that package calls it.
   - SAFE008 and SAFE009: `c := &http.Client{Transport: p.rt}` in a handler, at the use of the response; a deep copy with a nil
     check (`if c.TLS != nil { t := *c.TLS; d.TLS = &t }`); elements taken out of a guarded container before the unlock and
     written after it; a handler that writes in a literal given to a helper that locks (`c.locked(func() { ... })`).
   - SAFE003: `out[i] = ...` on goroutines started in a loop over an iterator (`slices.All`), at the use of `out` after the
     `Wait`.
+- SAFE006 leaves out writes to elements of a package map when one mutex is held at all of them and wherever this package uses
+  the same fields. Uses in tests and in other packages are not looked at, nor whether an element is also held by a second
+  variable, so an unlocked use there is not seen.
+- SAFE006: a write through a field that a function of another package copied from its variable and returns in a new struct by
+  pointer (`o := Default; return &o`, then `lib.New().Next.Name = "n"`) is not reported; the same by value is.
 - `//gosree:frozen`: what a goroutine or the function around it gets out of a frozen value by a receive from a channel field,
   or through `sync.Cond.L`, is not followed, so a write to it there is not seen (`e := <-s.ch; e.n++`, `s.c.L.(*mu).n++`).
   `main` reported every use of such a value while goroutines run.

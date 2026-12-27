@@ -156,6 +156,12 @@ type FuncFact struct {
 	// //gosree:unsafe accepts, so a write through it in another package is a write to that variable
 	// (globals.go).
 	GlobalResult []bool
+	// OwnFields are the fields of results that are no such memory although GlobalResult says so of the result: A is
+	// the result, a struct, and B the field. The function gave the field a copy.
+	OwnFields []ParamPair
+	// GlobalIfNil are the results that are such memory only where a parameter is nil: A is the result, and B the
+	// parameter, which may be returned instead.
+	GlobalIfNil []ParamPair
 	// Stores[i]: a store in the function, or in one it calls, goes to argument i or to memory reached
 	// from it step by step (storesTo). Where Writes says the function may write what argument i leads to,
 	// this says that it was seen to.
@@ -183,6 +189,12 @@ const (
 	factGlobalResult = 1 << 5
 	factStores       = 1 << 6
 	factProven       = 1 << 7
+)
+
+// The bits of a third flags byte, after all that the second stands for, which is there only when one is set.
+const (
+	factOwnFields   = 1 << 0
+	factGlobalIfNil = 1 << 1
 )
 
 // AFact marks FuncFact as an analysis fact.
@@ -349,6 +361,22 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if len(f.Proven) > 0 {
 		buf = append(binary.AppendUvarint(buf, uint64(len(f.Proven))), f.Proven...)
 	}
+	last := byte(0)
+	if len(f.OwnFields) > 0 {
+		last |= factOwnFields
+	}
+	if len(f.GlobalIfNil) > 0 {
+		last |= factGlobalIfNil
+	}
+	if last != 0 && len(f.GlobalResult) > 0 { // both say more about GlobalResult, and are nothing without it
+		buf = append(buf, last)
+		if len(f.OwnFields) > 0 {
+			buf = appendPairs(buf, f.OwnFields)
+		}
+		if len(f.GlobalIfNil) > 0 {
+			buf = appendPairs(buf, f.GlobalIfNil)
+		}
+	}
 	return buf, nil
 }
 
@@ -497,6 +525,7 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	}
 	f.CallForwards, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil
 	f.GlobalResult, f.Stores, f.Proven, f.Together, f.Apart = nil, nil, nil, nil, nil
+	f.OwnFields, f.GlobalIfNil = nil, nil
 	if len(rest) == 0 {
 		return nil
 	}
@@ -567,6 +596,29 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		rest = rest[used+int(n):]
 		if slices.ContainsFunc(f.Proven, func(b byte) bool { return b > provenBits }) {
 			return errors.New("corrupt FuncFact Proven")
+		}
+	}
+	if len(rest) != 0 {
+		last := rest[0]
+		rest = rest[1:]
+		if last == 0 || last&^(factOwnFields|factGlobalIfNil) != 0 || more&factGlobalResult == 0 {
+			return errors.New("unknown FuncFact fields")
+		}
+		if last&factOwnFields != 0 {
+			if f.OwnFields, rest, err = readPairs(rest); err != nil {
+				return err
+			}
+			if len(f.OwnFields) == 0 {
+				return errors.New("corrupt FuncFact OwnFields length")
+			}
+		}
+		if last&factGlobalIfNil != 0 {
+			if f.GlobalIfNil, rest, err = readPairs(rest); err != nil {
+				return err
+			}
+			if len(f.GlobalIfNil) == 0 {
+				return errors.New("corrupt FuncFact GlobalIfNil length")
+			}
 		}
 	}
 	if len(rest) != 0 {
