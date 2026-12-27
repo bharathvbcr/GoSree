@@ -313,6 +313,9 @@ type state struct {
 	// failsCache and startsCache cache failsWith and startsOf.
 	failsCache  map[forwardOf]bool
 	startsCache map[paramOf]*startWalk
+	// flowCache and findsCache cache flowOf and findsMemory.
+	flowCache  map[*ssa.Function]*flow
+	findsCache map[*ssa.Function]bool
 	// solving is set while solvingJoins runs: what forwardedMove would read of the summaries can still change.
 	solving bool
 	// movedAt holds the calls that checkUseAfter has reported a use after. checkHandovers says nothing of them.

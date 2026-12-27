@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"go/token"
 	"go/types"
+	"maps"
 	"slices"
+	"sync"
 
 	"golang.org/x/tools/go/ssa"
 
@@ -21,12 +23,17 @@ import (
 //   - The condition: the call is made only if b holds, and b is a value that does not change. So the branch where it
 //     does not hold is none.
 //   - The wait: the goroutine is counted by a WaitGroup, and Wait is called on the same one.
-//   - The part: the goroutine uses fields of p, and this is another one, or neither stores.
-//   - The turn: p is the element at i of a loop over i, and this is the element of the next turn.
+//   - The part: the goroutine uses fields of p, and this is the memory of another one, or neither stores. A pointer in
+//     that field is not followed: it may lead back to p.
+//   - The turn: p is the element at i of a loop over i, and this is the element of the next turn, of a loop that is run
+//     once before the wait.
 //   - The copy: p is only put in a local slice, and that is used after the wait.
 //
+// The error, the condition and the turn speak of one call of the function that calls the helper. If p, or the slice,
+// was there before that call, another call may find the goroutine running: then they say nothing (outlasts).
+//
 // All other uses stay reported, though some of them are free of races for a reason that these rules do not know, such as
-// two conditions that depend on each other.
+// two conditions that depend on each other. Whatever is changed here must keep to that: if in doubt, report.
 
 // startOf is where a function starts a goroutine that uses its parameter.
 type startOf struct {
@@ -106,6 +113,12 @@ func (st *state) forwardedMove(g *graph, t transfer) *forwardedMove {
 			m.sites = append(m.sites, w.sites...)
 			m.uses = appendNew(m.uses, w.uses)
 			m.usesKnown = m.usesKnown && !w.lost
+			for i, p := range fn.Params {
+				// What else the helper gives it may be a part of the argument.
+				if i != slot && (i > 0 || bound == nil) && !plainMemory(p.Type()) && len(*p.Referrers()) > 0 {
+					m.usesKnown = false
+				}
+			}
 			// What a literal captured, or the receiver of a method value, may lead to the argument too.
 			if to.mc != nil && slices.ContainsFunc(to.mc.Bindings, func(b ssa.Value) bool { return g.meets(b, t.v) }) {
 				m.usesKnown = false
@@ -270,7 +283,7 @@ func (w *startWalk) start(g *graph, fn *ssa.Function, p ssa.Value, ins ssa.Instr
 		}
 	}
 	w.uses = appendNew(w.uses, ps.uses)
-	w.lost = w.lost || ps.lost
+	w.lost = w.lost || ps.lost || w.st.findsMemory(body)
 	return true
 }
 
@@ -475,10 +488,10 @@ func (w *partWalk) pointer(v ssa.Value, path string) {
 				continue
 			}
 		case *ssa.UnOp:
-			if unusedLoad(r) {
+			if !loads(r) {
 				continue
 			}
-			if w.st.cls.Shareable(r.Type()) {
+			if plainMemory(r.Type()) || !followed(r) {
 				add(false)
 				continue
 			}
@@ -496,12 +509,12 @@ func (w *partWalk) pointer(v ssa.Value, path string) {
 				}
 			}
 		case *ssa.MapUpdate:
-			if r.Map == v && w.st.cls.Shareable(r.Key.Type()) && w.st.cls.Shareable(r.Value.Type()) {
+			if r.Map == v && plainMemory(r.Key.Type()) && plainMemory(r.Value.Type()) {
 				add(true)
 				continue
 			}
 		case *ssa.Lookup:
-			if m, ok := v.Type().Underlying().(*types.Map); ok && r.X == v && w.st.cls.Shareable(m.Elem()) {
+			if m, ok := v.Type().Underlying().(*types.Map); ok && r.X == v && plainMemory(m.Elem()) {
 				add(false)
 				continue
 			}
@@ -538,12 +551,130 @@ func indexStep(x *ssa.IndexAddr) string {
 	return ""
 }
 
-// unusedLoad reports whether what load loads is not looked at: no code is made for that.
-func unusedLoad(load *ssa.UnOp) bool {
-	return !slices.ContainsFunc(*load.Referrers(), func(r ssa.Instruction) bool {
-		_, dbg := r.(*ssa.DebugRef)
-		return !dbg && !storesItself(r)
+// loads reports whether load reads memory. It does if the value is thrown away too, as in "_ = j.N". But no code is made
+// for a variable that is stored in itself, nor for the array that a range goes over by its index alone.
+func loads(load *ssa.UnOp) bool {
+	itself := false
+	for _, r := range *load.Referrers() {
+		if _, dbg := r.(*ssa.DebugRef); dbg {
+			continue
+		}
+		if !storesItself(r) {
+			return true
+		}
+		itself = true
+	}
+	if itself {
+		return false
+	}
+	if _, array := load.Type().Underlying().(*types.Array); !array {
+		return true
+	}
+	rest := slices.DeleteFunc(slices.Clone(load.Block().Instrs[ssautil.IndexIn(load)+1:]), func(ins ssa.Instruction) bool {
+		_, dbg := ins.(*ssa.DebugRef)
+		return dbg
 	})
+	_, jump := rest[0].(*ssa.Jump)
+	return !jump || load.Block().Succs[0].Comment != "rangeindex.loop"
+}
+
+// followed reports whether more is done with v, that was loaded, than to compare it with nil or to measure it.
+func followed(v ssa.Value) bool {
+	return slices.ContainsFunc(*v.Referrers(), func(r ssa.Instruction) bool {
+		switch r := r.(type) {
+		case *ssa.DebugRef:
+			return false
+		case *ssa.BinOp:
+			return !isNilComparison(r, v)
+		case *ssa.Call:
+			b, ok := r.Call.Value.(*ssa.Builtin)
+			_, isMap := v.Type().Underlying().(*types.Map)
+			return !ok || isMap || b.Name() != "len" && b.Name() != "cap"
+		}
+		return true
+	})
+}
+
+// plainMemory reports whether a value of type t leads to no other memory that could be written.
+func plainMemory(t types.Type) bool {
+	switch t := t.Underlying().(type) {
+	case *types.Basic:
+		return t.Kind() != types.UnsafePointer
+	case *types.Array:
+		return plainMemory(t.Elem())
+	case *types.Struct:
+		for f := range t.Fields() {
+			if !plainMemory(f.Type()) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// findsMemory reports whether fn, or a function of this package that it may call, gets at memory that it was not given:
+// by a pointer that it loads or receives, or that code which is not seen returns. That may be anything.
+func (st *state) findsMemory(fn *ssa.Function) bool {
+	if finds, known := st.findsCache[fn]; known {
+		return finds
+	}
+	if st.findsCache == nil {
+		st.findsCache = map[*ssa.Function]bool{}
+	}
+	all := []*ssa.Function{fn}
+	seen := map[*ssa.Function]bool{fn: true}
+	finds := false
+	for i := 0; i < len(all) && !finds; i++ {
+		ssautil.ForEachInstr(all[i], func(ins ssa.Instruction) {
+			for _, op := range ins.Operands(nil) {
+				if f, ok := (*op).(*ssa.Function); ok {
+					if f = canonicalBodyFn(f); f != nil && len(f.Blocks) > 0 && !seen[f] {
+						seen[f] = true
+						all = append(all, f)
+					}
+				}
+			}
+			switch ins := ins.(type) {
+			case *ssa.UnOp:
+				finds = finds || (ins.Op == token.ARROW || ins.Op == token.MUL && !ofVariable(ins.X)) &&
+					!plainMemory(ins.Type()) && !groupPointer(ins.Type()) && followed(ins)
+			case *ssa.Select:
+				finds = finds || slices.ContainsFunc(ins.States, func(s *ssa.SelectState) bool {
+					return s.Dir == types.RecvOnly && !plainMemory(s.Chan.Type().Underlying().(*types.Chan).Elem())
+				})
+			case *ssa.Call:
+				_, builtin := ins.Call.Value.(*ssa.Builtin)
+				callee := canonicalBodyFn(ins.Call.StaticCallee())
+				if !builtin && (callee == nil || len(callee.Blocks) == 0) {
+					for v := range ins.Call.Signature().Results().Variables() {
+						finds = finds || !plainMemory(v.Type())
+					}
+				}
+			}
+		})
+	}
+	st.findsCache[fn] = finds
+	return finds
+}
+
+// ofVariable reports whether addr is a local variable, one that a literal captured, or a part of one.
+func ofVariable(addr ssa.Value) bool {
+	switch x := addr.(type) {
+	case *ssa.Alloc, *ssa.FreeVar:
+		return true
+	case *ssa.FieldAddr:
+		return ofVariable(x.X)
+	case *ssa.IndexAddr:
+		_, array := x.X.Type().Underlying().(*types.Pointer)
+		return array && ofVariable(x.X)
+	}
+	return false
+}
+
+func groupPointer(t types.Type) bool {
+	p, ok := t.Underlying().(*types.Pointer)
+	return ok && isGroup(p.Elem())
 }
 
 // neverRuns reports whether b is behind a branch on a constant that never goes there.
@@ -790,19 +921,36 @@ func (st *state) forwardedJoins(g *graph, t transfer) joinSet {
 		return out
 	}
 	fn := g.fnAt(m.call)
+	flow := st.flowOf(fn)
+	for _, e := range flow.never {
+		out.addEdge(e)
+	}
+	for _, w := range st.waitsForAll(g, t, m) {
+		out.addInstr(w)
+	}
 	conds := conditionsAt(m.call)
 	if len(m.sites) == 1 {
 		conds = append(conds, conditionsAt(m.sites[0])...)
 	}
-	after := ssautil.ReachableAfter(m.call)
 	// A value set again before the use is another one.
+	var after func(ssa.Instruction) bool
 	conds = slices.DeleteFunc(conds, func(k known) bool {
+		if len(flow.branches[k.cond]) == 0 {
+			return true
+		}
 		if p, ok := k.cond.(*ssa.Parameter); ok {
 			return p.Parent() != fn
 		}
 		ins, ok := k.cond.(ssa.Instruction)
-		return !ok || ins.Parent() != fn || after(ins)
+		if !ok || ins.Parent() != fn {
+			return true
+		}
+		if after == nil {
+			after = ssautil.ReachableAfter(m.call)
+		}
+		return after(ins)
 	})
+	var edges joinSet
 	var errs []ssa.Value
 	if m.failsFirst {
 		res := m.call.Call.Signature().Results()
@@ -813,41 +961,77 @@ func (st *state) forwardedJoins(g *graph, t transfer) joinSet {
 			if res.Len() == 1 {
 				errs = append(errs, m.call)
 				for _, e := range failedEdges(m.call) {
-					out.addEdge(e)
+					edges.addEdge(e)
 				}
 			} else if e := extractOfResult(m.call, i); e != nil {
 				errs = append(errs, e)
 			}
 		}
 	}
-	for _, b := range fn.Blocks {
-		br, ok := lastInstr(b).(*ssa.If)
-		if !ok || b.Succs[0] == b.Succs[1] {
-			continue
-		}
-		if v, _, notNil := nilSide(br); v != nil && slices.Contains(errs, v) {
-			out.addEdge(cfgEdge{b, notNil})
-		}
-		cond, not := conditionOf(br.Cond)
-		if c, ok := cond.(*ssa.Const); ok {
-			out.addEdge(cfgEdge{b, b.Succs[boolSide(constTrue(c) == not)]})
-		}
-		// errors.Is(err, nil) is err == nil.
-		if c, ok := cond.(*ssa.Call); ok && isErrorsIs(c.Call.StaticCallee()) && slices.Contains(errs, c.Call.Args[0]) {
-			if of, ok := c.Call.Args[1].(*ssa.Const); ok && of.IsNil() {
-				out.addEdge(cfgEdge{b, b.Succs[boolSide(not)]})
+	for _, err := range errs {
+		for _, br := range flow.branches[err] {
+			b := br.Block()
+			if v, _, notNil := nilSide(br); v == err {
+				edges.addEdge(cfgEdge{b, notNil})
 			}
-		}
-		for _, k := range conds {
-			if k.cond == cond {
-				out.addEdge(cfgEdge{b, b.Succs[boolSide(k.holds == not)]})
+			// errors.Is(err, nil) is err == nil.
+			cond, not := conditionOf(br.Cond)
+			if c, ok := cond.(*ssa.Call); ok && isErrorsIs(c.Call.StaticCallee()) && c.Call.Args[0] == err {
+				if of, ok := c.Call.Args[1].(*ssa.Const); ok && of.IsNil() {
+					edges.addEdge(cfgEdge{b, b.Succs[boolSide(not)]})
+				}
 			}
 		}
 	}
-	for _, w := range st.waitsForAll(g, t, m) {
-		out.addInstr(w)
+	for _, k := range conds {
+		for _, br := range flow.branches[k.cond] {
+			if cond, not := conditionOf(br.Cond); cond == k.cond {
+				edges.addEdge(cfgEdge{br.Block(), br.Block().Succs[boolSide(k.holds == not)]})
+			}
+		}
 	}
-	return out
+	if len(edges.edges) == 0 {
+		return out
+	}
+	both := joinSet{instrs: out.instrs, edges: maps.Clone(edges.edges)}
+	for e := range out.edges {
+		both.addEdge(e)
+	}
+	if st.outlasts(g, t, m, both) {
+		return out
+	}
+	return both
+}
+
+// outlasts reports whether a goroutine of m may still run when the function that calls the helper is called once more,
+// and may find the same memory then: that was there before the call, or a literal captured it, and there is a way out
+// before a wait.
+func (st *state) outlasts(g *graph, t transfer, m *forwardedMove, joins joinSet) bool {
+	fn := g.fnAt(m.call)
+	n := g.val(t.v)
+	if n == nil {
+		return true
+	}
+	reg := g.region(n)
+	before := fn != g.fn || slices.ContainsFunc(fn.FreeVars, func(v *ssa.FreeVar) bool {
+		c := g.val(v)
+		return c != nil && reg[c]
+	})
+	for c := range reg {
+		before = before || slices.ContainsFunc(c.Data, func(e event) bool {
+			return (e.kind == evForeign || e.kind == evEscape) && e.instr != ssa.Instruction(m.call)
+		})
+	}
+	if !before {
+		return false
+	}
+	for ins := range reachedFrom(m.call, joins) {
+		switch ins.(type) {
+		case *ssa.Return, *ssa.Panic:
+			return true
+		}
+	}
+	return false
 }
 
 func isErrorsIs(fn *ssa.Function) bool {
@@ -856,6 +1040,83 @@ func isErrorsIs(fn *ssa.Function) bool {
 	}
 	obj, ok := fn.Object().(*types.Func)
 	return ok && obj.FullName() == "errors.Is"
+}
+
+// flow is what the joins of every move in a function look at. It is collected once.
+type flow struct {
+	// branches are the branches on a value: on whether it holds, or on whether it is nil.
+	branches map[ssa.Value][]*ssa.If
+	never    []cfgEdge // sides of branches on constants that are not taken
+	waits    []waitAt
+	deferred []waitAt // the same, by a defer statement
+	exits    []ssa.Instruction
+}
+
+// waitAt is a call that waits for WaitGroups.
+type waitAt struct {
+	ins    ssa.Instruction // the call, or the defer statement that it is deferred by
+	groups []place
+	// inside are those that a function of this package waits for, which is given args.
+	inside []place
+	args   []ssa.Value
+}
+
+func (st *state) flowOf(fn *ssa.Function) *flow {
+	if f, known := st.flowCache[fn]; known {
+		return f
+	}
+	if st.flowCache == nil {
+		st.flowCache = map[*ssa.Function]*flow{}
+	}
+	f := &flow{branches: map[ssa.Value][]*ssa.If{}}
+	st.flowCache[fn] = f
+	wait := func(to []waitAt, at ssa.Instruction, c ssa.CallInstruction) []waitAt {
+		w := waitAt{ins: at, groups: st.waitedBy(c), inside: waitedIn(c), args: c.Common().Args}
+		if len(w.groups)+len(w.inside) == 0 {
+			return to
+		}
+		return append(to, w)
+	}
+	for _, b := range fn.Blocks {
+		for _, ins := range b.Instrs {
+			switch ins := ins.(type) {
+			case *ssa.Call:
+				f.waits = wait(f.waits, ins, ins)
+			case *ssa.Defer:
+				f.deferred = wait(f.deferred, ins, ins)
+				if lit, _ := calledNow(ins.Call.Value); lit != nil && len(lit.Blocks) == 1 {
+					for _, in := range lit.Blocks[0].Instrs {
+						if c, ok := in.(*ssa.Call); ok {
+							f.deferred = wait(f.deferred, ins, c)
+						}
+					}
+				}
+			case *ssa.RunDefers:
+				f.exits = append(f.exits, ins)
+			case *ssa.If:
+				if b.Succs[0] == b.Succs[1] {
+					continue
+				}
+				cond, not := conditionOf(ins.Cond)
+				of := []ssa.Value{cond}
+				if v, _, _ := nilSide(ins); v != nil {
+					of = appendNew(of, []ssa.Value{v})
+				}
+				switch c := cond.(type) {
+				case *ssa.Const:
+					f.never = append(f.never, cfgEdge{b, b.Succs[boolSide(constTrue(c) == not)]})
+				case *ssa.Call:
+					if isErrorsIs(c.Call.StaticCallee()) {
+						of = appendNew(of, c.Call.Args[:1])
+					}
+				}
+				for _, v := range of {
+					f.branches[v] = append(f.branches[v], ins)
+				}
+			}
+		}
+	}
+	return f
 }
 
 // waitsForAll returns the instructions of fn that return only after every goroutine of m is through.
@@ -876,48 +1137,36 @@ func (st *state) waitsForAll(g *graph, t transfer, m *forwardedMove) []ssa.Instr
 	if len(groups) == 0 {
 		return nil
 	}
-	waits := func(c ssa.CallInstruction) bool {
+	waits := func(w waitAt) bool {
 		in := func(p place) bool { return slices.Contains(groups, p) }
-		return slices.ContainsFunc(st.waitedBy(c), in) || slices.ContainsFunc(st.waitedIn(g, t, c), in)
+		// A function that is given what t moves may use it before it waits.
+		return slices.ContainsFunc(w.groups, in) || slices.ContainsFunc(w.inside, in) &&
+			!slices.ContainsFunc(w.args, func(a ssa.Value) bool { return g.meets(a, t.v) })
 	}
-	var out, deferred, exits []ssa.Instruction
-	for _, b := range fn.Blocks {
-		for _, ins := range b.Instrs {
-			switch ins := ins.(type) {
-			case *ssa.Call:
-				if waits(ins) {
-					out = append(out, ins)
-				}
-			case *ssa.Defer:
-				lit, _ := calledNow(ins.Call.Value)
-				if waits(ins) || lit != nil && len(lit.Blocks) == 1 && slices.ContainsFunc(lit.Blocks[0].Instrs, func(in ssa.Instruction) bool {
-					c, ok := in.(*ssa.Call)
-					return ok && waits(c)
-				}) {
-					deferred = append(deferred, ins)
-				}
-			case *ssa.RunDefers:
-				exits = append(exits, ins)
-			}
+	flow := st.flowOf(fn)
+	var out []ssa.Instruction
+	for _, w := range flow.waits {
+		if waits(w) {
+			out = append(out, w.ins)
 		}
 	}
-	for _, e := range exits {
-		if slices.ContainsFunc(deferred, func(d ssa.Instruction) bool { return ssautil.Dominates(d, e) }) {
-			out = append(out, e)
+	for _, w := range flow.deferred {
+		if waits(w) {
+			for _, e := range flow.exits {
+				if ssautil.Dominates(w.ins, e) {
+					out = append(out, e)
+				}
+			}
 		}
 	}
 	return out
 }
 
-// waitedIn returns the WaitGroups that the function called at c, one of this package, waits for before it returns. It
-// is nil if the function is given what t moves, which it may use before it waits.
-func (st *state) waitedIn(g *graph, t transfer, c ssa.CallInstruction) []place {
+// waitedIn returns the WaitGroups that the function called at c, one of this package, waits for before it returns.
+func waitedIn(c ssa.CallInstruction) []place {
 	cc := c.Common()
 	callee := canonicalBodyFn(cc.StaticCallee())
 	if callee == nil || len(callee.Blocks) == 0 || len(callee.FreeVars) > 0 || mayRecover(callee) {
-		return nil
-	}
-	if slices.ContainsFunc(cc.Args, func(a ssa.Value) bool { return g.meets(a, t.v) }) {
 		return nil
 	}
 	var out []place
@@ -946,17 +1195,6 @@ func (st *state) forwardedUses(g *graph, t transfer, joins joinSet) func(ssa.Ins
 	}
 	q := &quietUses{st: st, known: m.usesKnown, v: valueOf(t.v), seen: map[ssa.Value]bool{}}
 	q.root = pathRoot(q.v)
-	for _, v := range []ssa.Value{q.v, q.root} {
-		q.linked = q.linked || v.Referrers() == nil || slices.ContainsFunc(*v.Referrers(), func(r ssa.Instruction) bool {
-			s, ok := r.(*ssa.Store)
-			if !ok || s.Val != v {
-				return false
-			}
-			_, local := s.Addr.(*ssa.Alloc)
-			at, element := s.Addr.(*ssa.IndexAddr)
-			return !local && !element || element && !isLocalArray(at.X)
-		})
-	}
 	prefix, ok := pathFrom(t.v, q.root)
 	if !ok {
 		return nil
@@ -964,19 +1202,38 @@ func (st *state) forwardedUses(g *graph, t transfer, joins joinSet) func(ssa.Ins
 	for _, u := range uses {
 		q.uses = append(q.uses, touch{prefix + u.path, u.write})
 	}
-	if len(joins.instrs) > 0 {
-		q.joined = reachedFrom(m.call, func(ins ssa.Instruction) bool { return joins.instrs[ins] }, joins.edges)
+	q.waits = len(joins.instrs) > 0
+	q.joined = sync.OnceValue(func() map[ssa.Instruction]bool { return reachedFrom(m.call, joins) })
+	turn := func(ssa.Instruction) bool { return false }
+	if m.usesKnown {
+		if find := anotherTurn(m.call, q.v, q.joined); find != nil && !st.outlasts(g, t, m, joins) {
+			// Nothing may be found by a pointer in the other element, which may lead to this one.
+			own := func(v ssa.Value) bool {
+				return (&quietUses{st: st, v: v, root: v, seen: map[ssa.Value]bool{}, call: m.call}).all(v)
+			}
+			turn = func(ins ssa.Instruction) bool {
+				if !find(ins) {
+					return false
+				}
+				at, slot := ins.(*ssa.IndexAddr)
+				if _, loaded := q.v.(*ssa.UnOp); slot && loaded {
+					return !slices.ContainsFunc(*at.Referrers(), func(r ssa.Instruction) bool {
+						load, ok := r.(*ssa.UnOp)
+						_, dbg := r.(*ssa.DebugRef)
+						return !dbg && !(ok && own(load))
+					})
+				}
+				if _, next := ins.(*ssa.Next); next {
+					return own(q.v)
+				}
+				return own(ins.(ssa.Value))
+			}
+		}
 	}
-	turn := anotherTurn(m.call, q.v)
 	return func(ins ssa.Instruction) bool {
 		clear(q.seen)
 		return turn(ins) || q.quiet(ins)
 	}
-}
-
-func isLocalArray(v ssa.Value) bool {
-	_, ok := v.(*ssa.Alloc)
-	return ok
 }
 
 type quietUses struct {
@@ -986,10 +1243,10 @@ type quietUses struct {
 	uses []touch   // of the goroutines, from root
 	// known: the goroutines reach nothing by the pointers that are in the memory at root.
 	known bool
-	// linked: the argument is stored in memory, so another part may lead back to it.
-	linked bool
-	// joined is what runs after the call and before a wait, or nil if there is none.
-	joined map[ssa.Instruction]bool
+	// waits: there is a wait after the call, and joined returns what runs between the two.
+	waits  bool
+	joined func() map[ssa.Instruction]bool
+	call   *ssa.Call // is quiet, if not nil
 	seen   map[ssa.Value]bool
 }
 
@@ -1019,9 +1276,7 @@ func (q *quietUses) quiet(ins ssa.Instruction) bool {
 		if !ok {
 			return false
 		}
-		// What is found in another part leads to memory that the goroutines do not reach.
-		part := v.Type().Underlying().(*types.Pointer).Elem()
-		return !q.conflicts(touch{path, true}) && (q.known && !q.linked || q.st.cls.Shareable(part)) || q.all(v)
+		return !q.conflicts(touch{path, true}) && plainMemory(v.Type().Underlying().(*types.Pointer).Elem()) || q.all(v)
 	case *ssa.UnOp:
 		if ins.Op != token.MUL {
 			return false
@@ -1029,11 +1284,12 @@ func (q *quietUses) quiet(ins ssa.Instruction) bool {
 		if valueOf(ins) == q.root {
 			return q.all(ins)
 		}
-		a, ok := q.access(ins)
-		return ok && !q.conflicts(a) && (unusedLoad(ins) || q.st.cls.Shareable(ins.Type())) || unusedLoad(ins)
+		// A pointer that is found in another part may lead back to the argument.
+		a, ok := accessAt(ins, q.root)
+		return ok && !q.conflicts(a) && (plainMemory(ins.Type()) || !followed(ins)) || !loads(ins)
 	case *ssa.Store:
 		if valueOf(ins.Val) == q.v {
-			if q.joined == nil {
+			if !q.waits {
 				return false
 			}
 			if to, ok := ins.Addr.(*ssa.IndexAddr); ok {
@@ -1046,25 +1302,29 @@ func (q *quietUses) quiet(ins ssa.Instruction) bool {
 		if storesItself(ins) {
 			return true
 		}
-		a, ok := q.access(ins)
-		return ok && !q.conflicts(a) && q.st.cls.Shareable(ins.Val.Type())
+		a, ok := accessAt(ins, q.root)
+		_, constant := ins.Val.(*ssa.Const)
+		return ok && !q.conflicts(a) && (constant || plainMemory(ins.Val.Type()))
 	case *ssa.Slice:
-		return q.known && q.joined != nil && q.ofPointers(ins) && q.keptLocal(ins, nil)
+		return q.known && q.waits && q.ofPointers(ins) && q.keptLocal(ins, nil)
 	case *ssa.Call:
+		if ins == q.call {
+			return true
+		}
 		if b, ok := ins.Call.Value.(*ssa.Builtin); ok {
 			_, slice := ins.Call.Args[0].Type().Underlying().(*types.Slice)
 			if slice && (b.Name() == "len" || b.Name() == "cap") {
 				return true
 			}
-			return b.Name() == "append" && q.known && q.joined != nil && q.ofPointers(ins) && q.keptLocal(ins, nil)
+			return b.Name() == "append" && q.known && q.waits && q.ofPointers(ins) && q.keptLocal(ins, nil)
 		}
 		callee := canonicalBodyFn(ins.Call.StaticCallee())
-		if callee == nil || len(callee.Blocks) == 0 || ins.Call.StaticCallee().Synthetic != "" || len(callee.FreeVars) > 0 {
+		if callee == nil || len(callee.Blocks) == 0 || ins.Call.StaticCallee().Synthetic != "" || len(callee.FreeVars) > 0 || q.st.findsMemory(callee) {
 			return false
 		}
 		w := &partWalk{st: q.st, visited: map[visit]bool{}}
 		for i, a := range ins.Call.Args {
-			if q.st.cls.Shareable(a.Type()) {
+			if plainMemory(a.Type()) {
 				continue
 			}
 			path, ok := pathFrom(a, q.root)
@@ -1073,12 +1333,10 @@ func (q *quietUses) quiet(ins ssa.Instruction) bool {
 			}
 			w.pointer(callee.Params[i], path)
 		}
-		return !w.lost && !slices.ContainsFunc(w.uses, q.conflicts) && !slices.ContainsFunc(slices.Collect(results(callee)), func(t types.Type) bool { return !q.st.cls.Shareable(t) })
+		return !w.lost && !slices.ContainsFunc(w.uses, q.conflicts) && !slices.ContainsFunc(slices.Collect(results(callee)), func(t types.Type) bool { return !plainMemory(t) })
 	}
 	return false
 }
-
-func (q *quietUses) access(ins ssa.Instruction) (touch, bool) { return accessAt(ins, q.root) }
 
 // keptLocal reports whether v, a local variable, an array for a call or a slice made from one, which holds the argument,
 // is only appended to, measured and copied before the wait. store puts the argument there.
@@ -1091,7 +1349,7 @@ func (q *quietUses) keptLocal(v ssa.Value, store ssa.Instruction) bool {
 		}
 		seen[v] = true
 		return !slices.ContainsFunc(*v.Referrers(), func(r ssa.Instruction) bool {
-			if !q.joined[r] || r == store {
+			if !q.joined()[r] || r == store {
 				return false
 			}
 			switch r := r.(type) {
@@ -1124,21 +1382,20 @@ func (q *quietUses) ofPointers(v ssa.Value) bool {
 	return ok && types.Identical(s.Elem(), q.v.Type())
 }
 
-// reachedFrom returns the instructions of the function of ins that can run after it before one for which stop holds,
-// if edges are not taken.
-func reachedFrom(ins ssa.Instruction, stop func(ssa.Instruction) bool, edges map[cfgEdge]bool) map[ssa.Instruction]bool {
+// reachedFrom returns the instructions of the function of ins that can run after it before one of joins.
+func reachedFrom(ins ssa.Instruction, joins joinSet) map[ssa.Instruction]bool {
 	out := map[ssa.Instruction]bool{}
 	seen := map[*ssa.BasicBlock]bool{}
 	var scan func(b *ssa.BasicBlock, from int)
 	scan = func(b *ssa.BasicBlock, from int) {
 		for _, x := range b.Instrs[from:] {
-			if stop(x) {
+			if joins.instrs[x] {
 				return
 			}
 			out[x] = true
 		}
 		for _, next := range b.Succs {
-			if !seen[next] && !edges[cfgEdge{b, next}] {
+			if !seen[next] && !joins.edges[cfgEdge{b, next}] {
 				seen[next] = true
 				scan(next, 0)
 			}
@@ -1149,14 +1406,17 @@ func reachedFrom(ins ssa.Instruction, stop func(ssa.Instruction) bool, edges map
 }
 
 // anotherTurn returns which instructions find an element of the slice, array or map that v is an element of, but only in
-// another turn of the loop over it. The elements of one slice are taken to be different, unless it is seen that one
+// another turn of the loop over it, or nil if that is not known. Before a wait the loop must run only once, over one
+// slice: joined returns what runs then. The elements of one slice are taken to be different, unless it is seen that one
 // value was put in twice.
-func anotherTurn(call *ssa.Call, v ssa.Value) func(ssa.Instruction) bool {
-	no := func(ssa.Instruction) bool { return false }
+func anotherTurn(call *ssa.Call, v ssa.Value, joined func() map[ssa.Instruction]bool) func(ssa.Instruction) bool {
 	if x, ok := v.(*ssa.Extract); ok {
 		next, ok := x.Tuple.(*ssa.Next)
 		if !ok || next.IsString {
-			return no
+			return nil
+		}
+		if begin, ok := next.Iter.(ssa.Instruction); !ok || joined()[begin] {
+			return nil
 		}
 		return func(ins ssa.Instruction) bool { return ins == ssa.Instruction(next) || ins == ssa.Instruction(x) }
 	}
@@ -1164,14 +1424,29 @@ func anotherTurn(call *ssa.Call, v ssa.Value) func(ssa.Instruction) bool {
 		v = load.X
 	}
 	at, ok := v.(*ssa.IndexAddr)
-	if !ok {
-		return no
+	if !ok || holdsTwice(at.X) {
+		return nil
 	}
 	index, ok := at.Index.(ssa.Instruction)
-	if !ok || !otherEachTurn(at.Index) || holdsTwice(at.X) {
-		return no
+	if !ok {
+		return nil
 	}
-	sameTurn := reachedFrom(call, func(ins ssa.Instruction) bool { return ins == index }, nil)
+	begins := countsFrom(at.Index)
+	if len(begins) == 0 || slices.ContainsFunc(begins, func(b *ssa.BasicBlock) bool { return joined()[lastInstr(b)] }) {
+		return nil
+	}
+	of := valueOf(at.X)
+	for {
+		field, ok := of.(*ssa.FieldAddr)
+		if !ok {
+			break
+		}
+		of = valueOf(field.X)
+	}
+	if ins, ok := of.(ssa.Instruction); ok && joined()[ins] {
+		return nil // it may be another slice in every turn
+	}
+	sameTurn := reachedFrom(call, joinSet{instrs: map[ssa.Instruction]bool{index: true}})
 	return func(ins ssa.Instruction) bool {
 		if sameTurn[ins] || ins.Parent() != call.Parent() {
 			return false
@@ -1185,35 +1460,48 @@ func anotherTurn(call *ssa.Call, v ssa.Value) func(ssa.Instruction) bool {
 	}
 }
 
-// otherEachTurn reports whether i is the variable of a loop that is another number in every turn.
-func otherEachTurn(i ssa.Value) bool {
-	step := func(v ssa.Value) *ssa.Phi {
+// countsFrom returns the blocks from which the loop is entered whose variable i is, if i goes up or down by one in every
+// turn and is too wide to come round to a number again.
+func countsFrom(i ssa.Value) []*ssa.BasicBlock {
+	if b, ok := i.Type().Underlying().(*types.Basic); !ok || !slices.Contains([]types.BasicKind{types.Int, types.Int64, types.Uint, types.Uint64, types.Uintptr}, b.Kind()) {
+		return nil
+	}
+	step := func(v ssa.Value) (*ssa.Phi, token.Token) {
 		b, ok := v.(*ssa.BinOp)
 		if !ok || b.Op != token.ADD && b.Op != token.SUB {
-			return nil
+			return nil, 0
 		}
-		by, ok := b.Y.(*ssa.Const)
-		if !ok || by.Int64() == 0 {
-			return nil
+		if by, ok := b.Y.(*ssa.Const); !ok || by.Value == nil || by.Value.String() != "1" {
+			return nil, 0
 		}
 		phi, _ := b.X.(*ssa.Phi)
-		return phi
+		return phi, b.Op
 	}
 	phi, ok := i.(*ssa.Phi)
 	if !ok {
-		if phi = step(i); phi == nil {
-			return false
+		if phi, _ = step(i); phi == nil {
+			return nil
 		}
 	}
-	back := 0
+	var begins []*ssa.BasicBlock
+	var way token.Token
 	for k, e := range phi.Edges {
-		if step(e) == phi {
-			back++
-		} else if phi.Block().Dominates(phi.Block().Preds[k]) {
-			return false // it is set in the loop in another way
+		pred := phi.Block().Preds[k]
+		if of, op := step(e); of == phi {
+			if way != 0 && way != op {
+				return nil
+			}
+			way = op
+		} else if phi.Block().Dominates(pred) {
+			return nil // it is set in the loop in another way
+		} else {
+			begins = append(begins, pred)
 		}
 	}
-	return back > 0
+	if way == 0 {
+		return nil
+	}
+	return begins
 }
 
 // holdsTwice reports whether s is made by a literal here that has one value twice.

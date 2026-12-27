@@ -264,6 +264,7 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 	}
 	var joins joinSet
 	var skipUse func(ssa.Instruction, ssa.Value) bool
+	var quiet func(ssa.Instruction) bool // of forwardedUses
 	joinsReady := false
 	for _, w := range vals {
 		if t.freezesToImm && st.directInitOnlyGlobal(w) {
@@ -283,10 +284,16 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 					}
 				}
 			}
-			if quiet := st.forwardedUses(g, t, joins); quiet != nil {
+			if quiet = st.forwardedUses(g, t, joins); quiet != nil {
 				skipUse = func(ins ssa.Instruction, _ ssa.Value) bool { return quiet(ins) }
 			}
 			joinsReady = true
+		}
+		// The walk below finds no use of w if all are quiet. Many calls in one function make it slow.
+		if refs := w.Referrers(); quiet != nil && refs != nil && !g.hasInlined() && !slices.ContainsFunc(*refs, func(r ssa.Instruction) bool {
+			return !quiet(r) && (r != t.instr || reach.after(r))
+		}) {
+			continue
 		}
 		var ignoreUse func(ssa.Instruction) bool
 		if t.lent != nil {

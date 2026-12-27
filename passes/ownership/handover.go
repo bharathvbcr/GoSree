@@ -91,12 +91,14 @@ func nilSide(branch *ssa.If) (v ssa.Value, isNil, notNil *ssa.BasicBlock) {
 // surely calls visit for the calls and go statements that fn has done when it returns no error, if that is known
 // and none of them, but those for which visit returns true, may wait. ok is false otherwise, and then what visit
 // was told does not hold. A call that visit returns true for and that returns an error has not returned one if fn
-// does not.
-func (st *state) surely(fn *ssa.Function, visit func(ssa.CallInstruction) bool) (ok bool) {
+// does not. Unless late, nothing is known either if fn may still fail after such a call or go statement for a reason of
+// its own: it may do that always.
+func (st *state) surely(fn *ssa.Function, late bool, visit func(ssa.CallInstruction) bool) (ok bool) {
 	if len(fn.Blocks) == 0 {
 		return false
 	}
 	var errs []ssa.Value // of calls that visit returned true for, not looked at yet
+	visited := false
 	side := func(branch *ssa.If) *ssa.BasicBlock {
 		v, isNil, notNil := nilSide(branch)
 		for k, b := range branch.Block().Succs {
@@ -111,6 +113,9 @@ func (st *state) surely(fn *ssa.Function, visit func(ssa.CallInstruction) bool) 
 				continue
 			}
 			other := branch.Block().Succs[1-k]
+			if visited && !late && (other != isNil || !slices.Contains(errs, v)) {
+				return nil
+			}
 			if other == isNil {
 				errs = slices.DeleteFunc(errs, func(e ssa.Value) bool { return e == v })
 			}
@@ -120,6 +125,7 @@ func (st *state) surely(fn *ssa.Function, visit func(ssa.CallInstruction) bool) 
 	}
 	ret := straight(fn.Blocks[0], 0, side, func(ins ssa.Instruction) bool {
 		if c, ok := ins.(ssa.CallInstruction); ok && visit(c) {
+			visited = true
 			if call, ok := ins.(*ssa.Call); ok {
 				if err, has := errorOf(call); has {
 					errs = append(errs, err) // nil if it is dropped
@@ -132,7 +138,14 @@ func (st *state) surely(fn *ssa.Function, visit func(ssa.CallInstruction) bool) 
 	if ret == nil {
 		return false
 	}
-	return len(errs) == 0 || len(errs) == 1 && ret.Results != nil && ret.Results[len(ret.Results)-1] == errs[0]
+	if n := len(ret.Results); n > 0 && mayBeError(fn.Signature.Results().At(n-1).Type()) {
+		last := ret.Results[n-1]
+		if none, ok := last.(*ssa.Const); !ok || !none.IsNil() {
+			// Another error than that of the call may never be nil.
+			return len(errs) == 1 && last == errs[0]
+		}
+	}
+	return len(errs) == 0
 }
 
 // handovers returns what fn, a canonicalBodyFn, hands over.
@@ -169,7 +182,7 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 	param := func(v ssa.Value) int {
 		return slices.IndexFunc(fn.Params, func(p *ssa.Parameter) bool { return ssa.Value(p) == valueOf(v) })
 	}
-	if !st.surely(fn, func(c ssa.CallInstruction) bool {
+	if !st.surely(fn, true, func(c ssa.CallInstruction) bool {
 		call, ok := c.(*ssa.Call)
 		if !ok || call.Call.IsInvoke() {
 			return false
@@ -274,7 +287,7 @@ func accessAt(ins ssa.Instruction, v ssa.Value) (touch, bool) {
 	switch ins := ins.(type) {
 	case *ssa.UnOp:
 		// A range over an array loads it for nothing.
-		if path, ok := pathFrom(ins.X, v); ok && ins.Op == token.MUL && !unusedLoad(ins) {
+		if path, ok := pathFrom(ins.X, v); ok && ins.Op == token.MUL && loads(ins) {
 			return touch{path, false}, true
 		}
 	case *ssa.Store:
@@ -415,7 +428,7 @@ func (st *state) startedWith(fn *ssa.Function, i int) []touch {
 	}
 	st.startedCache[key] = nil // of a function that calls itself nothing is known
 	var out []touch
-	if !st.surely(fn, func(c ssa.CallInstruction) bool {
+	if !st.surely(fn, false, func(c ssa.CallInstruction) bool {
 		callee := c.Common().StaticCallee()
 		if _, started := c.(*ssa.Go); started || callee != nil && startsNow(callee) {
 			out = appendNew(out, st.touches(c, v, map[paramOf]bool{}))

@@ -431,7 +431,6 @@ func f11() {
 		lib.Apply(startN, j)
 	}
 }
-func f12() { var t struct{ a, b J }; lib.Apply(startN, &t.a); lib.Apply(startN, &t.b) }
 func f13(p *pool) []*J {
 	var out []*J
 	for range 3 {
@@ -467,6 +466,378 @@ func f18(b bool) {
 
 // A result that others get to while the goroutine runs, and a turn that is not known to be another element's.
 func open1() *J { j := &J{}; lib.Apply(startN, j); return j } // want "SAFE003: .* a goroutine"
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, ownership.Analyzer, "adv")
+}
+
+// TestForwardedMovesDoubt: where a rule of forwarded.go cannot prove that there is no race it says nothing, and the use
+// is reported. The race detector finds a race in every function r.. and none in f.. . In open.. it finds none either,
+// but nothing here tells them from one with a race; main reports them too.
+func TestForwardedMovesDoubt(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"lib/lib.go": `package lib
+
+import (
+	"errors"
+	"sync"
+)
+
+type J struct {
+	N, M int
+	Arr  [4]int
+	Buf  []int
+	P    *int
+	Next *J
+	F    func()
+}
+
+// Q does not move: it may be locked.
+type Q struct {
+	N, M int
+	Mu   sync.Mutex
+}
+
+func NewRing() *J { j := &J{}; j.Next, j.P, j.Buf = j, &j.N, j.Arr[:]; return j }
+
+func Apply[T any](f func(T), v T)           { f(v) }
+func Try[T any](f func(T) error, v T) error { return f(v) }
+func Both(f func(j *J, p *int), j *J)       { f(j, &j.M) }
+
+var Err = errors.New("x")
+`,
+		"adv/adv.go": `package adv
+
+import (
+	"errors"
+	"lib"
+	"sync"
+)
+
+type J = lib.J
+type Q = lib.Q
+
+type pool struct {
+	wg sync.WaitGroup
+	j  *J
+	js []*J
+}
+
+func start(j *J)     { go func() { j.N++ }() } // want "SAFE002"
+func startArr(j *J)  { go func() { j.Arr[0]++ }() } // want "SAFE002"
+func startNext(j *J) { go func() { j.Next = nil }() } // want "SAFE002"
+func startDeep(j *J) { // the goroutine follows a pointer
+	go func() { // want "SAFE002"
+		if j.Next != nil {
+			j.Next.N++
+		}
+		j.N++
+	}()
+}
+func startErr(j *J) error {
+	if j.M == 1 {
+		return lib.Err
+	}
+	go func() { j.N++ }() // want "SAFE002"
+	return nil
+}
+func (p *pool) run(j *J) { p.wg.Add(1); go func() { defer p.wg.Done(); j.N++ }() } // want "SAFE002"
+
+// A: the loop is run again before a wait, over the same slice.
+func r01() {
+	js := []*J{{}, {}}
+	for range 2 {
+		for _, j := range js { // want "SAFE003: .* a goroutine"
+			lib.Apply(start, j)
+		}
+	}
+}
+func r02() {
+	js := make([]J, 2)
+	for range 2 {
+		for i := range js {
+			lib.Apply(start, &js[i]) // want "SAFE003: .* a goroutine"
+		}
+	}
+}
+func r03() {
+	js, n := []*J{{}, {}}, 0
+again:
+	for i := len(js) - 1; i >= 0; i-- {
+		lib.Apply(start, js[i]) // want "SAFE003: .* a goroutine"
+	}
+	if n++; n < 2 {
+		goto again
+	}
+}
+func r04() {
+	js := []*J{{}, {}}
+	round := func() {
+		for _, j := range js { // want "SAFE003: .* a goroutine"
+			lib.Apply(start, j) // want "SAFE002: .* not owned here"
+		}
+	}
+	round()
+	round()
+}
+func r05() {
+	p := &pool{js: []*J{{}, {}}}
+	p.round()
+	p.round()
+}
+func (p *pool) round() {
+	for _, j := range p.js { // want "SAFE003: .* a goroutine"
+		lib.Apply(start, j) // want "SAFE002: .* not owned here"
+	}
+}
+func r06() {
+	js, n := make([]*J, 256), 0
+	for i := range js {
+		js[i] = &J{}
+	}
+	for i := uint8(0); n < 300; i++ {
+		n++
+		lib.Apply(start, js[i]) // want "SAFE003: .* a goroutine"
+	}
+}
+func r07() {
+	js := map[int]*J{1: {}, 2: {}}
+	for range 2 {
+		for _, j := range js { // want "SAFE003: .* a goroutine"
+			lib.Apply(start, j) // want "SAFE003: .* a goroutine"
+		}
+	}
+}
+func r08() {
+	js := []*J{{}, {}}
+	js[1].Next = js[0]
+	for _, j := range js { // want "SAFE003: .* a goroutine"
+		if j.Next != nil {
+			j.Next.N = 3
+		}
+		lib.Apply(start, j)
+	}
+}
+func r09() {
+	js := []*J{{}, {}}
+	js[1].Next = js[0]
+	for _, j := range js { // want "SAFE003: .* a goroutine"
+		lib.Apply(startDeep, j)
+	}
+}
+func r10() {
+	a, b := &J{}, &J{}
+	for i := range 4 {
+		js := []*J{a, b} // want "SAFE003: .* a goroutine" "SAFE003: .* a goroutine"
+		lib.Apply(start, js[i%2])
+	}
+}
+func f01(p *pool) {
+	js := []*J{{}, {}}
+	for range 2 {
+		for _, j := range js {
+			j.M++
+			lib.Apply(p.run, j)
+		}
+		p.wg.Wait()
+	}
+}
+
+type jobs struct{ js []*J }
+
+func f02(p *pool) { w := &jobs{[]*J{{}, {}}}; w.waited(p); w.waited(p) }
+func (w *jobs) waited(p *pool) {
+	for _, j := range w.js {
+		lib.Apply(p.run, j) // want "SAFE002: .* not owned here"
+	}
+	p.wg.Wait()
+}
+func f03() {
+	js := make([]J, 3)
+	for i := len(js) - 1; i >= 0; i-- {
+		js[i].M = i
+		lib.Apply(start, &js[i])
+	}
+}
+func open1() {
+	for range 2 {
+		js := []*J{{}, {}}
+		for _, j := range js { // want "SAFE003: .* a goroutine"
+			lib.Apply(start, j)
+		}
+	}
+}
+func open2() { var t struct{ a, b J }; lib.Apply(start, &t.a); lib.Apply(start, &t.b) } // want "SAFE003: .* a goroutine"
+
+// B: a pointer in a part that the goroutine leaves alone leads back.
+func r11() { j := lib.NewRing(); lib.Apply(start, j); j.Next.N = 3 } // want "SAFE003: .* a goroutine"
+func r12() { j := lib.NewRing(); lib.Apply(start, j); *j.P = 3 } // want "SAFE003: .* a goroutine"
+func r13() { j := lib.NewRing(); lib.Apply(startArr, j); j.Buf[0] = 3 } // want "SAFE003: .* a goroutine"
+func r14() { j := &J{}; j.P = &j.N; lib.Apply(start, j); println(*j.P) } // want "SAFE003: .* a goroutine"
+func r15() { j := lib.NewRing(); lib.Apply(start, j); up(j) } // want "SAFE003: .* a goroutine"
+func up(j *J) { j.Next.N++ }
+
+type node struct {
+	child *child
+	any   interface{ bump() }
+	f     func()
+	v     int
+}
+type child struct{ up *node }
+
+func (n *node) bump()  { n.v++ }
+func (c *child) bump() { c.up.v++ }
+func newNode() *node {
+	n := &node{}
+	n.child, n.any, n.f = &child{n}, n, func() { n.v++ }
+	return n
+}
+func startV(n *node) { go func() { n.v++ }() } // want "SAFE002"
+func r16()           { n := newNode(); lib.Apply(startV, n); n.child.bump() } // want "SAFE003: .* a goroutine"
+func r17()           { n := newNode(); lib.Apply(startV, n); n.any.bump() } // want "SAFE003: .* a goroutine"
+func r18()           { n := newNode(); lib.Apply(startV, n); n.f() } // want "SAFE003: .* a goroutine"
+
+var last *J // want "SAFE006"
+
+func startLast(j *J) { go func() { j.N++; last.M++ }() } // want "SAFE002"
+func keep(j *J) *J   { last = j; return j }
+func r19()           { j := keep(&J{}); lib.Apply(startLast, j); j.M++ } // want "SAFE002" "SAFE003: .* a goroutine" "SAFE004"
+func r20()           { j := &J{}; lib.Both(func(j *J, p *int) { go func() { j.N++; *p++ }() }, j); j.M++ } // want "SAFE002" "SAFE003: .* a goroutine"
+func f04() { // the memory of the field, and not what it leads to
+	j := lib.NewRing()
+	lib.Apply(start, j)
+	if j.M++; j.Next != nil && len(j.Buf) > 0 {
+		j.Next = nil
+	}
+}
+func open3() { j := &J{Next: &J{}}; lib.Apply(start, j); j.Next.N = 3 } // want "SAFE003: .* a goroutine"
+
+// C: the condition, or the error, is of one call, and the value was there before it.
+func r21() {
+	j := &J{}
+	g := func(b bool) {
+		if b {
+			lib.Apply(start, j) // want "SAFE002: .* not owned here"
+		}
+		if !b {
+			j.N = 3 // want "SAFE003: .* a goroutine"
+		}
+	}
+	g(true)
+	g(false)
+}
+func (p *pool) either(b bool) {
+	if b {
+		lib.Apply(start, p.j) // want "SAFE002: .* not owned here"
+	}
+	if !b {
+		p.j.N = 3 // want "SAFE003: .* a goroutine"
+	}
+}
+func r22() { p := &pool{j: &J{}}; p.either(true); p.either(false) }
+func (p *pool) try() {
+	if err := lib.Try(startErr, p.j); err != nil { // want "SAFE002: .* not owned here"
+		p.j.N = 3 // want "SAFE003: .* a goroutine"
+	}
+	p.j.M = 1
+}
+func r23() { p := &pool{j: &J{}}; p.try(); p.try() }
+func f05(b bool) {
+	j := &J{}
+	if b {
+		lib.Apply(start, j)
+	}
+	if !b {
+		j.N = 3
+	}
+}
+func f06(p *pool) { w := &one{&J{}}; w.waits(p, true); w.waits(p, false) }
+
+type one struct{ j *J }
+
+func (w *one) waits(p *pool, b bool) {
+	j := w.j
+	if b {
+		lib.Apply(p.run, j) // want "SAFE002: .* not owned here"
+	}
+	if !b {
+		j.N = 3
+	}
+	p.wg.Wait()
+}
+
+// D: a value that is thrown away is read.
+func r24() { j := &J{}; lib.Apply(start, j); _ = j.N } // want "SAFE003: .* a goroutine"
+func r25() { j := &J{}; lib.Apply(start, j); _ = *j } // want "SAFE003: .* a goroutine"
+func r26() { j := &J{}; lib.Apply(startNext, j); _ = j.Next } // want "SAFE003: .* a goroutine"
+func r27() { j := &J{}; lib.Apply(startArr, j); _ = j.Arr } // want "SAFE003: .* a goroutine"
+func r28() { j := &J{}; lib.Apply(func(j *J) { go func() { _ = j.N }() }, j); j.N = 1 } // want "SAFE002" "SAFE003: .* a goroutine"
+func startQ(q *Q) { go func() { q.N++ }() } // want "SAFE002"
+func r29()        { q := &Q{}; lib.Apply(startQ, q); _ = q.N } // want "SAFE003: .* a goroutine"
+func f07()        { j := &J{}; lib.Apply(start, j); _ = &j.N; _ = j.Next; _ = j.M }
+func f08() {
+	j := &J{}
+	lib.Apply(startArr, j)
+	for i := range j.Arr {
+		println(i, len(j.Arr))
+	}
+}
+func f09() { q := &Q{}; lib.Apply(startQ, q); _ = &q.N; _ = q.M }
+
+// E: a function that fails whenever it has started the goroutine, so nothing runs where there is no error.
+func fails1(q *Q) error { go func() { q.N++ }(); return lib.Err } // want "SAFE002"
+func fails2(q *Q) error { go func() { q.N++ }(); return errors.New("a") } // want "SAFE002"
+func fails3(q *Q) error { go func() { q.N++ }(); return fail() } // want "SAFE002"
+func fails4(q *Q) error {
+	go func() { q.N++ }() // want "SAFE002"
+	if lib.Err != nil {
+		return lib.Err
+	}
+	return nil
+}
+func fail() error { return lib.Err }
+func works(q *Q) error {
+	if q == nil {
+		return lib.Err
+	}
+	go func() { q.N++ }() // want "SAFE002"
+	return nil
+}
+func f10() {
+	q := &Q{}
+	if err := lib.Try(fails1, q); err == nil {
+		q.N = 3
+	}
+}
+func f11() {
+	q := &Q{}
+	if err := lib.Try(fails2, q); err != nil {
+		return
+	}
+	q.N = 3
+}
+func f12() {
+	q := &Q{}
+	if err := lib.Try(fails3, q); err == nil {
+		q.N = 3
+	}
+}
+func f13() {
+	q := &Q{}
+	if err := lib.Try(fails4, q); err == nil {
+		q.N = 3
+	}
+}
+func r30() {
+	q := &Q{}
+	if err := lib.Try(works, q); err == nil {
+		q.N = 3 // want "SAFE003: .* a goroutine"
+	}
+}
 `,
 	})
 	if err != nil {
