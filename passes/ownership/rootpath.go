@@ -5,9 +5,9 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
-	"strconv"
 
 	"golang.org/x/tools/go/ssa"
+	"golang.org/x/tools/go/types/typeutil"
 )
 
 // The walk back from an access to the memory it reaches (rootWalk) carries the access path: the
@@ -48,14 +48,57 @@ type accessPath struct {
 	next  *accessPath
 	loads int
 	steps int
-	key   string
+	id    pathID // see pathIDs.of; 0 when not numbered yet
 }
 
-func (p *accessPath) keyOf() string {
+// pathID stands for an access path in the keys of what a rootWalk keeps. The empty path is 0.
+type pathID int
+
+// pathIDs numbers the paths of one rootWalk. Two paths have the same number when they take the same
+// steps and load values of the same types. The types count: a callee's summary does not say which
+// field a link goes through, so where a step of kind stepSome leads depends on its type.
+type pathIDs struct {
+	paths map[pathStep]pathID
+	types typeutil.Map
+	known map[types.Type]int // types by identity of the object, to hash each once
+}
+
+type pathStep struct {
+	kind  stepKind
+	field int
+	t     int // the number of the type, 0 when it is not known
+	next  pathID
+}
+
+func (ids *pathIDs) of(p *accessPath) pathID {
 	if p == nil {
-		return ""
+		return 0
 	}
-	return p.key
+	if p.id == 0 {
+		s := pathStep{p.kind, p.field, ids.typeID(p.t), ids.of(p.next)}
+		id, ok := ids.paths[s]
+		if !ok {
+			id = pathID(len(ids.paths) + 1)
+			ids.paths[s] = id
+		}
+		p.id = id
+	}
+	return p.id
+}
+
+func (ids *pathIDs) typeID(t types.Type) int {
+	if t == nil {
+		return 0
+	}
+	id, ok := ids.known[t]
+	if !ok {
+		if id, ok = ids.types.At(t).(int); !ok {
+			id = ids.types.Len() + 1
+			ids.types.Set(t, id)
+		}
+		ids.known[t] = id
+	}
+	return id
 }
 
 func (p *accessPath) loadCount() int {
@@ -82,14 +125,9 @@ func (p *accessPath) before(k stepKind, field int, t types.Type) *accessPath {
 	if p != nil {
 		n.steps += p.steps
 	}
-	n.key = string(rune(k))
 	if k.loading() {
 		n.loads++
 	}
-	if k == stepFieldAddr || k == stepField {
-		n.key += strconv.Itoa(field)
-	}
-	n.key += p.keyOf()
 	return n
 }
 
@@ -153,6 +191,23 @@ func (p *accessPath) afterLoads(n int) (rest *accessPath, t types.Type, ok bool)
 	return p, t, true
 }
 
+// selected drops the fields and elements that p first selects of a value of type t, and returns the type
+// of what they lead to: nil when that is still made of parts, and p does not say which.
+func (p *accessPath) selected(t types.Type) (rest *accessPath, part types.Type) {
+	for ; p.is(stepField) || p.is(stepElem); p = p.next {
+		switch u := t.Underlying().(type) {
+		case *types.Struct:
+			t = u.Field(p.field).Type()
+		case *types.Array:
+			t = u.Elem()
+		}
+	}
+	if composite(t) {
+		t = nil
+	}
+	return p, t
+}
+
 // paramPath is a parameter that memory asked about in a function leads back to, and the path from it.
 // The free variables of a closure are counted on after its parameters.
 type paramPath struct {
@@ -162,7 +217,7 @@ type paramPath struct {
 
 type pathVisit struct {
 	v    ssa.Value
-	path string
+	path pathID
 	by   ssa.Instruction
 }
 
@@ -261,7 +316,7 @@ func (pw *pathWalk) walk(v ssa.Value, p *accessPath, by ssa.Instruction) (stop b
 		if done || stop {
 			return stop
 		}
-		if !pw.visit(pathVisit{v, p.keyOf(), by}) {
+		if !pw.visit(pathVisit{v, pw.w.ids.of(p), by}) {
 			return false
 		}
 		if !derived(v) {
@@ -273,6 +328,15 @@ func (pw *pathWalk) walk(v ssa.Value, p *accessPath, by ssa.Instruction) (stop b
 			if want, rest := p.splitAddr(); len(want) > 0 && rest.is(stepLoad) && replaced(v, v, want, by) {
 				p = p.first(0, len(want))
 			}
+		}
+		if p.is(stepSome) && composite(v.Type()) {
+			// A struct is not memory itself: the load is from what one of its fields points to.
+			for _, part := range valueParts(v.Type()) {
+				if pw.walk(v, part.then(p), by) {
+					return true
+				}
+			}
+			return false
 		}
 		switch x := v.(type) {
 		case *ssa.FieldAddr:
@@ -475,22 +539,14 @@ func (pw *pathWalk) under(at, want []*accessPath, p *accessPath, some bool) (q *
 // walkSome goes on from val, or from the pointers and the like in it when it is a struct or an array,
 // for a path whose first step loads some value of type some.t.
 func (pw *pathWalk) walkSome(val ssa.Value, some *accessPath, by ssa.Instruction) bool {
-	if some.t != nil && sameMemoryType(val.Type(), some.t) {
+	if some.t != nil && sameMemoryType(val.Type(), some.t) && !(composite(val.Type()) && types.IsInterface(some.t)) {
 		return pw.walk(val, some.next, by)
 	}
 	for _, part := range valueParts(val.Type()) {
 		if !sameMemoryType(part.t, some.t) {
 			continue
 		}
-		var sel []*accessPath
-		for s := part.path; s != nil; s = s.next {
-			sel = append(sel, s)
-		}
-		p := some.next
-		for _, s := range slices.Backward(sel) {
-			p = p.before(s.kind, s.field, nil)
-		}
-		if pw.walk(val, p, by) {
+		if pw.walk(val, part.then(some.next), by) {
 			return true
 		}
 	}
@@ -707,15 +763,21 @@ func (pw *pathWalk) callResult(call *ssa.Call, k int, p *accessPath) bool {
 		if l.B != len(args)+k || l.A >= len(args) {
 			continue
 		}
+		result, arg := call.Call.Signature().Results().At(k).Type(), args[l.A]
 		rest, t, ok := p.afterLoads(l.DepthB)
 		if !ok {
 			continue
 		}
 		if l.DepthB == 0 {
-			t = call.Call.Signature().Results().At(k).Type()
-		}
-		arg := args[l.A]
-		if l.DepthB > 0 && (!typeAtDepth(arg.Type(), l.DepthA, t) || ambiguousAtDepth(call.Call.Signature().Results().At(k).Type(), l.DepthB, t)) {
+			if l.DepthA == 0 && composite(result) && types.Identical(result, arg.Type()) {
+				// A struct handed in and out by value is taken for a copy of itself, field by field.
+				if pw.walk(arg, p, call) {
+					return true
+				}
+				continue
+			}
+			rest, t = p.selected(result)
+		} else if !typeAtDepth(arg.Type(), l.DepthA, t) || ambiguousAtDepth(result, l.DepthB, t) {
 			continue
 		}
 		for d := range l.DepthA {
@@ -725,8 +787,17 @@ func (pw *pathWalk) callResult(call *ssa.Call, k int, p *accessPath) bool {
 				rest = rest.before(stepSome, 0, nil)
 			}
 		}
-		if pw.walk(arg, rest, call) {
-			return true
+		if l.DepthA > 0 || !composite(arg.Type()) {
+			if pw.walk(arg, rest, call) {
+				return true
+			}
+			continue
+		}
+		// A struct handed over by value: the link is about what its fields point to.
+		for _, part := range valueParts(arg.Type()) {
+			if sameMemoryType(part.t, t) && pw.walk(arg, part.then(rest), call) {
+				return true
+			}
 		}
 	}
 	return false
@@ -800,7 +871,7 @@ func loadedTypes(t types.Type) []types.Type {
 // ask goes on into fn: from its result k, or when place is set from the memory that place, a parameter
 // or captured variable of fn, points to. use goes on from an answer in the calling function, at site.
 func (pw *pathWalk) ask(fn *ssa.Function, place ssa.Value, k int, p *accessPath, site ssa.Instruction, use func(paramPath) (stop bool)) (stop bool) {
-	at := askedAt{resultKey{fn, place, k, p.keyOf()}, site}
+	at := askedAt{resultKey{fn, place, k, pw.w.ids.of(p)}, site}
 	if !pw.asks(at) || !pw.step() { // a question is not begun with no steps left: it would stay cut
 		return pw.halted
 	}
@@ -819,7 +890,7 @@ type resultKey struct {
 	fn    *ssa.Function
 	place ssa.Value
 	k     int
-	path  string
+	path  pathID
 }
 
 // resultQuery is one question of resultPaths and its answers so far.
@@ -883,7 +954,7 @@ func (w *rootWalk) solve(q *resultQuery, key resultKey, p *accessPath) {
 		default:
 			return false, false
 		}
-		visit := pathVisit{v, p.keyOf(), nil}
+		visit := pathVisit{v, w.ids.of(p), nil}
 		if i >= 0 && !q.have[visit] {
 			q.have[visit] = true
 			r := paramPath{i, p}
@@ -1001,4 +1072,25 @@ func valueParts(t types.Type) []valuePart {
 type valuePart struct {
 	path *accessPath
 	t    types.Type
+}
+
+// then returns the path that selects the part and goes on with p.
+func (part valuePart) then(p *accessPath) *accessPath {
+	var sel []*accessPath
+	for s := part.path; s != nil; s = s.next {
+		sel = append(sel, s)
+	}
+	for _, s := range slices.Backward(sel) {
+		p = p.before(s.kind, s.field, nil)
+	}
+	return p
+}
+
+// composite reports whether a value of type t is made of parts (valueParts).
+func composite(t types.Type) bool {
+	switch t.Underlying().(type) {
+	case *types.Struct, *types.Array:
+		return true
+	}
+	return false
 }

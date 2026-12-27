@@ -43,8 +43,11 @@ var (
 	// largest walk in the standard library and the reference service visits 110.
 	rootWalkBudget = 4096
 	// rootSolveBudget is how many steps a walk back takes together with all it goes into: the
-	// questions about the functions called on the way, and the calls that hand a parameter over.
-	rootSolveBudget = 1 << 20
+	// questions about the functions called on the way, and the calls that hand a parameter over. The
+	// largest walk in the standard library takes some thousands, but recursive functions that hand a
+	// struct of pointers on by value take millions: 15 for 120 functions and 16 fields. At the budget a
+	// walk has taken some seconds.
+	rootSolveBudget = 1 << 24
 	// rootWalkLoads and rootWalkSteps are how much of an access path a walk back keeps (accessPath).
 	rootWalkLoads = 3
 	rootWalkSteps = 16
@@ -101,7 +104,7 @@ type frameParam struct {
 // paramVisit is a parameter the search came to, and with which path.
 type paramVisit struct {
 	frameParam
-	path string
+	path pathID
 }
 
 // handlerMemory is what the check of one handler knows: per frame, the values that are shared, and
@@ -146,7 +149,7 @@ func (s *searched) came(k paramVisit, p *accessPath, cut bool) {
 }
 
 // merge adds where another search that found nothing has been.
-func (s *searched) merge(t *searched, cut bool) {
+func (s *searched) merge(ids *pathIDs, t *searched, cut bool) {
 	for fr, been := range t.frames {
 		all := s.frames[fr]
 		if all == nil {
@@ -162,7 +165,7 @@ func (s *searched) merge(t *searched, cut bool) {
 	}
 	for at, paths := range t.paths {
 		for _, p := range paths {
-			s.came(paramVisit{at, p.keyOf()}, p, cut)
+			s.came(paramVisit{at, ids.of(p)}, p, cut)
 		}
 	}
 }
@@ -223,7 +226,7 @@ func (m *handlerMemory) followNew(kind int, ends func(ssa.Value) bool) {
 				m.clear[kind] = newSearched()
 				return
 			}
-			c.merge(s.been, false)
+			c.merge(&m.walk.ids, s.been, false)
 		}
 	}
 }
@@ -252,7 +255,7 @@ func (m *handlerMemory) find(fr frame, v ssa.Value, p *accessPath, by ssa.Instru
 	if desc, ok = s.rootIn(fr, v, p, by); ok {
 		return desc, true
 	}
-	s.clear.merge(s.been, s.cut)
+	s.clear.merge(&m.walk.ids, s.been, s.cut)
 	m.walk.cut = m.walk.cut || s.cut
 	return "", false
 }
@@ -276,7 +279,7 @@ func (s *handlerSearch) rootIn(fr frame, v ssa.Value, p *accessPath, by ssa.Inst
 		default:
 			return false, false // no call hands it over
 		}
-		visit := paramVisit{frameParam{fr, v}, p.keyOf()}
+		visit := paramVisit{frameParam{fr, v}, s.walk.ids.of(p)}
 		if cut, ok := s.clear.params[visit]; ok {
 			s.cut = s.cut || cut
 			return false, false
@@ -317,12 +320,13 @@ func holdsMemory(t types.Type) bool {
 // write no memory that it shares: each function it may be was found, and none of their summaries says that it writes
 // what this check found no write of.
 func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool) {
-	walk := newRootWalk(st.summary)
+	walk := st.summaryWalk()
+	before := walk.total
 	shared := map[frame]map[ssa.Value]string{}
 	held := map[frame]map[ssa.Value]map[heldAt]int{}
 	mem := &handlerMemory{walk: walk, shared: shared, held: held}
 	if observeWalk != nil {
-		defer func() { observeWalk(st.pass.Pkg, walk.total) }()
+		defer func() { observeWalk(st.pass.Pkg, walk.total-before) }()
 	}
 	// A frame waits in the queue once however many values are added to it meanwhile: queueing it
 	// per value scanned a function with a hundred shared parameters a hundred times.
@@ -1141,6 +1145,7 @@ type rootWalk struct {
 	// into another package ends the walk.
 	sums    func(*ssa.Function) *summary
 	results map[resultKey]*resultQuery
+	ids     pathIDs
 	// solving is set while a question about a result is being answered; open are the questions
 	// first asked meanwhile.
 	solving bool
@@ -1159,5 +1164,9 @@ type rootWalk struct {
 // newRootWalk returns a walk that reads callee summaries from sums; with nil it reads none, and the
 // result of a call into another package ends the walk.
 func newRootWalk(sums func(*ssa.Function) *summary) *rootWalk {
-	return &rootWalk{sums: sums, results: map[resultKey]*resultQuery{}}
+	return &rootWalk{
+		sums:    sums,
+		results: map[resultKey]*resultQuery{},
+		ids:     pathIDs{paths: map[pathStep]pathID{}, known: map[types.Type]int{}},
+	}
 }
