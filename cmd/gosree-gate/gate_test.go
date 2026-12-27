@@ -1366,3 +1366,42 @@ func TestCleanEnvGOFLAGS(t *testing.T) {
 		})
 	}
 }
+
+// TestListExportsIgnoresTheModule: where the standard library's export data is does not depend on the
+// module in the directory of the build, but does on GOFLAGS, with relative paths in it.
+func TestListExportsIgnoresTheModule(t *testing.T) {
+	out, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goroot, dir := strings.TrimSpace(string(out)), t.TempDir()
+	for name, body := range map[string]string{
+		"go.mod":  "module example.com/m\n\ngo 1.999\n\nbogus\n",
+		"go.work": "bogus\n",
+		"alt.mod": "bogus\n",
+		"ov.json": `{"Replace": {"new.go": "missing.go"}}`,
+		"bad.txt": "bogus",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(dir)
+	t.Setenv("GOWORK", "")
+	t.Setenv("GOTOOLCHAIN", "go1.999.0+auto")
+	list := func(goflags string) (map[string]string, error) {
+		t.Setenv("GOFLAGS", goflags)
+		return listExports(goroot, compileArgs{}, []string{"errors", "internal/abi"})
+	}
+	for _, goflags := range []string{"", "-mod=mod", "-mod=vendor", "-modfile=alt.mod", "-mod=mod -modfile=alt.mod -modcacherw -overlay=ov.json -tags=extra"} {
+		exports, err := list(goflags)
+		if err != nil {
+			t.Errorf("GOFLAGS=%q: %v", goflags, err)
+		} else if exports["errors"] == "" || exports["internal/abi"] == "" {
+			t.Errorf("GOFLAGS=%q: got only %v", goflags, exports)
+		}
+	}
+	if _, err := list("-overlay=bad.txt"); err == nil {
+		t.Error("the -overlay in GOFLAGS was not used")
+	}
+}

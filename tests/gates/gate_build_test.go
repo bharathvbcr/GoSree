@@ -1,6 +1,9 @@
 package gates_test
 
 import (
+	"archive/zip"
+	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1008,6 +1011,104 @@ func TestGoBuildGateListFlagsInGOFLAGS(t *testing.T) {
 		if res.code != 0 {
 			t.Errorf("build with GOFLAGS=%q failed: exit %d\nstdout: %s\nstderr: %s", flags, res.code, res.stdout, res.stderr)
 		}
+	}
+}
+
+// TestGoBuildGateModuleFlags verifies gated builds that the go command accepts only because of its
+// command line, which the gate does not see: with -mod or -modfile, or of a tool outside the module.
+func TestGoBuildGateModuleFlags(t *testing.T) {
+	gateBin, gosreeBin := getGateAndGosree(t)
+	dir := t.TempDir()
+	const mainSrc = "package main\n\nimport \"errors\"\n\nfunc main() { _ = errors.New(\"%s\") }\n"
+	write := func(name, body string) {
+		t.Helper()
+		file := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const goMod = "module example.com/vendored\n\ngo 1.27\n\nrequire example.com/dep v0.0.0\n\nreplace example.com/dep => ./dep\n"
+	write("vendored/go.mod", goMod)
+	write("vendored/main.go", "package main\n\nimport (\n\t\"errors\"\n\n\t\"example.com/dep\"\n)\n\nfunc main() { _ = errors.New(\"x\"); _ = dep.F() }\n")
+	write("vendored/dep/go.mod", "module example.com/dep\n\ngo 1.27\n")
+	write("vendored/dep/dep.go", "package dep\n\nfunc F() int { return 1 }\n")
+	write("vendored/vendor/modules.txt", "# example.com/dep v0.0.1 => ./dep\n## explicit; go 1.27\nexample.com/dep\n")
+	write("modfile/go.mod", "module example.com/modfile\n\ngo 1.999\n\nbogus\n")
+	write("modfile/alt.mod", "module example.com/modfile\n\ngo 1.27\n")
+	write("modfile/main.go", fmt.Sprintf(mainSrc, "modfile"))
+
+	write("proxy/example.com/tool/@v/list", "v1.0.0\n")
+	write("proxy/example.com/tool/@v/v1.0.0.info", `{"Version":"v1.0.0"}`)
+	write("proxy/example.com/tool/@v/v1.0.0.mod", "module example.com/tool\n\ngo 1.27\n")
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, body := range map[string]string{
+		"go.mod":  "module example.com/tool\n\ngo 1.27\n",
+		"main.go": fmt.Sprintf(mainSrc, "tool"),
+	} {
+		w, err := zw.Create("example.com/tool@v1.0.0/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	write("proxy/example.com/tool/@v/v1.0.0.zip", buf.String())
+
+	proxy := filepath.ToSlash(filepath.Join(dir, "proxy"))
+	if !strings.HasPrefix(proxy, "/") {
+		proxy = "/" + proxy
+	}
+	env := []string{
+		"CGO_ENABLED=0",
+		"GOBIN=" + t.TempDir(),
+		"GOCACHE=" + t.TempDir(),
+		"GOFLAGS=-modcacherw",
+		"GOMODCACHE=" + t.TempDir(),
+		"GOPROXY=file://" + proxy,
+		"GOSREE_BIN=" + gosreeBin,
+		"GOSUMDB=off",
+		"GOWORK=",
+	}
+	for _, tc := range []struct {
+		name, dir string
+		args      []string
+	}{
+		{"inconsistent_vendor_mod_readonly", "vendored", []string{"build", "-mod=readonly", "-o", filepath.Join(dir, "out1"), "."}},
+		{"inconsistent_vendor_mod_mod", "vendored", []string{"build", "-mod=mod", "-o", filepath.Join(dir, "out2"), "."}},
+		{"modfile", "modfile", []string{"build", "-modfile=alt.mod", "-o", filepath.Join(dir, "out3"), "."}},
+		{"install_tool_at_version", "vendored", []string{"install", "example.com/tool@v1.0.0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// An empty cache of the gate: it has to ask for the types of each package again.
+			env := append(env[:len(env):len(env)], "GOSREE_GATE_CACHE="+t.TempDir())
+			args := append([]string{tc.args[0], "-a", "-toolexec=" + gateBin}, tc.args[1:]...)
+			if res := runCommand(t, filepath.Join(dir, tc.dir), env, "go", args...); res.code != 0 {
+				t.Errorf("go %q failed: exit %d\nstdout: %s\nstderr: %s", args, res.code, res.stdout, res.stderr)
+			}
+		})
+	}
+}
+
+// TestGoTestGateStandardLibrary verifies a gated test of standard library packages with tests inside
+// the package, which the go command compiles into it.
+func TestGoTestGateStandardLibrary(t *testing.T) {
+	gateBin, gosreeBin := getGateAndGosree(t)
+	res := runCommand(t, t.TempDir(), []string{
+		"CGO_ENABLED=0",
+		"GOCACHE=" + t.TempDir(),
+		"GOSREE_GATE_CACHE=" + t.TempDir(),
+		"GOSREE_BIN=" + gosreeBin,
+	}, "go", "test", "-toolexec="+gateBin, "net/textproto", "container/list")
+	if res.code != 0 {
+		t.Errorf("exit %d\nstdout: %s\nstderr: %s", res.code, res.stdout, res.stderr)
 	}
 }
 

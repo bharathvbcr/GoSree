@@ -118,7 +118,11 @@ func run(rawArgs []string) int {
 	// 5. Skip genuine standard library compilation units.
 	cacheDir := resolveCacheDir()
 	if isStandardLibrary(ca, resolveAttestDir(), attestFingerprint()) {
-		return runTool(tool, args)
+		code := runTool(tool, args)
+		if code == pipeline.ExitClean && ca.hasTestFiles() {
+			recordTypes(ca, pol, fingerprint, cacheDir)
+		}
+		return code
 	}
 
 	// 6. Apply package policy (default: enforce).
@@ -129,12 +133,8 @@ func run(rawArgs []string) int {
 	mode := pol.ModeFor(pkgPath)
 	if mode == ModeSkip {
 		code := runTool(tool, args)
-		if code == pipeline.ExitClean && skippedNeedsVetx(ca) {
-			if err := writeSkippedVetx(ca, pol, fingerprint, cacheDir); err != nil {
-				// Only an analyzed package that imports this one needs its types. The gate stops at
-				// that package, so say here why it will.
-				fmt.Fprintf(os.Stderr, "gosree-gate: no type information for skipped package %s: %v\n", pkgPath, err)
-			}
+		if code == pipeline.ExitClean {
+			recordTypes(ca, pol, fingerprint, cacheDir)
 		}
 		return code
 	}

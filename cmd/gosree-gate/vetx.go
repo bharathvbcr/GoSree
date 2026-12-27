@@ -465,16 +465,22 @@ func goCommand(goroot string) string {
 // listExports asks the go command for the files with the export data of the packages pkgPaths, by
 // package path, in the build that ca is a step of. The sanitizer flags of that build decide whether
 // runtime/asan and runtime/msan exist. The compiler is told of them, but not of -tags.
+//
+// All of pkgPaths are in the standard library, so the module of the build has no say: the build may
+// have been told to use another one, or none, on a command line that the gate does not see. With
+// GO111MODULE=off the go command reads no go.mod, go.work or vendor directory and does not switch to
+// another toolchain. It still runs in the directory of the build, for relative paths in GOFLAGS.
 func listExports(goroot string, ca compileArgs, pkgPaths []string) (map[string]string, error) {
 	args := []string{
 		"list", "-export", "-f", "{{.ImportPath}}={{.Export}}",
 		fmt.Sprintf("-race=%t", ca.race), fmt.Sprintf("-msan=%t", ca.msan), fmt.Sprintf("-asan=%t", ca.asan),
 		// GOFLAGS can hold flags meant for other commands. Undo those that change what this one prints.
 		"-json=false", "-n=false", "-m=false", "-find=false", "-test=false", "-u=false", "-versions=false", "-retracted=false", "-reuse=",
+		"-mod=", "-modfile=",
 		"--",
 	}
 	cmd := exec.Command(goCommand(goroot), append(args, pkgPaths...)...)
-	cmd.Env = cleanEnv()
+	cmd.Env = append(cleanEnv(), "GO111MODULE=off")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -513,7 +519,26 @@ func synthesizeStdVetx(goroot string, ca compileArgs, dst map[string]string) err
 	return nil
 }
 
-// skippedNeedsVetx reports whether the types of the skipped package that ca has compiled must be
+// hasTestFiles reports whether ca compiles a package together with the tests in it. The go command
+// lists only the types of the package without them.
+func (ca compileArgs) hasTestFiles() bool {
+	return slices.ContainsFunc(ca.goFiles, func(f string) bool { return strings.HasSuffix(f, "_test.go") })
+}
+
+// recordTypes records the types of a package that ca has compiled without analysis, where its
+// importers need that.
+func recordTypes(ca compileArgs, pol *Policy, fingerprint, cacheDir string) {
+	if !skippedNeedsVetx(ca) {
+		return
+	}
+	if err := writeSkippedVetx(ca, pol, fingerprint, cacheDir); err != nil {
+		// Only an analyzed package that imports this one needs its types. The gate stops at that
+		// package, so say here why it will.
+		fmt.Fprintf(os.Stderr, "gosree-gate: no type information for package %s: %v\n", ca.pkgPath, err)
+	}
+}
+
+// skippedNeedsVetx reports whether the types of the package that ca has compiled unanalyzed must be
 // recorded now, because its importers cannot read them from its archive.
 func skippedNeedsVetx(ca compileArgs) bool {
 	if ca.outFile == "" || ca.pkgPath == "" || ca.pkgPath == "main" {
@@ -526,8 +551,8 @@ func skippedNeedsVetx(ca compileArgs) bool {
 	return errors.Is(err, errPrivateExportData)
 }
 
-// writeSkippedVetx type-checks the declarations of a skipped package from the source files the
-// compiler was given and writes its types, without facts, to the sidecar cache.
+// writeSkippedVetx type-checks the declarations of a package that is not analyzed, from the source
+// files the compiler was given, and writes its types, without facts, to the sidecar cache.
 func writeSkippedVetx(ca compileArgs, pol *Policy, fingerprint, cacheDir string) error {
 	dst := sidecarPath(ca, fingerprint, cacheDir)
 	if dst == "" {
