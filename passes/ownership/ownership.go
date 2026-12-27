@@ -253,6 +253,8 @@ type state struct {
 
 	// frozenFuncObjs holds verified //gosree:frozen constructors of this package.
 	frozenFuncObjs map[*types.Func]bool
+	// frozenAlone holds those of them whose results nothing else can write or find (FrozenFact.Alone).
+	frozenAlone map[*types.Func]bool
 	// frozenGlobals holds verified //gosree:frozen package variables of this package.
 	frozenGlobals map[*ssa.Global]bool
 	// frozenLocalRegions maps each function to the Steensgaard region roots verified frozen at a
@@ -265,6 +267,11 @@ type state struct {
 	frozenShared map[*node]bool
 	// hasImportedFrozen is true when any imported package exported a FrozenFact.
 	hasImportedFrozen bool
+
+	// effects and effectStack are for effectOf, effectIns for effectInstrs.
+	effects     map[effectKey]memEffect
+	effectStack []effectKey
+	effectIns   map[*graph][]ssa.Instruction
 
 	// ifaceContracts caches InterfaceFact for local and imported named interfaces.
 	ifaceContracts map[*types.TypeName]*InterfaceFact
@@ -416,6 +423,7 @@ func run(pass *analysis.Pass) (any, error) {
 		if !inlined[fn] {
 			g := st.graphOf(fn)
 			st.validateFrozenLocals(g)
+			st.shareInlinedLocals(g)
 			st.shareFrozenResults(g)
 			st.checkTransfers(g)
 			for _, lit := range g.inlinedFuncs {
@@ -460,6 +468,16 @@ func (st *state) isFrozenFuncObj(fn *types.Func) bool {
 	}
 	var f FrozenFact
 	return st.pass.ImportObjectFact(fn, &f) && f.Frozen
+}
+
+// isFrozenAlone reports whether nothing but the caller has what the verified constructor fn returns.
+func (st *state) isFrozenAlone(fn *types.Func) bool {
+	fn = fn.Origin()
+	if fn.Pkg() == st.pass.Pkg {
+		return st.frozenAlone[fn]
+	}
+	var f FrozenFact
+	return st.pass.ImportObjectFact(fn, &f) && f.Alone
 }
 
 func sourceFuncs(ssaRes *buildssa.SSA) []*ssa.Function {
@@ -585,6 +603,9 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		if s := st.storesTo(fn); slices.Contains(s, true) {
 			f.Stores = slices.Clone(s)
 		}
+		if !s.pessimistic {
+			f.Proven = st.proven(fn, s)
+		}
 		st.pass.ExportObjectFact(obj, f)
 	}
 	for tn, ok := range st.imm {
@@ -594,7 +615,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 	}
 	for fnObj, ok := range st.frozenFuncObjs {
 		if ok && fnObj.Exported() {
-			st.pass.ExportObjectFact(fnObj, &FrozenFact{Frozen: true})
+			st.pass.ExportObjectFact(fnObj, &FrozenFact{Frozen: true, Alone: st.frozenAlone[fnObj]})
 		}
 	}
 	for g, ok := range st.frozenGlobals {

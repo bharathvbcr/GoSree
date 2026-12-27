@@ -1011,6 +1011,9 @@ type frozenRegion struct {
 	dirPos    token.Pos
 	afterMask []bool
 	region    map[*node]bool
+	// again: the function that freezeIns is in is a literal that is inlined where it can run more than once, so
+	// that all it does may come after the freeze.
+	again bool
 }
 
 func (fr *frozenRegion) isAfter(g *graph, ins ssa.Instruction) bool {
@@ -1021,7 +1024,7 @@ func (fr *frozenRegion) isAfter(g *graph, ins ssa.Instruction) bool {
 	if ins = g.siteIn(fr.freezeIns.Parent(), ins); ins == nil {
 		return true
 	}
-	if blockInMask(fr.afterMask, ins.Block()) {
+	if fr.again || blockInMask(fr.afterMask, ins.Block()) {
 		return true
 	}
 	return ins.Block() == fr.freezeIns.Block() && g.idxOf(ins) > g.idxOf(fr.freezeIns)
@@ -1135,8 +1138,39 @@ func (st *state) validateFrozenFuncs(fns []*ssa.Function) {
 		}
 		if valid {
 			st.frozenFuncObjs[obj.Origin()] = true
+			if st.returnsAlone(g) {
+				if st.frozenAlone == nil {
+					st.frozenAlone = map[*types.Func]bool{}
+				}
+				st.frozenAlone[obj.Origin()] = true
+			}
 		}
 	}
+}
+
+// returnsAlone reports whether nothing g.fn did can write or find what it returns once it has returned. That is
+// more than validateFrozenFuncs asks, which reports what is seen to.
+func (st *state) returnsAlone(g *graph) bool {
+	for _, b := range g.fn.Blocks {
+		ret, ok := lastInstr(b).(*ssa.Return)
+		if !ok {
+			continue
+		}
+		for _, r := range ret.Results {
+			n := g.val(r)
+			if n == nil {
+				continue
+			}
+			reg := g.region(n)
+			for _, ins := range st.effectInstrs(g) {
+				e := st.instrEffect(g, ins, reg)
+				if e&effectKeep != 0 || e&effectStart != 0 && e&effectWrite != 0 {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // validateFrozenLocals verifies local //gosree:frozen bindings in g.fn using O(V + E) forward
@@ -1146,25 +1180,10 @@ func (st *state) validateFrozenLocals(g *graph) {
 	if len(st.ix.FrozenLocals) == 0 || g == nil || g.fn == nil || len(g.fn.Blocks) == 0 {
 		return
 	}
-	syn := g.fn.Syntax()
-	if syn == nil {
-		return
-	}
-	fnStart, fnEnd := syn.Pos(), syn.End()
-	var points []annot.FrozenPoint
-	for _, pts := range st.ix.FrozenLocals {
-		for _, fp := range pts {
-			if fp.StmtPos >= fnStart && fp.StmtPos <= fnEnd {
-				points = append(points, fp)
-			}
-		}
-	}
+	points := st.frozenPointsIn(g.fn)
 	if len(points) == 0 {
 		return
 	}
-	slices.SortFunc(points, func(a, b annot.FrozenPoint) int {
-		return cmp.Or(st.comparePos(a.StmtPos, b.StmtPos), strings.Compare(a.Var.Name(), b.Var.Name()))
-	})
 
 	// Single O(|Instrs|) pass over fn to match every FrozenPoint to its last SSA instruction and
 	// SSA value, and build a node -> transfers index in O(|transfers|).
@@ -1245,8 +1264,10 @@ func (st *state) validateFrozenLocals(g *graph) {
 			}
 		}
 		// Check deferred calls registered before the freeze point: they run at function exit (after freeze).
+		// A deferred builtin function has no write event, so one registered after it is checked here too.
 		for _, d := range g.defers {
-			if !fr.isAfter(g, d) && st.deferMayWrite(g, d, reg) {
+			_, isBuiltin := d.Call.Value.(*ssa.Builtin)
+			if (isBuiltin || !fr.isAfter(g, d)) && st.deferMayWrite(g, d, reg) {
 				st.report(d.Pos(), Imm, fmt.Sprintf(
 					"deferred write to //gosree:frozen variable %s runs after freeze point%s",
 					fp.Var.Name(), st.at(fp.DirPos)))
@@ -1276,6 +1297,51 @@ func (st *state) validateFrozenLocals(g *graph) {
 		if valid {
 			st.recordFrozenLocal(g.fn, reg, fr)
 			st.shareFrozen(g, freezeIns, reg, fr)
+		}
+	}
+}
+
+// frozenPointsIn returns the //gosree:frozen assignments inside fn, in order.
+func (st *state) frozenPointsIn(fn *ssa.Function) []annot.FrozenPoint {
+	syn := fn.Syntax()
+	if syn == nil {
+		return nil
+	}
+	fnStart, fnEnd := syn.Pos(), syn.End()
+	var points []annot.FrozenPoint
+	for _, pts := range st.ix.FrozenLocals {
+		for _, fp := range pts {
+			if fp.StmtPos >= fnStart && fp.StmtPos <= fnEnd {
+				points = append(points, fp)
+			}
+		}
+	}
+	slices.SortFunc(points, func(a, b annot.FrozenPoint) int {
+		return cmp.Or(st.comparePos(a.StmtPos, b.StmtPos), strings.Compare(a.Var.Name(), b.Var.Name()))
+	})
+	return points
+}
+
+// shareInlinedLocals does for the frozen locals of the literals inlined into g.fn what validateFrozenLocals does
+// for its own: it lets them be read here while goroutines read them. The claims themselves are checked, and
+// reported on, in the graph of the literal.
+func (st *state) shareInlinedLocals(g *graph) {
+	if len(st.ix.FrozenLocals) == 0 {
+		return
+	}
+	for _, lit := range g.inlinedFuncs {
+		points := st.frozenPointsIn(lit)
+		if len(points) == 0 {
+			continue
+		}
+		freezeInstrs, frozenVals := findAllLocalFreezePoints(lit, points)
+		for pi, fp := range points {
+			if freezeInstrs[pi] == nil || frozenVals[pi] == nil || inNestedFunc(lit, fp.StmtPos) {
+				continue
+			}
+			if n := g.val(frozenVals[pi]); n != nil {
+				st.shareFrozen(g, freezeInstrs[pi], g.region(n), newFrozenRegion(g, freezeInstrs[pi], fp.DirPos))
+			}
 		}
 	}
 }
@@ -1390,14 +1456,18 @@ func (st *state) shareFrozen(g *graph, freezeIns ssa.Instruction, reg map[*node]
 	}
 }
 
-// sharedFrozen reports whether every goroutine of g.fn that reaches reg starts after the freeze and
-// only reads, and nothing in g.fn can write reg after the freeze. Then no write can follow the start
+// sharedFrozen reports whether every goroutine that g.fn, with what is inlined into it, lets have reg starts after
+// the freeze and only reads, and nothing here can write reg after the freeze. Then no write can follow the start
 // of a reader, whatever path is taken, so reading reg here at the same time is not a race.
 //
 // reg is a whole region of the alias graph, so it holds every alias this function has; a region
 // that comes from elsewhere, or is kept, returned or handed over in any other way, does not qualify,
-// since its other holders are not seen.
+// since its other holders are not seen. What the graph has no event for counts too: a call must be proved
+// harmless (readproof.go), and not only not seen to write.
 func (st *state) sharedFrozen(g *graph, freezeIns ssa.Instruction, reg map[*node]bool, fr *frozenRegion) bool {
+	// Where the freeze can happen again, what it writes itself must be a variable made anew each time.
+	again := fr.isAfter(g, freezeIns)
+	var cell *ssa.Alloc
 	for c := range reg {
 		for _, e := range c.Data {
 			switch e.kind {
@@ -1411,29 +1481,76 @@ func (st *state) sharedFrozen(g *graph, freezeIns ssa.Instruction, reg map[*node
 				if startsClosure(g, e.instr, reg) {
 					continue // the transfer is checked below
 				}
-				if fr.isAfter(g, e.instr) && g.siteIn(g.fn, e.instr) != freezeIns {
+				if g.siteIn(freezeIns.Parent(), e.instr) == freezeIns {
+					if !again {
+						continue
+					}
+					if cell = storedAnew(freezeIns); cell == nil || e.instr != freezeIns {
+						return false
+					}
+					continue
+				}
+				if fr.isAfter(g, e.instr) {
 					return false
 				}
 			}
 		}
 	}
-	for _, d := range g.defers {
-		if st.deferMayWrite(g, d, reg) {
-			return false
-		}
+	// startsAfter: a goroutine that ins starts has nothing that is still to be frozen.
+	startsAfter := func(ins ssa.Instruction) bool {
+		site := g.siteIn(freezeIns.Parent(), ins)
+		return site != nil && fr.isAfter(g, ins) && (cell == nil || !reachableWithoutKill(site, freezeIns, cell))
 	}
 	for _, t := range g.transfers {
 		if n := g.val(t.v); n == nil || !reg[n.Find()] {
 			continue
 		}
-		if g.siteIn(g.fn, t.instr) == nil || !startsClosure(g, t.instr, reg) || t.held || t.kept || t.guardedStore || t.lent != nil {
+		if !startsClosure(g, t.instr, reg) || t.held || t.kept || t.guardedStore || t.lent != nil {
 			return false
 		}
-		if !fr.isAfter(g, t.instr) || !st.transferIsReadOnly(g, t, reg) {
+		if !startsAfter(t.instr) || !st.transferOnlyReads(g, t, reg) {
 			return false
 		}
 	}
+	for _, ins := range st.effectInstrs(g) {
+		if _, isCall := ins.(*ssa.Call); isCall && startsClosure(g, ins, reg) {
+			continue // a transfer, checked above
+		}
+		e := st.instrEffect(g, ins, reg)
+		if e&effectKeep != 0 || e&effectStart != 0 && !startsAfter(ins) {
+			return false
+		}
+		if e&effectWrite != 0 {
+			if _, isCall := ins.(*ssa.Call); !isCall || e&effectStart != 0 || fr.isAfter(g, ins) {
+				return false
+			}
+		}
+	}
 	return true
+}
+
+// storedAnew returns the variable that ins stores to, if there is a new one each time ins runs, or nil.
+func storedAnew(ins ssa.Instruction) *ssa.Alloc {
+	s, ok := ins.(*ssa.Store)
+	if !ok {
+		return nil
+	}
+	cell, ok := s.Addr.(*ssa.Alloc)
+	if !ok || reachableWithoutKill(s, s, cell) {
+		return nil
+	}
+	return cell
+}
+
+// transferOnlyReads reports whether the goroutine of t, a transfer that startsClosure holds for, is proved only to
+// read the memory of reg.
+func (st *state) transferOnlyReads(g *graph, t transfer, reg map[*node]bool) bool {
+	if goIns, ok := t.instr.(*ssa.Go); ok {
+		return st.instrEffect(g, goIns, reg)&(effectWrite|effectKeep) == 0
+	}
+	mc, ok := t.v.(*ssa.MakeClosure)
+	// What the callback returns is there for whoever called it.
+	return ok && st.closureEffect(g, mc, reg)&(effectWrite|effectKeep|effectReturn) == 0
 }
 
 // startsClosure reports whether ins is a go statement, or a call like (*sync.WaitGroup).Go that is
@@ -1466,30 +1583,33 @@ func (st *state) shareFrozenResults(g *graph) {
 	if len(st.frozenFuncObjs) == 0 && !st.hasImportedFrozen {
 		return
 	}
-	for _, b := range g.fn.Blocks {
-		for _, ins := range b.Instrs {
+	alone := func(call *ssa.Call) bool {
+		return st.isFrozenCallResult(call) && st.isFrozenAlone(call.Call.StaticCallee().Object().(*types.Func))
+	}
+	for _, fn := range g.funcs() {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			var v ssa.Value
 			switch x := ins.(type) {
 			case *ssa.Call:
-				if st.isFrozenCallResult(x) && x.Call.Signature().Results().Len() == 1 {
+				if alone(x) && x.Call.Signature().Results().Len() == 1 {
 					v = x
 				}
 			case *ssa.Extract:
-				if st.isFrozenExtractResult(x) {
+				if call, ok := x.Tuple.(*ssa.Call); ok && alone(call) {
 					v = x
 				}
 			}
 			if v == nil {
-				continue
+				return
 			}
 			n := g.val(v)
 			if n == nil {
-				continue
+				return
 			}
 			freeze := ins
 			if refs := v.Referrers(); refs != nil {
 				for _, ref := range *refs {
-					if s, ok := ref.(*ssa.Store); ok && s.Val == v && s.Block() == b {
+					if s, ok := ref.(*ssa.Store); ok && s.Val == v && s.Block() == ins.Block() {
 						if _, isCell := s.Addr.(*ssa.Alloc); isCell {
 							freeze = s
 							break
@@ -1498,19 +1618,33 @@ func (st *state) shareFrozenResults(g *graph) {
 				}
 			}
 			st.shareFrozen(g, freeze, g.region(n), newFrozenRegion(g, freeze, v.Pos()))
-		}
+		})
 	}
 }
 
 func newFrozenRegion(g *graph, freezeIns ssa.Instruction, dirPos token.Pos) *frozenRegion {
-	fr := &frozenRegion{freezeIns: freezeIns, dirPos: dirPos}
+	fn := freezeIns.Parent()
+	fr := &frozenRegion{freezeIns: freezeIns, dirPos: dirPos, again: g.runsAgain(fn)}
 	if succs := freezeIns.Block().Succs; len(succs) > 0 {
-		fr.afterMask = reachableBlockMask(g.fn, succs)
+		fr.afterMask = reachableBlockMask(fn, succs)
 	}
 	return fr
 }
 
-// deferMayWrite reports whether the deferred call d may write, or keep, memory of reg.
+// runsAgain reports whether fn, g's function or a literal inlined into it, can run more than once in one call of
+// g's function: it is the body of a range over a function, or it, or a literal around it, is called in a loop.
+func (g *graph) runsAgain(fn *ssa.Function) bool {
+	for site := g.inlineCallee[fn]; site != nil; site = g.inlineCallee[site.call.Parent()] {
+		if site.isRange || reachableWithoutKill(site.call, site.call, nil) {
+			return true
+		}
+	}
+	return false
+}
+
+// deferMayWrite reports whether the deferred call d is seen to write, or keep, memory of reg. This, and
+// transferIsReadOnly, are for SAFE005, which says that something breaks a claim. That nothing does is not
+// shown by them: see sharedFrozen.
 func (st *state) deferMayWrite(g *graph, d *ssa.Defer, reg map[*node]bool) bool {
 	var opBuf [8]*ssa.Value
 	for _, op := range d.Operands(opBuf[:0]) {
@@ -1524,8 +1658,7 @@ func (st *state) deferMayWrite(g *graph, d *ssa.Defer, reg map[*node]bool) bool 
 	return false
 }
 
-// transferIsReadOnly reports whether the consumer of transfer t only reads values in reg
-// (never writes or leaks them).
+// transferIsReadOnly reports whether the consumer of transfer t is not seen to write or leak values in reg.
 func (st *state) transferIsReadOnly(g *graph, t transfer, reg map[*node]bool) bool {
 	if mc, ok := t.v.(*ssa.MakeClosure); ok {
 		fn, ok := mc.Fn.(*ssa.Function)
@@ -1576,6 +1709,9 @@ func (st *state) callMayWriteOperand(g *graph, cc *ssa.CallCommon, op ssa.Value,
 	if cc.IsInvoke() {
 		return true
 	}
+	if b, ok := cc.Value.(*ssa.Builtin); ok {
+		return st.builtinEffect(b, cc.Args, func(a ssa.Value) bool { return a == op })&(effectWrite|effectKeep) != 0
+	}
 	if mc, ok := cc.Value.(*ssa.MakeClosure); ok {
 		fn, ok := mc.Fn.(*ssa.Function)
 		if !ok || fn == nil {
@@ -1590,7 +1726,6 @@ func (st *state) callMayWriteOperand(g *graph, cc *ssa.CallCommon, op ssa.Value,
 				return true
 			}
 		}
-		return false
 	}
 	callee := cc.StaticCallee()
 	if callee == nil {

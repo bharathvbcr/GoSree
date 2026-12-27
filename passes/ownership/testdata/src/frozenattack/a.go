@@ -122,6 +122,15 @@ func localDeferMethod() {
 	go func() { _ = f.Host }()
 }
 
+func localDeferArgument() {
+	c := fresh()
+	n := "x"
+	defer func(d *Cfg) { d.Host = n }(c) // want `SAFE005: deferred write to //gosree:frozen variable f` `SAFE003:`
+	//gosree:frozen
+	f := c
+	go func() { _ = f.Host }()
+}
+
 func localReturned() *Cfg {
 	c := fresh()
 	//gosree:frozen

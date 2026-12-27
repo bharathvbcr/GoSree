@@ -160,6 +160,9 @@ type FuncFact struct {
 	// from it step by step (storesTo). Where Writes says the function may write what argument i leads to,
 	// this says that it was seen to.
 	Stores []bool
+	// Proven[i] is what the function is proved not to do with argument i (provenNoWrite and so on, readproof.go).
+	// Writes and Leaks say what was seen, and miss some; this has no bit where that may be so.
+	Proven []byte
 }
 
 // The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
@@ -171,6 +174,7 @@ const (
 	factStrict       = 1 << 4
 	factGlobalResult = 1 << 5
 	factStores       = 1 << 6
+	factProven       = 1 << 7
 )
 
 // AFact marks FuncFact as an analysis fact.
@@ -304,6 +308,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if len(f.Stores) > 0 {
 		more |= factStores
 	}
+	if len(f.Proven) > 0 {
+		more |= factProven
+	}
 	if more != 0 {
 		buf = append(buf, more)
 	}
@@ -324,6 +331,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	}
 	if len(f.Stores) > 0 {
 		buf = appendBoolBits(buf, f.Stores)
+	}
+	if len(f.Proven) > 0 {
+		buf = append(binary.AppendUvarint(buf, uint64(len(f.Proven))), f.Proven...)
 	}
 	return buf, nil
 }
@@ -472,13 +482,13 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		f.Moves = nil
 	}
 	f.CallForwards, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil
-	f.GlobalResult, f.Stores = nil, nil
+	f.GlobalResult, f.Stores, f.Proven = nil, nil, nil
 	if len(rest) == 0 {
 		return nil
 	}
 	more := rest[0]
 	rest = rest[1:]
-	if more == 0 || more&^(factForwards|factStarts|factWaits|factStrict|factGlobalResult|factStores) != 0 {
+	if more == 0 || more&^(factForwards|factStarts|factWaits|factStrict|factGlobalResult|factStores|factProven) != 0 {
 		return errors.New("unknown FuncFact fields")
 	}
 	if more&factForwards != 0 {
@@ -521,6 +531,17 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		}
 		if len(f.Stores) == 0 {
 			return errors.New("corrupt FuncFact Stores length")
+		}
+	}
+	if more&factProven != 0 {
+		n, used := binary.Uvarint(rest)
+		if used <= 0 || n == 0 || n > uint64(len(rest)-used) {
+			return errors.New("corrupt FuncFact Proven length")
+		}
+		f.Proven = slices.Clone(rest[used : used+int(n)])
+		rest = rest[used+int(n):]
+		if slices.ContainsFunc(f.Proven, func(b byte) bool { return b > provenBits }) {
+			return errors.New("corrupt FuncFact Proven")
 		}
 	}
 	if len(rest) != 0 {
@@ -598,7 +619,12 @@ func (f *GlobalVarFact) GobDecode(data []byte) error {
 // FrozenFact marks a function (constructor) or package variable whose //gosree:frozen
 // annotation passed verification, or an exported //gosree:ro field. Importing packages use it to
 // report writes; it never makes a value shareable.
-type FrozenFact struct{ Frozen bool }
+type FrozenFact struct {
+	Frozen bool
+	// Alone: nothing else can write or find what the constructor returns, by the proof of readproof.go. Only
+	// then may the caller read it while goroutines do (shareFrozenResults).
+	Alone bool
+}
 
 // AFact marks FrozenFact as an analysis fact.
 func (*FrozenFact) AFact() {}
@@ -606,17 +632,21 @@ func (*FrozenFact) AFact() {}
 func (f *FrozenFact) String() string { return "frozen" }
 
 func (f *FrozenFact) GobEncode() ([]byte, error) {
+	var b byte
 	if f.Frozen {
-		return []byte{1}, nil
+		b |= 1 << 0
 	}
-	return []byte{0}, nil
+	if f.Alone {
+		b |= 1 << 1
+	}
+	return []byte{b}, nil
 }
 
 func (f *FrozenFact) GobDecode(data []byte) error {
-	if len(data) != 1 {
+	if len(data) != 1 || data[0] > 3 {
 		return errors.New("invalid FrozenFact payload")
 	}
-	f.Frozen = data[0] != 0
+	f.Frozen, f.Alone = data[0]&(1<<0) != 0, data[0]&(1<<1) != 0
 	return nil
 }
 

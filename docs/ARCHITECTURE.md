@@ -446,6 +446,7 @@ flowchart TD
         passes_ownership_lockset["lockset.go (Must-locksets)"]
         passes_ownership_forkjoin["forkjoin.go (Join points)"]
         passes_ownership_imm["imm.go (Deep immutability)"]
+        passes_ownership_readproof["readproof.go (Proof that memory is only read)"]
         passes_ownership_contracts["contracts.go (capContracts)"]
     end
     passes_ownership -.-> passes_ownership_internals

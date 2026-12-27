@@ -227,7 +227,7 @@ Types declared `//gosree:imm` must be deeply immutable:
 - Field types must be pointer-free primitives, strings, channels of shareable types, or pointers to other verified `//gosree:imm` types.
 - Slices, maps, and interface fields are disallowed unless guarded by `//gosree:guarded_by`.
 - Values of an `imm` type are only written by their composite literal; any other field write is reported as `SAFE005`.
-- A value frozen by [`//gosree:frozen`](DIRECTIVES.md#29-gosreefrozen-frozen-value), or a field marked [`//gosree:ro`](DIRECTIVES.md#210-gosreero-read-only-field), is not written afterwards. Neither makes a type or a value shareable.
+- A value frozen by [`//gosree:frozen`](DIRECTIVES.md#29-gosreefrozen-frozen-value), or a field marked [`//gosree:ro`](DIRECTIVES.md#210-gosreero-read-only-field), is not written afterwards. Neither makes a type or a value shareable. Reading a frozen value beside goroutines that read it is not `SAFE003` in the function that froze it, where it is proved that none of them, and nothing they call, can write or keep it.
 - Memory loaded from concurrent containers (`(*sync/atomic.Pointer[T]).Load`, `(*sync/atomic.Value).Load`, `(*sync.Map).Load`) carries an `\imm` read-only capability: attempting to modify loaded fields, slice elements, or map entries without synchronization is reported as `SAFE005`.
 
 > [!NOTE]
