@@ -306,6 +306,8 @@ var walkBounds = map[string]string{
 	"own: maxNewSteps":                                 "the memory is not taken for new: SAFE008 for the write in the Do, as without that rule",
 	"stays: maxNewSteps":                               "the memory is not taken for new: SAFE008 for the write in the Do, as without that rule",
 	"handsOut: depth > 3":                              "the function value is taken to hand out what it captured: errs toward reporting a broken promise",
+	"handovers: handoverLimit":                         "the function is taken to hand over nothing: a race with what it hands over is not reported, as only one that is certain is (TestHandoverLimit)",
+	"addTouches: touchLimit":                           "uses past that many are left out: a race with one of them is not reported, as only one that is certain is",
 	"stays: contextUseBudget":                          "the context is taken as one that goes somewhere not known, so the value moves where it is stored: errs toward reporting",
 	"follow: originDepth":                              "answers incomplete and marks its question as cut; the checks that asked report SAFE002-incomplete or SAFE005-incomplete",
 	"follow: originBudget":                             "as originDepth",

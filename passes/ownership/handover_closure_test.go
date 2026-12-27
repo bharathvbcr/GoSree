@@ -1,7 +1,9 @@
 package ownership
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/gosree/internal/sharedstd/analysistest"
@@ -956,6 +958,39 @@ func r17() { var w parts.W; parts.Apply(startJ, &w); println(w.J.N) } // want "S
 	}
 	defer cleanup()
 	analysistest.Run(t, dir, Analyzer, "handed/helper")
+}
+
+// TestHandoverLimit: helpers that call each other with both halves of their argument hand over twice as much at each
+// level. Of one that hands over more than handoverLimit nothing is known.
+func TestHandoverLimit(t *testing.T) {
+	var lib strings.Builder
+	lib.WriteString("package tree\n\ntype T0 struct{ N int }\ntype P interface{ Put(*T0) }\n\nfunc H0(p P, t *T0) { p.Put(t) }\n")
+	for k := 1; k <= 12; k++ {
+		fmt.Fprintf(&lib, "\ntype T%d struct{ L, R T%d }\n\nfunc H%d(p P, t *T%d) { H%d(p, &t.L); H%d(p, &t.R) }\n", k, k-1, k, k, k-1, k-1)
+	}
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"tree/t.go": lib.String(),
+		"limit/a.go": `package limit
+
+import (
+	"sync"
+	"tree"
+)
+
+type pool struct{ wg sync.WaitGroup }
+
+func (p *pool) Put(t *tree.T0) { p.wg.Go(func() { t.N++ }) } // want Put:"ownership summary" "SAFE002"
+
+func at()    { p, t := &pool{}, &tree.T8{}; tree.H8(p, t); t.L = tree.T7{} } // want "SAFE003: .* on a goroutine"
+func above() { p, t := &pool{}, &tree.T9{}; tree.H9(p, t); t.L = tree.T8{} }
+func far()   { p, t := &pool{}, &tree.T12{}; tree.H12(p, t); t.L = tree.T11{} }
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, Analyzer, "limit")
 }
 
 // Nothing races on an argument that is safe to share, so it is not recorded, as for the string of io.WriteString.
