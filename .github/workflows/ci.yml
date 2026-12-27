@@ -46,14 +46,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
-          test -f "$src/go.mod"
-          test -f "$src/crates/gusset/Cargo.toml"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
-          test -f "$dest/go.mod"
+          bash tools/ci/setup-gusset.sh link-workspace
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -108,14 +101,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
-          test -f "$src/go.mod"
-          test -f "$src/crates/gusset/Cargo.toml"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
-          test -f "$dest/go.mod"
+          bash tools/ci/setup-gusset.sh link-workspace
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -380,14 +366,7 @@ jobs:
           /tmp/rustup-init -y --default-toolchain stable --profile minimal
           export PATH="$HOME/.cargo/bin:$PATH"
 
-          src="/work/GoSree/third_party/gusset"
-          dest="/work/gusset"
-          test -f "$src/go.mod"
-          test -f "$src/crates/gusset/Cargo.toml"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
-          test -f "$dest/go.mod"
+          GITHUB_WORKSPACE=/work/GoSree bash tools/ci/setup-gusset.sh link-workspace
 
           # The Go half of gusset comes from the go.mod pin and the Rust half from the
           # sibling checkout above; they must be the same commit. This parses a
@@ -439,14 +418,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
-          test -f "$src/go.mod"
-          test -f "$src/crates/gusset/Cargo.toml"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
-          test -f "$dest/go.mod"
+          bash tools/ci/setup-gusset.sh link-workspace
 
       - name: Setup Rust Nightly with Miri
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
@@ -498,14 +470,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
-          test -f "$src/go.mod"
-          test -f "$src/crates/gusset/Cargo.toml"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
-          test -f "$dest/go.mod"
+          bash tools/ci/setup-gusset.sh link-workspace
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -596,15 +561,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          test -f "$src/go.mod"
-          test -f "$src/crates/gusset/Cargo.toml"
-          for dest in "$(dirname "$GITHUB_WORKSPACE")/gusset" "$RUNNER_TEMP/gusset"; do
-            if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-              ln -s "$src" "$dest"
-            fi
-            test -f "$dest/go.mod"
-          done
+          bash tools/ci/setup-gusset.sh link-workspace
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -666,6 +623,7 @@ jobs:
           # so a previous run's base worktree is registered and missing; clear it first.
           git worktree prune
           git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          bash tools/ci/setup-gusset.sh prepare-base "$RUNNER_TEMP/base" "$RUNNER_TEMP"
           (
             cd "$RUNNER_TEMP/base"
             if [[ -f scripts/build-gusset.sh ]]; then
