@@ -664,92 +664,118 @@ func keptNothing() {
 	analysistest.Run(t, dir, ownership.Analyzer, "h", "a")
 }
 
-// TestInterfaceCallJoins: a call through an interface whose methods are all known joins what the method joins, as a
-// call by name does.
-func TestInterfaceCallJoins(t *testing.T) {
+// TestInterfaceCallJoinsOnlyForPromises: outside of a promise, what a method of a known type joins is left out,
+// since most methods copy what they are given. Inside one it is not.
+func TestInterfaceCallJoinsOnlyForPromises(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{"a/a.go": `package a
 
 import (
 	"bytes"
 	"io"
+	"strings"
 )
 
 type Event struct{ N int }
 
-type R struct{ last *Event }
+type R struct{ m map[int]*Event }
 
-func (r *R) Put(e *Event)           { r.last = e } // want Put:"ownership summary"
-func (r *R) Get() *Event            { return r.last } // want Get:"ownership summary"
-func (r *R) Load() (*Event, error)  { return r.last, nil } // want Load:"ownership summary"
-func (r *R) Swap() (*Event, *Event) { return r.last, &Event{} } // want Swap:"ownership summary"
+func (r *R) Put(e *Event)         { r.m[e.N] = e } // want Put:"ownership summary"
+func (r *R) Same(e *Event) *Event { return e } // want Same:"ownership summary"
+func (r *R) Count() int           { return len(r.m) } // want Count:"ownership summary"
 
-type Putter interface{ Put(e *Event) }
-type Getter interface{ Get() *Event }
-type Loader interface{ Load() (*Event, error) }
-type Swapper interface{ Swap() (*Event, *Event) }
+type Repo interface {
+	Put(e *Event)
+	Same(e *Event) *Event
+	Count() int
+}
 
 type outer struct{ *R }
 
-func stored() {
-	r, e := &R{}, &Event{}
-	Putter(r).Put(e)
-	go func() { e.N++ }()
-	r.last.N++ // want "SAFE003"
+func welcome(e *Event) { e.N++ }
+func serve(r Repo)     { r.Count() }
+
+func writeLine(w io.Writer, p []byte) error { _, err := w.Write(p); return err }
+
+func lines(out chan []byte) string {
+	var sb strings.Builder
+	p := []byte("line")
+	_ = writeLine(&sb, p)
+	out <- p
+	return sb.String()
 }
 
-func storedInEmbedded() {
-	r, e := &R{}, &Event{}
-	Putter(outer{r}).Put(e)
-	go func() { e.N++ }() // want "SAFE004"
-	r.last.N++
-}
-
-func returned() {
-	r := &R{last: &Event{}}
-	x := Getter(r).Get()
-	go func() { x.N++ }()
-	r.last.N++ // want "SAFE003"
-}
-
-func returnedWithError() {
-	r := &R{last: &Event{}}
-	x, _ := Loader(r).Load()
-	go func() { x.N++ }()
-	r.last.N++ // want "SAFE003"
-}
-
-func returnedTwo() {
-	r := &R{last: &Event{}}
-	x, _ := Swapper(r).Swap()
-	go func() { x.N++ }() // want "SAFE002"
-	r.last.N++ // want "SAFE003"
-}
-
-func one(b bool) {
-	r, e := &R{}, &Event{}
-	var p Putter = r
-	if b {
-		p = &R{}
-	}
-	p.Put(e)
-	go func() { e.N++ }()
-	r.last.N++ // want "SAFE003"
-}
-
-func fine() {
-	r, e := &R{}, &Event{}
-	Putter(r).Put(e)
-	x := Getter(r).Get()
-	x.N++
-	go func() { r.last.N++ }()
-}
-
-func fineWriter() {
+func buffered() string {
 	var b bytes.Buffer
 	p := []byte("x")
 	_, _ = io.Writer(&b).Write(p)
 	go func() { p[0] = 'y' }()
-	_ = b.String()
+	return b.String()
+}
+
+type lineSink struct{ b []byte }
+
+func (s *lineSink) Emit(p []byte) { s.b = append(s.b, p...) } // want Emit:"ownership summary"
+
+func emitted(out chan []byte) {
+	var s interface{ Emit(p []byte) } = &lineSink{}
+	for range 3 {
+		p := []byte("line")
+		s.Emit(p)
+		out <- p
+	}
+}
+
+func seeded() int {
+	var r Repo = &R{m: map[int]*Event{}}
+	for i := range 3 {
+		e := &Event{N: i}
+		r.Put(e)
+		go welcome(e)
+	}
+	return r.Count()
+}
+
+func embedded() {
+	var r Repo = outer{&R{m: map[int]*Event{}}}
+	r.Put(&Event{})
+	go serve(r)
+}
+
+type Logger interface {
+	//gosree:noescape e
+	Info(e *Event) // want Info:"interface promise"
+}
+
+type puts struct{ r *R }
+
+func (t puts) Info(e *Event) { var r Repo = t.r; r.Put(e) } // want Info:"ownership summary"
+
+type putsEmbedded struct{ r *R }
+
+func (t putsEmbedded) Info(e *Event) { var r Repo = outer{t.r}; r.Put(e) } // want Info:"ownership summary"
+
+func put(r *R, e *Event) { var p Repo = r; p.Put(e) }
+
+type putsByHelper struct{ r *R }
+
+func (t putsByHelper) Info(e *Event) { put(t.r, e) } // want Info:"ownership summary"
+
+type keepsSame struct{ r *R }
+
+func (t keepsSame) Info(e *Event) { var p Repo = &R{}; t.r.m[0] = p.Same(e) } // want Info:"ownership summary"
+
+type counts struct{ r *R }
+
+func (t counts) Info(e *Event) { var p Repo = t.r; e.N = p.Count() } // want Info:"ownership summary"
+
+func use(Logger) {}
+
+func promises() {
+	use(puts{})         // want "SAFE011"
+	use(putsEmbedded{}) // want "SAFE011"
+	use(putsByHelper{}) // want "SAFE011"
+	use(keepsSame{})    // want "SAFE011"
+	use(counts{})
 }
 `})
 	if err != nil {
