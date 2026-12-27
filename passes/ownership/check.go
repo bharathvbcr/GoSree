@@ -283,6 +283,9 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 					}
 				}
 			}
+			if quiet := st.forwardedUses(g, t, joins); quiet != nil {
+				skipUse = func(ins ssa.Instruction, _ ssa.Value) bool { return quiet(ins) }
+			}
 			joinsReady = true
 		}
 		var ignoreUse func(ssa.Instruction) bool
@@ -367,6 +370,12 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		if u.synced {
 			cat = UseAfterSynced
 			note = " (after a synchronisation point, but not one that joins the goroutine it was moved to)"
+		}
+		if t.byHelper {
+			if st.movedAt == nil {
+				st.movedAt = map[ssa.Instruction]bool{}
+			}
+			st.movedAt[t.instr] = true
 		}
 		st.report(g.usePos(u, t), cat, fmt.Sprintf("%s is used after it was %s%s%s",
 			describe(w), t.what, st.at(t.pos), note))

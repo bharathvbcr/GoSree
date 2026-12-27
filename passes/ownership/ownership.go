@@ -306,6 +306,17 @@ type state struct {
 	// wrappers, wgFields and plainFns cache wrapperOf, wgFieldOK and plain.
 	plainFns map[plainKey]bool
 	wrappers map[*ssa.Function]*wrapperEffects
+	// handoverCache, startedCache and waiting cache handovers, startedWith and bodyMayWait.
+	handoverCache map[*ssa.Function][]handover
+	startedCache  map[paramOf][]touch
+	waiting       map[*ssa.Function]bool
+	// failsCache and startsCache cache failsWith and startsOf.
+	failsCache  map[forwardOf]bool
+	startsCache map[paramOf]*startWalk
+	// solving is set while solvingJoins runs: what forwardedMove would read of the summaries can still change.
+	solving bool
+	// movedAt holds the calls that checkUseAfter has reported a use after. checkHandovers says nothing of them.
+	movedAt map[ssa.Instruction]bool
 	// together and apart cache runsTogether and runsApart.
 	together map[*ssa.Function][]ParamPair
 	apart    map[*ssa.Function][]ParamPair
@@ -451,6 +462,7 @@ func run(pass *analysis.Pass) (any, error) {
 		} else if len(st.ix.FrozenLocals) > 0 {
 			st.validateFrozenLocals(st.graphOf(fn)) // the function around it leaves these to the literal
 		}
+		st.checkHandovers(fn)
 		st.checkImmStores(fn)
 		st.checkInterfaceConformance(fn)
 		st.checkPromises(fn)
@@ -615,6 +627,18 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 				// Nothing is moved with a value that is safe to share, such as the string of io.WriteString.
 				if r.ArgParam < len(fn.Params) && !st.cls.Shareable(fn.Params[r.ArgParam].Type()) {
 					f.CallForwards = append(f.CallForwards, r)
+				}
+			}
+			for i, r := range f.CallForwards {
+				f.CallForwards[i].Fails = st.failsWith(fn, r)
+			}
+			for _, h := range st.handovers(fn) {
+				rule := CallForwardRule{TargetParam: h.target, Slot: h.slot, ArgParam: h.arg}
+				if i := slices.IndexFunc(f.CallForwards, func(r CallForwardRule) bool { r.Fails = false; return r == rule }); i >= 0 {
+					f.CallForwards[i].Sure = true
+				} else {
+					rule.Sure = true
+					f.CallForwards = append(f.CallForwards, rule)
 				}
 			}
 		}

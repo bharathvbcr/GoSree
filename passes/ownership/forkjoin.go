@@ -111,6 +111,10 @@ func (st *state) joins(g *graph, t transfer) joinSet {
 		switch t.instr.(type) {
 		case *ssa.Send, *ssa.Select:
 			j = st.computeFutureJoins(g, t)
+		case *ssa.Call:
+			if !st.solving {
+				j = st.forwardedJoins(g, t)
+			}
 		}
 	}
 	st.joinCache[key] = j

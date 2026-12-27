@@ -140,7 +140,7 @@ func FuzzFuncFactDecode(f *testing.F) {
 		},
 		{Starts: []startEffect{{callback: 1, sync: 0, field: "wg"}, {callback: 200, sync: 3}}},
 		{Leaks: []bool{true}, Waits: []waitEffect{{sync: 0, field: "wg"}, {sync: 1}}},
-		{Moves: []bool{true}, CallForwards: []CallForwardRule{{TargetParam: 0, Slot: 1, ArgParam: 2}, {TargetParam: 2, MethodName: "Go", ArgParam: 1}}, Starts: []startEffect{{callback: 1}}},
+		{Moves: []bool{true}, CallForwards: []CallForwardRule{{TargetParam: 0, Slot: 1, ArgParam: 2, Sure: true}, {TargetParam: 2, MethodName: "Go", ArgParam: 1}}, Starts: []startEffect{{callback: 1}}},
 	}
 	for _, s := range seeds {
 		raw, err := s.GobEncode()

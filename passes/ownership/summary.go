@@ -22,6 +22,12 @@ type CallForwardRule struct {
 	MethodName  string
 	Slot        int
 	ArgParam    int
+	// Sure: whenever the function returns no error it has made this call, which has returned none either, and
+	// nothing on the way may have waited (handover.go). Only a fact says it.
+	Sure bool
+	// Fails: the function returns an error only if this call has returned one, and it has made no other such call that
+	// returned none (forwarded.go). Only a fact says it.
+	Fails bool
 }
 
 // transferKind classifies how a callee parameter transfers ownership across a boundary.
@@ -720,7 +726,14 @@ func appendForwards(buf []byte, rules []CallForwardRule) []byte {
 	for _, r := range rules {
 		buf = binary.AppendUvarint(buf, uint64(r.TargetParam))
 		buf = appendStringBytes(buf, r.MethodName)
-		buf = binary.AppendUvarint(buf, uint64(r.Slot))
+		slot := uint64(r.Slot) << 2
+		if r.Sure {
+			slot |= 1
+		}
+		if r.Fails {
+			slot |= 2
+		}
+		buf = binary.AppendUvarint(buf, slot)
 		buf = binary.AppendUvarint(buf, uint64(r.ArgParam))
 	}
 	return buf
@@ -730,7 +743,10 @@ func readForwards(data []byte) ([]CallForwardRule, []byte, error) {
 	r := &effectReader{data: data}
 	out := make([]CallForwardRule, r.number(uint64(len(data)/4)))
 	for i := range out {
-		out[i] = CallForwardRule{TargetParam: r.number(1 << 20), MethodName: r.text(), Slot: r.number(1 << 20), ArgParam: r.number(1 << 20)}
+		out[i] = CallForwardRule{TargetParam: r.number(1 << 20), MethodName: r.text()}
+		slot := r.number(1<<22 | 3)
+		out[i].Slot, out[i].Sure, out[i].Fails = slot>>2, slot&1 != 0, slot&2 != 0
+		out[i].ArgParam = r.number(1 << 20)
 	}
 	if r.bad || len(out) == 0 {
 		return nil, nil, errors.New("corrupt FuncFact call forwards")

@@ -149,6 +149,19 @@ A value put into memory marked `//gosree:guarded_by` has moved as well, by a sto
 
 A value stored with `context.WithValue` has not moved if every use of the context is known to stay with this goroutine: it is in the function that makes the context, or in functions of the same package that the context is passed to, and none of them stores the context, returns it, starts a goroutine with it or passes it to other code. Contexts and requests made from it (`context.WithCancel`, `(*http.Request).WithContext`) are followed too. The function that made the value may then go on using it, but handing the value itself to another goroutine, or to code that may keep it, is still a use after the move. In a loop this holds only for a value that no variable takes from one round to the next. Ownership is checked as for any store: a value that others may hold already, such as one captured by a handler, loaded from a field or a map, or a parameter, is reported at `context.WithValue` (`SAFE002`).
 
+A function of another package may hand its argument to a function it is given (`lib.Apply(start, j)`). The call then does with `j` what `start(j)` does, and if that moves `j` to a goroutine, a use of `j` after the call is reported. Where `start` is a function of this package, its body is looked at, and these uses are not reported:
+
+- one where the call returned an error, if both functions return an error only when no goroutine was started: `if err := lib.Try(start, j); err != nil { j.N++ }`
+- one under a condition that excludes the call, if the condition is the same variable and does not change: `if async { lib.Apply(start, j) }; if !async { j.N++ }`
+- one after `Wait` on the `WaitGroup` that the goroutine calls `Done` on last, directly, deferred or in a function of this package
+- one of a field that the goroutine does not use, or that both only read
+- the next element of a loop, `for _, j := range jobs { lib.Apply(start, j) }`. The elements of a slice or a map are taken to be different
+- `append(started, j)` to a local slice that is not looked at before the `Wait`
+
+Other reasons why a use does not race are not known here, so it is reported: two conditions that depend on each other, a semaphore, an atomic counter, or a wait inside of `lib.Apply`.
+
+If `start` does not count as moving `j`, because `j` has a mutex or a channel in it, because the goroutine is given a `WaitGroup` that the caller could wait on, or because it only reads, a use is reported where the race is certain: a load or a store of the same field, where one of the two stores. There may be no branch on the way, in the two functions, on the goroutine or from the call to the use, but one on the error, to where there is none; no loop back to the use; and nothing that may wait (a channel operation, a lock, an atomic operation, `Wait`, a call through a value or an interface, a call that is given one, or the end of a function with a deferred call). So for such a `j` a race is missed where the use or the start of the goroutine depends on a condition, where the function returns an error that the caller does not test, and where a lock is taken that does not help.
+
 One thing is taken on trust, so that ordinary middleware is clean: an `http.Handler` or `http.HandlerFunc` that is not known, as in `next.ServeHTTP(w, r.WithContext(ctx))`, is done with the request when it returns. A race with a goroutine that such a handler leaves running with the request's context is not reported. A handler from a package variable, a map or a slice, or from `http.TimeoutHandler`, which does leave one running, is not trusted. One that is wrapped in another handler, by a struct that embeds it or by `http.StripPrefix`, is trusted, whatever it does. Nor is it seen when the value reaches another goroutine inside an error, as in `go show(errors.Join(&myErr{v}))`.
 
 > [!NOTE]
