@@ -501,8 +501,8 @@ func inTwoMaps(id int) {
 	}, "use")
 }
 
-// A function that returns its argument, and a package variable only for a nil one. The memory that the argument leads to
-// may be the variable's all the same.
+// A function that returns its argument, and a package variable only for a nil one, is one that returns the variable: what
+// it does with the argument besides is not known here. own and use in the packages below are false reports (FINDINGS.md).
 func TestDefaultForNilArgument(t *testing.T) {
 	checkPackages(t, map[string]string{
 		"lib/lib.go": `package lib
@@ -563,10 +563,10 @@ import "lib"
 
 func own() {
 	c := lib.OrDefault(&lib.Config{})
-	c.Name = "n"
+	c.Name = "n" // want "SAFE006: package variable returned by lib\\.OrDefault is written outside init"
 	d := lib.Merge(&lib.Config{})
-	d.Env = map[string]string{}
-	lib.Fill(&lib.Config{}).Name = "n"
+	d.Env = map[string]string{} // want "SAFE006: package variable returned by lib\\.Merge is written outside init"
+	lib.Fill(&lib.Config{}).Name = "n" // want "SAFE006: package variable returned by lib\\.Fill is written outside init"
 }
 
 func filled() {
@@ -574,7 +574,7 @@ func filled() {
 	c.Env["a"] = "b" // want "SAFE006: package variable returned by lib\\.Fill is written outside init"
 	lib.Other(&lib.Config{}, lib.DefaultP).Name = "n" // want "SAFE006: package variable returned by lib\\.Other is written outside init"
 	d := lib.OrDefault(&lib.Config{})
-	d.Env = lib.DefaultP.Env
+	d.Env = lib.DefaultP.Env // want "SAFE006: package variable returned by lib\\.OrDefault is written outside init"
 	d.Env["a"] = "b" // want "SAFE006: package variable returned by lib\\.OrDefault is written outside init"
 }
 
@@ -595,7 +595,7 @@ type config struct {
 	env  map[string]string
 }
 
-var def = &config{}
+var def = &config{} // want "SAFE006: package variable def is written outside init"
 
 func orDefault(c *config) *config {
 	if c == nil {
@@ -634,4 +634,190 @@ func fill(c *config) *config {
 func use3() { fill(&config{}).env["a"] = "b" }
 `,
 	}, "use", "own")
+}
+
+// The argument that is given back is also kept.
+func TestArgumentGivenBackIsKept(t *testing.T) {
+	checkPackages(t, map[string]string{
+		"lib/lib.go": `package lib
+
+import "sync"
+
+type Logger struct{ Level int }
+
+type Set struct {
+	mu   sync.Mutex
+	list []*Logger
+}
+
+var std = &Logger{}
+
+func (s *Set) Add(l *Logger) *Logger {
+	if l == nil {
+		return std
+	}
+	s.mu.Lock()
+	s.list = append(s.list, l)
+	s.mu.Unlock()
+	return l
+}
+
+func Start(l *Logger) *Logger {
+	if l == nil {
+		return std
+	}
+	go func() { println(l.Level) }() //gosree:unsafe(SAFE002) what is tested is SAFE006
+	return l                       //gosree:unsafe(SAFE003) what is tested is SAFE006
+}
+`,
+		"use/use.go": `package use
+
+import "lib"
+
+func add(s *lib.Set) {
+	s.Add(&lib.Logger{}).Level = 2 // want "SAFE006: package variable returned by \\*lib\\.Set\\.Add is written outside init"
+	lib.Start(&lib.Logger{}).Level = 2 // want "SAFE006: package variable returned by lib\\.Start is written outside init"
+}
+`,
+		"own/own.go": `package own
+
+import "sync/atomic"
+
+type config struct{ n int }
+
+var (
+	dflt    = &config{} // want "SAFE006: package variable dflt is written outside init"
+	current atomic.Pointer[config]
+)
+
+func install(c *config) *config {
+	if c == nil {
+		return dflt
+	}
+	current.Store(c) //gosree:unsafe(SAFE002,SAFE004) what is tested is SAFE006
+	return c         //gosree:unsafe(SAFE003) what is tested is SAFE006
+}
+
+func use() { install(&config{}).n = 2 }
+`,
+	}, "use", "own")
+}
+
+// The new map of a copied struct is in a package variable when it is written: under the name of another copy, of the
+// map itself, or put there by a closure or by a function that is given one of them.
+func TestPrivateCopyIsPublished(t *testing.T) {
+	checkPackages(t, map[string]string{
+		"lib/lib.go": `package lib
+
+import "maps"
+
+type C struct{ Env, Tags map[string]string }
+
+var Default = C{Env: map[string]string{}}
+
+func New() C {
+	c := Default
+	c.Env = maps.Clone(c.Env)
+	return c
+}
+`,
+		"use/use.go": `package use
+
+import (
+	"lib"
+	"maps"
+	"sync"
+)
+
+var mu sync.Mutex
+
+//gosree:guarded_by mu
+var pub lib.C
+
+//gosree:guarded_by mu
+var env map[string]string
+
+func secondCopy() {
+	c := lib.Default
+	c.Env = maps.Clone(c.Env)
+	d := c
+	mu.Lock()
+	pub = c
+	mu.Unlock()
+	d.Env["a"] = "b" // want "SAFE006: package variable lib\\.Default is written outside init"
+}
+
+func secondCopyOfResult() {
+	c := lib.New()
+	d := c
+	mu.Lock()
+	pub = c
+	mu.Unlock()
+	d.Env["a"] = "b" // want "SAFE006: package variable returned by lib\\.New is written outside init"
+}
+
+func mapRead() {
+	c := lib.New()
+	m := c.Env
+	mu.Lock()
+	pub = c
+	mu.Unlock()
+	m["a"] = "b" // want "SAFE003" "SAFE006: package variable returned by lib\\.New is written outside init"
+}
+
+func byClosure() {
+	c := lib.New()
+	save := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		pub = c //gosree:unsafe(SAFE002,SAFE003,SAFE004) what is tested is SAFE006
+	}
+	save()
+	c.Env["a"] = "b" // want "SAFE006: package variable returned by lib\\.New is written outside init"
+}
+
+func otherField() {
+	c := lib.Default
+	m := maps.Clone(c.Env)
+	c.Env, c.Tags = m, m
+	mu.Lock()
+	env = c.Tags //gosree:unsafe(SAFE003,SAFE004) what is tested is SAFE006
+	mu.Unlock()
+	c.Env["a"] = "b" // want "SAFE006: package variable lib\\.Default is written outside init"
+}
+
+func same(m map[string]string) map[string]string { return m }
+
+func ofFunction() {
+	c := lib.New()
+	m := same(c.Env)
+	mu.Lock()
+	env = m //gosree:unsafe(SAFE003,SAFE004) what is tested is SAFE006
+	mu.Unlock()
+	c.Env["a"] = "b" // want "SAFE006: package variable returned by lib\\.New is written outside init"
+}
+
+func two() (lib.C, map[string]string) {
+	c := lib.New()
+	return c, c.Env
+}
+
+func ofTwoResults() {
+	c, m := two()
+	mu.Lock()
+	env = m
+	mu.Unlock()
+	c.Env["a"] = "b" // want "SAFE006: package variable returned by lib\\.New is written outside init"
+}
+
+type server struct{ c lib.C }
+
+// Nothing writes the map after it was put in the server.
+func publishedLast() *server {
+	c := lib.New()
+	c.Env["a"] = "b"
+	return &server{c}
+}
+`,
+	}, "use")
 }

@@ -359,23 +359,14 @@ func (st *state) privateMemory() ssautil.Private {
 				f := st.resultFact(fn)
 				return f != nil && slices.Contains(f.OwnFields, ParamPair{k, field})
 			},
-			GivenBack: func(fn *ssa.Function, k int) (params []int) {
-				if f := st.resultFact(fn); f != nil {
-					for _, p := range f.GlobalIfNil {
-						if p.A == k {
-							params = append(params, p.B)
-						}
-					}
-				}
-				return params
-			},
 			Address: func(cc *ssa.CallCommon, i int) (writes, keeps bool) {
 				callee := cc.StaticCallee()
 				if callee == nil {
 					return true, true
 				}
 				s := st.summary(callee)
-				return s.writes(i), s.leaks(i) || s.crosses(i)
+				linked := func(l Link) bool { return l.A == i || l.B == i } // it is also in a result or another argument
+				return s.writes(i), s.leaks(i) || s.crosses(i) || slices.ContainsFunc(s.links, linked)
 			},
 			Known: map[*ssa.UnOp]bool{},
 		}
@@ -384,8 +375,8 @@ func (st *state) privateMemory() ssautil.Private {
 }
 
 // globalResults is FuncFact.GlobalResult of fn, or nil if no result is memory of a package variable, with
-// FuncFact.OwnFields and FuncFact.GlobalIfNil.
-func (st *state) globalResults(fn *ssa.Function) (out []bool, own, ifNil []ParamPair) {
+// FuncFact.OwnFields.
+func (st *state) globalResults(fn *ssa.Function) (out []bool, own []ParamPair) {
 	for _, b := range fn.Blocks {
 		if len(b.Instrs) == 0 {
 			continue
@@ -416,13 +407,8 @@ func (st *state) globalResults(fn *ssa.Function) (out []bool, own, ifNil []Param
 				}
 			}
 		}
-		for i := range fn.Params {
-			if ssautil.ReturnsUnlessNil(fn, k, i) {
-				ifNil = append(ifNil, ParamPair{k, i})
-			}
-		}
 	}
-	return out, own, ifNil
+	return out, own
 }
 
 // returnsOpenGlobal reports whether v is memory of a package variable that is not guarded and whose
