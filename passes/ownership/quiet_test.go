@@ -360,6 +360,71 @@ func BenchmarkX(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) { lib.Timeout = 16 }) // want SAFE006
 }
 `,
+
+	// A helper that only gives its function to t.Run runs it as t.Run does.
+	"tsub/a_test.go": `package tsub
+
+import (
+	"os"
+	"testing"
+)
+
+func set(t *testing.T) { os.Args = nil }
+
+func after(t *testing.T) { os.Args = nil } // want SAFE006
+
+func inPar(t *testing.T) { os.Args = nil } // want SAFE006
+
+func each(t *testing.T, f func(*testing.T)) { t.Run("x", f) }
+
+func eachIn(t *testing.T, n int, f func(*testing.T, int)) {
+	for i := range n {
+		t.Run("x", func(t *testing.T) { f(t, i) })
+	}
+}
+
+func via(t *testing.T, f func(*testing.T)) { each(t, f) }
+
+func direct(t *testing.T, f func(*testing.T)) { f(t) }
+
+func eachPar(t *testing.T, f func(*testing.T)) {
+	t.Run("x", func(t *testing.T) { t.Parallel(); f(t) })
+}
+
+func eachAfter(t *testing.T, f func(*testing.T)) {
+	go func() {}()
+	t.Run("x", f)
+}
+
+func eachBoth(t *testing.T, f func(*testing.T)) {
+	go f(t)
+	t.Run("x", f)
+}
+
+func TestVia(t *testing.T) {
+	each(t, set)
+	via(t, func(t *testing.T) { os.Args = nil; go func() {}() })
+	os.Args = nil
+	eachIn(t, 2, func(t *testing.T, i int) { os.Args = nil })
+	os.Args = nil
+}
+
+func TestAfter(t *testing.T) { eachAfter(t, after) }
+
+func TestPar(t *testing.T) { eachPar(t, inPar) }
+
+func TestBoth(t *testing.T) { eachBoth(t, func(t *testing.T) { os.Args = nil }) } // want SAFE006
+
+func TestLate(t *testing.T) {
+	t.Parallel()
+	each(t, func(t *testing.T) { os.Args = nil }) // want SAFE006
+}
+
+func TestDirect(t *testing.T) {
+	direct(t, func(t *testing.T) { go func() {}() })
+	os.Args = nil // want SAFE006
+}
+`,
 }
 
 // A copy of a field of borrowed memory is not the borrowed memory: the walk back to a package variable

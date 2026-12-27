@@ -3,6 +3,7 @@ package ownership
 import (
 	"go/token"
 	"go/types"
+	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
@@ -40,6 +41,17 @@ func (q *quietFuncs) at(fn *ssa.Function, ins ssa.Instruction) bool {
 type useSite struct {
 	fn  *ssa.Function
 	ins ssa.Instruction
+	// within is where the function called there runs it (waitedFor), if that is what makes the use harmless.
+	within []useSite
+}
+
+// startsWhat reports whether the one that makes the use u has started what the function used starts. A subtest
+// is waited for.
+func (u useSite) startsWhat() bool {
+	if u.within != nil {
+		return slices.ContainsFunc(u.within, useSite.startsWhat)
+	}
+	return !isTestingCall(u.ins, "Run")
 }
 
 // funcUse is what an instruction does with a function value among its operands.
@@ -74,8 +86,12 @@ func (st *state) quietFuncs(fns []*ssa.Function) *quietFuncs {
 				}
 				switch q.use(ins, *op) {
 				case useRuns:
-					sites[f] = append(sites[f], useSite{fn, ins})
+					sites[f] = append(sites[f], useSite{fn: fn, ins: ins})
 				case useStarts:
+					if runs, ok := q.waitedFor(ins, *op); ok {
+						sites[f] = append(sites[f], useSite{fn, ins, runs})
+						continue
+					}
 					started[f] = true
 				default:
 					unknown[f] = true
@@ -83,7 +99,7 @@ func (st *state) quietFuncs(fns []*ssa.Function) *quietFuncs {
 			}
 		})
 	}
-	// What a function starts, its callers start. A subtest is waited for.
+	// What a function starts, its callers start.
 	for changed := true; changed; {
 		changed = false
 		for f, uses := range sites {
@@ -91,7 +107,7 @@ func (st *state) quietFuncs(fns []*ssa.Function) *quietFuncs {
 				continue
 			}
 			for _, u := range uses {
-				if !q.starts[u.fn] && !isTestingCall(u.ins, "Run") {
+				if !q.starts[u.fn] && u.startsWhat() {
 					q.starts[u.fn] = true
 					changed = true
 				}
@@ -118,7 +134,7 @@ func (st *state) quietFuncs(fns []*ssa.Function) *quietFuncs {
 				continue
 			}
 			for _, u := range uses {
-				if !q.at(u.fn, u.ins) {
+				if !q.at(u.fn, u.ins) || slices.ContainsFunc(u.within, func(r useSite) bool { return q.startedBefore(r.fn, r.ins) }) {
 					q.quiet[fn] = false
 					changed = true
 					break
@@ -151,6 +167,90 @@ func funcOf(v ssa.Value) *ssa.Function {
 			return nil
 		}
 	}
+}
+
+// waitedFor returns where a function of this package that ins calls with v, a function, runs v, if all it does
+// with it is to call it and to give it to the testing package to run:
+//
+//	func each(t *testing.T, f func(*testing.T)) { t.Run("x", f) }
+//
+// ok is false if it may do something else with v, or if ins calls something else.
+func (q *quietFuncs) waitedFor(ins ssa.Instruction, v ssa.Value) (runs []useSite, ok bool) {
+	c, isCall := ins.(*ssa.Call)
+	if !isCall || !q.inTest(ins.Parent()) {
+		return nil, false
+	}
+	seen := map[ssa.Value]bool{}
+	// used follows v to where it is run. passed does for what a call passes v as.
+	var used func(v ssa.Value) bool
+	passed := func(c *ssa.Call, v ssa.Value) bool {
+		callee := c.Call.StaticCallee()
+		if callee == nil || callee.Pkg != q.st.ssa.Pkg || len(callee.Blocks) == 0 {
+			return false
+		}
+		for i, a := range c.Call.Args {
+			if a == v && (i >= len(callee.Params) || !used(callee.Params[i])) {
+				return false
+			}
+		}
+		return true
+	}
+	used = func(v ssa.Value) bool {
+		if seen[v] {
+			return true
+		}
+		seen[v] = true
+		if v.Referrers() == nil {
+			return false
+		}
+		for _, ref := range *v.Referrers() {
+			switch x := ref.(type) {
+			case *ssa.DebugRef:
+			case *ssa.ChangeType:
+				if !used(x) {
+					return false
+				}
+			case *ssa.UnOp:
+				if x.Op != token.MUL || !used(x) {
+					return false
+				}
+			case *ssa.Store: // to the variable of a parameter that a literal captures
+				if cell, ok := x.Addr.(*ssa.Alloc); x.Addr != v && (!ok || !used(cell)) {
+					return false
+				}
+			case *ssa.MakeClosure:
+				lit := x.Fn.(*ssa.Function)
+				for j, b := range x.Bindings {
+					if b == v && !used(lit.FreeVars[j]) {
+						return false
+					}
+				}
+				// The literal has to be run here too, for what it runs to be.
+				if !used(x) {
+					return false
+				}
+			case *ssa.Call:
+				called := x.Call.Value == v && !x.Call.IsInvoke() && !usedAsArg(x, v, -1)
+				if called || isTestingCall(x, "Run", "Cleanup", "Fuzz") {
+					runs = append(runs, useSite{fn: x.Parent(), ins: x})
+				} else if !passed(x, v) {
+					return false
+				}
+			case *ssa.Defer:
+				if x.Call.Value != v || x.Call.IsInvoke() || usedAsArg(x, v, -1) {
+					return false
+				}
+				runs = append(runs, useSite{fn: x.Parent(), ins: x})
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	if !passed(c, v) {
+		return nil, false
+	}
+	return runs, true
 }
 
 func (q *quietFuncs) use(ins ssa.Instruction, v ssa.Value) funcUse {
@@ -213,7 +313,11 @@ func (q *quietFuncs) startsItself(fn *ssa.Function, ins ssa.Instruction) bool {
 		return !sp.Repeated && !strings.HasPrefix(sp.via, "runtime.")
 	}
 	sp, ok := spawnOfWithState(q.st, ins, nil)
-	return ok && !sp.Repeated
+	if !ok || sp.Repeated {
+		return false
+	}
+	_, waited := q.waitedFor(ins, sp.fn)
+	return !waited
 }
 
 // startedBefore reports whether an instruction that may run before ins, in fn, starts something. A
@@ -268,7 +372,10 @@ func (q *quietFuncs) starter(fn *ssa.Function, ins ssa.Instruction) bool {
 	var opBuf [8]*ssa.Value
 	for _, op := range c.Operands(opBuf[:0]) {
 		if f := funcOf(*op); f != nil && q.starts[f] {
-			return true
+			runs, _ := q.waitedFor(ins, *op)
+			if (useSite{fn, ins, runs}).startsWhat() {
+				return true
+			}
 		}
 	}
 	return false

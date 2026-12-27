@@ -19,10 +19,9 @@ import (
 type forwarded struct {
 	call   ssa.CallInstruction
 	callee *ssa.Function
-	// params are the wrapper's parameters and free variables, as the roots an argument of call is
-	// walked back to; outer is what the wrapper's caller passed for each.
-	params map[ssa.Value]string
-	outer  map[ssa.Value]ssa.Value
+	// outer is what the wrapper's caller passed for each of its parameters and free variables, which an
+	// argument of call is walked back to.
+	outer map[ssa.Value]ssa.Value
 }
 
 // forwardedCall returns the call wrapper forwards to, when wrapper is a synthesised function whose
@@ -53,15 +52,15 @@ func forwardedCall(wrapper *ssa.Function, args, bindings []ssa.Value) (forwarded
 	if callee == nil {
 		return forwarded{}, false
 	}
-	fw := forwarded{call: call, callee: callee, params: map[ssa.Value]string{}, outer: map[ssa.Value]ssa.Value{}}
+	fw := forwarded{call: call, callee: callee, outer: map[ssa.Value]ssa.Value{}}
 	for i, p := range wrapper.Params {
 		if i < len(args) {
-			fw.params[p], fw.outer[p] = "", args[i]
+			fw.outer[p] = args[i]
 		}
 	}
 	for j, fv := range wrapper.FreeVars {
 		if j < len(bindings) {
-			fw.params[fv], fw.outer[fv] = "", bindings[j]
+			fw.outer[fv] = bindings[j]
 		}
 	}
 	return fw, true
@@ -76,9 +75,8 @@ func (st *state) forwardShared(
 	ins ssa.Instruction,
 	wrapper *ssa.Function,
 	args, bindings []ssa.Value,
-	origins map[ssa.Value]sharedLoadOrigin,
-	rootOf func(ssa.Value) (ssa.Value, bool),
-	add func(*ssa.Function, ssa.Value, sharedLoadOrigin),
+	rootOf loadedRoot,
+	add addLoaded,
 	emit func(ssa.Instruction, sharedLoadOrigin, string),
 ) {
 	fw, ok := forwardedCall(wrapper, args, bindings)
@@ -91,14 +89,18 @@ func (st *state) forwardShared(
 	st.forwardedCalls[fw.call] = true
 	// An argument of the forwarded call is rooted where the wrapper parameter it comes from is: in
 	// what the caller passed for that parameter.
-	inner := func(v ssa.Value) (ssa.Value, bool) {
-		p, ok := st.sharedLoadWalk().root(v, fw.params)
-		if !ok {
-			return nil, false
+	inner := func(v ssa.Value, p *accessPath) (orig sharedLoadOrigin, ok bool) {
+		var given ssa.Value
+		if !st.sharedLoadWalk().leadsTo(v, p, func(v ssa.Value, left *accessPath) bool {
+			given, ok = fw.outer[v]
+			p = left
+			return ok
+		}) {
+			return orig, false
 		}
-		return rootOf(fw.outer[p])
+		return rootOf(given, p)
 	}
-	st.propagateSharedToCallee(ins, fw.call.Common(), fw.callee, nil, origins, inner, add, emit)
+	st.propagateSharedToCallee(ins, fw.call.Common(), fw.callee, nil, inner, add, emit)
 }
 
 // sharedLoadPos is where a SAFE005 finding at ins is reported, and whether it is reported at all.
@@ -152,15 +154,14 @@ func (st *state) propagateSharedToMethods(
 	ins ssa.Instruction,
 	fn *ssa.Function,
 	cc *ssa.CallCommon,
-	origins map[ssa.Value]sharedLoadOrigin,
-	rootOf func(ssa.Value) (ssa.Value, bool),
-	add func(*ssa.Function, ssa.Value, sharedLoadOrigin),
+	rootOf loadedRoot,
+	add addLoaded,
 	emit func(ssa.Instruction, sharedLoadOrigin, string),
 ) {
 	// The method takes its receiver first.
 	args := append([]ssa.Value{cc.Value}, cc.Args...)
 	// Only a call that hands over something shared needs its receiver traced.
-	if !slices.ContainsFunc(args, func(a ssa.Value) bool { _, shared := rootOf(a); return shared }) {
+	if !slices.ContainsFunc(args, func(a ssa.Value) bool { return len(st.loadedParts(a, rootOf)) > 0 }) {
 		return
 	}
 	q := st.ask()
@@ -178,7 +179,7 @@ func (st *state) propagateSharedToMethods(
 			continue
 		}
 		if method := prog.MethodValue(sel); method != nil {
-			st.propagateSharedToCallee(ins, &ssa.CallCommon{Value: method, Args: args}, method, nil, origins, rootOf, add, emit)
+			st.propagateSharedToCallee(ins, &ssa.CallCommon{Value: method, Args: args}, method, nil, rootOf, add, emit)
 		}
 	}
 }

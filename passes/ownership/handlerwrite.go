@@ -316,10 +316,35 @@ func holdsMemory(t types.Type) bool {
 	return !basic
 }
 
-// checkHandlerWrites reports SAFE008 for the handler registered at sp. It returns whether the handler was seen to
-// write no memory that it shares: each function it may be was found, and none of their summaries says that it writes
-// what this check found no write of.
-func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool) {
+// unprovenWrite returns what the handler registered at sp may write of the memory it shares although
+// checkHandlerWrites found no write, as the end of a message, or "" if it is seen to write nothing: each function
+// it may be was found, and what they capture and the package variables they use are followed to every use
+// (effectKey.seen).
+func (st *state) unprovenWrite(sp spawnSite) string {
+	bodies, all := st.handlerRoots(sp)
+	if !all {
+		return ", which the handler may write"
+	}
+	for _, h := range bodies {
+		for v := range h.roots {
+			if i := slices.IndexFunc(h.fn.Params, func(p *ssa.Parameter) bool { return p == v }); i >= 0 && st.mayWriteParam(h.fn, i) {
+				return ", which the handler may write"
+			}
+			if j := slices.IndexFunc(h.fn.FreeVars, func(fv *ssa.FreeVar) bool { return fv == v }); j >= 0 && st.mayWriteFree(h.fn, j) {
+				return ", which the handler may write"
+			}
+		}
+	}
+	for _, h := range bodies {
+		if g := st.globalWrittenBy(h.fn); g != "" {
+			return ", and the handler may write package variable " + g
+		}
+	}
+	return ""
+}
+
+// checkHandlerWrites reports SAFE008 for the handler registered at sp.
+func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 	walk := st.summaryWalk()
 	before := walk.total
 	shared := map[frame]map[ssa.Value]string{}
@@ -332,17 +357,8 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 	// per value scanned a function with a hundred shared parameters a hundred times.
 	var queue []frame
 	queued := map[frame]bool{}
-	bodies, proven := st.handlerRoots(sp)
+	bodies, _ := st.handlerRoots(sp)
 	for _, h := range bodies {
-		sum := st.summary(h.fn)
-		for v := range h.roots {
-			if i := slices.IndexFunc(h.fn.Params, func(p *ssa.Parameter) bool { return p == v }); i >= 0 && sum.writes(i) {
-				proven = false
-			}
-			if j := slices.IndexFunc(h.fn.FreeVars, func(fv *ssa.FreeVar) bool { return fv == v }); j >= 0 && sum.writesFree(j) {
-				proven = false
-			}
-		}
 		if start := (frame{fn: h.fn}); len(h.roots) > 0 {
 			shared[start] = h.roots
 			queue = append(queue, start)
@@ -350,7 +366,7 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 		}
 	}
 	if len(queue) == 0 {
-		return proven
+		return
 	}
 	add := func(fr frame, v ssa.Value, desc string) {
 		if shared[fr] == nil {
@@ -613,7 +629,6 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 			"the write check of the handler registered with %s stopped after scanning %d function bodies with shared memory still to follow, so a write to memory the handler shares with every concurrent request may be unreported",
 			sp.via, steps))
 	}
-	return proven
 }
 
 // sharedClosureWrites reports whether a called value that leads back to shared memory (one of
@@ -852,7 +867,9 @@ func (st *state) handlerRoots(sp spawnSite) (out []handlerBody, all bool) {
 		}
 		seen[v] = true
 		switch x := v.(type) {
-		case *ssa.Function, *ssa.Const:
+		case *ssa.Const:
+		case *ssa.Function:
+			add(x, map[ssa.Value]string{}) // it captured nothing, but may use package variables
 		case *ssa.ChangeType:
 			resolve(x.X)
 		case *ssa.Phi:
@@ -896,6 +913,13 @@ func (st *state) handlerRoots(sp spawnSite) (out []handlerBody, all bool) {
 					resolve(st.Val)
 				}
 			default:
+				if vals, ok := st.heldAtInit(x); ok {
+					all = all && len(vals) > 0
+					for _, val := range vals {
+						resolve(val)
+					}
+					return
+				}
 				// A field, say. What another value stands for is only taken from an answer that is complete.
 				leaves, incomplete := st.ask().origins(x.Parent(), x)
 				if incomplete || len(leaves) == 0 {

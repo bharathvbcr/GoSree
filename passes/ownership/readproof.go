@@ -1,8 +1,10 @@
 package ownership
 
 import (
+	"cmp"
 	"go/token"
 	"go/types"
+	"math"
 	"slices"
 	"strings"
 
@@ -75,6 +77,13 @@ type effectKey struct {
 	i    int // index of a parameter, or of a free variable
 	free bool
 	use  memUse
+	// seen asks for less than a proof. Code of another package that is called by name does what its summary
+	// says, and what hands memory on without writing it, as a send does, is no write. What a function value
+	// or a method of an interface does that is not known still counts as done.
+	//
+	// It is the question of a report that is to be dropped only where the code in sight has no write: a
+	// summary alone does not have one that a returned function or an iterator makes.
+	seen bool
 }
 
 // paramEffect returns what a call of fn may do with memory that argument i leads to.
@@ -87,6 +96,28 @@ func (st *state) freeEffect(fn *ssa.Function, j int, use memUse) memEffect {
 	return st.effectOf(effectKey{fn: canonicalBodyFn(fn), i: j, free: true, use: use.strongest()})
 }
 
+// mayWriteFree reports whether the function literal fn may write memory that captured variable j leads to, as
+// effectKey.seen has it.
+func (st *state) mayWriteFree(fn *ssa.Function, j int) bool {
+	return st.summary(fn).writesFree(j) ||
+		st.effectOf(effectKey{fn: canonicalBodyFn(fn), i: j, free: true, use: useShared, seen: true})&effectWrite != 0
+}
+
+// mayWriteParam is mayWriteFree for a parameter of fn.
+func (st *state) mayWriteParam(fn *ssa.Function, i int) bool {
+	return st.summary(fn).writes(i) ||
+		st.effectOf(effectKey{fn: canonicalBodyFn(fn), i: i, use: useShared, seen: true})&effectWrite != 0
+}
+
+// mayWriteThrough is mayWriteFree for what values of fn lead to, from where they are used.
+func (st *state) mayWriteThrough(fn *ssa.Function, values []ssa.Value) bool {
+	w := &effectWalk{st: st, fn: fn, seen: true, uses: map[ssa.Value]memUse{}}
+	for _, v := range values {
+		w.mark(v, useShared)
+	}
+	return w.run()&effectWrite != 0
+}
+
 func (st *state) effectOf(k effectKey) memEffect {
 	if e, ok := st.effects[k]; ok {
 		return e
@@ -96,12 +127,33 @@ func (st *state) effectOf(k effectKey) memEffect {
 		// without it.
 		return effectReturn
 	}
-	if slices.Contains(st.effectStack, k) {
+	if i := slices.Index(st.effectStack, k); i >= 0 {
+		if k.seen {
+			// Nothing that is not found without the call, and k is still being answered. The answers on the way
+			// from k to here are not complete, and are kept for this one question (effectsNow): what is missing
+			// in them counts for k.
+			st.effectOpen = min(st.effectOpen, i)
+			return effectReturn
+		}
 		return effectAll
+	}
+	if e, ok := st.effectsNow[k]; ok {
+		return e
+	}
+	depth := len(st.effectStack)
+	if depth == 0 {
+		st.effectOpen, st.effectsNow = math.MaxInt, map[effectKey]memEffect{}
 	}
 	st.effectStack = append(st.effectStack, k)
 	e := st.bodyEffect(k)
-	st.effectStack = st.effectStack[:len(st.effectStack)-1]
+	st.effectStack = st.effectStack[:depth]
+	if k.seen && st.effectOpen < depth {
+		st.effectsNow[k] = e
+		return e
+	}
+	if st.effectOpen == depth {
+		st.effectOpen = math.MaxInt
+	}
 	if st.effects == nil {
 		st.effects = map[effectKey]memEffect{}
 	}
@@ -113,20 +165,24 @@ func (st *state) bodyEffect(k effectKey) memEffect {
 	fn := k.fn
 	if len(fn.Blocks) == 0 {
 		if m := methodBehind(fn); m != nil {
-			switch {
-			case !isBoundMethodWrapper(fn):
-				return st.paramEffect(m, k.i, k.use)
-			case k.free:
-				return st.paramEffect(m, 0, useShared)
+			to := effectKey{fn: canonicalBodyFn(m), i: k.i, use: k.use, seen: k.seen}
+			if isBoundMethodWrapper(fn) {
+				if to.i++; k.free {
+					to.i, to.use = 0, useShared
+				}
 			}
-			return st.paramEffect(m, k.i+1, k.use)
+			return st.effectOf(to)
 		}
 		if k.free {
 			return effectAll
 		}
-		return st.importedEffect(fn, k.i, k.use)
+		e := st.importedEffect(fn, k.i, k.use)
+		if k.seen && (k.use == useClosure || !st.summary(fn).writes(k.i) && !runsArg(fn, k.i)) {
+			e &^= effectWrite
+		}
+		return e
 	}
-	w := &effectWalk{st: st, uses: map[ssa.Value]memUse{}}
+	w := &effectWalk{st: st, fn: fn, seen: k.seen, uses: map[ssa.Value]memUse{}}
 	switch {
 	case k.free && k.i < len(fn.FreeVars):
 		w.mark(fn.FreeVars[k.i], k.use)
@@ -135,6 +191,11 @@ func (st *state) bodyEffect(k effectKey) memEffect {
 	default:
 		return effectAll
 	}
+	return w.run()
+}
+
+// run follows what is marked to every use.
+func (w *effectWalk) run() memEffect {
 	for len(w.todo) > 0 && w.found != effectAll {
 		v := w.todo[len(w.todo)-1]
 		w.todo = w.todo[:len(w.todo)-1]
@@ -147,6 +208,72 @@ func (st *state) bodyEffect(k effectKey) memEffect {
 		}
 	}
 	return w.found
+}
+
+// writesNothing reports whether every function that the parameter p may be is known, and none is seen to write what
+// it captured or a package variable (effectKey.seen).
+func (st *state) writesNothing(p *ssa.Parameter) bool {
+	targets, all := st.passedFunctions(p, map[*ssa.Parameter]bool{})
+	return all && !slices.ContainsFunc(targets, func(t calledFunc) bool {
+		if t.mc != nil {
+			for j := range t.mc.Bindings {
+				if st.mayWriteFree(t.fn, j) {
+					return true
+				}
+			}
+		}
+		return st.globalWrittenBy(t.fn) != ""
+	})
+}
+
+// passedFunctions returns the functions that the calls of a literal pass for its parameter p. all is false if there may
+// be others.
+func (st *state) passedFunctions(p *ssa.Parameter, seen map[*ssa.Parameter]bool) (targets []calledFunc, all bool) {
+	fn := p.Parent()
+	i := slices.Index(fn.Params, p)
+	if seen[p] {
+		return nil, true
+	}
+	seen[p] = true
+	if fn.Parent() == nil || st.contracts == nil || i < 0 || st.contracts.openCallers[fn] && !onlyCalled(fn) {
+		return nil, false
+	}
+	sites := st.contracts.callSitesOf[fn]
+	for _, site := range sites {
+		args := site.ins.Common().Args
+		if i >= len(args) {
+			return nil, false
+		}
+		v := args[i]
+		if c, ok := v.(*ssa.ChangeType); ok {
+			v = c.X
+		}
+		var here []calledFunc
+		known := false
+		if q, ok := v.(*ssa.Parameter); ok {
+			here, known = st.passedFunctions(q, seen)
+		} else {
+			here, known = st.calledFunctions(site.ins.Parent(), v)
+		}
+		if !known {
+			return nil, false
+		}
+		targets = append(targets, here...)
+	}
+	return targets, len(sites) > 0
+}
+
+// runsArg reports whether argument i of fn is a function, or a list of functions, which fn may call.
+func runsArg(fn *ssa.Function, i int) bool {
+	if i >= len(fn.Params) {
+		return true
+	}
+	t := fn.Params[i].Type().Underlying()
+	if s, ok := t.(*types.Slice); ok {
+		t = s.Elem().Underlying()
+	}
+	_, isFunc := t.(*types.Signature)
+	return isFunc
 }
 
 // importedEffect is paramEffect of a function with no body here.
@@ -221,6 +348,8 @@ func (st *state) proven(fn *ssa.Function, s *summary) []byte {
 // effectWalk follows memory through one function, from the value it comes in by.
 type effectWalk struct {
 	st    *state
+	fn    *ssa.Function
+	seen  bool // effectKey.seen
 	uses  map[ssa.Value]memUse
 	todo  []ssa.Value
 	found memEffect
@@ -236,9 +365,26 @@ func (w *effectWalk) mark(v ssa.Value, use memUse) {
 
 // loaded marks v, which was read from memory or handed back by a call, unless nothing of its type can be written.
 func (w *effectWalk) loaded(v ssa.Value, use memUse) {
-	if use != 0 && !w.st.cls.Shareable(v.Type()) {
-		w.mark(v, useShared)
+	if use == 0 || w.st.cls.Shareable(v.Type()) {
+		return
 	}
+	if w.seen {
+		if kinds.QualifiedName(v.Type()) == "context.Context" {
+			return // it cannot be changed
+		}
+		if p, ok := v.Type().Underlying().(*types.Pointer); ok && kinds.QualifiedName(p.Elem()) == "bytes.Reader" {
+			return // it only reads the bytes, and what it writes is its own place in them
+		}
+		if _, guarded := w.st.slotOf(v); guarded {
+			return // SAFE009 checks what is done with it
+		}
+	}
+	w.mark(v, useShared)
+}
+
+// effect is effectOf for what w asks, use with memory that parameter or captured variable i of fn leads to.
+func (w *effectWalk) effect(fn *ssa.Function, i int, free bool, use memUse) memEffect {
+	return w.st.effectOf(effectKey{canonicalBodyFn(fn), i, free, use.strongest(), w.seen})
 }
 
 func (w *effectWalk) instr(ins ssa.Instruction) {
@@ -273,6 +419,9 @@ func (w *effectWalk) instr(ins ssa.Instruction) {
 			w.mark(x, w.uses[x.X])
 		}
 	case *ssa.UnOp:
+		if x.Op == token.ARROW && w.seen {
+			return // what is received was given away by whoever sent it
+		}
 		if x.Op != token.MUL {
 			w.found = effectAll
 			return
@@ -313,7 +462,19 @@ func (w *effectWalk) instr(ins ssa.Instruction) {
 	case *ssa.Go:
 		w.call(x.Common(), nil)
 		w.found |= effectStart
-	default: // a send, a panic, and whatever is not known here
+	case *ssa.Send, *ssa.Panic, *ssa.Select:
+		if w.seen {
+			w.found |= effectKeep | effectStart
+			return
+		}
+		w.found = effectAll
+	case *ssa.MultiConvert:
+		if w.seen {
+			w.loaded(x, w.uses[x.X])
+			return
+		}
+		w.found = effectAll
+	default: // whatever is not known here
 		w.found = effectAll
 	}
 }
@@ -385,7 +546,7 @@ func (w *effectWalk) closure(mc *ssa.MakeClosure) memEffect {
 	var e memEffect
 	for j, b := range mc.Bindings {
 		if use := w.uses[b]; use != 0 {
-			e |= w.st.freeEffect(fn, j, use)
+			e |= w.effect(fn, j, true, use)
 		}
 	}
 	w.found |= e &^ effectReturn
@@ -406,6 +567,11 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 		return e
 	}
 	callee := cc.StaticCallee()
+	if callee == nil && w.seen && !cc.IsInvoke() {
+		if targets, all := w.st.calledFunctions(w.fn, cc.Value); all {
+			return w.callOf(cc, targets)
+		}
+	}
 	if mc, ok := cc.Value.(*ssa.MakeClosure); ok && w.uses[mc] != 0 {
 		e = w.closure(mc)
 	} else if w.uses[cc.Value]&^useClosure != 0 {
@@ -414,11 +580,31 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 	for i, a := range cc.Args {
 		use := w.uses[a]
 		switch {
-		case use == 0 || w.st.locksOnly(callee, a):
+		case use == 0 || w.st.locksOnly(callee, a) || w.seen && w.st.cls.Shareable(a.Type()):
 		case cc.IsInvoke() || callee == nil:
 			e = effectAll
 		default:
-			e |= w.st.paramEffect(callee, i, use)
+			e |= w.effect(callee, i, false, use)
+		}
+	}
+	w.found |= e &^ effectReturn
+	return e
+}
+
+// callOf is call for a function value, where targets are all that it may be. Where the value leads to the memory, so
+// may all that a literal among them captured.
+func (w *effectWalk) callOf(cc *ssa.CallCommon, targets []calledFunc) memEffect {
+	var e memEffect
+	for _, t := range targets {
+		if t.mc != nil && w.uses[cc.Value]&^useClosure != 0 {
+			for j := range t.mc.Bindings {
+				e |= w.effect(t.fn, j, true, useShared)
+			}
+		}
+		for i, a := range cc.Args {
+			if use := w.uses[a]; use != 0 && !w.st.cls.Shareable(a.Type()) {
+				e |= w.effect(t.fn, i, false, use)
+			}
 		}
 	}
 	w.found |= e &^ effectReturn
@@ -463,6 +649,10 @@ func (w *effectWalk) builtin(b *ssa.Builtin, args []ssa.Value, result ssa.Value)
 	case "delete", "clear":
 		w.write(args[0])
 		return 0
+	case "close":
+		if w.seen {
+			return 0
+		}
 	}
 	return effectAll
 }
@@ -470,6 +660,109 @@ func (w *effectWalk) builtin(b *ssa.Builtin, args []ssa.Value, result ssa.Value)
 func isUnsafeOrUintptr(t types.Type) bool {
 	b, ok := t.Underlying().(*types.Basic)
 	return ok && (b.Kind() == types.UnsafePointer || b.Kind() == types.Uintptr)
+}
+
+// globalWrittenBy returns the name of a package variable that fn, or a function of this package it runs, may write in a
+// way that SAFE006 does not see, as effectKey.seen has it: through a variable that a literal captured, a method value, an
+// iterator. It returns "" if there is none. A variable that SAFE006 reports, or that a directive answers for, is
+// left out.
+func (st *state) globalWrittenBy(fn *ssa.Function) string {
+	seen := map[*ssa.Function]bool{}
+	var found string
+	var visit func(fn *ssa.Function)
+	visit = func(fn *ssa.Function) {
+		if fn = canonicalBodyFn(fn); fn == nil || seen[fn] || found != "" || len(fn.Blocks) == 0 || !st.followable(fn) {
+			return
+		}
+		seen[fn] = true
+		w := &effectWalk{st: st, fn: fn, seen: true, uses: map[ssa.Value]memUse{}}
+		from := map[ssa.Value]string{}
+		var next []*ssa.Function
+		var opBuf [8]*ssa.Value
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			for _, op := range ins.Operands(opBuf[:0]) {
+				switch x := (*op).(type) {
+				case *ssa.Global:
+					if name, ok := st.unseenGlobal(ssautil.GlobalOrigin{Global: x}); ok {
+						from[x] = name
+					}
+				case *ssa.Function:
+					next = append(next, x)
+				}
+			}
+			var result ssa.Value
+			switch x := ins.(type) {
+			case *ssa.Call:
+				result = x
+			case *ssa.Extract:
+				result = x
+			}
+			if result != nil && !st.cls.Shareable(result.Type()) {
+				if o, ok, _ := ssautil.GlobalOriginOf(result, globalWalkBudget, st.returnsGlobal, st.mayHold); ok {
+					if name, ok := st.unseenGlobal(o); ok {
+						from[result] = name
+					}
+				}
+			}
+		})
+		var values []ssa.Value
+		for v := range from {
+			values = append(values, v)
+		}
+		slices.SortFunc(values, func(a, b ssa.Value) int {
+			return cmp.Or(cmp.Compare(from[a], from[b]), cmp.Compare(a.Name(), b.Name()))
+		})
+		for _, v := range values {
+			clear(w.uses)
+			w.todo, w.found = nil, 0
+			if g, ok := v.(*ssa.Global); ok { // which has no list of its uses
+				w.uses[g] = useShared
+				ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+					for _, op := range ins.Operands(opBuf[:0]) {
+						if *op == v {
+							w.instr(ins)
+							return
+						}
+					}
+				})
+			} else {
+				w.mark(v, useShared)
+			}
+			if w.run()&effectWrite != 0 {
+				found = from[v]
+				return
+			}
+		}
+		for _, f := range next {
+			visit(f)
+		}
+	}
+	visit(fn)
+	return found
+}
+
+// unseenGlobal returns the name of the package variable o if it can be written with no report at the write.
+func (st *state) unseenGlobal(o ssautil.GlobalOrigin) (name string, ok bool) {
+	name = foreignWrite{origin: o}.name()
+	g := o.Global
+	if g == nil {
+		return name, !isStdPath(o.Getter.Pkg.Pkg.Path()) && !slices.ContainsFunc(st.foreignWrites, func(w foreignWrite) bool { return w.origin == o })
+	}
+	t := g.Type().(*types.Pointer).Elem()
+	switch t.Underlying().(type) {
+	case *types.Signature, *types.Interface:
+		return "", false // what a function or a method of it writes is not the variable
+	}
+	if st.cls.Shareable(t) || st.isFrozenGlobal(g) {
+		return "", false
+	}
+	if g.Pkg != st.ssa.Pkg {
+		f := st.globalVarFact(g)
+		return name, !f.Guarded && !f.Unsafe && !isStdPath(g.Pkg.Pkg.Path()) && !synchronises(t, map[types.Type]bool{}) &&
+			!slices.ContainsFunc(st.foreignWrites, func(w foreignWrite) bool { return w.origin == o })
+	}
+	v, isVar := g.Object().(*types.Var)
+	return g.Name(), isVar && st.ix.Guarded[v] == nil && len(st.globalWrites[g]) == 0
 }
 
 // callEffect returns what the call cc, in a function of g, may do with the memory of reg. What the literals in it

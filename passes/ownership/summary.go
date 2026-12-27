@@ -604,6 +604,9 @@ func (f *ImmFact) GobDecode(data []byte) error {
 type GlobalVarFact struct {
 	Guarded bool
 	Unsafe  bool
+	// Reset says of an interface variable that its package assigns it outside initialisation, or never, so that
+	// it may hold a value of a type that only an importer knows.
+	Reset bool
 	// GuardName is the package variable of the same package that guards it, or "".
 	GuardName string
 }
@@ -621,6 +624,9 @@ func (f *GlobalVarFact) GobEncode() ([]byte, error) {
 	if f.Unsafe {
 		flags |= 1 << 1
 	}
+	if f.Reset {
+		flags |= 1 << 2
+	}
 	return appendStringBytes([]byte{flags}, f.GuardName), nil
 }
 
@@ -629,14 +635,14 @@ func (f *GlobalVarFact) GobDecode(data []byte) error {
 		return errors.New("empty GlobalVarFact payload")
 	}
 	flags := data[0]
-	if flags&^3 != 0 {
+	if flags&^7 != 0 {
 		return errors.New("unknown GlobalVarFact flags")
 	}
 	n, r := binary.Uvarint(data[1:])
 	if r <= 0 || n != uint64(len(data)-1-r) {
 		return errors.New("corrupt GlobalVarFact guard name length")
 	}
-	f.Guarded, f.Unsafe = flags&1 != 0, flags&2 != 0
+	f.Guarded, f.Unsafe, f.Reset = flags&1 != 0, flags&2 != 0, flags&4 != 0
 	f.GuardName = string(data[1+r:])
 	return nil
 }

@@ -235,7 +235,7 @@ Types declared `//gosree:imm` must be deeply immutable:
 - Slices, maps, and interface fields are disallowed unless guarded by `//gosree:guarded_by`.
 - Values of an `imm` type are only written by their composite literal; any other field write is reported as `SAFE005`.
 - A value frozen by [`//gosree:frozen`](DIRECTIVES.md#29-gosreefrozen-frozen-value), or a field marked [`//gosree:ro`](DIRECTIVES.md#210-gosreero-read-only-field), is not written afterwards. Neither makes a type or a value shareable. Reading a frozen value beside goroutines that read it is not `SAFE003` in the function that froze it, where it is proved that none of them, and nothing they call, can write or keep it.
-- Memory loaded from concurrent containers (`(*sync/atomic.Pointer[T]).Load`, `(*sync/atomic.Value).Load`, `(*sync.Map).Load`) carries an `\imm` read-only capability: attempting to modify loaded fields, slice elements, or map entries without synchronization is reported as `SAFE005`.
+- Memory loaded from concurrent containers (`(*sync/atomic.Pointer[T]).Load`, `(*sync/atomic.Value).Load`, `(*sync.Map).Load`) carries an `\imm` read-only capability: attempting to modify loaded fields, slice elements, or map entries without synchronization is reported as `SAFE005`. This also holds in a function that is given the loaded value inside a struct or an array passed by value.
 
 > [!NOTE]
 > **Diagnostic Category: `SAFE005-incomplete`**
@@ -278,7 +278,7 @@ A write to a variable of **another package** (`http.DefaultClient.Timeout = d`, 
 
 - `//gosree:guarded_by` on an exported variable is checked in importers by `SAFE009`, and `//gosree:unsafe(SAFE006)` at the declaration accepts their writes.
 - A call that is handed the variable counts as a write only if the callee is known and was seen to write it. Interface methods, unknown functions, variables of the standard library, and types that hold a `sync` or `sync/atomic` value are left out.
-- A write that runs before the package has started a goroutine is not reported: `flag.Usage = usage` or `http.DefaultClient.Timeout = t` at the start of `main` or in a function only called from there. In a test file this goes for all code that is not started on another goroutine, up to the first `go` statement or `t.Parallel()`, and a write in a `defer` or `t.Cleanup` counts as made where that is registered. A goroutine that a function of another package starts for itself is not seen, so a write after such a call is not reported either.
+- A write that runs before the package has started a goroutine is not reported: `flag.Usage = usage` or `http.DefaultClient.Timeout = t` at the start of `main` or in a function only called from there. In a test file this goes for all code that is not started on another goroutine, up to the first `go` statement or `t.Parallel()`, and a write in a `defer` or `t.Cleanup` counts as made where that is registered. A subtest given to a helper of the same package that only passes it on to `t.Run` counts as given to `t.Run`. A goroutine that a function of another package starts for itself is not seen, so a write after such a call is not reported either.
 
 A package variable written only during initialisation can be published in a composite literal through a concurrent container (`liveCfg.Store(&Config{Table: routes})`) without `SAFE002`/`SAFE004`. This holds only while the variable stays init-only: if its memory escapes anywhere outside `init` (returned, stored in another package variable, or passed to a callee that may keep it), it is treated as mutable and the publish is reported (`markEscapedGlobals` in `passes/ownership/globals.go`). Passing it to a `fmt` or `log` printing call does not count as an escape, unless a type the call would reach has a `String`, `Error`, `Format`, `GoString` or `Write` method, or is an interface. Fmt could run such a method, and the method could keep the value.
 
@@ -438,6 +438,7 @@ Memory marked with `//gosree:guarded_by <mu>` may only be accessed while `<mu>` 
 - Writes require `mu.Lock()`.
 - Functions marked `//gosree:holds <mu>` must be invoked with `<mu>` held.
 - Unlocked references to non-shareable guarded memory must not escape the critical section.
+- A call of something unknown releases every package mutex, and so does a builtin (`append`, `len`) for a package mutex that may be unlocked through another name (README, "Package mutexes at a builtin"). An access after it is reported even where the mutex is in fact still held.
 - A write counts also where the memory was found in a new container, such as a copy of the guarded map made under the lock: `snap[k].n++` after the `Unlock` is reported. A read there is not, and neither is a write to an object with a `sync.Mutex` or `sync.RWMutex` field of its own, which is taken to guard it.
 - Forward dataflow lockset analysis implements path-prefix widening (`maxReleaseSteps = 8`, `maxReleasesPerFn = 32`) and post-order DAG worklist iteration (`maxAcquireRounds = 16`), preventing exponential path blowups or infinite loops during self-hosting.
 

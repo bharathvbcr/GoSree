@@ -1025,22 +1025,30 @@ func rootWalkLimits() string {
 	return fmt.Sprintf("more than %d values lead to it, or finding them takes more than %d steps", rootWalkBudget, rootSolveBudget)
 }
 
-// root follows v back through derivations, loads and call results to one of roots.
-func (w *rootWalk) root(v ssa.Value, roots map[ssa.Value]string) (ssa.Value, bool) {
+// leadsTo follows path p into v back through derivations, loads and call results, and reports whether it
+// comes to a value, with a path that is left, that is holds for.
+func (w *rootWalk) leadsTo(v ssa.Value, p *accessPath, is func(v ssa.Value, p *accessPath) bool) bool {
 	w.begin()
-	var found ssa.Value
-	pw := w.newWalk(func(v ssa.Value, _ *accessPath) (done, stop bool) {
-		if _, ok := roots[v]; ok {
-			found = v
-			return true, true
-		}
-		return false, false
+	pw := w.newWalk(func(v ssa.Value, p *accessPath) (done, stop bool) {
+		found := is(v, p)
+		return found, found
 	})
-	ok := pw.walk(v, nil, nil)
+	ok := pw.walk(v, p, nil)
 	if !ok && pw.cutBelow() {
 		w.cut = true
 	}
-	return found, ok
+	return ok
+}
+
+// selects reports whether p begins with the steps of part, the path of a valuePart: what p leads to is then
+// that part or is reached from it.
+func (p *accessPath) selects(part *accessPath) bool {
+	for ; part != nil; p, part = p.next, part.next {
+		if p == nil || p.kind != part.kind || p.field != part.field {
+			return false
+		}
+	}
+	return true
 }
 
 // valueParts returns the paths to the pointers, maps, slices and interfaces that a value of type t

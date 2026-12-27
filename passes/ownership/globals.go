@@ -561,6 +561,48 @@ func (st *state) checkInitClosures(fns []*ssa.Function) {
 	}
 }
 
+// heldAtInit returns what load, the load of a package variable or of a field of one, may yield, if it is made
+// during initialisation: what is stored there by then. In var origDial = dialFunc, origDial never holds what a
+// function that runs later stores in dialFunc. ok is false for any other load.
+func (st *state) heldAtInit(load *ssa.UnOp) (vals []ssa.Value, ok bool) {
+	g, fields := globalField(load.X)
+	if g == nil || g.Pkg != st.ssa.Pkg {
+		return nil, false
+	}
+	if st.initRun == nil {
+		st.initRun = st.initFuncs(sourceFuncs(st.ssa))
+	}
+	if !st.initRun[load.Parent()] {
+		return nil, false
+	}
+	for fn := range st.initRun {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			if s, isStore := ins.(*ssa.Store); isStore {
+				if to, at := globalField(s.Addr); to == g && slices.Equal(at, fields) {
+					vals = append(vals, s.Val)
+				}
+			}
+		})
+	}
+	return vals, true
+}
+
+// globalField returns the package variable that addr is the address of, or of a field of, and the fields that lead
+// there, last one first. It returns nil if addr is something else.
+func globalField(addr ssa.Value) (g *ssa.Global, fields []int) {
+	for {
+		switch x := addr.(type) {
+		case *ssa.Global:
+			return x, fields
+		case *ssa.FieldAddr:
+			fields = append(fields, x.Field)
+			addr = x.X
+		default:
+			return nil, nil
+		}
+	}
+}
+
 // concurrentGlobals returns the package variables of st.ssa.Pkg that are reachable from concurrent
 // execution (goroutines, spawner callbacks) or exported boundaries in non-main packages.
 func (st *state) concurrentGlobals(fns []*ssa.Function) map[*ssa.Global]bool {
@@ -1161,7 +1203,7 @@ func (st *state) globalRoot(v ssa.Value) (*ssa.Global, bool) {
 // globalOrigin is globalRoot, and also ends at a function of another package that returns memory of
 // a package variable there (FuncFact.GlobalResult).
 func (st *state) globalOrigin(v ssa.Value) (ssautil.GlobalOrigin, bool) {
-	g, ok, cut := ssautil.GlobalOriginOf(v, globalWalkBudget, st.returnsGlobal)
+	g, ok, cut := ssautil.GlobalOriginOf(v, globalWalkBudget, st.returnsGlobal, st.mayHold)
 	if !ok && cut {
 		st.reportGlobalCut(v)
 	}

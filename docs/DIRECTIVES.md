@@ -174,6 +174,7 @@ type SafeCounter struct {
   - Read access requires `mu.Lock()` or `mu.RLock()`.
   - Write access requires `mu.Lock()`.
   - Global variable writes protected by `guarded_by` are exempt from `SAFE006`.
+  - A package mutex is taken to be released by a call of something unknown, and also by a builtin (`append`, `len`, `println`) unless no unlock through another name can exist: see "Package mutexes at a builtin" in the [README](../README.md). So `mu.Lock(); xs = append(xs, x); mu.Unlock()` is reported, although it is correct, if the package for example also takes the address of `mu`, or if the mutex is exported and guards an unexported variable.
   - A guarded local is checked where a closure captures it (`passes/ownership/localguard.go`); a local that no closure captures is not checked.
 
 ---
