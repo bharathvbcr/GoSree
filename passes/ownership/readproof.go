@@ -702,7 +702,13 @@ func (st *state) opaqueEffects(g *graph, reg map[*node]bool) map[ssa.Instruction
 			case *ssa.ChangeInterface:
 				from(x, x.X)
 			case *ssa.MakeInterface:
-				from(x, x.X)
+				// Followed also if it is of reg: a phi or a variable that joins it with others is not, where the type
+				// is one that counts as shareable, such as error.
+				if in(x.X) && st.cls.Shareable(x.Type()) {
+					w.mark(x, leads(x.Type()))
+				} else {
+					from(x, x.X)
+				}
 			case *ssa.TypeAssert:
 				from(x, x.X)
 			case *ssa.Extract:

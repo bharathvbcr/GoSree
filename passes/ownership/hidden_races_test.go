@@ -643,6 +643,10 @@ func (s *Server) read() int {
 		`for _, e := range s.codes { inc(e) }`,
 		`l := []error{s.code}; inc(l[0])`,
 		`inc(s.p)`,
+		`var e error; if s.a != nil { e = s.p }; e.(*E).n++`,
+		`var e error = &E{}; if s.p != nil { e = s.p }; inc(e)`,
+		`var e error; for _, p := range []*E{s.p} { e = p }; inc(e)`,
+		`var e error; if s.a != nil { e = s.p }; l := []error{e}; inc(l[0])`,
 		`inc(s.a.(error))`,
 		`if e, ok := s.a.(error); ok { inc(e) }`,
 		`switch e := s.a.(type) { case error: inc(e) }`,
@@ -663,6 +667,7 @@ func (s *Server) read() int {
 	reads := []string{
 		`_ = get(s.code)`,
 		`for _, e := range s.codes { _ = get(e) }`,
+		`var e error; if s.a != nil { e = s.p }; if e != nil { println(get(e), e.Error()) }`,
 		`if e, ok := s.a.(error); ok { fmt.Println(e.Error()) }`,
 		`_ = get(s.held.(Held).err)`,
 		`v, _ := s.items.(*sync.Map).Load("a"); fmt.Println(v.(*E).n)`,
