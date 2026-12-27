@@ -282,10 +282,10 @@ type state struct {
 	effectStack []effectKey
 	effectIns   map[*graph][]ssa.Instruction
 
-	// writingMethods is for errorMethodsWrite, and nil until it is asked. aloneFuncs is for funcAlone.
+	// flows is for flowOf, notSentinels for isSentinel and writingMethods for errorMethodsWrite.
+	flows          map[flowKey]flow
+	notSentinels   map[*ssa.Global]bool
 	writingMethods map[string]bool
-	aloneFuncs     map[aloneKey]aloneAnswer
-	plainErrors    map[*ssa.Global]bool // plainError
 
 	// ifaceContracts caches InterfaceFact for local and imported named interfaces.
 	ifaceContracts map[*types.TypeName]*InterfaceFact
@@ -434,6 +434,7 @@ func run(pass *analysis.Pass) (any, error) {
 	st.localGuards = st.guardedCells(fns)
 	st.contracts = st.buildContractIndex(fns)
 	st.computeSummaries(fns)
+	st.findWritingMethods()
 	st.buildLocalInterfaceContracts()
 	st.collectGlobalMutations(fns)
 	st.validateFrozenGlobals()
@@ -660,7 +661,6 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		}
 	}
 	st.exportInterfaceFacts()
-	st.exportErrorsFact()
 	st.exportIfaceEffects()
 	st.exportGlobalVarFacts()
 	st.exportGlobalFacts()

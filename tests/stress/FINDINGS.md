@@ -1675,8 +1675,11 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   pointer (`o := Default; return &o`, then `lib.New().Next.Name = "n"`) is not reported; the same by value is.
 - An error of a frozen value is followed, and a method that takes nothing and returns something (`Error`, `Unwrap`,
   `Timeout`) is a read, like the functions of `fmt`, `log`, `log/slog` and `errors`, unless an error type of the package or of
-  one it imports has such a method that is not proved to read (`ErrorsFact`, `TestFrozenErrorMethodWrites`). An error of a type
-  that no imported package has, which gets there through a registry or a driver, is not seen to write.
+  one it imports has a method of that name that is seen to write, and takes no lock (`ErrorsFact`, `TestFrozenErrorMethodWrites`).
+  The name decides and not the type, so one such `Error` method ends the exemption for all errors that are called or printed there.
+  Not seen: an error type of a package that is not imported, a write through an interface or a function value, a method that a
+  package calls which does not import the error type, and a `String` or `GoString` that writes and that `fmt` calls in an
+  `Error` method (`TestFrozenErrorPrints`).
   Reported although it may only read: a method of an interface without a result or with parameters (`s.tb.Errorf("x")`),
   `slices.Clone` and `slices.All` of a frozen `[]error`, `(*sync.Pool).Get`, and memory out of a frozen `sync.Map` handed
   to `fmt.Println`.
@@ -1699,22 +1702,26 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   channel or assigned by a goroutine or a callback and leaves the function or is handed on with the channel, a method call or
   `errors.Is` on a field of an interface type that is not safe to share (`s.ne.Error()`), and `maps.Keys`, `json.Marshal` and
   `reflect.TypeOf` of an error or of a part of what it was asserted to be.
-- `//gosree:frozen`: an error or a container that the constructor was given or lets out ends the exemption
-  (`TestFrozenGivenAway`), and so does one that it puts in a channel or container of its own, also by a helper, a literal or
-  `CompareAndSwap` (`TestFrozenGivenThrough`). Races that are left, and that `main` does not report either:
-  - an error that the standard library returns and that a reader, a driver or a callback of the program also holds
-    (`_, err := io.ReadAll(r)`), or that went through an `io.Pipe` (`w.CloseWithError(e)`, then `r.Read`);
-  - a method of another package that puts a package variable of its own in the value (`t.Base.Init()`).
-- `//gosree:frozen`, reported although nobody writes, and not by `main`: an error that another package's function, a callback or
-  a method of an interface returned, unless that is a `//gosree:frozen` constructor or of the standard library; an error or a
-  channel that was a parameter; one from a package variable that is not set by `errors.New`, or `fmt.Errorf` of plain values, in
-  the same package; a new error, or the constructor's own `*sync.Map` or channel, handed to a function of another package
-  (`h.Put(&t.m, &E{})`); a new value that `(*sql.Rows).Scan` filled by a pointer and a helper then stores in a `sync.Map`.
-- `//gosree:frozen`: which methods of errors may write is known by name, not by type. One `Error` method that is not proved to
-  read, in the package or one it imports, ends the exemption for all errors that are called or printed there, also where no
-  error of that type can be in the value. Which types can be in an interface value is not known in general. Not proved are
-  `json.Marshal`, `reflect.TypeOf`, `slices.Sorted(maps.Keys(m))` and `fmt.Sprint` of a value of type `any`; `fmt` of plain
-  data is (`TestFrozenErrorPrints`).
+- `//gosree:frozen`: what a goroutine or the function around it gets out of a frozen value by a receive from a channel field,
+  or through `sync.Cond.L`, is not followed, so a write to it there is not seen (`e := <-s.ch; e.n++`, `s.c.L.(*mu).n++`,
+  `TestFrozenChannelAndCond`). `main` reported every use of such a value while goroutines run.
+- `//gosree:frozen`: an error, a `sync.Map` or an atomic pointer in the value ends the exemption where it is seen that the
+  constructor was given it or lets it out (`TestFrozenGivenAway`), also by a helper, a literal, a channel or a container of its
+  own (`TestFrozenGivenThrough`). What is not seen ends nothing. Races that are left, which `main` does not report either:
+  - an error that a function of another package returned and keeps, or was given, except by package `errors` and `fmt.Errorf`
+    (`cmp.Or(err, io.EOF)`, `os.NewSyscallError("a", err)`, `context.Cause(ctx)`, `TestFrozenStdErrors`), and one that a callback
+    or a method of an interface returned;
+  - an error that the constructor also returns (`func New() (*T, error)`), and one that was received from a channel;
+  - an error or container that gets into the value through a function with type parameters, a method value (`f := t.add; f(err)`), a
+    function that is returned and then called (`with(err)(t)`), a map of containers, a method that returns the container
+    (`t.items().Store("a", err)`), a channel of channels, or a captured pointer to the container;
+  - an error that a helper stores in a slice or array that only the caller reads (`set(l, err)`, `copy(l, errs)`, `append(l[:0], err)`,
+    `u := a[:]; u[0] = err; s.Arr = a`), or that the `New` of a `sync.Pool` returns (`TestFrozenLocalComposite`);
+  - an error that functions which call themselves or each other hand on as another parameter or result (`TestFrozenRecursion`);
+  - a channel, a `sync.Pool` or a logger that was a parameter, or a context derived from one, and what others keep of what is in it.
+- `//gosree:frozen`, reported although nobody writes, and not by `main`: a constructor that puts an error, a `*sync.Map` or an atomic
+  pointer in the value that was a parameter, also if it is `nil` or one like `io.EOF` in every call, or an error out of a package
+  variable that the package writes somewhere, or whose type it writes.
 - SAFE002, reported although the result is a copy: a literal that fills the result with `maps.Clone(c.Labels)`, itself or by a
   method of an interface, when the result is given to a goroutine.
 - SAFE004 for a function that is run on several goroutines and writes what a getter returns (`twice(func() { v := c.View();
