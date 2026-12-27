@@ -31,7 +31,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
-          ref: 58c8f307428cd2978a1f74fa6383dcd47f78db22
+          ref: 0e28a863bee04df2cc498415c3b650c25c94c09f
           path: third_party/gusset
           persist-credentials: false
 
