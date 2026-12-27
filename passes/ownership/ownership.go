@@ -308,6 +308,9 @@ type state struct {
 	globalFacts map[*types.Var]*GlobalFact
 	// ifaceCallCache memoizes interfaceCallTargets per CallCommon.
 	ifaceCallCache map[*ssa.CallCommon]ifaceCallRes
+	// fns are the functions of the package. onces is for onceWrite and lockedWrite.
+	fns   []*ssa.Function
+	onces *onceIndex
 }
 
 func (st *state) usesOfAddress(addr ssa.Value) cellUses {
@@ -416,6 +419,7 @@ func run(pass *analysis.Pass) (any, error) {
 	}
 
 	fns := sourceFuncs(st.ssa)
+	st.fns = fns
 	st.localGuards = st.guardedCells(fns)
 	st.contracts = st.buildContractIndex(fns)
 	st.computeSummaries(fns)
@@ -603,7 +607,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 				f.Starts, f.Waits = w.starts, w.waits
 			}
 			if acq != nil {
-				f.Acquires = append([]acquire(nil), acq[fn]...)
+				f.Acquires = append(append([]acquire(nil), acq[fn]...), st.locksForCallbacks(fn, s)...)
 			}
 		}
 		if !s.pessimistic && slices.Contains(f.Crosses, true) {

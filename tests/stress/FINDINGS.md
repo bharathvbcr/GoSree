@@ -1626,9 +1626,19 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
     `//gosree:guarded_by`; a copy of another package's variable whose map or slice was replaced by a clone; what a function
     of another package returns after it took it out of its own container (a free list, `Take(id)` with `delete`), or returns
     as it was given (`lib.OrDefault(&lib.Config{})`); setup in a subcommand that is run by a function value.
-  - SAFE008 and SAFE009: `c := &http.Client{Transport: p.rt}` in a handler, at the use of the response; a deep copy with a nil
-    check (`if c.TLS != nil { t := *c.TLS; d.TLS = &t }`); elements taken out of a guarded container before the unlock and
-    written after it; a handler that writes in a literal given to a helper that locks (`c.locked(func() { ... })`).
+  - SAFE008 and SAFE009: `c := &http.Client{Transport: p.rt}` in a handler, at the use of the response, and what a constructor
+    of another package returns that was given a shared interface value (`lib.NewSession(s.log)`); a deep copy that a function of
+    another package makes, at a field it replaces (`g.m[k].Clone()`), and a field replaced by `slices.Clone` of itself;
+    elements taken out of a guarded container before the unlock and written after it.
+  - SAFE008: a method that locks and writes without `//gosree:guarded_by`, where a handler gets to it through a literal
+    (`db.retry(func() error { return db.exec() })`). A handler that calls it directly was reported before as well.
+  - SAFE008, a write in a literal under a mutex, where the lock does cover every use but some use of the field is not direct: `s.log = append(s.log, x)`,
+    `maps.Clone(s.m)`, `json.Marshal(s.m)` or `string(s.b)` under the lock, `if s.m == nil`, `clear(s.m)`, a method called on part of the field, a write to
+    a map or slice inside a nested struct field, a helper without `//gosree:holds` that is called under the lock, a literal
+    that the helper hands a pointer to (`db.Update(func(tx *Tx) { ... })`), and a use in a function that calls a function value the checker cannot name.
+    Nothing says when what a call was given is used last (`maps.Keys(s.m)`, `bytes.NewReader(s.b)`), so none of them is left out.
+  - SAFE008, a write in the function of a `Do`: a `*sync.Once`, also one that is never replaced; an exported or embedded `sync.Once`; a Once whose
+    address goes to another function (`lib.Do(&s.once, f)`); a struct that something prints or copies as a whole.
   - SAFE003: `out[i] = ...` on goroutines started in a loop over an iterator (`slices.All`), at the use of `out` after the
     `Wait`.
 - `//gosree:frozen`: what a goroutine or the function around it gets out of a frozen value by a receive from a channel field,
