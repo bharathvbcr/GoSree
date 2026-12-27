@@ -769,6 +769,10 @@ func (st *state) hasLockOps(fns []*ssa.Function) bool {
 				return
 			}
 			cc := c.Common()
+			if cc.IsInvoke() && cc.Method.FullName() == "(sync.Locker).Lock" {
+				found = true
+				return
+			}
 			// Any function the call may run that takes a lock.
 			for _, t := range lockCallTargets(cc) {
 				if k, _ := lockTargetOp(t); k == opLock || k == opRLock || k == opTryLock || k == opTryRLock {

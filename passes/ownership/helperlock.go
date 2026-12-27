@@ -1,7 +1,8 @@
 package ownership
 
 import (
-	"go/token"
+	"go/types"
+	"maps"
 	"slices"
 
 	"golang.org/x/tools/go/ssa"
@@ -9,328 +10,265 @@ import (
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
 
-// Writes to a package variable under a package mutex that a helper locks:
+// Writes under a mutex that a helper locks:
 //
 //	func locked(f func()) { mu.Lock(); defer mu.Unlock(); f() }     locked(st.Inc)
 //	func lock() func()    { mu.Lock(); return mu.Unlock }           defer lock()(); f := st.Inc; f()
 //
-// underLock does not credit these: the first is a method value that is made before the mutex is locked, and what a
-// function of the package holds at its return is known for the mutexes of its parameters only. Here they are, and more
-// is asked: such a write is left out only if all of the package uses the variable under the same mutex, the memory has no
-// other name (oneName), and the function that takes the lock is seen to release it itself (unlocksItself).
+// underLock does not credit these. They are excused (excuse.go) unless the package uses what they write without that
+// mutex. A mutex is held after a call that locks it, by itself or in what it calls, until one that unlocks it on every
+// path.
 
-// heldByHelper returns the package mutexes that are locked for writing where ins runs, or where it is called if ins makes
-// a function that is only called in place or by helpers.
-func (st *state) heldByHelper(ins ssa.Instruction) []guardPath {
+// mutexID is a mutex: the package variable, field or parameter that it is in, whatever struct has the field.
+type mutexID = *types.Var
+
+func mutexOf(v ssa.Value) mutexID {
+	switch x := v.(type) {
+	case *ssa.UnOp:
+		return mutexOf(x.X)
+	case *ssa.MakeInterface:
+		return mutexOf(x.X)
+	case *ssa.FieldAddr:
+		return fieldVar(x.X.Type(), x.Field)
+	case *ssa.Global:
+		id, _ := x.Object().(*types.Var)
+		return id
+	case *ssa.Parameter:
+		id, _ := x.Object().(*types.Var)
+		return id
+	}
+	return nil
+}
+
+// heldModes says how mutexes are held. One that was unlocked has the mode released.
+type heldModes map[mutexID]int
+
+const released = -1
+
+// join returns what is so in both h and o, where nil is all, in a new map.
+func (h heldModes) join(o heldModes) heldModes {
+	if h == nil {
+		return maps.Clone(o)
+	} else if o == nil {
+		return h
+	}
+	out := heldModes{}
+	for _, m := range []heldModes{h, o} {
+		for id := range m {
+			out[id] = min(h[id], o[id])
+		}
+	}
+	return out
+}
+
+// call adds what the call cc does.
+func (h heldModes) call(st *state, cc *ssa.CallCommon) {
+	op, mu := lockOp(cc)
+	if cc.IsInvoke() { // of a sync.Locker
+		op, mu = map[string]lockOpKind{"Lock": opLock, "Unlock": opUnlock}[cc.Method.Name()], cc.Value
+	}
+	if op != 0 {
+		if id := mutexOf(mu); id != nil {
+			h[id] = map[lockOpKind]int{opUnlock: released, opRLock: int(lockRead), opTryRLock: int(lockRead)}[op]
+			if h[id] == 0 {
+				h[id] = int(lockWrite)
+			}
+			return
+		}
+	}
+	if by, ok := cc.Value.(*ssa.Call); ok { // lock()() or locker().Unlock()
+		for id := range st.lockedBy(by.Common()) {
+			h[id] = released
+		}
+		return
+	}
+	maps.Copy(h, st.lockedBy(cc))
+}
+
+// lockedBy returns what the function of the package that cc calls has locked and unlocked when it returns.
+func (st *state) lockedBy(cc *ssa.CallCommon) heldModes {
+	fn := canonicalBodyFn(cc.StaticCallee())
+	if fn == nil || fn.Pkg != st.ssa.Pkg {
+		return nil
+	}
+	return remember(&st.lockEffects, fn, func() (out heldModes) {
+		var defers []*ssa.Defer
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			switch x := ins.(type) {
+			case *ssa.Defer:
+				defers = append(defers, x)
+			case *ssa.Return:
+				at := st.heldIn(x)
+				for _, d := range defers {
+					at.call(st, d.Common())
+				}
+				out = out.join(at)
+			}
+		})
+		return out
+	}).forCall(fn, cc)
+}
+
+// forCall returns h, which is said of fn, with the arguments of the call cc for the parameters.
+func (h heldModes) forCall(fn *ssa.Function, cc *ssa.CallCommon) heldModes {
+	for i, p := range fn.Params {
+		if mode := h[mutexOf(p)]; mode != 0 && i < len(cc.Args) {
+			h = maps.Clone(h)
+			delete(h, mutexOf(p))
+			if id := mutexOf(cc.Args[i]); id != nil {
+				h[id] = mode
+			}
+		}
+	}
+	return h
+}
+
+// heldIn returns the mutexes that the function of ins has locked, and unlocked, on every path to it.
+func (st *state) heldIn(ins ssa.Instruction) heldModes {
+	b := ins.Block()
+	h := maps.Clone(st.heldAfter(b.Idom()))
+	for _, i := range b.Instrs[:slices.Index(b.Instrs, ins)] {
+		if c, ok := i.(*ssa.Call); ok {
+			h.call(st, c.Common())
+		}
+	}
+	return h
+}
+
+func (st *state) heldAfter(b *ssa.BasicBlock) heldModes {
+	if b == nil {
+		return heldModes{}
+	}
+	return remember(&st.blockLocks, b, func() heldModes { return st.heldIn(lastInstr(b)) })
+}
+
+// heldAt returns the mutexes that are held where ins runs, and with callers, or in a literal, also those that are held
+// wherever its function is called.
+func (st *state) heldAt(ins ssa.Instruction, callers bool) heldModes {
+	fn := ins.Parent()
+	if _, isGo := ins.(*ssa.Go); isGo || st.noLockOps {
+		return heldModes{}
+	}
+	h := st.heldIn(ins)
+	if callers || fn.Parent() != nil {
+		for id, mode := range st.heldByCallers(fn) {
+			if h[id] == 0 {
+				h[id] = mode
+			}
+		}
+	}
+	return h
+}
+
+func (st *state) heldByCallers(fn *ssa.Function) heldModes {
+	return remember(&st.callersHold, fn, func() (out heldModes) {
+		if uses := st.makersOf(fn); uses != nil {
+			return st.heldForUses(uses, true)
+		}
+		for _, site := range st.contracts.callSitesOf[fn] {
+			if _, isCall := site.ins.(*ssa.Call); !isCall {
+				return heldModes{}
+			}
+			if !st.once.initOnly[site.caller] && site.caller != fn {
+				out = out.join(st.heldAt(site.ins, true))
+			}
+		}
+		return out
+	})
+}
+
+// heldForUses returns the mutexes that are held wherever a function value is run by one of its uses.
+func (st *state) heldForUses(uses []litUse, callers bool) (out heldModes) {
+	for _, u := range uses {
+		out = out.join(st.heldForUse(u.ins, u.v, callers))
+	}
+	return out
+}
+
+func (st *state) heldForUse(ins ssa.Instruction, v ssa.Value, callers bool) heldModes {
+	c, ok := ins.(*ssa.Call)
+	if !ok {
+		return heldModes{}
+	}
+	i := slices.Index(c.Call.Args, v)
+	if i < 0 {
+		return st.heldAt(c, callers)
+	}
+	callee := canonicalBodyFn(c.Call.StaticCallee())
+	if callee == nil || i >= len(callee.Params) {
+		return heldModes{}
+	}
+	out := remember(&st.paramsHold, callee.Params[i], func() heldModes { return st.heldForUses(usesOf(callee.Params[i]), false) })
+	out = maps.Clone(out.forCall(callee, &c.Call))
+	maps.DeleteFunc(out, func(id mutexID, _ int) bool { // a mutex that no other call has
+		return slices.ContainsFunc(c.Call.Args, func(a ssa.Value) bool { return st.madeHere(rootOf(a)) && hasField(a.Type(), id) })
+	})
+	return out
+}
+
+// excusedByLock reports whether ins, which writes memory that uses has, does so under a mutex that a helper locks, and
+// the package is not seen to use that memory without it.
+func (st *state) excusedByLock(ins ssa.Instruction, uses map[ssa.Value]memUse, global *ssa.Global) bool {
+	if st.noLockOps || st.contracts == nil || st.once == nil {
+		return false
+	}
+	var held heldModes
+	w := st.newWrites()
 	switch x := ins.(type) {
 	case *ssa.Defer, *ssa.Go:
-		return nil
-	case *ssa.MakeClosure:
-		return st.heldForCalls(x, *x.Referrers())
-	}
-	fn := ins.Parent()
-	return slices.DeleteFunc(packageLocks(st.locksWithHelpers(fn)[ins]), func(p guardPath) bool { return !st.unlocksItself(fn, p) })
-}
-
-// heldForCalls is heldByHelper for the function value f, which the instructions refs use.
-func (st *state) heldForCalls(f ssa.Value, refs []ssa.Instruction) (out []guardPath) {
-	first := true
-	for _, r := range refs {
-		if _, dbg := r.(*ssa.DebugRef); dbg {
-			continue
-		}
-		c, ok := r.(*ssa.Call)
-		if !ok {
-			return nil
-		}
-		var here []guardPath
-		if c.Call.Value == f && !slices.Contains(c.Call.Args, f) {
-			here = st.heldByHelper(c)
-		} else if at, ok := st.syncCallEntryLocks(st.ensureGuardSummaries(st.globalFns), c.Parent(), c, f); ok {
-			here = slices.DeleteFunc(packageLocks(at), func(p guardPath) bool {
-				if _, before := st.locksWithHelpers(c.Parent())[c][p]; before {
-					return !st.unlocksItself(c.Parent(), p)
-				}
-				callee := c.Call.StaticCallee()
-				return callee == nil || !st.locksHere(callee, p) || !st.unlocksItself(callee, p)
-			})
-		}
-		if first {
-			out, first = here, false
-		} else {
-			out = slices.DeleteFunc(out, func(p guardPath) bool { return !slices.Contains(here, p) })
-		}
-	}
-	return out
-}
-
-// heldForLiteral is heldForCalls for a literal that captures nothing, which its parent uses without making it.
-func (st *state) heldForLiteral(lit *ssa.Function) []guardPath {
-	if lit.Parent() == nil || len(lit.FreeVars) > 0 {
-		return nil
-	}
-	var refs []ssa.Instruction
-	var opBuf [8]*ssa.Value
-	ssautil.ForEachInstr(lit.Parent(), func(ins ssa.Instruction) {
-		if slices.ContainsFunc(ins.Operands(opBuf[:0]), func(op *ssa.Value) bool { return *op == ssa.Value(lit) }) {
-			refs = append(refs, ins)
-		}
-	})
-	return st.heldForCalls(lit, refs)
-}
-
-func packageLocks(s lockset) (out []guardPath) {
-	for p, mode := range s {
-		if _, ok := p.root.(*ssa.Global); ok && mode >= lockWrite {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-// locksWithHelpers is locksOf with the package mutexes that the functions of the package that fn calls return with.
-func (st *state) locksWithHelpers(fn *ssa.Function) map[ssa.Instruction]lockset {
-	if r, ok := st.helperLocks[fn]; ok {
-		return r
-	}
-	gs := st.ensureGuardSummaries(st.globalFns)
-	if st.helperLocks == nil {
-		st.helperLocks = map[*ssa.Function]map[ssa.Instruction]lockset{}
-	}
-	st.helperLocks[fn] = nil // a function that calls itself takes no lock by that
-	taken := map[ssa.Instruction]lockset{}
-	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-		if c, ok := ins.(*ssa.Call); ok {
-			if callee := c.Call.StaticCallee(); callee != nil && callee.Pkg == st.ssa.Pkg && len(callee.Blocks) > 0 {
-				if held := st.returnsLocked(gs, callee); len(held) > 0 {
-					taken[ins] = held
-				}
-			}
-		}
-	})
-	r := st.locksOf(gs, fn)
-	if len(taken) > 0 {
-		if st.takenLocks == nil {
-			st.takenLocks = map[*ssa.Function]map[ssa.Instruction]lockset{}
-		}
-		st.takenLocks[fn] = taken
-		r = st.flowBy(fn, st.entryLocks(gs, fn), func(s lockset, ins ssa.Instruction) {
-			st.lockStep(gs, s, ins)
-			for p, mode := range taken[ins] {
-				s[p] = max(s[p], mode)
-			}
-		})
-	}
-	st.helperLocks[fn] = r
-	return r
-}
-
-// locksHere reports whether fn itself has a call that locks p.
-func (st *state) locksHere(fn *ssa.Function, p guardPath) bool {
-	found := false
-	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-		if c, ok := ins.(*ssa.Call); ok && !found {
-			if k, recv := lockOp(c.Common()); k == opLock {
-				at, known := pathOf(recv)
-				found = known && at == p
-			}
-		}
-	})
-	return found
-}
-
-// unlocksItself reports whether fn, if it locks p or calls a helper that does, only unlocks it by a plain or deferred
-// call of its own: of Unlock, or of the function that the helper returned. A lock that it hands on in another way may be
-// released by whoever gets it.
-func (st *state) unlocksItself(fn *ssa.Function, p guardPath) bool {
-	k := underKey{fn, p}
-	itself, known := st.under[k]
-	if !known {
-		itself = st.findUnlocks(fn, p)
-		if st.under == nil {
-			st.under = map[underKey]bool{}
-		}
-		st.under[k] = itself
-	}
-	return itself
-}
-
-// underKey is a question about the mutex p: to unlocksItself of a function, to alwaysUnder of a package variable.
-type underKey struct {
-	of ssa.Value
-	p  guardPath
-}
-
-func (st *state) findUnlocks(fn *ssa.Function, p guardPath) bool {
-	locks, unlocks, other := false, false, false
-	var opBuf [8]*ssa.Value
-	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-		var recv ssa.Value
-		if c, ok := ins.(ssa.CallInstruction); ok {
-			if _, isGo := ins.(*ssa.Go); !isGo {
-				var k lockOpKind
-				if k, recv = lockOp(c.Common()); recv != nil {
-					if at, ok := pathOf(recv); ok && at == p {
-						locks, unlocks = locks || k == opLock || k == opRLock, unlocks || k == opUnlock
-					}
-				}
-			}
-			if _, helper := st.takenLocks[fn][ins][p]; helper {
-				locks = true
-				call := ins.(*ssa.Call)
-				if isFunc(call.Type()) {
-					for _, r := range *call.Referrers() {
-						switch r := r.(type) {
-						case *ssa.DebugRef:
-						case *ssa.Call:
-							unlocks, other = true, other || r.Call.Value != ssa.Value(call)
-						case *ssa.Defer:
-							unlocks, other = true, other || r.Call.Value != ssa.Value(call)
-						default:
-							other = true
-						}
-					}
-				}
-			}
-		}
-		switch x := ins.(type) {
-		case *ssa.DebugRef:
-			return
-		case *ssa.FieldAddr:
-			if at, ok := pathOf(x); !ok || at != p {
-				return // on the way to it
-			}
-		}
-		for _, op := range ins.Operands(opBuf[:0]) {
-			if *op == nil || *op == recv {
-				continue
-			}
-			switch (*op).(type) {
-			case *ssa.Global, *ssa.FieldAddr:
-				at, ok := pathOf(*op)
-				other = other || ok && at == p
-			}
-		}
-	})
-	return !locks || unlocks && !other
-}
-
-// returnsLocked returns the package mutexes that fn holds at each return, after its deferred calls.
-func (st *state) returnsLocked(gs *guardState, fn *ssa.Function) lockset {
-	before := st.locksWithHelpers(fn)
-	var defers []*ssa.Defer
-	var held lockset
-	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-		if d, ok := ins.(*ssa.Defer); ok {
-			defers = append(defers, d)
-		}
-	})
-	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-		at, reached := before[ins]
-		if _, ret := ins.(*ssa.Return); !ret || !reached {
-			return
-		}
-		at = at.clone()
-		for _, d := range slices.Backward(defers) {
-			st.callStep(gs, at, d, d.Common(), false)
-		}
-		held = meet(held, at)
-	})
-	for p := range held {
-		if _, ok := p.root.(*ssa.Global); !ok {
-			delete(held, p)
-		}
-	}
-	return held
-}
-
-// alwaysUnder reports whether one of locks is held wherever this package uses the memory of its package variable g
-// after the initialisation.
-func (st *state) alwaysUnder(g *ssa.Global, locks []guardPath) bool {
-	if g.Pkg != st.ssa.Pkg || token.IsExported(g.Name()) && g.Pkg.Pkg.Name() != "main" {
 		return false
-	}
-	return slices.ContainsFunc(locks, func(p guardPath) bool {
-		k := underKey{g, p}
-		under, known := st.under[k]
-		if !known {
-			under = st.allUnder(g, p) && st.oneName(g, false)
-			if st.under == nil {
-				st.under = map[underKey]bool{}
-			}
-			st.under[k] = under
-		}
-		return under
-	})
-}
-
-// allUnder is alwaysUnder for one mutex, where g may have another name.
-func (st *state) allUnder(g *ssa.Global, p guardPath) bool {
-	return !slices.ContainsFunc(st.usersOf(g), func(u globalUser) bool {
-		return !st.once.initOnly[u.fn] && slices.ContainsFunc(u.at, func(ins ssa.Instruction) bool {
-			return !st.usedUnder(ins, g, p, map[ssa.Value]bool{})
-		})
-	})
-}
-
-// usedUnder reports whether p is held where ins uses v, which is the package variable g or leads to memory in it, and
-// where all is used that ins makes of it. What a call or a store puts out of sight is not used under p.
-func (st *state) usedUnder(ins ssa.Instruction, v ssa.Value, p guardPath, seen map[ssa.Value]bool) bool {
-	all := func(of ssa.Value) bool {
-		if seen[of] {
-			return true
-		}
-		seen[of] = true
-		return !slices.ContainsFunc(*of.Referrers(), func(r ssa.Instruction) bool { return !st.usedUnder(r, of, p, seen) })
-	}
-	noOther := func(e memEffect) bool { return e&^effectWrite == 0 }
-	g, isVar := v.(*ssa.Global)
-	if isVar && isPointer(deref(g.Type())) {
-		// Not the variable is written but what it points to: any function may load it.
-		load, ok := ins.(*ssa.UnOp)
-		return ok && load.Op == token.MUL && all(load)
-	}
-	switch x := ins.(type) {
-	case *ssa.DebugRef, *ssa.BinOp:
-		return true
-	case *ssa.FieldAddr:
-		return all(x)
-	case *ssa.IndexAddr:
-		return x.X == v && all(x)
 	case *ssa.MakeClosure:
-		for j, b := range x.Bindings {
-			if b == v && !noOther(st.effectOf(effectKey{fn: canonicalBodyFn(x.Fn.(*ssa.Function)), i: j, free: true, use: useShared})) {
-				return false
-			}
+		held = st.heldForUses(usesOf(x), global != nil)
+		if len(held) > 0 {
+			w.captured(x, func(b ssa.Value) bool { return uses[b] != 0 })
 		}
-		return slices.Contains(st.heldByHelper(x), p)
-	}
-	fn := ins.Parent()
-	if _, held := st.locksWithHelpers(fn)[ins][p]; (!held || !st.unlocksItself(fn, p)) && !slices.Contains(st.heldForLiteral(fn), p) {
-		return false
-	}
-	switch x := ins.(type) {
-	case *ssa.Store:
-		return x.Val != v
-	case *ssa.MapUpdate:
-		return x.Key != v && x.Value != v
-	case *ssa.Call:
-		callee := x.Call.StaticCallee()
-		if b, ok := x.Call.Value.(*ssa.Builtin); ok {
-			return b.Name() != "append"
-		}
-		if callee == nil {
+	default:
+		if held = st.heldAt(ins, global != nil); len(held) == 0 {
 			return false
 		}
-		for i, a := range x.Call.Args {
-			if a == v && !noOther(st.paramEffect(callee, i, useShared)) {
-				return false
+		switch x := ins.(type) {
+		case *ssa.Store:
+			w.p.add(x.Addr, assigned)
+		case *ssa.MapUpdate:
+			w.p.add(x.Map, contentWritten)
+		case ssa.CallInstruction:
+			for i, a := range x.Common().Args {
+				if uses[a] != 0 {
+					w.p.add(a, w.byCall(x, i, nil))
+				}
 			}
 		}
-		return x.Call.Value != v
-	case *ssa.UnOp, *ssa.Lookup, *ssa.Field, *ssa.Index, *ssa.Range, *ssa.Next, *ssa.Extract, *ssa.Slice, *ssa.Phi, *ssa.ChangeType:
-		made := x.(ssa.Value)
-		return st.cls.Shareable(made.Type()) || all(made)
+	}
+	for id, mode := range held {
+		if mode >= int(lockWrite) && !st.usedWithout(id, w.place(), global) {
+			return true
+		}
 	}
 	return false
+}
+
+// usedWithout reports whether the package is seen to use p without the mutex id.
+func (st *state) usedWithout(id mutexID, p *writtenPlace, global *ssa.Global) bool {
+	o := &otherUse{st: st, global: global, by: id}
+	o.fine = func(ins ssa.Instruction, _ ssa.Value) bool {
+		return st.heldAt(ins, false)[id] > 0
+	}
+	o.handed = func(ins ssa.Instruction, v ssa.Value) bool { return st.heldForUse(ins, v, true)[id] > 0 }
+	ask := func(p *writtenPlace, of types.Object) bool {
+		return remember(&st.without, useKey{id, of, global}, func() bool { return o.of(p) })
+	}
+	for f, kind := range p.fields {
+		one := &writtenPlace{fields: map[*types.Var]writeKind{f: kind}}
+		if (global == nil || st.usedWithout(id, one, nil)) && ask(one, f) { // of any variable, and of this one
+			return true
+		}
+	}
+	return p.global != nil && ask(&writtenPlace{global: p.global, kind: p.kind}, p.global.Object())
+}
+
+// useKey is a question to usedWithout: about the mutex id and the field or package variable of.
+type useKey struct {
+	id     mutexID
+	of     types.Object
+	global *ssa.Global
 }

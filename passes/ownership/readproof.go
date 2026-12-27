@@ -41,6 +41,9 @@ const (
 	effectReturnHolder memEffect = 1 << 5
 
 	effectReturns = effectReturn | effectReturnOpaque | effectReturnHolder
+
+	// notKnown is what is said of a function that is not known, besides what it may return.
+	notKnown = effectWrite | effectKeep | effectStart
 )
 
 // memUse says what a value has to do with the memory that is asked about.
@@ -343,19 +346,8 @@ func (w *effectWalk) step(ins ssa.Instruction) {
 	if !w.seen || w.found&^before&effectWrite == 0 {
 		return
 	}
-	if w.st.underLock(ins) || w.st.acceptedWrite(ins) || w.st.fillsOnce(ins) {
-		w.found &^= effectWrite
-		return
-	}
-	if !w.global || w.st.noLockOps {
-		return
-	}
-	held := w.st.heldByHelper(ins)
-	if w.locks != nil {
-		held = slices.DeleteFunc(held, func(p guardPath) bool { return !slices.Contains(w.locks, p) })
-	}
-	if len(held) > 0 {
-		w.locks = held
+	if w.st.underLock(ins) || w.st.acceptedWrite(ins) || w.st.fillsOnce(ins) || w.st.excusedByLock(ins, w.uses, w.global) ||
+		w.found&notKnown == notKnown && w.usesFilled(ins) {
 		w.found &^= effectWrite
 	}
 }
@@ -671,16 +663,10 @@ type effectWalk struct {
 	// them writes is no write to the table. runsTable says that one is called.
 	table     bool
 	runsTable bool
-	// global: the memory is that of one package variable of this package. locks are then the mutexes that a helper holds
-	// at each write that was left out for that, which is right only if alwaysUnder.
-	global bool
-	locks  []guardPath
+	// global is the package variable that the memory is of, if that is known.
+	global *ssa.Global
 	// dyn has the type of what an interface value that leads to the memory holds, where that is known (markAs).
 	dyn map[ssa.Value]types.Type
-	// self, if it is not nil, is a variable. To store the memory in what that leads to is not to keep it. With
-	// assigns, to assign the variable or a field of it is no write.
-	self    ssa.Value
-	assigns bool
 	// into has the values that intoKnown said yes to, for each holder. That stays so.
 	into map[memUse]map[ssa.Value]bool
 	// lists has the answers of loadedLocal, by their first element, that this call of putIn has gone through. All loads
@@ -1281,11 +1267,6 @@ func (w *effectWalk) write(addr ssa.Value) {
 	if w.uses[addr]&^(useHolder|useOpaque) == 0 {
 		return
 	}
-	if w.assigns {
-		if p, ok := pathOf(addr); ok && p.root == w.self && !strings.Contains(p.steps, "*") {
-			return
-		}
-	}
 	if _, guarded := w.st.slotOf(addr); !guarded { // SAFE009 checks every access to guarded memory
 		w.found |= effectWrite
 	}
@@ -1326,9 +1307,6 @@ func (w *effectWalk) intoKnown(dst ssa.Value, holder memUse, seen map[ssa.Value]
 		return true
 	}
 	seen[dst] = true
-	if w.self != nil && memoryIn(dst) == w.self {
-		return true
-	}
 	switch x := dst.(type) {
 	case *ssa.Alloc, *ssa.MakeMap, *ssa.MakeSlice:
 		w.mark(dst, holder)
@@ -1541,12 +1519,7 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 				w.mark(mc, useClosure)
 				continue
 			}
-			here := w.argument(callee, i, a)
-			if here&effectKeep != 0 && w.self != nil && !w.st.summary(callee).leaks(i) &&
-				slices.ContainsFunc(cc.Args, func(b ssa.Value) bool { return b != a && memoryIn(b) == w.self }) {
-				here &^= effectKeep // it is put in what another argument leads to
-			}
-			e |= here
+			e |= w.argument(callee, i, a)
 		}
 	}
 	w.found |= e &^ effectReturns
@@ -1817,6 +1790,7 @@ func (st *state) globalUse(fn *ssa.Function) globalUse {
 
 func (st *state) usesGlobals(fn *ssa.Function) (out globalUse) {
 	from := map[ssa.Value]string{}
+	of := map[ssa.Value]*ssa.Global{}
 	uses := map[*ssa.Global][]ssa.Instruction{} // which have no list of them
 	var opBuf [8]*ssa.Value
 	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
@@ -1845,12 +1819,25 @@ func (st *state) usesGlobals(fn *ssa.Function) (out globalUse) {
 			targets, _, _, _ := st.interfaceCallTargets(fn, c.Common())
 			out.runs = append(out.runs, targets...)
 		}
-	})
-	for _, r := range st.globalsReturned(fn) {
-		if name, ok := st.unseenGlobal(r.origin); ok {
-			from[r.v] = name
+		result, _ := ins.(ssa.Value) // which may be memory of a package variable
+		switch x := ins.(type) {
+		case *ssa.Call:
+		case *ssa.Extract:
+			if _, ok := x.Tuple.(*ssa.Call); !ok { // it is taken from memory that is followed already
+				return
+			}
+		default:
+			return
 		}
-	}
+		if st.cls.Shareable(result.Type()) {
+			return
+		}
+		if o, ok, _ := ssautil.GlobalOriginOf(result, globalWalkBudget, st.returnsGlobal, st.mayHold); ok {
+			if name, ok := st.unseenGlobal(o); ok {
+				from[result], of[result] = name, o.Global
+			}
+		}
+	})
 	if out.writes != "" {
 		return out
 	}
@@ -1868,57 +1855,21 @@ func (st *state) usesGlobals(fn *ssa.Function) (out globalUse) {
 			if holdsFunc(g.Type(), map[types.Type]bool{}) {
 				held, w.table = st.tableFuncs(g)
 			}
-			w.uses[g], w.global = useShared, g.Pkg == st.ssa.Pkg
+			w.uses[g], w.global = useShared, g
 			for _, ins := range uses[g] {
 				w.step(ins)
 			}
 		} else {
+			w.global = of[v]
 			w.mark(v, useShared)
 		}
-		if w.run()&effectWrite != 0 || w.locks != nil && !st.alwaysUnder(v.(*ssa.Global), w.locks) {
+		if w.run()&effectWrite != 0 {
 			return globalUse{writes: from[v]}
 		}
 		if w.runsTable {
 			out.runs = append(out.runs, held...)
 		}
 	}
-	return out
-}
-
-// returnedGlobal is a value of a function that a call returned, or one of the results of a call, and the package
-// variable that it is memory of.
-type returnedGlobal struct {
-	v      ssa.Value
-	origin ssautil.GlobalOrigin
-}
-
-// globalsReturned returns the memory of package variables that the calls in fn return.
-func (st *state) globalsReturned(fn *ssa.Function) []returnedGlobal {
-	if r, ok := st.returnedGlobals[fn]; ok {
-		return r
-	}
-	var out []returnedGlobal
-	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-		var result ssa.Value
-		switch x := ins.(type) {
-		case *ssa.Call:
-			result = x
-		case *ssa.Extract:
-			if _, ok := x.Tuple.(*ssa.Call); ok { // else it is taken from memory that is followed already
-				result = x
-			}
-		}
-		if result == nil || st.cls.Shareable(result.Type()) {
-			return
-		}
-		if o, ok, _ := ssautil.GlobalOriginOf(result, globalWalkBudget, st.returnsGlobal, st.mayHold); ok {
-			out = append(out, returnedGlobal{result, o})
-		}
-	})
-	if st.returnedGlobals == nil {
-		st.returnedGlobals = map[*ssa.Function][]returnedGlobal{}
-	}
-	st.returnedGlobals[fn] = out
 	return out
 }
 
