@@ -179,6 +179,107 @@ func TestFilledResultPartsRunTwice(t *testing.T) {
 	}, "use", "near")
 }
 
+const filledRunLib = `package lib
+
+import "sync"
+
+type Item struct{ ID, N int }
+
+type View struct {
+	Labels map[string]int
+	Tags   []string
+	Items  []*Item
+}
+
+type S struct {
+	mu     sync.Mutex
+	labels map[string]int
+	tags   []string
+	items  []*Item
+}
+
+func New() *S { return &S{labels: map[string]int{}, tags: make([]string, 8), items: Items()} }
+func Items() []*Item { return []*Item{{ID: 0}, {ID: 1}, {ID: 2}, {ID: 3}} }
+
+func (s *S) View() *View {
+	v := &View{}
+	func() { s.mu.Lock(); defer s.mu.Unlock(); v.Labels, v.Tags, v.Items = s.labels, s.tags, s.items }()
+	return v
+}
+func (s *S) For(it *Item) *Item {
+	var mine *Item
+	func() { s.mu.Lock(); defer s.mu.Unlock(); mine = s.items[it.ID] }()
+	return mine
+}
+
+func Run(n int, f func())     { var wg sync.WaitGroup; for range n { wg.Go(f) }; wg.Wait() }
+func Go(n int, f func())      { for range n { go f() } }
+func RunVia(n int, f func())  { Run(n, f) }
+func Each(n int, f func(int)) { var wg sync.WaitGroup; for i := range n { wg.Go(func() { f(i) }) }; wg.Wait() }
+func ForItems(xs []*Item, f func(*Item)) { var wg sync.WaitGroup; for _, x := range xs { wg.Go(func() { f(x) }) }; wg.Wait() }
+
+type Serial struct {
+	mu sync.Mutex
+	wg sync.WaitGroup
+}
+
+func (e *Serial) Go(f func())           { e.wg.Go(func() { e.mu.Lock(); defer e.mu.Unlock(); f() }) }
+func (e *Serial) Times(n int, f func()) { for range n { e.Go(f) }; e.wg.Wait() }
+
+func startWait(f func())        { done := make(chan bool); go func() { f(); close(done) }(); <-done }
+func StartWait(n int, f func()) { for range n { startWait(f) } }
+func Once(n int, f func())      { var o sync.Once; var wg sync.WaitGroup; for range n { wg.Go(func() { o.Do(f) }) }; wg.Wait() }
+func guard(mu *sync.Mutex, f func()) { mu.Lock(); defer mu.Unlock(); f() }
+func Guarded(n int, f func())   { var mu sync.Mutex; var wg sync.WaitGroup; for range n { wg.Go(func() { guard(&mu, f) }) }; wg.Wait() }
+`
+
+// TestFilledResultRunTwiceApart: a function that uses its parameter may take its own part of what the getter returns, and
+// a helper may run it one at a time by another function. Only what is seen to run at the same time, and to write the same,
+// is reported. All cases were run with the race detector.
+func TestFilledResultRunTwiceApart(t *testing.T) {
+	runFiles(t, map[string]string{"lib/lib.go": filledRunLib, "a/a.go": `package a
+
+import "lib"
+
+func item() { s := lib.New(); lib.ForItems(lib.Items(), func(it *lib.Item) { s.For(it).N++ }) }
+func shard() { s := lib.New(); lib.Each(4, func(w int) { for i, it := range s.View().Items { if i%4 == w { it.N++ } } }) }
+func chunk() { s := lib.New(); lib.Each(4, func(w int) { p := s.View().Tags[w*2 : w*2+2]; for i := range p { p[i] = "x" } }) }
+func first() { s := lib.New(); lib.Each(4, func(w int) { v := s.View(); if w == 0 { v.Labels["a"] = 1 } }) }
+func inner() { s := lib.New(); lib.Each(4, func(w int) { v := s.View(); func() { if w == 0 { v.Labels["a"] = 1 } }() }) }
+func find()  { s := lib.New(); lib.ForItems(lib.Items(), func(x *lib.Item) { for _, it := range s.View().Items { if it.ID == x.ID { it.N++ } } }) }
+
+func serial()    { s := lib.New(); e := &lib.Serial{}; e.Times(4, func() { s.View().Labels["a"] = 1 }) }
+func startWait() { s := lib.New(); lib.StartWait(4, func() { s.View().Labels["a"] = 1 }) }
+func once()      { s := lib.New(); lib.Once(4, func() { s.View().Labels["a"] = 1 }) }
+func guarded()   { s := lib.New(); lib.Guarded(4, func() { s.View().Labels["a"] = 1 }) }
+
+func same()     { s := lib.New(); lib.Run(4, func() { s.View().Labels["a"] = 1 }) } // want "SAFE004"
+func started()  { s := lib.New(); lib.Go(4, func() { s.View().Labels["a"] = 1 }) } // want "SAFE004"
+func via()      { s := lib.New(); lib.RunVia(4, func() { s.View().Labels["a"] = 1 }) } // want "SAFE004"
+func unused()   { s := lib.New(); lib.Each(4, func(int) { s.View().Labels["a"] = 1 }) } // want "SAFE004"
+`}, "a")
+}
+
+// TestFilledResultWrittenByCalls: functions that write what they are given, asked about once for each parameter and part.
+func TestFilledResultWrittenByCalls(t *testing.T) {
+	runFiles(t, map[string]string{"lib/lib.go": filledRunLib, "a/a.go": `package a
+
+import "lib"
+
+func fill(v *lib.View)  { v.Labels["a"] = 1 }
+func fresh(v *lib.View) { v.Labels = map[string]int{} }
+func even(v *lib.View, n int) { if n > 0 { odd(v, n-1) } }
+func odd(v *lib.View, n int)  { if n == 0 { v.Labels["a"] = 1; return }; even(v, n-1) }
+func evenNew(v *lib.View, n int) { v.Labels = nil; if n > 0 { oddNew(v, n-1) } }
+func oddNew(v *lib.View, n int)  { if n > 0 { evenNew(v, n-1) } }
+
+func again()   { s := lib.New(); lib.Run(4, func() { v := s.View(); if len(v.Tags) == 0 { fresh(v); fill(v); return }; fill(v) }) } // want "SAFE004"
+func rec()     { s := lib.New(); lib.Run(4, func() { even(s.View(), 3) }) } // want "SAFE004"
+func refill()  { s := lib.New(); lib.Run(4, func() { v := s.View(); fresh(v); fill(v) }) }
+func recNew()  { s := lib.New(); lib.Run(4, func() { evenNew(s.View(), 3) }) }
+`}, "a")
+}
+
 // TestFilledByOptionThatClones: an option that keeps a copy of its argument hands on the copy.
 func TestFilledByOptionThatClones(t *testing.T) {
 	runFiles(t, map[string]string{"a/a.go": `package a
