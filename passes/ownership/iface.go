@@ -427,7 +427,7 @@ func (st *state) methodPromise(from types.Type, m *types.Func) (*summary, *types
 	if _, ok := types.Unalias(from).(*types.TypeParam); ok {
 		return pessimistic, nil
 	}
-	sel := types.NewMethodSet(from).Lookup(m.Pkg(), m.Name())
+	sel := st.ssa.Pkg.Prog.MethodSets.MethodSet(from).Lookup(m.Pkg(), m.Name())
 	if sel == nil {
 		return pessimistic, nil // an assertion: from does not have the method
 	}
