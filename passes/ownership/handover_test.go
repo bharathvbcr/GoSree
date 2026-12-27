@@ -896,10 +896,212 @@ func k7(b bool) {
 	j.N++
 }
 `,
+		// A wait in a deferred call, a promoted method, a result that may be an error.
+		"lib3/lib.go": `package lib3
+
+import "time"
+
+func Apply[T any](f func(T), j T) { f(j) }
+func Measure[T, R any](f func(T) R, v T) (R, time.Duration) {
+	t := time.Now()
+	r := f(v)
+	return r, time.Since(t)
+}
+func Call[T, R any](f func(T) R, v T) R                { return f(v) }
+func Call2[T, R any](f func(T) (int, R), v T) (int, R) { return f(v) }
+`,
+		"third/third.go": `package third
+
+import (
+	"errors"
+	"sync"
+
+	"lib3"
+)
+
+type R struct{ N, M int }
+type pool struct {
+	wg     sync.WaitGroup
+	closed bool
+}
+
+func (p *pool) load(r *R) { p.wg.Add(1); go func() { defer p.wg.Done(); r.N = 1 }() } // want "SAFE002"
+func (p *pool) shut()     { p.wg.Wait() }
+func (p *pool) try(r *R) error {
+	if p.closed {
+		return errors.New("closed")
+	}
+	p.load(r) // want "SAFE002"
+	return nil
+}
+func (p *pool) try2(r *R) (int, error) {
+	if p.closed {
+		return 0, errors.New("closed")
+	}
+	p.load(r) // want "SAFE002"
+	return 1, nil
+}
+
+func a1(p *pool) (r R) { defer p.wg.Wait(); lib3.Apply(p.load, &r); return }
+func a2(p *pool) (r R) { defer p.wg.Wait(); lib3.Apply(p.load, &r); return r }
+func a3(p *pool) (r R) { defer func() { p.wg.Wait() }(); lib3.Apply(p.load, &r); return }
+func a4(p *pool) (r R) { defer p.shut(); lib3.Apply(p.load, &r); return }
+func a5(p *pool) (int, R) {
+	r := R{}
+	func() { defer p.shut(); lib3.Apply(p.load, &r) }()
+	return r.N, r
+}
+
+type runner struct {
+	done bool
+	wg   sync.WaitGroup
+}
+
+func (r *runner) start() { r.wg.Add(1); go func() { defer r.wg.Done(); r.done = true }() } // want "SAFE002"
+
+type Job struct {
+	Name string
+	runner
+}
+type PJob struct {
+	Name string
+	*runner
+}
+
+func b1() { j := &Job{}; lib3.Apply((*Job).start, j); j.Name = "x"; j.wg.Wait() }
+func b2() { j := &PJob{runner: &runner{}}; lib3.Apply((*PJob).start, j); j.Name = "x"; j.wg.Wait() }
+func b3() { j := &Job{}; f := (*Job).start; lib3.Apply(f, j); j.Name = "x"; j.wg.Wait() }
+func b4() { j := PJob{runner: &runner{}}; lib3.Apply(PJob.start, j); j.Name = "x"; j.wg.Wait() }
+
+func c1(p *pool) {
+	r := &R{}
+	err, _ := lib3.Measure(p.try, r)
+	if err != nil {
+		r.N = 2
+	}
+}
+func c2(p *pool) error { r := &R{}; err, _ := lib3.Measure(p.try, r); r.N = 2; return err }
+func c3(p *pool) error { r := &R{}; err := lib3.Call(p.try, r); r.N = 2; return err }
+func c4(p *pool) error { r := &R{}; _, err := lib3.Call2(p.try2, r); r.N = 2; return err }
+
+func race1() { j := &Job{}; lib3.Apply((*Job).start, j); j.done = false }
+func race2() { r := &runner{}; lib3.Apply((*runner).start, r); r.done = false } // want "SAFE003: .* which uses it on a goroutine"
+func race3(p *pool) {
+	r := &R{}
+	if err := lib3.Call(p.try, r); err == nil {
+		r.N = 2 // want "SAFE003: .* which uses it on a goroutine"
+	}
+}
+func race4(p *pool) (r R) { lib3.Apply(p.load, &r); r.N = 2; return }                     // want "SAFE003: .* which uses it on a goroutine"
+func race5(p *pool) R     { r := R{}; lib3.Apply(p.load, &r); return r }                  // want "SAFE003: .* which uses it on a goroutine"
+func race6(p *pool) (r R) { defer println("x"); lib3.Apply(p.load, &r); r.N = 2; return } // want "SAFE003: .* which uses it on a goroutine"
+`,
+		// Every function calls the one before twice: what is known of each must not double.
+		"lib4/lib.go": `package lib4
+
+type J struct{ N int }
+
+func H0(f func(*J), j *J)    { f(j) }
+func Quiet(f func(*J), j *J) { f(j) }
+func H1(f func(*J), j *J)    { H0(f, j); H0(f, j) }
+func H2(f func(*J), j *J)    { H1(f, j); H1(f, j) }
+func H3(f func(*J), j *J)    { H2(f, j); H2(f, j) }
+func H4(f func(*J), j *J)    { H3(f, j); H3(f, j) }
+func H5(f func(*J), j *J)    { H4(f, j); H4(f, j) }
+func H6(f func(*J), j *J)    { H5(f, j); H5(f, j) }
+func H7(f func(*J), j *J)    { H6(f, j); H6(f, j) }
+func H8(f func(*J), j *J)    { H7(f, j); H7(f, j) }
+func H9(f func(*J), j *J)    { H8(f, j); H8(f, j) }
+func H10(f func(*J), j *J)   { H9(f, j); H9(f, j) }
+func H11(f func(*J), j *J)   { H10(f, j); H10(f, j) }
+func H12(f func(*J), j *J)   { H11(f, j); H11(f, j) }
+func H13(f func(*J), j *J)   { H12(f, j); H12(f, j) }
+func H14(f func(*J), j *J)   { H13(f, j); H13(f, j) }
+func H15(f func(*J), j *J)   { H14(f, j); H14(f, j) }
+func H16(f func(*J), j *J)   { H15(f, j); H15(f, j) }
+func H17(f func(*J), j *J)   { H16(f, j); H16(f, j) }
+func H18(f func(*J), j *J)   { H17(f, j); H17(f, j) }
+func H19(f func(*J), j *J)   { H18(f, j); H18(f, j) }
+func H20(f func(*J), j *J)   { H19(f, j); H19(f, j) }
+func H21(f func(*J), j *J)   { H20(f, j); H20(f, j) }
+func H22(f func(*J), j *J)   { H21(f, j); H21(f, j) }
+func H23(f func(*J), j *J)   { H22(f, j); H22(f, j) }
+func H24(f func(*J), j *J)   { H23(f, j); H23(f, j) }
+func H25(f func(*J), j *J)   { H24(f, j); H24(f, j) }
+func H26(f func(*J), j *J)   { H25(f, j); H25(f, j) }
+func H27(f func(*J), j *J)   { H26(f, j); H26(f, j) }
+func H28(f func(*J), j *J)   { H27(f, j); H27(f, j) }
+func H29(f func(*J), j *J)   { H28(f, j); H28(f, j) }
+func H30(f func(*J), j *J)   { H29(f, j); H29(f, j) }
+func H31(f func(*J), j *J)   { H30(f, j); H30(f, j) }
+func H32(f func(*J), j *J)   { H31(f, j); H31(f, j) }
+func H33(f func(*J), j *J)   { H32(f, j); H32(f, j) }
+func H34(f func(*J), j *J)   { H33(f, j); H33(f, j) }
+func H35(f func(*J), j *J)   { H34(f, j); H34(f, j) }
+func H36(f func(*J), j *J)   { H35(f, j); H35(f, j) }
+func H37(f func(*J), j *J)   { H36(f, j); H36(f, j) }
+func H38(f func(*J), j *J)   { H37(f, j); H37(f, j) }
+func H39(f func(*J), j *J)   { H38(f, j); H38(f, j) }
+func H40(f func(*J), j *J)   { H39(f, j); H39(f, j) }
+`,
+		"twice/twice.go": `package twice
+
+import "lib4"
+
+type J = lib4.J
+
+func use() {
+	j := &J{}
+	lib4.H40(s40, j)
+	j.N++ // want "SAFE003: .* which uses it on a goroutine"
+}
+
+func s0(j *J)  { go func() { j.N++ }() } // want "SAFE002"
+func s1(j *J)  { s0(j); s0(j) }          // want "SAFE002" "SAFE002" "SAFE003"
+func s2(j *J)  { s1(j); s1(j) }          // want "SAFE002" "SAFE002" "SAFE003"
+func s3(j *J)  { s2(j); s2(j) }          // want "SAFE002" "SAFE002" "SAFE003"
+func s4(j *J)  { s3(j); s3(j) }          // want "SAFE002" "SAFE002" "SAFE003"
+func s5(j *J)  { s4(j); s4(j) }          // want "SAFE002" "SAFE002" "SAFE003"
+func s6(j *J)  { s5(j); s5(j) }          // want "SAFE002" "SAFE002" "SAFE003"
+func s7(j *J)  { s6(j); s6(j) }          // want "SAFE002" "SAFE002" "SAFE003"
+func s8(j *J)  { s7(j); s7(j) }          // want "SAFE002" "SAFE002" "SAFE003"
+func s9(j *J)  { s8(j); s8(j) }          // want "SAFE002" "SAFE002" "SAFE003"
+func s10(j *J) { s9(j); s9(j) }          // want "SAFE002" "SAFE002" "SAFE003"
+func s11(j *J) { s10(j); s10(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s12(j *J) { s11(j); s11(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s13(j *J) { s12(j); s12(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s14(j *J) { s13(j); s13(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s15(j *J) { s14(j); s14(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s16(j *J) { s15(j); s15(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s17(j *J) { s16(j); s16(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s18(j *J) { s17(j); s17(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s19(j *J) { s18(j); s18(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s20(j *J) { s19(j); s19(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s21(j *J) { s20(j); s20(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s22(j *J) { s21(j); s21(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s23(j *J) { s22(j); s22(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s24(j *J) { s23(j); s23(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s25(j *J) { s24(j); s24(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s26(j *J) { s25(j); s25(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s27(j *J) { s26(j); s26(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s28(j *J) { s27(j); s27(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s29(j *J) { s28(j); s28(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s30(j *J) { s29(j); s29(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s31(j *J) { s30(j); s30(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s32(j *J) { s31(j); s31(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s33(j *J) { s32(j); s32(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s34(j *J) { s33(j); s33(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s35(j *J) { s34(j); s34(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s36(j *J) { s35(j); s35(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s37(j *J) { s36(j); s36(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s38(j *J) { s37(j); s37(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s39(j *J) { s38(j); s38(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+func s40(j *J) { s39(j); s39(j) }        // want "SAFE002" "SAFE002" "SAFE003"
+`,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	analysistest.Run(t, dir, ownership.Analyzer, "user", "cond")
+	analysistest.Run(t, dir, ownership.Analyzer, "user", "cond", "third", "twice")
 }

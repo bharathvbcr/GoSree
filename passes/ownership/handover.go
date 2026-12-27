@@ -89,6 +89,16 @@ func straight(b *ssa.BasicBlock, i int, side func(*ssa.If) *ssa.BasicBlock, visi
 	}
 }
 
+// appendNew appends those of from that are not in to.
+func appendNew[T comparable](to, from []T) []T {
+	for _, x := range from {
+		if !slices.Contains(to, x) {
+			to = append(to, x)
+		}
+	}
+	return to
+}
+
 func noSide(*ssa.If) *ssa.BasicBlock { return nil }
 
 // nilSide returns what branch compares with nil, and the blocks for where it is nil and where it is not.
@@ -140,9 +150,6 @@ func (st *state) surely(fn *ssa.Function, visit func(ssa.CallInstruction) bool) 
 		return nil
 	}
 	ret := straight(fn.Blocks[0], 0, side, func(ins ssa.Instruction) bool {
-		if _, deferred := ins.(*ssa.Defer); deferred {
-			return false
-		}
 		if c, ok := ins.(ssa.CallInstruction); ok && visit(c) {
 			if call, ok := ins.(*ssa.Call); ok {
 				if err, has := errorOf(call); has {
@@ -214,7 +221,7 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 		hs = slices.DeleteFunc(hs, func(h handover) bool {
 			return h.target < 0 || h.arg < 0 || st.cls.Shareable(fn.Params[h.arg].Type())
 		})
-		out = append(out, hs...)
+		out = appendNew(out, hs)
 		return len(hs) > 0
 	}) {
 		out = nil
@@ -253,14 +260,20 @@ func boundOnce(v ssa.Value) ssa.Value {
 }
 
 // errorOf returns the last result of call if it is an error that is looked at, and whether there is one at all.
+// A result of a type parameter may be one.
 func errorOf(call *ssa.Call) (err ssa.Value, has bool) {
 	res := call.Call.Signature().Results()
-	if n := res.Len(); n == 0 || !isErrorType(res.At(n-1).Type()) {
+	if n := res.Len(); n == 0 || !mayBeError(res.At(n-1).Type()) {
 		return nil, false
 	} else if n > 1 {
 		return extractOfResult(call, n-1), true
 	}
 	return call, true
+}
+
+func mayBeError(t types.Type) bool {
+	_, param := types.Unalias(t).(*types.TypeParam)
+	return param || isErrorType(t)
 }
 
 func isErrorType(t types.Type) bool { return types.Identical(t, types.Universe.Lookup("error").Type()) }
@@ -291,12 +304,15 @@ func accessAt(ins ssa.Instruction, v ssa.Value) (touch, bool) {
 	switch ins := ins.(type) {
 	case *ssa.UnOp:
 		// A range over an array loads it for nothing.
-		unused := !slices.ContainsFunc(*ins.Referrers(), func(r ssa.Instruction) bool { _, dbg := r.(*ssa.DebugRef); return !dbg })
+		unused := !slices.ContainsFunc(*ins.Referrers(), func(r ssa.Instruction) bool {
+			_, dbg := r.(*ssa.DebugRef)
+			return !dbg && !storesItself(r)
+		})
 		if path, ok := pathFrom(ins.X, v); ok && ins.Op == token.MUL && !unused {
 			return touch{path, false}, true
 		}
 	case *ssa.Store:
-		if path, ok := pathFrom(ins.Addr, v); ok {
+		if path, ok := pathFrom(ins.Addr, v); ok && !storesItself(ins) {
 			return touch{path, true}, true
 		}
 	case *ssa.MapUpdate:
@@ -321,6 +337,17 @@ func accessAt(ins ssa.Instruction, v ssa.Value) (touch, bool) {
 		}
 	}
 	return touch{}, false
+}
+
+// storesItself reports whether ins stores a variable in itself, as "return r" is where r is the named result. No
+// code is made for that.
+func storesItself(ins ssa.Instruction) bool {
+	store, ok := ins.(*ssa.Store)
+	if !ok {
+		return false
+	}
+	load, ok := store.Val.(*ssa.UnOp)
+	return ok && load.Op == token.MUL && load.X == store.Addr
 }
 
 // pathFrom returns how addr is reached from v by fields and constant indices.
@@ -425,7 +452,7 @@ func (st *state) startedWith(fn *ssa.Function, i int) []touch {
 	if !st.surely(fn, func(c ssa.CallInstruction) bool {
 		callee := c.Common().StaticCallee()
 		if _, started := c.(*ssa.Go); started || callee != nil && startsNow(callee) {
-			out = append(out, st.effects(c, v, map[paramOf]bool{})...)
+			out = appendNew(out, st.effects(c, v, map[paramOf]bool{}))
 			return true
 		}
 		found := false
@@ -433,7 +460,7 @@ func (st *state) startedWith(fn *ssa.Function, i int) []touch {
 			for k, a := range c.Common().Args {
 				if valueOf(a) == v {
 					as := st.startedWith(canonicalBodyFn(callee), k)
-					out = append(out, as...)
+					out = appendNew(out, as)
 					found = found || len(as) > 0
 				}
 			}
@@ -478,11 +505,10 @@ func (st *state) handedOver(call *ssa.Call) []handedTo {
 			continue
 		}
 		to, slot := targets[0].fn, h.slot
-		if m := methodBehind(to); m != nil {
-			if isBoundMethodWrapper(to) {
-				slot++
-			}
+		// A thunk ((*T).m) stays: its body says which part of its argument a promoted method is called on.
+		if m := methodBehind(to); m != nil && isBoundMethodWrapper(to) {
 			to = m
+			slot++
 		}
 		if as := st.startedWith(canonicalBodyFn(to), slot); len(as) > 0 {
 			out = append(out, handedTo{valueOf(args[h.arg]), to, as})
@@ -545,7 +571,7 @@ func (st *state) mayWait(ins ssa.Instruction) bool {
 		return true
 	}
 	switch ins := ins.(type) {
-	case *ssa.Send, *ssa.Select:
+	case *ssa.Send, *ssa.Select, *ssa.RunDefers: // a deferred call may, or recover
 		return true
 	case *ssa.Call, *ssa.Defer:
 		cc := ins.(ssa.CallInstruction).Common()
