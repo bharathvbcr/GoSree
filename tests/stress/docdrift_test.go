@@ -1,6 +1,7 @@
 package stress_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -828,7 +829,8 @@ func TestDocDriftGeneratedBlocksDetectsTampering(t *testing.T) {
 		t.Fatalf("expected clean sync, got err=%v diffs=%v", err, diffs)
 	}
 
-	tampered := strings.Replace(synced, "29 `capContracts`", "15 `capContracts`", 1)
+	n := len(facts.CapContracts)
+	tampered := strings.Replace(synced, fmt.Sprintf("%d `capContracts`", n), fmt.Sprintf("%d `capContracts`", n+1), 1)
 	if _, diffs, err := docgen.SyncContent("README.md", tampered, []string{"readme-cap-contracts"}, facts); err != nil || len(diffs) == 0 {
 		t.Fatalf("expected tampering diff, got err=%v diffs=%v", err, diffs)
 	}

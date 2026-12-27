@@ -110,6 +110,7 @@ var internalPkgDescriptions = map[string]string{
 	"sharedstd":     "Shared standard-library test loader and analysis harness",
 	"spawners":      "Shared catalog of callback-spawning standard-library functions",
 	"ssautil":       "Shared SSA traversal and root-resolution helpers",
+	"stdlib":        "Toolchain GOROOT lookup and standard-library classification",
 }
 
 // Collect derives canonical facts from the repository at repoRoot.
@@ -480,7 +481,7 @@ func renderFindingsScaleLedger(facts *Facts) string {
 
 func renderFindingsScaleStatus(facts *Facts) string {
 	if len(facts.OpenScaleBugs) == 0 {
-		return "Open: 0 `RB-*` scale assertions in `tests/stress/scale_test.go`. All scale shapes (including `RB-DIAMOND`, `RB-RESEND`, `RB-CHAIN`, and `RB-LITERAL`) now enforce `maxRatio: 10` time bounds and `<= 2.6` allocation growth exponents in `TestScale`."
+		return "Open: 0 `RB-*` scale assertions in `tests/stress/scale_test.go`. All scale shapes (including `RB-DIAMOND`, `RB-RESEND`, `RB-CHAIN`, and `RB-LITERAL`) now enforce a time bound of `maxRatio: 10` or lower and `<= 2.6` allocation growth exponents in `TestScale`."
 	}
 	quoted := make([]string, 0, len(facts.OpenScaleBugs))
 	for _, id := range facts.OpenScaleBugs {

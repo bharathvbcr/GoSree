@@ -430,7 +430,7 @@ pass overflowed the goroutine stack on a type that contains a slice of itself
 `TestRecursiveTypesTerminate` in `passes/borrow` locks it.
 
 <!-- gosree:begin findings-scale-status -->
-Open: 0 `RB-*` scale assertions in `tests/stress/scale_test.go`. All scale shapes (including `RB-DIAMOND`, `RB-RESEND`, `RB-CHAIN`, and `RB-LITERAL`) now enforce `maxRatio: 10` time bounds and `<= 2.6` allocation growth exponents in `TestScale`.
+Open: 0 `RB-*` scale assertions in `tests/stress/scale_test.go`. All scale shapes (including `RB-DIAMOND`, `RB-RESEND`, `RB-CHAIN`, and `RB-LITERAL`) now enforce a time bound of `maxRatio: 10` or lower and `<= 2.6` allocation growth exponents in `TestScale`.
 <!-- gosree:end findings-scale-status -->
 
 Fixed, each locked by a regression assertion:
