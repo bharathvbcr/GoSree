@@ -19,7 +19,7 @@ import (
 // through another name of the mutex (gmp.Unlock() with var gmp = &mu), on a goroutine, in a callback.
 // Those reports are kept. A mutex is held across a builtin only if there can be no such unlock:
 //
-//   - it is an unexported variable of this package, or a field of one;
+//   - it is an unexported variable of this package, or a field of one, or a mutex of the last paragraph;
 //   - nothing is done with its address, or that of a struct it is in, but to call its own methods, so
 //     no pointer to it exists that another name could hold; and nothing overwrites it;
 //   - every Unlock of it is in a function that has locked it itself by then, on every path. Whoever
@@ -30,6 +30,11 @@ import (
 // Any doubt leaves a mutex out, and it is then forgotten at a builtin as before. That goes for all of
 // them in a package that imports unsafe (which go:linkname and cgo need too) or has a function with no
 // Go body.
+//
+// An exported variable can only be guarded by a mutex that importers can lock, and that one may have another
+// name in any package. A mutex that guards nothing but exported variables is kept too, in the package that declares
+// it and in its importers, if the package does not unlock any mutex that it does not name (unlocksUnnamed) and the
+// other conditions hold there. What another package does with it is not seen.
 
 // mutexUses is what the package does with its variables, as far as soleNamed asks.
 type mutexUses struct {
@@ -37,6 +42,10 @@ type mutexUses struct {
 	loose map[*ssa.Global][]string // the parts of a variable with a use not known to be harmless
 	pkg   *ssa.Package
 	ops   map[ssa.Instruction]muCall // the calls of a mutex method on a variable by its own name
+	// unnamed: the package may unlock a mutex that it does not name.
+	unnamed bool
+	// private holds the mutexes that guard something other than exported package variables.
+	private map[types.Object]bool
 }
 
 type muCall struct {
@@ -115,8 +124,13 @@ func (st *state) exitLeaksForgetting(gs *guardState, fn *ssa.Function, before ma
 // One behind a pointer the variable holds is not: the pointer may have been copied. (No such path is
 // held today: stableLoad does not trust a load of a package variable.)
 func (u *mutexUses) soleNamed(g *ssa.Global, steps string) bool {
-	if u.all || g.Pkg != u.pkg || token.IsExported(g.Name()) || strings.Contains(steps, "*") {
+	if u.all || strings.Contains(steps, "*") {
 		return false
+	}
+	if g.Pkg != u.pkg || token.IsExported(g.Name()) {
+		if steps != "" || u.unnamed || u.private[g.Object()] {
+			return false
+		}
 	}
 	for _, part := range u.loose[g] {
 		if hasStepPrefix(steps, part) {
@@ -131,8 +145,13 @@ func (st *state) mutexUses(gs *guardState) *mutexUses {
 	if gs.uses != nil {
 		return gs.uses
 	}
-	u := &mutexUses{loose: map[*ssa.Global][]string{}, pkg: st.ssa.Pkg, ops: map[ssa.Instruction]muCall{}}
+	u := &mutexUses{loose: map[*ssa.Global][]string{}, pkg: st.ssa.Pkg, ops: map[ssa.Instruction]muCall{}, private: map[types.Object]bool{}}
 	gs.uses = u
+	for v, mu := range st.ix.Guarded {
+		if !v.Exported() || v.Pkg() == nil || v.Parent() != v.Pkg().Scope() {
+			u.private[mu] = true
+		}
+	}
 	for _, f := range st.pass.Files {
 		for _, imp := range f.Imports {
 			if path, err := strconv.Unquote(imp.Path.Value); err != nil || path == "unsafe" || path == "C" {
@@ -162,12 +181,63 @@ func (st *state) mutexUses(gs *guardState) *mutexUses {
 			if u.ops[ins].kind == opUnlock {
 				hasUnlock = true
 			}
+			u.unnamed = u.unnamed || st.unlocksUnnamed(ins)
 		})
 		if hasUnlock {
 			st.unlocksOwn(u, fn)
 		}
 	}
 	return u
+}
+
+// unlocksUnnamed reports whether ins may unlock, or make a function that may, a mutex that is a package variable
+// but is not named there. A field, an element and a local variable are no such mutex. A call of a function of
+// another package is not one either: callStep asks its summary.
+func (st *state) unlocksUnnamed(ins ssa.Instruction) bool {
+	unlock := func(fn *ssa.Function) bool {
+		obj, ok := fn.Object().(*types.Func)
+		return ok && (lockOps[obj.FullName()].kind == opUnlock || obj.FullName() == "(sync.Locker).Unlock")
+	}
+	var called *ssa.Function
+	if c, ok := ins.(ssa.CallInstruction); ok {
+		cc := c.Common()
+		if cc.IsInvoke() && (cc.Method.Name() == "Unlock" || cc.Method.Name() == "RUnlock") {
+			return true
+		}
+		called = cc.StaticCallee()
+		if called != nil && unlock(called) && len(cc.Args) > 0 && mayBeGlobal(cc.Args[0]) {
+			return true
+		}
+		if _, isGo := ins.(*ssa.Go); isGo && called != nil && !unlock(called) {
+			called = nil // it runs beside what follows, and callStep does not ask what it unlocks
+		}
+	}
+	if mc, ok := ins.(*ssa.MakeClosure); ok {
+		fn := mc.Fn.(*ssa.Function)
+		if fn.Synthetic != "" && unlock(fn) {
+			return mayBeGlobal(mc.Bindings[0])
+		}
+	}
+	var rands [8]*ssa.Value
+	for _, op := range ins.Operands(rands[:0]) {
+		fn, ok := (*op).(*ssa.Function)
+		if !ok || fn == called {
+			continue
+		}
+		if unlock(fn) || fn.Pkg != nil && fn.Pkg != st.ssa.Pkg && !isStdPath(fn.Pkg.Pkg.Path()) && st.summary(fn).releasesGlobal {
+			return true
+		}
+	}
+	return false
+}
+
+// mayBeGlobal reports whether the address v may be that of a package variable that v does not name.
+func mayBeGlobal(v ssa.Value) bool {
+	switch v.(type) {
+	case *ssa.Global, *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Alloc, *ssa.FreeVar:
+		return false
+	}
+	return true
 }
 
 // use records what ins does with v, the address of what is steps into g.

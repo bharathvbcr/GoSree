@@ -1609,3 +1609,22 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   take `c` with it if no write after it is seen, and a helper that writes `c` through an iterator
   (`for y := range slices.Values([]*T{c}) { y.N++ }`) is not seen to: that helper called
   after the `go` statement races and is not reported.
+- The review of 2026-12-27 found nine differences from `main` or wrong reports that no marker had. They are fixed, and the tests
+  are in `passes/ownership/marked_lines_test.go` and `quiet_test.go` (`tsub`). What is left of them:
+  - `each(t, f)`, where `each` only gives `f` to `t.Run`, runs `f` as `t.Run` does if `each` is in the package of the test. If
+    another package declares it, `f` is taken to run on another goroutine, and a write of a package variable in it is reported,
+    although nothing else runs (SAFE006; `cmd/bundle/main_test.go:46` in x/tools, by way of `packagestest.TestAll`).
+  - A type assertion rules out a package variable of another package that never holds the type. A variable that has a value at its
+    declaration, and that only a third package sets to a value of that type, is then not reported.
+  - What a handler, or a literal that one call starts several times, writes by a returned function, a function value, an iterator or a method value
+    is reported at the registration (SAFE002) if a function literal that is checked in place registers it.
+    Written directly in a declared function (`mux.HandleFunc("/", func(w, r) { adder(x)() })`) it is not reported, by `main` neither.
+    Where what a function value does is not known the write is assumed, so a handler that only reads by a function that
+    another package returned (`lib.Getter(x)()`) is reported in a literal, as `main` does.
+  - Package variables of a function or interface type are left out of that check: what such a value writes is its own.
+  - A handler that a literal in a callback passes on is reported also if it only reads what the function around the
+    callback owns, as it is without the inner literal.
+  - Between the `Lock` and the `Unlock` of an exported mutex that guards exported variables, a builtin no longer ends the lock. A
+    call of another package that may unlock package mutexes by its summary still does, for any mutex: `fmt.Sprint()`, which
+    may call a `String` method, before `lib.N++` is still a false SAFE009. An exported mutex that guards an unexported variable
+    is still taken to be released by a builtin.

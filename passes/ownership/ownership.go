@@ -208,6 +208,8 @@ type state struct {
 	mutatedGlobals map[*ssa.Global]bool
 	foreignWrites  []foreignWrite           // writes to variables of other packages (globals_foreign.go)
 	stores         map[*ssa.Function][]bool // storesTo
+	assigned       map[*ssa.Global]bool     // assignedGlobals, of every function
+	initRun        map[*ssa.Function]bool   // initFuncs, for heldAtInit
 	// globalFns are the functions collectGlobalMutations read; escapedGlobals is built from them
 	// the first time globalEscapes is asked, and is nil until then.
 	globalFns      []*ssa.Function
@@ -272,6 +274,8 @@ type state struct {
 	// effects and effectStack are for effectOf, effectIns for effectInstrs.
 	effects     map[effectKey]memEffect
 	effectStack []effectKey
+	effectsNow  map[effectKey]memEffect
+	effectOpen  int // the lowest place in effectStack of a question that a cycle left open
 	effectIns   map[*graph][]ssa.Instruction
 
 	// ifaceContracts caches InterfaceFact for local and imported named interfaces.
