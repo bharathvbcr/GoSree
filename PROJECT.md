@@ -165,7 +165,7 @@ A milestone is complete when its check command exits 0. The stress suite takes m
 │   ├── gosree-corpus/      # Race corpus & real-world module evaluation engine
 │   └── gosree-docgen/      # Deterministic documentation fact-block sync tool (-check / -write)
 ├── cap/                    # Zero-cost generic type aliases (type Mut[T] = *T)
-├── internal/               # 11 internal packages
+├── internal/               # 12 internal packages
 │   ├── alias/              # Per-function Steensgaard unification alias graph
 │   ├── annot/              # Directive parser (//gosree: prefix); stale/ reports unused escape hatches
 │   ├── compilebridge/      # Erased generic type-alias compiler bridge prototype
@@ -176,7 +176,8 @@ A milestone is complete when its check command exits 0. The stress suite takes m
 │   ├── pipeline/           # Canonical analyzer pipeline and CLI exit-code contract
 │   ├── sharedstd/          # Shared standard-library test loader and analysis harness
 │   ├── spawners/           # Shared catalog of callback-spawning standard-library functions
-│   └── ssautil/            # Shared SSA traversal and root-resolution helpers
+│   ├── ssautil/            # Shared SSA traversal and root-resolution helpers
+│   └── stdlib/             # Active GOROOT resolution and standard-library package detection
 ├── passes/
 │   ├── unsafeban/          # SAFE001 ban on unsafe operations
 │   ├── borrow/             # Second-class borrow checker pass (BORROW001-004)

@@ -28,12 +28,12 @@ func TestCollectCanonicalFacts(t *testing.T) {
 	if got := len(facts.CapContracts); got != 29 {
 		t.Errorf("len(CapContracts) = %d, want 29", got)
 	}
-	if got := len(facts.InternalPackages); got != 11 {
+	if got := len(facts.InternalPackages); got != 12 {
 		names := make([]string, 0, len(facts.InternalPackages))
 		for _, p := range facts.InternalPackages {
 			names = append(names, p.Name)
 		}
-		t.Errorf("len(InternalPackages) = %d, want 11 (%v)", got, names)
+		t.Errorf("len(InternalPackages) = %d, want 12 (%v)", got, names)
 	}
 	if got := len(facts.OpenScaleBugs); got != 0 {
 		t.Errorf("len(OpenScaleBugs) = %d, want 0 (%v)", got, facts.OpenScaleBugs)

@@ -422,10 +422,6 @@ func isToolchainCommand(goFiles []string, cleanRoot string) bool {
 	return true
 }
 
-func isStandardImportPath(pkgPath string) bool {
-	return stdlib.IsStandardImportPath(pkgPath)
-}
-
 func isStdlibPackage(pkgPath, cleanRoot string) bool {
 	return stdlib.IsPackage(pkgPath, cleanRoot)
 }

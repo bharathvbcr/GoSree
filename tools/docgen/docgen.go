@@ -110,6 +110,7 @@ var internalPkgDescriptions = map[string]string{
 	"sharedstd":     "Shared standard-library test loader and analysis harness",
 	"spawners":      "Shared catalog of callback-spawning standard-library functions",
 	"ssautil":       "Shared SSA traversal and root-resolution helpers",
+	"stdlib":        "Active GOROOT resolution and standard-library package detection",
 }
 
 // Collect derives canonical facts from the repository at repoRoot.
@@ -528,7 +529,7 @@ func SyncContent(relPath, content string, expectedIDs []string, facts *Facts) (s
 			})
 			continue
 		}
-		if strings.Index(updated[beginIdx+len(begin):], begin) >= 0 {
+		if strings.Contains(updated[beginIdx+len(begin):], begin) {
 			return "", nil, fmt.Errorf("%s: duplicate begin marker for %q", relPath, id)
 		}
 
