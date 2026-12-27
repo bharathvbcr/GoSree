@@ -21,7 +21,7 @@ import (
 // the two is a store. Handing p on, or using a part of it that the goroutine leaves alone, is none.
 //
 // Two conditions that exclude each other, or a wait that is not seen, would make such a report wrong. So only
-// what is executed for certain counts, and only if nothing on the way may wait (follow): in Apply, in start, on
+// what is executed for certain counts, and only if nothing on the way may wait (straight): in Apply, in start, on
 // the goroutine up to its use, and in the caller from the call to its use. The one branch that is followed is on
 // an error, to where there is none. All else is left as it was before.
 
@@ -63,10 +63,10 @@ func readHandovers(data []byte) ([]handover, []byte, error) {
 	return hs, data, nil
 }
 
-// follow calls visit for the instructions that are executed for certain from number i of block b on: up to a
+// straight calls visit for the instructions that are executed for certain from number i of block b on: up to a
 // branch for which side returns nil, or a block that is reached in another way too, as a loop is. It returns the
 // return it gets to, or nil if it does not or if visit returned false.
-func follow(b *ssa.BasicBlock, i int, side func(*ssa.If) *ssa.BasicBlock, visit func(ssa.Instruction) bool) *ssa.Return {
+func straight(b *ssa.BasicBlock, i int, side func(*ssa.If) *ssa.BasicBlock, visit func(ssa.Instruction) bool) *ssa.Return {
 	for {
 		for _, ins := range b.Instrs[i:] {
 			if !visit(ins) {
@@ -139,7 +139,7 @@ func (st *state) surely(fn *ssa.Function, visit func(ssa.CallInstruction) bool) 
 		}
 		return nil
 	}
-	ret := follow(fn.Blocks[0], 0, side, func(ins ssa.Instruction) bool {
+	ret := straight(fn.Blocks[0], 0, side, func(ins ssa.Instruction) bool {
 		if _, deferred := ins.(*ssa.Defer); deferred {
 			return false
 		}
@@ -375,7 +375,7 @@ func (st *state) effects(ins ssa.Instruction, v ssa.Value, open map[paramOf]bool
 	in := func(fn *ssa.Function, v ssa.Value) {
 		if key := (paramOf{fn, v}); len(fn.Blocks) > 0 && !open[key] {
 			open[key] = true
-			follow(fn.Blocks[0], 0, noSide, func(ins ssa.Instruction) bool {
+			straight(fn.Blocks[0], 0, noSide, func(ins ssa.Instruction) bool {
 				if st.mayWait(ins) {
 					return false
 				}
@@ -514,7 +514,7 @@ func (st *state) checkHandover(call *ssa.Call, h handedTo) {
 		return nil
 	}
 	st.transferMuted, st.transferAt = false, call.Pos()
-	follow(call.Block(), ssautil.IndexIn(call)+1, side, func(ins ssa.Instruction) bool {
+	straight(call.Block(), ssautil.IndexIn(call)+1, side, func(ins ssa.Instruction) bool {
 		var as []touch
 		if next, ok := ins.(*ssa.Call); ok {
 			for _, o := range st.handedOver(next) {

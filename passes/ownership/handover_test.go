@@ -883,6 +883,18 @@ func k6(p *pool, b bool) {
 	j.M++
 	j.N++
 }
+
+func start(j *J) { go func() { j.N++ }() } // want "SAFE002"
+
+func k7(b bool) {
+	j := &J{}
+	f := start
+	if b {
+		f = work
+	}
+	lib2.Apply(f, j)
+	j.N++
+}
 `,
 	})
 	if err != nil {
