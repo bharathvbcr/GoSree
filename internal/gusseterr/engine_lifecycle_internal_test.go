@@ -14,57 +14,18 @@ import (
 	"github.com/bharathvbcr/gusset"
 )
 
-type fakeBuffer struct {
-	mu    sync.Mutex
-	data  []byte
-	freed bool
-}
-
-func (b *fakeBuffer) Bytes() []byte {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.freed {
-		return nil
-	}
-	return b.data
-}
-
-func (b *fakeBuffer) Free() error {
-	b.mu.Lock()
-	b.freed = true
-	b.mu.Unlock()
-	return nil
-}
-
 type fakeHandle struct {
-	callFn       func(ctx context.Context, payload []byte) ([]byte, error)
-	newBufferFn  func(size int) (engineBuffer, error)
-	callBufferFn func(ctx context.Context, in engineBuffer) (engineBuffer, error)
-	closeFn      func() error
+	callBytesFn func(ctx context.Context, payload []byte) ([]byte, error)
+	closeFn     func() error
 
 	closeCalls atomic.Int32
 }
 
-func (h *fakeHandle) Call(ctx context.Context, payload []byte) ([]byte, error) {
-	if h.callFn != nil {
-		return h.callFn(ctx, payload)
+func (h *fakeHandle) CallBytes(ctx context.Context, payload []byte) ([]byte, error) {
+	if h.callBytesFn != nil {
+		return h.callBytesFn(ctx, payload)
 	}
 	return append([]byte(nil), payload...), nil
-}
-
-func (h *fakeHandle) NewBuffer(size int) (engineBuffer, error) {
-	if h.newBufferFn != nil {
-		return h.newBufferFn(size)
-	}
-	return &fakeBuffer{data: make([]byte, size)}, nil
-}
-
-func (h *fakeHandle) CallBuffer(ctx context.Context, in engineBuffer) (engineBuffer, error) {
-	if h.callBufferFn != nil {
-		return h.callBufferFn(ctx, in)
-	}
-	src := in.Bytes()
-	return &fakeBuffer{data: append([]byte(nil), src...)}, nil
 }
 
 func (h *fakeHandle) Close() error {
@@ -98,7 +59,7 @@ func isolateEngineState(t *testing.T) {
 	})
 }
 
-func TestEngineLifecycle_RetiredCloseDoesNotBlockReplacementWithBuffer(t *testing.T) {
+func TestEngineLifecycle_RetiredCloseDoesNotBlockReplacementCallBytes(t *testing.T) {
 	isolateEngineState(t)
 
 	closeStarted := make(chan struct{})
@@ -106,7 +67,7 @@ func TestEngineLifecycle_RetiredCloseDoesNotBlockReplacementWithBuffer(t *testin
 	closeDone := make(chan struct{})
 
 	h1 := &fakeHandle{
-		callFn: func(_ context.Context, _ []byte) ([]byte, error) {
+		callBytesFn: func(_ context.Context, _ []byte) ([]byte, error) {
 			return nil, gusset.ErrPanic
 		},
 		closeFn: func() error {
@@ -141,9 +102,8 @@ func TestEngineLifecycle_RetiredCloseDoesNotBlockReplacementWithBuffer(t *testin
 		t.Fatal("retired handle did not enter Close")
 	}
 
-	// Send a large frame (> maxInlineFrame) so roundTrip exercises withBuffer on the
-	// replacement handle while h1.Close() is still blocked holding h1.bufferMem.Lock().
-	largeFrame := bytes.Repeat([]byte("A"), maxInlineFrame+128)
+	// Send a large frame (> gusset.MaxInlineBytes) while h1.Close() is still blocked.
+	largeFrame := bytes.Repeat([]byte("A"), gusset.MaxInlineBytes+128)
 	done := make(chan struct{})
 	var got []byte
 	var solveErr error
@@ -156,7 +116,7 @@ func TestEngineLifecycle_RetiredCloseDoesNotBlockReplacementWithBuffer(t *testin
 	case <-done:
 	case <-time.After(2 * time.Second):
 		close(releaseClose)
-		t.Fatal("replacement handle blocked in withBuffer while retired handle was closing")
+		t.Fatal("replacement handle blocked in CallBytes while retired handle was closing")
 	}
 
 	if solveErr != nil {
@@ -186,69 +146,35 @@ func TestEngineLifecycle_RetiredCloseDoesNotBlockReplacementWithBuffer(t *testin
 	}
 }
 
-func TestEngineLifecycle_WithBufferExcludesCloseOnSameHandle(t *testing.T) {
+func TestEngineLifecycle_DisallowedOpcodeRejected(t *testing.T) {
 	isolateEngineState(t)
+	t.Cleanup(func() { _ = Close() })
 
-	closeStarted := make(chan struct{})
-	closeDone := make(chan struct{})
-	h1 := &fakeHandle{
-		closeFn: func() error {
-			close(closeStarted)
-			return nil
-		},
-	}
-	mh := &managedHandle{engineHandle: h1}
-	current.Store(mh)
-
-	buf := &fakeBuffer{data: []byte("payload")}
-	entered := make(chan struct{})
-	releaseCopy := make(chan struct{})
-	copyDone := make(chan bool, 1)
-
-	go func() {
-		ok := withBuffer(mh, buf, func(src []byte) bool {
-			close(entered)
-			<-releaseCopy
-			return string(src) == "payload"
-		})
-		copyDone <- ok
-	}()
-
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("withBuffer did not enter callback")
+	frame, err := EncodePackage(nil)
+	if err != nil {
+		t.Fatalf("EncodePackage(nil): %v", err)
 	}
 
-	go func() {
-		defer close(closeDone)
-		_ = closeHandle(mh)
-	}()
-
-	select {
-	case <-closeStarted:
-		close(releaseCopy)
-		t.Fatal("closeHandle called h.Close() while withBuffer still held RLock")
-	case <-time.After(50 * time.Millisecond):
+	// Disallowed opcode (including the self-test panic opcode) must be rejected
+	// by gusset.WithAllowedOpcodes(opcodeSolve) before crossing FFI.
+	badCtx := gusset.ContextWithOpcode(context.Background(), opcodeSelfTestPanic)
+	if _, err := SolveFrame(badCtx, frame); !errors.Is(err, gusset.ErrOpcodeNotAllowed) {
+		t.Fatalf("SolveFrame with opcodeSelfTestPanic err = %v, want ErrOpcodeNotAllowed", err)
 	}
 
-	close(releaseCopy)
-	if ok := <-copyDone; !ok {
-		t.Fatal("withBuffer callback returned false, want true")
+	// Large frames (> gusset.MaxInlineBytes) carrying a disallowed opcode must also be rejected.
+	largeFrame := bytes.Repeat([]byte("A"), gusset.MaxInlineBytes+128)
+	if _, err := SolveFrame(badCtx, largeFrame); !errors.Is(err, gusset.ErrOpcodeNotAllowed) {
+		t.Fatalf("SolveFrame large frame with opcodeSelfTestPanic err = %v, want ErrOpcodeNotAllowed", err)
 	}
 
-	select {
-	case <-closeStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("closeHandle did not call h.Close() after withBuffer returned")
+	// Rejecting a disallowed opcode must not poison or retire the shared handle,
+	// and both explicit opcodeSolve and default contexts must continue to succeed.
+	if _, err := SolveFrame(gusset.ContextWithOpcode(context.Background(), opcodeSolve), frame); err != nil {
+		t.Fatalf("SolveFrame with opcodeSolve err = %v, want nil", err)
 	}
-	select {
-	case <-closeDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("closeHandle did not return")
-	}
-	if got := h1.closeCalls.Load(); got != 1 {
-		t.Fatalf("h1 Close calls = %d, want 1", got)
+	if _, err := SolveFrame(context.Background(), frame); err != nil {
+		t.Fatalf("SolveFrame with default context err = %v, want nil", err)
 	}
 }
 
@@ -366,7 +292,7 @@ func TestEngineLifecycle_ConcurrentRetireCloseShutdownClosesAtMostOnce(t *testin
 			t.Fatalf("iter %d: sharedHandle() err = %v", iter, err)
 		}
 
-		largeFrame := bytes.Repeat([]byte("B"), maxInlineFrame+64)
+		largeFrame := bytes.Repeat([]byte("B"), gusset.MaxInlineBytes+64)
 		var wg sync.WaitGroup
 		start := make(chan struct{})
 
