@@ -47,6 +47,9 @@ type compileArgs struct {
 	buildID      string
 	std          bool
 	versionQuery bool
+	race         bool
+	msan         bool
+	asan         bool
 	goFiles      []string
 	// notSource holds the positional arguments that do not name a .go file. The compiler reads every
 	// positional argument as Go source, whatever its name, so the gate refuses these.
@@ -114,9 +117,9 @@ func parseCompileArgs(args []string) compileArgs {
 				switch flagName {
 				case "-V":
 					ca.versionQuery = true
-				case "-std":
+				case "-std", "-race", "-msan", "-asan":
 					if b, err := strconv.ParseBool(val); err == nil {
-						ca.std = b
+						ca.setBool(flagName, b)
 					}
 				case "-p":
 					ca.pkgPath = val
@@ -131,8 +134,7 @@ func parseCompileArgs(args []string) compileArgs {
 				}
 				continue
 			}
-			if norm == "-std" {
-				ca.std = true
+			if ca.setBool(norm, true) {
 				continue
 			}
 			if norm == "-V" {
@@ -161,6 +163,23 @@ func parseCompileArgs(args []string) compileArgs {
 		break
 	}
 	return ca
+}
+
+// setBool sets the boolean flag name to v and reports whether the gate uses that flag.
+func (ca *compileArgs) setBool(name string, v bool) bool {
+	switch name {
+	case "-std":
+		ca.std = v
+	case "-race":
+		ca.race = v
+	case "-msan":
+		ca.msan = v
+	case "-asan":
+		ca.asan = v
+	default:
+		return false
+	}
+	return true
 }
 
 // addSources records positional arguments. "@name" is a response file the compiler expands into more
@@ -444,10 +463,17 @@ func goCommand(goroot string) string {
 }
 
 // listExports asks the go command for the files with the export data of the packages pkgPaths, by
-// package path.
-func listExports(goroot string, pkgPaths []string) (map[string]string, error) {
-	args := append([]string{"list", "-export", "-f", "{{.ImportPath}}={{.Export}}", "--"}, pkgPaths...)
-	cmd := exec.Command(goCommand(goroot), args...)
+// package path, in the build that ca is a step of. The sanitizer flags of that build decide whether
+// runtime/asan and runtime/msan exist. The compiler is told of them, but not of -tags.
+func listExports(goroot string, ca compileArgs, pkgPaths []string) (map[string]string, error) {
+	args := []string{
+		"list", "-export", "-f", "{{.ImportPath}}={{.Export}}",
+		fmt.Sprintf("-race=%t", ca.race), fmt.Sprintf("-msan=%t", ca.msan), fmt.Sprintf("-asan=%t", ca.asan),
+		// GOFLAGS can hold flags meant for other commands. Undo those that change what this one prints.
+		"-json=false", "-n=false", "-m=false", "-find=false", "-test=false", "-u=false", "-versions=false", "-retracted=false", "-reuse=",
+		"--",
+	}
+	cmd := exec.Command(goCommand(goroot), append(args, pkgPaths...)...)
 	cmd.Env = cleanEnv()
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -466,12 +492,12 @@ func listExports(goroot string, pkgPaths []string) (map[string]string, error) {
 
 // synthesizeStdVetx writes the .vetx files of standard library packages whose archives have no type
 // information for other tools: dst has the path of the file to write for each package path.
-func synthesizeStdVetx(goroot string, dst map[string]string) error {
+func synthesizeStdVetx(goroot string, ca compileArgs, dst map[string]string) error {
 	if len(dst) == 0 {
 		return nil
 	}
 	pkgPaths := slices.Sorted(maps.Keys(dst))
-	exports, err := listExports(goroot, pkgPaths)
+	exports, err := listExports(goroot, ca, pkgPaths)
 	if err != nil {
 		return fmt.Errorf("failed to prepare export data for %q: %w", pkgPaths, err)
 	}
@@ -568,14 +594,14 @@ func sidecarPath(ca compileArgs, fingerprint, cacheDir string) string {
 
 // resolveImportsWithoutImportCfg handles direct `compile` invocations that do
 // not pass -importcfg (such as standalone unit tests) by parsing imports from
-// goFiles and resolving standard library export archives via `go list -export`.
-func resolveImportsWithoutImportCfg(goFiles []string, goroot string) (map[string]string, map[string]string, error) {
+// ca.goFiles and resolving standard library export archives via `go list -export`.
+func resolveImportsWithoutImportCfg(ca compileArgs, goroot string) (map[string]string, map[string]string, error) {
 	importMap := make(map[string]string)
 	pkgFiles := make(map[string]string)
 	fset := token.NewFileSet()
 
 	needSet := make(map[string]bool)
-	for _, f := range goFiles {
+	for _, f := range ca.goFiles {
 		astFile, err := parser.ParseFile(fset, f, nil, parser.ImportsOnly)
 		if err != nil {
 			// Let unitchecker report the syntax error cleanly.
@@ -610,7 +636,7 @@ func resolveImportsWithoutImportCfg(goFiles []string, goroot string) (map[string
 		return importMap, pkgFiles, nil
 	}
 
-	exports, err := listExports(goroot, stdNeed)
+	exports, err := listExports(goroot, ca, stdNeed)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to resolve standard library exports without -importcfg: %w", err)
 	}
@@ -643,7 +669,7 @@ func buildUnitcheckerConfig(
 			return nil, err
 		}
 	} else {
-		importMap, pkgFiles, err = resolveImportsWithoutImportCfg(ca.goFiles, goroot)
+		importMap, pkgFiles, err = resolveImportsWithoutImportCfg(ca, goroot)
 		if err != nil {
 			return nil, err
 		}
@@ -713,7 +739,7 @@ func buildUnitcheckerConfig(
 			dep, archivePath, cachedPath,
 		)
 	}
-	if err := synthesizeStdVetx(goroot, stdVetx); err != nil {
+	if err := synthesizeStdVetx(goroot, ca, stdVetx); err != nil {
 		return nil, err
 	}
 
