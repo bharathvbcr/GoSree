@@ -40,7 +40,7 @@ flowchart TD
         O2["Fork-join synchronization recovery (sync.WaitGroup, channel join)"]
         O3["\\imm (deeply immutable): transitive verification & lock-free sharing (SAFE005)"]
         O4["\\mub / \\rob: thread-confinement & escape ban (CAP003)"]
-        O5["Mutex lockset must-analysis (SAFE009), handler writes (SAFE008) & atomic discipline (SAFE010)"]
+        O5["Mutex lockset must-analysis (SAFE009), handler writes (SAFE008), atomic discipline (SAFE010) & interface promises (SAFE011)"]
         O1 --> O2
         O3 --> O4 --> O5
     end
@@ -134,7 +134,7 @@ Every feature is listed with the milestone it belongs to and the command that ch
 | 38 | Featherweight GoSree Formal Calculus | Go reference model of the container hook rules (`internal/formal`) and machine-checked Lean 4 specification (`specs/FeatherweightGoSree.lean`, verified under `leanprover/lean4:v4.16.0` + `lean4checker --fresh`); not used by the analyzers | M2 | `go test ./internal/formal` |
 | 39 | Cross-Package Unsafe Ban Detection | `passes/unsafeban` detects cross-package `unsafe.Pointer` exposure via type aliases, function signatures, variables, maps, and interface methods (`SAFE001`) | M1 | `go test ./passes/unsafeban` |
 | 40 | Lockset Fixpoint Convergence & Alias Union-by-Size | `passes/ownership` implements path-prefix widening, DAG post-order worklist, and union-by-size in alias graphs, preventing self-hosting CPU hangs and nondeterminism | M2 | `go test ./passes/ownership` |
-| 41 | Build Gate (`cmd/gosree-gate`) | `go build -toolexec` wrapper: analyses every non-standard-library package before it is compiled and stops the build on findings or a failed analysis (the compile step exits 3, `go build` exits 1); `-std` and symlinks cannot exempt user code; needs `-a` or its own `GOCACHE` to see cached packages ([Tooling §1.6](docs/TOOLING_AND_ERASURE.md#16-build-gate-cmdgosree-gate)) | M5 | `go test ./cmd/gosree-gate ./tests/gates` |
+| 41 | Build Gate (`cmd/gosree-gate`) | `go build -toolexec` wrapper: analyses every non-standard-library package before it is compiled and stops the build on findings or a failed analysis (the compile step exits 3, `go build` exits 1); `-std` and symlinks cannot exempt user code; salts `compile -V=full` so gated builds never reuse ungated `GOCACHE` entries without requiring `-a` or a separate `GOCACHE` ([Tooling §1.6](docs/TOOLING_AND_ERASURE.md#16-build-gate-cmdgosree-gate)) | M5 | `go test ./cmd/gosree-gate ./tests/gates` |
 | 42 | Sync Primitive Protocol Pass (`passes/syncproto`) | Static protocol safety for channels (`SYNC001`: concurrent send-vs-close and double-close), non-copyable `sync`/`sync/atomic` primitives (`SYNC002`: shared overwrite and by-value copy), and `sync.WaitGroup` (`SYNC003`: child `Add` racing with `Wait` without a barrier), and `sync.Mutex`/`sync.RWMutex` (`SYNC004`: a second `Lock`, or an `Unlock` of what is not locked), with bounded interprocedural `FuncFact` summaries and `//gosree:unsafe` support | M5 | `go test ./passes/syncproto` |
 
 ---
@@ -155,28 +155,36 @@ A milestone is complete when its check command exits 0. The stress suite takes m
 
 ## Code Layout
 
+<!-- gosree:begin project-code-layout -->
 ```text
 .
 ├── cmd/
 │   ├── gosree/             # Multichecker CLI (go vet -vettool) with exit-code and flag preflight
 │   ├── gosree-gate/        # go build -toolexec gate: stops the compile on findings
 │   ├── gosree-erase/       # AST zero-cost erasure tool
-│   └── gosree-corpus/      # Race corpus & real-world module evaluation engine
+│   ├── gosree-corpus/      # Race corpus & real-world module evaluation engine
+│   └── gosree-docgen/      # Deterministic documentation fact-block sync tool (-check / -write)
 ├── cap/                    # Zero-cost generic type aliases (type Mut[T] = *T)
-├── internal/
+├── internal/               # 11 internal packages
+│   ├── alias/              # Per-function Steensgaard unification alias graph
 │   ├── annot/              # Directive parser (//gosree: prefix); stale/ reports unused escape hatches
+│   ├── compilebridge/      # Erased generic type-alias compiler bridge prototype
 │   ├── formal/             # Go reference model of the container hook rules (not used by the analyzers)
 │   ├── goload/             # go/packages loads with the go command that a directory selects
 │   ├── gusseterr/          # Error-solver wire format, Gusset engine (unix and cgo), pure-Go oracle
-│   └── kinds/              # Type classification & immutability helpers
+│   ├── kinds/              # Type classification, shareable overrides & immutability helpers
+│   ├── pipeline/           # Canonical analyzer pipeline and CLI exit-code contract
+│   ├── sharedstd/          # Shared standard-library test loader and analysis harness
+│   ├── spawners/           # Shared catalog of callback-spawning standard-library functions
+│   └── ssautil/            # Shared SSA traversal and root-resolution helpers
 ├── passes/
 │   ├── unsafeban/          # SAFE001 ban on unsafe operations
 │   ├── borrow/             # Second-class borrow checker pass (BORROW001-004)
-│   ├── ownership/          # Reference capabilities & concurrency pass (SAFE002-010, CAP003)
+│   ├── ownership/          # Reference capabilities & concurrency pass (SAFE002-SAFE011, CAP003)
 │   ├── errcheck/           # Error-discipline pass safeerr (ERR001-005)
 │   └── syncproto/          # Sync primitive protocol pass (SYNC001-004)
 ├── rust/                   # Cargo workspace: gosree-errsolve (solver), gusset-engine (libgusset.a for Gusset)
-├── specs/                  # Lean 4 sketch of the hook rules (not machine-checked)
+├── specs/                  # Machine-checked Lean 4 proofs (leanprover/lean4:v4.16.0, verified in CI with lean4checker --fresh for FeatherweightGoSree, ErrSolveSoundness)
 ├── tests/
 │   ├── e2e/                # Dual-track 4-tier acceptance test suite (12 top-level Go tests)
 │   ├── gates/              # Real go build -toolexec and go vet runs of the gate and the driver
@@ -192,6 +200,7 @@ A milestone is complete when its check command exits 0. The stress suite takes m
     ├── ERROR_DISCIPLINE.md
     └── TOOLING_AND_ERASURE.md
 ```
+<!-- gosree:end project-code-layout -->
 
 ## Build Prerequisites
 
