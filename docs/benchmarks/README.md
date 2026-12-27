@@ -6,7 +6,7 @@ This directory holds benchmark methodology and recorded results.
 
 ### Committed reports
 
-- [`solver-ab-2026-12-27.txt`](solver-ab-2026-12-27.txt) — `BenchmarkSolvePackageAB` 6-run idle sweep across all 10 package sizes and all 4 execution modes (`/SolveFrame/`, `/EndToEndSolve/`, `/ParallelSolveFrame/`, `/ParallelEndToEndSolve/`), with `benchstat` median/spread summary, `frame-B`, and `rust-live-B` telemetry.
+- [`solver-ab-2026-12-27.txt`](solver-ab-2026-12-27.txt) — `BenchmarkSolvePackageAB` 6-run idle sweep across all 10 package sizes and all 4 execution modes (`/SolveFrame/`, `/EndToEndSolve/`, `/ParallelSolveFrame/`, `/ParallelEndToEndSolve/`), with `benchstat` median/spread summary, `frame-B`, and `rust-live-B` telemetry. Recorded with gusset `58c8f30`, before every frame went through `Handle.CallBytes`, so its native figures are for the old transport.
 
 ### Benchmark suites
 
