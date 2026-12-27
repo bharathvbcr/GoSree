@@ -17,7 +17,7 @@ import (
 //
 //   - onceWrite: what the function given to (*sync.Once).Do writes. It runs once, and every Do of that Once
 //     returns after it, so there is no race on a field or variable that only it writes and that everything
-//     else uses after a Do of the same Once. The Once is held by value, in a field, a package variable or a
+//     else only reads (see onlyRead), after a Do of the same Once. The Once is held by value, in a field, a package variable or a
 //     local variable, and nothing but Do is called on it: a *sync.Once can be replaced, and then its function
 //     runs again.
 //   - lockedWrite: what a function literal writes to a field under a mutex of the same struct, when every use
@@ -67,15 +67,13 @@ type fieldGuard struct {
 }
 
 type onceField struct {
-	f    *types.Var
-	rel  onceRel
-	deep bool // the memory the field points to is asked about, not only the field
+	f   *types.Var
+	rel onceRel
 }
 
 type onceCell struct {
 	cell *ssa.Alloc
 	rel  onceRel
-	deep bool
 }
 
 // onceIndex is what the package does with its fields and functions. It is built for the first write that
@@ -128,8 +126,8 @@ func (x *onceIndex) callsIn(fn *ssa.Function) []*ssa.Call {
 	return calls
 }
 
-// structUse is an instruction that reads or writes a whole value of type t at addr, or gives it, or something
-// that leads to it, to reflection.
+// structUse is an instruction that reads or writes a whole value of type t at addr, or in the slice addr, or
+// gives it, or something that leads to it, to reflection.
 type structUse struct {
 	ins     ssa.Instruction
 	addr    ssa.Value
@@ -216,7 +214,17 @@ func (x *onceIndex) add(st *state, ins ssa.Instruction) {
 			x.structs = append(x.structs, structUse{i, i.X, i.X.Type(), true})
 		}
 	case ssa.CallInstruction:
-		if cc := i.Common(); cc.IsInvoke() {
+		cc := i.Common()
+		if callee := cc.StaticCallee(); callee == nil || callee.Pkg != st.ssa.Pkg || callee.Origin() != nil {
+			// append, copy, clear and slices.Clone copy or overwrite the elements of what they are given, and
+			// so may any function that is not looked at here.
+			for _, a := range cc.Args {
+				if t := copiedElem(a.Type()); t != nil && composite(t) && !lenOrCap(cc) {
+					x.structs = append(x.structs, structUse{ins: ins, addr: a, t: t})
+				}
+			}
+		}
+		if cc.IsInvoke() {
 			x.invoked[cc.Method.Name()] = true
 		} else if once, _, ok := onceDo(i); ok {
 			if p, ok := onceVariable(once); ok && !slices.Contains(x.fixed, p) {
@@ -250,6 +258,33 @@ func (x *onceIndex) add(st *state, ins ssa.Instruction) {
 			}
 		}
 	}
+}
+
+// copiedElem returns the type of what a call that is given a t may copy as a whole: the elements of a slice or an
+// array that t is or points to, or those of the slices in it (slices.Concat). It returns nil for other types.
+func copiedElem(t types.Type) types.Type {
+	if p, ok := t.Underlying().(*types.Pointer); ok {
+		t = p.Elem()
+		if a, ok := t.Underlying().(*types.Array); ok {
+			return a.Elem()
+		}
+	}
+	var elem types.Type
+	for seen := map[types.Type]bool{}; !seen[t]; { // type list []list
+		seen[t] = true
+		s, ok := t.Underlying().(*types.Slice)
+		if !ok {
+			break
+		}
+		elem = s.Elem()
+		t = elem
+	}
+	return elem
+}
+
+func lenOrCap(cc *ssa.CallCommon) bool {
+	b, ok := cc.Value.(*ssa.Builtin)
+	return ok && (b.Name() == "len" || b.Name() == "cap")
 }
 
 // useAt says what ins does with the function v, which mc made when it is not nil.
@@ -551,7 +586,7 @@ func (st *state) onceWrite(fn *ssa.Function, v ssa.Value) bool {
 			}
 		}
 		for _, rel := range rels {
-			if x.onlyInOnce(fn, base, rel, map[atPath]bool{}) && x.onceField(st, onceField{f, rel, loads > 0}, fa.X.Type()) && (loads == 0 || x.storesNew(f, fa.X.Type())) {
+			if x.onlyInOnce(fn, base, rel, map[atPath]bool{}) && x.onceField(st, onceField{f, rel}, fa.X.Type()) && (loads == 0 || x.storesNew(f, fa.X.Type())) {
 				return true
 			}
 		}
@@ -567,7 +602,7 @@ func (st *state) onceWrite(fn *ssa.Function, v ssa.Value) bool {
 				}
 			}
 			rel := onceRel{fixed: p}
-			if x.onlyInOnce(fn, base, rel, map[atPath]bool{}) && x.onceCell(st, onceCell{cell, rel, loads > 0}) && (loads == 0 || cellStoresNew(cell)) {
+			if x.onlyInOnce(fn, base, rel, map[atPath]bool{}) && x.onceCell(st, onceCell{cell, rel}) && (loads == 0 || cellStoresNew(cell)) {
 				return true
 			}
 		}
@@ -611,8 +646,8 @@ func (st *state) eachField(v ssa.Value, field func(fa *ssa.FieldAddr, f *types.V
 	}
 }
 
-// onceField reports whether every use of the field comes after a Do of the Once, is in it and keeps nothing,
-// or is made before anything else can see the struct. owner is a pointer to the struct that has it.
+// onceField reports whether every use of the field only reads and comes after a Do of the Once, is in it and
+// keeps nothing, or is made before anything else can see the struct. owner is a pointer to the struct that has it.
 func (x *onceIndex) onceField(st *state, k onceField, owner types.Type) bool {
 	if ok, known := x.onceFields[k]; known {
 		return ok
@@ -627,19 +662,74 @@ func (x *onceIndex) onceField(st *state, k onceField, owner types.Type) bool {
 			return true
 		}
 		if x.onlyInOnce(fa.Parent(), base, k.rel, map[atPath]bool{}) {
-			return !direct(fa, k.deep, st.whileDone())
+			return !direct(fa, st.whileDone())
 		}
-		return !x.afterOnce(fa, fa.Parent(), base, k.rel, false, map[atPath]bool{})
+		return !st.onlyRead(fa) || !x.afterOnce(fa, fa.Parent(), base, k.rel, false, map[atPath]bool{})
 	})
 	x.onceFields[k] = ok
 	return ok
 }
 
+// onlyRead reports whether the memory at address v, and all memory that a value read from it leads to, is only
+// read in this function and in what it calls, and is not kept or given to anyone who may write it later.
+func (st *state) onlyRead(v ssa.Value) bool { return st.onlyReadIn(v, map[ssa.Value]bool{}) }
+
+func (st *state) onlyReadIn(v ssa.Value, seen map[ssa.Value]bool) bool {
+	if seen[v] {
+		return true
+	}
+	seen[v] = true
+	return !slices.ContainsFunc(*v.Referrers(), func(ref ssa.Instruction) bool { return !st.onlyReads(ref, v, seen) })
+}
+
+// onlyReads is onlyRead for one use of v, an address or a value read from one.
+func (st *state) onlyReads(ref ssa.Instruction, v ssa.Value, seen map[ssa.Value]bool) bool {
+	switch r := ref.(type) {
+	case *ssa.DebugRef, *ssa.BinOp:
+		return true
+	case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Slice:
+		return st.onlyReadIn(r.(ssa.Value), seen)
+	case *ssa.UnOp, *ssa.Field, *ssa.Index, *ssa.Lookup, *ssa.Range, *ssa.Next, *ssa.Extract, *ssa.Phi,
+		*ssa.ChangeType, *ssa.Convert, *ssa.ChangeInterface, *ssa.MakeInterface, *ssa.TypeAssert:
+		// Nothing writes what a shareable value leads to: a string, an error, a *regexp.Regexp.
+		val := r.(ssa.Value)
+		return st.cls.Shareable(val.Type()) || st.onlyReadIn(val, seen)
+	case *ssa.Call:
+		if _, ok := r.Call.Value.(*ssa.Builtin); ok {
+			return lenOrCap(&r.Call)
+		}
+		callee := r.Call.StaticCallee()
+		if callee == nil {
+			return false
+		}
+		sum := st.summary(callee)
+		for i, a := range r.Call.Args {
+			if a == v && !st.cls.Shareable(a.Type()) && (sum.writes(i) || sum.leaks(i) || sum.linked(i)) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// linked reports whether calling the function may join argument i with a result or another argument.
+func (s *summary) linked(i int) bool {
+	return slices.ContainsFunc(s.links, func(l Link) bool { return l.A == i || l.B == i })
+}
+
 // whileDone allows what direct asks about in the function of a Do: any access, an append to a slice that is
-// stored back where it came from, and a call of a function that does not keep what it is given.
+// stored back where it came from, and a call of a function that does not keep what it is given. A store of
+// what is read from other memory (s.cur = s.defaults) is not allowed: it may be written there later.
 func (st *state) whileDone() func(ssa.Instruction, bool) bool {
 	return func(ins ssa.Instruction, call bool) bool {
 		if !call {
+			switch i := ins.(type) {
+			case *ssa.Store:
+				return !st.readElsewhere(i.Val)
+			case *ssa.MapUpdate:
+				return !st.readElsewhere(i.Value)
+			}
 			return true
 		}
 		c, ok := ins.(*ssa.Call)
@@ -660,7 +750,7 @@ func (st *state) whileDone() func(ssa.Instruction, bool) bool {
 		}
 		sum := st.summary(callee)
 		for i, a := range c.Call.Args {
-			if mayReferenceMemory(a.Type()) && (sum.leaks(i) || slices.ContainsFunc(sum.links, func(l Link) bool { return l.A == i || l.B == i })) {
+			if mayReferenceMemory(a.Type()) && (sum.leaks(i) || sum.linked(i)) {
 				return false
 			}
 		}
@@ -668,25 +758,40 @@ func (st *state) whileDone() func(ssa.Instruction, bool) bool {
 	}
 }
 
+// readElsewhere reports whether v may lead to memory that something else holds, because it was read from memory
+// other than a local variable.
+func (st *state) readElsewhere(v ssa.Value) bool {
+	load, ok := v.(*ssa.UnOp)
+	if !ok || load.Op != token.MUL || st.cls.Shareable(v.Type()) {
+		return false
+	}
+	p, ok := st.onceIndex().outer(load.X)
+	if !ok {
+		return true
+	}
+	_, local := p.root.(*ssa.Alloc)
+	return !local
+}
+
 // direct reports whether the memory at address v, which is a field, is only used directly, and allow says yes
-// to each use: a load, a store, taking the address of a part of it for one of these, and with deep, for a map,
+// to each use: a load, a store, taking the address of a part of it for one of these, and for a map,
 // slice or pointer loaded from it, index, map update, delete, len, range and field access. The value of an
 // element may go anywhere, since it is not part of the memory that is asked about. allow gets each
 // instruction that reads or writes the memory, and with call set each other call that is given it.
-func direct(v ssa.Value, deep bool, allow func(ins ssa.Instruction, call bool) bool) bool {
-	return directAt(v, 0, deep, allow)
+func direct(v ssa.Value, allow func(ins ssa.Instruction, call bool) bool) bool {
+	return directAt(v, 0, allow)
 }
 
 // directAt is direct for an address (loads is 0), a value loaded from it (1), and an address in the memory that
 // value points to (2).
-func directAt(v ssa.Value, loads int, deep bool, allow func(ins ssa.Instruction, call bool) bool) bool {
-	inner := func(v ssa.Value) bool { return directAt(v, min(loads*2, 2), deep, allow) }
+func directAt(v ssa.Value, loads int, allow func(ins ssa.Instruction, call bool) bool) bool {
+	inner := func(v ssa.Value) bool { return directAt(v, min(loads*2, 2), allow) }
 	return !slices.ContainsFunc(*v.Referrers(), func(ref ssa.Instruction) bool {
-		return !directUse(ref, v, loads, deep, inner, allow)
+		return !directUse(ref, v, loads, inner, allow)
 	})
 }
 
-func directUse(ref ssa.Instruction, v ssa.Value, loads int, deep bool, inner func(ssa.Value) bool, allow func(ins ssa.Instruction, call bool) bool) bool {
+func directUse(ref ssa.Instruction, v ssa.Value, loads int, inner func(ssa.Value) bool, allow func(ins ssa.Instruction, call bool) bool) bool {
 	switch r := ref.(type) {
 	case *ssa.DebugRef:
 		return true
@@ -698,7 +803,7 @@ func directUse(ref ssa.Instruction, v ssa.Value, loads int, deep bool, inner fun
 		if r.Op != token.MUL || !allow(r, false) {
 			return false
 		}
-		return loads > 0 || !deep || !mayReferenceMemory(r.Type()) || !composite(r.Type()) && directAt(r, 1, deep, allow)
+		return loads > 0 || !mayReferenceMemory(r.Type()) || !composite(r.Type()) && directAt(r, 1, allow)
 	case *ssa.Store:
 		return r.Addr == v && r.Val != v && allow(r, false)
 	case *ssa.Lookup:
@@ -722,7 +827,7 @@ func directUse(ref ssa.Instruction, v ssa.Value, loads int, deep bool, inner fun
 // early reports whether every use of the field address fa is direct and made before anything else can see the
 // struct, which this function made.
 func early(fa *ssa.FieldAddr) bool {
-	return direct(fa, true, func(ins ssa.Instruction, call bool) bool { return !call && unpublished(ins, fa.X) })
+	return direct(fa, func(ins ssa.Instruction, call bool) bool { return !call && unpublished(ins, fa.X) })
 }
 
 // usedWhole reports whether the package copies, overwrites or reflects on the struct that owner points to,
@@ -845,19 +950,19 @@ func (x *onceIndex) onceCell(st *state, k onceCell) bool {
 				continue
 			}
 			allow := st.whileDone()
-			inner := func(v ssa.Value) bool { return directAt(v, 0, k.deep, allow) }
+			inner := func(v ssa.Value) bool { return directAt(v, 0, allow) }
 			switch {
 			case inOnce:
-				if !directUse(ref, name, 0, k.deep, inner, allow) {
+				if !directUse(ref, name, 0, inner, allow) {
 					return false
 				}
 			case name == ssa.Value(k.cell) && !slices.ContainsFunc(makes, func(mc *ssa.MakeClosure) bool { return ssautil.ReachableAfter(mc)(ref) }):
 				// Before a literal has it only this function does, unless it gives it away.
 				allow = func(_ ssa.Instruction, call bool) bool { return !call }
-				if !directUse(ref, name, 0, true, inner, allow) {
+				if !directUse(ref, name, 0, inner, allow) {
 					return false
 				}
-			case !x.afterOnce(ref, ref.Parent(), base, k.rel, false, map[atPath]bool{}):
+			case !st.onlyReads(ref, name, map[ssa.Value]bool{}) || !x.afterOnce(ref, ref.Parent(), base, k.rel, false, map[atPath]bool{}):
 				return false
 			}
 		}
@@ -938,7 +1043,7 @@ func onlyFilled(made ssa.Value, as ssa.Instruction, store *ssa.Store) bool {
 		if ref == as {
 			return as == ssa.Instruction(store) && store.Addr == made
 		}
-		return !directUse(ref, made, 1, true, func(v ssa.Value) bool { return directAt(v, 2, true, before) }, before)
+		return !directUse(ref, made, 1, func(v ssa.Value) bool { return directAt(v, 2, before) }, before)
 	})
 }
 
@@ -1078,7 +1183,7 @@ func (st *state) directUnder(gs *guardState, g fieldGuard, owner types.Type) boo
 		}
 		mu := guardPath{base.root, base.steps + g.steps}
 		before := st.locksIn(gs, fa.Parent())
-		return !direct(fa, true, func(ins ssa.Instruction, call bool) bool {
+		return !direct(fa, func(ins ssa.Instruction, call bool) bool {
 			need := lockRead
 			switch i := ins.(type) {
 			case *ssa.Store, *ssa.MapUpdate:

@@ -1648,11 +1648,21 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
     Nothing says when what a call was given is used last (`maps.Keys(s.m)`, `bytes.NewReader(s.b)`), so none of them is left out.
   - SAFE008, a write in the function of a `Do`: a `*sync.Once`, also one that is never replaced; an exported or embedded `sync.Once`; a Once whose
     address goes to another function (`lib.Do(&s.once, f)`); a struct that something prints or copies as a whole.
+    Also a use after the `Do` that is not seen to only read: a map that is made in the `Do` and later written under a mutex
+    (`s.init(); s.mu.Lock(); s.m[k]++`, `TestHandlerWriteInOnceAndLater`); a getter that returns a map, slice or pointer
+    (`s.once.Do(s.load); return s.cfg`), since its caller may write it; one that is captured, stored or passed to `fmt`, an
+    interface method or a function that keeps it (`s.db.Query(q)`); and in the `Do`, a value read from other memory
+    (`s.log = s.opts.log`).
+  - SAFE008, a write under a mutex in a struct that lies in a slice, where that slice is given to a function of another package or
+    a function value that copies no element (`slices.IndexFunc(s.shards, f)` does, `lib.Each(s.shards, func(*shard))` does not).
   - SAFE003: `out[i] = ...` on goroutines started in a loop over an iterator (`slices.All`), at the use of `out` after the
     loop when they are waited for with `wg.Add(1)` and `defer wg.Done()` in the loop, or by a channel. A `Wait` for goroutines
     that `Go` of a `sync.WaitGroup` or an `errgroup.Group` started is seen (`TestWaitAroundRangeBody`), but not if the
     `sync.WaitGroup` is used through a pointer (`wg := new(sync.WaitGroup)`), is a field of a struct, or is passed to the
     literal that starts them, nor if the loop and the `Wait` are in a literal that captured the group. The assignment itself is reported too, as in a loop over a slice.
+- SAFE008 leaves out writes under a mutex, or in a `Do`, in a struct that lies in a generic container of another package
+  (`lib.Box[shard]`, with the elements by value), and does not see that a method of the container copies them (`box.Snapshot()`).
+  In a `Do`, it does not see that a function returns memory that others hold (`s.table = defaults()`) and that is written there.
 - SAFE006 leaves out writes to elements of a package map when one mutex is held at all of them and wherever this package uses
   the same fields. Uses in tests, and in other packages of an exported variable or field, are not looked at, so an unlocked one
   there is not seen.
