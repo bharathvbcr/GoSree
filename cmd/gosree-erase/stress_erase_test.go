@@ -1382,6 +1382,10 @@ func main() {
 			if len(f) < 4 {
 				continue
 			}
+			// On arm64 a function is filled up with zeros to a multiple of 16 bytes: no instructions.
+			if strings.TrimSpace(f[3]) == "?" && strings.Trim(f[2], "0 ") == "" {
+				continue
+			}
 			total++
 			if text := strings.TrimSpace(f[3]); !isNop(strings.Fields(text + " ?")[0]) {
 				ins = append(ins, objAddr.ReplaceAllString(text, "ADDR"))
