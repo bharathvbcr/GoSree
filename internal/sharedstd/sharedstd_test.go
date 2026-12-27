@@ -70,12 +70,19 @@ func Send(wg *sync.WaitGroup, c chan *h) {
 // TestSameAsPackageChecker compares with packages.Load and checker.Analyze for programs that differ
 // in what decides how they are built.
 func TestSameAsPackageChecker(t *testing.T) {
-	for _, c := range []struct {
+	type testCase struct {
 		name  string
 		files map[string]string
 		env   []string
 		bad   bool // the program has errors
-	}{
+	}
+	sizes := testCase{
+		name: "sizes", env: []string{"GOOS=linux", "GOARCH=386", "CGO_ENABLED=0"}, files: map[string]string{
+			"go.mod": "module m\n\ngo 1.27\n", "p/p.go": racy,
+			"p/s.go": "package p\n\nimport \"unsafe\"\n\nvar _ [unsafe.Sizeof(uintptr(0)) - 4]int = [0]int{}\n",
+		},
+	}
+	for _, c := range []testCase{
 		{name: "module", files: map[string]string{
 			"go.mod": "module m\n\ngo 1.27\n", "p/p.go": handler,
 			"q/q.go": "package q\n\nimport (\n\t\"net/http\"\n\n\t\"m/p\"\n)\n\nfunc F(m *http.ServeMux) { p.Register(m) }\n",
@@ -93,10 +100,7 @@ func TestSameAsPackageChecker(t *testing.T) {
 			"go.mod": "module m\n\ngo 1.27\n", "p/p.go": racy,
 			"p/p_windows.go": "package p\n\nimport \"syscall\"\n\nvar _ syscall.Handle\n",
 		}},
-		{name: "sizes", env: []string{"GOARCH=386", "CGO_ENABLED=0"}, files: map[string]string{
-			"go.mod": "module m\n\ngo 1.27\n", "p/p.go": racy,
-			"p/s.go": "package p\n\nimport \"unsafe\"\n\nvar _ [unsafe.Sizeof(uintptr(0)) - 4]int = [0]int{}\n",
-		}},
+		sizes,
 		{name: "old language", files: map[string]string{
 			"go.mod": "module m\n\ngo 1.17\n", "p/p.go": "package p\n\nfunc F[T any](T) {}\n",
 		}, bad: true},
@@ -132,6 +136,17 @@ func TestSameAsPackageChecker(t *testing.T) {
 			t.Log(same)
 		})
 	}
+	t.Run("sizes_darwin_host", func(t *testing.T) {
+		t.Setenv("GOOS", "darwin")
+		cfg := config(writeModule(t, sizes.files), sizes.env...)
+		pkgs, err := Load(cfg, "./...")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := packages.PrintErrors(pkgs); n != 0 {
+			t.Fatalf("%d errors, want 0", n)
+		}
+	})
 }
 
 type complaints []string
