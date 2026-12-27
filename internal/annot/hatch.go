@@ -21,6 +21,7 @@ var validHatchRules = map[string]bool{
 	"SAFE008":   true,
 	"SAFE009":   true,
 	"SAFE010":   true,
+	"SAFE011":   true,
 	"BORROW001": true,
 	"BORROW002": true,
 	"BORROW003": true,
@@ -34,6 +35,7 @@ var validHatchRules = map[string]bool{
 	"SYNC001":   true,
 	"SYNC002":   true,
 	"SYNC003":   true,
+	"SYNC004":   true,
 }
 
 // normalizeRule canonicalizes a rule or diagnostic category (e.g. "SAFE003-forkjoin" -> "SAFE003").

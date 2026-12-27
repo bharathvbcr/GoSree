@@ -89,6 +89,7 @@ func TestAdvInitOnlyGlobalReadOnlyUses(t *testing.T) {
 	}
 	for _, s := range shapes {
 		t.Run(s.name, func(t *testing.T) {
+			t.Parallel()
 			hits := advSafeHits(t, advInitOnlyHead+"\t"+s.body+"\n}\n")
 			if len(hits) != 0 {
 				t.Fatalf("read-only use %q made the init-only table escape: %v", s.body, hits)

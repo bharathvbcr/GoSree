@@ -55,7 +55,7 @@ Standard-library concurrent containers and publication boundaries ([`passes/owne
 - `(*sync/atomic.Value).Store`, `Swap`, `CompareAndSwap` / `Load`: Same affine-store and immutable-load contract as `atomic.Pointer`.
 - `(*sync.Map).Store`, `LoadOrStore`, `Swap`, `CompareAndSwap`: Storing moves non-shareable keys and values into the map.
 - `(*sync.Pool).Put` / `Get`: `Put` consumes ownership; `Get` yields fresh `\iso` unique ownership.
-- `context.WithValue`: Storing non-shareable pointers into a `Context` moves them into the shared context.
+- `context.WithValue`: Storing non-shareable pointers into a `Context` moves them into the shared context, unless this function owns the value and every use of the context is known to stay with this goroutine: in the same function, in functions of the same package that neither store it, return it nor start a goroutine with it, or in an `http.Handler` that is not known, which is trusted (see [SAFE003](RULES.md#safe003-use-after-move)).
 
 ---
 
@@ -119,7 +119,7 @@ A join point restores ownership to the parent only when all of the following con
 3. **No Secondary Leaks:** The child neither moves the memory on to another goroutine or owned parameter nor lets it escape (stored in a global, returned, retained by a callee).
 4. **Locally Visible Sync Object:** The synchronization object is a channel made in the parent whose only sender or closer is the child, or a `sync.WaitGroup` local to the parent whose `Add` and `Done` calls are balanced.
 
-The join is then a plain receive from that channel, or `Wait()` on that `WaitGroup`, in the parent. A callback started by `sync.WaitGroup.Go` or `errgroup.Group.Go` / `TryGo` is joined by `Wait()` on the same receiver. A `time.AfterFunc` or `context.AfterFunc` callback is also joined on the branch where `Stop()` (or the `stop` function) returned true, because the callback then never runs. A use reached only through a synchronization point that is not a join is reported with category `SAFE003-forkjoin`.
+The join is then a plain receive from that channel, or `Wait()` on that `WaitGroup`, in the parent. A callback started by `sync.WaitGroup.Go` or `errgroup.Group.Go` / `TryGo` is joined by `Wait()` on the same receiver. A function of the program that starts its callback on a goroutine, and one that calls `Wait` before every return, count the same way if the count of the `WaitGroup` can be relied on (see [Fork-join](../README.md#fork-join)). A `time.AfterFunc` or `context.AfterFunc` callback is also joined on the branch where `Stop()` (or the `stop` function) returned true, because the callback then never runs. A use reached only through a synchronization point that is not a join is reported with category `SAFE003-forkjoin`.
 
 ---
 

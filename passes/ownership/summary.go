@@ -151,7 +151,22 @@ type FuncFact struct {
 	// Unknown: gosree could not analyse the function (it has no body, or depends on one that could
 	// not be), so Leaks and Writes are all set by assumption, not because it was seen to do either.
 	Unknown bool
+	// Starts and Waits are the callbacks the function starts on a goroutine, once in a call, that a caller
+	// can wait for, and what it waits for (wrapper.go).
+	Starts []startEffect
+	Waits  []waitEffect
+	// Strict says, for each argument, where strictSummary differs from what is above (strictSame and so on).
+	Strict []byte
 }
+
+// The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
+// follows in this order. 1 << 0 and 1 << 3 are taken by work that is not merged yet.
+const (
+	factStarts       = 1 << 1
+	factWaits        = 1 << 2
+	factStrict       = 1 << 4
+	factCallForwards = 1 << 5
+)
 
 // AFact marks FuncFact as an analysis fact.
 func (*FuncFact) AFact() {}
@@ -219,8 +234,7 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if f.FutureWait != "" {
 		flags |= 1 << 6
 	}
-	hasV3 := len(f.Moves) > 0 || len(f.CallForwards) > 0
-	if hasV3 {
+	if len(f.Moves) > 0 {
 		flags |= 1 << 7
 	}
 	buf := make([]byte, 0, 20+len(f.Links)*8+len(f.Acquires)*12+len(f.CallForwards)*8)
@@ -263,16 +277,41 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = binary.AppendUvarint(buf, uint64(len(f.FutureWait)))
 		buf = append(buf, f.FutureWait...)
 	}
-	if hasV3 {
+	if flags&(1<<7) != 0 {
 		buf = appendBoolBits(buf, f.Moves)
-		if len(f.CallForwards) > 0 {
-			buf = binary.AppendUvarint(buf, uint64(len(f.CallForwards)))
-			for _, cf := range f.CallForwards {
-				buf = binary.AppendVarint(buf, int64(cf.TargetParam))
-				buf = appendStringBytes(buf, cf.MethodName)
-				buf = binary.AppendVarint(buf, int64(cf.Slot))
-				buf = binary.AppendVarint(buf, int64(cf.ArgParam))
-			}
+	}
+	more := byte(0)
+	if len(f.Starts) > 0 {
+		more |= factStarts
+	}
+	if len(f.Waits) > 0 {
+		more |= factWaits
+	}
+	if len(f.Strict) > 0 {
+		more |= factStrict
+	}
+	if len(f.CallForwards) > 0 {
+		more |= factCallForwards
+	}
+	if more != 0 {
+		buf = append(buf, more)
+	}
+	if len(f.Starts) > 0 {
+		buf = appendStarts(buf, f.Starts)
+	}
+	if len(f.Waits) > 0 {
+		buf = appendWaits(buf, f.Waits)
+	}
+	if len(f.Strict) > 0 {
+		buf = append(binary.AppendUvarint(buf, uint64(len(f.Strict))), f.Strict...)
+	}
+	if len(f.CallForwards) > 0 {
+		buf = binary.AppendUvarint(buf, uint64(len(f.CallForwards)))
+		for _, cf := range f.CallForwards {
+			buf = binary.AppendVarint(buf, int64(cf.TargetParam))
+			buf = appendStringBytes(buf, cf.MethodName)
+			buf = binary.AppendVarint(buf, int64(cf.Slot))
+			buf = binary.AppendVarint(buf, int64(cf.ArgParam))
 		}
 	}
 	return buf, nil
@@ -288,7 +327,6 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	f.Unknown = (flags & (1 << 1)) != 0
 	f.ReleasesGlobal = (flags & (1 << 2)) != 0
 	hasV2 := (flags & (1 << 3)) != 0
-	hasV3 := (flags & (1 << 7)) != 0
 	rest := data[1:]
 	var err error
 	if f.Leaks, rest, err = readBoolBits(rest); err != nil {
@@ -415,56 +453,82 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.FutureWait = ""
 	}
-	if hasV3 {
+	if flags&(1<<7) != 0 {
 		if f.Moves, rest, err = readBoolBits(rest); err != nil {
 			return err
 		}
-		if len(rest) > 0 {
-			// Every CallForwardRule takes at least 4 bytes (TargetParam, MethodName len, Slot, ArgParam).
-			nCF, r := binary.Uvarint(rest)
-			if r <= 0 || nCF > 1<<20 || nCF > uint64(len(rest)-r)/4 {
-				return errors.New("corrupt FuncFact callForwards length")
-			}
-			rest = rest[r:]
-			if nCF > 0 {
-				f.CallForwards = make([]CallForwardRule, int(nCF))
-				for i := range f.CallForwards {
-					tp, nr := binary.Varint(rest)
-					if nr <= 0 {
-						return errors.New("truncated FuncFact callForward targetParam")
-					}
-					rest = rest[nr:]
-					mName, next, err := readStringBytes(rest)
-					if err != nil {
-						return err
-					}
-					rest = next
-					slot, nr := binary.Varint(rest)
-					if nr <= 0 {
-						return errors.New("truncated FuncFact callForward slot")
-					}
-					rest = rest[nr:]
-					ap, nr := binary.Varint(rest)
-					if nr <= 0 {
-						return errors.New("truncated FuncFact callForward argParam")
-					}
-					rest = rest[nr:]
-					f.CallForwards[i] = CallForwardRule{
-						TargetParam: int(tp),
-						MethodName:  mName,
-						Slot:        int(slot),
-						ArgParam:    int(ap),
-					}
-				}
-			} else {
-				f.CallForwards = nil
-			}
-		} else {
-			f.CallForwards = nil
-		}
 	} else {
 		f.Moves = nil
-		f.CallForwards = nil
+	}
+	f.Starts, f.Waits, f.Strict, f.CallForwards = nil, nil, nil, nil
+	if len(rest) == 0 {
+		return nil
+	}
+	more := rest[0]
+	rest = rest[1:]
+	if more == 0 || more&^(factStarts|factWaits|factStrict|factCallForwards) != 0 {
+		return errors.New("unknown FuncFact fields")
+	}
+	if more&factStarts != 0 {
+		if f.Starts, rest, err = readStarts(rest); err != nil {
+			return err
+		}
+	}
+	if more&factWaits != 0 {
+		if f.Waits, rest, err = readWaits(rest); err != nil {
+			return err
+		}
+	}
+	if more&factStrict != 0 {
+		n, used := binary.Uvarint(rest)
+		if used <= 0 || n == 0 || n > uint64(len(rest)-used) {
+			return errors.New("corrupt FuncFact Strict length")
+		}
+		f.Strict = slices.Clone(rest[used : used+int(n)])
+		rest = rest[used+int(n):]
+		if slices.ContainsFunc(f.Strict, func(b byte) bool { return b > strictLinks }) {
+			return errors.New("corrupt FuncFact Strict")
+		}
+	}
+	if more&factCallForwards != 0 {
+		// Every CallForwardRule takes at least 4 bytes (TargetParam, MethodName len, Slot, ArgParam).
+		nCF, r := binary.Uvarint(rest)
+		if r <= 0 || nCF == 0 || nCF > 1<<20 || nCF > uint64(len(rest)-r)/4 {
+			return errors.New("corrupt FuncFact callForwards length")
+		}
+		rest = rest[r:]
+		f.CallForwards = make([]CallForwardRule, int(nCF))
+		for i := range f.CallForwards {
+			tp, nr := binary.Varint(rest)
+			if nr <= 0 {
+				return errors.New("truncated FuncFact callForward targetParam")
+			}
+			rest = rest[nr:]
+			mName, next, err := readStringBytes(rest)
+			if err != nil {
+				return err
+			}
+			rest = next
+			slot, nr := binary.Varint(rest)
+			if nr <= 0 {
+				return errors.New("truncated FuncFact callForward slot")
+			}
+			rest = rest[nr:]
+			ap, nr := binary.Varint(rest)
+			if nr <= 0 {
+				return errors.New("truncated FuncFact callForward argParam")
+			}
+			rest = rest[nr:]
+			f.CallForwards[i] = CallForwardRule{
+				TargetParam: int(tp),
+				MethodName:  mName,
+				Slot:        int(slot),
+				ArgParam:    int(ap),
+			}
+		}
+	}
+	if len(rest) != 0 {
+		return errors.New("bytes left over in FuncFact payload")
 	}
 	return nil
 }
@@ -661,8 +725,10 @@ type summary struct {
 	leakFree      []bool
 	// writeParam[i] / writeFree[j]: the function may write memory reachable from parameter i or free
 	// variable j.
-	writeParam     []bool
-	writeFree      []bool
+	writeParam []bool
+	writeFree  []bool
+	// strict is FuncFact.Strict, for a function of another package.
+	strict         []byte
 	readParam      []bool
 	readFree       []bool
 	reflectParam   []bool
@@ -963,6 +1029,7 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		transferParam:    transferKindsFromFact(f),
 		syncCallParam:    f.SyncCall,
 		writeParam:       f.Writes,
+		strict:           f.Strict,
 		readParam:        f.Reads,
 		reflectParam:     f.ReflectsStruct,
 		releaseParam:     f.Releases,
@@ -982,6 +1049,8 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		s.chanMayCloseParam = slices.Clone(f.ChanReleases)
 	}
 	if obj.FullName() == "reflect.ValueOf" {
+		// The slices of a fact are shared with the other packages analysed at the same time.
+		s.reflectParam, s.readParam = slices.Clone(s.reflectParam), slices.Clone(s.readParam)
 		if len(s.reflectParam) == 0 {
 			s.reflectParam = []bool{true}
 		} else {

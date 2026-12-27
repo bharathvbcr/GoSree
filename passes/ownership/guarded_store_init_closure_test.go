@@ -7,6 +7,7 @@ import (
 
 func TestGuardedStoreTransfers(t *testing.T) {
 	t.Run("guarded global map write after unlock reports SAFE003", func(t *testing.T) {
+		t.Parallel()
 		src := `package p
 
 import "sync"

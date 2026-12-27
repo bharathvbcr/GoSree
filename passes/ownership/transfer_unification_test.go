@@ -105,13 +105,12 @@ func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
 		}
 	})
 
-	t.Run("corrupt v3 CallForwards payloads never panic", func(t *testing.T) {
-		// Header with v3 bit set, 5 empty bool slices, 0 links, 0 acquires.
-		baseNoMoves := []byte{1 << 7, 0, 0, 0, 0, 0, 0, 0}
-		// Header with v3 bit set, 5 empty bool slices, 0 links, 0 acquires, 0 moves.
-		base := []byte{1 << 7, 0, 0, 0, 0, 0, 0, 0, 0}
+	t.Run("corrupt CallForwards payloads never panic", func(t *testing.T) {
+		// Header with 5 empty bool slices, 0 links, 0 acquires, then second flags byte with factCallForwards set.
+		base := []byte{0, 0, 0, 0, 0, 0, 0, 0, factCallForwards}
 		corruptCases := map[string][]byte{
-			"empty v3 tail":           baseNoMoves,
+			"empty CallForwards tail": base,
+			"zero count":              append(slices.Clone(base), 0),
 			"huge count":              binary.AppendUvarint(slices.Clone(base), 1<<30),
 			"count exceeds remaining": append(binary.AppendUvarint(slices.Clone(base), 2), 0, 0, 0, 0),
 			"truncated rule":          append(binary.AppendUvarint(slices.Clone(base), 1), 0, 0, 0),
@@ -120,7 +119,7 @@ func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				var f FuncFact
 				if err := f.GobDecode(payload); err == nil {
-					t.Errorf("expected error for corrupt v3 payload %q, got nil", name)
+					t.Errorf("expected error for corrupt CallForwards payload %q, got nil", name)
 				}
 			})
 		}

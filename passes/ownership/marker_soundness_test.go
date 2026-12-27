@@ -9,5 +9,6 @@ import (
 )
 
 func TestMarkerSoundness(t *testing.T) {
+	t.Parallel()
 	analysistest.Run(t, analysistest.TestData(), ownership.Analyzer, "marker_ownership")
 }

@@ -109,17 +109,17 @@ func askByValueFirst(reqs chan<- request, key string) int {
 	return <-reply
 }
 
-// the clone idiom: append to a nil slice copies the bytes. append is joined with every argument
-// (graph.go builtin "append"), so the copy is taken to alias the parameter.
+// the clone idiom: append to a nil slice copies the bytes (graph.go builtin "append").
 func sendClone(ch chan<- []byte, b []byte) {
-	ch <- append([]byte(nil), b...) // FP(SAFE002): the bytes are copied into a new array; nothing aliases b
+	ch <- append([]byte(nil), b...)
 }
 
-// the library clone has the same summary: its result is linked to its argument.
+// the library clone does the same.
 func sendBytesClone(ch chan<- []byte, b []byte) {
-	ch <- bytes.Clone(b) // FP(SAFE002): bytes.Clone returns a new array
+	ch <- bytes.Clone(b)
 }
 
+// slices.Clone is read once for every element type, so its result keeps the link that pointers need.
 func sendSlicesClone(ch chan<- []int, b []int) {
 	ch <- slices.Clone(b) // FP(SAFE002): slices.Clone of a pointer-free slice shares nothing
 }

@@ -71,6 +71,7 @@ func lockTargetsDiags(t *testing.T, body string) []string {
 }
 
 func TestLockTakenByOneOfSeveralCalleesIsNotHeld(t *testing.T) {
+	t.Parallel()
 	for name, body := range map[string]string{
 		"locks, or does nothing":                 "f := func() { s.mu.Lock() }\n\tif c {\n\t\tf = func() {}\n\t}\n\tf()\n\ts.n++",
 		"does nothing, or locks":                 "f := func() {}\n\tif c {\n\t\tf = func() { s.mu.Lock() }\n\t}\n\tf()\n\ts.n++",
@@ -113,6 +114,7 @@ func TestLockTakenByEveryCalleeIsHeld(t *testing.T) {
 // package. Each of them gives its own part: what any one releases is released, whatever the
 // others are, and a lock is held afterwards only if each of them takes it.
 func TestLockMethodValueAmongSeveralCallees(t *testing.T) {
+	t.Parallel()
 	for name, body := range map[string]string{
 		"held; nothing, or mu.Unlock":                 "s.mu.Lock()\n\tf := func() {}\n\tif c {\n\t\tf = s.mu.Unlock\n\t}\n\tf()\n\ts.n++",
 		"held; mu.Unlock, or nothing":                 "s.mu.Lock()\n\tf := s.mu.Unlock\n\tif c {\n\t\tf = func() {}\n\t}\n\tf()\n\ts.n++",
@@ -155,6 +157,7 @@ func TestLockMethodValueAmongSeveralCallees(t *testing.T) {
 // A //gosree:holds helper must not unlock its mutex, also not through one of several functions a
 // variable may hold.
 func TestLockHoldsHelperUnlockingThroughOneOfSeveral(t *testing.T) {
+	t.Parallel()
 	holds := func(body string) []string {
 		return advDiagLines(t, lockTargetsHead+"\n//gosree:holds mu\nfunc (s *S) h(c bool) {\n\t"+body+"\n}\n", "SAFE007")
 	}
@@ -260,6 +263,7 @@ func TestLockThroughAVariableWhoseAddressIsPassedOn(t *testing.T) {
 // helper is the argument at the call the variable's address went in by, a captured variable is
 // what the closure was made with. Where that cannot be done the function may unlock anything.
 func TestLockReleasedByAFunctionAHelperStores(t *testing.T) {
+	t.Parallel()
 	for name, body := range map[string]string{
 		"a method value of the helper's receiver":             "s.mu.Lock()\n\tf := func() {}\n\ts.setUnlock(&f)\n\tf()\n\ts.n++",
 		"a closure made in the helper":                        "s.mu.Lock()\n\tf := func() {}\n\ts.setUnlockClosure(&f)\n\tf()\n\ts.n++",

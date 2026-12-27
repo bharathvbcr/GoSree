@@ -29,9 +29,9 @@ flowchart TD
     subgraph Passes ["GoSree Static Analysis Passes"]
         UnsafeBan["Unsafe Ban Pass\n(passes/unsafeban, safeunsafe)\nSAFE001"]
         Borrow["Second-Class Borrow Checker\n(passes/borrow, borrow)\nBORROW001 - BORROW004"]
-        Ownership["Ownership & Capabilities Pass\n(passes/ownership, safeownership)\nSAFE002 - SAFE006, SAFE008 - SAFE010, CAP003"]
+        Ownership["Ownership & Capabilities Pass\n(passes/ownership, safeownership)\nSAFE002 - SAFE006, SAFE008 - SAFE011, CAP003"]
         ErrCheck["Error Discipline Pass\n(passes/errcheck, safeerr)\nERR001 - ERR005"]
-        SyncProto["Sync Primitive Protocol Pass\n(passes/syncproto, syncproto)\nSYNC001 - SYNC003"]
+        SyncProto["Sync Primitive Protocol Pass\n(passes/syncproto, syncproto)\nSYNC001 - SYNC004"]
         Stale["Stale Escape-Hatch Pass\n(internal/annot/stale, safestale)\nSAFE007 (stale //gosree:unsafe)"]
     end
 
@@ -146,7 +146,7 @@ sequenceDiagram
     and Sync Primitive Protocols
         Driver->>Sync: Run syncproto (Requires: safeannot, buildssa)
         Sync->>Sync: Interprocedural channel, non-copyable primitive, and WaitGroup protocol checks
-        Sync-->>Driver: Diagnostics (SYNC001-SYNC003) and FuncFacts
+        Sync-->>Driver: Diagnostics (SYNC001-SYNC004) and FuncFacts
     end
 
     Note over Driver: Each pass mutes a finding itself through annot.Index when a //gosree:unsafe scope covers it
@@ -166,14 +166,15 @@ The directive engine extracts safety claims, capabilities, and suppression scope
 - **Comment Group Parsing:** Traverses `ast.File.Comments` (`annot.go`), mapping comment tokens to AST declarations, statements, and fields.
 - **One directive prefix:** a directive is `//gosree:verb args`, or the block form `/*gosree:verb args*/` (`Prefix` and `parseDirective` in `annot.go`). No other comment is a directive.
 - **Near misses (`SAFE007`):** a comment whose text, after the comment marker and optional white space, starts with `gosree:` in any letter case but is not a valid directive is reported rather than silently ignored. The rule is at the top of `internal/annot/nearmiss.go`.
-- **Verbs:** `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut`, `ref` (`verbs` in `nearmiss.go`).
+- **Verbs:** `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut`, `ref`, `noescape` (`verbs` in `nearmiss.go`).
 - **Parsed Directives:**
   - Capability parameters on a function: `//gosree:iso p, q`, `//gosree:mub p`, `//gosree:rob p`
   - Deep immutability on a type: `//gosree:imm`
   - Concurrency locks: `//gosree:guarded_by <mu>` on a field, package variable or local, and `//gosree:holds <mu>` on a function
   - Local borrow bindings on an assignment: `//gosree:mut`, `//gosree:rob`, or inline `/*gosree:mut*/`, `/*gosree:rob*/`
+  - Promise of an interface method: `//gosree:noescape [p]`
   - Scoped suppressions: `//gosree:unsafe(RULE[,RULE]) <reason>`, local to their own position; a bare `//gosree:unsafe` is `SAFE007` and mutes nothing
-- **Output Data Structure:** Produces an [`*annot.Index`](../internal/annot/annot.go) exported as the `analysis.Pass` result. It holds the `//gosree:unsafe` scopes (with a record of which ones muted a finding), `IsoVars`, `ImmTypes`, `Guarded`, `Holds`, `MubVars`, `RobVars` and `Borrows`.
+- **Output Data Structure:** Produces an [`*annot.Index`](../internal/annot/annot.go) exported as the `analysis.Pass` result. It holds the `//gosree:unsafe` scopes (with a record of which ones muted a finding), `IsoVars`, `ImmTypes`, `Guarded`, `Holds`, `MubVars`, `RobVars`, `Borrows` and `IfaceEffects`.
 
 ### 3.2 Second-Class Borrow Checker ([`passes/borrow`](../passes/borrow/borrow.go))
 
@@ -238,6 +239,8 @@ stateDiagram-v2
   - Enforces that memory marked `//gosree:guarded_by mu` is never accessed unless `mu` is held.
   - Verifies that functions annotated `//gosree:holds mu` are invoked with `mu` locked. A `go` call to such a function never counts as holding the lock, and a `defer` counts only if the lock is held at every reachable return and no later-registered `defer` releases it first (`checkGuardedFunc`). A `//gosree:holds` helper that unlocks the mutex directly or through a callee that releases it is reported as malformed (`SAFE007`).
   - Lock and unlock calls made through a bound method value (`f := mu.Lock; f()`) are recognised (`lockOp`).
+  - A call of a builtin forgets the held package mutexes, as a call of something unknown does, except those that have no other name and are only unlocked by functions that locked them, with no `TryLock` result tested after an unlock ([`lockalias.go`](../passes/ownership/lockalias.go)).
+  - Where such a mutex is kept, guarded memory that a deferred call, a `go` statement or a closure uses, and a return that may leave the mutex locked, are also judged by the walk that forgets it ([`lateuse.go`](../passes/ownership/lateuse.go), `exitLeaksForgetting`).
 - **Self-Racing Handler Analysis (`SAFE008`):**
   - HTTP handlers registered with `net/http` execute concurrently across requests ([`passes/ownership/handlerwrite.go`](../passes/ownership/handlerwrite.go)).
   - Flags writes to shared receiver state or captured variables unless protected by `//gosree:guarded_by`.
