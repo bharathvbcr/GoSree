@@ -27,6 +27,8 @@ import (
 
 	"golang.org/x/tools/go/analysis/unitchecker"
 	"golang.org/x/tools/go/gcexportdata"
+
+	"github.com/bharathvbcr/gosree/internal/stdlib"
 )
 
 const (
@@ -452,6 +454,9 @@ func readVetxTypes(path string, fset *token.FileSet, imports map[string]*types.P
 
 // goCommand returns the go command of the toolchain at goroot, or "go" when it has none.
 func goCommand(goroot string) string {
+	if goroot == "" {
+		return "go"
+	}
 	name := filepath.Join(goroot, "bin", "go")
 	if runtime.GOOS == "windows" {
 		name += ".exe"
@@ -527,11 +532,11 @@ func (ca compileArgs) hasTestFiles() bool {
 
 // recordTypes records the types of a package that ca has compiled without analysis, where its
 // importers need that.
-func recordTypes(ca compileArgs, pol *Policy, fingerprint, cacheDir string) {
+func recordTypes(ca compileArgs, goroot string, pol *Policy, fingerprint, cacheDir string) {
 	if !skippedNeedsVetx(ca) {
 		return
 	}
-	if err := writeSkippedVetx(ca, pol, fingerprint, cacheDir); err != nil {
+	if err := writeSkippedVetx(ca, goroot, pol, fingerprint, cacheDir); err != nil {
 		// Only an analyzed package that imports this one needs its types. The gate stops at that
 		// package, so say here why it will.
 		fmt.Fprintf(os.Stderr, "gosree-gate: no type information for package %s: %v\n", ca.pkgPath, err)
@@ -553,12 +558,12 @@ func skippedNeedsVetx(ca compileArgs) bool {
 
 // writeSkippedVetx type-checks the declarations of a package that is not analyzed, from the source
 // files the compiler was given, and writes its types, without facts, to the sidecar cache.
-func writeSkippedVetx(ca compileArgs, pol *Policy, fingerprint, cacheDir string) error {
+func writeSkippedVetx(ca compileArgs, goroot string, pol *Policy, fingerprint, cacheDir string) error {
 	dst := sidecarPath(ca, fingerprint, cacheDir)
 	if dst == "" {
 		return errors.New("its archive has no key")
 	}
-	cfg, err := buildUnitcheckerConfig(ca, pol, fingerprint, cacheDir, dst, true)
+	cfg, err := buildUnitcheckerConfig(ca, goroot, pol, fingerprint, cacheDir, dst, true)
 	if err != nil {
 		return err
 	}
@@ -674,14 +679,16 @@ func resolveImportsWithoutImportCfg(ca compileArgs, goroot string) (map[string]s
 
 func buildUnitcheckerConfig(
 	ca compileArgs,
+	goroot string,
 	pol *Policy,
 	fingerprint string,
 	cacheDir string,
 	vetxOut string,
 	vetxOnly bool,
 ) (*unitchecker.Config, error) {
-	//lint:ignore SA1019 matches the active Go toolchain stdlib root without spawning a subprocess per compile
-	goroot := filepath.Clean(runtime.GOROOT())
+	if goroot == "" {
+		goroot = stdlib.ResolveGOROOT("")
+	}
 
 	var (
 		importMap map[string]string
@@ -809,18 +816,33 @@ func writeUnitcheckerConfig(cfg *unitchecker.Config, path string) error {
 	return os.WriteFile(path, data, 0o600)
 }
 
-func runUnitchecker(gosreeBin, cfgPath string) error {
+func withGOROOT(env []string, goroot string) []string {
+	if goroot == "" {
+		return env
+	}
+	out := make([]string, 0, len(env)+1)
+	for _, e := range env {
+		if strings.HasPrefix(e, "GOROOT=") {
+			continue
+		}
+		out = append(out, e)
+	}
+	return append(out, "GOROOT="+goroot)
+}
+
+func runUnitchecker(gosreeBin, cfgPath, goroot string) error {
+	env := withGOROOT(cleanEnv(), goroot)
 	var cmd *exec.Cmd
 	if gosreeBin != "" {
 		cmd = exec.Command(gosreeBin, cfgPath)
-		cmd.Env = cleanEnv()
+		cmd.Env = env
 	} else {
 		self, err := os.Executable()
 		if err != nil {
 			return fmt.Errorf("cannot locate gosree-gate executable for in-process unitchecker: %w", err)
 		}
 		cmd = exec.Command(self, cfgPath)
-		cmd.Env = append(cleanEnv(), unitcheckerChildEnv+"=1")
+		cmd.Env = append(env, unitcheckerChildEnv+"=1")
 	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

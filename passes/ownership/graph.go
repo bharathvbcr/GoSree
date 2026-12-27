@@ -7,9 +7,6 @@ import (
 	"go/token"
 	"go/types"
 	"maps"
-	"os"
-	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -21,6 +18,7 @@ import (
 	"github.com/bharathvbcr/gosree/internal/kinds"
 	"github.com/bharathvbcr/gosree/internal/spawners"
 	"github.com/bharathvbcr/gosree/internal/ssautil"
+	"github.com/bharathvbcr/gosree/internal/stdlib"
 )
 
 // The alias analysis is per-function Steensgaard unification: every pointer-bearing SSA value has a
@@ -3931,14 +3929,7 @@ func isStdlibPkgPath(pkgPath string) bool {
 	if v, ok := stdlibPkgCache.Load(pkgPath); ok {
 		return v.(bool)
 	}
-	//lint:ignore SA1019 matches the active Go toolchain stdlib root without spawning a subprocess per package
-	root := runtime.GOROOT()
-	isStd := false
-	if root != "" {
-		if info, err := os.Stat(filepath.Join(root, "src", filepath.FromSlash(pkgPath))); err == nil && info.IsDir() {
-			isStd = true
-		}
-	}
+	isStd := stdlib.IsPackage(pkgPath, stdlib.ResolveGOROOT(""))
 	stdlibPkgCache.Store(pkgPath, isStd)
 	return isStd
 }
