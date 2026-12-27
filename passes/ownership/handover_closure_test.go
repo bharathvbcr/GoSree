@@ -10,7 +10,7 @@ import (
 // TestHandedClosuresAndMethods: a helper of another package hands on a closure, or hands its argument to a method of
 // an interface, and a goroutine uses what the closure captured or the argument (handover.go). Functions c.. (closures)
 // and e.. (methods, and starters in a third package) have no race, as go test -race confirms, or start nothing for
-// certain, or not known which (e27); those named r.. have one.
+// certain, or not known which (e27, e28); those named r.. have one.
 func TestHandedClosuresAndMethods(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"handed/lib/l.go": `package lib
@@ -285,6 +285,16 @@ func e26(b bool) {
 	if !b {
 		j.N++
 	}
+	q.Wait()
+}
+func e28(b bool) {
+	j, q := &J{}, &own.Pool{}
+	var p lib.Putter = q
+	if b {
+		p = &own.Sync{}
+	}
+	lib.Put(p, j)
+	j.N++
 	q.Wait()
 }
 func e27(b bool) {
