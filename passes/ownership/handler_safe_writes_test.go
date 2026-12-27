@@ -1,6 +1,8 @@
 package ownership_test
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/gosree/internal/sharedstd/analysistest"
@@ -89,16 +91,25 @@ func reg(m *http.ServeMux) {
 
 // TestHandlerWriteInOnce: what the function of a sync.Once writes is written once, and before each Do of
 // that Once returns. That is no race when everything else in the package that uses the memory comes after
-// such a Do.
+// such a Do, and nothing but Do is called on the Once, which is held by value: a *sync.Once can be replaced.
 func TestHandlerWriteInOnce(t *testing.T) {
 	runHandlerFiles(t, map[string]string{
 		"oncelib/oncelib.go": `package oncelib
+
+import (
+	"fmt"
+	"sync"
+)
 
 type Page struct{ N int }
 
 func Parse(s string) (*Page, error) { return &Page{N: len(s)}, nil }
 
 func Fill(p *int) { *p = 1 }
+
+func Reset(o *sync.Once) { *o = sync.Once{} }
+
+func Dump[T any](v T) { fmt.Println(v) }
 
 var kept *int
 
@@ -109,6 +120,7 @@ func Keep(p *int) { *p = 1; kept = p }
 import (
 	"net/http"
 	"sync"
+	"sync/atomic"
 
 	"oncelib"
 )
@@ -124,14 +136,11 @@ type S struct {
 	list    []string
 	cfg     struct{ name string }
 
-	ptrOnce *sync.Once
-	y       int
-
 	valOnce sync.Once
 	x       int
 }
 
-func newS() *S { return &S{ptrOnce: new(sync.Once), y: 1} }
+func newS() *S { return &S{x: 1, tab: map[string]string{"a": "a"}} }
 
 func (s *S) index(w http.ResponseWriter, r *http.Request) {
 	s.once.Do(func() {
@@ -166,11 +175,6 @@ func (s *S) table(w http.ResponseWriter, r *http.Request) {
 	println(s.tab["a"], s.cfg.name, s.list[0])
 }
 
-func (s *S) byPointer(w http.ResponseWriter, r *http.Request) {
-	s.ptrOnce.Do(func() { s.y++ })
-	println(s.y)
-}
-
 func (s *S) setX() { s.x = 1 }
 
 func (s *S) methodValue(w http.ResponseWriter, r *http.Request) {
@@ -195,7 +199,6 @@ func (e *entries) get(w http.ResponseWriter, r *http.Request) {
 func clean(m *http.ServeMux) {
 	m.HandleFunc("/index", newS().index)
 	m.HandleFunc("/table", newS().table)
-	m.HandleFunc("/pointer", newS().byPointer)
 	m.HandleFunc("/method", newS().methodValue)
 	m.HandleFunc("/entries", (&entries{}).get)
 	var once sync.Once
@@ -275,6 +278,86 @@ func (s *reset) use(http.ResponseWriter, *http.Request) {
 
 func (s *reset) again(http.ResponseWriter, *http.Request) { *s = reset{} } // want "SAFE008"
 
+// A pointer to a Once is replaced under a lock, and its function runs again beside a reader.
+type pointer struct {
+	mu   sync.RWMutex
+	once *sync.Once //gosree:guarded_by mu
+	n    int
+}
+
+func (s *pointer) use(http.ResponseWriter, *http.Request) {
+	s.mu.RLock()
+	s.once.Do(func() { s.n++ }) // want "SAFE008"
+	s.mu.RUnlock()
+	println(s.n)
+}
+
+func (s *pointer) again(http.ResponseWriter, *http.Request) {
+	s.mu.Lock()
+	s.once = &sync.Once{}
+	s.mu.Unlock()
+}
+
+// A Once held by value whose address goes to a function of another package may be reset there.
+type lent struct {
+	once sync.Once
+	n    int
+}
+
+func (s *lent) use(http.ResponseWriter, *http.Request) {
+	s.once.Do(func() { s.n++ }) // want "SAFE008"
+	println(s.n)
+}
+
+func (s *lent) again(http.ResponseWriter, *http.Request) { oncelib.Reset(&s.once) }
+
+// Another package may assign to an exported Once.
+type Open struct {
+	Once sync.Once
+	n    int
+}
+
+func (s *Open) use(http.ResponseWriter, *http.Request) {
+	s.Once.Do(func() { s.n++ }) // want "SAFE008"
+	println(s.n)
+}
+
+// What the function of the Do gives to someone else may be read before it returns.
+type early struct {
+	once sync.Once
+	m    map[string]int
+	n    int
+	ch   chan map[string]int
+	at   atomic.Pointer[int]
+}
+
+func (s *early) sends(http.ResponseWriter, *http.Request) {
+	s.once.Do(func() {
+		s.m = map[string]int{}
+		s.ch <- s.m // want "SAFE002"
+		s.m["a"] = 1 // want "SAFE003" "SAFE008"
+	})
+}
+
+func (s *early) stores(http.ResponseWriter, *http.Request) {
+	s.once.Do(func() {
+		s.at.Store(&s.n) // want "SAFE002"
+		s.n = 1 // want "SAFE003" "SAFE008"
+	})
+}
+
+// The whole struct is read by reflection, before the Do.
+type printed struct {
+	once sync.Once
+	n    int
+}
+
+func (s *printed) use(http.ResponseWriter, *http.Request) {
+	s.once.Do(func() { s.n++ }) // want "SAFE008"
+}
+
+func (s *printed) dump(w http.ResponseWriter, r *http.Request) { oncelib.Dump(s) }
+
 func racy(m *http.ServeMux) {
 	m.HandleFunc("/1", (&R{}).readBefore)
 	m.HandleFunc("/2", (&R{}).onceOfTheRequest)
@@ -289,6 +372,15 @@ func racy(m *http.ServeMux) {
 	m.HandleFunc("/11", (&R{}).keeps)
 	m.HandleFunc("/12", (&reset{}).use)
 	m.HandleFunc("/13", (&reset{}).again)
+	m.HandleFunc("/14", (&pointer{once: new(sync.Once)}).use)
+	m.HandleFunc("/15", (&pointer{once: new(sync.Once)}).again)
+	m.HandleFunc("/16", (&lent{}).use)
+	m.HandleFunc("/17", (&lent{}).again)
+	m.HandleFunc("/18", (&Open{}).use)
+	m.HandleFunc("/19", (&early{}).sends)
+	m.HandleFunc("/20", (&early{}).stores)
+	m.HandleFunc("/21", (&printed{}).use)
+	m.HandleFunc("/22", (&printed{}).dump)
 	var count int
 	for _, p := range []string{"/a", "/b"} {
 		var once sync.Once
@@ -309,8 +401,8 @@ func racy(m *http.ServeMux) {
 }
 
 // TestHandlerWriteInLockedLiteral: a literal that a handler hands to a helper, which calls it only while it
-// holds a mutex, writes under that mutex. It is not reported when every other access holds it too, as SAFE009
-// asks of a field with a directive. A helper of another package says in its fact what it holds.
+// holds a mutex, writes under that mutex. It is not reported when every use of the field holds it too and is
+// direct. A helper of another package says in its fact what it holds.
 func TestHandlerWriteInLockedLiteral(t *testing.T) {
 	runHandlerFiles(t, map[string]string{
 		"locklib/locklib.go": `package locklib
@@ -327,6 +419,14 @@ func (l *Locker) Do(f func()) { l.mu.Lock(); f(); l.mu.Unlock() }
 
 func (l *Locker) After(f func()) { l.mu.Lock(); l.mu.Unlock(); f() }
 
+func Lend(mu *sync.Mutex, f func(*sync.Mutex)) { mu.Lock(); f(mu); mu.TryLock(); mu.Unlock() }
+
+func Early(mu *sync.Mutex, f func(unlock func())) { mu.Lock(); f(sync.OnceFunc(mu.Unlock)) }
+
+func hold(mu *sync.Mutex) (release func()) { mu.Lock(); return mu.Unlock }
+
+func Notify(mu *sync.Mutex, f func()) { release := hold(mu); release(); f() }
+
 func (l *Locker) Maybe(b bool, f func()) {
 	if b {
 		l.mu.Lock()
@@ -338,6 +438,7 @@ func (l *Locker) Maybe(b bool, f func()) {
 		"locked/locked.go": `package locked
 
 import (
+	"maps"
 	"net/http"
 	"sync"
 
@@ -350,15 +451,21 @@ type counter struct {
 	n    int
 	l    locklib.Locker
 	in   map[string]int
-	log  []string
+	xs   []item
 	set  int //gosree:guarded_by mu
 }
 
-func newCounter() *counter { return &counter{hits: map[string]int{}, in: map[string]int{}} }
+type item struct{ v int }
+
+func newCounter() *counter {
+	c := &counter{hits: map[string]int{"a": 1}, in: map[string]int{}}
+	c.n = 1
+	return c
+}
 
 func (c *counter) locked(f func()) { c.mu.Lock(); defer c.mu.Unlock(); f() }
 
-func (c *counter) add(k string) { c.locked(func() { c.hits[k]++; c.n++; c.log = append(c.log, k) }) }
+func (c *counter) add(k string) { c.locked(func() { c.hits[k]++; c.n++; delete(c.hits, "b") }) }
 
 func (c *counter) same(w http.ResponseWriter, r *http.Request) { c.add(r.URL.Path) }
 
@@ -375,9 +482,20 @@ func (c *counter) inPlace(w http.ResponseWriter, r *http.Request) {
 	}()
 }
 
+func (c *counter) reset(w http.ResponseWriter, r *http.Request) {
+	c.locked(func() { c.hits = map[string]int{} })
+	c.locked(func() { c.xs = make([]item, 3); c.xs[0].v++ })
+}
+
 func (c *counter) total(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	n := c.n + len(c.hits)
+	for _, v := range c.hits {
+		n += v
+	}
+	for i := range c.xs {
+		n += c.xs[i].v
+	}
 	c.mu.Unlock()
 	println(n)
 }
@@ -386,7 +504,8 @@ type racer struct {
 	mu, mu2                sync.Mutex
 	rw                     sync.RWMutex
 	l                      locklib.Locker
-	a, b, c, d, e, f       int
+	a, b, c, d, e, f, g, h, i int
+	set                    int //gosree:guarded_by mu
 	given, out, kept, held map[string]int
 	buf, str               []byte
 }
@@ -415,6 +534,28 @@ func (r *racer) readLock(http.ResponseWriter, *http.Request) {
 func (r *racer) unlocked(http.ResponseWriter, *http.Request) {
 	r.l.After(func() { r.d++ }) // want "SAFE008"
 	r.l.Maybe(false, func() { r.e++ }) // want "SAFE008"
+}
+
+// The literal is given what it unlocks the mutex with.
+func (r *racer) unlocks(http.ResponseWriter, *http.Request) {
+	locklib.Lend(&r.mu, func(m *sync.Mutex) { m.Unlock(); r.g++ }) // want "SAFE008"
+	locklib.Early(&r.mu, func(unlock func()) { unlock(); r.h++ }) // want "SAFE008"
+	locklib.Lend(&r.mu, func(m *sync.Mutex) { m.Unlock(); r.set++ }) // want "SAFE009"
+}
+
+func (r *racer) lock() (unlock func()) { r.mu.Lock(); return r.mu.Unlock }
+
+func (r *racer) notify(f func()) { unlock := r.lock(); unlock(); f() }
+
+func (r *racer) unlocksItself(http.ResponseWriter, *http.Request) {
+	r.notify(func() { r.i++ }) // want "SAFE008"
+	locklib.Notify(&r.mu, func() { r.i++ }) // want "SAFE008"
+	locklib.Notify(&r.mu, func() { r.set++ }) // want "SAFE009"
+	func() {
+		unlock := r.lock()
+		unlock()
+		r.i++ // want "SAFE008"
+	}()
 }
 
 func (r *racer) lockOfTheRequest(http.ResponseWriter, *http.Request) {
@@ -459,10 +600,33 @@ func (r *racer) converts(http.ResponseWriter, *http.Request) {
 	println(string(b))
 }
 
+// These are safe and still reported: a use that is not on the short list of direct ones.
+type kept struct {
+	mu   sync.Mutex
+	log  []string
+	m, n map[string]int
+}
+
+func (k *kept) locked(f func()) { k.mu.Lock(); defer k.mu.Unlock(); f() }
+
+func (k *kept) use(w http.ResponseWriter, r *http.Request) {
+	k.locked(func() { k.log = append(k.log, "a") }) // want "SAFE008"
+	k.locked(func() { k.m["a"]++ }) // want "SAFE008"
+	k.locked(func() {
+		if k.n == nil {
+			k.n = map[string]int{} // want "SAFE008"
+		}
+	})
+}
+
+func (k *kept) all() map[string]int { k.mu.Lock(); defer k.mu.Unlock(); return maps.Clone(k.m) }
+
 func reg(m *http.ServeMux) {
+	m.HandleFunc("/kept", (&kept{m: map[string]int{}}).use)
 	m.HandleFunc("/same", newCounter().same)
 	m.HandleFunc("/other", newCounter().other)
 	m.HandleFunc("/place", newCounter().inPlace)
+	m.HandleFunc("/reset", newCounter().reset)
 	m.HandleFunc("/total", newCounter().total)
 	m.HandleFunc("/1", newRacer(map[string]int{}).readOutside)
 	m.HandleFunc("/2", newRacer(map[string]int{}).twoLocks)
@@ -474,9 +638,115 @@ func reg(m *http.ServeMux) {
 	m.HandleFunc("/8", newRacer(map[string]int{}).leavesInMap)
 	m.HandleFunc("/9", newRacer(map[string]int{}).copies)
 	m.HandleFunc("/10", newRacer(map[string]int{}).converts)
+	m.HandleFunc("/11", newRacer(map[string]int{}).unlocks)
+	m.HandleFunc("/12", newRacer(map[string]int{}).unlocksItself)
 }
 `,
 	}, "locked")
+}
+
+// lockedReaders are methods that use the map s.m or the slice s.b of a struct whose handler use writes to both in
+// a literal under s.mu. Those in racy take the memory out of the lock.
+var lockedReaders = []struct{ name, body, racy string }{
+	{"reader", "s.mu.Lock(); x := bytes.NewReader(s.b); s.mu.Unlock(); _, _ = io.Copy(w, x)", "b"},
+	{"buffered", "s.mu.Lock(); x := bufio.NewReader(bytes.NewReader(s.b)); s.mu.Unlock(); _, _ = io.Copy(w, x)", "b"},
+	{"request", "s.mu.Lock(); x, _ := http.NewRequest(\"POST\", \"http://x\", bytes.NewReader(s.b)); s.mu.Unlock(); _, _ = io.Copy(w, x.Body)", "b"},
+	{"keys", "s.mu.Lock(); x := maps.Keys(s.m); s.mu.Unlock(); for v := range x { println(v) }", "m"},
+	{"values", "s.mu.Lock(); x := slices.Values(s.b); s.mu.Unlock(); for v := range x { println(v) }", "b"},
+	{"sorted", "s.mu.Lock(); x := maps.Keys(s.m); s.mu.Unlock(); println(len(slices.Sorted(x)))", "m"},
+	{"ctx", "s.mu.Lock(); x := context.WithValue(r.Context(), 1, s.m); s.mu.Unlock(); println(len(x.Value(1).(map[string]int))) // want \"SAFE002\" \"SAFE003\"", "m"},
+	{"wrap", "s.mu.Lock(); x := readlib.Wrap(s.m); s.mu.Unlock(); println(x.Size())", "m"},
+	{"seq", "s.mu.Lock(); x := readlib.All(s.m); s.mu.Unlock(); for v := range x { println(v) }", "m"},
+	{"closure", "s.mu.Lock(); x := readlib.Lazy(s.m); s.mu.Unlock(); println(x())", "m"},
+	{"unsafeString", "s.mu.Lock(); x := unsafe.String(&s.b[0], len(s.b)); s.mu.Unlock(); _, _ = io.WriteString(w, x)", "b"},
+	{"variable", "s.mu.Lock(); x := s.m; s.mu.Unlock(); println(x[\"a\"])", "m"},
+	{"element", "s.mu.Lock(); x := &s.b[0]; s.mu.Unlock(); println(*x)", "b"},
+	{"part", "s.mu.Lock(); x := s.b[1:]; s.mu.Unlock(); println(x[0])", "b"},
+	{"captured", "s.mu.Lock(); x := func() int { return len(s.m) }; s.mu.Unlock(); println(x())", "m"},
+	{"deferred", "s.mu.Lock(); defer delete(s.m, \"a\"); s.mu.Unlock()", "m"},
+	{"given", "m := map[string]int{}; s.mu.Lock(); s.m = m; s.mu.Unlock(); m[\"a\"] = 1", "m"},
+	{"array", "var a [4]byte; p := &a; s.mu.Lock(); s.b = a[:]; s.mu.Unlock(); println(p[0])", "b"},
+	{"readLock", "s.rw.RLock(); println(s.m[\"a\"], s.b[0]); s.rw.RUnlock()", "mb"},
+
+	{"direct", "s.mu.Lock(); n := len(s.b); for i := range s.b { n += int(s.b[i]) }; for _, v := range s.m { n += v }; s.mu.Unlock(); println(n)", ""},
+	{"writes", "s.mu.Lock(); defer s.mu.Unlock(); s.m[\"b\"] = 1; delete(s.m, \"a\"); s.b[1] = 2; s.m = map[string]int{}", ""},
+	{"element2", "s.mu.Lock(); v, ok := s.m[\"a\"]; s.mu.Unlock(); println(v, ok)", ""},
+}
+
+// TestLockedLiteralKeepsRacyReaders: the write in the literal is reported where some other method, although it
+// loads the map or slice under the lock, uses it after the unlock.
+func TestLockedLiteralKeepsRacyReaders(t *testing.T) {
+	var types, reg strings.Builder
+	for _, r := range lockedReaders {
+		want := func(field string) string {
+			if strings.Contains(r.racy, field) {
+				return " // want \"SAFE008\""
+			}
+			return ""
+		}
+		fmt.Fprintf(&types, `
+type %[1]s struct {
+	mu sync.Mutex
+	rw sync.RWMutex
+	m  map[string]int
+	b  []byte
+}
+
+func (s *%[1]s) locked(f func()) { s.mu.Lock(); defer s.mu.Unlock(); f() }
+
+func (s *%[1]s) use(w http.ResponseWriter, r *http.Request) {
+	s.locked(func() {
+		s.m["a"]++%[3]s
+		s.b[0]++%[4]s
+	})
+}
+
+func (s *%[1]s) read(w http.ResponseWriter, r *http.Request) {
+	%[2]s
+}
+`, r.name, r.body, want("m"), want("b"))
+		fmt.Fprintf(&reg, "\tm.HandleFunc(\"/%[1]s\", (&%[1]s{m: map[string]int{}, b: []byte{1, 2}}).use)\n", r.name)
+	}
+	runHandlerFiles(t, map[string]string{
+		"readlib/readlib.go": `package readlib
+
+import "iter"
+
+type Set struct{ m map[string]int }
+
+func Wrap(m map[string]int) *Set { return &Set{m} }
+
+func (s *Set) Size() int { return len(s.m) }
+
+func All(m map[string]int) iter.Seq[int] {
+	return func(yield func(int) bool) {
+		for _, v := range m {
+			if !yield(v) {
+				return
+			}
+		}
+	}
+}
+
+func Lazy(m map[string]int) func() int { return func() int { return len(m) } }
+`,
+		"readers/readers.go": `package readers
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"io"
+	"maps"
+	"net/http"
+	"slices"
+	"sync"
+	"unsafe"
+
+	"readlib"
+)
+` + types.String() + "\nfunc register(m *http.ServeMux) {\n" + reg.String() + "}\n",
+	}, "readers")
 }
 
 // TestDeepCopyUnlessNil: a copy whose pointer is replaced unless it is nil shares nothing through it. It does
@@ -492,6 +762,7 @@ type TLS struct{ N int }
 
 import (
 	"net/http"
+	"strings"
 	"sync"
 
 	"deeplib"
@@ -500,6 +771,7 @@ import (
 type config struct {
 	A, B *deeplib.TLS
 	In   struct{ P *deeplib.TLS }
+	Name string
 }
 
 func (c *config) clone() *config {
@@ -554,6 +826,7 @@ func (s *S) clean(http.ResponseWriter, *http.Request) {
 	x.A.N++
 	x.B.N++
 	y.A.N++
+	s.c.cloned().A.N++
 }
 
 func (c *config) one() *config {
@@ -613,6 +886,30 @@ func (c *config) cleared() *config {
 	return &d
 }
 
+var current *config // want "SAFE006"
+
+func reload() { current.A = nil }
+
+// reload may change what c points to between the copy and the test.
+func (c *config) reloaded() *config {
+	d := *c
+	reload()
+	if c.A != nil {
+		d.A = &deeplib.TLS{}
+	}
+	return &d
+}
+
+func (c *config) cloned() *config {
+	d := *c
+	d.Name = strings.Clone(c.Name)
+	if c.A != nil {
+		t := *c.A
+		d.A = &t
+	}
+	return &d
+}
+
 func (c *config) early(b bool) *config {
 	d := *c
 	if b {
@@ -632,6 +929,7 @@ func (s *S) racy(_ http.ResponseWriter, r *http.Request) {
 	s.c.changed().A.N++ // want "SAFE008"
 	s.c.cleared().A.N++ // want "SAFE008"
 	s.c.early(r == nil).A.N++ // want "SAFE008"
+	s.c.reloaded().A.N++ // want "SAFE008"
 }
 
 func reg(m *http.ServeMux) {

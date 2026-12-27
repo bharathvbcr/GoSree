@@ -306,10 +306,9 @@ type state struct {
 	ifaceCallCache map[*ssa.CallCommon]ifaceCallRes
 	// forwardsSeen memoizes importedCallForwards.
 	forwardsSeen map[*ssa.Function][]CallForwardRule
-	// fns are the functions of the package. onces and trial are for onceWrite and lockedWrite.
+	// fns are the functions of the package. onces is for onceWrite and lockedWrite.
 	fns   []*ssa.Function
 	onces *onceIndex
-	trial *lockTrial
 }
 
 func (st *state) usesOfAddress(addr ssa.Value) cellUses {
@@ -909,10 +908,6 @@ func (st *state) report(pos token.Pos, cat, msg string) {
 // package clause, says so, and keeps its message in its key, since that position does not tell two
 // findings apart.
 func (st *state) reportRelated(pos token.Pos, cat, msg string, related []analysis.RelatedInformation) {
-	if st.trial != nil {
-		st.trial.failed = true
-		return
-	}
 	located := pos.IsValid()
 	if !located {
 		where := "the transfer that causes it"

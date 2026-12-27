@@ -759,8 +759,8 @@ func replacedUnlessNil(made ssa.Instruction, mem ssa.Value, want []*accessPath, 
 	return false
 }
 
-// changedBetween reports whether this function may change the memory src points to after made and before
-// load: a call gets src, or a store is to the field load reads, of another object than mem.
+// changedBetween reports whether the memory src points to may change after made and before load: a call gets
+// src or may run code of this package, or a store is to the field load reads, of another object than mem.
 func changedBetween(made, load ssa.Instruction, src, mem ssa.Value) bool {
 	read, _ := load.(*ssa.UnOp).X.(*ssa.FieldAddr)
 	changed := false
@@ -773,12 +773,34 @@ func changedBetween(made, load ssa.Instruction, src, mem ssa.Value) bool {
 				changed = changed || ins.Addr == src
 			}
 		case ssa.CallInstruction:
-			if usedAsArg(ins, src, -1) {
+			if usedAsArg(ins, src, -1) || mayRunPackage(ins, made.Parent().Pkg) {
 				changed = changed || ssautil.ReachableAfter(made)(ins) && ssautil.ReachableAfter(ins)(load)
 			}
 		}
 	})
 	return changed
+}
+
+// mayRunPackage reports whether a call may run a function of pkg: it is not to a function of another package
+// that is known, or it gives that one a function or an interface value.
+func mayRunPackage(c ssa.CallInstruction, pkg *ssa.Package) bool {
+	if _, ok := c.Common().Value.(*ssa.Builtin); ok {
+		return false
+	}
+	callee := c.Common().StaticCallee()
+	if callee == nil {
+		return true
+	}
+	if o := callee.Origin(); o != nil {
+		callee = o
+	}
+	return callee.Pkg == nil || callee.Pkg == pkg || slices.ContainsFunc(c.Common().Args, func(a ssa.Value) bool {
+		switch a.Type().Underlying().(type) {
+		case *types.Signature, *types.Interface:
+			return true
+		}
+		return false
+	})
 }
 
 // replaced is overwritten for what the memory mem points to held when v was made.
