@@ -16,25 +16,26 @@ import (
 // Functions of another package that hand an argument to a function they are given, Apply(start, p), or to a method
 // of an interface they are given, Put(starter, p).
 //
-// Such a call counts as one that may keep p, whatever start is: that is all that its summary says, and what
-// moves, ownership and results are judged by. This file adds one thing. If start uses p on a goroutine, and the
-// caller uses the same memory of p after the call, the two race (SAFE003). A use is a load or a store, and one of
-// the two is a store. Handing p on, or using a part of it that the goroutine leaves alone, is none. If p is a
-// closure that start calls on a goroutine, what it does with the variables that it captures counts instead.
+// If start moves p, so does the call (forwarded.go). But a function that starts a goroutine with p does not always move
+// it: if p has a mutex or a channel in it, or the goroutine one that a caller could wait on, or if it only reads. This
+// file adds what is certain then. If start uses p on a goroutine, and the caller uses the same memory of p after the
+// call, the two race (SAFE003). A use is a load or a store, and one of the two is a store. Handing p on, or using a part
+// of it that the goroutine leaves alone, is none. If p is a closure that start calls on a goroutine, what it does with
+// the variables that it captures counts instead. Where the move has been reported nothing is said a second time.
 //
 // Two conditions that exclude each other, or a wait that is not seen, would make such a report wrong. So only
 // what is executed for certain counts, and only if nothing on the way may wait (straight): in Apply, in start, on
 // the goroutine up to its use, and in the caller from the call to its use. The caller's branch on the error of the
 // call is followed to where there is none, and in Apply and start a branch whose other side panics or returns an
-// error. All else is left as it was before.
+// error.
 
-// handover says that a function, if it returns no error, has handed argument arg to argument slot of the
-// function that is its argument target, or of the method of that argument, whose receiver is its argument 0, and
-// that this one has returned no error either.
+// handover is a CallForwardRule that is Sure: the function, if it returns no error, has handed argument arg to argument
+// slot of the function that is its argument target, or of the method of that argument, whose receiver is its argument 0
+// (a CallForwardRule does not count it), and that one has returned no error either.
 type handover struct {
 	target, slot, arg int
 	method            string
-	// abroad: the call is in another package. It is not part of the fact.
+	// abroad: the call is in another package.
 	abroad bool
 }
 
@@ -44,14 +45,7 @@ type startedUse struct {
 	touch
 }
 
-func appendHandovers(buf []byte, hs []handover, uses []startedUse) []byte {
-	buf = binary.AppendUvarint(buf, uint64(len(hs)))
-	for _, h := range hs {
-		for _, n := range []int{h.target, h.slot, h.arg} {
-			buf = binary.AppendUvarint(buf, uint64(n))
-		}
-		buf = appendStringBytes(buf, h.method)
-	}
+func appendStarted(buf []byte, uses []startedUse) []byte {
 	buf = binary.AppendUvarint(buf, uint64(len(uses)))
 	for _, u := range uses {
 		write := uint64(0)
@@ -64,18 +58,24 @@ func appendHandovers(buf []byte, hs []handover, uses []startedUse) []byte {
 	return buf
 }
 
-func readHandovers(data []byte) (hs []handover, uses []startedUse, rest []byte, err error) {
+func readStarted(data []byte) (uses []startedUse, rest []byte, err error) {
 	r := &effectReader{data: data}
-	for range r.number(uint64(len(data) / 4)) {
-		hs = append(hs, handover{target: r.number(1 << 20), slot: r.number(1 << 20), arg: r.number(1 << 20), method: r.text()})
-	}
 	for range r.number(uint64(len(data) / 3)) {
 		uses = append(uses, startedUse{r.number(1 << 20), touch{write: r.number(1) == 1, path: r.text()}})
 	}
-	if r.bad || len(hs)+len(uses) == 0 {
-		return nil, nil, nil, errors.New("corrupt FuncFact handovers")
+	if r.bad {
+		return nil, nil, errors.New("corrupt FuncFact started uses")
 	}
-	return hs, uses, r.data, nil
+	return uses, r.data, nil
+}
+
+// asRule returns h as the fact of a function has it.
+func (h handover) asRule() CallForwardRule {
+	r := CallForwardRule{TargetParam: h.target, MethodName: h.method, Slot: h.slot, ArgParam: h.arg}
+	if h.method != "" {
+		r.Slot--
+	}
+	return r
 }
 
 // importedFact returns the fact of fn, a function of another package that has one, or nil.
@@ -150,12 +150,14 @@ func nilSide(branch *ssa.If) (v ssa.Value, isNil, notNil *ssa.BasicBlock) {
 // surely calls visit for the calls and go statements that fn has done when it returns no error, if that is known
 // and none of them, but those for which visit returns true, may wait. ok is false otherwise, and then what visit
 // was told does not hold. A call that visit returns true for and that returns an error has not returned one if fn
-// does not.
-func (st *state) surely(fn *ssa.Function, visit func(ssa.CallInstruction) bool) (ok bool) {
+// does not. Unless late, nothing is known either if fn may still fail after such a call or go statement for a reason of
+// its own: it may do that always.
+func (st *state) surely(fn *ssa.Function, late bool, visit func(ssa.CallInstruction) bool) (ok bool) {
 	if len(fn.Blocks) == 0 {
 		return false
 	}
 	var errs []ssa.Value // of calls that visit returned true for, not looked at yet
+	visited := false
 	side := func(branch *ssa.If) *ssa.BasicBlock {
 		v, isNil, notNil := nilSide(branch)
 		for k, b := range branch.Block().Succs {
@@ -170,6 +172,9 @@ func (st *state) surely(fn *ssa.Function, visit func(ssa.CallInstruction) bool) 
 				continue
 			}
 			other := branch.Block().Succs[1-k]
+			if visited && !late && (other != isNil || !slices.Contains(errs, v)) {
+				return nil
+			}
 			if other == isNil {
 				errs = slices.DeleteFunc(errs, func(e ssa.Value) bool { return e == v })
 			}
@@ -179,6 +184,7 @@ func (st *state) surely(fn *ssa.Function, visit func(ssa.CallInstruction) bool) 
 	}
 	ret := straight(fn.Blocks[0], 0, side, func(ins ssa.Instruction) bool {
 		if c, ok := ins.(ssa.CallInstruction); ok && visit(c) {
+			visited = true
 			if call, ok := ins.(*ssa.Call); ok {
 				if err, has := errorOf(call); has {
 					errs = append(errs, err) // nil if it is dropped
@@ -191,7 +197,14 @@ func (st *state) surely(fn *ssa.Function, visit func(ssa.CallInstruction) bool) 
 	if ret == nil {
 		return false
 	}
-	return len(errs) == 0 || len(errs) == 1 && ret.Results != nil && ret.Results[len(ret.Results)-1] == errs[0]
+	if n := len(ret.Results); n > 0 && mayBeError(fn.Signature.Results().At(n-1).Type()) {
+		last := ret.Results[n-1]
+		if none, ok := last.(*ssa.Const); !ok || !none.IsNil() {
+			// Another error than that of the call may never be nil.
+			return len(errs) == 1 && last == errs[0]
+		}
+	}
+	return len(errs) == 0
 }
 
 // handovers returns what fn, a canonicalBodyFn, hands over.
@@ -209,8 +222,14 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 	var out []handover
 	if len(fn.Blocks) == 0 {
 		if f := st.importedFact(fn); f != nil {
-			for _, h := range f.Handovers {
-				h.abroad = true
+			for _, r := range f.CallForwards {
+				if !r.Sure {
+					continue
+				}
+				h := handover{target: r.TargetParam, slot: r.Slot, arg: r.ArgParam, method: r.MethodName, abroad: true}
+				if h.method != "" {
+					h.slot++
+				}
 				out = append(out, h)
 			}
 		}
@@ -226,7 +245,7 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 	param := func(v ssa.Value) int {
 		return slices.IndexFunc(fn.Params, func(p *ssa.Parameter) bool { return ssa.Value(p) == valueOf(v) })
 	}
-	if !st.surely(fn, func(c ssa.CallInstruction) bool {
+	if !st.surely(fn, true, func(c ssa.CallInstruction) bool {
 		call, ok := c.(*ssa.Call)
 		if !ok {
 			return false
@@ -342,11 +361,7 @@ func accessAt(ins ssa.Instruction, v ssa.Value) (touch, bool) {
 	switch ins := ins.(type) {
 	case *ssa.UnOp:
 		// A range over an array loads it for nothing.
-		unused := !slices.ContainsFunc(*ins.Referrers(), func(r ssa.Instruction) bool {
-			_, dbg := r.(*ssa.DebugRef)
-			return !dbg && !storesItself(r)
-		})
-		if path, ok := pathFrom(ins.X, v); ok && ins.Op == token.MUL && !unused {
+		if path, ok := pathFrom(ins.X, v); ok && ins.Op == token.MUL && loads(ins) {
 			return touch{path, false}, true
 		}
 	case *ssa.Store:
@@ -397,21 +412,21 @@ func pathFrom(addr, v ssa.Value) (path string, ok bool) {
 	switch x := addr.(type) {
 	case *ssa.FieldAddr:
 		if path, ok = pathFrom(x.X, v); ok {
-			path += fmt.Sprintf(".%d;", x.Field)
+			path += fieldStep(x)
 		}
 	case *ssa.IndexAddr:
-		if i, constant := x.Index.(*ssa.Const); constant {
+		if step := indexStep(x); step != "" {
 			if path, ok = pathFrom(x.X, v); ok {
-				path += fmt.Sprintf("[%d;", i.Int64())
+				path += step
 			}
 		}
 	}
 	return path, ok
 }
 
-// rootOf returns the value that v is reached from by fields and constant indices, and how: w and the path of J for
+// rootAndPath returns the value that v is reached from by fields and constant indices, and how: w and the path of J for
 // &w.J. Any other value is its own root.
-func rootOf(v ssa.Value) (root ssa.Value, path string) {
+func rootAndPath(v ssa.Value) (root ssa.Value, path string) {
 	root = valueOf(v)
 	for at := root; ; at = root {
 		switch x := at.(type) {
@@ -553,7 +568,7 @@ func (st *state) startedWith(fn *ssa.Function, i int) []touch {
 	}
 	st.startedCache[key] = nil // of a function that calls itself nothing is known
 	var out []touch
-	if !st.surely(fn, func(c ssa.CallInstruction) bool {
+	if !st.surely(fn, false, func(c ssa.CallInstruction) bool {
 		callee := c.Common().StaticCallee()
 		if _, started := c.(*ssa.Go); started || callee != nil && startsNow(callee) {
 			out = appendNew(out, st.touches(c, v))
@@ -597,8 +612,9 @@ func startsNow(fn *ssa.Function) bool {
 }
 
 // handedTo is an argument that a call hands to a function which uses it on a goroutine, or what a closure that
-// is such an argument captures. For the address of a field, v is what the field is part of.
+// is such an argument, number arg, captures. For the address of a field, v is what the field is part of.
 type handedTo struct {
+	arg      int
 	v        ssa.Value
 	to       *ssa.Function
 	does     []touch
@@ -624,11 +640,11 @@ func (st *state) handedOver(call *ssa.Call) []handedTo {
 		to, slot := st.handedTarget(call, args[h.target], h)
 		as := st.startedWith(canonicalBodyFn(to), slot)
 		if slices.Contains(as, called) {
-			out = append(out, st.capturedUses(args[h.arg], to)...)
+			out = append(out, st.capturedUses(args, h.arg, to)...)
 		}
 		if as = slices.DeleteFunc(slices.Clone(as), func(a touch) bool { return a == called }); len(as) > 0 {
-			root, path := rootOf(args[h.arg])
-			out = append(out, handedTo{v: root, to: to, does: below(path, as)})
+			root, path := rootAndPath(args[h.arg])
+			out = append(out, handedTo{arg: h.arg, v: root, to: to, does: below(path, as)})
 		}
 	}
 	if st.handedCache == nil {
@@ -668,17 +684,17 @@ func (st *state) handedTarget(call *ssa.Call, v ssa.Value, h handover) (*ssa.Fun
 	return prog.MethodValue(sel), h.slot
 }
 
-// capturedUses returns what a call of v, if that is a closure made here, does for certain with each variable that it
+// capturedUses returns what a call of args[arg], if that is a closure made here, does for certain with each variable that it
 // captures and with what such a variable holds, if it is set once.
-func (st *state) capturedUses(v ssa.Value, to *ssa.Function) (out []handedTo) {
-	mc, ok := valueOf(v).(*ssa.MakeClosure)
+func (st *state) capturedUses(args []ssa.Value, arg int, to *ssa.Function) (out []handedTo) {
+	mc, ok := valueOf(args[arg]).(*ssa.MakeClosure)
 	if !ok {
 		return nil
 	}
 	add := func(fn *ssa.Function, inside, outside ssa.Value) {
 		if as := st.touchesIn(fn, inside); len(as) > 0 {
-			root, path := rootOf(outside)
-			out = append(out, handedTo{v: root, to: to, does: below(path, as), captured: true})
+			root, path := rootAndPath(outside)
+			out = append(out, handedTo{arg: arg, v: root, to: to, does: below(path, as), captured: true})
 		}
 	}
 	fn := mc.Fn.(*ssa.Function)
@@ -695,13 +711,21 @@ func (st *state) capturedUses(v ssa.Value, to *ssa.Function) (out []handedTo) {
 	return out
 }
 
+// movedArg is an argument of a call.
+type movedArg struct {
+	call ssa.Instruction
+	arg  int
+}
+
 // checkHandovers reports uses in fn of an argument after a function of another package has handed it to one that
 // uses it on a goroutine.
 func (st *state) checkHandovers(fn *ssa.Function) {
 	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		if call, ok := ins.(*ssa.Call); ok {
 			for _, h := range st.handedOver(call) {
-				st.checkHandover(call, h)
+				if !st.movedAt[movedArg{call, h.arg}] {
+					st.checkHandover(call, h)
+				}
 			}
 		}
 	})

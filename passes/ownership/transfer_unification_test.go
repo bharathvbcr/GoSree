@@ -11,7 +11,7 @@ import (
 )
 
 func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
-	t.Run("roundtrip with Moves and Handovers", func(t *testing.T) {
+	t.Run("roundtrip with Moves and CallForwards", func(t *testing.T) {
 		orig := FuncFact{
 			Leaks:          []bool{false, true},
 			Iso:            []bool{false, false},
@@ -27,7 +27,10 @@ func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
 			ReleasesGlobal: false,
 			Links:          []Link{{A: 0, DepthA: 0, B: 1, DepthB: 1}},
 			Acquires:       []acquire{{Param: 0, Free: -1, Steps: "mu", Mode: lockMode(1)}},
-			Handovers:      []handover{{target: 0, slot: 0, arg: 1}, {target: 0, slot: 1, arg: 2}},
+			CallForwards: []CallForwardRule{
+				{TargetParam: 0, MethodName: "", Slot: 0, ArgParam: 1},
+				{TargetParam: 0, MethodName: "Take", Slot: 1, ArgParam: 2},
+			},
 		}
 		raw, err := orig.GobEncode()
 		if err != nil {
@@ -37,15 +40,15 @@ func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
 		if err := got.GobDecode(raw); err != nil {
 			t.Fatalf("GobDecode: %v", err)
 		}
-		if !slices.Equal(got.Handovers, orig.Handovers) {
-			t.Fatalf("Handovers mismatch:\n got: %+v\nwant: %+v", got.Handovers, orig.Handovers)
+		if !slices.Equal(got.CallForwards, orig.CallForwards) {
+			t.Fatalf("CallForwards mismatch:\n got: %+v\nwant: %+v", got.CallForwards, orig.CallForwards)
 		}
 		if !slices.Equal(got.Leaks, orig.Leaks) || !slices.Equal(got.Spawns, orig.Spawns) || !slices.Equal(got.Crosses, orig.Crosses) || !slices.Equal(got.Moves, orig.Moves) {
 			t.Fatalf("transfer/leak flags mismatch: got=%+v orig=%+v", got, orig)
 		}
 	})
 
-	t.Run("legacy v1 and v2 payloads without Handovers bit", func(t *testing.T) {
+	t.Run("legacy v1 and v2 payloads without CallForwards bit", func(t *testing.T) {
 		// v2 payload (hasV2=true, hasV3=false)
 		v2 := FuncFact{
 			Leaks:   []bool{true},
@@ -63,13 +66,13 @@ func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
 			t.Fatalf("expected the Moves bit unset, got %#x", rawV2[0])
 		}
 		var decV2 FuncFact
-		// Pre-populate Handovers to ensure GobDecode clears it for legacy payloads.
-		decV2.Handovers = []handover{{target: 9, slot: 9, arg: 9}}
+		// Pre-populate CallForwards to ensure GobDecode clears it for legacy payloads.
+		decV2.CallForwards = []CallForwardRule{{TargetParam: 9, Slot: 9, ArgParam: 9}}
 		if err := decV2.GobDecode(rawV2); err != nil {
 			t.Fatalf("GobDecode v2: %v", err)
 		}
-		if decV2.Handovers != nil {
-			t.Fatalf("expected nil Handovers for v2 payload, got %+v", decV2.Handovers)
+		if decV2.CallForwards != nil {
+			t.Fatalf("expected nil CallForwards for v2 payload, got %+v", decV2.CallForwards)
 		}
 		if !slices.Equal(decV2.Iso, v2.Iso) || !slices.Equal(decV2.Crosses, v2.Crosses) {
 			t.Fatalf("v2 fields mismatch: got=%+v want=%+v", decV2, v2)
@@ -93,7 +96,7 @@ func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
 		if err := decV1.GobDecode(rawV1); err != nil {
 			t.Fatalf("GobDecode v1: %v", err)
 		}
-		if decV1.Handovers != nil || decV1.Crosses != nil {
+		if decV1.CallForwards != nil || decV1.Crosses != nil {
 			t.Fatalf("expected nil v2/v3 fields for v1 payload, got %+v", decV1)
 		}
 		if !slices.Equal(decV1.Spawns, v1.Spawns) {
@@ -101,8 +104,8 @@ func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
 		}
 	})
 
-	// What the encoder wrote before there was a Handovers field.
-	t.Run("payloads written before Handovers", func(t *testing.T) {
+	// What the encoder wrote before there was a CallForwards field.
+	t.Run("payloads written before CallForwards", func(t *testing.T) {
 		for payload, want := range map[string]FuncFact{
 			"\x80\x02\x03\x00\x00\x00\x00\x00\x00\x02\x02": {
 				Leaks: []bool{true, true}, Moves: []bool{false, true},
@@ -113,7 +116,7 @@ func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
 				Strict: []byte{strictSame, strictLinks},
 			},
 		} {
-			got := FuncFact{Handovers: []handover{{slot: 9}}}
+			got := FuncFact{CallForwards: []CallForwardRule{{Slot: 9}}}
 			if err := got.GobDecode([]byte(payload)); err != nil || !reflect.DeepEqual(got, want) {
 				t.Errorf("decoded %+v (%v), want %+v", got, err, want)
 			}
@@ -125,13 +128,13 @@ func TestFuncFactGobRoundTripAndLegacy(t *testing.T) {
 
 	// A cut payload is refused, or is one without the second flags byte.
 	t.Run("cut payloads", func(t *testing.T) {
-		raw, err := (&FuncFact{Leaks: []bool{true, true}, Handovers: []handover{{target: 1, slot: 300, arg: 2}}}).GobEncode()
+		raw, err := (&FuncFact{Leaks: []bool{true, true}, CallForwards: []CallForwardRule{{TargetParam: 1, MethodName: "Run", Slot: 300, ArgParam: 2}}}).GobEncode()
 		if err != nil {
 			t.Fatal(err)
 		}
 		for n := range raw {
 			var f FuncFact
-			if err := f.GobDecode(raw[:n]); err == nil && (f.Handovers != nil || raw[n] != factHandovers) {
+			if err := f.GobDecode(raw[:n]); err == nil && (f.CallForwards != nil || raw[n] != factForwards) {
 				t.Errorf("the first %d of %d bytes decode to %+v", n, len(raw), f)
 			}
 		}
@@ -271,9 +274,9 @@ func viaImportedApplyReadOnly() {
 	analysistest.Run(t, dir, Analyzer, "hohelper", "hocaller")
 }
 
-// What a helper of another package does with its callback, or with what it hands to a callback, is not reported
-// where the goroutine is waited for. It is in unjoined, where what is handed on is a closure and j is what it
-// captures, and in owned, where it is handed to a method of an interface (handover.go).
+// What a helper of another package does with its callback, or with what it hands to a callback, is reported
+// at the call only where nothing says that the goroutine is waited for, or where the race is certain
+// (handover.go).
 func TestImportedForwardThatMayBeJoined(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"fwh/h.go": `package fwh
@@ -385,8 +388,8 @@ func UseAfter(t Taker, j *Job) { t.Take(j); j.N = 1 } // want "SAFE002" "SAFE003
 	analysistest.Run(t, dir, Analyzer, "fwv")
 }
 
-// A helper of another package that hands an argument to a parameter's method only keeps it, as far as the
-// caller is told: a trace of that parameter that is cut would be reported on every such call.
+// A helper of another package that hands an argument to a parameter's method is followed, but where the trace
+// of that parameter is cut the argument is only taken as kept: a report would be on every such call.
 func TestImportedForwardCutIsQuiet(t *testing.T) {
 	var many, cases strings.Builder
 	for i := range 100 {
@@ -431,3 +434,37 @@ func send(k int) {
 	defer cleanup()
 	analysistest.Run(t, dir, Analyzer, "fwq", "fwp")
 }
+
+// A rule for an argument that is safe to share says nothing, and io.WriteString has one.
+func TestForwardOfSharedValueIsNotExported(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"fws/s.go": `package fws
+
+type W interface{ Write(n string, b []byte) }
+
+func Both(w W, n string, b []byte) { w.Write(n, b) }
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	var got []CallForwardRule
+	for _, r := range analysistest.Run(quiet{}, dir, Analyzer, "fws") {
+		for obj, facts := range r.Facts {
+			for _, f := range facts {
+				if f, ok := f.(*FuncFact); ok && obj != nil && obj.Name() == "Both" {
+					got = f.CallForwards
+				}
+			}
+		}
+	}
+	if want := []CallForwardRule{{TargetParam: 0, MethodName: "Write", Slot: 1, ArgParam: 2, Sure: true}}; !slices.Equal(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+// quiet takes the complaints about facts that have no want comment.
+type quiet struct{}
+
+func (quiet) Errorf(string, ...any) {}

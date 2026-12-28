@@ -92,6 +92,9 @@ func (st *state) checkSharedStart(g *graph, t transfer) {
 	}
 	if !all && !run.once(t.index) {
 		if v := g.capturedAround(call, t.v); v != nil {
+			if p, ok := v.(*ssa.Parameter); ok && p == t.v && st.writesNothing(p) {
+				return
+			}
 			shared(v)
 		}
 	}
@@ -265,7 +268,7 @@ func (st *state) sharedByCall(g *graph, call ssa.CallInstruction, run callRun, i
 		if g.closureBindingSkipped(mc, j) {
 			continue
 		}
-		writes, reads := sum.writesFree(j), sum.readsFree(j)
+		writes, reads := sum.writesFree(j) || st.writesSeenFree(fn, j), sum.readsFree(j)
 		if !writes && !reads {
 			continue
 		}
@@ -285,7 +288,7 @@ func (st *state) sharedByCall(g *graph, call ssa.CallInstruction, run callRun, i
 			for l := range mc.Bindings {
 				// The other may be another name for the slice, or for a part of it that begins elsewhere. All that one
 				// literal captured is one class of the graph, so that says nothing here.
-				if l != j && (sum.writesFree(l) || sum.readsFree(l)) && !g.soleName(b, call) {
+				if l != j && (sum.writesFree(l) || sum.readsFree(l) || st.writesSeenFree(fn, l)) && !g.soleName(b, call) {
 					return v
 				}
 			}
@@ -301,12 +304,15 @@ func (st *state) sharedByCall(g *graph, call ssa.CallInstruction, run callRun, i
 			}
 			for _, other := range others {
 				of := other.Fn.(*ssa.Function)
-				os := st.summary(of)
 				for l, ob := range other.Bindings {
-					if !(writes && (os.writesFree(l) || os.readsFree(l)) || reads && os.writesFree(l)) || !g.meet(b, ob) {
+					if !g.meet(b, ob) {
 						continue
 					}
-					if b == ob && disjointPlaces(b, proj, extractFreeVarPlaces(st.cls, of.FreeVars[l])) {
+					otherWrites := st.summary(of).writesFree(l) || st.writesSeenFree(of, l)
+					if !(writes && (otherWrites || st.summary(of).readsFree(l)) || reads && otherWrites) {
+						continue
+					}
+					if b == ob && st.disjointPlaces(b, proj, extractFreeVarPlaces(st.cls, of.FreeVars[l])) {
 						continue
 					}
 					return v
@@ -401,17 +407,14 @@ func (g *graph) isAfter(ins, call ssa.Instruction, fn *ssa.Function) bool {
 
 // disjointPlaces reports whether no place of a may be memory that one of b is, where either writes it. Both are read
 // from the variable at cell.
-func disjointPlaces(cell ssa.Value, a, b freeVarProjection) bool {
+func (st *state) disjointPlaces(cell ssa.Value, a, b freeVarProjection) bool {
 	if a.escaped || b.escaped {
 		return false
 	}
 	for _, p := range a.places {
 		for _, q := range b.places {
-			if !p.written && !q.written {
-				continue
-			}
-			ps, ok := memoryOf(cell, p)
-			qs, ok2 := memoryOf(cell, q)
+			ps, ok := st.memoryOf(cell, p)
+			qs, ok2 := st.memoryOf(cell, q)
 			if !ok || !ok2 {
 				return false
 			}
@@ -438,7 +441,7 @@ type memory struct {
 }
 
 // memoryOf returns the memory that an access to p uses: the place, and each pointer that is read on the way.
-func memoryOf(cell ssa.Value, p placeAccess) (out []memory, ok bool) {
+func (st *state) memoryOf(cell ssa.Value, p placeAccess) (out []memory, ok bool) {
 	ptr, ok := cell.Type().Underlying().(*types.Pointer)
 	if !ok {
 		return nil, false
@@ -465,10 +468,65 @@ func memoryOf(cell ssa.Value, p placeAccess) (out []memory, ok bool) {
 		if s, isSlice := load.Type().Underlying().(*types.Slice); isSlice && !p.shareable {
 			out = append(out, at)
 			at = memory{t: s.Elem(), element: true}
+			// The place ends at the elements, and x.ps[0].N is behind one.
+			if elems := st.elementsRead(load); len(elems) > 0 {
+				if out, ok = behind(s.Elem(), st.writesSeenThrough(load.Parent(), elems), out, map[types.Type]bool{}); !ok {
+					return nil, false
+				}
+			}
 		}
 	}
 	at.written = p.written
 	return append(out, at), true
+}
+
+// elementsRead returns the elements read from the slice s that lead to other memory.
+func (st *state) elementsRead(s ssa.Value) (elems []ssa.Value) {
+	for _, ref := range *s.Referrers() {
+		ia, ok := ref.(*ssa.IndexAddr)
+		if !ok {
+			continue
+		}
+		for _, use := range *ia.Referrers() {
+			if load, ok := use.(*ssa.UnOp); ok && load.Op == token.MUL && !st.cls.Shareable(load.Type()) {
+				elems = append(elems, load)
+			}
+		}
+	}
+	return elems
+}
+
+// behind adds to out all memory that a value of type t may lead to, by its types. ok is false if they do not say.
+func behind(t types.Type, written bool, out []memory, seen map[types.Type]bool) (_ []memory, ok bool) {
+	for _, part := range valueParts(t) {
+		if seen[part.t] {
+			continue
+		}
+		seen[part.t] = true
+		m := memory{written: written}
+		switch u := part.t.Underlying().(type) {
+		case *types.Basic:
+			continue
+		case *types.Pointer:
+			m.t = u.Elem()
+		case *types.Slice:
+			m.t, m.element = u.Elem(), true
+		default: // a map, a channel, an interface, a function
+			return nil, false
+		}
+		// One field at a time, which tells it from the elements of a slice of the type of a field.
+		if u, isStruct := m.t.Underlying().(*types.Struct); isStruct {
+			for i := range u.NumFields() {
+				out = append(out, memory{t: u.Field(i).Type(), in: u, field: i, written: written})
+			}
+		} else {
+			out = append(out, m)
+		}
+		if out, ok = behind(m.t, written, out, seen); !ok {
+			return nil, false
+		}
+	}
+	return out, true
 }
 
 // apartFrom reports whether m and n are never the same memory, nor one a part of the other.

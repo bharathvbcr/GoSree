@@ -28,23 +28,22 @@ import (
 // caller of which is initialisation and whose value is never taken.
 func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 	initOnly := st.initFuncs(fns)
-	onceOwner, onceGlobalOf := st.onceInitOwners(fns, initOnly)
+	once := &onceWrites{writers: map[*ssa.Global]map[*ssa.Function]bool{}, others: map[*ssa.Global]bool{}, initOnly: initOnly}
+	once.owner, once.onceOf = st.onceInitOwners(fns, initOnly)
 	writes := map[*ssa.Global][]token.Pos{}
 	onceWritePos := map[*ssa.Global][]token.Pos{}
-	onceWriters := map[*ssa.Global]map[*ssa.Function]bool{}
-	nonOnceWrite := map[*ssa.Global]bool{}
 	mutated := map[*ssa.Global]bool{}
 	var foreign []foreignWrite
 	recordWrite := func(g *ssa.Global, pos token.Pos, fn *ssa.Function) {
-		if root := onceOwner[fn]; root != nil {
-			if onceWriters[g] == nil {
-				onceWriters[g] = map[*ssa.Function]bool{}
+		if root := once.owner[fn]; root != nil {
+			if once.writers[g] == nil {
+				once.writers[g] = map[*ssa.Function]bool{}
 			}
-			onceWriters[g][root] = true
+			once.writers[g][root] = true
 			onceWritePos[g] = append(onceWritePos[g], pos)
 			return
 		}
-		nonOnceWrite[g] = true
+		once.others[g] = true
 		writes[g] = append(writes[g], pos)
 	}
 	for _, fn := range fns {
@@ -121,7 +120,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 			if callee.Pkg == st.ssa.Pkg && initOnly[callee] {
 				return
 			}
-			if callee.Pkg == st.ssa.Pkg && onceOwner[fn] != nil && onceOwner[callee] == onceOwner[fn] {
+			if callee.Pkg == st.ssa.Pkg && once.owner[fn] != nil && once.owner[callee] == once.owner[fn] {
 				return
 			}
 			if callee.Pkg != nil && callee.Pkg.Pkg != nil && callee.Pkg.Pkg.Path() == "testing" && callee.Name() == "MainStart" {
@@ -152,15 +151,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		})
 	}
 	for g, positions := range onceWritePos {
-		exempt := false
-		if !nonOnceWrite[g] && len(onceWriters[g]) == 1 {
-			for root := range onceWriters[g] {
-				if og := onceGlobalOf[root]; og != nil && !nonOnceWrite[og] && len(writes[og]) == 0 {
-					exempt = true
-				}
-			}
-		}
-		if !exempt {
+		if once.root(g) == nil {
 			writes[g] = append(writes[g], positions...)
 		}
 	}
@@ -570,6 +561,74 @@ func (st *state) checkInitClosures(fns []*ssa.Function) {
 		st.transferMuted, st.transferAt = false, regPos
 		st.checkHandlerWrites(sp, regPos)
 		st.transferMuted, st.transferAt = false, token.NoPos
+	}
+}
+
+// heldAtInit returns what load, the load of a package variable or of a field of one, may yield, if it is made
+// during initialisation: what is stored there by then. In var origDial = dialFunc, origDial never holds what a
+// function that runs later stores in dialFunc. ok is false for any other load.
+func (st *state) heldAtInit(load *ssa.UnOp) (vals []ssa.Value, ok bool) {
+	g, fields := globalField(load.X)
+	if g == nil || g.Pkg != st.ssa.Pkg {
+		return nil, false
+	}
+	stores := st.initStores()
+	if !st.initRun[load.Parent()] {
+		return nil, false
+	}
+	for _, s := range stores[g] {
+		if slices.Equal(s.fields, fields) {
+			vals = append(vals, s.val)
+		}
+	}
+	return vals, true
+}
+
+// initStore is a store to a package variable, or to a field of it, during initialisation.
+type initStore struct {
+	fields []int // as globalField has them
+	val    ssa.Value
+}
+
+// initStores returns the stores to package variables that are made during initialisation, in the order of the
+// functions they are in. It sets initRun.
+func (st *state) initStores() map[*ssa.Global][]initStore {
+	if st.initRun != nil {
+		return st.storedAtInit
+	}
+	fns := sourceFuncs(st.ssa)
+	st.initRun, st.storedAtInit = st.initFuncs(fns), map[*ssa.Global][]initStore{}
+	if pkgInit := st.ssa.Pkg.Func("init"); pkgInit != nil && !slices.Contains(fns, pkgInit) {
+		fns = append([]*ssa.Function{pkgInit}, fns...)
+	}
+	for _, fn := range fns {
+		if !st.initRun[fn] {
+			continue
+		}
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			if s, ok := ins.(*ssa.Store); ok {
+				if g, fields := globalField(s.Addr); g != nil {
+					st.storedAtInit[g] = append(st.storedAtInit[g], initStore{fields, s.Val})
+				}
+			}
+		})
+	}
+	return st.storedAtInit
+}
+
+// globalField returns the package variable that addr is the address of, or of a field of, and the fields that lead
+// there, last one first. It returns nil if addr is something else.
+func globalField(addr ssa.Value) (g *ssa.Global, fields []int) {
+	for {
+		switch x := addr.(type) {
+		case *ssa.Global:
+			return x, fields
+		case *ssa.FieldAddr:
+			fields = append(fields, x.Field)
+			addr = x.X
+		default:
+			return nil, nil
+		}
 	}
 }
 
@@ -1174,16 +1233,30 @@ func (st *state) globalMutArgs(v ssa.Value) []*ssa.Global {
 // it. It may lead to more than one: pick returns over[k] or def. They are looked at up to the first whose writes are
 // reported, which is enough to see the race. Those before it have a directive that accepts their writes, and need it.
 func (st *state) writtenOrigins(addr ssa.Value, deep bool) []ssautil.GlobalOrigin {
-	all, cut := st.originsUpTo(addr, deep, st.openOrigin)
-	if len(all) == 0 && cut {
+	r := remember(&st.origins, writtenAt{addr, deep}, func() (r originsOf) {
+		r.all, r.cut = st.originsUpTo(addr, deep, st.openOrigin)
+		return r
+	})
+	if len(r.all) == 0 && r.cut {
 		st.reportGlobalCut(addr)
 	}
-	return all
+	return r.all
+}
+
+type writtenAt struct {
+	addr ssa.Value
+	deep bool
+}
+
+// originsOf is what a walk back to package variables found.
+type originsOf struct {
+	all []ssautil.GlobalOrigin
+	cut bool
 }
 
 func (st *state) originsUpTo(addr ssa.Value, deep bool, last func(ssautil.GlobalOrigin) bool) ([]ssautil.GlobalOrigin, bool) {
 	return ssautil.GlobalOriginsOf(addr, ssautil.OriginOptions{
-		Budget: globalWalkBudget, Deep: deep, ReturnsGlobal: st.returnsGlobal, Private: st.privateMemory(), Last: last,
+		Budget: globalWalkBudget, Deep: deep, ReturnsGlobal: st.returnsGlobal, MayHold: st.mayHold, Private: st.privateMemory(), Last: last,
 	})
 }
 
@@ -1223,11 +1296,22 @@ func (st *state) globalRoot(v ssa.Value) (*ssa.Global, bool) {
 // globalOrigin is globalRoot, and also ends at a function of another package that returns memory of
 // a package variable there (FuncFact.GlobalResult).
 func (st *state) globalOrigin(v ssa.Value) (ssautil.GlobalOrigin, bool) {
-	g, ok, cut := ssautil.GlobalOriginOf(v, globalWalkBudget, st.returnsGlobal)
-	if !ok && cut {
+	// Not what writtenOrigins found: that leaves memory out that is known to be private.
+	r := remember(&st.origin, v, func() (r originsOf) {
+		g, ok, cut := ssautil.GlobalOriginOf(v, globalWalkBudget, st.returnsGlobal, st.mayHold)
+		if ok {
+			r.all = []ssautil.GlobalOrigin{g}
+		}
+		r.cut = cut
+		return r
+	})
+	if len(r.all) > 0 {
+		return r.all[0], true
+	}
+	if r.cut {
 		st.reportGlobalCut(v)
 	}
-	return g, ok
+	return ssautil.GlobalOrigin{}, false
 }
 
 func (st *state) reportGlobalCut(v ssa.Value) {

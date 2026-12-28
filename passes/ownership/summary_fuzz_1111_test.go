@@ -52,12 +52,17 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"no strict":        append(append([]byte{}, factPrefix...), 0, factStrict, 0),
 		"strict value":     append(append([]byte{}, factPrefix...), 0, factStrict, 1, 4),
 		"huge strict":      append(append(append([]byte{}, factPrefix...), 0, factStrict), huge...),
-		"no handovers":     append(append([]byte{}, factPrefix...), 0, factHandovers, 0, 0),
-		"started cut":      append(append([]byte{}, factPrefix...), 0, factHandovers, 0, 1, 0, 1),
-		"started write":    append(append([]byte{}, factPrefix...), 0, factHandovers, 0, 1, 0, 2, 0),
-		"started path":     append(append([]byte{}, factPrefix...), 0, factHandovers, 0, 1, 0, 1, 9),
-		"handover cut":     append(append([]byte{}, factPrefix...), 0, factHandovers, 1, 0, 1),
-		"huge handovers":   append(append(append([]byte{}, factPrefix...), 0, factHandovers), huge...),
+		"no forwards":      append(append([]byte{}, factPrefix...), 0, factForwards, 0, 0),
+		"forwards count":   append(append([]byte{}, factPrefix...), 0, factForwards, 2, 0, 0, 0, 1),
+		"forward cut":      append(append([]byte{}, factPrefix...), 0, factForwards, 1, 0, 2, 'G', 'o', 0),
+		"forward name":     append(append([]byte{}, factPrefix...), 0, factForwards, 1, 0, 9, 'G', 0, 1),
+		"forward too big":  append(append([]byte{}, factPrefix...), 0, factForwards, 1, 0xff, 0xff, 0xff, 0x7f, 0, 0, 1),
+		"huge forwards":    append(append(append([]byte{}, factPrefix...), 0, factForwards), huge...),
+		"no started":       append(append([]byte{}, factPrefix...), 0, factForwards, 1, 1, 0, 0, 0),
+		"started cut":      append(append([]byte{}, factPrefix...), 0, factForwards, 0, 1, 0, 1),
+		"started write":    append(append([]byte{}, factPrefix...), 0, factForwards, 0, 1, 0, 2, 0),
+		"started path":     append(append([]byte{}, factPrefix...), 0, factForwards, 0, 1, 0, 1, 9),
+		"huge started":     append(append(append([]byte{}, factPrefix...), 0, factForwards, 0), huge...),
 		"no held":          append(append([]byte{}, factPrefix...), 0, factProven, 1, 1, factHeld, 0),
 		"held cut":         append(append([]byte{}, factPrefix...), 0, factProven, 1, 1, factHeld, 1, 0, 1, 2, '*'),
 		"huge held":        append(append(append([]byte{}, factPrefix...), 0, factProven, 1, 1, factHeld), huge...),
@@ -97,6 +102,8 @@ func TestGlobalVarFactDecodeRoundTripAndCorrupt(t *testing.T) {
 		{Guarded: true, GuardName: "Mu"},
 		{Unsafe: true},
 		{Guarded: true, Unsafe: true, GuardName: "mu"},
+		{Reset: true},
+		{Loose: true},
 	}
 	for _, want := range valid {
 		raw, err := want.GobEncode()
@@ -118,7 +125,7 @@ func TestGlobalVarFactDecodeRoundTripAndCorrupt(t *testing.T) {
 		"flags only":     {1},
 		"truncated name": {1, 5, 'a', 'b'},
 		"trailing byte":  {1, 0, 99},
-		"unknown flag":   {4, 0},
+		"unknown flag":   {16, 0},
 		"huge length":    append([]byte{1}, huge...),
 		"2^20 length":    {1, 0x80, 0x80, 0x40},
 	}
@@ -136,7 +143,7 @@ func TestGlobalVarFactDecodeRoundTripAndCorrupt(t *testing.T) {
 func FuzzFuncFactDecode(f *testing.F) {
 	seeds := []*FuncFact{
 		{},
-		{Leaks: []bool{true, true}, Handovers: []handover{{target: 1, slot: 2, arg: 0}, {target: 0, slot: 0, arg: 1, method: "Go"}}, Started: []startedUse{{1, touch{path: ".0;", write: true}}}},
+		{Leaks: []bool{true, true}, CallForwards: []CallForwardRule{{TargetParam: 1, Slot: 2, Sure: true}, {MethodName: "Go", ArgParam: 1}}, Started: []startedUse{{1, touch{path: ".0;", write: true}}}},
 		{Fresh: true, Unknown: true, Leaks: []bool{true, false, true}, Writes: []bool{true}, GlobalResult: []bool{false, true}, Stores: []bool{true}, Together: []ParamPair{{0, 0}, {0, 2}}, Apart: []ParamPair{{0, 1}}},
 		{GlobalResult: []bool{true}, OwnFields: []ParamPair{{0, 1}, {0, 300}}},
 		{GlobalResult: []bool{false, true}, OwnFields: []ParamPair{{1, 2}}, Proven: []byte{provenNoKeep}},
@@ -152,7 +159,7 @@ func FuzzFuncFactDecode(f *testing.F) {
 		},
 		{Starts: []startEffect{{callback: 1, sync: 0, field: "wg"}, {callback: 200, sync: 3}}},
 		{Leaks: []bool{true}, Waits: []waitEffect{{sync: 0, field: "wg"}, {sync: 1}}},
-		{Moves: []bool{true}, Starts: []startEffect{{callback: 1}}},
+		{Moves: []bool{true}, CallForwards: []CallForwardRule{{TargetParam: 0, Slot: 1, ArgParam: 2, Sure: true}, {TargetParam: 2, MethodName: "Go", ArgParam: 1}}, Starts: []startEffect{{callback: 1}}},
 		{Leaks: []bool{true}, Proven: []byte{1}, Held: []HeldPlace{{Path: "*.1", From: 1}, {Result: 1, From: 1 << 63}}},
 	}
 	for _, s := range seeds {

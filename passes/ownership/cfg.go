@@ -553,12 +553,13 @@ type useAfterItem struct {
 	seg    int
 	from   int
 	synced bool
+	again  bool // the walk has come to the instruction again that it began after (joinSet.onceEdges)
 }
 
 // useAfterScratch is a reusable generation-stamped worklist (modeled on cmd/compile's walkgen)
 // that eliminates per-walk visited-slice and BFS-queue allocations in useAfterForGraph.
 type useAfterScratch struct {
-	gen   [][2]uint32
+	gen   [][4]uint32
 	cur   uint32
 	queue []useAfterItem
 	opBuf []*ssa.Value
@@ -566,7 +567,7 @@ type useAfterScratch struct {
 
 func (sc *useAfterScratch) reset(nBlocks int) {
 	if len(sc.gen) < nBlocks {
-		sc.gen = make([][2]uint32, nBlocks)
+		sc.gen = make([][4]uint32, nBlocks)
 		sc.cur = 0
 	}
 	sc.cur++
@@ -580,11 +581,19 @@ func (sc *useAfterScratch) reset(nBlocks int) {
 	}
 }
 
-func (sc *useAfterScratch) markVisitedIdx(idx int, synced bool) bool {
+// slot numbers the states in which a walk may come to a block.
+func (it useAfterItem) slot() int {
 	slot := 0
-	if synced {
+	if it.synced {
 		slot = 1
 	}
+	if it.again {
+		slot += 2
+	}
+	return slot
+}
+
+func (sc *useAfterScratch) markVisitedIdx(idx, slot int) bool {
 	if idx >= 0 && idx < len(sc.gen) {
 		if sc.gen[idx][slot] == sc.cur {
 			return false
@@ -595,11 +604,7 @@ func (sc *useAfterScratch) markVisitedIdx(idx int, synced bool) bool {
 	return false
 }
 
-func (sc *useAfterScratch) markVisited(b *ssa.BasicBlock, synced bool, fallback *map[*ssa.BasicBlock]uint8) bool {
-	slot := 0
-	if synced {
-		slot = 1
-	}
+func (sc *useAfterScratch) markVisited(b *ssa.BasicBlock, slot int, fallback *map[*ssa.BasicBlock]uint8) bool {
 	if b.Index >= 0 && b.Index < len(sc.gen) {
 		if sc.gen[b.Index][slot] == sc.cur {
 			return false
@@ -607,10 +612,7 @@ func (sc *useAfterScratch) markVisited(b *ssa.BasicBlock, synced bool, fallback 
 		sc.gen[b.Index][slot] = sc.cur
 		return true
 	}
-	bit := uint8(1)
-	if synced {
-		bit = 2
-	}
+	bit := uint8(1) << slot
 	if *fallback == nil {
 		*fallback = map[*ssa.BasicBlock]uint8{}
 	}
@@ -767,7 +769,6 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 			g.bfsSteps++
 		}
 		it := sc.queue[head]
-		synced := it.synced
 		killed := false
 		for i := it.from; i < len(it.b.Instrs); i++ {
 			ins := it.b.Instrs[i]
@@ -775,6 +776,7 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 				killed = true
 				break
 			}
+			it.again = it.again || ins == s && len(joins.onceEdges) > 0
 			if joins.instrs[ins] {
 				if _, isIf := ins.(*ssa.If); !isIf {
 					killed = true
@@ -789,8 +791,8 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 					if ignoreUse != nil && ignoreUse(ins) {
 						goto afterUseCheck
 					}
-					u := use{at: ins, pos: posOfWithGraph(g, ins, s), synced: synced}
-					if !synced {
+					u := use{at: ins, pos: posOfWithGraph(g, ins, s), synced: it.synced}
+					if !it.synced {
 						return u, true, false
 					}
 					if found == nil {
@@ -802,7 +804,7 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 			}
 		afterUseCheck:
 			if isSync(ins) {
-				synced = true
+				it.synced = true
 			}
 		}
 		if killed {
@@ -815,7 +817,7 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 					continue
 				}
 			}
-			if joins.edges[cfgEdge{from: it.b, to: succ}] {
+			if joins.closed(cfgEdge{from: it.b, to: succ}, it.again) {
 				continue
 			}
 			// A phi in the successor reads w on the edge from this block.
@@ -829,8 +831,8 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 						break
 					}
 					if phi.Edges[pi] == w {
-						u := use{at: phi, pos: posOfWithGraph(g, lastInstr(it.b), s), synced: synced}
-						if !synced {
+						u := use{at: phi, pos: posOfWithGraph(g, lastInstr(it.b), s), synced: it.synced}
+						if !it.synced {
 							return u, true, false
 						}
 						if found == nil {
@@ -839,8 +841,8 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 					}
 				}
 			}
-			if sc.markVisited(succ, synced, &visitedFallback) {
-				sc.queue = append(sc.queue, useAfterItem{b: succ, from: 0, synced: synced})
+			if sc.markVisited(succ, it.slot(), &visitedFallback) {
+				sc.queue = append(sc.queue, useAfterItem{b: succ, from: 0, synced: it.synced, again: it.again})
 			}
 		}
 	}
@@ -888,7 +890,6 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 		}
 		it := sc.queue[head]
 		seg := cfg.segs[it.seg]
-		synced := it.synced
 		killed := false
 		for i := it.from; i < seg.to; i++ {
 			ins := seg.b.Instrs[i]
@@ -896,6 +897,7 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 				killed = true
 				break
 			}
+			it.again = it.again || ins == s && len(joins.onceEdges) > 0
 			if joins.instrs[ins] {
 				if _, isIf := ins.(*ssa.If); !isIf {
 					killed = true
@@ -910,8 +912,8 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 					if ignoreUse != nil && ignoreUse(ins) {
 						goto afterVirtualUseCheck
 					}
-					u := use{at: ins, pos: posOfWithGraph(g, ins, s), synced: synced}
-					if !synced {
+					u := use{at: ins, pos: posOfWithGraph(g, ins, s), synced: it.synced}
+					if !it.synced {
 						return u, true, false
 					}
 					if found == nil {
@@ -923,7 +925,7 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 			}
 		afterVirtualUseCheck:
 			if isSync(ins) {
-				synced = true
+				it.synced = true
 			}
 		}
 		if killed {
@@ -932,8 +934,8 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 		if seg.site == nil && seg.retSite == nil {
 			if _, panics := lastInstr(seg.b).(*ssa.Panic); panics {
 				for _, succSeg := range cfg.segSuccs[it.seg] {
-					if sc.markVisitedIdx(succSeg, synced) {
-						sc.queue = append(sc.queue, useAfterItem{seg: succSeg, from: cfg.segs[succSeg].from, synced: synced})
+					if sc.markVisitedIdx(succSeg, it.slot()) {
+						sc.queue = append(sc.queue, useAfterItem{seg: succSeg, from: cfg.segs[succSeg].from, synced: it.synced, again: it.again})
 					}
 				}
 				continue
@@ -945,7 +947,7 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 						continue
 					}
 				}
-				if joins.edges[cfgEdge{from: seg.b, to: succ}] {
+				if joins.closed(cfgEdge{from: seg.b, to: succ}, it.again) {
 					continue
 				}
 				for pi, pred := range succ.Preds {
@@ -958,8 +960,8 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 							break
 						}
 						if phi.Edges[pi] == w {
-							u := use{at: phi, pos: posOfWithGraph(g, lastInstr(seg.b), s), synced: synced}
-							if !synced {
+							u := use{at: phi, pos: posOfWithGraph(g, lastInstr(seg.b), s), synced: it.synced}
+							if !it.synced {
 								return u, true, false
 							}
 							if found == nil {
@@ -970,8 +972,8 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 				}
 				if succIDs := cfg.blockSegs[succ]; len(succIDs) > 0 {
 					succSeg := succIDs[0]
-					if sc.markVisitedIdx(succSeg, synced) {
-						sc.queue = append(sc.queue, useAfterItem{seg: succSeg, from: cfg.segs[succSeg].from, synced: synced})
+					if sc.markVisitedIdx(succSeg, it.slot()) {
+						sc.queue = append(sc.queue, useAfterItem{seg: succSeg, from: cfg.segs[succSeg].from, synced: it.synced, again: it.again})
 					}
 				}
 			}
@@ -979,8 +981,8 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 		}
 		if seg.retSite != nil && seg.retSite.isRange {
 			if goesOn, _, _ := rangeFuncReturnExit(seg.retSite.callee, seg.b); !goesOn && g.usedOnStop(seg.retSite, w) {
-				u := use{at: seg.retSite.call, pos: posOfWithGraph(g, seg.retSite.call, s), synced: synced}
-				if !synced {
+				u := use{at: seg.retSite.call, pos: posOfWithGraph(g, seg.retSite.call, s), synced: it.synced}
+				if !it.synced {
 					return u, true, false
 				}
 				if found == nil {
@@ -998,8 +1000,8 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 					}
 				}
 			}
-			if sc.markVisitedIdx(succSeg, synced) {
-				sc.queue = append(sc.queue, useAfterItem{seg: succSeg, from: cfg.segs[succSeg].from, synced: synced})
+			if sc.markVisitedIdx(succSeg, it.slot()) {
+				sc.queue = append(sc.queue, useAfterItem{seg: succSeg, from: cfg.segs[succSeg].from, synced: it.synced, again: it.again})
 			}
 		}
 	}
