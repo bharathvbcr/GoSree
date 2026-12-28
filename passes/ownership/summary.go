@@ -15,6 +15,21 @@ import (
 	"github.com/bharathvbcr/gosree/internal/kinds"
 )
 
+// CallForwardRule says a function forwards argument ArgParam to slot Slot of the callable
+// (or method MethodName on the receiver) passed in TargetParam.
+type CallForwardRule struct {
+	TargetParam int
+	MethodName  string
+	Slot        int
+	ArgParam    int
+	// Sure: whenever the function returns no error it has made this call, which has returned none either, and
+	// nothing on the way may have waited (handover.go). Only a fact says it.
+	Sure bool
+	// Fails: the function returns an error only if this call has returned one, and it has made no other such call that
+	// returned none (forwarded.go). Only a fact says it.
+	Fails bool
+}
+
 // transferKind classifies how a callee parameter transfers ownership across a boundary.
 type transferKind uint8
 
@@ -120,8 +135,13 @@ type FuncFact struct {
 	// Links are the parameters and results whose memory the function joins, as root.Add(child) or
 	// root.First() do (see Link).
 	Links []Link
-	// Acquires are the parameter mutexes the function returns holding (lockset.go).
+	// Acquires are the parameter mutexes the function returns holding (lockset.go). One whose Free is not
+	// negative says instead that the function holds the mutex whenever it calls its argument Free, which
+	// is a SyncCall one.
 	Acquires []acquire
+	// CallForwards are higher-order forwarding rules so callers in other packages can specialize
+	// calls to helpers without inspecting their bodies.
+	CallForwards []CallForwardRule
 	// ChanReleases[i]: parameter i is a channel that this function cleanly releases (sends or
 	// closes after all accesses to other parameters, without receiving from or leaking it).
 	ChanReleases []bool
@@ -140,21 +160,30 @@ type FuncFact struct {
 	Waits  []waitEffect
 	// Strict says, for each argument, where strictSummary differs from what is above (strictSame and so on).
 	Strict []byte
-	// Handovers are the arguments the function hands to a function that is an argument too (handover.go).
-	Handovers []handover
-	// Started is what goroutines that the function has started for certain do with its arguments (startedWith).
+	// Started is what goroutines that the function has started for certain do with its arguments (handover.go).
 	Started []startedUse
 	// GlobalResult[k]: result k may be memory of a package variable that nothing guards and no
 	// //gosree:unsafe accepts, so a write through it in another package is a write to that variable
 	// (globals.go).
 	GlobalResult []bool
+	// OwnFields are the fields of results that were given a new map, slice or pointer although GlobalResult holds for the
+	// result: A is the result, a struct, and B the field. What the new memory leads to may be the variable's.
+	OwnFields []ParamPair
+	// GlobalIfNil are the results that are a parameter itself wherever that is not nil: A is the result, and B the
+	// parameter. What it leads to may be the variable's.
+	GlobalIfNil []ParamPair
 	// Stores[i]: a store in the function, or in one it calls, goes to argument i or to memory reached
 	// from it step by step (storesTo). Where Writes says the function may write what argument i leads to,
 	// this says that it was seen to.
 	Stores []bool
 	// Proven[i] is what the function is proved not to do with argument i (provenNoWrite and so on, readproof.go).
-	// Writes and Leaks say what was seen, and miss some; this has no bit where that may be so.
+	// Writes and Leaks say what was seen, and miss some; this has no bit where that may be so. As many bytes
+	// again say it of each argument in another way (provenOpaque), and one more behind them is about package variables
+	// (writesGlobal).
 	Proven []byte
+	// Held is where the results hold memory of the arguments (heldPlaces). It is only there with Proven, for a function
+	// that has argFills in it.
+	Held []HeldPlace
 	// Together are the pairs of parameters, functions that Spawns starts among them, that one call runs at the
 	// same time (sharedstart.go). A parameter paired with itself may be started, or given to a goroutine, more than
 	// once.
@@ -162,19 +191,29 @@ type FuncFact struct {
 	// Apart says of a function that Together pairs with itself that each goroutine calls it once, and with a number
 	// that no other of them has: A is the function, and B is which argument of it that is.
 	Apart []ParamPair
+	// AtOnce are the pairs of Together of a parameter with itself where nothing in the function is seen that may order
+	// the goroutines, such as a lock around the call or a Wait in the loop that starts them.
+	AtOnce []ParamPair
 }
 
 // The bits of FuncFact's second flags byte, which is there only when one is set. What each stands for
 // follows in this order.
 const (
-	factHandovers    = 1 << 0 // Handovers and Started
+	factForwards     = 1 << 0 // CallForwards and Started
 	factStarts       = 1 << 1
 	factWaits        = 1 << 2
-	factTogether     = 1 << 3 // Together and Apart
+	factTogether     = 1 << 3 // Together, Apart and AtOnce
 	factStrict       = 1 << 4
 	factGlobalResult = 1 << 5
 	factStores       = 1 << 6
 	factProven       = 1 << 7
+)
+
+// The bits of a third flags byte, after all that the second stands for, which is there only when one is set.
+const (
+	factOwnFields   = 1 << 0
+	factGlobalIfNil = 1 << 1
+	factHeld        = 1 << 2
 )
 
 // AFact marks FuncFact as an analysis fact.
@@ -290,8 +329,8 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = appendBoolBits(buf, f.Moves)
 	}
 	more := byte(0)
-	if len(f.Handovers)+len(f.Started) > 0 {
-		more |= factHandovers
+	if len(f.CallForwards)+len(f.Started) > 0 {
+		more |= factForwards
 	}
 	if len(f.Starts) > 0 {
 		more |= factStarts
@@ -317,8 +356,8 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if more != 0 {
 		buf = append(buf, more)
 	}
-	if len(f.Handovers)+len(f.Started) > 0 {
-		buf = appendHandovers(buf, f.Handovers, f.Started)
+	if len(f.CallForwards)+len(f.Started) > 0 {
+		buf = appendStarted(appendForwards(buf, f.CallForwards), f.Started)
 	}
 	if len(f.Starts) > 0 {
 		buf = appendStarts(buf, f.Starts)
@@ -327,7 +366,7 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = appendWaits(buf, f.Waits)
 	}
 	if len(f.Together) > 0 {
-		buf = appendPairs(appendPairs(buf, f.Together), f.Apart)
+		buf = appendPairs(appendPairs(appendPairs(buf, f.Together), f.Apart), f.AtOnce)
 	}
 	if len(f.Strict) > 0 {
 		buf = append(binary.AppendUvarint(buf, uint64(len(f.Strict))), f.Strict...)
@@ -340,6 +379,29 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	}
 	if len(f.Proven) > 0 {
 		buf = append(binary.AppendUvarint(buf, uint64(len(f.Proven))), f.Proven...)
+	}
+	last := byte(0)
+	// OwnFields and GlobalIfNil say more about GlobalResult, and Held about Proven, and are nothing without it.
+	if len(f.OwnFields) > 0 && len(f.GlobalResult) > 0 {
+		last |= factOwnFields
+	}
+	if len(f.GlobalIfNil) > 0 && len(f.GlobalResult) > 0 {
+		last |= factGlobalIfNil
+	}
+	if len(f.Held) > 0 && len(f.Proven) > 0 {
+		last |= factHeld
+	}
+	if last != 0 {
+		buf = append(buf, last)
+	}
+	if last&factOwnFields != 0 {
+		buf = appendPairs(buf, f.OwnFields)
+	}
+	if last&factGlobalIfNil != 0 {
+		buf = appendPairs(buf, f.GlobalIfNil)
+	}
+	if last&factHeld != 0 {
+		buf = appendHeld(buf, f.Held)
 	}
 	return buf, nil
 }
@@ -487,19 +549,27 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	} else {
 		f.Moves = nil
 	}
-	f.Handovers, f.Started, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil, nil
+	f.CallForwards, f.Started, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil, nil
 	f.GlobalResult, f.Stores, f.Proven, f.Together, f.Apart = nil, nil, nil, nil, nil
+	f.OwnFields, f.GlobalIfNil = nil, nil
+	f.AtOnce, f.Held = nil, nil
 	if len(rest) == 0 {
 		return nil
 	}
 	more := rest[0]
 	rest = rest[1:]
-	if more == 0 || more&^(factHandovers|factStarts|factWaits|factStrict|factGlobalResult|factStores|factProven|factTogether) != 0 {
+	if more == 0 || more&^(factForwards|factStarts|factWaits|factStrict|factGlobalResult|factStores|factProven|factTogether) != 0 {
 		return errors.New("unknown FuncFact fields")
 	}
-	if more&factHandovers != 0 {
-		if f.Handovers, f.Started, rest, err = readHandovers(rest); err != nil {
+	if more&factForwards != 0 {
+		if f.CallForwards, rest, err = readForwards(rest); err != nil {
 			return err
+		}
+		if f.Started, rest, err = readStarted(rest); err != nil {
+			return err
+		}
+		if len(f.CallForwards)+len(f.Started) == 0 {
+			return errors.New("empty FuncFact call forwards")
 		}
 	}
 	if more&factStarts != 0 {
@@ -520,6 +590,9 @@ func (f *FuncFact) GobDecode(data []byte) error {
 			return errors.New("corrupt FuncFact Together length")
 		}
 		if f.Apart, rest, err = readPairs(rest); err != nil {
+			return err
+		}
+		if f.AtOnce, rest, err = readPairs(rest); err != nil {
 			return err
 		}
 	}
@@ -562,6 +635,35 @@ func (f *FuncFact) GobDecode(data []byte) error {
 		}
 	}
 	if len(rest) != 0 {
+		last := rest[0]
+		rest = rest[1:]
+		if last == 0 || last&^(factOwnFields|factGlobalIfNil|factHeld) != 0 ||
+			last&(factOwnFields|factGlobalIfNil) != 0 && more&factGlobalResult == 0 || last&factHeld != 0 && more&factProven == 0 {
+			return errors.New("unknown FuncFact fields")
+		}
+		if last&factOwnFields != 0 {
+			if f.OwnFields, rest, err = readPairs(rest); err != nil {
+				return err
+			}
+			if len(f.OwnFields) == 0 {
+				return errors.New("corrupt FuncFact OwnFields length")
+			}
+		}
+		if last&factGlobalIfNil != 0 {
+			if f.GlobalIfNil, rest, err = readPairs(rest); err != nil {
+				return err
+			}
+			if len(f.GlobalIfNil) == 0 {
+				return errors.New("corrupt FuncFact GlobalIfNil length")
+			}
+		}
+		if last&factHeld != 0 {
+			if f.Held, rest, err = readHeld(rest); err != nil {
+				return err
+			}
+		}
+	}
+	if len(rest) != 0 {
 		return errors.New("bytes left over in FuncFact payload")
 	}
 	return nil
@@ -596,6 +698,12 @@ func (f *ImmFact) GobDecode(data []byte) error {
 type GlobalVarFact struct {
 	Guarded bool
 	Unsafe  bool
+	// Reset says of an interface variable that its package assigns it outside initialisation, or never, so that
+	// it may hold a value of a type that only an importer knows.
+	Reset bool
+	// Loose says of a mutex that its package may unlock it in a way that an importer cannot tell from the call: in a
+	// method called by an interface, or by another name (mutexUses.hidesUnlock).
+	Loose bool
 	// GuardName is the package variable of the same package that guards it, or "".
 	GuardName string
 }
@@ -613,6 +721,12 @@ func (f *GlobalVarFact) GobEncode() ([]byte, error) {
 	if f.Unsafe {
 		flags |= 1 << 1
 	}
+	if f.Reset {
+		flags |= 1 << 2
+	}
+	if f.Loose {
+		flags |= 1 << 3
+	}
 	return appendStringBytes([]byte{flags}, f.GuardName), nil
 }
 
@@ -621,14 +735,14 @@ func (f *GlobalVarFact) GobDecode(data []byte) error {
 		return errors.New("empty GlobalVarFact payload")
 	}
 	flags := data[0]
-	if flags&^3 != 0 {
+	if flags&^15 != 0 {
 		return errors.New("unknown GlobalVarFact flags")
 	}
 	n, r := binary.Uvarint(data[1:])
 	if r <= 0 || n != uint64(len(data)-1-r) {
 		return errors.New("corrupt GlobalVarFact guard name length")
 	}
-	f.Guarded, f.Unsafe = flags&1 != 0, flags&2 != 0
+	f.Guarded, f.Unsafe, f.Reset, f.Loose = flags&1 != 0, flags&2 != 0, flags&4 != 0, flags&8 != 0
 	f.GuardName = string(data[1+r:])
 	return nil
 }
@@ -693,6 +807,40 @@ func appendStringBytes(buf []byte, s string) []byte {
 	return append(buf, s...)
 }
 
+func appendForwards(buf []byte, rules []CallForwardRule) []byte {
+	buf = binary.AppendUvarint(buf, uint64(len(rules)))
+	for _, r := range rules {
+		buf = binary.AppendUvarint(buf, uint64(r.TargetParam))
+		buf = appendStringBytes(buf, r.MethodName)
+		slot := uint64(r.Slot) << 2
+		if r.Sure {
+			slot |= 1
+		}
+		if r.Fails {
+			slot |= 2
+		}
+		buf = binary.AppendUvarint(buf, slot)
+		buf = binary.AppendUvarint(buf, uint64(r.ArgParam))
+	}
+	return buf
+}
+
+func readForwards(data []byte) ([]CallForwardRule, []byte, error) {
+	r := &effectReader{data: data}
+	var out []CallForwardRule
+	for range r.number(uint64(len(data) / 4)) {
+		rule := CallForwardRule{TargetParam: r.number(1 << 20), MethodName: r.text()}
+		slot := r.number(1<<22 | 3)
+		rule.Slot, rule.Sure, rule.Fails = slot>>2, slot&1 != 0, slot&2 != 0
+		rule.ArgParam = r.number(1 << 20)
+		out = append(out, rule)
+	}
+	if r.bad {
+		return nil, nil, errors.New("corrupt FuncFact call forwards")
+	}
+	return out, r.data, nil
+}
+
 func appendPairs(buf []byte, pairs []ParamPair) []byte {
 	buf = binary.AppendUvarint(buf, uint64(len(pairs)))
 	for _, p := range pairs {
@@ -712,6 +860,43 @@ func readPairs(data []byte) ([]ParamPair, []byte, error) {
 		return nil, nil, errors.New("corrupt FuncFact pairs")
 	}
 	return out, r.data, nil
+}
+
+func appendHeld(buf []byte, held []HeldPlace) []byte {
+	buf = binary.AppendUvarint(buf, uint64(len(held)))
+	for _, h := range held {
+		buf = binary.AppendUvarint(buf, uint64(h.Result))
+		buf = binary.AppendUvarint(buf, h.From)
+		buf = appendStringBytes(buf, h.Path)
+	}
+	return buf
+}
+
+func readHeld(data []byte) ([]HeldPlace, []byte, error) {
+	bad := errors.New("corrupt FuncFact Held")
+	n, used := binary.Uvarint(data)
+	if used <= 0 || n == 0 || n > uint64(len(data)-used)/3 {
+		return nil, nil, bad
+	}
+	data = data[used:]
+	out := make([]HeldPlace, n)
+	for i := range out {
+		result, used := binary.Uvarint(data)
+		if used <= 0 || result > 1<<20 {
+			return nil, nil, bad
+		}
+		data = data[used:]
+		from, used := binary.Uvarint(data)
+		if used <= 0 {
+			return nil, nil, bad
+		}
+		path, rest, err := readStringBytes(data[used:])
+		if err != nil {
+			return nil, nil, err
+		}
+		out[i], data = HeldPlace{int(result), path, from}, rest
+	}
+	return out, data, nil
 }
 
 func readStringBytes(data []byte) (string, []byte, error) {
@@ -880,8 +1065,12 @@ type summary struct {
 	fresh          bool
 	freshResult    []bool
 	// links are the parameters and results the function joins (FuncFact.Links).
-	links    []Link
-	acquires []acquire
+	links []Link
+	// leftOut are those that it joins by calls of interface methods, all of which are known. They are not in links
+	// (graph.leaveOut).
+	leftOut      []Link
+	acquires     []acquire
+	callForwards []CallForwardRule
 	// chanReleaseParam[i]: parameter i is cleanly released by this function (FuncFact.ChanReleases).
 	chanReleaseParam  []bool
 	chanMayCloseParam []bool
@@ -1188,6 +1377,7 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		freshResult:      f.FreshResult,
 		links:            f.Links,
 		acquires:         f.Acquires,
+		callForwards:     f.CallForwards,
 		chanReleaseParam: f.ChanReleases,
 		futureInit:       f.FutureInit,
 		futureWait:       f.FutureWait,
@@ -1293,6 +1483,18 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 			s.chanMayCloseParam[i] = ms.chanMayClose(i + shift)
 		}
 	}
+	for _, cf := range ms.callForwards {
+		tp := cf.TargetParam - shift
+		ap := cf.ArgParam - shift
+		if tp >= 0 && tp < n && ap >= 0 && ap < n {
+			s.callForwards = append(s.callForwards, CallForwardRule{
+				TargetParam: tp,
+				MethodName:  cf.MethodName,
+				Slot:        cf.Slot,
+				ArgParam:    ap,
+			})
+		}
+	}
 	keepReceiver := func() {
 		switch {
 		case shift == 1 && len(s.leakFree) > 0:
@@ -1332,6 +1534,11 @@ func wrapperSummary(w, method *ssa.Function, ms *summary) *summary {
 		}
 	}
 	s.links = mergeLinks(nil, links)
+	for _, l := range ms.leftOut {
+		if l.A >= shift {
+			s.leftOut = append(s.leftOut, Link{l.A - shift, l.DepthA, l.B - shift, l.DepthB})
+		}
+	}
 	if shift == 0 && len(w.Params) > 0 && (ms.futureInit != "" || ms.futureWait != "") {
 		if prefix, ok := promotedRecvPrefix(w, method); ok {
 			if ms.futureInit != "" {
@@ -1553,6 +1760,11 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 			}
 		} else {
 			s.syncCallParam[i] = false
+			// A parameter of a type that is safe to share, such as error, has no node. The argument may still be a
+			// pointer to memory that the caller writes.
+			if moves[i] && s.transferParam[i] == transferNone {
+				s.transferParam[i] = transferMove
+			}
 		}
 	}
 	for j, fv := range fn.FreeVars {
@@ -1625,6 +1837,7 @@ func summarise(fn *ssa.Function, g *graph, st *state) *summary {
 		}
 	}
 	s.links = mergeLinks(nil, links)
+	s.leftOut = g.leftOutLinks()
 	s.chanReleaseParam, s.chanMayCloseParam = computeChanReleases(fn, g, st)
 	s.futureInit, s.futureWait = computeFutureProtocol(fn, s, st)
 	return s
@@ -1800,7 +2013,8 @@ func sameSummary(a, b *summary) bool {
 		slices.Equal(a.readParam, b.readParam) && slices.Equal(a.readFree, b.readFree) &&
 		slices.Equal(a.reflectParam, b.reflectParam) && slices.Equal(a.reflectFree, b.reflectFree) &&
 		slices.Equal(a.releaseParam, b.releaseParam) && slices.Equal(a.releaseFree, b.releaseFree) &&
-		slices.Equal(a.links, b.links) &&
+		slices.Equal(a.links, b.links) && slices.Equal(a.leftOut, b.leftOut) &&
+		slices.Equal(a.callForwards, b.callForwards) &&
 		slices.Equal(a.chanReleaseParam, b.chanReleaseParam) && slices.Equal(a.chanMayCloseParam, b.chanMayCloseParam) &&
 		a.futureInit == b.futureInit && a.futureWait == b.futureWait
 }
@@ -1998,6 +2212,7 @@ func mergePessimistic(prev, next *summary) *summary {
 	out.releaseFree = orInto(prev.releaseFree, next.releaseFree)
 	out.releasesGlobal = prev.releasesGlobal || next.releasesGlobal
 	out.links = mergeLinks(prev.links, next.links)
+	out.leftOut = mergeLinks(prev.leftOut, next.leftOut)
 	// chanReleaseParam, futureInit, and futureWait are only credited when proven in next;
 	// keep them monotone by clearing if prev had already stabilized differently (or retaining next
 	// when prev is the initial empty optimistic state).

@@ -37,6 +37,7 @@ type localUses struct {
 	kept     bool // a pointer to it is also stored where it is not followed
 	returned bool // a pointer to it is returned
 	stores   []localStore
+	vals     []ssa.Value // the values of stores, for loadedLocal
 	loads    []localLoad
 	selects  []ssa.Value // what is received by a select, where the memory is a channel
 }
@@ -262,6 +263,16 @@ func (st *state) loadedLocal(g *graph, x *ssa.UnOp) ([]ssa.Value, bool) {
 	for _, p := range places {
 		u := st.usesOfLocal(p.alloc)
 		ok = ok && u.known && !u.kept
+		if len(places) == 1 && len(p.path) == 0 {
+			// Loads of a whole variable share one list.
+			if u.vals == nil {
+				for _, s := range u.stores {
+					u.vals = append(u.vals, s.val)
+				}
+			}
+			l.vals = slices.Clip(u.vals)
+			break
+		}
 		for _, s := range u.stores {
 			if overlap(s.path, p.path) {
 				l.vals = append(l.vals, s.val)

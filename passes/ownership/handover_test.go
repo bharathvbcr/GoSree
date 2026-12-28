@@ -9,9 +9,13 @@ import (
 )
 
 // TestHandovers: a function of another package hands its argument to one that uses it on a goroutine
-// (handover.go). Reported are uses that race with that for certain. In the functions a.., f.. and h1 to h4 there is
-// no race, or it cannot be told. In b.., g.. and h5 there is; those without a want need a condition, a loop or an
-// error to be looked at that the check does not decide.
+// (handover.go). In the functions a.., f.. and h1 to h4 of user there is no race, or it cannot be told. In b.., g.. and
+// h5 there is; those without a want need a condition, a loop or an error to be looked at that the check does not decide.
+//
+// In cond and third the argument has no mutex, so it moves as well (forwarded.go), and a use after that is reported
+// unless a rule says that it does not race. Those of e5, e6, k4, k6 and k7 of cond and c2 to c4 of third do race, by the
+// race detector. Free of races but reported are a5, b3, b4, b6, b8, d1 to d4, d7, e1 to e4, f1, f2, g1, g2, h1, h2, k2
+// and k5 of cond: nothing tells them from programs with a race that a move has been reported in since #145.
 func TestHandovers(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"lib/lib.go": `package lib
@@ -284,47 +288,47 @@ func a33() {
 	_ = x
 }
 
-func b01() { j := &J{}; lib.Apply(deep, j); j.N++ } // want "SAFE003: .* which uses it on a goroutine"
-func b02() { j := &J{}; lib.Apply(param, j); j.N++ } // want "SAFE003: .* which uses it on a goroutine"
-func b03() { j := &J{}; lib.Apply(named, j); j.N++ } // want "SAFE003: .* which uses it on a goroutine"
-func b04() { j := &J{}; lib.Apply(nested, j); set(j) } // want "SAFE003: .* which uses it on a goroutine"
-func b05() { j := &J{}; lib.Apply(inner, j); println(j.In.A) } // want "SAFE003: .* which uses it on a goroutine"
-func b06() { j := &J{}; lib.Apply(whole, j); println(j.In.A) } // want "SAFE003: .* which uses it on a goroutine"
-func b07() { j := &J{}; mid.Apply(w, j); j.N++ } // want "SAFE003: .* which uses it on a goroutine"
+func b01() { j := &J{}; lib.Apply(deep, j); j.N++ } // want "SAFE003: .* a goroutine"
+func b02() { j := &J{}; lib.Apply(param, j); j.N++ } // want "SAFE003: .* a goroutine"
+func b03() { j := &J{}; lib.Apply(named, j); j.N++ } // want "SAFE003: .* a goroutine"
+func b04() { j := &J{}; lib.Apply(nested, j); set(j) } // want "SAFE003: .* a goroutine"
+func b05() { j := &J{}; lib.Apply(inner, j); println(j.In.A) } // want "SAFE003: .* a goroutine"
+func b06() { j := &J{}; lib.Apply(whole, j); println(j.In.A) } // want "SAFE003: .* a goroutine"
+func b07() { j := &J{}; mid.Apply(w, j); j.N++ } // want "SAFE003: .* a goroutine"
 func b08() {
 	j := &J{}
 	if err := mid.Try(wErr, j); err == nil {
-		j.N++ // want "SAFE003: .* which uses it on a goroutine"
+		j.N++ // want "SAFE003: .* a goroutine"
 	}
 }
 func b09() {
 	j := &J{}
 	if lib.Wraps(wErr, j) == nil {
-		j.N++ // want "SAFE003: .* which uses it on a goroutine"
+		j.N++ // want "SAFE003: .* a goroutine"
 	}
 }
 func b10() { j := &J{}; lib.Timed(wErr, j); j.N++ }
 func b11() {
 	m := map[string]int{}
 	lib.Map(func(m map[string]int) { go func() { m["a"] = 1 }() }, m) // want "SAFE002"
-	m["b"] = 1 // want "SAFE003: .* which uses it on a goroutine"
+	m["b"] = 1 // want "SAFE003: .* a goroutine"
 }
 func b12() {
 	m := map[string]int{}
 	lib.Map(func(m map[string]int) { go func() { m["a"] = 1 }() }, m) // want "SAFE002"
-	for range m { // want "SAFE003: .* which uses it on a goroutine"
+	for range m { // want "SAFE003: .* a goroutine"
 	}
 }
-func b13() { j := &J{}; lib.Gen(w, j); println(get(j)) } // want "SAFE003: .* which uses it on a goroutine"
-func b14() { j := &J{}; lib.Panics(w, j); j.N++ } // want "SAFE003: .* which uses it on a goroutine"
-func b15() { j := &J{}; (&lib.R{}).Run(w, j); j.N++ } // want "SAFE003: .* which uses it on a goroutine"
-func b16() { j := &J{}; lib.Apply(w, j); lib.Apply(w, j) } // want "SAFE003: .* which uses it on a goroutine"
-func b17() { j := &J{}; lib.Apply(w, j); go func() { j.N++ }() } // want "SAFE003: .* which uses it on a goroutine" "SAFE004"
+func b13() { j := &J{}; lib.Gen(w, j); println(get(j)) } // want "SAFE003: .* a goroutine"
+func b14() { j := &J{}; lib.Panics(w, j); j.N++ } // want "SAFE003: .* a goroutine"
+func b15() { j := &J{}; (&lib.R{}).Run(w, j); j.N++ } // want "SAFE003: .* a goroutine"
+func b16() { j := &J{}; lib.Apply(w, j); lib.Apply(w, j) } // want "SAFE003: .* a goroutine"
+func b17() { j := &J{}; lib.Apply(w, j); go func() { j.N++ }() } // want "SAFE003: .* a goroutine" "SAFE004"
 func b18() {
 	j := &J{}
 	var g sync.WaitGroup
 	lib.Apply(func(j *J) { g.Go(func() { j.N++ }) }, j) // want "SAFE002"
-	j.N++ // want "SAFE003: .* which uses it on a goroutine"
+	j.N++ // want "SAFE003: .* a goroutine"
 	g.Wait()
 }
 func b19() {
@@ -332,13 +336,13 @@ func b19() {
 	if err := lib.IfErr(true, w, j); err != nil {
 		return
 	}
-	j.N++ // want "SAFE003: .* which uses it on a goroutine"
+	j.N++ // want "SAFE003: .* a goroutine"
 }
-func b20() { j := &J{}; lib.Apply(arr, j); j.Arr[1] = 1 } // want "SAFE003: .* which uses it on a goroutine"
+func b20() { j := &J{}; lib.Apply(arr, j); j.Arr[1] = 1 } // want "SAFE003: .* a goroutine"
 func b21() {
 	m := map[string]int{}
 	lib.Map(func(m map[string]int) { go func() { m["a"] = 1 }() }, m) // want "SAFE002"
-	println(len(m)) // want "SAFE003: .* which uses it on a goroutine"
+	println(len(m)) // want "SAFE003: .* a goroutine"
 	delete(m, "x")
 }
 
@@ -435,13 +439,13 @@ func f3c() int    { j := &J{S: "x"}; lib.Apply(onlyReads, j); return len(j.S) }
 func f4a(p *pool) { j := &J{}; lib.Apply(p.run, j); p.waitFor(j) }
 func f4b(p *pool) { j := &J{}; lib.Apply(p.run, j); lib.Apply(p.waitFor, j) }
 
-func g1()        { j := &J{}; lib.Apply(startN, j); j.N++ } // want "SAFE003: .* which uses it on a goroutine"
-func g2() int    { j := &J{}; lib.Apply(startN, j); return j.N } // want "SAFE003: .* which uses it on a goroutine"
-func g3()        { j := &J{}; lib.Apply(startN, j); startN(j) } // want "SAFE003: .* which uses it on a goroutine"
-func g4()        { j := &J{}; lib.Apply(onlyReads, j); j.S = "y" } // want "SAFE003: .* which uses it on a goroutine"
-func g5(p *pool) { j := &J{}; lib.Apply(p.run, j); j.N++; p.wg.Wait() } // want "SAFE003: .* which uses it on a goroutine"
-func g6()        { j := &J{}; lib.Apply(func(j *J) { go func() { j.N++ }() }, j); j.N++ } // want "SAFE002" "SAFE003: .* which uses it on a goroutine"
-func g7(b *J)    { lib.Apply(startN, b); b.N++ } // want "SAFE003: .* which uses it on a goroutine"
+func g1()        { j := &J{}; lib.Apply(startN, j); j.N++ } // want "SAFE003: .* a goroutine"
+func g2() int    { j := &J{}; lib.Apply(startN, j); return j.N } // want "SAFE003: .* a goroutine"
+func g3()        { j := &J{}; lib.Apply(startN, j); startN(j) } // want "SAFE003: .* a goroutine"
+func g4()        { j := &J{}; lib.Apply(onlyReads, j); j.S = "y" } // want "SAFE003: .* a goroutine"
+func g5(p *pool) { j := &J{}; lib.Apply(p.run, j); j.N++; p.wg.Wait() } // want "SAFE003: .* a goroutine"
+func g6()        { j := &J{}; lib.Apply(func(j *J) { go func() { j.N++ }() }, j); j.N++ } // want "SAFE002" "SAFE003: .* a goroutine"
+func g7(b *J)    { lib.Apply(startN, b); b.N++ } // want "SAFE003: .* a goroutine"
 func g8() {
 	j := &J{}
 	for range 2 {
@@ -628,7 +632,7 @@ func a5(p *pool) error {
 	err := lib2.Step("s", p.submit, j)
 	err2 := errors.Join(err, nil)
 	if err2 != nil {
-		j.N++
+		j.N++ // want "SAFE003: .* a goroutine"
 	}
 	return err2
 }
@@ -675,7 +679,7 @@ func b3(p *pool) {
 		if started {
 			p.shut()
 		}
-		j.N = i
+		j.N = i // want "SAFE003: .* a goroutine"
 		lib2.Apply(p.run, j)
 		started = true
 	}
@@ -685,7 +689,7 @@ func b4(p *pool) {
 	j := &J{}
 	lib2.Apply(p.loud, j)
 	if p.quiet {
-		j.N++
+		j.N++ // want "SAFE003: .* a goroutine"
 	}
 }
 func b5() {
@@ -705,7 +709,7 @@ func b6(p *pool) {
 	if !p.quiet {
 		p.shut()
 	}
-	j.N++
+	j.N++ // want "SAFE003: .* a goroutine"
 }
 func b7(p *pool) {
 	j := &J{}
@@ -714,50 +718,50 @@ func b7(p *pool) {
 		j.N++
 	}
 }
-func b8(p *pool) { j := &J{}; lib2.Apply(p.run, j); defer func() { p.shut(); j.N++ }() }
+func b8(p *pool) { j := &J{}; lib2.Apply(p.run, j); defer func() { p.shut(); j.N++ }() } // want "SAFE002" "SAFE003: .* a goroutine"
 func d1(p *pool) {
 	j := &J{}
 	lib2.AfterWait(&p.wg, p.run, j)
-	lib2.AfterWait(&p.wg, p.run, j)
+	lib2.AfterWait(&p.wg, p.run, j) // want "SAFE003: .* a goroutine"
 	p.shut()
 }
 func d2(p *pool) {
 	j := &J{}
 	for range 3 {
-		lib2.Apply(p.waitRun, j)
+		lib2.Apply(p.waitRun, j) // want "SAFE003: .* a goroutine"
 	}
 }
-func d3(p *pool) { j := &J{}; lib2.Apply(p.waitRun, j); lib2.Apply(p.waitRun, j) }
-func d4(p *pool) { j := &J{}; lib2.Apply(p.semRun, j); lib2.Apply(p.semRun, j) }
+func d3(p *pool) { j := &J{}; lib2.Apply(p.waitRun, j); lib2.Apply(p.waitRun, j) } // want "SAFE003: .* a goroutine"
+func d4(p *pool) { j := &J{}; lib2.Apply(p.semRun, j); lib2.Apply(p.semRun, j) } // want "SAFE003: .* a goroutine"
 func d6(p *pool) { j := &J{}; mid2.Both(&p.wg, p.run, j) }
-func d7(p *pool) { j := &J{}; lib2.Sem(p.sem, p.run, j); lib2.Sem(p.sem, p.run, j) }
+func d7(p *pool) { j := &J{}; lib2.Sem(p.sem, p.run, j); lib2.Sem(p.sem, p.run, j) } // want "SAFE003: .* a goroutine"
 func e1(p *pool, b bool) {
 	j := &J{}
 	if err := lib2.Maybe(b, p.submit, j); err == nil {
 		if !b {
-			j.N++
+			j.N++ // want "SAFE003: .* a goroutine"
 		}
 	}
 }
 func e2(p *pool) {
 	j := &J{}
 	if err := lib2.Maybe(false, p.submit, j); err == nil {
-		j.N++
+		j.N++ // want "SAFE003: .* a goroutine"
 	}
 }
 func e3() {
 	var p *pool
 	j := &J{}
 	if err := lib2.Safe(p.run, j); err != nil {
-		j.N++
+		j.N++ // want "SAFE003: .* a goroutine"
 	}
 }
-func e4()        { var p *pool; j := &J{}; lib2.Safe2(p.run, j); j.N++ }
-func e5(p *pool) { j := &J{}; lib2.Drop(p.guarded, j); j.N++ }
+func e4()        { var p *pool; j := &J{}; lib2.Safe2(p.run, j); j.N++ } // want "SAFE003: .* a goroutine"
+func e5(p *pool) { j := &J{}; lib2.Drop(p.guarded, j); j.N++ } // want "SAFE003: .* a goroutine"
 func e6(p *pool) {
 	j := &J{}
 	if err := lib2.Drop2(p.guarded, j); err == nil {
-		j.N++
+		j.N++ // want "SAFE003: .* a goroutine"
 	}
 }
 func e7(p *pool) { j := &J{}; lib2.Pick(true, p.run, work, j); j.N++ }
@@ -767,7 +771,7 @@ func f1() {
 	left.Store(2)
 	lib2.Apply(func(j *J) { go func() { j.N++; left.Add(-1) }() }, j) // want "SAFE002"
 	if left.Add(-1) == 0 {
-		j.N++
+		j.N++ // want "SAFE003: .* a goroutine"
 	}
 }
 func f2() {
@@ -775,13 +779,13 @@ func f2() {
 	var left int32 = 2
 	lib2.Apply(func(j *J) { go func() { j.N++; atomic.AddInt32(&left, -1) }() }, j) // want "SAFE002"
 	if atomic.AddInt32(&left, -1) == 0 {
-		println(j.N)
+		println(j.N) // want "SAFE003: .* a goroutine"
 	}
 }
-func g1()        { j := &J{}; lib2.Apply(func(j *J) { go set(j, false) }, j); set(j, false) }  // want "SAFE002"
-func g2()        { j := &J{}; lib2.Apply(func(j *J) { go mark(j, true) }, j); mark(j, false) } // want "SAFE002"
-func h1(p *pool) { j := &J{}; lib2.Apply(p.run, j); fmt.Println(p); j.N++ }
-func h2(p *pool) { j := &J{}; lib2.Apply(p.run, j); _ = fmt.Sprint(p); j.N++ }
+func g1()        { j := &J{}; lib2.Apply(func(j *J) { go set(j, false) }, j); set(j, false) }  // want "SAFE002" "SAFE003: .* a goroutine"
+func g2()        { j := &J{}; lib2.Apply(func(j *J) { go mark(j, true) }, j); mark(j, false) } // want "SAFE002" "SAFE003: .* a goroutine"
+func h1(p *pool) { j := &J{}; lib2.Apply(p.run, j); fmt.Println(p); j.N++ } // want "SAFE003: .* a goroutine"
+func h2(p *pool) { j := &J{}; lib2.Apply(p.run, j); _ = fmt.Sprint(p); j.N++ } // want "SAFE003: .* a goroutine"
 func i1() {
 	j := &J{}
 	lib2.Apply(func(j *J) { go func() { j.Arr[1] = 1 }() }, j) // want "SAFE002"
@@ -807,7 +811,7 @@ func race1(p *pool) error {
 	if err := lib2.Step("s", p.submit, j); err != nil {
 		return err
 	}
-	j.S = "ok" // want "SAFE003: .* which uses it on a goroutine"
+	j.S = "ok" // want "SAFE003: .* a goroutine"
 	return nil
 }
 func race2(p *pool) error {
@@ -815,18 +819,18 @@ func race2(p *pool) error {
 	if err := lib2.Step("s", p.guarded, j); err != nil {
 		return err
 	}
-	j.S = "ok" // want "SAFE003: .* which uses it on a goroutine"
+	j.S = "ok" // want "SAFE003: .* a goroutine"
 	return nil
 }
-func race3(p *pool) { j := &J{}; lib2.Apply(p.run, j); j.S = "queued"; p.shut() } // want "SAFE003: .* which uses it on a goroutine"
+func race3(p *pool) { j := &J{}; lib2.Apply(p.run, j); j.S = "queued"; p.shut() } // want "SAFE003: .* a goroutine"
 func race4(p *pool, async bool) {
 	j := &J{}
 	if async {
 		lib2.Apply(p.run, j)
-		j.N++ // want "SAFE003: .* which uses it on a goroutine"
+		j.N++ // want "SAFE003: .* a goroutine"
 	}
 }
-func race5(p *pool) { j := &J{}; lib2.Apply(p.run, j); work(j) } // want "SAFE003: .* which uses it on a goroutine"
+func race5(p *pool) { j := &J{}; lib2.Apply(p.run, j); work(j) } // want "SAFE003: .* a goroutine"
 
 // Each turn has a j of its own.
 func k1(p *pool) {
@@ -841,7 +845,7 @@ func k2(p *pool) {
 	j := &J{}
 	lib2.Apply(p.run, j)
 	_ = strings.Map(func(r rune) rune { p.shut(); return r }, "a")
-	j.N++
+	j.N++ // want "SAFE003: .* a goroutine"
 }
 
 // A helper of this package is judged by its body, as before.
@@ -857,7 +861,7 @@ func k3(p *pool) {
 func k4(p *pool) error {
 	j := &J{}
 	err := lib2.Step("s", p.guarded, j)
-	j.N++
+	j.N++ // want "SAFE003: .* a goroutine"
 	return err
 }
 
@@ -869,7 +873,7 @@ func k5(p *pool, b bool) {
 	}
 	lib2.Apply(f, j)
 	if !b {
-		j.N++
+		j.N++ // want "SAFE003: .* a goroutine"
 	}
 }
 
@@ -881,7 +885,7 @@ func k6(p *pool, b bool) {
 	}
 	lib2.Apply(f, j)
 	j.M++
-	j.N++
+	j.N++ // want "SAFE003: .* a goroutine"
 }
 
 func start(j *J) { go func() { j.N++ }() } // want "SAFE002"
@@ -893,7 +897,7 @@ func k7(b bool) {
 		f = work
 	}
 	lib2.Apply(f, j)
-	j.N++
+	j.N++ // want "SAFE003: .* a goroutine"
 }
 `,
 		// A wait in a deferred call, a promoted method, a result that may be an error.
@@ -984,26 +988,34 @@ func c1(p *pool) {
 		r.N = 2
 	}
 }
-func c2(p *pool) error { r := &R{}; err, _ := lib3.Measure(p.try, r); r.N = 2; return err }
-func c3(p *pool) error { r := &R{}; err := lib3.Call(p.try, r); r.N = 2; return err }
-func c4(p *pool) error { r := &R{}; _, err := lib3.Call2(p.try2, r); r.N = 2; return err }
+func c2(p *pool) error { r := &R{}; err, _ := lib3.Measure(p.try, r); r.N = 2; return err } // want "SAFE003: .* a goroutine"
+func c3(p *pool) error { r := &R{}; err := lib3.Call(p.try, r); r.N = 2; return err } // want "SAFE003: .* a goroutine"
+func c4(p *pool) error { r := &R{}; _, err := lib3.Call2(p.try2, r); r.N = 2; return err } // want "SAFE003: .* a goroutine"
 
-// stop waits for what start started.
-func d1(p *pool) int { r := &R{}; lib3.Run(p.load, func(*R) { p.shut() }, r); return r.N }
+// stop waits for what start started. d1 and d2 are free of races too: the use after a move does not see that wait.
+func d1(p *pool) int { r := &R{}; lib3.Run(p.load, func(*R) { p.shut() }, r); return r.N } // want "SAFE003: .* passes it to a goroutine via lib3.Run"
 
-func d2(p *pool) int { r := &R{}; lib3.Run2(p.load, func(*R) { p.shut() }, r); return r.N }
+func d2(p *pool) int { r := &R{}; lib3.Run2(p.load, func(*R) { p.shut() }, r); return r.N } // want "SAFE003: .* passes it to a goroutine via lib3.Run2"
 
-func race1() { j := &Job{}; lib3.Apply((*Job).start, j); j.done = false } // want "SAFE003: .* which uses it on a goroutine"
-func race2() { r := &runner{}; lib3.Apply((*runner).start, r); r.done = false } // want "SAFE003: .* which uses it on a goroutine"
+type locked struct { mu sync.Mutex; N int }
+
+func (p *pool) loadLocked(r *locked) { p.wg.Add(1); go func() { defer p.wg.Done(); r.N = 1 }() } // want "SAFE002"
+
+func d3(p *pool) int { r := &locked{}; lib3.Run(p.loadLocked, func(*locked) { p.shut() }, r); return r.N }
+
+func d4(p *pool) int { r := &locked{}; lib3.Run2(p.loadLocked, func(*locked) { p.shut() }, r); return r.N }
+
+func race1() { j := &Job{}; lib3.Apply((*Job).start, j); j.done = false } // want "SAFE003: .* a goroutine"
+func race2() { r := &runner{}; lib3.Apply((*runner).start, r); r.done = false } // want "SAFE003: .* a goroutine"
 func race3(p *pool) {
 	r := &R{}
 	if err := lib3.Call(p.try, r); err == nil {
-		r.N = 2 // want "SAFE003: .* which uses it on a goroutine"
+		r.N = 2 // want "SAFE003: .* a goroutine"
 	}
 }
-func race4(p *pool) (r R) { lib3.Apply(p.load, &r); r.N = 2; return }                     // want "SAFE003: .* which uses it on a goroutine"
-func race5(p *pool) R     { r := R{}; lib3.Apply(p.load, &r); return r }                  // want "SAFE003: .* which uses it on a goroutine"
-func race6(p *pool) (r R) { defer println("x"); lib3.Apply(p.load, &r); r.N = 2; return } // want "SAFE003: .* which uses it on a goroutine"
+func race4(p *pool) (r R) { lib3.Apply(p.load, &r); r.N = 2; return }                     // want "SAFE003: .* a goroutine"
+func race5(p *pool) R     { r := R{}; lib3.Apply(p.load, &r); return r }                  // want "SAFE003: .* a goroutine"
+func race6(p *pool) (r R) { defer println("x"); lib3.Apply(p.load, &r); r.N = 2; return } // want "SAFE003: .* a goroutine"
 `,
 		// Every function calls the one before twice: what is known of each must not double.
 		"lib4/lib.go": `package lib4
@@ -1062,7 +1074,7 @@ type J = lib4.J
 func use() {
 	j := &J{}
 	lib4.H40(s40, j)
-	j.N++ // want "SAFE003: .* which uses it on a goroutine"
+	j.N++ // want "SAFE003: .* a goroutine"
 }
 
 func s0(j *J)  { go func() { j.N++ }() } // want "SAFE002"
