@@ -206,7 +206,8 @@ type state struct {
 	guardSums      *guardState
 	contracts      *contractIndex
 	globalWrites   map[*ssa.Global][]token.Pos
-	private        ssautil.Private // privateMemory
+	globalWriteIns map[*ssa.Global][]ssa.Instruction // of globalWrites, and those in a sync.Once
+	private        ssautil.Private                   // privateMemory
 	mutatedGlobals map[*ssa.Global]bool
 	foreignWrites  []foreignWrite             // writes to variables of other packages (globals_foreign.go)
 	foreignFound   *foreignFindings           // foreignReported
@@ -224,6 +225,7 @@ type state struct {
 	seenClean      map[string]bool                            // seenWrite
 	lockSteps      map[*ssa.Function]lockStep                 // locksFor
 	lockedBefore   map[*ssa.Function]map[*ssa.BasicBlock]bool // lockedAtBlocks
+	readBefore     map[*ssa.Function]map[*ssa.BasicBlock]bool // lockedAtBlocks for a read
 	writtenGlobal  map[*ssa.Function]string                   // globalWrittenBy
 	held           map[*ssa.Function][]HeldPlace              // heldPlaces
 	fills          *fillState                                 // fillsResult

@@ -25,7 +25,8 @@ import (
 //
 // A write that may be under a lock counts if a read of the same kind of memory after a Do is seen that is under none.
 // What main and init do, and functions that only they call, may be done before anything else runs, and does not count;
-// nor does what a constructor does with a struct that it still has for itself.
+// nor does what a function of a main package does that nothing calls, or a constructor with a struct that it still has for
+// itself.
 
 // harmStepLimit is how many values one look for where memory was put or came from goes through.
 const harmStepLimit = 20000
@@ -53,6 +54,8 @@ type harmSearch struct {
 	rel  onceRel
 	// inDo has the functions that use the memory and run only in a Do of the Once.
 	inDo map[*ssa.Function]bool
+	// pooled is accessSearch.pooled.
+	pooled bool
 }
 
 func (h *harmSearch) seen() bool {
@@ -120,17 +123,18 @@ func isField(fa *ssa.FieldAddr, f *types.Var) bool {
 
 // written reports whether the package is seen to write the memory that root finds, other than in a Do. uses are the
 // functions that have it. Only memory of the types in of counts, if that is not nil. readers are the functions that
-// have the memory after a Do, for a write under a lock.
+// have the memory after a Do, for a write under a lock: such a read harms if it may be of what is written, not of another
+// field or map.
 func (h *harmSearch) written(uses []*ssa.Function, root func(ssa.Value) bool, of *memoryTypes, readers []*ssa.Function) bool {
 	starts := h.x.withCallers(uses)
 	found := false
-	var locked []types.Type
+	var locked []accessedAt
 	h.accesses(starts, root, false, func(a seenAccess) {
 		if of != nil && !of.hasAny(writtenTypes(a.addr)) || h.beforeUse(a.ins) {
 			return
 		}
 		if a.locked {
-			locked = append(locked, writtenTypes(a.addr)...)
+			locked = append(locked, placeOf(a.addr))
 		} else {
 			found = true
 		}
@@ -138,12 +142,9 @@ func (h *harmSearch) written(uses []*ssa.Function, root func(ssa.Value) bool, of
 	if found || len(locked) == 0 {
 		return found
 	}
-	same := &memoryTypes{}
-	for _, t := range locked {
-		same.all = append(same.all, unnamed(t))
-	}
 	h.accesses(h.x.withCallers(readers), h.isMemory, true, func(a seenAccess) {
-		found = found || !a.locked && !a.write && same.hasAny(writtenTypes(a.addr)) && !h.beforeUse(a.ins)
+		found = found || !a.locked && !a.write && !h.beforeUse(a.ins) &&
+			slices.ContainsFunc(locked, func(w accessedAt) bool { return h.x.mayMeet(placeOf(a.addr), w) })
 	})
 	return found
 }
@@ -159,7 +160,7 @@ func (h *harmSearch) beforeUse(ins ssa.Instruction) bool {
 // accesses calls each for the accesses to the memory that root finds, in starts and what they call, other than in a Do.
 func (h *harmSearch) accesses(starts []*ssa.Function, root func(ssa.Value) bool, reads bool, each func(seenAccess)) {
 	s := h.st.newSearch()
-	s.accessSearch = &accessSearch{root: root, reads: reads, each: func(a seenAccess) {
+	s.accessSearch = &accessSearch{root: root, reads: reads, pooled: h.pooled, each: func(a seenAccess) {
 		if !h.skipped(a.ins.Parent()) {
 			each(a)
 		}
@@ -176,7 +177,8 @@ func (h *harmSearch) accesses(starts []*ssa.Function, root func(ssa.Value) bool,
 				}
 			}
 		}
-		s.under = h.x.calledLocked(h.st, fn, map[*ssa.Function]bool{})
+		s.under = h.x.calledLocked(h.st, fn, false, map[*ssa.Function]bool{})
+		s.underRead = s.under || h.x.calledLocked(h.st, fn, true, map[*ssa.Function]bool{})
 		s.walk(f)
 	}
 }
@@ -188,7 +190,23 @@ func (h *harmSearch) skipped(fn *ssa.Function) bool {
 			return true
 		}
 	}
-	return h.x.inSetup(fn, map[*ssa.Function]bool{})
+	return h.x.inSetup(fn, map[*ssa.Function]bool{}) || h.x.unused(fn, map[*ssa.Function]bool{})
+}
+
+// unused reports whether fn never runs: it is a function or method of a main package that is not exported and that nothing,
+// or only such functions, use. In other packages it may be there for a test, or for later.
+func (x *onceIndex) unused(fn *ssa.Function, seen map[*ssa.Function]bool) bool {
+	if seen[fn] {
+		return true // the uses that led here decide
+	}
+	seen[fn] = true
+	for fn.Parent() != nil {
+		fn = fn.Parent()
+	}
+	if fn.Pkg == nil || fn.Pkg.Pkg.Name() != "main" || fn.Synthetic != "" || fn.Name() == "_" || token.IsExported(fn.Name()) || x.invoked[fn.Name()] || fn.Name() == "main" || isInitName(fn.Name()) {
+		return false
+	}
+	return !slices.ContainsFunc(x.uses[fn], func(u fnUse) bool { return !x.unused(u.ins.Parent(), seen) })
 }
 
 // withCallers returns fns and, for each that may hand memory on in a result, the functions of the package that call it.
@@ -243,23 +261,24 @@ func (x *onceIndex) inSetup(fn *ssa.Function, seen map[*ssa.Function]bool) bool 
 // isInitName reports whether name is that of a declared init function: init#1.
 func isInitName(name string) bool { return len(name) > 5 && name[:5] == "init#" }
 
-// calledLocked reports whether fn may be called where a lock is held.
-func (x *onceIndex) calledLocked(st *state, fn *ssa.Function, seen map[*ssa.Function]bool) bool {
+// calledLocked reports whether fn may be called where a lock is held, with read set also one that is only for reading.
+func (x *onceIndex) calledLocked(st *state, fn *ssa.Function, read bool, seen map[*ssa.Function]bool) bool {
 	if seen[fn] {
 		return false
 	}
 	seen[fn] = true
 	return slices.ContainsFunc(x.uses[fn], func(u fnUse) bool {
-		return u.kind == useCall && (st.mayBeLocked(u.ins) || x.calledLocked(st, u.ins.Parent(), seen))
+		return u.kind == useCall && (st.mayBeHeld(u.ins, read) || x.calledLocked(st, u.ins.Parent(), read, seen))
 	})
 }
 
 // private reports whether the struct that base points to is still in the hands of who made it where ins is.
 func (x *onceIndex) private(base ssa.Value, ins ssa.Instruction) bool {
-	return x.privateAt(base, ins, map[*ssa.Parameter]bool{})
+	return x.privateAt(base, ins, map[*ssa.Parameter]bool{}, func(*ssa.Call) bool { return true })
 }
 
-func (x *onceIndex) privateAt(base ssa.Value, ins ssa.Instruction, seen map[*ssa.Parameter]bool) bool {
+// privateAt is private, where isNew says of a call whether it returns a struct that nothing else has.
+func (x *onceIndex) privateAt(base ssa.Value, ins ssa.Instruction, seen map[*ssa.Parameter]bool, isNew func(*ssa.Call) bool) bool {
 	p, ok := outerPath(base)
 	if !ok || p.steps != "" {
 		return false
@@ -276,9 +295,12 @@ func (x *onceIndex) privateAt(base ssa.Value, ins ssa.Instruction, seen map[*ssa
 		fn := root.Parent()
 		i := slices.Index(fn.Params, root)
 		return x.onlyBy(fn, func(u fnUse) bool {
-			return u.kind == useCall && i < len(u.args) && x.privateAt(u.args[i], u.ins, seen)
+			return u.kind == useCall && i < len(u.args) && x.privateAt(u.args[i], u.ins, seen, isNew)
 		})
 	case *ssa.Alloc, *ssa.Call:
+		if c, ok := root.(*ssa.Call); ok && !isNew(c) {
+			return false
+		}
 		return !slices.ContainsFunc(*root.Referrers(), func(ref ssa.Instruction) bool {
 			switch r := ref.(type) {
 			case *ssa.DebugRef, *ssa.UnOp, *ssa.FieldAddr, *ssa.IndexAddr, *ssa.BinOp, *ssa.Return:
@@ -1028,7 +1050,9 @@ func (m *memoryFlow) harmful(readers []*ssa.Function) bool {
 				return ok && isField(fa, p.f) && !h.x.private(fa.X, fa)
 			}
 		}
-		if h.written(uses, root, of, readers) {
+		h.pooled = p.t == nil
+		found := h.written(uses, root, of, readers)
+		if h.pooled = false; found {
 			return true
 		}
 	}

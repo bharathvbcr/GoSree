@@ -99,6 +99,7 @@ type onceIndex struct {
 	unseen     map[*ssa.Function]bool
 	paths      map[ssa.Value]outerAt
 	calls      map[*ssa.Function][]*ssa.Call
+	addressed  map[*types.Var]bool // addressUsed
 }
 
 type outerAt struct {
@@ -974,7 +975,14 @@ func (x *onceIndex) storesNew(f *types.Var, owner types.Type) bool {
 	if ok, known := x.fresh[f]; known {
 		return ok
 	}
-	ok := !slices.ContainsFunc(x.fields[f], func(ins ssa.Instruction) bool {
+	ok := x.givenNew(f) && !x.usedWhole(owner)
+	x.fresh[f] = ok
+	return ok
+}
+
+// givenNew is storesNew without a look at copies of the whole struct, where the memory comes to be in the same field.
+func (x *onceIndex) givenNew(f *types.Var) bool {
+	return !slices.ContainsFunc(x.fields[f], func(ins ssa.Instruction) bool {
 		return slices.ContainsFunc(*ins.(*ssa.FieldAddr).Referrers(), func(ref ssa.Instruction) bool {
 			switch r := ref.(type) {
 			case *ssa.DebugRef:
@@ -986,9 +994,7 @@ func (x *onceIndex) storesNew(f *types.Var, owner types.Type) bool {
 			}
 			return true
 		})
-	}) && !x.usedWhole(owner)
-	x.fresh[f] = ok
-	return ok
+	})
 }
 
 // cellStoresNew is storesNew for a local variable.

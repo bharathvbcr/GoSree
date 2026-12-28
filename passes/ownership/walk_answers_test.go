@@ -355,7 +355,6 @@ var walkBounds = map[string]string{
 	"sameForAll: maxHeldSteps":                         "the index is taken as one that is another for each caller, and what is there does not count: as heldPlaces",
 	"all: maxHeldPlaces":                               "the fields past the 32nd that lead to memory are left out: as heldPlaces",
 	"stored: maxHeldPlaces":                            "as all",
-	"elem: for range 4":                                "not a walk: a pointer to a map of pointers to a type is the longest type that is looked for",
 	"GobDecode: for range 4":                           "not a walk: a function fact holds four lists of bits and each is decoded",
 }
 

@@ -34,7 +34,10 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 	onceWritePos := map[*ssa.Global][]token.Pos{}
 	mutated := map[*ssa.Global]bool{}
 	var foreign []foreignWrite
-	recordWrite := func(g *ssa.Global, pos token.Pos, fn *ssa.Function) {
+	at := map[*ssa.Global][]ssa.Instruction{}
+	recordWrite := func(g *ssa.Global, ins ssa.Instruction, fn *ssa.Function) {
+		pos := posOf(ins, ins)
+		at[g] = append(at[g], ins)
 		if root := once.owner[fn]; root != nil {
 			if once.writers[g] == nil {
 				once.writers[g] = map[*ssa.Function]bool{}
@@ -79,7 +82,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 						foreign = append(foreign, foreignWrite{origin: origin, ins: ins, fn: fn})
 						continue
 					}
-					recordWrite(origin.Global, posOf(ins, ins), fn)
+					recordWrite(origin.Global, ins, fn)
 				}
 				return
 			}
@@ -95,7 +98,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 				for _, v := range append([]ssa.Value{cc.Value}, cc.Args...) {
 					for _, g := range st.globalMutArgs(v) {
 						mutated[g] = true
-						recordWrite(g, posOf(ins, ins), fn)
+						recordWrite(g, ins, fn)
 					}
 				}
 				return
@@ -112,7 +115,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 					}
 					for _, g := range st.globalMutArgs(v) {
 						mutated[g] = true
-						recordWrite(g, posOf(ins, ins), fn)
+						recordWrite(g, ins, fn)
 					}
 				}
 				return
@@ -134,7 +137,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 				args := st.globalMutArgs(a)
 				for _, g := range args {
 					mutated[g] = true
-					recordWrite(g, posOf(ins, ins), fn)
+					recordWrite(g, ins, fn)
 				}
 				if slices.ContainsFunc(args, func(g *ssa.Global) bool { return st.openOrigin(ssautil.GlobalOrigin{Global: g}) }) {
 					continue
@@ -144,7 +147,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 						foreign = append(foreign, foreignWrite{origin: origin, ins: ins, fn: fn})
 					} else if !slices.Contains(args, g) {
 						mutated[g] = true
-						recordWrite(g, posOf(ins, ins), fn)
+						recordWrite(g, ins, fn)
 					}
 				}
 			}
@@ -209,7 +212,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 			})
 		}
 	}
-	st.globalWrites = writes
+	st.globalWrites, st.globalWriteIns = writes, at
 	st.foreignWrites = foreign
 	st.mutatedGlobals = mutated
 	st.globalFns = fns

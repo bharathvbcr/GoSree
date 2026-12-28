@@ -524,7 +524,7 @@ func (w *effectWalk) instr(ins ssa.Instruction) {
 	case *ssa.ChangeInterface:
 		w.mark(x, w.uses[x.X])
 	case *ssa.MakeInterface:
-		if !printedOnly(x) || !printsPlainly(x.X.Type(), map[types.Type]bool{}) { // else it is only read
+		if !printedOnly(x) || !w.st.printsPlainly(x.X.Type(), map[types.Type]bool{}) { // else it is only read
 			w.mark(x, w.uses[x.X])
 		}
 	case *ssa.TypeAssert:
@@ -714,8 +714,8 @@ func printedOnly(x *ssa.MakeInterface) bool {
 }
 
 // printsPlainly reports whether package fmt only reads a value of type t to print it: neither the type nor what it leads
-// to has a method that fmt may call, or a lock.
-func printsPlainly(t types.Type, seen map[types.Type]bool) bool {
+// to has a lock, or a method that fmt may call and that is not seen to only read.
+func (st *state) printsPlainly(t types.Type, seen map[types.Type]bool) bool {
 	t = types.Unalias(t)
 	if seen[t] {
 		return true
@@ -726,32 +726,32 @@ func printsPlainly(t types.Type, seen map[types.Type]bool) bool {
 			return false
 		}
 	}
-	methods := types.NewMethodSet(t)
-	for _, name := range []string{"Error", "Format", "GoString", "String"} {
-		if methods.Lookup(nil, name) != nil {
-			return false
-		}
+	if isNamedIn(t, "time", "Time") {
+		return true
+	}
+	if isInterface(t) || !st.readsItself(t) {
+		return false
 	}
 	switch u := t.Underlying().(type) {
 	case *types.Basic:
 		return true
 	case *types.Pointer:
-		return printsPlainly(u.Elem(), seen)
+		return st.printsPlainly(u.Elem(), seen)
 	case *types.Slice:
-		return printsPlainly(u.Elem(), seen)
+		return st.printsPlainly(u.Elem(), seen)
 	case *types.Array:
-		return printsPlainly(u.Elem(), seen)
+		return st.printsPlainly(u.Elem(), seen)
 	case *types.Map:
-		return printsPlainly(u.Key(), seen) && printsPlainly(u.Elem(), seen)
+		return st.printsPlainly(u.Key(), seen) && st.printsPlainly(u.Elem(), seen)
 	case *types.Struct:
 		for f := range u.Fields() {
-			if !printsPlainly(f.Type(), seen) {
+			if !st.printsPlainly(f.Type(), seen) {
 				return false
 			}
 		}
 		return true
 	}
-	return false // an interface, a type parameter, a function or a channel
+	return false // a type parameter, a function or a channel
 }
 
 // opaqueEffects returns what each instruction of g may do with the errors, and other values that useOpaque is of, and
