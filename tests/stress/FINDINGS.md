@@ -1872,3 +1872,7 @@ reports them. The analysis stack (2026-12-19) promoted 21 of them: `bw_race_ifac
   twice (`func(f func()) { wg.Go(f); wg.Go(f) }`) because it reported every such helper; `main` at `6772a3a` does not report them either.
 - The order of the findings within one package can still differ from run to run in rare shapes with several mutexes; the set of
   them does not.
+- A directory below `GOROOT/src` that holds only `_test.go` files does not count as standard library since #184
+  (`internal/stdlib`, `IsPackage`). Of all packages of std and cmd this changes one, the tests of
+  `crypto/internal/fips140test`: four more SAFE002 for `nistec_test.go`, and a SAFE002 and a SAFE003 for `fips_test.go`. They are
+  probably false: some of those tests, run with the race detector, showed no race.
