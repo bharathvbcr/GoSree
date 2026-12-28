@@ -22,7 +22,10 @@ import (
 // The same memory is what is reached by the same steps (accessSearch) from the field or variable that the Do writes, in a
 // receiver, an argument or a result that is followed from call to call. It may also be reached from another field of the
 // same struct, a package variable or a local variable, if the Do puts the very same value there or takes it from there.
-// Nothing is matched by its type or by the name of a field, and memory that is found through a copy of a struct, in an
+// The struct that has the field must be seen to be one that requests share (sharedOwner): in a method that is also called
+// for a struct which a request made for itself, nothing is taken for harm.
+//
+// Nothing is matched by the type or the name of a field, and memory that is found through a copy of a struct, in an
 // element of another map or slice, or by a callback does not count: docs/RULES.md says what is missed so.
 
 type harmKey struct {
@@ -97,6 +100,7 @@ type harmSearch struct {
 
 // harmAccess is an access to the memory after a Do.
 type harmAccess struct {
+	owner                  string // the struct that has the field: see sharedOwner
 	path                   string // from the field or variable
 	write, locked, handler bool
 	own                    bool // by a local variable: what it holds may not be what the Do stored
@@ -158,7 +162,7 @@ func harmful(all map[harmAccess]bool) (paths []string) {
 			paths = append(paths, w.path)
 		}
 		for a := range all {
-			if (w.handler || a.handler) && !(w.locked && a.locked) && !(w.own && a.own) && samePlace(w.path, a.path) {
+			if (w.handler || a.handler) && !(w.locked && a.locked) && !(w.own && a.own) && sameOwner(w.owner, a.owner) && samePlace(w.path, a.path) {
 				paths = append(paths, longer(w.path, a.path))
 			}
 		}
@@ -315,12 +319,19 @@ func (h *harmSearch) place(v ssa.Value) (path string, ok bool) {
 			return "", false
 		}
 		f := s.Field(v.Field).Origin()
-		if other := slices.Contains(h.fields, f); !other && (h.f == nil || f != h.f) || h.x.private(v.X, v) {
+		other := slices.Contains(h.fields, f)
+		if !other && (h.f == nil || f != h.f) {
 			return "", false
-		} else if other {
-			return otherPlace, true
 		}
-		return "", true
+		h.x.concurrent(h.st)
+		owner := h.x.sharedOwner(v.X)
+		if owner == "" {
+			return "", false
+		}
+		if other {
+			return owner + otherPlace, true
+		}
+		return owner, true
 	case *ssa.Global:
 		return otherPlace, slices.Contains(h.globals, v)
 	case *ssa.Alloc:
@@ -359,6 +370,9 @@ func (h *harmSearch) accesses(starts []*ssa.Function) map[harmAccess]bool {
 			return
 		}
 		at := harmAccess{path: strings.TrimPrefix(a.path, givenMemory), write: a.write, locked: a.locked, handler: handler}
+		if strings.HasPrefix(at.path, ownerStep) {
+			at.owner, at.path, _ = strings.Cut(at.path, ";")
+		}
 		if rest, other := strings.CutPrefix(at.path, otherPlace); other {
 			at.path = rest
 		} else if at.path, at.own = strings.CutPrefix(at.path, otherCell); !at.own {
@@ -401,7 +415,7 @@ func (x *onceIndex) concurrent(st *state) (handlers, started map[*ssa.Function]b
 	if x.handlers != nil {
 		return x.handlers, x.started
 	}
-	x.handlers, x.started = map[*ssa.Function]bool{}, map[*ssa.Function]bool{}
+	x.handlers, x.started, x.roots = map[*ssa.Function]bool{}, map[*ssa.Function]bool{}, map[*ssa.Function]bool{}
 	for _, fn := range st.fns {
 		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			sp, ok := st.spawnOf(fn, ins)
@@ -411,6 +425,7 @@ func (x *onceIndex) concurrent(st *state) (handlers, started map[*ssa.Function]b
 			if sp.Repeated {
 				bodies, _ := st.handlerRoots(sp)
 				for _, b := range bodies {
+					x.roots[canonicalBodyFn(b.fn)] = true
 					callsEach(b.fn, x.handlers)
 				}
 				return
@@ -420,7 +435,44 @@ func (x *onceIndex) concurrent(st *state) (handlers, started map[*ssa.Function]b
 			}
 		})
 	}
+	x.perRequest = x.mayRun(st, x.roots)
 	return x.handlers, x.started
+}
+
+// mayRun returns the functions from, and all that they may run: what they call or only mention, and every method that has
+// the name of one which is called through an interface.
+func (x *onceIndex) mayRun(st *state, from map[*ssa.Function]bool) map[*ssa.Function]bool {
+	out, names := map[*ssa.Function]bool{}, map[string]bool{}
+	var todo []*ssa.Function
+	add := func(fn *ssa.Function) {
+		if fn = canonicalBodyFn(fn); fn != nil && !out[fn] {
+			out[fn] = true
+			todo = append(todo, fn)
+		}
+	}
+	for fn := range from {
+		add(fn)
+	}
+	for len(todo) > 0 {
+		fn := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			for _, op := range ins.Operands(nil) {
+				if f, ok := (*op).(*ssa.Function); ok {
+					add(f)
+				}
+			}
+			if c, ok := ins.(ssa.CallInstruction); ok && c.Common().IsInvoke() && !names[c.Common().Method.Name()] {
+				names[c.Common().Method.Name()] = true
+				for _, f := range st.fns {
+					if f.Signature.Recv() != nil && names[f.Name()] {
+						add(f)
+					}
+				}
+			}
+		})
+	}
+	return out
 }
 
 // callsEach adds fn, and the functions that it calls each time, to out.
@@ -549,49 +601,120 @@ func (x *onceIndex) calledLocked(st *state, fn *ssa.Function, read bool, seen ma
 	})
 }
 
-// private reports whether the struct that base points to is still in the hands of who made it where ins is.
-func (x *onceIndex) private(base ssa.Value, ins ssa.Instruction) bool {
-	return x.privateAt(base, ins, map[*ssa.Parameter]bool{})
+// A path that starts at a field begins with a step that says which struct has the field: ownerStep, then the type and the
+// path that the struct is reached by, and the value that this path starts from if it is known.
+const (
+	ownerStep     = "@"
+	severalOwners = ownerStep + "*;"
+)
+
+// sharedOwner returns that step for the struct that base points to, if it is seen to be one that requests share, else "".
+func (x *onceIndex) sharedOwner(base ssa.Value) string {
+	p, ok := x.outer(base)
+	if !ok {
+		return ""
+	}
+	owner, ok := x.ownerAt(p, map[guardPath]bool{})
+	if !ok {
+		return ""
+	}
+	return owner
 }
 
-func (x *onceIndex) privateAt(base ssa.Value, ins ssa.Instruction, seen map[*ssa.Parameter]bool) bool {
-	p, ok := outerPath(base)
-	if !ok || p.steps != "" {
-		return false
+// ownerAt follows p to where it comes from, which has to be a package variable or a value that is made where no request runs.
+// For a parameter that goes for each call in the package. The owner is "" if p leads back to what is in seen.
+func (x *onceIndex) ownerAt(p guardPath, seen map[guardPath]bool) (owner string, ok bool) {
+	if seen[p] {
+		return "", true
 	}
-	if functionOf(p.root) != ins.Parent() {
-		return false // captured
+	seen[p] = true
+	named := func(id string) (string, bool) {
+		t := strings.ReplaceAll(types.TypeString(p.root.Type(), nil), ";", ",")
+		return ownerStep + t + "|" + p.steps + "|" + id + ";", true
+	}
+	if g, ok := p.root.(*ssa.Global); ok {
+		return named(g.Name())
+	}
+	fn := functionOf(p.root)
+	if fn == nil || len(seen) > maxOnceCalls {
+		return "", false
+	}
+	// from adds one value that the struct may be.
+	from := func(v ssa.Value) bool {
+		q, ok := x.outer(v)
+		if !ok {
+			return false
+		}
+		one, ok := x.ownerAt(guardPath{q.root, q.steps + p.steps}, seen)
+		switch {
+		case !ok:
+			return false
+		case owner == "" || one != "" && one != severalOwners && strings.HasSuffix(owner, "|;") && sameOwner(owner, one):
+			owner = one
+		case one != "" && !sameOwner(owner, one):
+			owner = severalOwners
+		}
+		return true
 	}
 	switch root := p.root.(type) {
 	case *ssa.Parameter:
-		if seen[root] {
-			return true
-		}
-		seen[root] = true
-		fn := root.Parent()
 		i := slices.Index(fn.Params, root)
-		return x.onlyBy(fn, func(u fnUse) bool {
-			return u.kind == useCall && i < len(u.args) && x.privateAt(u.args[i], u.ins, seen)
-		})
-	case *ssa.Alloc, *ssa.Call:
-		return !slices.ContainsFunc(*root.Referrers(), func(ref ssa.Instruction) bool {
-			switch r := ref.(type) {
-			case *ssa.DebugRef, *ssa.UnOp, *ssa.FieldAddr, *ssa.IndexAddr, *ssa.BinOp, *ssa.Return:
-				return false
-			case *ssa.Store:
-				if r.Val != root {
-					return false
-				}
-			case *ssa.Call:
-				if r.Call.StaticCallee() != nil && !r.Call.IsInvoke() && !slices.ContainsFunc(r.Call.Args, func(a ssa.Value) bool { return isFunc(a.Type()) }) {
-					callee := canonicalBodyFn(r.Call.StaticCallee())
-					if callee.Pkg == root.Parent().Pkg && len(callee.Blocks) > 0 {
-						return false // it is taken not to start anything
-					}
-				}
+		handler := x.roots[canonicalBodyFn(fn)]
+		if handler && (i > 0 || fn.Signature.Recv() == nil) || !handler && x.invoked[fn.Name()] {
+			return "", false
+		}
+		for _, u := range x.uses[fn] {
+			switch {
+			case u.kind == useDo || handler && u.kind != useCall && u.kind != useGo:
+			case u.kind != useCall && u.kind != useGo || i >= len(u.args) || !from(u.args[i]):
+				return "", false
 			}
-			return ref != ins && ssautil.ReachableAfter(ref)(ins)
-		})
+		}
+		if owner == "" && handler {
+			return named("")
+		}
+		if len(x.uses[fn]) > 0 {
+			return owner, true
+		} // else another package calls it
+	case *ssa.FreeVar: // of the wrapper of a method value
+		i := slices.Index(fn.FreeVars, root)
+		for _, u := range x.uses[fn] {
+			if u.kind != useDo && (u.mc == nil || !from(u.mc.Bindings[i])) {
+				return "", false
+			}
+		}
+		return owner, true
+	case *ssa.Call:
+		callee := canonicalBodyFn(root.Call.StaticCallee())
+		if callee == nil || callee.Pkg != fn.Pkg || callee.Signature.Results().Len() != 1 {
+			break
+		}
+		all := len(callee.Blocks) > 0
+		for _, b := range callee.Blocks {
+			if ret, ok := lastInstr(b).(*ssa.Return); ok {
+				c, isConst := ret.Results[0].(*ssa.Const)
+				all = all && (isConst && c.IsNil() || from(ret.Results[0]))
+			}
+		}
+		if all && owner != "" {
+			return owner, true
+		}
 	}
-	return false
+	if x.perRequest[canonicalBodyFn(fn)] {
+		return "", false
+	}
+	return named(fn.String() + "." + p.root.Name())
+}
+
+// sameOwner reports whether two of these steps say the same struct, as far as that is known. A path without one starts at a
+// variable.
+func sameOwner(a, b string) bool {
+	if a == "" || b == "" {
+		return true
+	}
+	if a == severalOwners || b == severalOwners {
+		return false
+	}
+	x, y := strings.Split(strings.TrimSuffix(a, ";"), "|"), strings.Split(strings.TrimSuffix(b, ";"), "|")
+	return x[0] == y[0] && x[1] == y[1] && (x[1] != "" || x[2] == y[2] || x[2] == "" || y[2] == "")
 }

@@ -447,7 +447,7 @@ flowchart TD
         passes_ownership_forkjoin["forkjoin.go (Join points)"]
         passes_ownership_imm["imm.go (Deep immutability)"]
         passes_ownership_readproof["readproof.go (Proof that memory is only read)"]
-        passes_ownership_frozencontents["frozencontents.go (Errors and containers of a frozen value that others are seen to have)"]
+        passes_ownership_frozencontents["frozencontents.go (Proof that errors and containers of a frozen value are new)"]
         passes_ownership_contracts["contracts.go (capContracts)"]
     end
     passes_ownership -.-> passes_ownership_internals

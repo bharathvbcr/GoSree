@@ -101,6 +101,8 @@ type onceIndex struct {
 	calls      map[*ssa.Function][]*ssa.Call
 	handlers   map[*ssa.Function]bool // concurrent
 	started    map[*ssa.Function]bool
+	roots      map[*ssa.Function]bool // the handlers themselves
+	perRequest map[*ssa.Function]bool // all that a handler may run
 }
 
 type outerAt struct {

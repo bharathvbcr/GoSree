@@ -300,6 +300,7 @@ func TestCallersThatAskForAnyTargetAreListed(t *testing.T) {
 // is done, as "function: bound", with what the code does when the number is reached.
 var walkBounds = map[string]string{
 	"onlyInOnce: maxOnceCalls":                         "the write is not taken to be in a sync.Once: errs toward reporting",
+	"ownerAt: maxOnceCalls":                            "the struct is not seen to be shared, so the write in the Do is not reported, as before that rule; one in a handler keeps its own report",
 	"afterOnce: maxOnceCalls":                          "the use is not taken to come after a Do: errs toward reporting",
 	"does: maxOnceCalls":                               "as afterOnce",
 	"does: maxHeldPlace":                               "a write that a function makes through a pointer that long is not said to be one: SAFE004 for a filled result may be missing, as it was before that rule (tests/stress/FINDINGS.md)",
@@ -347,6 +348,8 @@ var walkBounds = map[string]string{
 	"useAfterVirtual: useAfterStepBudget":              "returns cut=true with any use found so far, and checkUseAfter reports SAFE003-incomplete at the transfer",
 	"computeSummaries: summaryIterBudget":              "gives the function the pessimistic summary, re-queues its readers and reports SAFE002-incomplete at the function",
 	"strictSummary: maxStrictRounds":                   "no literal counts as only called, so what it captured is taken to go where it goes: errs toward reporting a broken promise",
+	"askFirst: maxAloneRounds":                         "nothing is known of the functions that were asked about, so a use of what a frozen constructor returns is reported (SAFE003): errs toward reporting",
+	"askInRound: maxAloneOwns":                         "as maxAloneRounds, for that function (TestFrozenManySets)",
 	"heldPlaces: maxHeldSteps":                         "the results are taken to hold nothing: a function that is run on several goroutines and writes what is in them is then not reported (writesFilled). Nothing says so, as for a getter whose stores are not all seen; heldPlaces answers only what it sees",
 	"of: maxHeldSteps":                                 "as heldPlaces",
 	"stores: maxHeldSteps":                             "as heldPlaces",
