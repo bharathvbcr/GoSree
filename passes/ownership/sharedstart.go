@@ -72,6 +72,15 @@ func (st *state) checkSharedStart(g *graph, t transfer) {
 			return
 		}
 	}
+	if callee := call.Common().StaticCallee(); callee != nil && slices.Contains(st.runsAtOnce(callee), ParamPair{t.index, t.index}) {
+		for _, mc := range started {
+			if callee := st.writesFilled(mc); callee != nil {
+				st.report(t.pos, Escapes, fmt.Sprintf("%s is %s but also escapes: it writes what %s returns, which leads to memory that it captured, and the call may run it on more than one goroutine",
+					what, t.what, calleeName(callee)))
+				return
+			}
+		}
+	}
 	if !inlined {
 		return
 	}
@@ -83,6 +92,9 @@ func (st *state) checkSharedStart(g *graph, t transfer) {
 	}
 	if !all && !run.once(t.index) {
 		if v := g.capturedAround(call, t.v); v != nil {
+			if p, ok := v.(*ssa.Parameter); ok && p == t.v && st.writesNothing(p) {
+				return
+			}
 			shared(v)
 		}
 	}
@@ -256,7 +268,7 @@ func (st *state) sharedByCall(g *graph, call ssa.CallInstruction, run callRun, i
 		if g.closureBindingSkipped(mc, j) {
 			continue
 		}
-		writes, reads := sum.writesFree(j), sum.readsFree(j)
+		writes, reads := sum.writesFree(j) || st.writesSeenFree(fn, j), sum.readsFree(j)
 		if !writes && !reads {
 			continue
 		}
@@ -276,7 +288,7 @@ func (st *state) sharedByCall(g *graph, call ssa.CallInstruction, run callRun, i
 			for l := range mc.Bindings {
 				// The other may be another name for the slice, or for a part of it that begins elsewhere. All that one
 				// literal captured is one class of the graph, so that says nothing here.
-				if l != j && (sum.writesFree(l) || sum.readsFree(l)) && !g.soleName(b, call) {
+				if l != j && (sum.writesFree(l) || sum.readsFree(l) || st.writesSeenFree(fn, l)) && !g.soleName(b, call) {
 					return v
 				}
 			}
@@ -292,12 +304,15 @@ func (st *state) sharedByCall(g *graph, call ssa.CallInstruction, run callRun, i
 			}
 			for _, other := range others {
 				of := other.Fn.(*ssa.Function)
-				os := st.summary(of)
 				for l, ob := range other.Bindings {
-					if !(writes && (os.writesFree(l) || os.readsFree(l)) || reads && os.writesFree(l)) || !g.meet(b, ob) {
+					if !g.meet(b, ob) {
 						continue
 					}
-					if b == ob && disjointPlaces(b, proj, extractFreeVarPlaces(st.cls, of.FreeVars[l])) {
+					otherWrites := st.summary(of).writesFree(l) || st.writesSeenFree(of, l)
+					if !(writes && (otherWrites || st.summary(of).readsFree(l)) || reads && otherWrites) {
+						continue
+					}
+					if b == ob && st.disjointPlaces(b, proj, extractFreeVarPlaces(st.cls, of.FreeVars[l])) {
 						continue
 					}
 					return v
@@ -392,17 +407,14 @@ func (g *graph) isAfter(ins, call ssa.Instruction, fn *ssa.Function) bool {
 
 // disjointPlaces reports whether no place of a may be memory that one of b is, where either writes it. Both are read
 // from the variable at cell.
-func disjointPlaces(cell ssa.Value, a, b freeVarProjection) bool {
+func (st *state) disjointPlaces(cell ssa.Value, a, b freeVarProjection) bool {
 	if a.escaped || b.escaped {
 		return false
 	}
 	for _, p := range a.places {
 		for _, q := range b.places {
-			if !p.written && !q.written {
-				continue
-			}
-			ps, ok := memoryOf(cell, p)
-			qs, ok2 := memoryOf(cell, q)
+			ps, ok := st.memoryOf(cell, p)
+			qs, ok2 := st.memoryOf(cell, q)
 			if !ok || !ok2 {
 				return false
 			}
@@ -429,7 +441,7 @@ type memory struct {
 }
 
 // memoryOf returns the memory that an access to p uses: the place, and each pointer that is read on the way.
-func memoryOf(cell ssa.Value, p placeAccess) (out []memory, ok bool) {
+func (st *state) memoryOf(cell ssa.Value, p placeAccess) (out []memory, ok bool) {
 	ptr, ok := cell.Type().Underlying().(*types.Pointer)
 	if !ok {
 		return nil, false
@@ -456,10 +468,65 @@ func memoryOf(cell ssa.Value, p placeAccess) (out []memory, ok bool) {
 		if s, isSlice := load.Type().Underlying().(*types.Slice); isSlice && !p.shareable {
 			out = append(out, at)
 			at = memory{t: s.Elem(), element: true}
+			// The place ends at the elements, and x.ps[0].N is behind one.
+			if elems := st.elementsRead(load); len(elems) > 0 {
+				if out, ok = behind(s.Elem(), st.writesSeenThrough(load.Parent(), elems), out, map[types.Type]bool{}); !ok {
+					return nil, false
+				}
+			}
 		}
 	}
 	at.written = p.written
 	return append(out, at), true
+}
+
+// elementsRead returns the elements read from the slice s that lead to other memory.
+func (st *state) elementsRead(s ssa.Value) (elems []ssa.Value) {
+	for _, ref := range *s.Referrers() {
+		ia, ok := ref.(*ssa.IndexAddr)
+		if !ok {
+			continue
+		}
+		for _, use := range *ia.Referrers() {
+			if load, ok := use.(*ssa.UnOp); ok && load.Op == token.MUL && !st.cls.Shareable(load.Type()) {
+				elems = append(elems, load)
+			}
+		}
+	}
+	return elems
+}
+
+// behind adds to out all memory that a value of type t may lead to, by its types. ok is false if they do not say.
+func behind(t types.Type, written bool, out []memory, seen map[types.Type]bool) (_ []memory, ok bool) {
+	for _, part := range valueParts(t) {
+		if seen[part.t] {
+			continue
+		}
+		seen[part.t] = true
+		m := memory{written: written}
+		switch u := part.t.Underlying().(type) {
+		case *types.Basic:
+			continue
+		case *types.Pointer:
+			m.t = u.Elem()
+		case *types.Slice:
+			m.t, m.element = u.Elem(), true
+		default: // a map, a channel, an interface, a function
+			return nil, false
+		}
+		// One field at a time, which tells it from the elements of a slice of the type of a field.
+		if u, isStruct := m.t.Underlying().(*types.Struct); isStruct {
+			for i := range u.NumFields() {
+				out = append(out, memory{t: u.Field(i).Type(), in: u, field: i, written: written})
+			}
+		} else {
+			out = append(out, m)
+		}
+		if out, ok = behind(m.t, written, out, seen); !ok {
+			return nil, false
+		}
+	}
+	return out, true
 }
 
 // apartFrom reports whether m and n are never the same memory, nor one a part of the other.
@@ -585,6 +652,74 @@ func (st *state) seenToRace(a, b *ssa.MakeClosure) bool {
 	})
 	seen := map[*ssa.Function]bool{}
 	return races && !mayOrder(a.Fn.(*ssa.Function), seen) && !mayOrder(b.Fn.(*ssa.Function), seen)
+}
+
+// writesFilled returns a function that the literal mc calls with memory it captured, and whose result a literal in that
+// function fills with it (fillsResult), if mc writes the memory that is in the result: two goroutines that run mc race.
+// The result itself is new for each of them, so a write to a field of it, or to what mc put in one, does not count
+// (heldPlaces, writesHeld). Neither does it if mc does anything that may order it with another goroutine.
+//
+//	f := func() { c.View().Labels["a"] = "b" }
+func (st *state) writesFilled(mc *ssa.MakeClosure) *ssa.Function {
+	g := st.graphOf(mc.Fn.(*ssa.Function))
+	captured := func(fv *ssa.FreeVar) bool {
+		return !g.closureBindingSkipped(mc, slices.Index(g.fn.FreeVars, fv))
+	}
+	w := &heldWalk{st: st, active: map[ssa.Value]bool{}, captured: captured}
+	type filled struct {
+		call *ssa.Call
+		held []HeldPlace
+	}
+	var calls []filled
+	orders := false
+	for _, fn := range g.funcs() {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			call, ok := ins.(*ssa.Call)
+			if ok && g.inlineSites[ins] != nil || orders {
+				return
+			}
+			if ok && call.Call.StaticCallee() != nil {
+				callee, args := call.Call.StaticCallee(), call.Call.Args
+				fills := false
+				for i, a := range args {
+					fills = fills || !st.cls.Shareable(a.Type()) && st.fillsResult(callee, i)
+				}
+				var held []HeldPlace
+				for k := range call.Call.Signature().Results().Len() {
+					if fills {
+						for _, h := range w.fromCallee(g, callee, k, args) {
+							h.Result = k
+							held = append(held, h)
+						}
+					}
+				}
+				if len(held) > 0 {
+					calls = append(calls, filled{call, held})
+					return
+				}
+			}
+			orders = insMayOrder(ins, map[*ssa.Function]bool{})
+		})
+	}
+	if orders {
+		return nil
+	}
+	for _, c := range calls {
+		for k := range c.call.Call.Signature().Results().Len() {
+			var places []string
+			for _, h := range c.held {
+				if h.Result == k {
+					places = append(places, h.Path)
+				}
+			}
+			for _, r := range resultsOf(c.call, k) {
+				if st.writesHeld(g, c.call, r, places, captured, map[*ssa.Function]bool{}) {
+					return c.call.Call.StaticCallee()
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // placeUsed is memory that a function literal uses: the steps from a variable it captured.
@@ -878,6 +1013,39 @@ func seenTogether(from, to []paramRun) bool {
 	return slices.ContainsFunc(from, func(a paramRun) bool {
 		return a.spawn && !a.waits && slices.ContainsFunc(to, func(b paramRun) bool { return !b.waits && reachesUnsynced(a.ins, b.ins) })
 	})
+}
+
+// runsAtOnce returns FuncFact.AtOnce of fn.
+func (st *state) runsAtOnce(fn *ssa.Function) []ParamPair {
+	fn = canonicalBodyFn(fn)
+	if len(fn.Blocks) == 0 {
+		var f FuncFact
+		if obj, ok := fn.Object().(*types.Func); ok && obj.Pkg() != st.pass.Pkg && st.pass.ImportObjectFact(obj.Origin(), &f) && !f.Unknown {
+			return f.AtOnce
+		}
+		return nil
+	}
+	if out, ok := st.atOnce[fn]; ok {
+		return out
+	}
+	if st.atOnce == nil {
+		st.atOnce = map[*ssa.Function][]ParamPair{}
+	}
+	st.atOnce[fn] = nil // what a recursive call finds
+	var out []ParamPair
+	for _, p := range st.runsTogether(fn) {
+		if p.A != p.B {
+			continue
+		}
+		runs, _ := st.runsOfParam(fn, p.A)
+		if seenTogether(runs, runs) || slices.ContainsFunc(runs, func(r paramRun) bool {
+			return r.callee != nil && slices.Contains(st.runsAtOnce(r.callee), ParamPair{r.arg, r.arg})
+		}) {
+			out = append(out, p)
+		}
+	}
+	st.atOnce[fn] = out
+	return out
 }
 
 // calleeRunsBoth reports whether one call hands on both parameters to a function that runs them at the same time.

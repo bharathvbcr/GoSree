@@ -209,10 +209,28 @@ func TestWitnesses(t *testing.T) {
 
 var buildFailureRE = regexp.MustCompile(`(?m)^(# \S+|package \S+ is not in std|\S+\.go:\d+:\d+: )`)
 
+// raceRuns is how often runWitness runs a program in which the race detector finds nothing. It sees only the
+// accesses of the run at hand, and keeps few of them per address, so it misses a race that is there now and then
+// (im_w_xpkg in about one of 1500 runs). It reports none that is not there, so a second run convicts no clean program.
+const raceRuns = 3
+
 // runWitness runs package pkg of the GOPATH gopath, from srcDir, and reports whether the runtime
-// convicted it of kind: a detected data race, or a panic or fatal error. A program that fails to
-// build or times out is an error, not a conviction.
+// convicted it of kind: a detected data race, in one of up to raceRuns runs, or a panic or fatal error.
+// A program that fails to build or times out is an error, not a conviction.
 func runWitness(gopath, srcDir, pkg, kind string) (convicted bool, output string, err error) {
+	runs := 1
+	if kind == "race" {
+		runs = raceRuns
+	}
+	for range runs {
+		if convicted, output, err = runWitnessOnce(gopath, srcDir, pkg, kind); convicted || err != nil {
+			break
+		}
+	}
+	return convicted, output, err
+}
+
+func runWitnessOnce(gopath, srcDir, pkg, kind string) (convicted bool, output string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	args := []string{"run"}

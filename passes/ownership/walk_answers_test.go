@@ -299,6 +299,9 @@ func TestCallersThatAskForAnyTargetAreListed(t *testing.T) {
 // walkBounds lists every fixed number in this package that can end a walk or a fixpoint before it
 // is done, as "function: bound", with what the code does when the number is reached.
 var walkBounds = map[string]string{
+	"onlyInOnce: maxOnceCalls":                         "the write is not taken to be in a sync.Once: errs toward reporting",
+	"afterOnce: maxOnceCalls":                          "the use is not taken to come after a Do: errs toward reporting",
+	"does: maxOnceCalls":                               "as afterOnce",
 	"handsOut: depth > 3":                              "the function value is taken to hand out what it captured: errs toward reporting a broken promise",
 	"stays: contextUseBudget":                          "the context is taken as one that goes somewhere not known, so the value moves where it is stored: errs toward reporting",
 	"follow: originDepth":                              "answers incomplete and marks its question as cut; the checks that asked report SAFE002-incomplete or SAFE005-incomplete",
@@ -310,6 +313,15 @@ var walkBounds = map[string]string{
 	"releaseSummaries: maxReleaseSteps":                "the summary is cut to that many steps and the release is taken as one that may happen: errs toward reporting (docs/RULES.md)",
 	"releaseSummaries: maxReleasesPerFn":               "past that many releases the function is taken to release: errs toward reporting (docs/RULES.md)",
 	"acquireSummaries: maxAcquireRounds":               "the acquisition is not credited: errs toward reporting (docs/RULES.md)",
+	"walk: seenBodyLimit":                              "no write is found in the bodies not gone into, and no report is made that rests on one: errs toward silence, as all of seenwrite.go does",
+	"seenWrite: seenBodyLimit":                         "the bodies gone into are not remembered as free of writes",
+	"seenWrite: seenTotalLimit":                        "as seenBodyLimit",
+	"findReach: seenStepLimit":                         "the address is not taken to lead to shared memory: errs toward silence",
+	"findReach: seenTotalLimit":                        "as seenStepLimit, and all that the search asks after that",
+	"funcAt: seenStepLimit":                            "the function value is taken as unknown; only a variable that is set from itself (f = f) is meant to get here",
+	"held: seenStepLimit":                              "as in funcAt, for the type of an interface value",
+	"returns: seenResultDepth":                         "what the call returns is taken as unknown: errs toward silence",
+	"funcAt: seenFuncDepth":                            "the function value is taken as unknown, and what it writes is not seen: errs toward silence",
 	"sharedLoadExempt: for range 16":                   "only the search for a reason not to check the write stops (a shareable type, a guarded field); the write is then checked like any other, so past 16 steps the check reports more, never less",
 	"sharedParts: sharedPartBudget":                    "the whole value is taken to be shared, not only the parts found: errs toward reporting",
 	"foldParts: sharedPartBudget":                      "as sharedParts",
@@ -332,6 +344,12 @@ var walkBounds = map[string]string{
 	"useAfterVirtual: useAfterStepBudget":              "returns cut=true with any use found so far, and checkUseAfter reports SAFE003-incomplete at the transfer",
 	"computeSummaries: summaryIterBudget":              "gives the function the pessimistic summary, re-queues its readers and reports SAFE002-incomplete at the function",
 	"strictSummary: maxStrictRounds":                   "no literal counts as only called, so what it captured is taken to go where it goes: errs toward reporting a broken promise",
+	"heldPlaces: maxHeldSteps":                         "the results are taken to hold nothing: a function that is run on several goroutines and writes what is in them is then not reported (writesFilled). Nothing says so, as for a getter whose stores are not all seen; heldPlaces answers only what it sees",
+	"of: maxHeldSteps":                                 "as heldPlaces",
+	"stores: maxHeldSteps":                             "as heldPlaces",
+	"sameForAll: maxHeldSteps":                         "the index is taken as one that is another for each caller, and what is there does not count: as heldPlaces",
+	"all: maxHeldPlaces":                               "the fields past the 32nd that lead to memory are left out: as heldPlaces",
+	"stored: maxHeldPlaces":                            "as all",
 	"GobDecode: for range 4":                           "not a walk: a function fact holds four lists of bits and each is decoded",
 }
 
@@ -464,6 +482,7 @@ var unreadQuestions = map[string]struct {
 }{
 	"buildContractIndex":     {1, "the index records what each call in a body was found to publish or load. The graph resolves that same call of that same function again (applyCallContract, checkSharedLoadWrites) and reports a cut there. That the two resolutions are cut together is by reading, not by a test: the index resolves while it is still being built"},
 	"calledFunctions":        {1, "a trace that stops at a limit answers that what it found may not be all, and calledFunctions then says the targets are not all known: the call is treated as it was before the targets were asked for, with every argument kept and written. The cut itself is said at the call by applyCallContract, which asks the same question of the same value."},
+	"handedTarget":           {1, "a trace that stops at a limit is incomplete, and then nothing is said to be handed over: only a race that is certain is reported (handover.go)"},
 	"handlerRoots":           {1, "a trace that stops at a limit is incomplete, and what it found is then not taken: the handler counts as not all resolved, so checkTransfer does not take the registration as proven clean and reports what the handler may write of what a literal captured. Elsewhere it is as quiet as for any other handler that is not resolved."},
 	"returnedValueFreshness": {1, "a fresh result needs every callee to return one, so a cut answer is not a fresh one: a trace that stops at a limit is incomplete and mergeCandidateOutcomes withholds fresh, and a forwarded target with no answer, cut or not, counts against it in evalFunctionOutcome (TestForwardedResultIsFreshOnlyWhenEveryReturnIs, the cases with a target that is not known)"},
 }

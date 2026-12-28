@@ -76,6 +76,7 @@ func TestSameAsPackageChecker(t *testing.T) {
 		env   []string
 		bad   bool // the program has errors
 	}
+	// There is no darwin/386.
 	sizes := testCase{
 		name: "sizes", env: []string{"GOOS=linux", "GOARCH=386", "CGO_ENABLED=0"}, files: map[string]string{
 			"go.mod": "module m\n\ngo 1.27\n", "p/p.go": racy,

@@ -108,8 +108,9 @@ func cellParam(a *ssa.Alloc, body *ssa.Function) int {
 // solvingJoins is joins for use while summaries are still being computed. Graphs and joins built then
 // can rest on a summary that changes later, so they are kept out of the caches the checks read.
 func (st *state) solvingJoins(fn *ssa.Function, g *graph, t transfer) joinSet {
-	graphs, joins := st.graphs, st.joinCache
-	defer func() { st.graphs, st.joinCache = graphs, joins }()
+	graphs, joins, solving := st.graphs, st.joinCache, st.solving
+	defer func() { st.graphs, st.joinCache, st.solving = graphs, joins, solving }()
+	st.solving = true
 	st.graphs, st.joinCache = map[*ssa.Function]*graph{fn: g}, map[joinKey]joinSet{}
 	return st.joins(g, t)
 }

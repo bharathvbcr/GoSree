@@ -19,7 +19,7 @@ import (
 func TestContextUses(t *testing.T) {
 	t.Parallel()
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
-		"ordinary/ordinary.go": `package ordinary
+		"ordinary/ordinary.go": `package ordinary // want package:"errors written by Error"
 
 import (
 	"bytes"

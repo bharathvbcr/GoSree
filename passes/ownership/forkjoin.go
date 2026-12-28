@@ -51,6 +51,8 @@ type cfgEdge struct {
 //   - instrs: instructions that kill use-after-move paths (unconditional receives, Wait calls,
 //     FutureWait calls, or *ssa.If for stopIfJoins)
 //   - edges: CFG edges whose traversal kills the path (the matching case edge of a *ssa.Select)
+//   - onceEdges: edges that kill it too, but only until the path comes to the instruction again that
+//     made the move, as in the next turn of a loop: they tell how that ended when it was last run
 //   - skipInstrs: instructions that access an immutable reply-channel field or wait/return a
 //     locally allocated future handle without racing with the responder
 //   - afterBarrier: when non-nil, the goroutine blocks on a parent-signalled start barrier before
@@ -59,6 +61,7 @@ type cfgEdge struct {
 type joinSet struct {
 	instrs       map[ssa.Instruction]bool
 	edges        map[cfgEdge]bool
+	onceEdges    map[cfgEdge]bool
 	skipInstrs   map[ssa.Instruction]bool
 	afterBarrier func(ssa.Instruction) bool
 }
@@ -78,6 +81,11 @@ func (js *joinSet) addEdge(e cfgEdge) {
 		js.edges = map[cfgEdge]bool{}
 	}
 	js.edges[e] = true
+}
+
+// closed reports whether e ends the move. again tells whether the path has come to the move a second time.
+func (js *joinSet) closed(e cfgEdge, again bool) bool {
+	return js.edges[e] || !again && js.onceEdges[e]
 }
 
 func (js *joinSet) addSkip(ins ssa.Instruction) {
@@ -111,6 +119,10 @@ func (st *state) joins(g *graph, t transfer) joinSet {
 		switch t.instr.(type) {
 		case *ssa.Send, *ssa.Select:
 			j = st.computeFutureJoins(g, t)
+		case *ssa.Call:
+			if !st.solving {
+				j = st.forwardedJoins(g, t)
+			}
 		}
 	}
 	st.joinCache[key] = j
@@ -209,8 +221,8 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 		return joinSet{}
 	}
 	f := mc.Fn.(*ssa.Function)
-	// The function that starts f, a literal inlined into g's function or that function itself. What the functions
-	// around such a literal wait for is not looked at.
+	// The function that starts f, a literal inlined into g's function or that function itself. Of what the functions
+	// around such a literal wait for, only a Wait of the group that f is started on is looked at.
 	fn := g.fnAt(sp.ins)
 	// The moved memory as F sees it: every captured variable and argument that carries memory in the
 	// parent. This is wider than any one transfer's region, which only makes the check stricter.
@@ -277,6 +289,9 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 			for _, w := range waitCalls(fn, recv, sp.Wait) {
 				out.addInstr(w)
 			}
+		}
+		for _, w := range st.waitsAround(g, fn, recv, sp) {
+			out.addInstr(w)
 		}
 	}
 	// The function that starts mc is plain, so what else it is given is at most used for simple fields. Those
@@ -365,6 +380,55 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 				at := g.siteIn(fn, ins)
 				return at == nil || ab(at) || g.runsPast(fn, ins, at, ops, out)
 			}
+		}
+	}
+	return out
+}
+
+// waitsAround returns the calls that wait for the callback that sp starts on the group recv in fn, a literal inlined
+// into g's function, in the functions around fn:
+//
+//	for i, x := range slices.All(xs) { wg.Go(func() { out[i] = f(x) }) }
+//	wg.Wait()
+func (st *state) waitsAround(g *graph, fn *ssa.Function, recv ssa.Value, sp spawnSite) []ssa.Instruction {
+	// The group is a variable, or a pointer in one that is set once.
+	load, inVariable := recv.(*ssa.UnOp)
+	if inVariable {
+		recv = load.X
+	}
+	var out []ssa.Instruction
+	for site := g.inlineCallee[fn]; site != nil; site = g.inlineCallee[fn] {
+		fn = site.call.Parent()
+		switch x := recv.(type) {
+		case *ssa.FreeVar:
+			recv = g.inlinedBindings[x]
+		case *ssa.Parameter:
+			recv = g.inlinedArgs[x]
+		default:
+			return out
+		}
+		if recv == nil {
+			return out
+		}
+		switch cell, isLocal := recv.(*ssa.Alloc); {
+		case inVariable:
+			if !isLocal {
+				continue
+			}
+			if uses := usesOfCell(cell); uses.open || len(uses.stores) != 1 {
+				return out
+			}
+			for _, r := range *cell.Referrers() {
+				if v, ok := r.(*ssa.UnOp); ok && sp.via != "(*sync.WaitGroup).Go" {
+					out = append(out, waitCalls(fn, v, sp.Wait)...)
+				}
+			}
+		case sp.via == "(*sync.WaitGroup).Go":
+			if so := syncObjectOf(st, g, fn, recv); so != nil {
+				out = append(out, so.acquires...)
+			}
+		default:
+			out = append(out, waitCalls(fn, recv, sp.Wait)...)
 		}
 	}
 	return out
@@ -525,6 +589,7 @@ type inlineAcquire struct {
 // syncObj records every operation on one channel or WaitGroup made in the parent.
 type syncObj struct {
 	st             *state
+	g              *graph // see syncObjectOf
 	isChan         bool
 	makeChan       *ssa.MakeChan                       // parent's MakeChan allocation (when isChan)
 	cellAlloc      *ssa.Alloc                          // captured channel variable's Alloc (when via walkCell)
@@ -542,8 +607,14 @@ type syncObj struct {
 // syncObject returns o's operations when o is a channel or WaitGroup the parent creates and every
 // use of it is one the join rule understands; otherwise nil.
 func syncObject(st *state, parent *ssa.Function, o ssa.Value) *syncObj {
+	return syncObjectOf(st, nil, parent, o)
+}
+
+// syncObjectOf is syncObject where a literal inlined into the function of g may start goroutines on the WaitGroup o.
+func syncObjectOf(st *state, g *graph, parent *ssa.Function, o ssa.Value) *syncObj {
 	so := &syncObj{
 		st:       st,
+		g:        g,
 		releases: map[*ssa.Function][]ssa.Instruction{},
 		hasClose: map[*ssa.Function]bool{},
 		closures: map[*ssa.Function]*ssa.MakeClosure{},
@@ -655,7 +726,7 @@ func (so *syncObj) walk(fn *ssa.Function, v ssa.Value, inParent bool) bool {
 				return false
 			}
 		case *ssa.MakeClosure:
-			if !inParent {
+			if !inParent && !so.inlined(fn) {
 				return false
 			}
 			cf := r.Fn.(*ssa.Function)
@@ -804,13 +875,18 @@ func (so *syncObj) call(fn *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommo
 			so.acquires = append(so.acquires, ins)
 		}
 	case "(*sync.WaitGroup).Go":
-		if !inParent || deferred {
+		if !inParent && !so.inlined(fn) || deferred {
 			return false
 		}
 	default:
 		return false
 	}
 	return true
+}
+
+// inlined reports whether fn is a literal that is part of the function that makes the WaitGroup (syncObjectOf).
+func (so *syncObj) inlined(fn *ssa.Function) bool {
+	return so.g != nil && so.g.inlineCallee[fn] != nil
 }
 
 // wrapperCall accounts for a call that hands the WaitGroup to a function known to keep its counter right.
