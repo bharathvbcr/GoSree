@@ -528,6 +528,74 @@ func scaleShapes() []scaleShape {
 			b.WriteString("func Use(p []byte, ch chan *Job) {\n\tvar w putter = &B{}\n\tw.put(p)\n\tj := &Job{}\n\tch <- j\n\tj.ID = 1\n}\n")
 			return scaleOne(b.String())
 		}},
+		// A function on several goroutines gives its parameter N times to a chain of functions, each of which replaces
+		// one of them or not: each was looked at for every set of those that differ, so 20 took 58 s.
+		{name: "N functions that replace one of N parameters or none", sizes: []int{10, 20, 40}, maxRatio: 14, gen: func(n int) map[string]string {
+			var b strings.Builder
+			b.WriteString("package p\n\nimport \"sync\"\n\ntype Env struct {\n\tmu    sync.Mutex\n\tnames map[string]int\n}\n\ntype View struct{ names map[string]int }\n\n")
+			b.WriteString("func (e *Env) View() *View {\n\tv := &View{}\n\tfunc() { e.mu.Lock(); defer e.mu.Unlock(); v.names = e.names }()\n\treturn v\n}\n\n")
+			b.WriteString("func each(n int, f func(int)) { var wg sync.WaitGroup; for i := range n { wg.Go(func() { f(i) }) }; wg.Wait() }\n\n")
+			args := make([]string, n)
+			for i := range args {
+				args[i] = fmt.Sprintf("a%d", i)
+			}
+			all := strings.Join(args, ", ")
+			for i := range n {
+				one := slices.Clone(args)
+				one[i] = "0"
+				fmt.Fprintf(&b, "func p%d(v *View, %s int) {\n\tp%d(v, %s)\n\tp%d(v, %s)\n}\n\n", i, all, i+1, strings.Join(one, ", "), i+1, all)
+			}
+			fmt.Fprintf(&b, "func p%d(v *View, %s int) {\n\tif a0 > 0 {\n\t\tv.names[\"a\"]++\n\t}\n}\n\n", n, all)
+			fmt.Fprintf(&b, "func Use(e *Env) {\n\teach(4, func(i int) { p0(e.View()%s) })\n\teach(4, func(i int) { e.View().names[\"a\"] = i })\n}\n", strings.Repeat(", i", n))
+			return map[string]string{"p/p.go": b.String()}
+		}},
+		// A function on several goroutines moves a pointer behind what a getter returns by N tests in a row: where it may
+		// point to was looked for on every way through them, so 24 took 24 s.
+		{name: "N tests that move a pointer", sizes: []int{50, 100, 200}, maxRatio: 10, gen: func(n int) map[string]string {
+			var b strings.Builder
+			b.WriteString("package p\n\nimport \"sync\"\n\ntype Node struct {\n\tL *Node\n\tN int\n}\n\ntype Env struct {\n\tmu    sync.Mutex\n\troot  *Node\n\tnames map[string]int\n}\n\ntype View struct {\n\troot  *Node\n\tnames map[string]int\n}\n\n")
+			b.WriteString("func (e *Env) View() *View {\n\tv := &View{}\n\tfunc() { e.mu.Lock(); defer e.mu.Unlock(); v.root, v.names = e.root, e.names }()\n\treturn v\n}\n\n")
+			b.WriteString("func each(n int, f func(int)) { var wg sync.WaitGroup; for i := range n { wg.Go(func() { f(i) }) }; wg.Wait() }\n\n")
+			b.WriteString("func Use(e *Env) {\n\teach(4, func(i int) {\n\t\tv := e.View()\n\t\tit := v.root\n")
+			for k := range n {
+				fmt.Fprintf(&b, "\t\tif i > %d {\n\t\t\tit = it.L\n\t\t}\n", k)
+			}
+			b.WriteString("\t\tit.N++\n\t\tv.names[\"a\"] = i\n\t})\n}\n\n")
+			b.WriteString("func New(e *Env) {\n\teach(4, func(i int) {\n\t\tv, t := e.View(), &Node{N: i}\n")
+			for k := range n {
+				fmt.Fprintf(&b, "\t\tif t.N > %d {\n\t\t\tt = t.L\n\t\t\tt.N = %d\n\t\t}\n\t\tv.names[\"a%d\"] = t.N\n", k, k, k)
+			}
+			b.WriteString("\t})\n}\n")
+			return map[string]string{"p/p.go": b.String()}
+		}},
+		{name: "a loop of N tests that move a pointer or cut a list", sizes: []int{50, 100, 200}, maxRatio: 14, gen: func(n int) map[string]string {
+			var b strings.Builder
+			b.WriteString("package p\n\nimport \"sync\"\n\ntype Node struct {\n\tL *Node\n\tN int\n}\n\ntype Env struct {\n\tmu    sync.Mutex\n\troot  *Node\n\tnames map[string]int\n}\n\ntype View struct {\n\troot  *Node\n\tnames map[string]int\n}\n\n")
+			b.WriteString("func (e *Env) View() *View {\n\tv := &View{}\n\tfunc() { e.mu.Lock(); defer e.mu.Unlock(); v.root, v.names = e.root, e.names }()\n\treturn v\n}\n\n")
+			b.WriteString("func each(n int, f func(int)) { var wg sync.WaitGroup; for i := range n { wg.Go(func() { f(i) }) }; wg.Wait() }\n\n")
+			for _, move := range []string{"it = it.L", "xs = xs[1:]"} {
+				fmt.Fprintf(&b, "func Use%d(e *Env, xs []int) {\n\teach(4, func(i int) {\n\t\tv := e.View()\n\t\tit, xs := v.root, xs\n\t\tfor range 3 {\n", len(move))
+				for k := range n {
+					fmt.Fprintf(&b, "\t\t\tif i > %d {\n\t\t\t\t%s\n\t\t\t}\n", k, move)
+				}
+				b.WriteString("\t\t}\n\t\tit.N += len(xs)\n\t\tv.names[\"a\"] = i\n\t})\n}\n\n")
+			}
+			return map[string]string{"p/p.go": b.String()}
+		}},
+		// N loops in each other that cut a list and exchange it with others: where it is from was looked for on every way
+		// through them, so 24 took 15 s.
+		{name: "N nested loops that cut and exchange lists", sizes: []int{15, 30, 60}, maxRatio: 14, gen: func(n int) map[string]string {
+			var b strings.Builder
+			b.WriteString("package p\n\nimport \"sync\"\n\ntype Env struct {\n\tmu   sync.Mutex\n\tlist []int\n}\n\ntype View struct{ list []int }\n\n")
+			b.WriteString("func (e *Env) View() *View {\n\tv := &View{}\n\tfunc() { e.mu.Lock(); defer e.mu.Unlock(); v.list = e.list }()\n\treturn v\n}\n\n")
+			b.WriteString("func run(n int, f func()) { var wg sync.WaitGroup; for range n { wg.Go(f) }; wg.Wait() }\n\n")
+			b.WriteString("func Use(e *Env, i int) {\n\trun(4, func() {\n\t\tv := e.View()\n\t\txs, ys, zs := v.list, v.list, v.list[1:]\n")
+			for k := range n {
+				fmt.Fprintf(&b, "for len(xs) > %d {\nif i > %[1]d { xs = xs[1:] } else { xs, ys, zs = ys, zs, xs }\n", k)
+			}
+			b.WriteString("ys = xs\n" + strings.Repeat("if i > 3 { i-- }\n}\n", n) + "\t\txs[1:][0] = i\n\t})\n}\n")
+			return map[string]string{"p/p.go": b.String()}
+		}},
 		// Structs that hold a package variable and are sorted by swaps: what a field has was looked for once for every
 		// way there, so 20 of them, with 190 swaps, took 12 s.
 		{name: "N swaps that sort structs", sizes: []int{45, 91, 190}, maxRatio: 14, gen: func(swaps int) map[string]string {
