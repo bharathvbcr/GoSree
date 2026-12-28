@@ -19,8 +19,7 @@ import (
 //     returns after it, so there is no race on a field or variable that only it writes and that everything
 //     else uses after a Do of the same Once. The Once is held by value, in a field, a package variable or a
 //     local variable, and nothing but Do is called on it: a *sync.Once can be replaced, and then its function
-//     runs again. What is done with the memory after a Do, or by who has it from elsewhere, is not proved to be
-//     harmless: the write is reported if harm is seen (onceharm.go).
+//     runs again.
 //   - lockedWrite: what a function literal writes to a field under a mutex of the same struct, when every use
 //     of the field in the package holds that mutex and is direct (see direct). A map, slice or pointer that
 //     is loaded from the field and goes anywhere else, if only to a call, may be used after the unlock.
@@ -99,10 +98,6 @@ type onceIndex struct {
 	unseen     map[*ssa.Function]bool
 	paths      map[ssa.Value]outerAt
 	calls      map[*ssa.Function][]*ssa.Call
-	handlers   map[*ssa.Function]bool // concurrent
-	started    map[*ssa.Function]bool
-	roots      map[*ssa.Function]bool // the handlers themselves
-	perRequest map[*ssa.Function]bool // all that a handler may run
 }
 
 type outerAt struct {
@@ -227,7 +222,7 @@ func (x *onceIndex) add(st *state, ins ssa.Instruction) {
 			if p, ok := onceVariable(once); ok && !slices.Contains(x.fixed, p) {
 				x.fixed = append(x.fixed, p)
 			}
-		} else if callee := cc.StaticCallee(); callee != nil && callee.Pkg != st.ssa.Pkg { // those of this package are looked at
+		} else if callee := cc.StaticCallee(); callee != nil {
 			sum := st.summary(callee)
 			for i, a := range cc.Args {
 				if sum.reflectsStruct(i) {
@@ -556,7 +551,7 @@ func (st *state) onceWrite(fn *ssa.Function, v ssa.Value) bool {
 			}
 		}
 		for _, rel := range rels {
-			if x.onlyInOnce(fn, base, rel, map[atPath]bool{}) && x.onceField(st, onceField{f, rel, loads > 0}, fa.X.Type()) && (loads == 0 || x.storesNew(f, fa.X.Type())) && !st.onceHarm(f, nil, rel, v, fa) {
+			if x.onlyInOnce(fn, base, rel, map[atPath]bool{}) && x.onceField(st, onceField{f, rel, loads > 0}, fa.X.Type()) && (loads == 0 || x.storesNew(f, fa.X.Type())) {
 				return true
 			}
 		}
@@ -572,7 +567,7 @@ func (st *state) onceWrite(fn *ssa.Function, v ssa.Value) bool {
 				}
 			}
 			rel := onceRel{fixed: p}
-			if x.onlyInOnce(fn, base, rel, map[atPath]bool{}) && x.onceCell(st, onceCell{cell, rel, loads > 0}) && (loads == 0 || cellStoresNew(cell)) && !st.onceHarm(nil, cell, rel, v, cell) {
+			if x.onlyInOnce(fn, base, rel, map[atPath]bool{}) && x.onceCell(st, onceCell{cell, rel, loads > 0}) && (loads == 0 || cellStoresNew(cell)) {
 				return true
 			}
 		}
@@ -640,23 +635,6 @@ func (x *onceIndex) onceField(st *state, k onceField, owner types.Type) bool {
 	return ok
 }
 
-// linksArg reports whether a call of fn, whose summary is s, may join argument i with another argument, or with a result that
-// can lead to memory. The body of a generic function returns a T, which may; the string of slices.Max(names) does not.
-func (st *state) linksArg(fn *ssa.Function, s *summary, i int) bool {
-	params, results := fn.Signature.Params().Len(), fn.Signature.Results()
-	if fn.Signature.Recv() != nil {
-		params++
-	}
-	params = max(params, len(fn.Params)) // an imported function has no Params
-	return slices.ContainsFunc(s.links, func(l Link) bool {
-		if l.A != i && l.B != i {
-			return false
-		}
-		r := l.A + l.B - i - params // the other end, as a result
-		return r < 0 || r >= results.Len() || st.leadsBy(results.At(r).Type(), useShared) != 0
-	})
-}
-
 // whileDone allows what direct asks about in the function of a Do: any access, an append to a slice that is
 // stored back where it came from, and a call of a function that does not keep what it is given.
 func (st *state) whileDone() func(ssa.Instruction, bool) bool {
@@ -682,7 +660,7 @@ func (st *state) whileDone() func(ssa.Instruction, bool) bool {
 		}
 		sum := st.summary(callee)
 		for i, a := range c.Call.Args {
-			if mayReferenceMemory(a.Type()) && (sum.leaks(i) || st.linksArg(callee, sum, i)) {
+			if mayReferenceMemory(a.Type()) && (sum.leaks(i) || slices.ContainsFunc(sum.links, func(l Link) bool { return l.A == i || l.B == i })) {
 				return false
 			}
 		}

@@ -23,7 +23,8 @@ func TestFormsLockedAndOnce(t *testing.T) {
 	checkMarkedLines(t, files, "SAFE006", "SAFE008")
 }
 
-// TestOnceOnlyTheHarmedPart: of what a Do writes, only the part is reported that a write after it leads to.
+// TestOnceOnlyTheHarmedPart: a handler writes parts of what a Do stored. That races, and is only reported where the handler
+// writes. The writes in the Do of the same parts are known misses, and the ones of other parts do not race.
 func TestOnceOnlyTheHarmedPart(t *testing.T) {
 	checkMarkedLines(t, map[string]string{"p/p.go": `package p
 
@@ -48,11 +49,11 @@ func (s *server) load() {
 	s.arr[0] = 2
 	s.v.a = 2
 	s.v.m = map[string]int{}
-	s.v.n = map[string]int{} // REPORT
-	s.w = conf{a: 1}         // REPORT
-	s.p = &conf{}            // REPORT
+	s.v.n = map[string]int{} // known miss
+	s.w = conf{a: 1}         // known miss
+	s.p = &conf{}            // known miss
 	s.p.a = 2
-	s.p.b = 2 // REPORT
+	s.p.b = 2 // known miss
 }
 
 func (s *server) serve(http.ResponseWriter, *http.Request) {
@@ -68,7 +69,7 @@ func register(m *http.ServeMux) { m.HandleFunc("/", (&server{}).serve) }
 `}, "SAFE008")
 }
 
-// TestOnceInAnElement: that other elements of the same type are cleared or copied is no harm to this one.
+// TestOnceInAnElement: that other elements of the same type are cleared or copied is no reason to report the write to this one.
 func TestOnceInAnElement(t *testing.T) {
 	checkMarkedLines(t, map[string]string{"p/p.go": `package p
 

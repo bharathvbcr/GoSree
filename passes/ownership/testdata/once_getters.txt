@@ -1,0 +1,762 @@
+Programs whose data is loaded by a sync.Once and used through a method that calls the Do: see TestOnceBehindAGetter.
+
+-- c_dump_called/main.go --
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync"
+)
+
+type conf struct {
+	name string
+	hits map[string]int
+}
+type server struct {
+	once sync.Once
+	c    *conf
+	mu   sync.Mutex
+}
+
+func (s *server) load()       { s.c = &conf{name: "x", hits: map[string]int{}} }
+func (s *server) conf() *conf { s.once.Do(s.load); return s.c }
+func (s *server) hit(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.conf().hits[r.URL.Path]++ // REPORT
+	s.mu.Unlock()
+}
+func (s *server) name(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, s.conf().name) }
+func (s *server) Dump() string                                { return s.conf().name }
+func main() {
+	s := &server{}
+	_ = s.Dump()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a", s.hit)
+	mux.HandleFunc("/b", s.name) // REPORT
+	_ = http.ListenAndServe("", mux)
+}
+
+-- c_dump_own/main.go --
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync"
+)
+
+type conf struct {
+	name string
+	hits map[string]int
+}
+type server struct {
+	once sync.Once
+	c    *conf
+	mu   sync.Mutex
+}
+
+func (s *server) load()       { s.c = &conf{name: "x", hits: map[string]int{}} }
+func (s *server) conf() *conf { s.once.Do(s.load); return s.c }
+func (s *server) hit(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.conf().hits[r.URL.Path]++ // REPORT
+	s.mu.Unlock()
+}
+func (s *server) name(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, s.conf().name) }
+func (s *server) Dump() string                                { return s.conf().name }
+func main() {
+	s := &server{}
+	_ = (&server{}).Dump()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a", s.hit)
+	mux.HandleFunc("/b", s.name) // REPORT
+	_ = http.ListenAndServe("", mux)
+}
+
+-- c_dump_unused/main.go --
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync"
+)
+
+type conf struct {
+	name string
+	hits map[string]int
+}
+type server struct {
+	once sync.Once
+	c    *conf
+	mu   sync.Mutex
+}
+
+func (s *server) load()       { s.c = &conf{name: "x", hits: map[string]int{}} }
+func (s *server) conf() *conf { s.once.Do(s.load); return s.c }
+func (s *server) hit(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.conf().hits[r.URL.Path]++ // REPORT
+	s.mu.Unlock()
+}
+func (s *server) name(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, s.conf().name) }
+func (s *server) Dump() string                                { return s.conf().name }
+func main() {
+	s := &server{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a", s.hit)
+	mux.HandleFunc("/b", s.name) // REPORT
+	_ = http.ListenAndServe("", mux)
+}
+
+-- c_global/main.go --
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync"
+)
+
+type conf struct {
+	name string
+	hits map[string]int
+}
+type server struct {
+	once sync.Once
+	c    *conf
+	mu   sync.Mutex
+}
+
+func (s *server) load()       { s.c = &conf{name: "x", hits: map[string]int{}} }
+func (s *server) conf() *conf { s.once.Do(s.load); return s.c }
+func (s *server) hit(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.conf().hits[r.URL.Path]++ // REPORT
+	s.mu.Unlock()
+}
+func (s *server) name(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, s.conf().name) }
+
+var std server // REPORT
+
+func Name() string { return std.conf().name }
+func main() {
+	s := &server{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a", s.hit)
+	mux.HandleFunc("/b", s.name) // REPORT
+	_ = http.ListenAndServe("", mux)
+}
+
+-- c_mw_lock/main.go --
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync"
+)
+
+type site struct {
+	once  sync.Once
+	mu    sync.Mutex
+	pages map[string]string
+}
+
+func (s *site) load() { s.pages = map[string]string{"/": "home"} }
+
+func (s *site) set(k, v string) {
+	s.once.Do(s.load)
+	s.pages[k] = v // REPORT
+}
+
+func (s *site) get(k string) string {
+	s.once.Do(s.load)
+	return s.pages[k]
+}
+
+func (s *site) lockedGet(k string) string {
+	s.once.Do(s.load)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pages[k]
+}
+
+type app struct{ s *site }
+
+func (a *app) put(w http.ResponseWriter, r *http.Request)  { a.s.set(r.URL.Path, "x") }
+func (a *app) show(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, a.s.get(r.URL.Path)) }
+
+func oneAtATime(next http.Handler) http.Handler {
+	var mu sync.Mutex
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { mu.Lock(); defer mu.Unlock(); next.ServeHTTP(w, r) })
+}
+
+func main() {
+	a := &app{&site{}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a", a.put)
+	mux.HandleFunc("/b", a.show) // REPORT
+	_ = http.ListenAndServe("", oneAtATime(mux))
+}
+
+-- c_newserver_two/main.go --
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync"
+)
+
+type conf struct {
+	name string
+	hits map[string]int
+}
+type server struct {
+	once sync.Once
+	c    *conf
+	mu   sync.Mutex
+}
+
+func (s *server) load()       { s.c = &conf{name: "x", hits: map[string]int{}} }
+func (s *server) conf() *conf { s.once.Do(s.load); return s.c }
+func (s *server) hit(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.conf().hits[r.URL.Path]++ // REPORT
+	s.mu.Unlock()
+}
+func (s *server) name(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, s.conf().name) }
+func newServer() *server                                      { return &server{} }
+func main() {
+	s := &server{}
+	t := newServer()
+	_ = t.conf().name
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a", s.hit)
+	mux.HandleFunc("/b", s.name) // REPORT
+	_ = http.ListenAndServe("", mux)
+}
+
+-- c_other_server/main.go --
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync"
+)
+
+type conf struct {
+	name string
+	hits map[string]int
+}
+type server struct {
+	once sync.Once
+	c    *conf
+	mu   sync.Mutex
+}
+
+func (s *server) load()       { s.c = &conf{name: "x", hits: map[string]int{}} }
+func (s *server) conf() *conf { s.once.Do(s.load); return s.c }
+func (s *server) hit(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.conf().hits[r.URL.Path]++ // REPORT
+	s.mu.Unlock()
+}
+func (s *server) name(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, s.conf().name) }
+func main() {
+	s := &server{}
+	other := &server{}
+	_ = other.conf().name
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a", s.hit)
+	mux.HandleFunc("/b", s.name) // REPORT
+	_ = http.ListenAndServe("", mux)
+}
+
+-- c_plain/main.go --
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync"
+)
+
+type conf struct {
+	name string
+	hits map[string]int
+}
+type server struct {
+	once sync.Once
+	c    *conf
+	mu   sync.Mutex
+}
+
+func (s *server) load()       { s.c = &conf{name: "x", hits: map[string]int{}} }
+func (s *server) conf() *conf { s.once.Do(s.load); return s.c }
+func (s *server) hit(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.conf().hits[r.URL.Path]++ // REPORT
+	s.mu.Unlock()
+}
+func (s *server) name(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, s.conf().name) }
+func main() {
+	s := &server{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a", s.hit)
+	mux.HandleFunc("/b", s.name) // REPORT
+	_ = http.ListenAndServe("", mux)
+}
+
+-- c_print_start/main.go --
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync"
+)
+
+type conf struct {
+	name string
+	hits map[string]int
+}
+type server struct {
+	once sync.Once
+	c    *conf
+	mu   sync.Mutex
+}
+
+func (s *server) load()       { s.c = &conf{name: "x", hits: map[string]int{}} }
+func (s *server) conf() *conf { s.once.Do(s.load); return s.c }
+func (s *server) hit(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.conf().hits[r.URL.Path]++ // REPORT
+	s.mu.Unlock()
+}
+func (s *server) name(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, s.conf().name) }
+func main() {
+	s := &server{}
+	fmt.Println(s.conf().name)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a", s.hit)
+	mux.HandleFunc("/b", s.name) // REPORT
+	_ = http.ListenAndServe("", mux)
+}
+
+-- c_ready_flag/main.go --
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type site struct {
+	once  sync.Once
+	mu    sync.Mutex
+	pages map[string]string
+}
+
+func (s *site) load() { s.pages = map[string]string{"/": "home"} }
+
+func (s *site) set(k, v string) {
+	s.once.Do(s.load)
+	s.mu.Lock()
+	s.pages[k] = v
+	s.mu.Unlock()
+}
+
+func (s *site) get(k string) string {
+	s.once.Do(s.load)
+	return s.pages[k]
+}
+
+func (s *site) lockedGet(k string) string {
+	s.once.Do(s.load)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pages[k]
+}
+
+type app struct {
+	s  *site
+	up atomic.Bool
+}
+
+func (a *app) warm() { a.s.set("/", "news"); a.up.Store(true) }
+
+func (a *app) awaitUp() {
+	for !a.up.Load() {
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func (a *app) show(w http.ResponseWriter, r *http.Request) {
+	a.awaitUp()
+	fmt.Fprint(w, a.s.get(r.URL.Path))
+}
+
+func main() {
+	a := &app{s: &site{}}
+	http.HandleFunc("/a", a.show)
+	http.HandleFunc("/b", a.show) // REPORT
+	go a.warm() // REPORT
+	_ = http.ListenAndServe("", http.DefaultServeMux)
+}
+
+-- c_ready_mw/main.go --
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync"
+	"sync/atomic"
+)
+
+type site struct {
+	once  sync.Once
+	mu    sync.Mutex
+	pages map[string]string
+}
+
+func (s *site) load() { s.pages = map[string]string{"/": "home"} }
+
+func (s *site) set(k, v string) {
+	s.once.Do(s.load)
+	s.mu.Lock()
+	s.pages[k] = v
+	s.mu.Unlock()
+}
+
+func (s *site) get(k string) string {
+	s.once.Do(s.load)
+	return s.pages[k]
+}
+
+func (s *site) lockedGet(k string) string {
+	s.once.Do(s.load)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pages[k]
+}
+
+type app struct {
+	s  *site
+	up atomic.Bool
+}
+
+func (a *app) warm() { a.s.set("/", "news"); a.up.Store(true) }
+
+func (a *app) ready(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !a.up.Load() {
+			http.Error(w, "starting", 503)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (a *app) show(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, a.s.get(r.URL.Path)) }
+
+func main() {
+	a := &app{s: &site{}}
+	go a.warm()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a", a.show) // REPORT
+	mux.HandleFunc("/b", a.show) // REPORT
+	_ = http.ListenAndServe("", a.ready(mux)) // REPORT
+}
+
+-- c_ready_poll/main.go --
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type site struct {
+	once  sync.Once
+	mu    sync.Mutex
+	pages map[string]string
+}
+
+func (s *site) load() { s.pages = map[string]string{"/": "home"} }
+
+func (s *site) set(k, v string) {
+	s.once.Do(s.load)
+	s.mu.Lock()
+	s.pages[k] = v
+	s.mu.Unlock()
+}
+
+func (s *site) get(k string) string {
+	s.once.Do(s.load)
+	return s.pages[k]
+}
+
+func (s *site) lockedGet(k string) string {
+	s.once.Do(s.load)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pages[k]
+}
+
+type app struct {
+	s  *site
+	up atomic.Bool
+}
+
+func (a *app) warm() { a.s.set("/", "news"); a.up.Store(true) }
+
+func (a *app) show(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, a.s.get(r.URL.Path)) }
+
+func main() {
+	a := &app{s: &site{}}
+	go a.warm()
+	for !a.up.Load() { // REPORT
+		time.Sleep(time.Millisecond)
+	}
+	http.HandleFunc("/a", a.show)
+	http.HandleFunc("/b", a.show) // REPORT
+	_ = http.ListenAndServe("", http.DefaultServeMux)
+}
+
+-- c_two_handlers/main.go --
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync"
+)
+
+type site struct {
+	once  sync.Once
+	mu    sync.Mutex
+	pages map[string]string
+}
+
+func (s *site) load() { s.pages = map[string]string{"/": "home"} }
+
+func (s *site) set(k, v string) {
+	s.once.Do(s.load)
+	s.mu.Lock()
+	s.pages[k] = v // REPORT
+	s.mu.Unlock()
+}
+
+func (s *site) get(k string) string {
+	s.once.Do(s.load)
+	return s.pages[k]
+}
+
+func (s *site) lockedGet(k string) string {
+	s.once.Do(s.load)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pages[k]
+}
+
+type app struct{ s *site }
+
+func (a *app) live(w http.ResponseWriter, r *http.Request)  { fmt.Fprint(w, a.s.lockedGet(r.URL.Path)) }
+func (a *app) fixed(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, a.s.get(r.URL.Path)) }
+func (a *app) put(w http.ResponseWriter, r *http.Request)   { a.s.set(r.URL.Path, "x") }
+
+func main() {
+	live, fixed := &app{&site{}}, &app{&site{}}
+	http.HandleFunc("/a", live.put)
+	http.HandleFunc("/b", fixed.fixed)
+	_ = http.ListenAndServe("", http.DefaultServeMux)
+}
+
+-- c_two_instances/main.go --
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync"
+)
+
+type site struct {
+	once  sync.Once
+	mu    sync.Mutex
+	pages map[string]string
+}
+
+func (s *site) load() { s.pages = map[string]string{"/": "home"} }
+
+func (s *site) set(k, v string) {
+	s.once.Do(s.load)
+	s.mu.Lock()
+	s.pages[k] = v
+	s.mu.Unlock()
+}
+
+func (s *site) get(k string) string {
+	s.once.Do(s.load)
+	return s.pages[k]
+}
+
+func (s *site) lockedGet(k string) string {
+	s.once.Do(s.load)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pages[k]
+}
+
+type app struct{ s *site }
+
+func (a *app) live(w http.ResponseWriter, r *http.Request)  { fmt.Fprint(w, a.s.lockedGet(r.URL.Path)) }
+func (a *app) fixed(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, a.s.get(r.URL.Path)) }
+func newApp() *app                                          { return &app{s: &site{}} }
+
+func main() {
+	live, fixed := newApp(), newApp()
+	http.HandleFunc("/a", live.live)
+	http.HandleFunc("/b", fixed.fixed)
+	go live.s.set("/", "news") // REPORT
+	_ = http.ListenAndServe("", http.DefaultServeMux)
+}
+
+-- c_two_instances_wait/main.go --
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync"
+)
+
+type site struct {
+	once  sync.Once
+	mu    sync.Mutex
+	pages map[string]string
+}
+
+func (s *site) load() { s.pages = map[string]string{"/": "home"} }
+
+func (s *site) set(k, v string) {
+	s.once.Do(s.load)
+	s.mu.Lock()
+	s.pages[k] = v
+	s.mu.Unlock()
+}
+
+func (s *site) get(k string) string {
+	s.once.Do(s.load)
+	return s.pages[k]
+}
+
+func (s *site) lockedGet(k string) string {
+	s.once.Do(s.load)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pages[k]
+}
+
+type app struct{ s *site }
+
+func (a *app) live(w http.ResponseWriter, r *http.Request)  { fmt.Fprint(w, a.s.lockedGet(r.URL.Path)) }
+func (a *app) fixed(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, a.s.get(r.URL.Path)) }
+func newApp() *app                                          { return &app{s: &site{}} }
+
+func (a *app) refresh() { a.s.set("/", "news") }
+
+func start(a *app) { go a.refresh() } // REPORT
+
+func main() {
+	live, fixed := newApp(), newApp()
+	start(live)
+	http.HandleFunc("/a", live.live) // REPORT
+	http.HandleFunc("/b", fixed.fixed)
+	_ = http.ListenAndServe("", http.DefaultServeMux)
+}
+
+-- r_min/main.go --
+package main
+
+import (
+	"net/http"
+	"sync"
+)
+
+type table struct {
+	once sync.Once
+	m    map[string]int
+}
+
+func (t *table) load()                                      { t.m = map[string]int{} }
+func (t *table) items() map[string]int                      { t.once.Do(t.load); return t.m }
+func (t *table) get() int                                   { return t.items()["a"] }
+func (t *table) set(w http.ResponseWriter, r *http.Request) { t.items()["a"]++ } // REPORT
+func main() {
+	t := &table{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a", t.set)
+	_ = http.ListenAndServe("", mux)
+}
+
+-- r_min2/main.go --
+package main
+
+import (
+	"net/http"
+	"sync"
+)
+
+type table struct {
+	once sync.Once
+	m    map[string]int
+}
+
+func (t *table) load()                 { t.m = map[string]int{} }
+func (t *table) items() map[string]int { t.once.Do(t.load); return t.m }
+
+var a, b table // REPORT
+
+func main() {
+	_ = b.items()
+	http.HandleFunc("/a", func(w http.ResponseWriter, r *http.Request) { a.items()["a"]++ })
+	_ = http.ListenAndServe("", http.DefaultServeMux)
+}
+
+-- r_min3/main.go --
+package main
+
+import (
+	"net/http"
+	"sync"
+)
+
+type table struct {
+	once sync.Once
+	m    map[string]int
+}
+
+func (t *table) load()                 { t.m = map[string]int{} }
+func (t *table) items() map[string]int { t.once.Do(t.load); return t.m }
+
+var a, b table // REPORT
+
+func ha(w http.ResponseWriter, r *http.Request) { a.items()["a"]++ }
+func hb(w http.ResponseWriter, r *http.Request) { _ = b.items()["a"] }
+func main() {
+	http.HandleFunc("/a", ha)
+	http.HandleFunc("/b", hb)
+	_ = http.ListenAndServe("", http.DefaultServeMux)
+}

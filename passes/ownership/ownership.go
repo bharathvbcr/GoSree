@@ -221,11 +221,9 @@ type state struct {
 	storedAtInit   map[*ssa.Global][]initStore
 	noLockOps      bool                                       // no function of the package takes a lock (underLock)
 	writtenFree    map[freeKey]bool                           // writesSeenFree
-	onceHarms      map[harmKey][]string                       // onceHarm
 	seenClean      map[string]bool                            // seenWrite
 	lockSteps      map[*ssa.Function]lockStep                 // locksFor
 	lockedBefore   map[*ssa.Function]map[*ssa.BasicBlock]bool // lockedAtBlocks
-	readBefore     map[*ssa.Function]map[*ssa.BasicBlock]bool // lockedAtBlocks for a read
 	writtenGlobal  map[*ssa.Function]string                   // globalWrittenBy
 	held           map[*ssa.Function][]HeldPlace              // heldPlaces
 	fills          *fillState                                 // fillsResult

@@ -586,8 +586,8 @@ func local(m *http.ServeMux) (update func()) {
 `
 
 // TestHandlerWriteInOnceAndLater: outside the function of the Do only reads are accepted. A write after a Do
-// races with a handler that reads after its own, also one to memory that the field leads to. It is a known miss where nothing
-// is seen to run the function that writes beside the handler.
+// races with a handler that reads after its own, also one to memory that the field leads to. The write in the Do is not
+// reported for that, whether the function that writes runs beside the handler or not: known misses.
 func TestHandlerWriteInOnceAndLater(t *testing.T) {
 	registered := strings.NewReplacer("// DO", "// known miss", "REGISTER", `func register(m *http.ServeMux) {
 	m.HandleFunc("/1", (&reload{}).serve)
@@ -604,7 +604,7 @@ func TestHandlerWriteInOnceAndLater(t *testing.T) {
 	runHandlerFiles(t, map[string]string{"later/later.go": registered.Replace(laterSrc)}, "later")
 
 	// The functions run in goroutines.
-	started := strings.NewReplacer("// DO", "// REPORT", `// want "SAFE008"`, "// REPORT", "REGISTER", `func register(m *http.ServeMux) {
+	started := strings.NewReplacer("// DO", "// known miss", `// want "SAFE008"`, "// REPORT", "REGISTER", `func register(m *http.ServeMux) {
 	s0 := &reload{}
 	m.HandleFunc("/s0", s0.serve)
 	go s0.set("a", 1)
@@ -1243,9 +1243,7 @@ func reg(m *http.ServeMux) {
 }
 
 // Outside the Do, a literal in the function that is called may write. In the Do, what is stored may be memory
-// that something else holds. The write is reported if the Do puts the same value elsewhere or takes it from there. Known
-// misses are what it takes from an element, a part of a slice or of a phi, and what it passes on to a method
-// (docs/RULES.md).
+// that something else holds. Neither is a reason to report the write in the Do: known misses (docs/RULES.md).
 func TestHandlerWriteInOnceAndHeldElsewhere(t *testing.T) {
 	runHandlerFiles(t, map[string]string{
 		"held/held.go": `package held
@@ -1275,8 +1273,8 @@ type server struct {
 
 func (s *server) load() {
 	s.once.Do(func() {
-		s.lim = &limits{max: 1}  // want "SAFE008"
-		s.lim2 = &limits{max: 1} // want "SAFE008"
+		s.lim = &limits{max: 1}  // known miss
+		s.lim2 = &limits{max: 1} // known miss
 		s.lim3 = &limits{max: 1}
 	})
 }
@@ -1385,8 +1383,8 @@ func register(s *server, p *picker) {
 }
 
 // TestHandlerWriteInOnceGivenAway: what a Do stores is given to something else as well, or something else is put into it.
-// Each marked one is a race, since poke writes what was given away. The others put new memory together. A known miss is
-// also a race: the memory is given away by a call, as an element, or in another value (docs/RULES.md).
+// A known miss is a race, since poke writes what was given away. The others put new memory together. The reports that are
+// wanted here are of other writes on these lines: to s.bases, s.other and s.reg, and by the call of s.hook.
 func TestHandlerWriteInOnceGivenAway(t *testing.T) {
 	runHandlerFiles(t, map[string]string{
 		"given/given.go": `package given
@@ -1484,7 +1482,7 @@ func (s *server) more(http.ResponseWriter, *http.Request) {
 	println(s.h0.n, s.h1.n, s.h2.n)
 	// written after the Do
 	c := defaults()
-	s.p35.Do(func() { s.g35 = c }) // want "SAFE008"
+	s.p35.Do(func() { s.g35 = c }) // known miss
 	c.n = 2
 	var made *conf
 	s.p36.Do(func() { c := &conf{}; s.g36 = c; made = c }) // known miss
@@ -1539,7 +1537,7 @@ func (s *server) serve(http.ResponseWriter, *http.Request) {
 	// part address, later
 	s.o5.Do(func() { c := &conf{}; s.f5 = c; s.reg.addSub(&c.sub) }) // known miss
 	// global
-	s.o6.Do(func() { c := &conf{}; mu.Lock(); last = c; mu.Unlock(); s.f6 = c }) // want "SAFE008"
+	s.o6.Do(func() { c := &conf{}; mu.Lock(); last = c; mu.Unlock(); s.f6 = c }) // known miss
 	// channel: SAFE008 is a known miss
 	s.o7.Do(func() { c := &conf{}; s.f7 = c; s.ch <- c }) // want "SAFE002"
 	// sync.Map: SAFE008 is a known miss
@@ -1557,7 +1555,7 @@ func (s *server) serve(http.ResponseWriter, *http.Request) {
 	// setter
 	s.o14.Do(func() { c := defaults(); c.set(s.shared); s.f14 = c }) // known miss
 	// in place
-	s.o15.Do(func() { c := &conf{}; func() { last = c }(); s.f15 = c }) // want "SAFE008"
+	s.o15.Do(func() { c := &conf{}; func() { last = c }(); s.f15 = c }) // known miss
 	// map of others
 	s.o16.Do(func() { m := map[string]*opts{}; maps.Copy(m, s.bases); s.f16 = &conf{byName: m} }) // known miss
 	// dynamic
@@ -1584,8 +1582,7 @@ func register(s *server) {
 }
 
 // TestOnceMemoryGivenToAnotherPackage: what a Do stored is passed to a function of another package. The write in the Do
-// is not reported for that. Whether the function writes each time, as a sort of sorted elements does not, is not known, so
-// a write that races is a known miss there. It is reported at the call.
+// is not reported for that, also not if the function writes: a race, which is a known miss there. It is reported at the call.
 func TestOnceMemoryGivenToAnotherPackage(t *testing.T) {
 	values := map[string]string{
 		"[]string":       `[]string{"a", "b", "c"}`,
@@ -1804,9 +1801,11 @@ func Routes(mux *http.ServeMux) {
 	analysistest.Run(noFacts{t}, dir, ownership.Analyzer, "lib", "given")
 }
 
-// TestOnceMemoryThatNothingWritesLater: ordinary uses of what a Do stored, which only read it or copy it. None is
-// reported in the Do, known to the check or not. Those in the second list are reported where the value is used, by the rule
-// that a call may write what it is given (docs/RULES.md). The third list has the same values written after the Do: a race.
+// TestOnceMemoryThatNothingWritesLater: ordinary uses of what a Do stored, which only read it or copy it. They are not
+// reported in the Do, but for a known false report: a handler that gives a part of its receiver to a function that uses
+// reflection counts as one that uses the whole struct. Those in the second list are reported where the value is used, by the
+// rule that a call may write what it is given (docs/RULES.md). In the last list the same values are written after the Do:
+// races, which are known misses in the Do.
 func TestOnceMemoryThatNothingWritesLater(t *testing.T) {
 	const loadTags, loadEnv = `s.c = load()`, `s.c = &conf{env: map[string]string{"a": "b"}}`
 	type use struct{ do, later string }
@@ -1822,7 +1821,6 @@ func TestOnceMemoryThatNothingWritesLater(t *testing.T) {
 		{loadTags, `c := *s.c; c.name = "x"; c.tags = append([]string{"y"}, c.tags...); println(c.name)`},
 		// calls
 		{loadTags, `println(sort.Search(len(s.c.tags), func(i int) bool { return s.c.tags[i] >= "a" }))`},
-		{loadTags, `fmt.Fprintln(w, s.c, s.c.tags)`},
 		{loadTags, `log.Printf("%v", s.c)`},
 		{loadTags, `println(s.c.getTags()[0], len(s.c.getTags()))`},
 		// what the Do does with it before it is stored
@@ -1846,77 +1844,44 @@ func TestOnceMemoryThatNothingWritesLater(t *testing.T) {
 		{`s.b = []byte("ab")`, `println(bytes.Count(s.b, []byte("a")))`},
 		{`s.b = []byte("ab")`, `println(sha256.Sum256(s.b)[0], crc32.ChecksumIEEE(s.b))`},
 		{`s.b = []byte("ab")`, `_, _ = w.Write(s.b)`},
-		{loadTags, `_ = json.NewEncoder(w).Encode(s.c)`},
-		{loadTags, `b, _ := json.Marshal(s.c); println(len(b))`},
-		{`s.t = template.Must(template.New("").Parse("{{.}}")); s.c = load()`, `_ = s.t.Execute(w, s.c)`},
 		{loadTags, `var n named = s.c; println(n.getName())`},
 		{`s.n = load()`, `println(s.n.getName())`},
 		{loadTags, `println(s.f(s.c))`},
 	}
-	// Races that are only reported where the value is written: by another package, in a loop, or by way of a copy of the
-	// struct. In the Do they are known misses.
+	// No race, but reported in the Do as well: known false reports.
+	reflected := []use{
+		{loadTags, `_ = json.NewEncoder(w).Encode(s.c)`},
+		{loadTags, `b, _ := json.Marshal(s.c); println(len(b))`},
+		{`s.t = template.Must(template.New("").Parse("{{.}}")); s.c = load()`, `_ = s.t.Execute(w, s.c)`},
+	}
+	// Races that are only reported where the value is written. In the Do they are known misses.
 	missed := []use{
 		{loadTags, `sort.Strings(s.c.tags)`},
 		{loadTags, `slices.SortFunc(s.c.tags, strings.Compare)`},
 		{loadEnv, `maps.Copy(s.c.env, map[string]string{"x": "y"})`},
-		{loadTags, `_ = json.Unmarshal([]byte("{\"N\":1}"), s.c)`},
 		{`c := load(); c.subs = append(c.subs, &sub{n: 1}); s.c = c`, `for _, x := range s.c.subs { x.n++ }`},
 		{loadTags, `c := *s.c; c.tags[0] = "x"`},
-	}
-	racing := []use{
 		{loadTags, `copy(s.c.tags, []string{"x"})`},
 		{loadTags, `l := s.c.tags; l[0] = "x"`},
 		{`s.b = []byte("ab")`, `copy(s.b, "x"); println(bytes.Count(s.b, []byte("a")))`},
-		{loadTags, `s.c.name = "x"; fmt.Fprintln(w, s.c)`},
 		{loadTags, `s.c.getTags()[0] = "x"`},
 		{`c := load(); c.tags = append(c.tags, "z"); s.c = c`, `s.c.tags[0] = "x"`},
 		{`c := load(); c.sub = &sub{}; s.c = c`, `s.c.sub.n++`},
 		{`m := map[string][]string{"a": {"b"}}; s.m = m`, `s.m["a"][0] = "x"`},
 		{`s.c = load(); s.c2 = s.c`, `s.c2.name = "x"`},
 	}
-	var src, routes strings.Builder
-	n := 0
+	files := map[string]string{} // each program is a package of its own
+	var pkgs []string
 	add := func(c use, wantDo, want string) {
-		fmt.Fprintf(&src, `
-type s%[1]d struct {
-	once  sync.Once
-	c, c2 *conf
-	b     []byte
-	m     map[string][]string
-	n     named
-	t     *template.Template
-	f     func(*conf) string
-	err   error
-}
-
-func (s *s%[1]d) serve(w http.ResponseWriter, _ *http.Request) {
-	s.once.Do(func() { %[2]s })%[4]s
-	%[3]s%[5]s
-}
-`, n, c.do, c.later, wantDo, want)
-		fmt.Fprintf(&routes, "\tmux.HandleFunc(\"/%[1]d\", (&s%[1]d{}).serve)\n", n)
-		n++
-	}
-	for _, c := range clean {
-		add(c, "", "")
-	}
-	for _, c := range passed {
-		add(c, "", ` // want "SAFE008"`)
-	}
-	for _, c := range missed {
-		add(c, " // known miss", ` // want "SAFE008"`)
-	}
-	for _, c := range racing {
-		add(c, ` // want "SAFE008"`, ` // want "SAFE008"`)
-	}
-	add(use{loadTags, `l := append(s.c.tags[:0], "x"); println(l[0])`}, "", ` // want "SAFE008"`)
-	// Known miss: the literal that the iterator of another package runs.
-	add(use{loadEnv, `for k := range maps.Keys(s.c.env) { delete(s.c.env, k) }`}, "", "")
-	// These are only reported in the Do, or where the function that is called writes.
-	add(use{loadTags, `s.c.setName("x")`}, ` // want "SAFE008"`, "")
-	add(use{`c := load(); s.c = c; last = c`, `last.name = "x"`}, ` // want "SAFE008"`, "")
-	t.Parallel()
-	dir, cleanup, err := analysistest.WriteFiles(map[string]string{"used/used.go": `package used
+		name, set, global := fmt.Sprintf("used%d", len(files)), "", ""
+		if strings.Contains(c.later, "setName") {
+			set = ` // want "SAFE008"`
+		}
+		if strings.Contains(c.do, "last =") {
+			global = ` // want "SAFE006"`
+		}
+		pkgs = append(pkgs, name)
+		files[name+"/used.go"] = fmt.Sprintf(`package used
 
 import (
 	"bytes"
@@ -1936,6 +1901,20 @@ import (
 	"text/template"
 )
 
+var (
+	_ = bytes.Count
+	_ = sha256.New
+	_ = json.Marshal
+	_ = fmt.Sprint
+	_ = crc32.ChecksumIEEE
+	_ = log.Print
+	_ = maps.Clone[map[int]int]
+	_ = os.Exit
+	_ = slices.Clip[[]int]
+	_ = sort.Strings
+	_ = strings.Compare
+)
+
 type sub struct {
 	n int
 	l []string
@@ -1953,11 +1932,11 @@ type conf struct {
 
 type named interface{ getName() string }
 
-var last *conf // want "SAFE006"
+var last *conf%[1]s
 
 func (c *conf) getTags() []string { return c.tags }
 func (c *conf) getName() string   { return c.name }
-func (c *conf) setName(n string)  { c.name = n } // want "SAFE008"
+func (c *conf) setName(n string)  { c.name = n }%[2]s
 
 func load() *conf { return &conf{name: "a", tags: []string{"b", "a"}} }
 
@@ -1967,15 +1946,53 @@ func loadE(n string) (*conf, error) {
 	}
 	return load(), nil
 }
-` + src.String() + `
-func Routes(mux *http.ServeMux) {
-` + routes.String() + `}
 
-var _ = strings.Compare
-`})
+type server struct {
+	once  sync.Once
+	c, c2 *conf
+	b     []byte
+	m     map[string][]string
+	n     named
+	t     *template.Template
+	f     func(*conf) string
+	err   error
+}
+
+func (s *server) serve(w http.ResponseWriter, _ *http.Request) {
+	s.once.Do(func() { %[3]s })%[5]s
+	%[4]s%[6]s
+}
+
+func Routes(mux *http.ServeMux) { mux.HandleFunc("/", (&server{}).serve) }
+`, global, set, c.do, c.later, wantDo, want)
+	}
+	for _, c := range clean {
+		add(c, "", "")
+	}
+	for _, c := range passed {
+		add(c, "", ` // want "SAFE008"`)
+	}
+	for _, c := range reflected {
+		add(c, ` // want "SAFE008"`, ` // want "SAFE008"`)
+	}
+	add(use{loadTags, `fmt.Fprintln(w, s.c, s.c.tags)`}, ` // want "SAFE008"`, "") // the same
+	for _, c := range missed {
+		add(c, " // known miss", ` // want "SAFE008"`)
+	}
+	// Races that are reported in the Do, since the struct counts as used whole.
+	add(use{loadTags, `_ = json.Unmarshal([]byte("{\"N\":1}"), s.c)`}, ` // want "SAFE008"`, ` // want "SAFE008"`)
+	add(use{loadTags, `s.c.name = "x"; fmt.Fprintln(w, s.c)`}, ` // want "SAFE008"`, ` // want "SAFE008"`)
+	add(use{loadTags, `l := append(s.c.tags[:0], "x"); println(l[0])`}, "", ` // want "SAFE008"`)
+	// Known miss: the literal that the iterator of another package runs.
+	add(use{loadEnv, `for k := range maps.Keys(s.c.env) { delete(s.c.env, k) }`}, "", "")
+	// These are only reported where the function that is called writes, or not at all.
+	add(use{loadTags, `s.c.setName("x")`}, " // known miss", "")
+	add(use{`c := load(); s.c = c; last = c`, `last.name = "x"`}, " // known miss", "")
+	t.Parallel()
+	dir, cleanup, err := analysistest.WriteFiles(files)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	analysistest.Run(noFacts{t}, dir, ownership.Analyzer, "used")
+	analysistest.Run(noFacts{t}, dir, ownership.Analyzer, pkgs...)
 }

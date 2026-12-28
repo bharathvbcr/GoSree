@@ -300,7 +300,6 @@ func TestCallersThatAskForAnyTargetAreListed(t *testing.T) {
 // is done, as "function: bound", with what the code does when the number is reached.
 var walkBounds = map[string]string{
 	"onlyInOnce: maxOnceCalls":                         "the write is not taken to be in a sync.Once: errs toward reporting",
-	"ownerAt: maxOnceCalls":                            "the struct is not seen to be shared, so the write in the Do is not reported, as before that rule; one in a handler keeps its own report",
 	"afterOnce: maxOnceCalls":                          "the use is not taken to come after a Do: errs toward reporting",
 	"does: maxOnceCalls":                               "as afterOnce",
 	"does: maxHeldPlace":                               "a write that a function makes through a pointer that long is not said to be one: SAFE004 for a filled result may be missing, as it was before that rule (tests/stress/FINDINGS.md)",

@@ -1,10 +1,35 @@
 package ownership_test
 
-import "testing"
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+// TestOnceBehindAGetter: a getter for what a Do stored, used for several values or by a method that nothing calls, a handler that
+// writes what it returns, and ways of ordering such writes that no rule knows. The checker has to finish and to report what it
+// says of the lines. The programs r_... race: that is reported at the write in the handler or at the package variable, and the
+// write in the Do is a known miss. The programs c_... do not race: what is reported there is a known false report, and none is
+// in the Do.
+func TestOnceBehindAGetter(t *testing.T) {
+	data, err := os.ReadFile("testdata/once_getters.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{}
+	for _, part := range strings.Split(string(data), "\n-- ")[1:] {
+		name, src, _ := strings.Cut(part, " --\n")
+		files[name] = src
+	}
+	if len(files) != 18 {
+		t.Fatalf("%d files", len(files))
+	}
+	checkMarkedLines(t, files, "SAFE")
+}
 
 // TestOnceOwnValueOfRequest: a type that loads itself with a sync.Once, used for a value that requests share and for one that
-// each request makes for itself. A write to the second is no harm to the first. The last four race; in both, set is called for
-// both values and the write in the Do is a known miss. In two, the values are two shared ones, and only one is written.
+// each request makes for itself. The last four race: what the handler writes is reported, and the write in the Do is a known
+// miss. In two, the values are two shared ones, and only one is written.
 func TestOnceOwnValueOfRequest(t *testing.T) {
 	checkMarkedLines(t, map[string]string{
 		"setup/main.go": `package main
@@ -463,7 +488,7 @@ type table struct {
 	m    map[string]string
 }
 
-func (t *table) load()               { t.m = map[string]string{"lang": "en"} } // REPORT
+func (t *table) load()               { t.m = map[string]string{"lang": "en"} } // known miss
 func (t *table) get(k string) string { t.once.Do(t.load); return t.m[k] }
 func (t *table) set(k, v string)     { t.once.Do(t.load); t.m[k] = v } // REPORT
 func (t *table) lset(k, v string)    { t.once.Do(t.load); t.mu.Lock(); t.m[k] = v; t.mu.Unlock() }
@@ -493,7 +518,7 @@ type table struct {
 	m    map[string]string
 }
 
-func (t *table) load()               { t.m = map[string]string{"lang": "en"} } // REPORT
+func (t *table) load()               { t.m = map[string]string{"lang": "en"} } // known miss
 func (t *table) get(k string) string { t.once.Do(t.load); return t.m[k] }
 func (t *table) set(k, v string)     { t.once.Do(t.load); t.m[k] = v }
 func (t *table) lset(k, v string)    { t.once.Do(t.load); t.mu.Lock(); t.m[k] = v; t.mu.Unlock() } // REPORT
@@ -523,7 +548,7 @@ type table struct {
 	m    map[string]string
 }
 
-func (t *table) load()               { t.m = map[string]string{"lang": "en"} } // REPORT
+func (t *table) load()               { t.m = map[string]string{"lang": "en"} } // known miss
 func (t *table) get(k string) string { t.once.Do(t.load); return t.m[k] }
 func (t *table) set(k, v string)     { t.once.Do(t.load); t.m[k] = v } // REPORT
 func (t *table) lset(k, v string)    { t.once.Do(t.load); t.mu.Lock(); t.m[k] = v; t.mu.Unlock() }

@@ -32,8 +32,6 @@ const (
 	seenTotalLimit = 1 << 20
 	// seenFuncDepth is how many function literals that captured another one are told apart.
 	seenFuncDepth = 4
-	// seenLoads is how many loads are told apart: that many stand for any number from there on.
-	seenLoads = 3
 	// seenResultDepth is how many calls whose results are asked for lie in one another.
 	seenResultDepth = 8
 )
@@ -42,7 +40,6 @@ const (
 type seenValue struct {
 	at     string // the name of the shared memory that it points to, or ""
 	behind string // of that which is loaded through it: a local variable may hold a shared pointer
-	deep   string // of that which is loaded through what is loaded, or further away
 	fn     *seenFunc
 	dyn    types.Type // what it holds, for an interface
 }
@@ -65,9 +62,9 @@ func keyOf(values []seenValue) string {
 	var b strings.Builder
 	for _, v := range values {
 		if v.dyn != nil {
-			fmt.Fprintf(&b, "(%s|%s|%s|%s|%s)", v.at, v.behind, v.deep, v.fn.key(), v.dyn)
+			fmt.Fprintf(&b, "(%s|%s|%s|%s)", v.at, v.behind, v.fn.key(), v.dyn)
 		} else {
-			fmt.Fprintf(&b, "(%s|%s|%s|%s)", v.at, v.behind, v.deep, v.fn.key())
+			fmt.Fprintf(&b, "(%s|%s|%s)", v.at, v.behind, v.fn.key())
 		}
 	}
 	return b.String()
@@ -104,29 +101,6 @@ type seenSearch struct {
 	values  map[valueKey]seenValue
 	steps   int    // of all calls of reach
 	only    string // of seenWrite
-	*accessSearch
-}
-
-// accessSearch makes a search one for all accesses to some memory that are made each time, under a lock or not, and not for
-// the first write that is not under one. What is done on a condition or in a loop does not count, nor what another package
-// does: a sort of sorted elements writes none.
-//
-// The name of the memory then ends in the way that leads there from what root knows, one step after the other: "*;" for a
-// load, ".2;" for a field, "[];" for an element or "[x];" for one with a constant index. "?;" at the end stands for any
-// further steps, where they are not known.
-type accessSearch struct {
-	root func(v ssa.Value) (path string, ok bool) // how the memory is named where v, in any function, points to it
-	each func(seenAccess)
-	// under says that the walk is in a call that is made where a lock may be held, and underRead the same of one that
-	// is enough for a read.
-	under, underRead bool
-}
-
-type seenAccess struct {
-	ins    ssa.Instruction
-	path   string // of what is accessed: see accessSearch
-	write  bool
-	locked bool // it may be made under a lock, for a read also one that is only for reading
 }
 
 type reachKey struct {
@@ -184,7 +158,7 @@ const givenMemory = "the memory"
 
 func givenShared(n, i int) []seenValue {
 	values := make([]seenValue, max(n, i+1))
-	values[i] = seenValue{at: givenMemory, behind: givenMemory, deep: givenMemory}
+	values[i] = seenValue{at: givenMemory, behind: givenMemory}
 	return values
 }
 
@@ -223,25 +197,14 @@ func (s *seenSearch) walk(f *seenFrame) (found string) {
 	if f == nil || len(f.fn.Blocks) == 0 || !s.st.followable(f.fn) || len(s.been) >= seenBodyLimit {
 		return ""
 	}
-	if s.accessSearch != nil {
-		key := f.key
-		if s.under {
-			key += "locked"
-		} else if s.underRead {
-			key += "read"
-		}
-		if s.been[key] {
-			return ""
-		}
-		s.been[key] = true
-	} else if f.shared == nil {
+	if f.shared == nil {
 		if s.been[f.key] || s.st.seenClean[s.only+f.key] {
 			return ""
 		}
 		s.been[f.key] = true
 	}
 	ssautil.ForEachInstr(f.fn, func(ins ssa.Instruction) {
-		if found != "" || s.accessSearch != nil && !isUnconditional(ins) {
+		if found != "" {
 			return
 		}
 		switch x := ins.(type) {
@@ -251,40 +214,9 @@ func (s *seenSearch) walk(f *seenFrame) (found string) {
 			found = s.write(f, x, x.Map)
 		case ssa.CallInstruction:
 			found = s.call(f, x)
-		case *ssa.UnOp:
-			if x.Op == token.MUL {
-				s.read(f, x, x.X)
-			}
-		case *ssa.Lookup:
-			s.read(f, x, x.X)
-		case *ssa.Range:
-			s.read(f, x, x.X)
 		}
 	})
 	return found
-}
-
-// isUnconditional reports whether ins runs whenever its function does and returns, or if that does not return, before its
-// first branch.
-func isUnconditional(ins ssa.Instruction) bool {
-	b := ins.Block()
-	returns := false
-	for _, end := range b.Parent().Blocks {
-		if _, ok := lastInstr(end).(*ssa.Return); ok && end != b.Parent().Recover {
-			if !b.Dominates(end) {
-				return false
-			}
-			returns = true
-		}
-	}
-	at := b.Parent().Blocks[0]
-	for n := 0; !returns && at != b; n++ {
-		if len(at.Succs) != 1 || n > len(b.Parent().Blocks) {
-			return false
-		}
-		at = at.Succs[0]
-	}
-	return true
 }
 
 // counts reports whether a write to the shared memory of that name is looked for.
@@ -293,27 +225,13 @@ func (s *seenSearch) counts(name string) bool { return name != "" && (s.only == 
 // write returns the name of the shared memory that ins writes at addr.
 func (s *seenSearch) write(f *seenFrame, ins ssa.Instruction, addr ssa.Value) string {
 	name := s.reach(f, addr, 0)
-	if !s.counts(name) || s.st.acceptedWrite(ins) || s.accessSearch == nil && s.st.mayBeLocked(ins) {
+	if !s.counts(name) || s.st.acceptedWrite(ins) || s.st.mayBeLocked(ins) {
 		return ""
 	}
 	if _, guarded := s.st.slotOf(addr); guarded { // SAFE009 checks every access to it
 		return ""
 	}
-	if s.accessSearch != nil {
-		s.each(seenAccess{ins, name, true, s.under || s.st.mayBeLocked(ins)})
-		return ""
-	}
 	return name
-}
-
-// read tells an accessSearch that asks for it of a read.
-func (s *seenSearch) read(f *seenFrame, ins ssa.Instruction, addr ssa.Value) {
-	if s.accessSearch == nil {
-		return
-	}
-	if name := s.reach(f, addr, 0); s.counts(name) {
-		s.each(seenAccess{ins, name, false, s.underRead || s.st.mayBeReadLocked(ins)})
-	}
 }
 
 func (s *seenSearch) call(f *seenFrame, ins ssa.CallInstruction) string {
@@ -326,24 +244,12 @@ func (s *seenSearch) call(f *seenFrame, ins ssa.CallInstruction) string {
 		return ""
 	}
 	callee := s.callee(f, cc)
-	if callee == nil {
+	if callee == nil || s.st.mayBeLocked(ins) {
 		return ""
-	}
-	if s.accessSearch == nil {
-		if s.st.mayBeLocked(ins) {
-			return ""
-		}
-	} else {
-		defer func(was, wasRead bool) { s.under, s.underRead = was, wasRead }(s.under, s.underRead)
-		s.under = s.under || s.st.mayBeLocked(ins)
-		s.underRead = s.underRead || s.under || s.st.mayBeReadLocked(ins)
 	}
 	to := s.enter(callee, s.args(f, cc))
 	if len(to.fn.Blocks) > 0 && s.st.followable(to.fn) {
 		return s.walk(to)
-	}
-	if s.accessSearch != nil {
-		return "" // it is not known whether it writes each time
 	}
 	return s.foreign(f, ins, to)
 }
@@ -497,7 +403,7 @@ func (s *seenSearch) value(f *seenFrame, v ssa.Value, depth int) seenValue {
 }
 
 func (s *seenSearch) findValue(f *seenFrame, v ssa.Value, depth int) seenValue {
-	out := s.pointsAt(f, v, 0)
+	out := seenValue{at: s.reach(f, v, 0), behind: s.reach(f, v, 1)}
 	t := v.Type()
 	if p := pointee(t); p != nil {
 		t = p // a variable that was captured
@@ -509,11 +415,6 @@ func (s *seenSearch) findValue(f *seenFrame, v ssa.Value, depth int) seenValue {
 		out.dyn = s.held(f, v)
 	}
 	return out
-}
-
-// pointsAt returns what the pointers lead to that are loaded so many times through v.
-func (s *seenSearch) pointsAt(f *seenFrame, v ssa.Value, loads int) seenValue {
-	return seenValue{at: s.reach(f, v, loads), behind: s.reach(f, v, loads+1), deep: s.reach(f, v, loads+2)}
 }
 
 // enter returns the frame of a call of f with args. For the wrapper of a method that is the one of the method.
@@ -533,9 +434,9 @@ func (s *seenSearch) one(f *seenFrame) *seenFrame {
 	return f
 }
 
-// onlyValue returns the one value that the local variable cell ever holds, if all that is done with it besides is to load
+// contents returns the one value that the local variable cell ever holds, if all that is done with it besides is to load
 // it, or parts of it, here or in a literal. Else it returns nil.
-func onlyValue(cell *ssa.Alloc) ssa.Value {
+func contents(cell *ssa.Alloc) ssa.Value {
 	var read func(v ssa.Value, whole bool) bool
 	read = func(v ssa.Value, whole bool) bool {
 		for _, r := range *v.Referrers() {
@@ -580,32 +481,18 @@ func (s *seenSearch) findReach(f *seenFrame, v ssa.Value, loads int) (name strin
 	}
 	seen := map[step]bool{}
 	todo := []step{{v, loads}}
-	// ways has, for an accessSearch, how what is asked about is reached from what each of todo points to.
-	ways := []string{strings.Repeat(wayLoad, loads)}
 	for len(todo) > 0 {
-		at, way := todo[len(todo)-1], ways[len(todo)-1]
-		todo, ways = todo[:len(todo)-1], ways[:len(todo)-1]
-		if at.loads = min(at.loads, seenLoads); seen[at] {
+		at := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		if at.loads = min(at.loads, 2); seen[at] {
 			continue
 		}
 		s.steps++
 		if seen[at] = true; len(seen) > seenStepLimit || s.steps > seenTotalLimit {
 			return ""
 		}
-		next := func(v ssa.Value, more int) {
-			todo = append(todo, step{v, at.loads + more})
-			ways = append(ways, s.wayFrom(v, at.v, way))
-		}
+		next := func(v ssa.Value, more int) { todo = append(todo, step{v, at.loads + more}) }
 		leaf := ""
-		if s.accessSearch != nil {
-			if path, ok := s.root(at.v); ok {
-				name = samePart(name, givenMemory+path+way)
-				continue
-			}
-			if copiesStruct(at.v) {
-				return ""
-			}
-		}
 		if f.shared != nil {
 			if leaf = f.shared[at.v]; leaf != "" {
 				name = leaf
@@ -616,16 +503,10 @@ func (s *seenSearch) findReach(f *seenFrame, v ssa.Value, loads int) (name strin
 			return ""
 		}
 		given := func(v seenValue) string {
-			if s.accessSearch != nil {
-				return v.after(way, at.loads)
-			}
-			switch at.loads {
-			case 0:
+			if at.loads == 0 {
 				return v.at
-			case 1:
-				return v.behind
 			}
-			return v.deep
+			return v.behind
 		}
 		switch x := at.v.(type) {
 		case *ssa.Const:
@@ -642,7 +523,7 @@ func (s *seenSearch) findReach(f *seenFrame, v ssa.Value, loads int) (name strin
 			leaf = given(pick(f.free, slices.Index(f.fn.FreeVars, x)))
 		case *ssa.Alloc:
 			if at.loads > 0 {
-				if val := onlyValue(x); val != nil {
+				if val := contents(x); val != nil {
 					next(val, -1)
 					continue
 				}
@@ -678,7 +559,7 @@ func (s *seenSearch) findReach(f *seenFrame, v ssa.Value, loads int) (name strin
 			next(x.X, 0)
 			continue
 		case *ssa.Lookup:
-			next(x.X, 1)
+			next(x.X, 0)
 			continue
 		case *ssa.UnOp:
 			if x.Op == token.MUL {
@@ -693,163 +574,36 @@ func (s *seenSearch) findReach(f *seenFrame, v ssa.Value, loads int) (name strin
 		case *ssa.Extract:
 			switch t := x.Tuple.(type) {
 			case *ssa.Lookup:
-				next(t.X, 1)
+				next(t.X, 0)
 				continue
 			case *ssa.TypeAssert:
 				next(t.X, 0)
 				continue
 			case *ssa.Next:
 				if r, ok := t.Iter.(*ssa.Range); ok {
-					next(r.X, 1)
+					next(r.X, 0)
 					continue
 				}
 			case *ssa.Call:
-				leaf = s.result(f, t, x.Index, at.loads, way)
+				leaf = s.result(f, t, x.Index, at.loads)
 			}
 		case *ssa.Call:
 			if b, ok := x.Call.Value.(*ssa.Builtin); ok && b.Name() == "ssa:wrapnilchk" {
 				next(x.Call.Args[0], 0)
 				continue
 			}
-			leaf = s.result(f, x, 0, at.loads, way)
+			leaf = s.result(f, x, 0, at.loads)
 		}
 		if leaf == "" {
 			return ""
-		}
-		if s.accessSearch != nil {
-			leaf = samePart(name, leaf)
 		}
 		name = leaf
 	}
 	return name
 }
 
-// The steps of a path: see accessSearch.
-const (
-	wayLoad    = "*;"
-	wayUnknown = "?;"
-)
-
-// wayFrom returns how what is reached from v by way is reached from x, which v is made of.
-func (s *seenSearch) wayFrom(x, v ssa.Value, way string) string {
-	if s.accessSearch == nil {
-		return ""
-	}
-	elem := func(index ssa.Value) string {
-		if c, ok := index.(*ssa.Const); ok && c.Value != nil {
-			return fmt.Sprintf("[%x];", c.Value.ExactString())
-		}
-		return "[];"
-	}
-	// A value is loaded from where it lies, but a struct or an array is that place itself.
-	load := func(t types.Type) string {
-		if composite(t) {
-			return ""
-		}
-		return wayLoad
-	}
-	switch v := v.(type) {
-	case *ssa.Alloc: // x is what is loaded from it
-		if rest, ok := strings.CutPrefix(way, wayLoad); ok {
-			return rest
-		}
-		return wayUnknown
-	case *ssa.FieldAddr:
-		return fmt.Sprintf(".%d;", v.Field) + way
-	case *ssa.IndexAddr:
-		return elem(v.Index) + way
-	case *ssa.Field:
-		return fmt.Sprintf(".%d;", v.Field) + load(v.Type()) + way
-	case *ssa.Index:
-		return elem(v.Index) + load(v.Type()) + way
-	case *ssa.Lookup:
-		return elem(v.Index) + load(pointedElem(x.Type())) + way
-	case *ssa.UnOp:
-		return load(v.Type()) + way
-	case *ssa.Extract:
-		if t, ok := v.Tuple.(*ssa.TypeAssert); ok && t.X == x {
-			return way
-		}
-		return "[];" + load(pointedElem(x.Type())) + way
-	case *ssa.Slice:
-		if low, ok := v.Low.(*ssa.Const); v.Low != nil && !(ok && low.Int64() == 0) {
-			if _, rest, ok := strings.Cut(way, ";"); ok && way[0] == '[' { // of another index
-				return "[];" + rest
-			}
-		}
-	}
-	return way
-}
-
-// pointedElem returns the type of the elements of a map or slice of type t.
-func pointedElem(t types.Type) types.Type {
-	if e, ok := t.Underlying().(interface{ Elem() types.Type }); ok {
-		return e.Elem()
-	}
-	return t
-}
-
-// copiesStruct reports whether the memory in v is found through a copy of a struct: in a variable, a result or an interface
-// that holds one.
-func copiesStruct(v ssa.Value) bool {
-	switch x := v.(type) {
-	case *ssa.Alloc:
-		return composite(pointee(x.Type()))
-	case *ssa.Call, *ssa.Extract, *ssa.Parameter, *ssa.TypeAssert:
-		return composite(x.Type())
-	case *ssa.MakeInterface:
-		return composite(x.X.Type())
-	}
-	return false
-}
-
-// after returns the name of what is reached by way, which has so many loads in it, from where the pointer v leads to.
-func (v seenValue) after(way string, loads int) string {
-	known := []string{v.at, v.behind, v.deep}
-	last := known[min(loads, len(known)-1)]
-	if last == "" {
-		return ""
-	}
-	for _, from := range known {
-		if from != "" {
-			return joined(from, way)
-		}
-		rest, ok := strings.CutPrefix(way, wayLoad)
-		if !ok {
-			break
-		}
-		way = rest
-	}
-	return joined(last, wayUnknown)
-}
-
-// joined returns the path from with the steps of way after it.
-func joined(from, way string) string {
-	if strings.HasSuffix(from, wayUnknown) {
-		return from
-	}
-	return from + way
-}
-
-// samePart returns the name for memory that may have either name: what they begin with, if they are not the same.
-func samePart(a, b string) string {
-	if a == "" || a == b {
-		return b
-	}
-	n := 0
-	for i := 0; i < len(a) && i < len(b) && a[i] == b[i]; i++ {
-		if a[i] == ';' {
-			n = i + 1
-		}
-	}
-	if n == 0 {
-		return givenMemory + wayUnknown
-	}
-	return joined(a[:n], wayUnknown)
-}
-
 // result is reach for result i of a call of a function of this package.
-func (s *seenSearch) result(f *seenFrame, call *ssa.Call, i, loads int, way string) (name string) {
+func (s *seenSearch) result(f *seenFrame, call *ssa.Call, i, loads int) (name string) {
 	s.returns(f, call, func(in *seenFrame, r *ssa.Return) bool {
 		if i >= len(r.Results) {
 			name = ""
@@ -858,15 +612,7 @@ func (s *seenSearch) result(f *seenFrame, call *ssa.Call, i, loads int, way stri
 		if c, ok := r.Results[i].(*ssa.Const); ok && c.IsNil() {
 			return true
 		}
-		if s.accessSearch == nil {
-			name = s.reach(in, r.Results[i], loads)
-			return name != ""
-		}
-		one := s.pointsAt(in, r.Results[i], 0).after(way, loads)
-		if one != "" {
-			one = samePart(name, one)
-		}
-		name = one
+		name = s.reach(in, r.Results[i], loads)
 		return name != ""
 	})
 	return name
@@ -909,7 +655,7 @@ func (s *seenSearch) funcAt(f *seenFrame, v ssa.Value, depth int) (out *seenFunc
 				continue
 			}
 		case *ssa.Alloc:
-			if val := onlyValue(x); val != nil {
+			if val := contents(x); val != nil {
 				v = val
 				continue
 			}
@@ -971,7 +717,7 @@ func (s *seenSearch) held(f *seenFrame, v ssa.Value) types.Type {
 				continue
 			}
 		case *ssa.Alloc:
-			if val := onlyValue(x); val != nil {
+			if val := contents(x); val != nil {
 				v = val
 				continue
 			}
@@ -1001,51 +747,23 @@ func (st *state) methodOf(t types.Type, pkg *types.Package, name string) *ssa.Fu
 
 // mayBeLocked reports whether something that keeps other goroutines out may be held where ins runs: a mutex, or whatever
 // a method called Lock or Acquire, a channel or an atomic exchange stands for, on some way to ins through its function.
-func (st *state) mayBeLocked(ins ssa.Instruction) bool { return st.mayBeHeld(ins, false) }
-
-// mayBeReadLocked is mayBeLocked for a read, for which a lock for reading is enough.
-func (st *state) mayBeReadLocked(ins ssa.Instruction) bool { return st.mayBeHeld(ins, true) }
-
-func (st *state) mayBeHeld(ins ssa.Instruction, read bool) bool {
+func (st *state) mayBeLocked(ins ssa.Instruction) bool {
 	if _, ok := ins.(*ssa.Go); ok {
 		return false
 	}
-	if st.underLock(ins, read) {
+	if st.underLock(ins) {
 		return true
 	}
 	b := ins.Block()
-	known := &st.lockedBefore
-	if read {
-		known = &st.readBefore
-	}
-	held := remember(known, b.Parent(), func() map[*ssa.BasicBlock]bool { return st.lockedAtBlocks(b.Parent(), read) })[b]
+	held := remember(&st.lockedBefore, b.Parent(), func() map[*ssa.BasicBlock]bool { return st.lockedAtBlocks(b.Parent()) })[b]
 	for _, i := range b.Instrs[:slices.Index(b.Instrs, ins)] {
-		held = st.stepFor(i, read).after(held)
+		held = st.holdStep(i).after(held)
 	}
 	return held
 }
 
-// stepFor is holdStep, and with read set also for locks that are only for reading.
-func (st *state) stepFor(ins ssa.Instruction, read bool) lockStep {
-	if c, ok := ins.(*ssa.Call); ok && read {
-		name := ""
-		if c.Call.IsInvoke() {
-			name = c.Call.Method.Name()
-		} else if callee := canonicalBodyFn(c.Call.StaticCallee()); callee != nil {
-			name = callee.Name()
-		}
-		switch name {
-		case "RLock", "TryRLock":
-			return stepLock
-		case "RUnlock":
-			return stepUnlock
-		}
-	}
-	return st.holdStep(ins)
-}
-
 // lockedAtBlocks returns the blocks of fn at whose start a lock may be held.
-func (st *state) lockedAtBlocks(fn *ssa.Function, read bool) map[*ssa.BasicBlock]bool {
+func (st *state) lockedAtBlocks(fn *ssa.Function) map[*ssa.BasicBlock]bool {
 	locked := map[*ssa.BasicBlock]bool{}
 	seen := map[*ssa.BasicBlock]bool{fn.Blocks[0]: true}
 	todo := []*ssa.BasicBlock{fn.Blocks[0]}
@@ -1054,7 +772,7 @@ func (st *state) lockedAtBlocks(fn *ssa.Function, read bool) map[*ssa.BasicBlock
 		todo = todo[:len(todo)-1]
 		held := locked[b]
 		for _, i := range b.Instrs {
-			held = st.stepFor(i, read).after(held)
+			held = st.holdStep(i).after(held)
 		}
 		for _, next := range b.Succs {
 			if !seen[next] || held && !locked[next] {
@@ -1185,8 +903,8 @@ func handsLock(t types.Type) bool {
 }
 
 // underLock reports whether a mutex that more than this call of the function may have is locked for writing where ins
-// runs, or with read set at all. What a deferred call or a goroutine does it does later.
-func (st *state) underLock(ins ssa.Instruction, read bool) bool {
+// runs. What a deferred call or a goroutine does it does later.
+func (st *state) underLock(ins ssa.Instruction) bool {
 	if st.guardSums == nil {
 		if st.noLockOps = st.noLockOps || !st.hasLockOps(st.globalFns); st.noLockOps {
 			return false
@@ -1197,7 +915,7 @@ func (st *state) underLock(ins ssa.Instruction, read bool) bool {
 		return false
 	}
 	for p, mode := range st.locksOf(st.ensureGuardSummaries(st.globalFns), ins.Parent())[ins] {
-		if _, own := p.root.(*ssa.Alloc); !own && (read || mode >= lockWrite) {
+		if _, own := p.root.(*ssa.Alloc); !own && mode >= lockWrite {
 			return true
 		}
 	}
