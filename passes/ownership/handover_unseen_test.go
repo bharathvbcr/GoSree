@@ -2206,8 +2206,11 @@ import "sync"
 
 type J struct {
 	Mu sync.Mutex
+	WG sync.WaitGroup
 	N  int
 }
+
+func (j *J) Wait() { j.WG.Wait() }
 
 type Putter interface{ Put(*J) }
 type Starter interface{ Start(*J) <-chan struct{} }
@@ -2229,6 +2232,11 @@ type Pool struct{ WG sync.WaitGroup }
 func (p *Pool) Put(j *chlib.J) { p.WG.Add(1); go func() { defer p.WG.Done(); j.N++ }() }
 func (p *Pool) Go(f func())    { p.WG.Add(1); go func() { defer p.WG.Done(); f() }() }
 func (p *Pool) Wait()          { p.WG.Wait() }
+
+type Joins struct{}
+
+func (Joins) Put(j *chlib.J) { j.WG.Add(1); go func() { defer j.WG.Done(); j.N++ }() }
+
 func (p *Pool) Start(j *chlib.J) <-chan struct{} {
 	done := make(chan struct{})
 	go func() { j.N++; close(done) }()
@@ -2247,6 +2255,7 @@ import (
 
 type server struct{ pool *chown.Pool }
 type embeds struct{ *chown.Pool }
+type joins = chown.Joins
 
 func check() error {
 	if len(os.Args) > 100 {
@@ -2296,6 +2305,52 @@ func c05(p *chown.Pool) (n int) {
 		n += j.N
 	}
 	return n
+}
+func c06(p *chown.Pool, js []*chlib.J) int {
+	chlib.Put(p, js[0])
+	if len(js) > 0 {
+		p.Wait()
+	}
+	return js[0].N
+}
+func c07(j *chlib.J) int {
+	chlib.Put(joins{}, j)
+	var x any = j
+	if w, ok := x.(interface{ Wait() }); ok {
+		w.Wait()
+	}
+	return j.N
+}
+func r04(p *chown.Pool, names []string) (int, error) {
+	j := &chlib.J{}
+	for _, name := range names {
+		if _, err := os.ReadFile(name); err != nil {
+			return 0, err
+		}
+		chlib.Put(p, j)
+	}
+	return j.N, nil // want "SAFE003"
+}
+func r05(p *chown.Pool) int {
+	j := &chlib.J{}
+	for i := range 3 {
+		if _, err := os.ReadFile(os.Args[i]); err != nil {
+			panic(err)
+		}
+		chlib.Put(p, j)
+	}
+	return j.N // want "SAFE003"
+}
+func c08(p *chown.Pool, names []string) int {
+	j := &chlib.J{}
+	for _, name := range names {
+		if name == "" {
+			p.Wait()
+			continue
+		}
+		chlib.Put(p, j)
+	}
+	return j.N // may be a race, but the last turn may have waited
 }
 func (s *server) r01() int {
 	j := &chlib.J{}
