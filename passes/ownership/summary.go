@@ -31,6 +31,10 @@ type CallForwardRule struct {
 	// Fails: the function returns an error only if this call has returned one, and it has made no other such call that
 	// returned none (forwarded.go). Only a fact says it.
 	Fails bool
+	// Else: the target is a method, and the function may wait for what that starts: it does something else with the value
+	// that it calls the method of, calls another one that it is given, or waits itself (doesElse in forwarded.go). Only a
+	// fact says it.
+	Else bool
 }
 
 // transferKind classifies how a callee parameter transfers ownership across a boundary.
@@ -815,7 +819,7 @@ func appendForwards(buf []byte, rules []CallForwardRule) []byte {
 	for _, r := range rules {
 		buf = binary.AppendUvarint(buf, uint64(r.TargetParam))
 		buf = appendStringBytes(buf, r.MethodName)
-		slot := uint64(r.Slot) << 3
+		slot := uint64(r.Slot) << 4
 		if r.Sure {
 			slot |= 1
 		}
@@ -824,6 +828,9 @@ func appendForwards(buf []byte, rules []CallForwardRule) []byte {
 		}
 		if r.Path != "" {
 			slot |= 4
+		}
+		if r.Else {
+			slot |= 8
 		}
 		buf = binary.AppendUvarint(buf, slot)
 		buf = binary.AppendUvarint(buf, uint64(r.ArgParam))
@@ -844,8 +851,8 @@ func readForwards(data []byte) ([]CallForwardRule, []byte, error) {
 	var out []CallForwardRule
 	for range r.number(uint64(len(data) / 4)) {
 		rule := CallForwardRule{TargetParam: r.number(1 << 20), MethodName: r.text()}
-		slot := r.number(1<<23 | 7)
-		rule.Slot, rule.Sure, rule.Fails = slot>>3, slot&1 != 0, slot&2 != 0
+		slot := r.number(1<<24 | 15)
+		rule.Slot, rule.Sure, rule.Fails, rule.Else = slot>>4, slot&1 != 0, slot&2 != 0, slot&8 != 0
 		rule.ArgParam = r.number(1 << 20)
 		if slot&4 != 0 {
 			rule.Path = r.text()
