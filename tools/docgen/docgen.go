@@ -110,6 +110,7 @@ var internalPkgDescriptions = map[string]string{
 	"sharedstd":     "Shared standard-library test loader and analysis harness",
 	"spawners":      "Shared catalog of callback-spawning standard-library functions",
 	"ssautil":       "Shared SSA traversal and root-resolution helpers",
+	"stdlib":        "GOROOT resolution and standard-library package classification",
 }
 
 // Collect derives canonical facts from the repository at repoRoot.

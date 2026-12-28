@@ -6,31 +6,15 @@ import (
 	"fmt"
 	"go/token"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
-	"sync"
-)
 
-var (
-	gorootOnce sync.Once
-	gorootVal  string
+	"github.com/bharathvbcr/gosree/internal/stdlib"
 )
 
 func resolveGOROOT() string {
-	gorootOnce.Do(func() {
-		if root := strings.TrimSpace(os.Getenv("GOROOT")); root != "" {
-			gorootVal = root
-			return
-		}
-		out, err := exec.Command("go", "env", "GOROOT").Output()
-		if err != nil {
-			return
-		}
-		gorootVal = strings.TrimSpace(string(out))
-	})
-	return gorootVal
+	return stdlib.ResolveGOROOT("")
 }
 
 func isUnderDir(path, dir string) bool {
@@ -249,10 +233,13 @@ func attestCgoGeneratedFile(filePath, pkgPath, cacheDir string, fingerprints ...
 // files emitted by cmd/cgo for genuine standard library packages. The error is one that left a
 // file of the primary invocation, which the go command would cache, without its attestation.
 func attestCgoOutputs(ca cgoArgs, cacheDir string, fingerprints ...string) error {
+	return attestCgoOutputsWithGOROOT(ca, resolveGOROOT(), cacheDir, fingerprints...)
+}
+
+func attestCgoOutputsWithGOROOT(ca cgoArgs, goroot, cacheDir string, fingerprints ...string) error {
 	if !ca.isAttestationCandidate() || cacheDir == "" || len(fingerprints) == 0 {
 		return nil
 	}
-	goroot := resolveGOROOT()
 	if goroot == "" {
 		return nil
 	}
@@ -387,11 +374,14 @@ func isAttestedCgoFile(filePath, pkgPath, cacheDir string, fingerprints ...strin
 //     for the package's name only counts next to a cgo output attested for ca.pkgPath. It holds
 //     no Go code, only the //go:cgo_ directives cgo derives from the package's object files.
 func isStandardLibrary(ca compileArgs, cacheDir string, fingerprints ...string) bool {
+	return isStandardLibraryWithGOROOT(ca, resolveGOROOT(), cacheDir, fingerprints...)
+}
+
+func isStandardLibraryWithGOROOT(ca compileArgs, goroot, cacheDir string, fingerprints ...string) bool {
 	if !ca.std || len(ca.goFiles) == 0 {
 		return false
 	}
 
-	goroot := resolveGOROOT()
 	if goroot == "" {
 		return false
 	}
@@ -432,47 +422,6 @@ func isToolchainCommand(goFiles []string, cleanRoot string) bool {
 	return true
 }
 
-func isStandardImportPath(path string) bool {
-	if path == "" {
-		return false
-	}
-	i := strings.Index(path, "/")
-	if i < 0 {
-		i = len(path)
-	}
-	elem := path[:i]
-	return !strings.Contains(elem, ".")
-}
-
 func isStdlibPackage(pkgPath, cleanRoot string) bool {
-	if pkgPath == "" || cleanRoot == "" || !isStandardImportPath(pkgPath) {
-		return false
-	}
-	if strings.HasPrefix(pkgPath, "/") || strings.HasSuffix(pkgPath, "/") {
-		return false
-	}
-	for _, seg := range strings.Split(pkgPath, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return false
-		}
-	}
-	srcRoot := filepath.Join(cleanRoot, "src")
-	stdDir := filepath.Join(srcRoot, filepath.FromSlash(pkgPath))
-	if stdDir == srcRoot || !isUnderDir(stdDir, srcRoot) {
-		return false
-	}
-	entries, err := os.ReadDir(stdDir)
-	if err != nil {
-		return false
-	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
-			return true
-		}
-	}
-	return false
+	return stdlib.IsPackage(pkgPath, cleanRoot)
 }

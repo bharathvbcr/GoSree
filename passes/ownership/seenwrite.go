@@ -434,9 +434,9 @@ func (s *seenSearch) one(f *seenFrame) *seenFrame {
 	return f
 }
 
-// contents returns the one value that the local variable cell ever holds, if all that is done with it besides is to load
+// soleContents returns the one value that the local variable cell ever holds, if all that is done with it besides is to load
 // it, or parts of it, here or in a literal. Else it returns nil.
-func contents(cell *ssa.Alloc) ssa.Value {
+func soleContents(cell *ssa.Alloc) ssa.Value {
 	var read func(v ssa.Value, whole bool) bool
 	read = func(v ssa.Value, whole bool) bool {
 		for _, r := range *v.Referrers() {
@@ -523,7 +523,7 @@ func (s *seenSearch) findReach(f *seenFrame, v ssa.Value, loads int) (name strin
 			leaf = given(pick(f.free, slices.Index(f.fn.FreeVars, x)))
 		case *ssa.Alloc:
 			if at.loads > 0 {
-				if val := contents(x); val != nil {
+				if val := soleContents(x); val != nil {
 					next(val, -1)
 					continue
 				}
@@ -655,7 +655,7 @@ func (s *seenSearch) funcAt(f *seenFrame, v ssa.Value, depth int) (out *seenFunc
 				continue
 			}
 		case *ssa.Alloc:
-			if val := contents(x); val != nil {
+			if val := soleContents(x); val != nil {
 				v = val
 				continue
 			}
@@ -717,7 +717,7 @@ func (s *seenSearch) held(f *seenFrame, v ssa.Value) types.Type {
 				continue
 			}
 		case *ssa.Alloc:
-			if val := contents(x); val != nil {
+			if val := soleContents(x); val != nil {
 				v = val
 				continue
 			}

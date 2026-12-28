@@ -7,9 +7,6 @@ import (
 	"go/token"
 	"go/types"
 	"maps"
-	"os"
-	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -21,6 +18,7 @@ import (
 	"github.com/bharathvbcr/gosree/internal/kinds"
 	"github.com/bharathvbcr/gosree/internal/spawners"
 	"github.com/bharathvbcr/gosree/internal/ssautil"
+	"github.com/bharathvbcr/gosree/internal/stdlib"
 )
 
 // The alias analysis is per-function Steensgaard unification: every pointer-bearing SSA value has a
@@ -3425,7 +3423,7 @@ func (st *state) withoutCopies(fn *ssa.Function, s *summary) *summary {
 	}
 	c := *s
 	c.links = slices.DeleteFunc(mergeLinks(s.links, s.leftOut), func(l Link) bool {
-		return l.A != l.B && (st.onlyCopies(fn, l.A, nil) || st.onlyCopies(fn, l.B, nil))
+		return l.A != l.B && (st.onlyCopies(fn, l.A) || st.onlyCopies(fn, l.B))
 	})
 	c.leftOut = nil
 	return &c
@@ -3470,7 +3468,7 @@ func (st *state) fieldsAllNil(v ssa.Value, at ssa.Instruction) bool {
 
 // onlyCopies reports whether parameter i of fn is a slice whose elements lead to no memory, and fn does no more with
 // it than to read and copy them, as (*strings.Builder).Write does. The graph takes the copy for the slice.
-func (st *state) onlyCopies(fn *ssa.Function, i int, seen []*ssa.Function) bool {
+func (st *state) onlyCopies(fn *ssa.Function, i int) bool {
 	fn = fillBody(fn)
 	if len(fn.Blocks) == 0 { // and no Params
 		strict, k := st.summary(fn).strict, i
@@ -3480,9 +3478,17 @@ func (st *state) onlyCopies(fn *ssa.Function, i int, seen []*ssa.Function) bool 
 		return i < len(strict) && strict[i] == strictClean && k >= 0 && k < fn.Signature.Params().Len() &&
 			st.plainSlice(fn.Signature.Params().At(k).Type())
 	}
-	if i >= len(fn.Params) || slices.Contains(seen, fn) || !st.plainSlice(fn.Params[i].Type()) {
+	if i >= len(fn.Params) || !st.plainSlice(fn.Params[i].Type()) {
 		return false
 	}
+	p := fn.Params[i]
+	if copies, ok := st.copies[p]; ok {
+		return copies
+	}
+	if st.copies == nil {
+		st.copies = map[*ssa.Parameter]bool{}
+	}
+	st.copies[p] = false              // for a function that calls itself
 	var copied func(v ssa.Value) bool // v is the slice, or a part of it
 	copied = func(v ssa.Value) bool {
 		return !slices.ContainsFunc(*v.Referrers(), func(ref ssa.Instruction) bool {
@@ -3499,12 +3505,13 @@ func (st *state) onlyCopies(fn *ssa.Function, i int, seen []*ssa.Function) bool 
 					return b.Name() == "append" && k == 0
 				}
 				callee := ref.Call.StaticCallee()
-				return callee == nil || k < 0 || slices.Contains(ref.Call.Args[k+1:], v) || !st.onlyCopies(callee, k, append(seen, fn))
+				return callee == nil || k < 0 || slices.Contains(ref.Call.Args[k+1:], v) || !st.onlyCopies(callee, k)
 			}
 			return true
 		})
 	}
-	return copied(fn.Params[i])
+	st.copies[p] = copied(p)
+	return st.copies[p]
 }
 
 // plainSlice reports whether t is a slice whose elements lead to no memory.
@@ -4124,14 +4131,7 @@ func isStdlibPkgPath(pkgPath string) bool {
 	if v, ok := stdlibPkgCache.Load(pkgPath); ok {
 		return v.(bool)
 	}
-	//lint:ignore SA1019 matches the active Go toolchain stdlib root without spawning a subprocess per package
-	root := runtime.GOROOT()
-	isStd := false
-	if root != "" {
-		if info, err := os.Stat(filepath.Join(root, "src", filepath.FromSlash(pkgPath))); err == nil && info.IsDir() {
-			isStd = true
-		}
-	}
+	isStd := stdlib.IsPackage(pkgPath, stdlib.ResolveGOROOT(""))
 	stdlibPkgCache.Store(pkgPath, isStd)
 	return isStd
 }

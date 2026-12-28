@@ -290,8 +290,10 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 				out.addInstr(w)
 			}
 		}
-		for _, w := range st.waitsAround(g, fn, recv, sp) {
-			out.addInstr(w)
+		if !st.makesOther(fg) {
+			for _, w := range st.waitsAround(g, fn, recv, sp) {
+				out.addInstr(w)
+			}
 		}
 	}
 	// The function that starts mc is plain, so what else it is given is at most used for simple fields. Those
@@ -383,6 +385,25 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 		}
 	}
 	return out
+}
+
+// makesOther reports whether the function of g makes a function value that uses what it captured and is neither run as a
+// part of it nor deferred. A goroutine may run that later: the region does not show it if it only writes a plain field.
+func (st *state) makesOther(g *graph) bool {
+	found := false
+	for _, fn := range g.funcs() {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			mc, ok := ins.(*ssa.MakeClosure)
+			if !ok || g.inlinedMCs[mc] || found {
+				return
+			}
+			found = slices.ContainsFunc(*mc.Referrers(), func(ref ssa.Instruction) bool {
+				d, deferred := ref.(*ssa.Defer)
+				return !deferred || d.Call.Value != mc || slices.Contains(d.Call.Args, ssa.Value(mc))
+			}) || st.makesOther(st.graphOf(mc.Fn.(*ssa.Function)))
+		})
+	}
+	return found
 }
 
 // waitsAround returns the calls that wait for the callback that sp starts on the group recv in fn, a literal inlined
