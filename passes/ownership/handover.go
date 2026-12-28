@@ -783,7 +783,7 @@ func (st *state) checkHandover(call *ssa.Call, h handedTo) {
 	_, has := errorOf(call)
 	same := st.loadsOfSame(call, h.v)
 	st.transferMuted, st.transferAt = false, call.Pos()
-	st.usesAfter(call, !has, func(ins ssa.Instruction, done bool) (on, stop bool) {
+	st.usesAfter(call, h.arg, !has, func(ins ssa.Instruction, done bool) (on, stop bool) {
 		if v, ok := ins.(ssa.Value); ok && (v == h.v || same.from[v]) {
 			return false, false // in the next turn of a loop this is another value
 		}

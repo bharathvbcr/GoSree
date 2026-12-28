@@ -282,7 +282,7 @@ func (st *state) doesElseIn(fn *ssa.Function, r CallForwardRule, open map[ruleOf
 				return
 			}
 			callee := canonicalBodyFn(cc.StaticCallee())
-			if _, builtin := cc.Value.(*ssa.Builtin); callee == nil && !builtin && !cc.IsInvoke() || callee != nil && waitsElsewhere(callee, cc.Args) {
+			if _, builtin := cc.Value.(*ssa.Builtin); callee == nil && !builtin && !cc.IsInvoke() && !fromContext(cc.Value) || callee != nil && waitsElsewhere(callee, cc.Args) {
 				found = true // a function that is found in a field, say
 				return
 			}
@@ -329,6 +329,19 @@ func waitsItself(ins ssa.Instruction) bool {
 		}
 	}
 	return false
+}
+
+// fromContext reports whether v is a function that package context has returned, such as a context.CancelFunc.
+func fromContext(v ssa.Value) bool {
+	if x, ok := v.(*ssa.Extract); ok {
+		v = x.Tuple
+	}
+	call, ok := v.(*ssa.Call)
+	if !ok {
+		return false
+	}
+	fn := call.Call.StaticCallee()
+	return fn != nil && fn.Pkg != nil && fn.Pkg.Pkg.Path() == "context"
 }
 
 // waitsElsewhere reports whether fn is a function of another package, other than sync, that is given something to wait for.
