@@ -13,6 +13,7 @@ This directory holds benchmark methodology and recorded results.
 - [`internal/gusseterr/bench_test.go`](../../internal/gusseterr/bench_test.go) — `BenchmarkSolvePackageAB` frame-size crossover and execution-mode A/B suite comparing `GoOracle` and `RustGusset`.
 - [`rust/gosree-errsolve/benches/solver.rs`](../../rust/gosree-errsolve/benches/solver.rs) — Pure-Rust `benchstat`-compatible microbenchmarks on adversarial call graphs and synthetic multi-function CFGs.
 - [`passes/errcheck/bench_test.go`](../../passes/errcheck/bench_test.go) — End-to-end `passes/errcheck` SSA lowering and solving benchmarks on generated Go packages.
+- [`passes/errcheck/real_corpus_bench_test.go`](../../passes/errcheck/real_corpus_bench_test.go) — `BenchmarkSafeErrRealCorpusAB`, the same comparison on a fixed set of GoSree's own packages.
 
 ## 1. Frame-Size Crossover Sweep (`BenchmarkSolvePackageAB`)
 
