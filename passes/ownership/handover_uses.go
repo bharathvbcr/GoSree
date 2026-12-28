@@ -318,6 +318,14 @@ func (st *state) onlyIfThere(cond ssa.Value, call *ssa.Call) bool {
 			if a == v {
 				return true
 			}
+			if x, ok := a.(*ssa.UnOp); ok && x.Op == token.MUL { // s.p
+				if y, ok := v.(*ssa.UnOp); ok && y.Op == token.MUL {
+					root, path := st.rootAndPath(x.X)
+					if other, at := st.rootAndPath(y.X); path != "" && root == other && path == at {
+						return true
+					}
+				}
+			}
 			if l, ok := a.(*ssa.UnOp); ok && l.Op == token.MUL {
 				a = l.X
 			}
@@ -352,7 +360,8 @@ func (st *state) onlyIfThere(cond ssa.Value, call *ssa.Call) bool {
 // waitUntil returns the blocks where the sides of the branch at the end of b have met, if one of them may wait before.
 func (st *state) waitUntil(f *handoverFlow, b *ssa.BasicBlock) []bool {
 	n := len(f.fn.Blocks)
-	one, other := blocksFrom(f.fn, b.Succs[:1], nil), blocksFrom(f.fn, b.Succs[1:], nil)
+	turn := func(x *ssa.BasicBlock) bool { return x == b || turnsAt(x, b) } // in another turn every block is reached
+	one, other := blocksFrom(f.fn, b.Succs[:1], turn), blocksFrom(f.fn, b.Succs[1:], turn)
 	both, waits := make([]bool, n), false
 	for i, x := range f.fn.Blocks {
 		both[i] = one[i] && other[i]
