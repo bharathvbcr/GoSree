@@ -156,7 +156,7 @@ func buildStructuredPackageFromBytes(data []byte) []gusseterr.FuncIR {
 			slotFlags[s] = r.u8() & (gusseterr.SlotIsError | gusseterr.SlotInitMayNilParam | gusseterr.SlotInitWritable)
 		}
 
-		nTuples := 1 + r.intN(4)
+		nTuples := r.intN(5)
 		tuples := make([]gusseterr.TupleMeta, nTuples)
 		for ti := range nTuples {
 			tf := r.u8() & (gusseterr.TupleErrBlanked | gusseterr.TupleIORead)
@@ -227,6 +227,9 @@ func buildStructuredPackageFromBytes(data []byte) []gusseterr.FuncIR {
 				case gusseterr.OpUnhandledErr:
 					ops = append(ops, gusseterr.OpIR{Kind: gusseterr.OpUnhandledErr, SiteID: siteSeq})
 				case gusseterr.OpBindTuple:
+					if nTuples == 0 {
+						continue
+					}
 					tid := uint32(r.intN(nTuples))
 					nComp := 1 + r.intN(3)
 					comps := make([]uint32, nComp)
