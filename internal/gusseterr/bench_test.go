@@ -44,7 +44,7 @@ func BenchmarkSolvePackageAB(b *testing.B) {
 		nFuncs int
 		blocks int
 	}{
-		// Inline frames (<= maxInlineFrame = 4096 B -> Gusset h.Call):
+		// Inline frames (<= gusset.MaxInlineBytes = 4096 B):
 		{"TinyPkg_1Func", 1, 4},       // 271 B
 		{"SmallPkg_5Funcs", 5, 8},     // 2,045 B (~2.0 KB)
 		{"InlinePkg_12Funcs", 12, 10}, // 3,701 B (~3.7 KB)
@@ -52,7 +52,7 @@ func BenchmarkSolvePackageAB(b *testing.B) {
 		{"SmallPkg_4Funcs", 4, 12},
 		{"SmallPkg_8Funcs", 8, 12},
 		{"SmallPkg_10Funcs", 10, 12},
-		// Buffer frames (> maxInlineFrame = 4096 B -> Gusset h.CallBuffer):
+		// Frames gusset copies into a Rust buffer (> 4096 B):
 		{"Crossover8K_18Funcs", 18, 12},  // 8,460 B (~8.5 KB)
 		{"Crossover16K_28Funcs", 28, 16}, // 16,207 B (~16.2 KB)
 		{"MediumPkg_50Funcs", 50, 16},    // 28,904 B (~28.9 KB)
