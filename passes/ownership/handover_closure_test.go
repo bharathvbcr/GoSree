@@ -1,6 +1,7 @@
 package ownership
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -764,32 +765,276 @@ func r25() { var w W; lib.Apply(startJ, &w.J); func() { w.J.N++ }() } // want "S
 	analysistest.Run(t, dir, Analyzer, "handed/fields")
 }
 
-// Nothing races on an argument that is safe to share, so it is not recorded, as for the string of io.WriteString.
-func TestHandoverOfSharedValueIsNotExported(t *testing.T) {
+// TestHelperTakesFieldAddress: the helper of another package itself takes the address of a field or an element of its
+// argument, and hands that on (handover.path). Functions c.. have no race, as go test -race confirms, or start nothing
+// for certain; those named r.. have one.
+func TestHelperTakesFieldAddress(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
-		"hos/s.go": `package hos
+		"handed/lib/l.go": handedLib,
+		"handed/own/o.go": handedOwn,
+		"handed/parts/p.go": `package parts
 
-type W interface{ Write(n string, b []byte) }
+import (
+	"errors"
+	"sync/atomic"
 
-func Both(w W, n string, b []byte) { w.Write(n, b) }
+	"handed/lib"
+)
+
+type J = lib.J
+type In struct{ J, Q J }
+type W struct {
+	N  int
+	J  J
+	J2 J
+	P  *J
+	A  [2]J
+	S  []J
+	In In
+	C  atomic.Int64
+}
+type G[T any] struct{ K, V T }
+
+func New() *W { return &W{P: &J{}, S: make([]J, 2)} }
+
+func Put(p lib.Putter, w *W)          { p.Put(&w.J) }
+func Put2(p lib.Putter, w *W)         { Put(p, w) }
+func PutIn(p lib.Putter, w *W)        { putIn(p, &w.In) }
+func putIn(p lib.Putter, i *In)       { p.Put(&i.J) }
+func PutP(p lib.Putter, w *W)         { p.Put(w.P) }
+func PutA(p lib.Putter, w *W)         { p.Put(&w.A[1]) }
+func PutAt(p lib.Putter, w *W, i int) { p.Put(&w.A[i]) }
+func PutS(p lib.Putter, s []J)        { p.Put(&s[0]) }
+func PutBoth(p lib.Putter, w *W)      { p.Put(&w.J); p.Put(&w.J2) }
+func PutCopy(p lib.Putter, w *W)      { v := *w; p.Put(&v.J) }
+func PutVal(p lib.Putter, w W)        { p.Put(&w.J) }
+func PutNew(p lib.Putter, w *W)       { w = New(); p.Put(&w.J) }
+func PutIf(p lib.Putter, w *W, b bool) {
+	if b {
+		p.Put(&w.J)
+	}
+}
+func PutPlain(p lib.Putter, j *J)          { lib.Put(p, j) }
+func PutViaLib(p lib.Putter, w *W)         { lib.Put(p, &w.J) }
+func Apply(f func(*J), w *W)               { f(&w.J) }
+func ApplyN(f func(*int), w *W)            { f(&w.N) }
+func ApplyC(f func(*atomic.Int64), w *W)   { f(&w.C) }
+func ApplyG[T any](f func(*T), g *G[T])    { f(&g.V) }
+func StartStop(start, stop func(*J), w *W) { start(&w.J); stop(&w.J) }
+func Try(p lib.Trier, w *W) error {
+	if w == nil {
+		return errors.New("nil")
+	}
+	return p.Try(&w.J)
+}
+`,
+		"handed/helper/a.go": `package helper
+
+import (
+	"sync"
+	"sync/atomic"
+
+	"handed/lib"
+	"handed/own"
+	"handed/parts"
+)
+
+type J = parts.J
+
+var wg sync.WaitGroup
+
+func startJ(j *J)            { wg.Go(func() { j.N++ }) } // want "SAFE002"
+func startRead(j *J)         { wg.Go(func() { println(j.N) }) } // want "SAFE002"
+func startN(n *int)          { wg.Go(func() { *n++ }) } // want "SAFE002"
+func startC(n *atomic.Int64) { wg.Go(func() { n.Add(1) }) }
+
+type Outer struct {
+	M, K int
+	W    parts.W
+}
+
+func c01() {
+	w, p := parts.New(), &own.Pool{}
+	parts.Put(p, w)
+	w.J.M++
+	w.N++
+	w.J2.N++
+	w.P = nil
+	p.Wait()
+	w.J.N++
+}
+func c02() { w, p := parts.New(), &own.Pool{}; parts.Put2(p, w); w.J2.N++; p.Wait() }
+func c03() {
+	w, p := parts.New(), &own.Pool{}
+	parts.PutIn(p, w)
+	w.In.Q.N++
+	w.J.N++
+	w.In.J.M++
+	p.Wait()
+}
+func c04() { w, p := parts.New(), &own.Pool{}; parts.PutP(p, w); w.P = nil; w.J.N++; p.Wait() }
+func c05() { w, p := parts.New(), &own.Pool{}; parts.PutA(p, w); w.A[0].N++; w.J.N++; p.Wait() }
+func c06() { w, p := parts.New(), &own.Pool{}; parts.PutAt(p, w, 1); w.A[0].N++; w.N++; p.Wait() }
+func c07() { w, p := parts.New(), &own.Pool{}; parts.PutS(p, w.S); w.S[1].N++; w.S = nil; p.Wait() }
+func c08() {
+	w, p := parts.New(), &own.Pool{}
+	parts.PutBoth(p, w)
+	w.N++
+	w.J.M++
+	w.J2.M++
+	p.Wait()
+}
+func c09() { w, p := parts.New(), &own.Pool{}; parts.PutCopy(p, w); w.J.N++; p.Wait() }
+func c10() { w, p := parts.New(), &own.Pool{}; parts.PutNew(p, w); w.J.N++; p.Wait() }
+func c11() { w, p := parts.New(), &own.Pool{}; parts.PutIf(p, w, false); w.J.N++; p.Wait() }
+func c12() { w := parts.New(); parts.Apply(startJ, w); w.J2.N++; wg.Wait(); w.J.N++ }
+func c13() { w := parts.New(); parts.Apply(startRead, w); println(w.J.N); w.J.M++; wg.Wait() }
+func c14() { w := parts.New(); parts.ApplyN(startN, w); w.J.N++; wg.Wait() }
+func c15() { w := parts.New(); parts.ApplyC(startC, w); w.C.Add(1); println(w.C.Load()); wg.Wait() }
+func c16() { g := &parts.G[J]{}; parts.ApplyG(startJ, g); g.K.N++; g.V.M++; wg.Wait() }
+func c17() { w := parts.New(); parts.StartStop(startJ, func(*J) { wg.Wait() }, w); w.J.N++ }
+func c18() {
+	w, p := parts.New(), &own.Pool{Closed: true}
+	if err := parts.Try(p, w); err != nil {
+		w.J.N++
+	}
+	p.Wait()
+}
+func c19() { w, p := parts.New(), &own.Pool{Closed: true}; _ = parts.Try(p, w); w.J.N++; p.Wait() }
+func c20() { w, p := parts.New(), &own.Sync{}; parts.Put(p, w); w.J.N++ }
+func c21() {
+	o, p := &Outer{W: *parts.New()}, &own.Pool{}
+	parts.Put(p, &o.W)
+	o.M++
+	o.W.N++
+	o.W.J2.N++
+	p.Wait()
+}
+func c22() { w, v, p := parts.New(), parts.New(), &own.Pool{}; parts.Put(p, w); w = v; w.J.N++; p.Wait() }
+func c23() {
+	for range 3 {
+		w := parts.New()
+		w.J.N++
+		parts.Apply(startJ, w)
+	}
+	wg.Wait()
+}
+func c24()              { w, p := parts.New(), &own.Pool{}; parts.PutViaLib(p, w); w.J2.N++; w.J.S = ""; p.Wait() }
+func c25()              { w := parts.New(); parts.Apply(startJ, w); lib.Apply(startJ, &w.J2); wg.Wait() }
+func c26(q lib.Putter) { w := parts.New(); parts.Put(q, w); w.J.N++ }
+
+func r01() { w, p := parts.New(), &own.Pool{}; parts.Put(p, w); w.J.N++ } // want "SAFE003: .* on a goroutine"
+func r02() { w, p := parts.New(), &own.Pool{}; parts.Put2(p, w); w.J.N++ } // want "SAFE003: .* on a goroutine"
+func r03() { w, p := parts.New(), &own.Pool{}; parts.PutIn(p, w); w.In.J.N++ } // want "SAFE003: .* on a goroutine"
+func r04() { w, p := parts.New(), &own.Pool{}; parts.PutA(p, w); w.A[1].N++ } // want "SAFE003: .* on a goroutine"
+func r05() {
+	w, p := parts.New(), &own.Pool{}
+	parts.PutS(p, w.S[:2])
+	s := make([]J, 1)
+	parts.PutS(p, s)
+	s[0].N++ // want "SAFE003: .* on a goroutine"
+}
+func r06() { w, p := parts.New(), &own.Pool{}; parts.PutBoth(p, w); w.J2.N++ } // want "SAFE003: .* on a goroutine"
+func r07() { w, p := parts.New(), &own.Pool{}; parts.PutBoth(p, w); w.J.N++ } // want "SAFE003: .* on a goroutine"
+func r08() { w := parts.New(); parts.Apply(startJ, w); w.J = J{} } // want "SAFE003: .* on a goroutine"
+func r09() { w := parts.New(); parts.Apply(startJ, w); parts.Apply(startJ, w) } // want "SAFE003: .* on a goroutine"
+func r10() { w := parts.New(); parts.ApplyN(startN, w); w.N++ } // want "SAFE003: .* on a goroutine"
+func r11() { g := &parts.G[J]{}; parts.ApplyG(startJ, g); g.V.N++ } // want "SAFE003: .* on a goroutine"
+func r12() {
+	w, p := parts.New(), &own.Pool{}
+	if err := parts.Try(p, w); err != nil {
+		return
+	}
+	w.J.N++ // want "SAFE003: .* on a goroutine"
+}
+func r13() { o, p := &Outer{W: *parts.New()}, &own.Pool{}; parts.Put(p, &o.W); o.W.J.N++ } // want "SAFE003: .* on a goroutine"
+func r14() { w, p := parts.New(), &own.Pool{}; parts.PutViaLib(p, w); w.J.N++ } // want "SAFE003: .* on a goroutine"
+func r15() { w := parts.New(); parts.Apply(startJ, w); lib.Apply(startJ, &w.J) } // want "SAFE003: .* on a goroutine"
+func r16() { w := parts.New(); parts.Apply(startRead, w); w.J.N++ } // want "SAFE003: .* on a goroutine"
+func r17() { var w parts.W; parts.Apply(startJ, &w); println(w.J.N) } // want "SAFE003: .* on a goroutine"
 `,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	var got []CallForwardRule
+	analysistest.Run(t, dir, Analyzer, "handed/helper")
+}
+
+// TestHandoverLimit: helpers that call each other with both halves of their argument hand over twice as much at each
+// level. Of one that hands over more than handoverLimit nothing is known.
+func TestHandoverLimit(t *testing.T) {
+	var lib strings.Builder
+	lib.WriteString("package tree\n\ntype T0 struct{ N int }\ntype P interface{ Put(*T0) }\n\nfunc H0(p P, t *T0) { p.Put(t) }\n")
+	for k := 1; k <= 12; k++ {
+		fmt.Fprintf(&lib, "\ntype T%d struct{ L, R T%d }\n\nfunc H%d(p P, t *T%d) { H%d(p, &t.L); H%d(p, &t.R) }\n", k, k-1, k, k, k-1, k-1)
+	}
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"tree/t.go": lib.String(),
+		"limit/a.go": `package limit
+
+import (
+	"sync"
+	"tree"
+)
+
+type pool struct{ wg sync.WaitGroup }
+
+func (p *pool) Put(t *tree.T0) { p.wg.Go(func() { t.N++ }) } // want Put:"ownership summary" "SAFE002"
+
+func at()    { p, t := &pool{}, &tree.T8{}; tree.H8(p, t); t.L = tree.T7{} } // want "SAFE003: .* on a goroutine"
+func above() { p, t := &pool{}, &tree.T9{}; tree.H9(p, t); t.L = tree.T8{} }
+func far()   { p, t := &pool{}, &tree.T12{}; tree.H12(p, t); t.L = tree.T11{} }
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, Analyzer, "limit")
+}
+
+// Nothing races on an argument that is safe to share, so it is not recorded, as for the string of io.WriteString.
+func TestHandoverOfSharedValueIsNotExported(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"hos/s.go": `package hos
+
+import "sync/atomic"
+
+type W interface{ Write(n string, b []byte) }
+
+func Both(w W, n string, b []byte) { w.Write(n, b) }
+
+type T struct {
+	N atomic.Int64
+	B []byte
+}
+type U interface{ Use(n *atomic.Int64, b *[]byte) }
+
+func Parts(u U, t *T) { u.Use(&t.N, &t.B) }
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	got := map[string][]CallForwardRule{}
 	for _, r := range analysistest.Run(quiet{}, dir, Analyzer, "hos") {
 		for obj, facts := range r.Facts {
 			for _, f := range facts {
-				if f, ok := f.(*FuncFact); ok && obj != nil && obj.Name() == "Both" {
-					got = f.CallForwards
+				if f, ok := f.(*FuncFact); ok && obj != nil {
+					got[obj.Name()] = f.CallForwards
 				}
 			}
 		}
 	}
-	if want := []CallForwardRule{{TargetParam: 0, MethodName: "Write", Slot: 1, ArgParam: 2, Sure: true}}; !slices.Equal(got, want) {
-		t.Errorf("got %+v, want %+v", got, want)
+	for name, want := range map[string]CallForwardRule{
+		"Both":  {TargetParam: 0, MethodName: "Write", Slot: 1, ArgParam: 2, Sure: true},
+		"Parts": {TargetParam: 0, MethodName: "Use", Slot: 1, ArgParam: 1, Path: ".1;", Sure: true},
+	} {
+		if !slices.Equal(got[name], []CallForwardRule{want}) {
+			t.Errorf("%s: got %+v, want %+v", name, got[name], want)
+		}
 	}
 }
 

@@ -22,6 +22,9 @@ type CallForwardRule struct {
 	MethodName  string
 	Slot        int
 	ArgParam    int
+	// Path, if not empty, says that it is not the argument but the address of what is at Path from it (pathFrom) that is
+	// forwarded, as in p.Put(&w.J). Only a fact says it, it is Sure then, and only handover.go looks at such a rule.
+	Path string
 	// Sure: whenever the function returns no error it has made this call, which has returned none either, and
 	// nothing on the way may have waited (handover.go). Only a fact says it.
 	Sure bool
@@ -794,17 +797,28 @@ func appendForwards(buf []byte, rules []CallForwardRule) []byte {
 	for _, r := range rules {
 		buf = binary.AppendUvarint(buf, uint64(r.TargetParam))
 		buf = appendStringBytes(buf, r.MethodName)
-		slot := uint64(r.Slot) << 2
+		slot := uint64(r.Slot) << 3
 		if r.Sure {
 			slot |= 1
 		}
 		if r.Fails {
 			slot |= 2
 		}
+		if r.Path != "" {
+			slot |= 4
+		}
 		buf = binary.AppendUvarint(buf, slot)
 		buf = binary.AppendUvarint(buf, uint64(r.ArgParam))
+		if r.Path != "" {
+			buf = appendStringBytes(buf, r.Path)
+		}
 	}
 	return buf
+}
+
+// wholeForwards returns the rules that forward an argument itself, not a part of it.
+func wholeForwards(rules []CallForwardRule) []CallForwardRule {
+	return slices.DeleteFunc(slices.Clone(rules), func(r CallForwardRule) bool { return r.Path != "" })
 }
 
 func readForwards(data []byte) ([]CallForwardRule, []byte, error) {
@@ -812,9 +826,13 @@ func readForwards(data []byte) ([]CallForwardRule, []byte, error) {
 	var out []CallForwardRule
 	for range r.number(uint64(len(data) / 4)) {
 		rule := CallForwardRule{TargetParam: r.number(1 << 20), MethodName: r.text()}
-		slot := r.number(1<<22 | 3)
-		rule.Slot, rule.Sure, rule.Fails = slot>>2, slot&1 != 0, slot&2 != 0
+		slot := r.number(1<<23 | 7)
+		rule.Slot, rule.Sure, rule.Fails = slot>>3, slot&1 != 0, slot&2 != 0
 		rule.ArgParam = r.number(1 << 20)
+		if slot&4 != 0 {
+			rule.Path = r.text()
+			r.bad = r.bad || rule.Path == ""
+		}
 		out = append(out, rule)
 	}
 	if r.bad {
@@ -1359,7 +1377,7 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		freshResult:      f.FreshResult,
 		links:            f.Links,
 		acquires:         f.Acquires,
-		callForwards:     f.CallForwards,
+		callForwards:     wholeForwards(f.CallForwards),
 		chanReleaseParam: f.ChanReleases,
 		futureInit:       f.FutureInit,
 		futureWait:       f.FutureWait,
