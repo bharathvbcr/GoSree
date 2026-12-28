@@ -227,7 +227,7 @@ func (st *state) waitsBetween(f *handoverFlow, b, next *ssa.BasicBlock, call *ss
 }
 
 // usesAfter calls visit for the instructions that may be executed after call, up to those for which on is false, and
-// until stop is. done says that call has returned no error, which it is at the start if there is none.
+// until stop is. arg is the argument that call hands over. done says that call has returned no error, which it is at the start if there is none.
 //
 // Each way there takes one branch at most of which it is not known that it is taken: of two, one may exclude the other,
 // as in if b { p.Wait() }; if b { j.N++ }. If the call itself is made under a condition there is no other branch, since
@@ -237,7 +237,7 @@ func (st *state) waitsBetween(f *handoverFlow, b, next *ssa.BasicBlock, call *ss
 //
 // A loop that may wait is taken to do so (waitsBetween), also one around the call that does not make it in every turn, and so is what is only done if there is something to wait for
 // (onlyIfThere).
-func (st *state) usesAfter(call *ssa.Call, done bool, visit func(ins ssa.Instruction, done bool) (on, stop bool)) {
+func (st *state) usesAfter(call *ssa.Call, arg int, done bool, visit func(ins ssa.Instruction, done bool) (on, stop bool)) {
 	type at struct {
 		b             *ssa.BasicBlock
 		done, decided bool
@@ -278,7 +278,7 @@ next:
 				continue
 			} else {
 				w.decided = true
-				if !flow.leavesLoopOf(call.Block(), w.b) && st.onlyIfThere(branch.Cond, call) {
+				if !flow.leavesLoopOf(call.Block(), w.b) && st.onlyIfThere(branch.Cond, call, arg) {
 					w.until = w.b
 					if meet[w.b] == nil {
 						meet[w.b] = st.waitUntil(flow, w.b)
@@ -287,7 +287,7 @@ next:
 			}
 		}
 		for _, b := range slices.Backward(to) {
-			if l := cond.turn; l != nil && !l.blocks[b.Index] && (w.b == l.head || w.b.Comment == "rangeint.loop") {
+			if l := cond.turn; l != nil && l.blocks[w.b.Index] && !l.blocks[b.Index] && (w.b == l.head || w.b.Comment == "rangeint.loop") {
 				if !turnAsked {
 					turnAsked, turnWaits = true, st.mayWaitBeside(flow, l, call)
 				}
@@ -309,10 +309,10 @@ next:
 	}
 }
 
-// onlyIfThere reports whether cond asks if there is something that can be waited for: whether an argument of call is nil,
+// onlyIfThere reports whether cond asks if there is something that can be waited for: whether an argument of call, other than arg, is nil,
 // has another method or is in the map that it was found in, or whether the slice or map that it is an element of is empty.
 // The same goes for what is never nil, such as a method value.
-func (st *state) onlyIfThere(cond ssa.Value, call *ssa.Call) bool {
+func (st *state) onlyIfThere(cond ssa.Value, call *ssa.Call, arg int) bool {
 	from := func(v ssa.Value) ssa.Value {
 		for {
 			switch x := v.(type) {
@@ -329,9 +329,10 @@ func (st *state) onlyIfThere(cond ssa.Value, call *ssa.Call) bool {
 			}
 		}
 	}
+	others := slices.Delete(slices.Clone(call.Call.Args), arg, arg+1)
 	same := func(v ssa.Value) bool {
 		v = from(v)
-		return slices.ContainsFunc(call.Call.Args, func(a ssa.Value) bool {
+		return slices.ContainsFunc(others, func(a ssa.Value) bool {
 			a = from(a)
 			if a == v {
 				return true
@@ -363,7 +364,10 @@ func (st *state) onlyIfThere(cond ssa.Value, call *ssa.Call) bool {
 	}
 	switch x := cond.(type) {
 	case *ssa.Extract:
-		return same(x.Tuple)
+		switch x.Tuple.(type) {
+		case *ssa.TypeAssert, *ssa.Lookup: // not what a call returns next to the pool
+			return same(x.Tuple)
+		}
 	case *ssa.BinOp:
 		for _, v := range []ssa.Value{x.X, x.Y} {
 			if isNilCheck(x, v) && (same(v) || neverNil(st.valueOf(v))) {

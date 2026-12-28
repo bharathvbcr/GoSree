@@ -1131,6 +1131,11 @@ func c12() {
 	j.N++
 }
 
+func mk() (*J, bool)         { return &J{}, false }
+func mkP() (*own.Pool, bool) { return &own.Pool{}, true }
+func r10() { p := &own.Pool{}; j, last := mk(); lib.Put(p, j); if last { p.WG.Wait() }; j.N++; p.WG.Wait() } // want "SAFE003: .* a goroutine"
+func r11() { j := &J{}; p, own := mkP(); lib.Put(p, j); if !own { p.WG.Wait() }; j.N++; p.WG.Wait() } // want "SAFE003: .* a goroutine"
+func r12() { p, m := &own.Pool{}, map[string]*J{"a": {}}; j, ok := m["a"]; lib.Put(p, j); if !ok { p.WG.Wait() }; j.N++; p.WG.Wait() } // want "SAFE003: .* a goroutine"
 func r01() {
 	j, p := &J{}, &own.Pool{}
 	var mu sync.Mutex
