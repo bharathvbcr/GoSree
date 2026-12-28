@@ -524,7 +524,9 @@ func (w *effectWalk) instr(ins ssa.Instruction) {
 	case *ssa.ChangeInterface:
 		w.mark(x, w.uses[x.X])
 	case *ssa.MakeInterface:
-		w.mark(x, w.uses[x.X])
+		if !printedOnly(x) || !printsPlainly(x.X.Type(), map[types.Type]bool{}) { // else it is only read
+			w.mark(x, w.uses[x.X])
+		}
 	case *ssa.TypeAssert:
 		use := w.uses[x.X]
 		if use&useOpaque != 0 && !isInterface(x.AssertedType) {
@@ -670,6 +672,86 @@ func (w *effectWalk) site(fn *ssa.Function) *inlineSite {
 		return s
 	}
 	return nil
+}
+
+// printedOnly reports whether x is only an argument of functions of package fmt that print it.
+func printedOnly(x *ssa.MakeInterface) bool {
+	refs := func(v ssa.Value, ok func(ssa.Instruction) bool) bool {
+		return !slices.ContainsFunc(*v.Referrers(), func(r ssa.Instruction) bool {
+			_, debug := r.(*ssa.DebugRef)
+			return !debug && !ok(r)
+		})
+	}
+	printed := func(r ssa.Instruction) bool {
+		call, ok := r.(ssa.CallInstruction)
+		if !ok {
+			return false
+		}
+		if _, starts := r.(*ssa.Go); starts {
+			return false
+		}
+		obj := ssaFuncObj(call.Common().StaticCallee())
+		return obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "fmt" && strings.Contains(obj.Name(), "rint")
+	}
+	return refs(x, func(r ssa.Instruction) bool {
+		store, ok := r.(*ssa.Store)
+		if !ok {
+			return false
+		}
+		elem, ok := store.Addr.(*ssa.IndexAddr)
+		if !ok {
+			return false
+		}
+		args, ok := elem.X.(*ssa.Alloc)
+		return ok && args.Comment == "varargs" && refs(args, func(r ssa.Instruction) bool {
+			if s, ok := r.(*ssa.Slice); ok {
+				return refs(s, printed)
+			}
+			_, ok := r.(*ssa.IndexAddr)
+			return ok
+		})
+	})
+}
+
+// printsPlainly reports whether package fmt only reads a value of type t to print it: neither the type nor what it leads
+// to has a method that fmt may call, or a lock.
+func printsPlainly(t types.Type, seen map[types.Type]bool) bool {
+	t = types.Unalias(t)
+	if seen[t] {
+		return true
+	}
+	seen[t] = true
+	if n, ok := t.(*types.Named); ok {
+		if p := n.Obj().Pkg(); p != nil && (p.Path() == "sync" || p.Path() == atomicPkg) {
+			return false
+		}
+	}
+	methods := types.NewMethodSet(t)
+	for _, name := range []string{"Error", "Format", "GoString", "String"} {
+		if methods.Lookup(nil, name) != nil {
+			return false
+		}
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		return true
+	case *types.Pointer:
+		return printsPlainly(u.Elem(), seen)
+	case *types.Slice:
+		return printsPlainly(u.Elem(), seen)
+	case *types.Array:
+		return printsPlainly(u.Elem(), seen)
+	case *types.Map:
+		return printsPlainly(u.Key(), seen) && printsPlainly(u.Elem(), seen)
+	case *types.Struct:
+		for f := range u.Fields() {
+			if !printsPlainly(f.Type(), seen) {
+				return false
+			}
+		}
+		return true
+	}
+	return false // an interface, a type parameter, a function or a channel
 }
 
 // opaqueEffects returns what each instruction of g may do with the errors, and other values that useOpaque is of, and

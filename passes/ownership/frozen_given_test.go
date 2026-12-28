@@ -679,3 +679,53 @@ func list(e error)    { var wg sync.WaitGroup; s := lib.Errors([]error{e}); wg.G
 `
 	runGiven(t, lib, main)
 }
+
+// Printing a slice of a frozen value reads it. A method that package fmt calls may do more.
+func TestPrintedPartOfFrozen(t *testing.T) {
+	checkPackages(t, map[string]string{
+		"lib/lib.go": `package lib
+
+type Mark struct{ N int }
+
+func (m *Mark) String() string { m.N++; return "" }
+
+type Rules struct {
+	By    map[string][]int
+	Marks []*Mark
+}
+
+//gosree:frozen
+func Parse(lines []string) *Rules {
+	r := &Rules{By: map[string][]int{}, Marks: []*Mark{{}}}
+	for i, l := range lines {
+		r.By[l] = append(r.By[l], i)
+	}
+	return r
+}
+`,
+		"use/use.go": `package use
+
+import (
+	"fmt"
+	"io"
+	"lib"
+)
+
+func show(r *lib.Rules, w io.Writer) { fmt.Fprintln(w, len(r.By), r.By["1"]) }
+
+func reads() {
+	r := lib.Parse([]string{"1"})
+	go func() { show(r, io.Discard) }()
+	go func() { show(r, io.Discard) }()
+}
+
+func marks(r *lib.Rules, w io.Writer) { fmt.Fprintln(w, r.Marks) }
+
+func writes() {
+	r := lib.Parse([]string{"1"})
+	go func() { marks(r, io.Discard) }()
+	go func() { marks(r, io.Discard) }() // want "SAFE003"
+}
+`,
+	}, "use")
+}
