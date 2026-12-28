@@ -324,7 +324,7 @@ type state struct {
 	// handoverCache, startedCache and waiting cache handovers, startedWith and bodyMayWait.
 	handoverCache map[*ssa.Function][]handover
 	handedCache   map[*ssa.Call][]handedTo
-	startedCache  map[paramOf][]touch
+	startedCache  map[paramOf]startedBy
 	touchCache    map[paramOf][]touch
 	waiting       map[*ssa.Function]bool
 	// setCells and makers cache setOnce and makerOf, which go over all uses of a variable and all of a function. They are
@@ -663,10 +663,11 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			}
 			for i, r := range f.CallForwards {
 				f.CallForwards[i].Fails = st.failsWith(fn, r)
+				f.CallForwards[i].Else = r.MethodName != "" && st.doesElse(fn, r)
 			}
 			for _, h := range st.handovers(fn) {
 				rule := h.asRule()
-				if i := slices.IndexFunc(f.CallForwards, func(r CallForwardRule) bool { r.Fails = false; return r == rule }); i >= 0 {
+				if i := slices.IndexFunc(f.CallForwards, func(r CallForwardRule) bool { r.Fails, r.Else = false, false; return r == rule }); i >= 0 {
 					f.CallForwards[i].Sure = true
 				} else {
 					rule.Sure = true

@@ -62,7 +62,7 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"huge forwards":    append(append(append([]byte{}, factPrefix...), 0, factForwards), huge...),
 		"no started":       append(append([]byte{}, factPrefix...), 0, factForwards, 1, 1, 0, 0, 0),
 		"started cut":      append(append([]byte{}, factPrefix...), 0, factForwards, 0, 1, 0, 1),
-		"started write":    append(append([]byte{}, factPrefix...), 0, factForwards, 0, 1, 0, 2, 0),
+		"started write":    append(append([]byte{}, factPrefix...), 0, factForwards, 0, 1, 0, 4, 0),
 		"started path":     append(append([]byte{}, factPrefix...), 0, factForwards, 0, 1, 0, 1, 9),
 		"huge started":     append(append(append([]byte{}, factPrefix...), 0, factForwards, 0), huge...),
 		"no held":          append(append([]byte{}, factPrefix...), 0, factProven, 1, 1, factHeld, 0),
@@ -148,7 +148,7 @@ func TestGlobalVarFactDecodeRoundTripAndCorrupt(t *testing.T) {
 func FuzzFuncFactDecode(f *testing.F) {
 	seeds := []*FuncFact{
 		{},
-		{Leaks: []bool{true, true}, CallForwards: []CallForwardRule{{TargetParam: 1, Slot: 2, Sure: true}, {MethodName: "Go", ArgParam: 1, Path: ".1;", Sure: true}}, Started: []startedUse{{1, touch{path: ".0;", write: true}}}},
+		{Leaks: []bool{true, true}, CallForwards: []CallForwardRule{{TargetParam: 1, Slot: 2, Sure: true}, {MethodName: "Go", ArgParam: 1, Path: ".1;", Sure: true}}, Started: []startedUse{{1, touch{path: ".0;", write: true}, true}}},
 		{Fresh: true, Unknown: true, Leaks: []bool{true, false, true}, Writes: []bool{true}, GlobalResult: []bool{false, true}, Stores: []bool{true}, Together: []ParamPair{{0, 0}, {0, 2}}, Apart: []ParamPair{{0, 1}}},
 		{GlobalResult: []bool{true}, OwnFields: []ParamPair{{0, 1}, {0, 300}}},
 		{GlobalResult: []bool{false, true}, GlobalIfNil: []ParamPair{{1, 0}}, OwnFields: []ParamPair{{1, 2}}, Proven: []byte{provenNoKeep}},

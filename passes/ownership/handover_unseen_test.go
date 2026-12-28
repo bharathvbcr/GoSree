@@ -9,9 +9,10 @@ import (
 // What a helper of another package hands to a method of this package is judged by the body of the method, and what it
 // hands to one of a third package only by what is certain (unseenMove, usesAfter). Functions c.. have no race and
 // those named r.. have one, as go test -race says. Without a want are races that are missed, since the helper may wait
-// (r08, r09, r26), the call may have failed (r23), or the wait may be the one for this goroutine (r27); with one are
-// ways.c16, whose loop runs once, and bodies.c02, whose group is in a struct literal. bodies.r08 follows a pointer that
-// the method keeps, and in bodies.r10 the method fails after the start.
+// (r09) or may not start anything (r26), the call may have failed (r23), or the wait may be the one for this goroutine
+// (r27); with one are conds.c04, whose second branch is never taken, and bodies.c02, whose group is in a struct literal.
+// bodies.r08 follows a pointer that the method keeps, and in bodies.r10 the method fails after the start. In helpers.r07
+// the job is not the only argument, and helpers.r18 uses in one loop what another has handed over.
 func TestUnseenForwards(t *testing.T) {
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
 		"handed/lib/l.go": handedLib,
@@ -111,7 +112,7 @@ func r06() {
 	p.Wait()
 }
 func r07() { j, p := &J{}, &embeds{}; lib.Put(p, j); j.N++; p.Wait() } // want "SAFE003: .* a goroutine"
-func r08() { j, p := &J{}, &pool{}; lib.Maybe(yes, p, j); j.N++; p.Wait() }
+func r08() { j, p := &J{}, &pool{}; lib.Maybe(yes, p, j); j.N++; p.Wait() } // want "SAFE003: .* a goroutine"
 func r09() { j, p := &J{}, &pool{}; lib.Many(p, bare{}, j); j.N++; p.Wait() }
 
 // Races: methods and functions of a third package.
@@ -316,6 +317,722 @@ func r14() {
 	j.N++ // want "SAFE003: .* a goroutine"
 }
 `,
+		"handed/early/l.go": `package early
+
+import (
+	"context"
+	"log"
+	"sync"
+	"sync/atomic"
+)
+
+type J struct{ N, M int }
+type JM struct {
+	N  int
+	Mu sync.Mutex
+}
+type Putter interface{ Put(j *J) }
+type PutM interface{ Put(j *JM) }
+type PutWait interface {
+	Put(j *J)
+	Wait()
+}
+type Ctx interface {
+	Put(ctx context.Context, j *J)
+}
+
+var mu sync.Mutex
+var n atomic.Int64
+
+func Put(p Putter, j *J)  { p.Put(j) }
+func PutJM(p PutM, j *JM) { p.Put(j) }
+func Log(p Putter, j *J)  { log.Printf("put"); p.Put(j) }
+func Nil(p Putter, j *J) {
+	if p == nil {
+		return
+	}
+	p.Put(j)
+}
+func Lock(p Putter, j *J)  { mu.Lock(); p.Put(j); mu.Unlock() }
+func Count(p Putter, j *J) { n.Add(1); p.Put(j) }
+func Defer(p Putter, j *J) { defer log.Print("done"); p.Put(j) }
+func Deep(p Putter, j *J)  { Log(p, j) }
+func PutCtx(c context.Context, p Ctx, j *J) {
+	if c.Err() != nil {
+		return
+	}
+	p.Put(c, j)
+}
+func Wait(p PutWait, j *J)              { log.Printf("put"); p.Put(j); p.Wait() }
+func After(p Putter, j *J, done func()) { log.Printf("put"); p.Put(j); done() }
+func Assert(p Putter, j *J) {
+	log.Printf("put")
+	p.Put(j)
+	if w, ok := p.(interface{ Wait() }); ok {
+		w.Wait()
+	}
+}
+func Chan(p Putter, j *J, c chan int)         { log.Printf("put"); p.Put(j); <-c }
+func Group(p Putter, j *J, g *sync.WaitGroup) { log.Printf("put"); p.Put(j); g.Wait() }
+func help(p PutWait)                          { p.Wait() }
+func Help(p PutWait, j *J)                    { log.Printf("put"); p.Put(j); help(p) }
+func DeepWait(p PutWait, j *J)                { Wait(p, j) }
+`,
+		"handed/later/l.go": `package later
+
+import (
+	"context"
+	"log"
+	"sync"
+
+	lib "handed/early"
+)
+
+type Putter interface{ Put(j *lib.J) }
+type Ctx interface {
+	Put(ctx context.Context, j *lib.J)
+}
+type PutWait interface {
+	Put(j *lib.J)
+	Wait()
+}
+
+func PutCtx(c context.Context, p Ctx, j *lib.J) { // want PutCtx:"ownership summary"
+	if c.Err() != nil {
+		return
+	}
+	p.Put(c, j)
+}
+func Other(p Putter, j *lib.J, g *sync.WaitGroup) { log.Print("put"); p.Put(j); wait(g) } // want Other:"ownership summary"
+func wait(g *sync.WaitGroup)                      { g.Wait() }
+func Then(p Putter, j *lib.J, done func())        { log.Print("put"); p.Put(j); call(done) } // want Then:"ownership summary"
+func call(f func())                               { f() }
+func Deep(p PutWait, j *lib.J)                    { log.Print("deep"); both(p, j) } // want Deep:"ownership summary"
+func both(p PutWait, j *lib.J)                    { log.Print("put"); p.Put(j); p.Wait() }
+`,
+		"handed/laterown/a.go": `package laterown
+
+import (
+	"context"
+	"sync"
+
+	lib "handed/early"
+	own "handed/earlyown"
+	"handed/later"
+)
+
+type J = lib.J
+type pool struct{ wg sync.WaitGroup }
+
+func (p *pool) Put(j *J) { p.wg.Add(1); go func() { defer p.wg.Done(); j.N++ }() } // want Put:"ownership summary" "SAFE002"
+func (p *pool) Wait()    { p.wg.Wait() } // want Wait:"ownership summary"
+
+type cpool struct{ wg sync.WaitGroup }
+
+func (p *cpool) Put(_ context.Context, j *J) { p.wg.Add(1); go func() { defer p.wg.Done(); j.N++ }() } // want Put:"ownership summary" "SAFE002"
+
+type box struct{ j *J }
+
+func c1() { j, p := &J{}, &pool{}; later.Other(p, j, &p.wg); j.N++ }
+func c2() { j, p := &J{}, &pool{}; later.Then(p, j, p.wg.Wait); j.N++ }
+func c3() { j, p := &J{}, &pool{}; later.Deep(p, j); j.N++ }
+func c4() { s, o, p := &box{&J{}}, box{&J{}}, &own.Pool{}; lib.Put(p, s.j); *s = o; s.j.N++; p.WG.Wait() }
+func c5() { js, o, p := []*J{{}}, []*J{{}}, &own.Pool{}; lib.Put(p, js[0]); copy(js, o); js[0].N++; p.WG.Wait() }
+func c6() { j, p := &J{}, &own.Nested{}; lib.Put(p, j); lib.Put(p, j); p.WG.Wait(); j.N++ }
+func r1() { j, p := &J{}, &cpool{}; later.PutCtx(context.Background(), p, j); j.N++; p.wg.Wait() } // want "SAFE003: .* a goroutine"
+func r2() { s, p := &box{&J{}}, &own.Pool{}; lib.Put(p, s.j); s.j.N++; p.WG.Wait() } // want "SAFE003: .* a goroutine"
+`,
+		"handed/earlyown/o.go": `package earlyown
+
+import (
+	"sync"
+
+	"handed/early"
+)
+
+type Locked struct {
+	mu     sync.Mutex
+	WG     sync.WaitGroup
+	closed bool
+}
+
+func (p *Locked) Put(j *early.J) {
+	p.mu.Lock()
+	p.WG.Add(1)
+	p.mu.Unlock()
+	go func() { defer p.WG.Done(); j.N++ }()
+}
+
+type Serial struct{ WG sync.WaitGroup }
+
+func (s *Serial) Put(j *early.J) { s.WG.Wait(); s.WG.Go(func() { j.N++ }) }
+
+type Nested struct{ Serial }
+
+func (s *Nested) Put(j *early.J) { s.Serial.Put(j) } // want Put:"ownership summary"
+
+type Slot struct{ C chan int }
+
+func (s *Slot) Put(j *early.J) { s.C <- 1; go func() { j.N++; <-s.C }() }
+
+type Pool struct{ WG sync.WaitGroup }
+
+func (p *Pool) Put(j *early.J) { p.WG.Go(func() { j.N++ }) }
+`,
+		"handed/helpers/a.go": `package helpers
+
+import (
+	"context"
+	"log"
+	"os"
+	"sync"
+
+	lib "handed/early"
+	own "handed/earlyown"
+)
+
+type J = lib.J
+
+var yes = len(os.Args) > 0
+
+type pool struct{ wg sync.WaitGroup }
+
+func (p *pool) Put(j *J) { p.wg.Add(1); go func() { defer p.wg.Done(); j.N++ }() } // want Put:"ownership summary" "SAFE002"
+func (p *pool) Wait()    { p.wg.Wait() } // want Wait:"ownership summary"
+
+type cpool struct{ wg sync.WaitGroup }
+
+func (p *cpool) Put(_ context.Context, j *J) { p.wg.Go(func() { j.N++ }) } // want Put:"ownership summary" "SAFE002"
+
+type mpool struct{ wg sync.WaitGroup }
+
+func (p *mpool) Put(j *lib.JM) { p.wg.Go(func() { j.N++ }) } // want Put:"ownership summary" "SAFE002"
+
+type box struct {
+	j, k *J
+	n    int
+}
+
+func c01() {
+	for k := range 4 {
+		j, p := &J{}, &own.Pool{}
+		switch k {
+		case 1, 2:
+			lib.Put(p, j)
+		}
+		if k == 3 {
+			j.N++
+		}
+		p.WG.Wait()
+	}
+}
+func c02() {
+	for k := range 4 {
+		c02k(k)
+	}
+}
+func c02k(k int) {
+	j, p := &J{}, &own.Pool{}
+	if k == 1 || k == 2 {
+		lib.Put(p, j)
+	}
+	if k == 0 {
+		j.N++
+	}
+	p.WG.Wait()
+}
+func c03() {
+	p := &own.Pool{}
+	for _, k := range []int{1, 2, 3} {
+		j := &J{}
+		async := k > 1
+		if async {
+			lib.Put(p, j)
+		}
+		if !async {
+			j.N++
+		}
+	}
+	p.WG.Wait()
+}
+func c04() {
+	j, p := &J{}, &own.Pool{}
+	state := 0
+	for {
+		switch state {
+		case 0:
+			lib.Put(p, j)
+			state = 1
+		case 1:
+			p.WG.Wait()
+			j.N++
+			return
+		}
+	}
+}
+func c05() {
+	j, p := &J{}, &own.Pool{}
+	state := 0
+	for {
+		switch state {
+		case 0:
+			lib.Put(p, j)
+			p.WG.Wait()
+			state = 1
+		case 1:
+			j.N++
+			return
+		}
+	}
+}
+func c06() {
+	j, p := &J{}, &own.Pool{}
+	for i := 0; ; i++ {
+		if i == 1 {
+			p.WG.Wait()
+			j.N++
+			return
+		}
+		lib.Put(p, j)
+	}
+}
+func c07() {
+	j, p := &J{}, &own.Pool{}
+	for i := 0; ; i++ {
+		if i == 1 {
+			p.WG.Wait()
+		}
+		if i == 2 {
+			j.N++
+			return
+		}
+		if i == 0 {
+			lib.Put(p, j)
+		}
+	}
+}
+func c08() {
+	j, p := &lib.JM{}, &mpool{}
+	for i := range 4 {
+		if i == 1 {
+			lib.PutJM(p, j)
+		}
+		if i == 0 {
+			j.N++
+		}
+	}
+	p.wg.Wait()
+}
+func c09() { j, p := &J{}, &own.Serial{}; lib.Put(p, j); lib.Put(p, j); p.WG.Wait(); j.N++ }
+func c10() { j, p := &J{}, &own.Slot{make(chan int, 1)}; lib.Put(p, j); lib.Put(p, j); p.C <- 1; j.N++ }
+func c11() { j, p := &J{}, &pool{}; lib.Wait(p, j); j.N++ }
+func c12() { j, p := &J{}, &pool{}; lib.After(p, j, p.wg.Wait); j.N++ }
+func c13() { j, p := &J{}, &pool{}; lib.Assert(p, j); j.N++ }
+func c14() { j, p := &J{}, &pool{}; lib.Group(p, j, &p.wg); j.N++ }
+func c15() { j, p := &J{}, &pool{}; lib.Help(p, j); j.N++ }
+func c16() { j, p := &J{}, &pool{}; lib.DeepWait(p, j); j.N++ }
+func c17() { j, p := &J{}, &pool{}; lib.Log(p, j); p.wg.Wait(); j.N++ }
+func c18() { j, p := &J{}, &pool{}; lib.Defer(p, j); j.M++; p.wg.Wait() }
+func c19() { s, p := &box{j: &J{}}, &own.Pool{}; lib.Put(p, s.j); s.j = &J{}; s.j.N++; p.WG.Wait() }
+func c20() { s, p := &box{j: &J{}, k: &J{}}, &own.Pool{}; lib.Put(p, s.j); s.k.N++; p.WG.Wait() }
+func c21() {
+	p := &own.Pool{}
+	for _, s := range []*box{{j: &J{}}, {j: &J{}}} {
+		s.j.N++
+		lib.Put(p, s.j)
+	}
+	p.WG.Wait()
+}
+func c22()            { s, p := &box{j: &J{}}, &own.Pool{}; lib.Put(p, s.j); s.reset(); s.j.N++; p.WG.Wait() }
+func (b *box) reset() { b.j = &J{} }
+func c23() {
+	s, p := &box{j: &J{}}, &own.Pool{}
+	lib.Put(p, s.j)
+	*s = box{j: &J{}}
+	s.j.N++
+	p.WG.Wait()
+}
+func c24() { j, p := &J{}, &own.Pool{}; lib.Put(p, j); p.WG.Wait(); log.Print("x"); j.N++ }
+func c25() {
+	js, p := []*J{{}, {}}, &own.Pool{}
+	lib.Put(p, js[0])
+	js[1].N++
+	js[0] = &J{}
+	js[0].N++
+	p.WG.Wait()
+}
+func c26() {
+	s, p := &box{j: &J{}}, &own.Pool{}
+	for range 3 {
+		s.j = &J{}
+		lib.Put(p, s.j)
+	}
+	p.WG.Wait()
+}
+func c27() {
+	j, p := &J{}, &pool{}
+	if yes {
+		lib.Log(p, j)
+	} else {
+		j.N++
+	}
+	p.wg.Wait()
+}
+func c28() { j, p := &J{}, &own.Locked{}; lib.Put(p, j); p.WG.Wait(); j.N++ }
+
+func r01() { j, p := &J{}, &pool{}; lib.Log(p, j); j.N++; p.wg.Wait() } // want "SAFE003: .* a goroutine"
+func r02() { j, p := &J{}, &pool{}; lib.Nil(p, j); j.N++; p.wg.Wait() } // want "SAFE003: .* a goroutine"
+func r03() { j, p := &J{}, &pool{}; lib.Lock(p, j); j.N++; p.wg.Wait() } // want "SAFE003: .* a goroutine"
+func r04() { j, p := &J{}, &pool{}; lib.Count(p, j); j.N++; p.wg.Wait() } // want "SAFE003: .* a goroutine"
+func r05() { j, p := &J{}, &pool{}; lib.Defer(p, j); j.N++; p.wg.Wait() } // want "SAFE003: .* a goroutine"
+func r06() { j, p := &J{}, &pool{}; lib.Deep(p, j); j.N++; p.wg.Wait() } // want "SAFE003: .* a goroutine"
+func r07() { j, p := &J{}, &cpool{}; lib.PutCtx(context.Background(), p, j); j.N++; p.wg.Wait() }
+func r08() { j, p := &J{}, &own.Locked{}; lib.Put(p, j); j.N++; p.WG.Wait() } // want "SAFE003: .* a goroutine"
+func r09() { j, p := &J{}, &own.Pool{}; lib.Put(p, j); log.Println("sent"); j.N++; p.WG.Wait() } // want "SAFE003: .* a goroutine"
+func r10() { s, p := &box{j: &J{}}, &own.Pool{}; lib.Put(p, s.j); s.j.N++; p.WG.Wait() } // want "SAFE003: .* a goroutine"
+func r11() { js, p := []*J{{}, {}}, &own.Pool{}; lib.Put(p, js[0]); js[0].N++; p.WG.Wait() } // want "SAFE003: .* a goroutine"
+func r12() {
+	j, p := &J{}, &own.Pool{}
+	if p == nil || !yes {
+		return
+	}
+	lib.Put(p, j)
+	if yes {
+		j.N++ // want "SAFE003: .* a goroutine"
+	}
+	p.WG.Wait()
+}
+func r13() {
+	p := &own.Pool{}
+	for i, j := range []*J{nil, {}} {
+		if j == nil {
+			continue
+		}
+		lib.Put(p, j)
+		if i > 0 {
+			j.N++ // want "SAFE003: .* a goroutine"
+		}
+	}
+	p.WG.Wait()
+}
+func r14() {
+	j, p := &J{}, &own.Pool{}
+	if yes {
+		lib.Put(p, j)
+	}
+	j.N++ // want "SAFE003: .* a goroutine"
+	p.WG.Wait()
+}
+func r15() {
+	j, p := &J{}, &own.Pool{}
+	for range 2 {
+		lib.Put(p, j)
+		if yes {
+			j.N++ // want "SAFE003: .* a goroutine"
+		}
+	}
+	p.WG.Wait()
+}
+func r16() { j, p := &J{}, &own.Serial{}; lib.Put(p, j); j.N++; p.WG.Wait() } // want "SAFE003: .* a goroutine"
+func r17() {
+	s, p := &box{j: &J{}}, &own.Pool{}
+	lib.Put(p, s.j)
+	s.n = 3
+	log.Print("x")
+	s.j.N++ // want "SAFE003: .* a goroutine"
+	p.WG.Wait()
+}
+func r18() {
+	js, p := []J{{}, {}}, &own.Pool{}
+	for i := range js {
+		lib.Put(p, &js[i])
+	}
+	for i := range js {
+		js[i].N++
+	}
+	p.WG.Wait()
+}
+func r19() { j, p := &J{}, &own.Pool{}; lib.Log(p, j); j.N++; p.WG.Wait() } // want "SAFE003: .* a goroutine"
+func r20() {
+	j, p := &J{}, &pool{}
+	lib.Log(p, j)
+	log.Print("x")
+	if yes {
+		j.N++ // want "SAFE003: .* a goroutine"
+	}
+	p.wg.Wait()
+}
+`,
+		"handed/conds/a.go": `package conds
+
+import (
+	"log"
+	"os"
+	"sync"
+
+	lib "handed/early"
+	own "handed/earlyown"
+)
+
+type J = lib.J
+
+var yes = len(os.Args) > 0
+
+type tpool struct{ WG sync.WaitGroup }
+
+func (p *tpool) Try(j *J) error { // want Try:"ownership summary"
+	if !yes {
+		return os.ErrClosed
+	}
+	p.WG.Go(func() { j.N++ }) // want "SAFE002"
+	return nil
+}
+
+type box struct {
+	j    *J
+	next *box
+}
+
+func c01() {
+	j, p := &J{}, &own.Pool{}
+	sent := false
+	for _, k := range []int{1, 2, 3} {
+		if k == 2 {
+			lib.Put(p, j)
+			sent = true
+			break
+		}
+	}
+	if !sent {
+		j.N++
+	}
+	p.WG.Wait()
+}
+func c02() {
+	j, p := &J{}, &own.Pool{}
+	sent := false
+	for !sent {
+		if yes {
+			lib.Put(p, j)
+			sent = true
+		} else {
+			j.N++
+		}
+	}
+	p.WG.Wait()
+}
+func c03() {
+	for k := range 3 {
+		func() {
+			j, p := &J{}, &own.Pool{}
+			defer p.WG.Wait()
+			if k > 1 {
+				j.N++
+				return
+			}
+			lib.Put(p, j)
+		}()
+	}
+}
+func c04() {
+	for k := range 3 {
+		j, p := &J{}, &own.Pool{}
+		if k == 0 {
+			j.N++
+			continue
+		}
+		lib.Put(p, j)
+		if k == 0 {
+			j.N++ // want "SAFE003: .* a goroutine"
+		}
+		p.WG.Wait()
+	}
+}
+func c05() {
+	j, p := &J{}, &own.Pool{}
+	for k := 0; k < 3; k++ {
+		if k < 2 {
+			j.N++
+			continue
+		}
+		lib.Put(p, j)
+	}
+	p.WG.Wait()
+}
+func c06() {
+	j, p := &J{}, &own.Pool{}
+	first := true
+	for range 3 {
+		if first {
+			lib.Put(p, j)
+			first = false
+			continue
+		}
+		p.WG.Wait()
+		j.N++
+	}
+}
+func c07() {
+	j, p := &J{}, &own.Pool{}
+	a, b := yes, !yes
+	if a {
+		if !b {
+			lib.Put(p, j)
+		}
+	}
+	if b {
+		j.N++
+	}
+	p.WG.Wait()
+}
+func c08() {
+	j, p := &J{}, &own.Pool{}
+	a := yes
+	if a && len(os.Args) > 0 {
+		lib.Put(p, j)
+	}
+	if !a {
+		j.N++
+	}
+	p.WG.Wait()
+}
+func c09() {
+	j, p := &J{}, &own.Pool{}
+	if a := yes; !a || len(os.Args) == 0 {
+		j.N++
+	} else {
+		lib.Put(p, j)
+	}
+	p.WG.Wait()
+}
+func c10() {
+	p := &own.Pool{}
+	for b := (&box{&J{}, &box{&J{}, nil}}); b != nil; b = b.next {
+		b.j.N++
+		lib.Put(p, b.j)
+	}
+	p.WG.Wait()
+}
+func c11() {
+	j, p := &J{}, &own.Pool{}
+	n := 0
+again:
+	if n == 1 {
+		p.WG.Wait()
+		j.N++
+		return
+	}
+	lib.Put(p, j)
+	n++
+	goto again
+}
+func c12() {
+	j, p := &J{}, &own.Pool{}
+	defer func() { log.Print("end"); p.WG.Wait(); j.N++ }()
+	lib.Put(p, j)
+}
+func c13() {
+	b, p := &box{&J{}, &box{&J{}, nil}}, &own.Pool{}
+	lib.Put(p, b.j)
+	b = b.next
+	b.j.N++
+	p.WG.Wait()
+}
+func c14() {
+	b, p := &box{&J{}, nil}, &own.Pool{}
+	lib.Put(p, b.j)
+	q := &b.j
+	*q = &J{}
+	b.j.N++
+	p.WG.Wait()
+}
+func c15() {
+	b, p := &box{&J{}, nil}, &own.Pool{}
+	lib.Put(p, b.j)
+	f := func() { b.j = &J{} }
+	f()
+	b.j.N++
+	p.WG.Wait()
+}
+func c16() {
+	js, p := []*J{{}, {}}, &own.Pool{}
+	lib.Put(p, js[0])
+	copy(js, []*J{{}})
+	js[0].N++
+	p.WG.Wait()
+}
+func c17() {
+	js, p := []*J{{}, {}}, &own.Pool{}
+	for range 2 {
+		js[0].N++
+		lib.Put(p, js[0])
+		js = []*J{{}, {}}
+	}
+	p.WG.Wait()
+}
+func c18() {
+	js, p := []*J{{}, {}}, &own.Pool{}
+	lib.Put(p, js[0])
+	js = js[1:]
+	js[0].N++
+	p.WG.Wait()
+}
+
+func r01() {
+	j, p := &J{}, &own.Pool{}
+	for k := range 3 {
+		if k == 1 {
+			continue
+		}
+		lib.Put(p, j)
+	}
+	j.N++ // want "SAFE003: .* a goroutine"
+	p.WG.Wait()
+}
+func r02() {
+	j, p := &J{}, &own.Pool{}
+	for range 1 {
+		if !yes {
+			return
+		}
+		lib.Put(p, j)
+	}
+	j.N++ // want "SAFE003: .* a goroutine"
+	p.WG.Wait()
+}
+func r03() {
+	j, p := &J{}, &own.Pool{}
+	if yes || len(os.Args) > 5 {
+		lib.Put(p, j)
+	}
+	j.N++ // want "SAFE003: .* a goroutine"
+	p.WG.Wait()
+}
+func r04() {
+	b, p := &box{&J{}, nil}, &own.Pool{}
+	for range 2 {
+		lib.Put(p, b.j)
+		b.j.N++ // want "SAFE003: .* a goroutine"
+	}
+	p.WG.Wait()
+}
+func r05() {
+	b, p := &box{&J{}, nil}, &own.Pool{}
+	lib.Put(p, b.j)
+	b.next = b
+	b.j.N++ // want "SAFE003: .* a goroutine"
+	b.next = nil
+	p.WG.Wait()
+}
+func r06() {
+	j, p := &J{}, &own.Pool{}
+	for i := 0; i < 1; i++ {
+		lib.Put(p, j) // want "SAFE003: .* a goroutine"
+	}
+	j.N++
+	p.WG.Wait()
+}
+`,
 		"handed/ways/a.go": `package ways
 
 import (
@@ -481,7 +1198,7 @@ func c16() {
 			j.N++
 			return
 		}
-		lib.Put(p, j) // want "SAFE003: .* a goroutine"
+		lib.Put(p, j)
 	}
 }
 func c17() {
@@ -622,5 +1339,5 @@ func r08() {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	analysistest.Run(t, dir, Analyzer, "handed/unseen", "handed/bodies", "handed/ways")
+	analysistest.Run(t, dir, Analyzer, "handed/unseen", "handed/bodies", "handed/helpers", "handed/laterown", "handed/conds", "handed/ways")
 }

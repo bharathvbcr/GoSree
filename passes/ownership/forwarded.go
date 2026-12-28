@@ -190,7 +190,7 @@ func (st *state) elsewhere(fn *ssa.Function) bool {
 }
 
 // unseenMove reports whether t is made only by a helper of another package that hands the argument to a function which
-// has its body in another package too, or to a method and may do something else as well, such as to wait. When that is
+// has its body in another package too, or to a method and may wait for what that starts (CallForwardRule.Else). When that is
 // through with the argument, and what it does with it, is not known here. A use after t is then no reason to report
 // one: checkHandovers reports it if the race is certain.
 func (st *state) unseenMove(g *graph, t transfer) bool {
@@ -206,7 +206,7 @@ func (st *state) unseenMove(g *graph, t transfer) bool {
 		if r.ArgParam != t.index || r.TargetParam >= len(call.Call.Args) {
 			continue
 		}
-		if r.MethodName != "" && !r.Sure {
+		if r.Else {
 			return true
 		}
 		targets, _ := st.forwardTargets(g, call, r)
@@ -215,6 +215,113 @@ func (st *state) unseenMove(g *graph, t transfer) bool {
 		}
 	}
 	return false
+}
+
+// doesElse is CallForwardRule.Else of r, a rule of fn that has a method. Whatever else fn does with the target counts, but a
+// comparison, and so does a call of another function or method that it is given, unless that is of a context.
+func (st *state) doesElse(fn *ssa.Function, r CallForwardRule) bool {
+	r.Sure, r.Fails, r.Else, r.Path = false, false, false, ""
+	return st.doesElseIn(fn, r, map[ruleOf]bool{})
+}
+
+type ruleOf struct {
+	fn *ssa.Function
+	r  CallForwardRule
+}
+
+func (st *state) doesElseIn(fn *ssa.Function, r CallForwardRule, open map[ruleOf]bool) bool {
+	fn = canonicalBodyFn(fn)
+	if fn == nil || r.TargetParam >= len(fn.Params) {
+		return true
+	}
+	if key := (ruleOf{fn, r}); open[key] {
+		return false // what else is in it is seen where it was opened
+	} else {
+		open[key] = true
+	}
+	if len(fn.Blocks) == 0 {
+		return !slices.ContainsFunc(st.importedCallForwards(fn), func(in CallForwardRule) bool {
+			return !in.Else && in.TargetParam == r.TargetParam && in.ArgParam == r.ArgParam && in.Slot == r.Slot && in.MethodName == r.MethodName
+		})
+	}
+	// other: v is something else that fn is given, which it could call.
+	other := func(v ssa.Value) bool {
+		i := paramFlowIndex(v, fn)
+		if i < 0 || i == r.TargetParam || i == r.ArgParam || isContextType(v.Type()) {
+			return false
+		}
+		_, f := v.Type().Underlying().(*types.Signature)
+		return f || types.IsInterface(v.Type())
+	}
+	found := false
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+		if found || waitsItself(ins) {
+			found = true
+			return
+		}
+		if c, ok := ins.(ssa.CallInstruction); ok {
+			cc := c.Common()
+			target := paramFlowIndex(cc.Value, fn) == r.TargetParam
+			if target && !(cc.IsInvoke() && cc.Method.Name() == r.MethodName) || other(cc.Value) {
+				found = true
+				return
+			}
+			callee := canonicalBodyFn(cc.StaticCallee())
+			handed := target
+			for k, a := range cc.Args {
+				if _, builtin := cc.Value.(*ssa.Builtin); builtin || paramFlowIndex(a, fn) != r.TargetParam {
+					found = found || !target && callee != nil && other(a)
+					continue
+				}
+				handed = true
+				arg := slices.IndexFunc(cc.Args, func(a ssa.Value) bool { return paramFlowIndex(a, fn) == r.ArgParam })
+				in := r
+				in.TargetParam, in.ArgParam = k, arg
+				found = found || arg < 0 || callee == nil || st.doesElseIn(callee, in, open)
+			}
+			if !found && !handed && callee != nil {
+				found = st.waitsInside(callee, map[*ssa.Function]bool{})
+			}
+			return
+		}
+		switch ins.(type) {
+		case *ssa.BinOp, *ssa.DebugRef, *ssa.ChangeInterface, *ssa.ChangeType, *ssa.MakeInterface, *ssa.Phi:
+			return
+		}
+		for _, op := range ins.Operands(nil) {
+			found = found || *op != nil && paramFlowIndex(*op, fn) == r.TargetParam
+		}
+	})
+	return found
+}
+
+// waitsItself reports whether ins receives from a channel, or waits for a group or a condition.
+func waitsItself(ins ssa.Instruction) bool {
+	switch ins := ins.(type) {
+	case *ssa.Select:
+		return true
+	case *ssa.UnOp:
+		return ins.Op == token.ARROW
+	case ssa.CallInstruction:
+		callee := ins.Common().StaticCallee()
+		return callee != nil && callee.Name() == "Wait"
+	}
+	return false
+}
+
+// waitsInside reports whether fn, or a function of this package that it calls, does what waitsItself says.
+func (st *state) waitsInside(fn *ssa.Function, seen map[*ssa.Function]bool) (found bool) {
+	if fn = canonicalBodyFn(fn); fn == nil || seen[fn] {
+		return false
+	}
+	seen[fn] = true
+	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+		found = found || waitsItself(ins)
+		if c, ok := ins.(ssa.CallInstruction); ok && !found {
+			found = st.waitsInside(c.Common().StaticCallee(), seen)
+		}
+	})
+	return found
 }
 
 // mapPlaces returns the places of fn as the function that calls it sees them, where arg says what fn is given. A place
