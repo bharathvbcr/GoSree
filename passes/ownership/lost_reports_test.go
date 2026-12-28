@@ -248,6 +248,97 @@ func kept(out chan []byte) []byte    { s, p := &sink{}, []byte("a"); func() { ke
 `}, "a")
 }
 
+// TestWaitAroundStartsMore: a Wait around the literal that starts a callback does not wait for a goroutine that the callback
+// starts. All functions with a report were run with the race detector.
+func TestWaitAroundStartsMore(t *testing.T) {
+	runFiles(t, map[string]string{"a/a.go": `package a
+
+import (
+	"slices"
+	"sync"
+	"time"
+)
+
+type T struct{ n int }
+
+func start(f func()) { go f() }
+
+func goes() {
+	t := &T{}
+	var wg sync.WaitGroup
+	func() { wg.Go(func() { go func() { t.n = 1 }() }) }()
+	wg.Wait()
+	t.n = 2 // want "SAFE003"
+}
+
+func timer() {
+	t := &T{}
+	var wg sync.WaitGroup
+	func() { wg.Go(func() { time.AfterFunc(0, func() { t.n = 1 }) }) }()
+	wg.Wait()
+	t.n = 2 // want "SAFE003"
+}
+
+func otherGroup() {
+	t := &T{}
+	var wg, other sync.WaitGroup
+	func() { wg.Go(func() { other.Go(func() { t.n = 1 }) }) }()
+	wg.Wait()
+	t.n = 2 // want "SAFE003"
+}
+
+func helper() {
+	t := &T{}
+	var wg sync.WaitGroup
+	func() { wg.Go(func() { start(func() { t.n = 1 }) }) }()
+	wg.Wait()
+	t.n = 2 // want "SAFE003"
+}
+
+func sent(fs chan func()) {
+	t := &T{}
+	var wg sync.WaitGroup
+	func() { wg.Go(func() { fs <- func() { t.n = 1 } }) }()
+	wg.Wait()
+	t.n = 2 // want "SAFE003"
+}
+
+func inDefer() {
+	t := &T{}
+	var wg sync.WaitGroup
+	func() { wg.Go(func() { defer func() { time.AfterFunc(0, func() { t.n = 1 }) }() }) }() // want "SAFE002"
+	wg.Wait()
+	t.n = 2 // want "SAFE003"
+}
+
+func inLoop(xs []int) {
+	t := &T{}
+	var wg sync.WaitGroup
+	for x := range slices.Values(xs) {
+		wg.Go(func() { go func() { t.n = x }() }) // want "SAFE003"
+	}
+	wg.Wait()
+	t.n = 2 // want "SAFE003"
+}
+
+func plain() {
+	t := &T{}
+	var wg sync.WaitGroup
+	func() { wg.Go(func() { t.n = 1 }) }()
+	wg.Wait()
+	t.n = 2
+}
+
+func deferred() {
+	t := &T{}
+	var wg sync.WaitGroup
+	func() { wg.Go(func() { defer func() { if recover() != nil { t.n = 1 } }() }) }()
+	wg.Wait()
+	t.n = 2
+}
+`}, "a")
+}
+
 // TestWaitAroundRangeBody: goroutines that the body of a range over a function starts are done after the Wait that
 // follows the loop.
 func TestWaitAroundRangeBody(t *testing.T) {

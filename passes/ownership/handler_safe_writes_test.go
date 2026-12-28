@@ -333,7 +333,7 @@ type early struct {
 
 func (s *early) sends(http.ResponseWriter, *http.Request) {
 	s.once.Do(func() {
-		s.m = map[string]int{}
+		s.m = map[string]int{} // want "SAFE008"
 		s.ch <- s.m // want "SAFE002"
 		s.m["a"] = 1 // want "SAFE003" "SAFE008"
 	})
@@ -398,6 +398,257 @@ func racy(m *http.ServeMux) {
 }
 `,
 	}, "once")
+}
+
+// TestHandlerWriteInOnceAndLater: outside the function of the Do only reads are accepted. A write after a Do
+// races with a handler that reads after its own, also one to memory that the field leads to.
+func TestHandlerWriteInOnceAndLater(t *testing.T) {
+	runHandlerFiles(t, map[string]string{
+		"later/later.go": `package later
+
+import (
+	"errors"
+	"net/http"
+	"regexp"
+	"sync"
+)
+
+type T struct{ n int }
+
+func (t *T) inc()     { t.n++ }
+func (t *T) get() int { return t.n }
+
+func set(m map[string]int) { m["a"] = 1 }
+
+type entry struct {
+	once sync.Once
+	n    int
+	tab  map[string]int
+	ptrs map[string]*T
+	t    *T
+	list []int
+}
+
+type reload struct{ entry }
+
+func (s *reload) load() { s.once.Do(func() { s.tab = map[string]int{} }) } // want "SAFE008"
+
+func (s *reload) serve(http.ResponseWriter, *http.Request) { s.load(); println(s.tab["a"]) }
+
+func (s *reload) set(k string, v int) { s.load(); s.tab[k] = v }
+
+type number struct{ entry }
+
+func (s *number) load() { s.once.Do(func() { s.n = 1 }) } // want "SAFE008"
+
+func (s *number) serve(http.ResponseWriter, *http.Request) { s.load(); println(s.n) }
+
+func (s *number) setLimit(n int) { s.load(); s.n = n }
+
+type getter struct {
+	once sync.Once
+	tab  map[string]int
+}
+
+func (s *getter) table() map[string]int {
+	s.once.Do(func() { s.tab = map[string]int{} }) // want "SAFE008"
+	return s.tab
+}
+
+func (s *getter) serve(http.ResponseWriter, *http.Request) { println(s.table()["a"]) }
+
+func (s *getter) set(k string) { s.table()[k]++ }
+
+type element struct {
+	once sync.Once
+	ptrs map[string]*T
+}
+
+func (s *element) load() { s.once.Do(func() { s.ptrs = map[string]*T{"a": {}} }) } // want "SAFE008"
+
+func (s *element) serve(http.ResponseWriter, *http.Request) { s.load(); println(s.ptrs["a"].n) }
+
+func (s *element) inc(k string) {
+	s.load()
+	if t, ok := s.ptrs[k]; ok {
+		t.n++
+	}
+}
+
+type method struct {
+	once sync.Once
+	t    *T
+}
+
+func (s *method) load() { s.once.Do(func() { s.t = &T{} }) } // want "SAFE008"
+
+func (s *method) serve(http.ResponseWriter, *http.Request) { s.load(); println(s.t.get()) }
+
+func (s *method) inc() { s.load(); s.t.inc() }
+
+type helper struct {
+	once sync.Once
+	tab  map[string]int
+}
+
+func (s *helper) load() { s.once.Do(func() { s.tab = map[string]int{} }) } // want "SAFE008"
+
+func (s *helper) serve(http.ResponseWriter, *http.Request) { s.load(); println(s.tab["a"]) }
+
+func (s *helper) set() { s.load(); set(s.tab) }
+
+// The memory has another name.
+type alias struct {
+	once     sync.Once
+	cur, def map[string]int
+}
+
+func (s *alias) load() { s.once.Do(func() { s.cur = s.def }) } // want "SAFE008"
+
+func (s *alias) serve(http.ResponseWriter, *http.Request) { s.load(); println(s.cur["a"]) }
+
+func (s *alias) set(k string) { s.def[k]++ }
+
+// No race: the map is only written under the mutex. It is reported since it is written after the Do.
+type locked struct {
+	once sync.Once
+	mu   sync.Mutex
+	tab  map[string]int
+}
+
+func (s *locked) load() { s.once.Do(func() { s.tab = map[string]int{} }) } // want "SAFE008"
+
+func (s *locked) serve(http.ResponseWriter, *http.Request) {
+	s.load()
+	func() { s.mu.Lock(); defer s.mu.Unlock(); s.tab["a"]++ }() // want "SAFE008"
+}
+
+type clean struct {
+	once sync.Once
+	re   *regexp.Regexp
+	err  error
+	t    *T
+	tab  map[string][]string
+	raw  []byte
+}
+
+func (s *clean) load() {
+	s.once.Do(func() {
+		s.re, s.err = regexp.Compile("a")
+		s.t = &T{n: 1}
+		s.tab = map[string][]string{"a": {"b"}}
+		s.raw = []byte("x")
+	})
+}
+
+func (s *clean) fail() error { s.load(); return s.err }
+
+func (s *clean) serve(http.ResponseWriter, *http.Request) {
+	s.load()
+	if errors.Is(s.err, http.ErrAbortHandler) || s.t == nil {
+		return
+	}
+	for k, v := range s.tab {
+		println(k, len(v), v[0], string(s.raw))
+	}
+	println(s.t.get(), s.re.MatchString("a"))
+}
+
+func register(m *http.ServeMux) {
+	m.HandleFunc("/1", (&reload{}).serve)
+	m.HandleFunc("/2", (&number{}).serve)
+	m.HandleFunc("/3", (&getter{}).serve)
+	m.HandleFunc("/4", (&element{}).serve)
+	m.HandleFunc("/5", (&method{}).serve)
+	m.HandleFunc("/6", (&helper{}).serve)
+	m.HandleFunc("/7", (&alias{def: map[string]int{}}).serve)
+	m.HandleFunc("/8", (&locked{}).serve)
+	m.HandleFunc("/9", (&clean{}).serve)
+}
+
+func local(m *http.ServeMux) (update func()) {
+	var once sync.Once
+	var v int
+	var tab map[string]*T
+	m.HandleFunc("/local", func(http.ResponseWriter, *http.Request) {
+		once.Do(func() { v = 1 }) // want "SAFE008"
+		once.Do(func() { tab = map[string]*T{"a": {}} }) // want "SAFE008"
+		println(v, tab["a"].n)
+	})
+	return func() { // want "SAFE003"
+		once.Do(func() {})
+		v = 2
+		tab["a"].n++
+	}
+}
+`,
+	}, "later")
+}
+
+// TestHandlerWriteAndCopiedSlice: a struct with its own mutex or Once that lies in a slice is copied or
+// overwritten, without the mutex, by whatever copies the elements of that slice.
+func TestHandlerWriteAndCopiedSlice(t *testing.T) {
+	type shape struct{ name, elems, use, want string }
+	const racy = ` // want "SAFE008"`
+	var b strings.Builder
+	b.WriteString(`package copies
+
+import (
+	"net/http"
+	"slices"
+	"sync"
+)
+
+type list []list
+
+func grow(l list) list { return append(l, nil) }
+
+func more[T any](s *[]T) { *s = append(*s, make([]T, 1)...) }
+
+`)
+	for _, s := range []shape{
+		{"clone", "[]cloneT", "_ = slices.Clone(s.a)", racy},
+		{"appends", "[]appendsT", "_ = append([]appendsT(nil), s.a...)", racy},
+		{"grows", "[]growsT", "s.a = append(s.a, make([]growsT, 1)...)", racy},
+		{"copies", "[]copiesT", "copy(s.a, make([]copiesT, 2))", racy},
+		{"copyLater", "[]copyLaterT", "defer copy(make([]copyLaterT, 2), s.a)", racy},
+		{"clears", "[]clearsT", "clear(s.a)", racy},
+		{"array", "*[2]arrayT", "_ = slices.Clone(s.a[:])", racy},
+		{"nested", "[]struct{ x, y nestedT }", "_ = slices.Clone(s.a)", racy},
+		{"value", "[]valueT", "f := slices.Clone[[]valueT]; _ = f(s.a)", racy},
+		{"growsThere", "[]growsThereT", "more(&s.a)", racy},
+		{"concat", "[][]concatT", "_ = slices.Concat(s.a...)", racy},
+		{"ranges", "[]rangesT", "for x := range slices.Values(s.a) { println(x.hits) }", racy},
+		{"pointers", "[]*pointersT", "_ = slices.Clone(s.a)", ""},
+		{"counts", "[]countsT", "println(len(s.a), cap(s.a))", ""},
+	} {
+		elem := map[string]string{"nested": "&s.a[0].x", "concat": "&s.a[0][0]", "pointers": "s.a[0]"}[s.name]
+		if elem == "" {
+			elem = "&s.a[0]"
+		}
+		fmt.Fprintf(&b, `type %[1]sT struct {
+	mu   sync.Mutex
+	once sync.Once
+	hits, %[1]sLazy int
+}
+
+func (c *%[1]sT) locked(f func()) { c.mu.Lock(); defer c.mu.Unlock(); f() }
+
+type %[1]s struct{ a %[2]s }
+
+func (s *%[1]s) serve(http.ResponseWriter, *http.Request) {
+	c := %[5]s
+	c.locked(func() { c.hits++ })%[4]s
+	c.once.Do(func() { c.%[1]sLazy = 1 })%[4]s
+}
+
+func (s *%[1]s) use() { %[3]s }
+
+func handle%[1]s(m *http.ServeMux, a %[2]s) { m.HandleFunc("/%[1]s", (&%[1]s{a: a}).serve) } // want "SAFE002"
+
+`, s.name, s.elems, s.use, s.want, elem)
+	}
+	runHandlerFiles(t, map[string]string{"copies/copies.go": b.String()}, "copies")
 }
 
 // TestHandlerWriteInLockedLiteral: a literal that a handler hands to a helper, which calls it only while it
@@ -938,4 +1189,306 @@ func reg(m *http.ServeMux) {
 }
 `,
 	}, "deep")
+}
+
+// Outside the Do, a literal in the function that is called may write. In the Do, what is stored may be memory
+// that something else holds, however it was found.
+func TestHandlerWriteInOnceAndHeldElsewhere(t *testing.T) {
+	runHandlerFiles(t, map[string]string{
+		"held/held.go": `package held
+
+import (
+	"net/http"
+	"sync"
+)
+
+type limits struct {
+	mu  sync.Mutex
+	max int
+}
+
+func (l *limits) locked(f func()) { l.mu.Lock(); defer l.mu.Unlock(); f() }
+func (l *limits) set(n int)       { l.locked(func() { l.max = n }) }
+func (l *limits) setLater(n int)  { defer func() { l.max = n }() }
+func (l *limits) get() int        { return l.max }
+
+type server struct {
+	once   sync.Once
+	region string
+	lim    *limits
+	lim2   *limits
+	lim3   *limits
+}
+
+func (s *server) load() {
+	s.once.Do(func() {
+		s.lim = &limits{max: 1}  // want "SAFE008"
+		s.lim2 = &limits{max: 1} // want "SAFE008"
+		s.lim3 = &limits{max: 1}
+	})
+}
+
+func (s *server) serve(http.ResponseWriter, *http.Request) {
+	s.load()
+	println(s.lim.max, s.lim2.max, s.lim3.max)
+}
+
+func (s *server) setMax(n int)  { s.load(); s.lim.set(n) }
+func (s *server) setMax2(n int) { s.load(); s.lim2.setLater(n) }
+func (s *server) max3() int     { s.load(); return s.lim3.get() }
+
+type conf struct {
+	limit int
+	names []string
+	tab   map[string]int
+}
+
+type picker struct {
+	once    sync.Once
+	region  string
+	tables  map[string]map[string]int
+	all     []int
+	opt     *conf
+	confs   []*conf
+	names   []string
+	looked  map[string]int
+	checked map[string]int
+	top     []int
+	byDef   *conf
+	inside  *conf
+	listed  []map[string]int
+	fresh   *conf
+	built   []string
+	reg     *registry
+	added   map[string]int
+	copied  []*conf
+	sized   []*conf
+	keys    map[*conf]bool
+	copied2 []int
+}
+
+type registry struct{ all []map[string]int }
+
+func (r *registry) add(m map[string]int) { r.all = append(r.all, m) } // want "SAFE008"
+func (r *registry) reset()               { r.all[0]["a"] = 0 }
+
+func (s *picker) load() {
+	s.once.Do(func() {
+		s.looked = s.tables[s.region] // want "SAFE008"
+		if t, ok := s.tables[s.region]; ok {
+			s.checked = t // want "SAFE008"
+		}
+		s.top = s.all[:2] // want "SAFE008"
+		c := s.opt
+		if c == nil {
+			c = &conf{}
+		}
+		s.byDef = c                                       // want "SAFE008"
+		s.inside = &conf{tab: s.tables[s.region]}         // want "SAFE008"
+		s.listed = append(s.listed, s.tables[s.region])   // want "SAFE008"
+		s.fresh = &conf{limit: 1, tab: map[string]int{}}
+		var out []string
+		for _, n := range s.names {
+			out = append(out, n+"!")
+		}
+		s.built = out
+		m := map[string]int{"a": 1}
+		s.reg.add(m)
+		s.added = m  // want "SAFE008"
+		some := make([]*conf, len(s.confs))
+		copy(some, s.confs)
+		s.copied = some // want "SAFE008"
+		one := make([]*conf, 1)
+		one[0] = s.confs[0]
+		s.sized = one                          // want "SAFE008"
+		s.keys = map[*conf]bool{s.opt: true} // want "SAFE008"
+		ints := make([]int, 2)
+		copy(ints, s.all)
+		s.copied2 = ints
+	})
+}
+
+func (s *picker) serve(http.ResponseWriter, *http.Request) {
+	s.load()
+	println(s.looked["a"], s.checked["a"], s.top[0], s.byDef.limit, s.inside.tab["a"], s.listed[0]["a"], s.fresh.tab["a"], s.built[0], s.added["a"], s.copied[0].limit, s.sized[0].limit, len(s.keys), s.copied2[0])
+}
+
+func register(s *server, p *picker) {
+	http.HandleFunc("/a", s.serve) // want "SAFE002"
+	http.HandleFunc("/b", p.serve) // want "SAFE002"
+}
+`,
+	}, "held")
+}
+
+// TestHandlerWriteInOnceGivenAway: what a Do stores is given to something else as well, or something else is put into it.
+// Each marked one is a race if that writes it. The others put new memory together.
+func TestHandlerWriteInOnceGivenAway(t *testing.T) {
+	runHandlerFiles(t, map[string]string{
+		"given/given.go": `package given
+
+import (
+	"encoding/json"
+	"maps"
+	"net/http"
+	"sort"
+	"sync"
+)
+
+type opts struct { n int; tab map[string]int }
+
+type conf struct {
+	n      int
+	sub    opts
+	opts   *opts
+	tab    map[string]int
+	all    []*opts
+	names  []string
+	idx    map[string][]string
+	byName map[string]*opts
+}
+
+func (c *conf) set(m map[string]int) { c.tab = m }
+func (c *conf) def()                 { if c.n == 0 { c.n = 1 } }
+
+func defaults() *conf       { return &conf{n: 1} }
+func parse() (*conf, error) { return &conf{n: 1}, nil }
+
+type reg struct {
+	mu   sync.Mutex
+	all  []*conf
+	any  []any
+	tabs []map[string]int
+	subs []*opts
+	last *conf
+}
+
+func (r *reg) add(c *conf)            { r.mu.Lock(); r.all = append(r.all, c); r.mu.Unlock() } // want "SAFE008"
+func (r *reg) keep(c any)             { r.mu.Lock(); r.any = append(r.any, c); r.mu.Unlock() } // want "SAFE008"
+func (r *reg) track(m map[string]int) { r.mu.Lock(); r.tabs = append(r.tabs, m); r.mu.Unlock() } // want "SAFE008"
+func (r *reg) addSub(o *opts)         { r.mu.Lock(); r.subs = append(r.subs, o); r.mu.Unlock() } // want "SAFE008"
+func (r *reg) self() *reg             { return r }
+
+var (
+	mu   sync.Mutex
+	last *conf // want "SAFE006"
+)
+
+type server struct {
+	on     bool
+	reg    *reg
+	ch     chan *conf
+	sm     sync.Map
+	shared map[string]int
+	base   *opts
+	bases  map[string]*opts
+	words  []string
+	hook   func(*conf)
+	other  *conf
+	q0, q1, q2 sync.Once
+	h0, h1, h2 *conf
+	p26, p27, p28, p29, p30, p31, p32, p33, p34, p35, p36 sync.Once
+	g26, g27, g28, g29, g30, g31, g32, g33, g34, g35, g36 *conf
+	o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15, o16, o17, o18, o19, o20, o21, o22, o23, o24, o25 sync.Once
+	f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17, f18, f19, f20, f21, f22, f23, f24, f25 *conf
+}
+
+func (s *server) more(http.ResponseWriter, *http.Request) {
+	// a literal that is kept
+	s.p26.Do(func() { c := &conf{}; on(func() { c.n++ }); s.g26 = c }) // want "SAFE008"
+	// a literal that is kept, later
+	s.p27.Do(func() { m := map[string]int{}; s.g27 = &conf{tab: m}; on(func() { m["a"]++ }) }) // want "SAFE008"
+	// a method value
+	s.p28.Do(func() { c := &conf{}; on(c.def); s.g28 = c }) // want "SAFE008"
+	// range
+	s.p29.Do(func() { m := map[string]*opts{"a": {}}; for _, o := range m { s.reg.addSub(o) }; s.g29 = &conf{byName: m} }) // want "SAFE008"
+	// range, put in
+	s.p30.Do(func() { m := map[string]*opts{"a": {}}; for _, o := range m { o.tab = s.shared }; s.g30 = &conf{byName: m} }) // want "SAFE008"
+	// read back
+	s.p31.Do(func() { s.g31 = defaults(); s.reg.track(s.g31.tab) }) // want "SAFE008"
+	// read back with a range
+	s.p32.Do(func() { s.g32 = defaults(); for _, o := range s.g32.byName { s.reg.addSub(o) } }) // want "SAFE008"
+	s.p33.Do(func() { c := defaults(); c.each(func(o *opts) { o.n = c.n }); s.g33 = c })
+	s.p34.Do(func() { s.g34 = &conf{}; s.g34.tab = map[string]int{}; s.g34.n = 1 })
+	// put in one of two maps
+	s.q0.Do(func() { m := map[string]*opts{}; dst := s.bases; if dst == nil { dst = m }; for _, k := range s.words { o := &opts{}; m[k] = o; dst[k] = o } // want "SAFE008"
+		s.h0 = &conf{byName: m} }) // want "SAFE008"
+	// put in a part of one of two
+	s.q1.Do(func() { c := &conf{opts: &opts{}}; d := s.other; if d == nil { d = c }; t := map[string]int{}; d.opts.tab = t; c.tab = t // want "SAFE008"
+		s.h1 = c }) // want "SAFE008"
+	s.q2.Do(func() { m := map[string]*opts{}; dst := map[string]*opts{}; if s.on { dst = m }; for _, k := range s.words { o := &opts{}; m[k] = o; dst[k] = o }; s.h2 = &conf{byName: m} })
+	println(s.h0.n, s.h1.n, s.h2.n)
+	// written after the Do
+	c := defaults()
+	s.p35.Do(func() { s.g35 = c }) // want "SAFE008"
+	c.n = 2
+	var made *conf
+	s.p36.Do(func() { c := &conf{}; s.g36 = c; made = c }) // want "SAFE008"
+	if made != nil { made.n = 1 }
+	println(s.g26.n, s.g27.n, s.g28.n, s.g29.n, s.g30.n, s.g31.n, s.g32.n, s.g33.n, s.g34.n, s.g35.n, s.g36.n)
+}
+
+func (c *conf) each(f func(*opts)) { for _, o := range c.all { f(o) } }
+
+var (
+	hmu   sync.Mutex
+	hooks []func() // want "SAFE006"
+)
+
+func on(f func()) { hmu.Lock(); hooks = append(hooks, f); hmu.Unlock() }
+
+func (s *server) serve(http.ResponseWriter, *http.Request) {
+	// reg.add(call result)
+	s.o0.Do(func() { c := defaults(); s.reg.add(c); s.f0 = c }) // want "SAFE008"
+	// interface
+	s.o1.Do(func() { c := &conf{}; s.reg.keep(c); s.f1 = c }) // want "SAFE008"
+	// phi
+	s.o2.Do(func() { var c *conf; if s.on { c = &conf{} } else { c = defaults() }; s.reg.add(c); s.f2 = c }) // want "SAFE008"
+	// part
+	s.o3.Do(func() { c := defaults(); s.reg.track(c.tab); s.f3 = c }) // want "SAFE008"
+	// part address
+	s.o4.Do(func() { c := &conf{}; s.reg.addSub(&c.sub); s.f4 = c }) // want "SAFE008"
+	// part address, later
+	s.o5.Do(func() { c := &conf{}; s.f5 = c; s.reg.addSub(&c.sub) }) // want "SAFE008"
+	// global
+	s.o6.Do(func() { c := &conf{}; mu.Lock(); last = c; mu.Unlock(); s.f6 = c }) // want "SAFE008"
+	// channel
+	s.o7.Do(func() { c := &conf{}; s.f7 = c; s.ch <- c }) // want "SAFE008" "SAFE002"
+	// sync.Map
+	s.o8.Do(func() { c := &conf{}; s.sm.Store(1, c); s.f8 = c }) // want "SAFE008" "SAFE002" "SAFE003" "SAFE003"
+	// getter
+	s.o9.Do(func() { c := &conf{}; s.reg.self().last = c; s.f9 = c }) // want "SAFE008"
+	// put in a result
+	s.o10.Do(func() { c := defaults(); c.tab = s.shared; s.f10 = c }) // want "SAFE008"
+	// put in a result with an error
+	s.o11.Do(func() { c, err := parse(); if err != nil { return }; c.tab = s.shared; s.f11 = c }) // want "SAFE008"
+	// nested
+	s.o12.Do(func() { c := &conf{opts: &opts{}}; c.opts.tab = s.shared; s.f12 = c }) // want "SAFE008"
+	// element
+	s.o13.Do(func() { c := &conf{all: make([]*opts, 1)}; c.all[0] = s.base; s.f13 = c }) // want "SAFE008"
+	// setter
+	s.o14.Do(func() { c := defaults(); c.set(s.shared); s.f14 = c }) // want "SAFE008"
+	// in place
+	s.o15.Do(func() { c := &conf{}; func() { last = c }(); s.f15 = c }) // want "SAFE008"
+	// map of others
+	s.o16.Do(func() { m := map[string]*opts{}; maps.Copy(m, s.bases); s.f16 = &conf{byName: m} }) // want "SAFE008"
+	// dynamic
+	s.o17.Do(func() { c := &conf{}; s.hook(c); s.f17 = c }) // want "SAFE008"
+	s.o18.Do(func() { c := &conf{}; if json.Unmarshal(nil, c) != nil { return }; s.f18 = c })
+	s.o19.Do(func() { c, err := parse(); if err != nil { return }; c.def(); c.tab = map[string]int{}; s.f19 = c })
+	s.o20.Do(func() { l := []string{"b", "a"}; sort.Slice(l, func(i, j int) bool { return l[i] < l[j] }); s.f20 = &conf{names: l} })
+	s.o21.Do(func() { m := map[string][]string{}; for _, n := range s.words { m[n] = append(m[n], n) }; s.f21 = &conf{idx: m} })
+	s.o22.Do(func() { m := map[string]int{}; maps.Copy(m, s.shared); s.f22 = &conf{tab: m} })
+	s.o23.Do(func() { c := &conf{opts: &opts{}}; c.opts.tab = map[string]int{}; c.all = append(c.all, c.opts); s.f23 = c })
+	s.o24.Do(func() { m := map[string]*opts{}; for _, n := range s.words { o := &opts{}; m[n] = o; o.n = 2 }; s.f24 = &conf{byName: m} })
+	s.o25.Do(func() { c := &conf{}; func() { c.n = 1 }(); s.f25 = c })
+	println(s.f0.n, s.f1.n, s.f2.n, s.f3.n, s.f4.n, s.f5.n, s.f6.n, s.f7.n, s.f8.n, s.f9.n, s.f10.n, s.f11.n, s.f12.n, s.f13.n, s.f14.n, s.f15.n, s.f16.n, s.f17.n, s.f18.n, s.f19.n, s.f20.n, s.f21.n, s.f22.n, s.f23.n, s.f24.n, s.f25.n)
+}
+
+func register(s *server) {
+	http.HandleFunc("/", s.serve)  // want "SAFE002"
+	http.HandleFunc("/m", s.more) // want "SAFE003" "SAFE002"
+}
+`,
+	}, "given")
 }

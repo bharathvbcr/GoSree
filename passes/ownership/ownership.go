@@ -206,7 +206,6 @@ type state struct {
 	guardSums      *guardState
 	contracts      *contractIndex
 	globalWrites   map[*ssa.Global][]token.Pos
-	elemWrites     []elemWrite     // globals_locked.go
 	private        ssautil.Private // privateMemory
 	mutatedGlobals map[*ssa.Global]bool
 	foreignWrites  []foreignWrite             // writes to variables of other packages (globals_foreign.go)
@@ -296,10 +295,10 @@ type state struct {
 	effectStack []effectKey
 	effectIns   map[*graph][]ssa.Instruction
 
-	// writingMethods is for errorMethodsWrite, and nil until it is asked. aloneFuncs is for funcAlone.
+	// flows is for flowOf, notSentinels for isSentinel and writingMethods for errorMethodsWrite.
+	flows          map[flowKey]flow
+	notSentinels   map[*ssa.Global]bool
 	writingMethods map[string]bool
-	aloneFuncs     map[aloneKey]aloneAnswer
-	plainErrors    map[*ssa.Global]bool // plainError
 
 	// ifaceContracts caches InterfaceFact for local and imported named interfaces.
 	ifaceContracts map[*types.TypeName]*InterfaceFact
@@ -327,8 +326,8 @@ type state struct {
 	// failsCache and startsCache cache failsWith and startsOf.
 	failsCache  map[forwardOf]bool
 	startsCache map[paramOf]*startWalk
-	// flowCache and findsCache cache flowOf and findsMemory.
-	flowCache  map[*ssa.Function]*flow
+	// flowCache and findsCache cache moveFlowOf and findsMemory.
+	flowCache  map[*ssa.Function]*moveFlow
 	findsCache map[*ssa.Function]bool
 	// solving is set while solvingJoins runs: what forwardedMove would read of the summaries can still change.
 	solving bool
@@ -339,6 +338,7 @@ type state struct {
 	together map[*ssa.Function][]ParamPair
 	atOnce   map[*ssa.Function][]ParamPair // runsAtOnce
 	apart    map[*ssa.Function][]ParamPair
+	copies   map[*ssa.Parameter]bool // onlyCopies
 	wgFields map[*types.Var]bool
 	// globalFacts caches imported GlobalFact for package-level function variables.
 	globalFacts map[*types.Var]*GlobalFact
@@ -461,6 +461,7 @@ func run(pass *analysis.Pass) (any, error) {
 	st.localGuards = st.guardedCells(fns)
 	st.contracts = st.buildContractIndex(fns)
 	st.computeSummaries(fns)
+	st.findWritingMethods()
 	st.buildLocalInterfaceContracts()
 	st.collectGlobalMutations(fns)
 	st.validateFrozenGlobals()
@@ -669,7 +670,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		if !s.pessimistic && slices.Contains(f.Crosses, true) {
 			f.Together, f.Apart, f.AtOnce = st.runsTogether(fn), st.runsApart(fn), st.runsAtOnce(fn)
 		}
-		f.GlobalResult, f.OwnFields, f.GlobalIfNil = st.globalResults(fn)
+		f.GlobalResult, f.OwnFields = st.globalResults(fn)
 		if s := st.storesTo(fn); slices.Contains(s, true) {
 			f.Stores = slices.Clone(s)
 		}
@@ -705,7 +706,6 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		}
 	}
 	st.exportInterfaceFacts()
-	st.exportErrorsFact()
 	st.exportIfaceEffects()
 	st.exportGlobalVarFacts()
 	st.exportGlobalFacts()
