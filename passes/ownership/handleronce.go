@@ -99,7 +99,8 @@ type onceIndex struct {
 	unseen     map[*ssa.Function]bool
 	paths      map[ssa.Value]outerAt
 	calls      map[*ssa.Function][]*ssa.Call
-	addressed  map[*types.Var]bool // addressUsed
+	handlers   map[*ssa.Function]bool // concurrent
+	started    map[*ssa.Function]bool
 }
 
 type outerAt struct {
@@ -130,8 +131,8 @@ func (x *onceIndex) callsIn(fn *ssa.Function) []*ssa.Call {
 	return calls
 }
 
-// structUse is an instruction that reads or writes a whole value of type t at addr, or in the slice addr, or
-// gives it, or something that leads to it, to reflection.
+// structUse is an instruction that reads or writes a whole value of type t at addr, or gives it, or something
+// that leads to it, to reflection.
 type structUse struct {
 	ins     ssa.Instruction
 	addr    ssa.Value
@@ -218,13 +219,7 @@ func (x *onceIndex) add(st *state, ins ssa.Instruction) {
 			x.structs = append(x.structs, structUse{i, i.X, i.X.Type(), true})
 		}
 	case ssa.CallInstruction:
-		cc := i.Common()
-		for i, a := range cc.Args {
-			if t := copiedElem(a.Type()); t != nil && composite(t) && st.copiesElems(cc, i, t) {
-				x.structs = append(x.structs, structUse{ins: ins, addr: a, t: t})
-			}
-		}
-		if cc.IsInvoke() {
+		if cc := i.Common(); cc.IsInvoke() {
 			x.invoked[cc.Method.Name()] = true
 		} else if once, _, ok := onceDo(i); ok {
 			if p, ok := onceVariable(once); ok && !slices.Contains(x.fixed, p) {
@@ -258,82 +253,6 @@ func (x *onceIndex) add(st *state, ins ssa.Instruction) {
 			}
 		}
 	}
-}
-
-// copiedElem returns the type of what a call that is given a t may copy as a whole: the elements of a slice or an
-// array that t is or points to, or those of the slices in it (slices.Concat). It returns nil for other types.
-func copiedElem(t types.Type) types.Type {
-	if p, ok := t.Underlying().(*types.Pointer); ok {
-		t = p.Elem()
-		if a, ok := t.Underlying().(*types.Array); ok {
-			return a.Elem()
-		}
-	}
-	var elem types.Type
-	for seen := map[types.Type]bool{}; !seen[t]; { // type list []list
-		seen[t] = true
-		s, ok := t.Underlying().(*types.Slice)
-		if !ok {
-			break
-		}
-		elem = s.Elem()
-		t = elem
-	}
-	return elem
-}
-
-// copiesElems reports whether the call cc is seen to copy or overwrite elements, of type t, of its argument i, or of the
-// slices in it: append, copy and clear do, and a function of another package that writes them, or whose results or
-// callbacks have a t: slices.Clone, slices.Values, slices.IndexFunc.
-func (st *state) copiesElems(cc *ssa.CallCommon, i int, t types.Type) bool {
-	if b, ok := cc.Value.(*ssa.Builtin); ok {
-		return b.Name() == "append" || b.Name() == "copy" || b.Name() == "clear"
-	}
-	if cc.IsInvoke() {
-		return false
-	}
-	callee := cc.StaticCallee()
-	if callee == nil { // f := slices.Clone[[]T]
-		return givesElem(cc.Signature().Results(), t, map[types.Type]bool{})
-	}
-	if callee.Pkg == st.ssa.Pkg && callee.Origin() == nil {
-		return false // its body is looked at
-	}
-	if st.summary(callee).writes(i) || givesElem(callee.Signature.Results(), t, map[types.Type]bool{}) {
-		return true
-	}
-	return slices.ContainsFunc(slices.Collect(callee.Signature.Params().Variables()), func(p *types.Var) bool {
-		return isFunc(p.Type()) && givesElem(p.Type(), t, map[types.Type]bool{})
-	})
-}
-
-// givesElem reports whether a value of type t, a result or a function, comes with a value of type elem that is not behind
-// a pointer.
-func givesElem(t, elem types.Type, seen map[types.Type]bool) bool {
-	if seen[t] {
-		return false
-	}
-	seen[t] = true
-	if types.Identical(t, elem) {
-		return true
-	}
-	switch u := t.Underlying().(type) {
-	case *types.Slice:
-		return givesElem(u.Elem(), elem, seen)
-	case *types.Array:
-		return givesElem(u.Elem(), elem, seen)
-	case *types.Map:
-		return givesElem(u.Elem(), elem, seen)
-	case *types.Signature:
-		return givesElem(u.Params(), elem, seen) || givesElem(u.Results(), elem, seen)
-	case *types.Tuple:
-		for v := range u.Variables() {
-			if givesElem(v.Type(), elem, seen) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // useAt says what ins does with the function v, which mc made when it is not nil.
@@ -635,7 +554,7 @@ func (st *state) onceWrite(fn *ssa.Function, v ssa.Value) bool {
 			}
 		}
 		for _, rel := range rels {
-			if x.onlyInOnce(fn, base, rel, map[atPath]bool{}) && x.onceField(st, onceField{f, rel, loads > 0}, fa.X.Type()) && (loads == 0 || x.storesNew(f, fa.X.Type())) && !st.onceHarm(f, nil, rel) {
+			if x.onlyInOnce(fn, base, rel, map[atPath]bool{}) && x.onceField(st, onceField{f, rel, loads > 0}, fa.X.Type()) && (loads == 0 || x.storesNew(f, fa.X.Type())) && !st.onceHarm(f, nil, rel, v, fa) {
 				return true
 			}
 		}
@@ -651,7 +570,7 @@ func (st *state) onceWrite(fn *ssa.Function, v ssa.Value) bool {
 				}
 			}
 			rel := onceRel{fixed: p}
-			if x.onlyInOnce(fn, base, rel, map[atPath]bool{}) && x.onceCell(st, onceCell{cell, rel, loads > 0}) && (loads == 0 || cellStoresNew(cell)) && !st.onceHarm(nil, cell, rel) {
+			if x.onlyInOnce(fn, base, rel, map[atPath]bool{}) && x.onceCell(st, onceCell{cell, rel, loads > 0}) && (loads == 0 || cellStoresNew(cell)) && !st.onceHarm(nil, cell, rel, v, cell) {
 				return true
 			}
 		}
@@ -975,14 +894,7 @@ func (x *onceIndex) storesNew(f *types.Var, owner types.Type) bool {
 	if ok, known := x.fresh[f]; known {
 		return ok
 	}
-	ok := x.givenNew(f) && !x.usedWhole(owner)
-	x.fresh[f] = ok
-	return ok
-}
-
-// givenNew is storesNew without a look at copies of the whole struct, where the memory comes to be in the same field.
-func (x *onceIndex) givenNew(f *types.Var) bool {
-	return !slices.ContainsFunc(x.fields[f], func(ins ssa.Instruction) bool {
+	ok := !slices.ContainsFunc(x.fields[f], func(ins ssa.Instruction) bool {
 		return slices.ContainsFunc(*ins.(*ssa.FieldAddr).Referrers(), func(ref ssa.Instruction) bool {
 			switch r := ref.(type) {
 			case *ssa.DebugRef:
@@ -994,7 +906,9 @@ func (x *onceIndex) givenNew(f *types.Var) bool {
 			}
 			return true
 		})
-	})
+	}) && !x.usedWhole(owner)
+	x.fresh[f] = ok
+	return ok
 }
 
 // cellStoresNew is storesNew for a local variable.

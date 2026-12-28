@@ -3,8 +3,7 @@ package ownership_test
 import "testing"
 
 // The walk back to a package variable tells apart what an assertion can have found (mayHold), what a copy has for
-// itself (ssautil.Private) and what is an element under a lock (globals_locked.go). These programs need two of them. That an
-// element held as an interface is reported although it has its own lock is a known false report (docs/RULES.md, SAFE006).
+// itself (ssautil.Private) and what is an element under a lock (globals_locked.go). These programs need two of them.
 func TestWalkRulesTogether(t *testing.T) {
 	t.Parallel()
 	checkPackages(t, map[string]string{
@@ -18,7 +17,7 @@ type counter struct {
 }
 
 // Elements that are found by an assertion, each with its own lock.
-var held = map[string]any{"a": &counter{}} // want "SAFE006: package variable held is written outside init"
+var held = map[string]any{"a": &counter{}}
 
 func Inc() { // want Inc:"ownership summary"
 	c := held["a"].(*counter)

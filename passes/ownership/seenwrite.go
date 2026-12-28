@@ -107,22 +107,24 @@ type seenSearch struct {
 	*accessSearch
 }
 
-// accessSearch makes a search one for all accesses to some memory, under a lock or not, and not for the first write
-// that is not under one.
+// accessSearch makes a search one for all accesses to some memory that are made each time, under a lock or not, and not for
+// the first write that is not under one. What is done on a condition or in a loop does not count, nor what another package
+// does: a sort of sorted elements writes none.
+//
+// The name of the memory then ends in the way that leads there from what root knows, one step after the other: "*;" for a
+// load, ".2;" for a field, "[];" for an element or "[x];" for one with a constant index. "?;" at the end stands for any
+// further steps, where they are not known.
 type accessSearch struct {
-	root  func(v ssa.Value) bool // whether v, in any function, leads to the memory
-	each  func(seenAccess)
-	reads bool // each is called for reads too
+	root func(v ssa.Value) (path string, ok bool) // how the memory is named where v, in any function, points to it
+	each func(seenAccess)
 	// under says that the walk is in a call that is made where a lock may be held, and underRead the same of one that
 	// is enough for a read.
 	under, underRead bool
-	// pooled says that the memory was put in a sync.Pool: what Get returns may be it.
-	pooled bool
 }
 
 type seenAccess struct {
 	ins    ssa.Instruction
-	addr   ssa.Value // or the map, or an argument of a call
+	path   string // of what is accessed: see accessSearch
 	write  bool
 	locked bool // it may be made under a lock, for a read also one that is only for reading
 }
@@ -239,7 +241,7 @@ func (s *seenSearch) walk(f *seenFrame) (found string) {
 		s.been[f.key] = true
 	}
 	ssautil.ForEachInstr(f.fn, func(ins ssa.Instruction) {
-		if found != "" {
+		if found != "" || s.accessSearch != nil && !isUnconditional(ins) {
 			return
 		}
 		switch x := ins.(type) {
@@ -262,6 +264,29 @@ func (s *seenSearch) walk(f *seenFrame) (found string) {
 	return found
 }
 
+// isUnconditional reports whether ins runs whenever its function does and returns, or if that does not return, before its
+// first branch.
+func isUnconditional(ins ssa.Instruction) bool {
+	b := ins.Block()
+	returns := false
+	for _, end := range b.Parent().Blocks {
+		if _, ok := lastInstr(end).(*ssa.Return); ok && end != b.Parent().Recover {
+			if !b.Dominates(end) {
+				return false
+			}
+			returns = true
+		}
+	}
+	at := b.Parent().Blocks[0]
+	for n := 0; !returns && at != b; n++ {
+		if len(at.Succs) != 1 || n > len(b.Parent().Blocks) {
+			return false
+		}
+		at = at.Succs[0]
+	}
+	return true
+}
+
 // counts reports whether a write to the shared memory of that name is looked for.
 func (s *seenSearch) counts(name string) bool { return name != "" && (s.only == "" || name == s.only) }
 
@@ -275,7 +300,7 @@ func (s *seenSearch) write(f *seenFrame, ins ssa.Instruction, addr ssa.Value) st
 		return ""
 	}
 	if s.accessSearch != nil {
-		s.each(seenAccess{ins, addr, true, s.under || s.st.mayBeLocked(ins)})
+		s.each(seenAccess{ins, name, true, s.under || s.st.mayBeLocked(ins)})
 		return ""
 	}
 	return name
@@ -283,8 +308,11 @@ func (s *seenSearch) write(f *seenFrame, ins ssa.Instruction, addr ssa.Value) st
 
 // read tells an accessSearch that asks for it of a read.
 func (s *seenSearch) read(f *seenFrame, ins ssa.Instruction, addr ssa.Value) {
-	if s.accessSearch != nil && s.reads && s.counts(s.reach(f, addr, 0)) {
-		s.each(seenAccess{ins, addr, false, s.underRead || s.st.mayBeReadLocked(ins)})
+	if s.accessSearch == nil {
+		return
+	}
+	if name := s.reach(f, addr, 0); s.counts(name) {
+		s.each(seenAccess{ins, name, false, s.underRead || s.st.mayBeReadLocked(ins)})
 	}
 }
 
@@ -299,7 +327,6 @@ func (s *seenSearch) call(f *seenFrame, ins ssa.CallInstruction) string {
 	}
 	callee := s.callee(f, cc)
 	if callee == nil {
-		s.returnedLiteral(f, ins)
 		return ""
 	}
 	if s.accessSearch == nil {
@@ -314,6 +341,9 @@ func (s *seenSearch) call(f *seenFrame, ins ssa.CallInstruction) string {
 	to := s.enter(callee, s.args(f, cc))
 	if len(to.fn.Blocks) > 0 && s.st.followable(to.fn) {
 		return s.walk(to)
+	}
+	if s.accessSearch != nil {
+		return "" // it is not known whether it writes each time
 	}
 	return s.foreign(f, ins, to)
 }
@@ -333,22 +363,8 @@ func (s *seenSearch) foreign(f *seenFrame, ins ssa.CallInstruction, to *seenFram
 	if ins.Common().IsInvoke() || len(args) != len(to.params) {
 		args = nil // a method value, whose receiver is not among them
 	}
-	if s.accessSearch != nil && args != nil {
-		s.reflected(f, ins, obj, to, args)
-	}
 	sum := s.st.summary(fn)
 	for i, v := range to.params {
-		if s.accessSearch != nil && args != nil && s.counts(v.at) && slices.ContainsFunc(s.st.startedWith(fn, i), func(t touch) bool { return t.write }) {
-			s.each(seenAccess{ins, args[i], true, false}) // on a goroutine
-			continue
-		}
-		if s.accessSearch != nil && args != nil && i == 0 && s.counts(v.at) && slices.Contains(movesElems, obj.FullName()) {
-			s.each(seenAccess{ins, args[i], true, s.under})
-			continue
-		}
-		if s.accessSearch != nil && !s.st.surelyWrites(fn, i) {
-			continue
-		}
 		if !s.counts(v.at) || !sum.writes(i) || runsArg(fn, i) || s.st.acceptedWrite(ins) {
 			continue
 		}
@@ -368,12 +384,7 @@ func (s *seenSearch) foreign(f *seenFrame, ins ssa.CallInstruction, to *seenFram
 			}
 		}
 		if t != nil && !s.st.cls.Shareable(t) && isPlainData(t, map[types.Type]bool{}) && !synchronises(t, map[types.Type]bool{}) {
-			if s.accessSearch == nil {
-				return v.at
-			}
-			if args != nil {
-				s.each(seenAccess{ins, args[i], true, s.under})
-			}
+			return v.at
 		}
 	}
 	if path := obj.Pkg().Path(); isStdPath(path) && path != "sync" || obj.FullName() == "(*sync.Map).Range" {
@@ -386,43 +397,6 @@ func (s *seenSearch) foreign(f *seenFrame, ins ssa.CallInstruction, to *seenFram
 		}
 	}
 	return ""
-}
-
-// surelyWrites reports whether the fact of fn, a function of another package, says that it writes argument i because a
-// write was seen, not because it ends in assembly, as bytes.Count does, or calls what it is given, as slices.IndexFunc:
-// of such a function it is not known either whether it keeps the argument. Some that do write are known by their name.
-func (st *state) surelyWrites(fn *ssa.Function, i int) bool {
-	if e := st.paramEffect(fn, i, useShared); e&(effectKeep|effectStart) == 0 {
-		return e&effectWrite != 0
-	}
-	name := ssaFuncObj(fn).Name()
-	return fillsAny(name) || strings.HasPrefix(name, "Read") || strings.HasPrefix(name, "Sort")
-}
-
-// returnedLiteral tells an accessSearch of a write by a literal that a function of another package made and that is called
-// here: lib.Later(list)(). Its fact does not say that the function only reads, and does say that it does not keep the
-// argument. So it is known all through, and the write is there.
-func (s *seenSearch) returnedLiteral(f *seenFrame, ins ssa.CallInstruction) {
-	made, ok := ins.Common().Value.(*ssa.Call)
-	if !ok || s.accessSearch == nil || made.Call.StaticCallee() == nil {
-		return
-	}
-	callee := canonicalBodyFn(made.Call.StaticCallee())
-	if s.st.followable(callee) {
-		return
-	}
-	for i, a := range made.Call.Args {
-		if e := s.st.paramEffect(callee, i, useShared); e&effectWrite != 0 && e&(effectKeep|effectStart) == 0 && s.counts(s.reach(f, a, 0)) {
-			s.each(seenAccess{ins, a, true, s.under || s.st.mayBeLocked(ins)})
-		}
-	}
-}
-
-// movesElems are functions that write the elements they are given, though their summary does not tell them from
-// slices.Clone or from what only reads an any.
-var movesElems = []string{
-	"slices.Compact", "slices.CompactFunc", "slices.Delete", "slices.DeleteFunc", "slices.Insert", "slices.Replace",
-	"sort.Slice", "sort.SliceStable", "maps.DeleteFunc",
 }
 
 // isPlainData reports whether a value of type t leads to nothing but data of which a summary can tell who writes it:
@@ -606,9 +580,11 @@ func (s *seenSearch) findReach(f *seenFrame, v ssa.Value, loads int) (name strin
 	}
 	seen := map[step]bool{}
 	todo := []step{{v, loads}}
+	// ways has, for an accessSearch, how what is asked about is reached from what each of todo points to.
+	ways := []string{strings.Repeat(wayLoad, loads)}
 	for len(todo) > 0 {
-		at := todo[len(todo)-1]
-		todo = todo[:len(todo)-1]
+		at, way := todo[len(todo)-1], ways[len(todo)-1]
+		todo, ways = todo[:len(todo)-1], ways[:len(todo)-1]
 		if at.loads = min(at.loads, seenLoads); seen[at] {
 			continue
 		}
@@ -616,11 +592,19 @@ func (s *seenSearch) findReach(f *seenFrame, v ssa.Value, loads int) (name strin
 		if seen[at] = true; len(seen) > seenStepLimit || s.steps > seenTotalLimit {
 			return ""
 		}
-		next := func(v ssa.Value, more int) { todo = append(todo, step{v, at.loads + more}) }
+		next := func(v ssa.Value, more int) {
+			todo = append(todo, step{v, at.loads + more})
+			ways = append(ways, s.wayFrom(v, at.v, way))
+		}
 		leaf := ""
-		if s.accessSearch != nil && s.root(at.v) {
-			name = givenMemory
-			continue
+		if s.accessSearch != nil {
+			if path, ok := s.root(at.v); ok {
+				name = samePart(name, givenMemory+path+way)
+				continue
+			}
+			if copiesStruct(at.v) {
+				return ""
+			}
 		}
 		if f.shared != nil {
 			if leaf = f.shared[at.v]; leaf != "" {
@@ -632,6 +616,9 @@ func (s *seenSearch) findReach(f *seenFrame, v ssa.Value, loads int) (name strin
 			return ""
 		}
 		given := func(v seenValue) string {
+			if s.accessSearch != nil {
+				return v.after(way, at.loads)
+			}
 			switch at.loads {
 			case 0:
 				return v.at
@@ -694,7 +681,7 @@ func (s *seenSearch) findReach(f *seenFrame, v ssa.Value, loads int) (name strin
 			next(x.X, 1)
 			continue
 		case *ssa.UnOp:
-			if x.Op == token.MUL || x.Op == token.ARROW && s.accessSearch != nil {
+			if x.Op == token.MUL {
 				next(x.X, 1)
 				continue
 			}
@@ -717,28 +704,152 @@ func (s *seenSearch) findReach(f *seenFrame, v ssa.Value, loads int) (name strin
 					continue
 				}
 			case *ssa.Call:
-				leaf = s.result(f, t, x.Index, at.loads)
+				leaf = s.result(f, t, x.Index, at.loads, way)
 			}
 		case *ssa.Call:
 			if b, ok := x.Call.Value.(*ssa.Builtin); ok && b.Name() == "ssa:wrapnilchk" {
 				next(x.Call.Args[0], 0)
 				continue
 			}
-			leaf = s.result(f, x, 0, at.loads)
+			leaf = s.result(f, x, 0, at.loads, way)
 		}
 		if leaf == "" {
 			return ""
+		}
+		if s.accessSearch != nil {
+			leaf = samePart(name, leaf)
 		}
 		name = leaf
 	}
 	return name
 }
 
-// result is reach for result i of a call of a function of this package.
-func (s *seenSearch) result(f *seenFrame, call *ssa.Call, i, loads int) (name string) {
-	if callee := call.Call.StaticCallee(); s.accessSearch != nil && callee != nil && !s.st.followable(canonicalBodyFn(callee)) {
-		return s.foreignResult(f, call, callee, i, loads)
+// The steps of a path: see accessSearch.
+const (
+	wayLoad    = "*;"
+	wayUnknown = "?;"
+)
+
+// wayFrom returns how what is reached from v by way is reached from x, which v is made of.
+func (s *seenSearch) wayFrom(x, v ssa.Value, way string) string {
+	if s.accessSearch == nil {
+		return ""
 	}
+	elem := func(index ssa.Value) string {
+		if c, ok := index.(*ssa.Const); ok && c.Value != nil {
+			return fmt.Sprintf("[%x];", c.Value.ExactString())
+		}
+		return "[];"
+	}
+	// A value is loaded from where it lies, but a struct or an array is that place itself.
+	load := func(t types.Type) string {
+		if composite(t) {
+			return ""
+		}
+		return wayLoad
+	}
+	switch v := v.(type) {
+	case *ssa.Alloc: // x is what is loaded from it
+		if rest, ok := strings.CutPrefix(way, wayLoad); ok {
+			return rest
+		}
+		return wayUnknown
+	case *ssa.FieldAddr:
+		return fmt.Sprintf(".%d;", v.Field) + way
+	case *ssa.IndexAddr:
+		return elem(v.Index) + way
+	case *ssa.Field:
+		return fmt.Sprintf(".%d;", v.Field) + load(v.Type()) + way
+	case *ssa.Index:
+		return elem(v.Index) + load(v.Type()) + way
+	case *ssa.Lookup:
+		return elem(v.Index) + load(pointedElem(x.Type())) + way
+	case *ssa.UnOp:
+		return load(v.Type()) + way
+	case *ssa.Extract:
+		if t, ok := v.Tuple.(*ssa.TypeAssert); ok && t.X == x {
+			return way
+		}
+		return "[];" + load(pointedElem(x.Type())) + way
+	case *ssa.Slice:
+		if low, ok := v.Low.(*ssa.Const); v.Low != nil && !(ok && low.Int64() == 0) {
+			if _, rest, ok := strings.Cut(way, ";"); ok && way[0] == '[' { // of another index
+				return "[];" + rest
+			}
+		}
+	}
+	return way
+}
+
+// pointedElem returns the type of the elements of a map or slice of type t.
+func pointedElem(t types.Type) types.Type {
+	if e, ok := t.Underlying().(interface{ Elem() types.Type }); ok {
+		return e.Elem()
+	}
+	return t
+}
+
+// copiesStruct reports whether the memory in v is found through a copy of a struct: in a variable, a result or an interface
+// that holds one.
+func copiesStruct(v ssa.Value) bool {
+	switch x := v.(type) {
+	case *ssa.Alloc:
+		return composite(pointee(x.Type()))
+	case *ssa.Call, *ssa.Extract, *ssa.Parameter, *ssa.TypeAssert:
+		return composite(x.Type())
+	case *ssa.MakeInterface:
+		return composite(x.X.Type())
+	}
+	return false
+}
+
+// after returns the name of what is reached by way, which has so many loads in it, from where the pointer v leads to.
+func (v seenValue) after(way string, loads int) string {
+	known := []string{v.at, v.behind, v.deep}
+	last := known[min(loads, len(known)-1)]
+	if last == "" {
+		return ""
+	}
+	for _, from := range known {
+		if from != "" {
+			return joined(from, way)
+		}
+		rest, ok := strings.CutPrefix(way, wayLoad)
+		if !ok {
+			break
+		}
+		way = rest
+	}
+	return joined(last, wayUnknown)
+}
+
+// joined returns the path from with the steps of way after it.
+func joined(from, way string) string {
+	if strings.HasSuffix(from, wayUnknown) {
+		return from
+	}
+	return from + way
+}
+
+// samePart returns the name for memory that may have either name: what they begin with, if they are not the same.
+func samePart(a, b string) string {
+	if a == "" || a == b {
+		return b
+	}
+	n := 0
+	for i := 0; i < len(a) && i < len(b) && a[i] == b[i]; i++ {
+		if a[i] == ';' {
+			n = i + 1
+		}
+	}
+	if n == 0 {
+		return givenMemory + wayUnknown
+	}
+	return joined(a[:n], wayUnknown)
+}
+
+// result is reach for result i of a call of a function of this package.
+func (s *seenSearch) result(f *seenFrame, call *ssa.Call, i, loads int, way string) (name string) {
 	s.returns(f, call, func(in *seenFrame, r *ssa.Return) bool {
 		if i >= len(r.Results) {
 			name = ""
@@ -747,51 +858,18 @@ func (s *seenSearch) result(f *seenFrame, call *ssa.Call, i, loads int) (name st
 		if c, ok := r.Results[i].(*ssa.Const); ok && c.IsNil() {
 			return true
 		}
-		name = s.reach(in, r.Results[i], loads)
+		if s.accessSearch == nil {
+			name = s.reach(in, r.Results[i], loads)
+			return name != ""
+		}
+		one := s.pointsAt(in, r.Results[i], 0).after(way, loads)
+		if one != "" {
+			one = samePart(name, one)
+		}
+		name = one
 		return name != ""
 	})
 	return name
-}
-
-// foreignResult is result for a function of another package, whose summary may say where the result leads to what an
-// argument does. A link says how many loads away from both that is: of u := base.JoinPath("c") only what the fields of
-// *u point to is memory of base, and *u is new.
-func (s *seenSearch) foreignResult(f *seenFrame, call *ssa.Call, callee *ssa.Function, i, loads int) string {
-	sum, args := s.st.summary(callee), call.Call.Args
-	obj := ssaFuncObj(callee)
-	if obj != nil && obj.Name() == "Clone" { // slices.Clone appends to an empty part of its argument
-		return ""
-	}
-	res := callee.Signature.Results()
-	if s.st.leadsBy(res.At(i).Type(), useShared) == 0 && !isNamedIn(res.At(i).Type(), "reflect", "Value") {
-		return ""
-	}
-	if obj != nil && obj.Pkg() != nil && len(args) > 0 {
-		switch path := obj.Pkg().Path(); {
-		case path == "reflect" && (obj.Name() == "ValueOf" || obj.Name() == "Indirect" || recvNamed(obj, "Value")):
-			return s.reach(f, args[0], loads)
-		case (path == "sync" || path == atomicPkg) && obj.Signature().Recv() != nil:
-			// (*sync.Map).Load. What a Pool hands out nobody else has: it is of the Pool only if it is known to be put there.
-			if recvNamed(obj, "Pool") && !s.pooled {
-				return ""
-			}
-			return s.reach(f, args[0], loads)
-		}
-	}
-	for a, v := range args {
-		if !s.st.linksArg(callee, sum, a) {
-			continue
-		}
-		for _, l := range sum.links {
-			if l.A != a || l.B != len(args)+i || loads < min(l.DepthB, seenLoads) {
-				continue
-			}
-			if name := s.reach(f, v, l.DepthA+max(loads-l.DepthB, 0)); name != "" {
-				return name
-			}
-		}
-	}
-	return ""
 }
 
 // returns calls visit for the return statements of the function of this package that call calls, until it returns false.

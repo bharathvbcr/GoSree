@@ -1399,3 +1399,19 @@ func (st *state) instrEffect(g *graph, ins ssa.Instruction, reg map[*node]bool) 
 	}
 	return 0
 }
+
+// readsItself reports whether every method that package fmt may call of a value of type t only reads what the value
+// leads to, as time.Duration.String does.
+func (st *state) readsItself(t types.Type) bool {
+	methods := types.NewMethodSet(t)
+	return !slices.ContainsFunc([]string{"Error", "Format", "GoString", "String"}, func(name string) bool {
+		if methods.Lookup(nil, name) == nil {
+			return false
+		}
+		if !mayReferenceMemory(t) {
+			return false // a number: the method has a copy
+		}
+		m := st.methodOf(t, st.pass.Pkg, name)
+		return m == nil || st.paramEffect(m, 0, useShared)&(effectWrite|effectKeep|effectStart) != 0
+	})
+}

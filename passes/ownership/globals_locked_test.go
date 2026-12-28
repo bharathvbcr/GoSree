@@ -2,7 +2,7 @@ package ownership_test
 
 import "testing"
 
-// Elements of a map in a package variable that have a mutex of their own. Those in own do not race.
+// Elements of a map in a package variable that have a mutex of their own.
 func TestElementsWithTheirOwnMutex(t *testing.T) {
 	checkPackages(t, map[string]string{
 		"own/own.go": `package own
@@ -349,8 +349,7 @@ func lock(c *o) { c.mu.Lock() }
 	}, "own", "racy")
 }
 
-// Elements that are written while one mutex for all of the map is held. Those in own do not race, though a caller takes the
-// lock.
+// Elements that are written while one mutex for all of the map is held.
 func TestElementsUnderTheMutexOfTheMap(t *testing.T) {
 	checkPackages(t, map[string]string{
 		"own/own.go": `package own
@@ -447,8 +446,7 @@ func walk(k string) {
 
 type rec struct{ n int }
 
-//gosree:guarded_by mu
-var table = map[string]*rec{}
+var table = map[string]*rec{} //gosree:guarded_by mu
 
 //gosree:holds mu
 func find(k string) *rec {
@@ -550,10 +548,10 @@ func row(k string) []int {
 
 type g struct{ n int }
 
-var over = map[string]*g{"in": {}} // want "SAFE006: package variable over is written outside init"
-var def = &g{}
+var over = map[string]*g{"in": {}}
+var def = &g{} // want "SAFE006: package variable def is written outside init"
 
-// def is written as well: it is no element, and the lock is not declared for it. One report is enough (openOrigin).
+// def is written as well: it is no element, and the lock is not declared for it.
 func incG(k string) {
 	mu.Lock()
 	defer mu.Unlock()
@@ -730,7 +728,10 @@ func seen(k string) int {
 	}, "own")
 }
 
-// Races of elements that are written under a lock, but not only.
+// Races of elements that are written under a lock, but not only. Those marked as a known miss are not reported: the rule goes
+// by the uses of the field that is written, and does not see that the whole struct is overwritten, a use by another package
+// of what was handed on under the lock, a use while the package is initialised, or a Wait that releases the mutex
+// (tests/stress/FINDINGS.md).
 func TestElementsAlsoUsedWithoutTheLock(t *testing.T) {
 	checkPackages(t, map[string]string{
 		"racy/racy.go": `package racy
@@ -746,7 +747,7 @@ var mu, mu2 sync.Mutex
 
 type a struct{ N int }
 
-var overwritten = map[string]*a{"in": {}} // want "SAFE006: package variable overwritten is written outside init"
+var overwritten = map[string]*a{"in": {}} // known miss
 
 func incA() { mu.Lock(); defer mu.Unlock(); overwritten["in"].N++ }
 
@@ -760,7 +761,7 @@ type in struct{ N int }
 
 type b struct{ S in }
 
-var part = map[string]*b{"in": {}} // want "SAFE006: package variable part is written outside init"
+var part = map[string]*b{"in": {}} // known miss
 
 func incB() { mu.Lock(); defer mu.Unlock(); part["in"].S.N++ }
 
@@ -783,7 +784,7 @@ func resetC() { *ownMutex["in"] = c{} }
 
 type d struct{ Hits int }
 
-var status = map[string]*d{"in": {}} // want "SAFE006: package variable status is written outside init"
+var status = map[string]*d{"in": {}} // known miss
 
 func incD() { mu.Lock(); defer mu.Unlock(); status["in"].Hits++ }
 
@@ -796,7 +797,7 @@ func statusTo(w io.Writer) {
 
 type e struct{ N int }
 
-var returned = map[string]*e{"in": {}} // want "SAFE006: package variable returned is written outside init"
+var returned = map[string]*e{"in": {}} // known miss
 
 func incE() { mu.Lock(); defer mu.Unlock(); returned["in"].N++ }
 
@@ -804,7 +805,7 @@ func snapE() any { mu.Lock(); defer mu.Unlock(); return returned["in"] }
 
 type f struct{ N int }
 
-var deferred = map[string]*f{"in": {}} // want "SAFE006: package variable deferred is written outside init"
+var deferred = map[string]*f{"in": {}} // known miss
 
 func incF() { mu.Lock(); defer mu.Unlock(); deferred["in"].N++ }
 
@@ -817,7 +818,7 @@ type g struct {
 
 func (g *g) count() any { return g.n }
 
-var published = map[string]*g{"in": {}} // want "SAFE006: package variable published is written outside init"
+var published = map[string]*g{"in": {}} // known miss
 
 func incG() { g := published["in"]; g.mu.Lock(); g.n++; g.count(); g.mu.Unlock() }
 
@@ -829,7 +830,7 @@ func publish() {
 
 type h struct{ N int }
 
-var address = map[string]*h{"in": {}} // want "SAFE006: package variable address is written outside init"
+var address = map[string]*h{"in": {}} // known miss
 
 func incH() { mu.Lock(); defer mu.Unlock(); address["in"].N++ }
 
@@ -846,7 +847,7 @@ func readH() int {
 
 type i struct{ n int }
 
-var atInit = map[string]*i{"in": {}} // want "SAFE006: package variable atInit is written outside init"
+var atInit = map[string]*i{"in": {}} // known miss
 
 func incI() { mu.Lock(); defer mu.Unlock(); atInit["in"].n++ }
 
@@ -886,7 +887,7 @@ type pair struct{ a, b n }
 
 var both = &pair{}
 
-var ofPair = map[string]*n{"a": &both.a} // want "SAFE006: package variable ofPair is written outside init"
+var ofPair = map[string]*n{"a": &both.a} // known miss
 
 func incN() { mu.Lock(); defer mu.Unlock(); ofPair["a"].n++ }
 
@@ -898,14 +899,15 @@ var condMu sync.Mutex
 
 var cond = sync.NewCond(&condMu)
 
-var releasedByWait = map[string]*m{"in": {}} // want "SAFE006: package variable releasedByWait is written outside init"
+var releasedByWait = map[string]*m{"in": {}} // known miss
 
 func incM() { condMu.Lock(); cond.Wait(); releasedByWait["in"].n++; condMu.Unlock() }
 `,
 	}, "racy")
 }
 
-// Elements that do not race, by how they are written and by what else is done with them.
+// Elements that do not race, by how they are written and by what else is done with them. Those marked are reported all the
+// same, as before the rule: it only knows elements of a map, and only fields that are written in place (docs/RULES.md).
 func TestElementsWithTheLockInPlainForms(t *testing.T) {
 	checkMarkedLines(t, map[string]string{
 		"own/own.go": `package own
@@ -931,7 +933,7 @@ func newCounter(name string) *counter {
 	return c
 }
 
-var counters = map[string]*counter{"in": newCounter("in"), "out": newCounter("out")}
+var counters = map[string]*counter{"in": newCounter("in"), "out": newCounter("out")} // REPORT
 
 func init() {
 	for k, c := range counters {
@@ -986,8 +988,8 @@ type stat struct {
 
 var (
 	mu     sync.Mutex
-	stats  = map[string]*stat{"a": {in: &inner{}}}
-	groups = map[string][]*stat{"a": {{in: &inner{}}}}
+	stats  = map[string]*stat{"a": {in: &inner{}}} // REPORT
+	groups = map[string][]*stat{"a": {{in: &inner{}}}} // REPORT
 )
 
 func with(f func()) { mu.Lock(); defer mu.Unlock(); f() }
@@ -996,8 +998,8 @@ func deep()  { mu.Lock(); stats["a"].in.N++; mu.Unlock() }
 func group() { mu.Lock(); groups["a"][0].Hits++; mu.Unlock() }
 func inLit() { with(func() { stats["a"].Hits++ }) }
 
-var list = []*counter{newCounter("a")}
-var table = &struct{ by map[string]*counter }{by: map[string]*counter{"a": newCounter("a")}}
+var list = []*counter{newCounter("a")} // REPORT
+var table = &struct{ by map[string]*counter }{by: map[string]*counter{"a": newCounter("a")}} // REPORT
 
 func addList()  { c := list[0]; c.mu.Lock(); c.n++; c.mu.Unlock() }
 func addTable() { c := table.by["a"]; c.mu.Lock(); c.n++; c.mu.Unlock() }
