@@ -528,7 +528,7 @@ func SyncContent(relPath, content string, expectedIDs []string, facts *Facts) (s
 			})
 			continue
 		}
-		if strings.Index(updated[beginIdx+len(begin):], begin) >= 0 {
+		if strings.Contains(updated[beginIdx+len(begin):], begin) {
 			return "", nil, fmt.Errorf("%s: duplicate begin marker for %q", relPath, id)
 		}
 
