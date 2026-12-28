@@ -206,6 +206,7 @@ type state struct {
 	guardSums      *guardState
 	contracts      *contractIndex
 	globalWrites   map[*ssa.Global][]token.Pos
+	elemWrites     []elemWrite     // globals_locked.go
 	private        ssautil.Private // privateMemory
 	mutatedGlobals map[*ssa.Global]bool
 	foreignWrites  []foreignWrite             // writes to variables of other packages (globals_foreign.go)
@@ -295,10 +296,13 @@ type state struct {
 	effectStack []effectKey
 	effectIns   map[*graph][]ssa.Instruction
 
-	// flows is for flowOf, notSentinels for isSentinel and writingMethods for errorMethodsWrite.
-	flows          map[flowKey]flow
-	notSentinels   map[*ssa.Global]bool
+	// writingMethods is for errorMethodsWrite, and nil until it is asked. aloneFuncs, aloneOwns and
+	// aloneRound are for askBody.
 	writingMethods map[string]bool
+	aloneFuncs     map[aloneKey]aloneAnswer
+	aloneOwns      map[aloneKey]int // how many sets own were asked about
+	aloneRound     *aloneRound
+	plainErrors    map[*ssa.Global]bool // plainError
 
 	// ifaceContracts caches InterfaceFact for local and imported named interfaces.
 	ifaceContracts map[*types.TypeName]*InterfaceFact
@@ -323,11 +327,15 @@ type state struct {
 	startedCache  map[paramOf][]touch
 	touchCache    map[paramOf][]touch
 	waiting       map[*ssa.Function]bool
+	// setCells and makers cache setOnce and makerOf, which go over all uses of a variable and all of a function. They are
+	// asked for each instruction after each call that hands something over.
+	setCells map[*ssa.Alloc]ssa.Value
+	makers   map[*ssa.Function]*ssa.MakeClosure
 	// failsCache and startsCache cache failsWith and startsOf.
 	failsCache  map[forwardOf]bool
 	startsCache map[paramOf]*startWalk
-	// flowCache and findsCache cache moveFlowOf and findsMemory.
-	flowCache  map[*ssa.Function]*moveFlow
+	// flowCache and findsCache cache exitsOf and findsMemory.
+	flowCache  map[*ssa.Function]*exitFlow
 	findsCache map[*ssa.Function]bool
 	// solving is set while solvingJoins runs: what forwardedMove would read of the summaries can still change.
 	solving bool
@@ -461,7 +469,6 @@ func run(pass *analysis.Pass) (any, error) {
 	st.localGuards = st.guardedCells(fns)
 	st.contracts = st.buildContractIndex(fns)
 	st.computeSummaries(fns)
-	st.findWritingMethods()
 	st.buildLocalInterfaceContracts()
 	st.collectGlobalMutations(fns)
 	st.validateFrozenGlobals()
@@ -670,7 +677,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		if !s.pessimistic && slices.Contains(f.Crosses, true) {
 			f.Together, f.Apart, f.AtOnce = st.runsTogether(fn), st.runsApart(fn), st.runsAtOnce(fn)
 		}
-		f.GlobalResult, f.OwnFields = st.globalResults(fn)
+		f.GlobalResult, f.OwnFields, f.GlobalIfNil = st.globalResults(fn)
 		if s := st.storesTo(fn); slices.Contains(s, true) {
 			f.Stores = slices.Clone(s)
 		}
@@ -706,6 +713,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		}
 	}
 	st.exportInterfaceFacts()
+	st.exportErrorsFact()
 	st.exportIfaceEffects()
 	st.exportGlobalVarFacts()
 	st.exportGlobalFacts()

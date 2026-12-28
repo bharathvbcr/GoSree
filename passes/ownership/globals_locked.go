@@ -1,12 +1,10 @@
 package ownership
 
 import (
-	"cmp"
-	"go/ast"
-	"go/token"
 	"go/types"
 	"maps"
 	"slices"
+	"strings"
 
 	"golang.org/x/tools/go/ssa"
 
@@ -15,6 +13,8 @@ import (
 
 // The elements of a map in a package variable, written under a lock.
 //
+// A map that only initialisation fills is often a table of objects that change:
+//
 //	var counters = map[string]*counter{"in": {}, "out": {}}
 //
 //	c := counters[k]
@@ -22,223 +22,430 @@ import (
 //	c.n++
 //	c.mu.Unlock()
 //
-// or the same with one mutex, a package variable, for all of them. The map is not written, so //gosree:guarded_by has
-// nothing to say on it, and no two writes happen at the same time. SAFE006 is not reported for such a map if that is
-// proven for its element type T, a struct, from every function of the package:
+// or the same with one mutex, a package variable, for all of them. The map is not written, so there is nothing
+// for //gosree:guarded_by on it to say, and the elements are not written at the same time. SAFE006 is not reported
+// for such writes if one mutex is held at all of them, for writing, and also wherever this package reads or writes
+// the same fields. A mutex of the element's own is the same one for all functions if it is the same field.
 //
-//   - The elements are composite literals (&T{}) in the initialisers of package variables, and only there anything is put
-//     in a map of *T. A value of type T, *T, map[K]*T or a pointer to one of these is otherwise only used as allowed lists.
-//     So no element gets into an interface, another package, a goroutine, a closure or any other variable, none is
-//     copied or overwritten whole, and all that touches one is a field access x.f in this package.
-//   - Each such access loads or stores a field of a basic type, and the same mutex, x.mu or the variable, was locked
-//     before it in the same function, on every way, and not unlocked since (held).
-//   - That mutex is only used by direct calls of Lock and Unlock, and whoever unlocks it has locked it (heldByUnlocks).
+// Only fields of the element count. A map, slice or other object that a field leads to may be held by another element,
+// which has another mutex, or by another variable, which is used without one.
 //
-// This is a list of what is allowed. A use that is not on it, harmless or not, ends the rule for all maps of *T.
+// This is for elements only. A write to the memory of the variable itself is reported with a lock held too: the
+// directive is what says that the lock is meant for it.
 
-// elemLock is a mutex: the package variable g, or a field of the element type t.
-type elemLock struct {
-	g     *ssa.Global
-	t     *types.TypeName
-	field int
+// elemWrite is a write at ins, in fn, to an element of a map: addr is what is written, or the argument of the call
+// that writes it.
+type elemWrite struct {
+	g    *ssa.Global
+	addr ssa.Value
+	ins  ssa.Instruction
+	fn   *ssa.Function
 }
 
-// elemUse is an instruction that uses element v, or a mutex in it. v is nil for a mutex that is a package variable.
-type elemUse struct {
+// elemLock is a mutex held at a write: the package variable g, or a field of it, or the field own of the object
+// that is written.
+type elemLock struct {
+	g     *ssa.Global
+	steps string
+	own   *types.Var
+}
+
+// dropLockedElemWrites takes the writes out of globalWrites that need no report, for each variable all of them or none.
+func (st *state) dropLockedElemWrites() {
+	var order []*ssa.Global
+	writes := map[*ssa.Global][]elemWrite{}
+	for _, w := range st.elemWrites {
+		if writes[w.g] == nil {
+			order = append(order, w.g)
+		}
+		writes[w.g] = append(writes[w.g], w)
+	}
+	if len(order) == 0 || !st.hasLockOps(st.globalFns) {
+		return
+	}
+	l := &elemLocks{
+		st: st, gs: st.ensureGuardSummaries(st.globalFns), test: &quietFuncs{st: st},
+		before: map[*ssa.Function]map[ssa.Instruction]lockset{},
+	}
+	locked := map[*ssa.Global]bool{}
+	var dropped []elemWrite
+	for _, g := range order {
+		ws := writes[g]
+		v, ok := g.Object().(*types.Var)
+		if !ok || len(ws) != len(st.globalWrites[g]) || st.ix.Muted(v.Pos(), GlobalUse) || st.ix.IsFrozenVar(v) || !l.lockedAlike(ws) {
+			continue
+		}
+		locked[g] = true
+		dropped = append(dropped, ws...)
+		delete(st.globalWrites, g)
+	}
+	// The walk ended at the first variable (writtenOrigins). p := m[k]; if p == nil { p = def }; p.n++ also writes def.
+	for _, w := range dropped {
+		rest, _ := st.originsUpTo(w.addr, deepWrite(w.ins), func(o ssautil.GlobalOrigin) bool { return !locked[o.Global] && st.openOrigin(o) })
+		for _, o := range rest {
+			switch {
+			case locked[o.Global] || !st.openOrigin(o):
+			case o.Global == nil || o.Global.Pkg != st.ssa.Pkg:
+				st.foreignWrites = append(st.foreignWrites, foreignWrite{origin: o, ins: w.ins, fn: w.fn})
+			default:
+				if pos := posOf(w.ins, w.ins); !slices.Contains(st.globalWrites[o.Global], pos) {
+					st.globalWrites[o.Global] = append(st.globalWrites[o.Global], pos)
+				}
+			}
+		}
+	}
+}
+
+// deepWrite reports whether the write ins may go to memory that is reached from its address by a pointer: a call does.
+func deepWrite(ins ssa.Instruction) bool {
+	_, ok := writeOf(ins)
+	return !ok
+}
+
+type elemLocks struct {
+	st     *state
+	gs     *guardState
+	test   *quietFuncs // for inTest
+	uses   *memoryUses
+	before map[*ssa.Function]map[ssa.Instruction]lockset // what a function locks itself
+	sites  map[*ssa.Function][]callSite                  // the calls of a function, or nil for one that may be called elsewhere
+	entry  map[*ssa.Function]lockset                     // entries
+}
+
+// memoryUses are the places in the package, but for initialisation and tests, where a field or a package variable is
+// named, or a struct with the field is loaded as a whole.
+type memoryUses struct {
+	fields map[*types.Var][]ssa.Instruction
+	handed []handedOver
+}
+
+// handedOver is a value that ins gives to code that is not seen: a function of another package, a function value or an
+// interface.
+type handedOver struct {
 	v   ssa.Value
 	ins ssa.Instruction
 }
 
-// elemUses is what the package does with the elements of type T.
-type elemUses struct {
-	other    bool // something that is not allowed
-	accesses []elemUse
+type callSite struct {
+	fn  *ssa.Function
+	ins *ssa.Call
+	mc  *ssa.MakeClosure
+	// handed says that ins does not call the function but hands it to one that calls it before it returns.
+	handed bool
 }
 
-type lockUses struct {
-	other   bool // something but Lock and Unlock
-	unlocks []elemUse
-}
-
-type lockedElems struct {
-	pkg    *ssa.Package
-	types  map[*types.TypeName]*elemUses
-	locks  map[elemLock]*lockUses
-	taken  map[*ssa.Function][]elemLock
-	budget int // how many more instructions held may look at
-}
-
-// lockedElemsBudget is about as much as reading a package of a million lines once.
-const lockedElemsBudget = 10_000_000
-
-// dropLockedElemWrites takes the variables out of globalWrites that need no report.
-func (st *state) dropLockedElemWrites() {
-	elems := map[*ssa.Global]*types.TypeName{}
-	l := &lockedElems{
-		pkg: st.ssa.Pkg, types: map[*types.TypeName]*elemUses{}, locks: map[elemLock]*lockUses{},
-		taken: map[*ssa.Function][]elemLock{}, budget: lockedElemsBudget,
+// lockedAlike reports whether one mutex is held at all of ws and wherever else the package uses what they write.
+func (l *elemLocks) lockedAlike(ws []elemWrite) bool {
+	var common []elemLock
+	fields := map[*types.Var]bool{}
+	for i, w := range ws {
+		locks := l.locksAt(w)
+		if i == 0 {
+			common = locks
+		} else {
+			common = slices.DeleteFunc(common, func(k elemLock) bool { return !slices.Contains(locks, k) })
+		}
+		if len(common) == 0 {
+			return false
+		}
+		f := writtenField(w)
+		if f == nil {
+			return false
+		}
+		fields[f] = true
 	}
-	for g := range st.globalWrites {
-		m, ok := g.Type().(*types.Pointer).Elem().Underlying().(*types.Map)
-		if !ok || st.ix.Muted(g.Pos(), GlobalUse) {
+	return slices.ContainsFunc(common, func(k elemLock) bool { return l.fieldsHeld(k, fields) })
+}
+
+// locksAt lists the mutexes held for writing at w.
+func (l *elemLocks) locksAt(w elemWrite) []elemLock {
+	var out []elemLock
+	around := structsAround(w.addr)
+	for p, m := range l.heldAt(w.ins) {
+		if m != lockWrite {
 			continue
 		}
-		if !leadsNowhere(m.Key()) {
-			continue // for p := range m { p.n++ } writes a key
-		}
-		if ptr, ok := types.Unalias(m.Elem()).(*types.Pointer); ok {
-			if n, ok := types.Unalias(ptr.Elem()).(*types.Named); ok && n.TypeArgs().Len() == 0 {
-				elems[g] = n.Obj()
-				l.types[n.Obj()] = &elemUses{}
-			}
+		if g, isVar := p.root.(*ssa.Global); isVar {
+			out = append(out, elemLock{g: g, steps: p.steps})
+		} else if own := ownMutex(p, around); own != nil {
+			out = append(out, elemLock{own: own})
 		}
 	}
-	if len(elems) == 0 || !st.hasLockOps(st.globalFns) {
-		return
-	}
-	for _, m := range l.pkg.Members {
-		if g, ok := m.(*ssa.Global); ok && ast.IsExported(g.Name()) {
-			if t := l.elem(g.Type()); t != nil {
-				t.other = true
-			}
-		}
-	}
-	for _, fn := range st.globalFns {
-		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) { l.collect(ins, false) })
-	}
-	if pkgInit := l.pkg.Func("init"); pkgInit != nil {
-		ssautil.ForEachInstr(pkgInit, func(ins ssa.Instruction) { l.collect(ins, true) })
-	}
-	locked := map[*types.TypeName]bool{}
-	// In a fixed order, since the budget is for all of them.
-	for _, tn := range slices.SortedFunc(maps.Keys(l.types), func(a, b *types.TypeName) int { return cmp.Compare(a.Pos(), b.Pos()) }) {
-		locked[tn] = l.lockedAlike(tn)
-	}
-	for g, tn := range elems {
-		if locked[tn] {
-			delete(st.globalWrites, g)
-		}
-	}
+	return out
 }
 
-// elem returns the element type that t is T, *T, map[K]*T or a pointer to one of these for, or nil.
-func (l *lockedElems) elem(t types.Type) *elemUses {
-	for range 4 {
-		t = types.Unalias(t)
-		if n, ok := t.(*types.Named); ok && l.types[n.Obj()] != nil {
-			return l.types[n.Obj()]
-		}
-		switch u := t.Underlying().(type) {
-		case *types.Pointer:
-			t = u.Elem()
-		case *types.Map:
-			t = u.Elem()
-		default:
-			return nil
-		}
+func (l *elemLocks) holds(k elemLock, ins ssa.Instruction, around []guardPath) bool {
+	held := l.heldAt(ins)
+	if k.g != nil {
+		return held[guardPath{k.g, k.steps}] != 0
 	}
-	return nil
-}
-
-func (l *lockedElems) usesOf(k elemLock) *lockUses {
-	if l.locks[k] == nil {
-		l.locks[k] = &lockUses{}
-	}
-	return l.locks[k]
-}
-
-// collect records what ins does with elements and mutexes. inInit says that it is in the initialiser of a variable.
-func (l *lockedElems) collect(ins ssa.Instruction, inInit bool) {
-	k, v, op := l.lockCall(ins)
-	switch op {
-	case token.ADD:
-		l.taken[ins.Parent()] = append(l.taken[ins.Parent()], k)
-	case token.SUB:
-		l.usesOf(k).unlocks = append(l.usesOf(k).unlocks, elemUse{v, ins})
-	}
-	check := func(v ssa.Value) {
-		if g, ok := v.(*ssa.Global); ok && op == 0 && isMutex(g.Type().(*types.Pointer).Elem()) {
-			l.usesOf(elemLock{g: g}).other = true
+	for p := range held {
+		if ownMutex(p, around) == k.own {
+			return true
 		}
-		if t := l.elem(v.Type()); t != nil && !l.allowed(ins, inInit) {
-			t.other = true
-		}
-	}
-	var opBuf [8]*ssa.Value
-	for _, o := range ins.Operands(opBuf[:0]) {
-		if *o != nil {
-			check(*o)
-		}
-	}
-	if v, ok := ins.(ssa.Value); ok {
-		check(v)
-	}
-	if x, ok := ins.(*ssa.FieldAddr); ok {
-		if t := l.elem(x.X.Type()); t != nil {
-			l.field(t, x, inInit)
-		}
-	}
-}
-
-// allowed lists the instructions that a value of T, *T, map[K]*T or a pointer to one of these may be in.
-func (l *lockedElems) allowed(ins ssa.Instruction, inInit bool) bool {
-	switch x := ins.(type) {
-	case *ssa.DebugRef, *ssa.Phi, *ssa.BinOp, *ssa.Lookup, *ssa.Range, *ssa.Next, *ssa.Extract, *ssa.FieldAddr:
-		return true // it only computes a pointer; field looks at what is done with a FieldAddr
-	case *ssa.UnOp:
-		return x.Op == token.MUL && l.isMapVar(x.X)
-	case *ssa.Call:
-		if b, ok := x.Call.Value.(*ssa.Builtin); ok {
-			return b.Name() == "len"
-		}
-		callee := x.Call.StaticCallee()
-		return callee != nil && callee.Pkg == l.pkg && callee.Synthetic == "" && callee.Origin() == nil && len(callee.Blocks) > 0
-	case *ssa.Alloc, *ssa.MakeMap:
-		return inInit
-	case *ssa.MapUpdate:
-		_, isLiteral := x.Value.(*ssa.Alloc) // and not a part of something else, which may be used as a whole
-		return inInit && isLiteral
-	case *ssa.Store:
-		return inInit && l.isMapVar(x.Addr)
 	}
 	return false
 }
 
-// isMapVar reports whether v is the address of a package variable of this package that is a map.
-func (l *lockedElems) isMapVar(v ssa.Value) bool {
-	g, ok := v.(*ssa.Global)
-	if !ok || g.Pkg != l.pkg {
-		return false
+// structsAround returns the paths of the pointers to v and to the structs that the address v is in by value.
+func structsAround(v ssa.Value) []guardPath {
+	var out []guardPath
+	for {
+		if p, ok := pathOf(v); ok {
+			out = append(out, p)
+		}
+		switch x := v.(type) {
+		case *ssa.FieldAddr:
+			v = x.X
+		case *ssa.IndexAddr:
+			if !isPointer(x.X.Type()) { // not an array
+				return out
+			}
+			v = x.X
+		default:
+			return out
+		}
 	}
-	_, isMap := g.Type().(*types.Pointer).Elem().Underlying().(*types.Map)
-	return isMap
 }
 
-// field records what is done with x, a field of an element of type t.
-func (l *lockedElems) field(t *elemUses, x *ssa.FieldAddr, inInit bool) {
-	s, ok := derefStruct(x.X.Type())
-	if !ok {
-		t.other = true
-		return
+// ownMutex returns the mutex p if it is a field of one of the structs in around. Of c.a.mu, that is c.a: c.b may have a
+// mutex of the same name.
+func ownMutex(p guardPath, around []guardPath) *types.Var {
+	i := strings.LastIndexByte(p.steps, '.')
+	if i < 0 {
+		return nil
 	}
-	_, isNew := x.X.(*ssa.Alloc)
-	ft := s.Field(x.Field).Type()
-	for _, ref := range *x.Referrers() {
-		if _, ok := ref.(*ssa.DebugRef); ok {
+	in := guardPath{p.root, p.steps[:i]}
+	if _, isVar := p.root.(*ssa.Global); isVar || !slices.Contains(around, in) {
+		return nil
+	}
+	return fieldAt(p)
+}
+
+// fieldAt returns the field that the last step of p is.
+func fieldAt(p guardPath) *types.Var {
+	t := p.root.Type()
+	var f *types.Var
+	for steps := p.steps; steps != ""; {
+		if ptr, ok := t.Underlying().(*types.Pointer); ok {
+			t = ptr.Elem()
+		}
+		if steps[0] == '*' {
+			steps, f = steps[1:], nil
 			continue
 		}
-		load, isLoad := ref.(*ssa.UnOp)
-		store, isStore := ref.(*ssa.Store)
-		_, _, op := l.lockCall(ref)
-		switch {
-		case inInit && isNew && isStore && store.Addr == x: // a composite literal
-		case op != 0:
-		case leadsNowhere(ft) && (isLoad && load.Op == token.MUL || isStore && store.Addr == x):
-			t.accesses = append(t.accesses, elemUse{x.X, ref})
+		s, ok := t.Underlying().(*types.Struct)
+		if !ok {
+			return nil
+		}
+		n := 0
+		for steps = steps[1:]; steps != "" && steps[0] >= '0' && steps[0] <= '9'; steps = steps[1:] {
+			n = n*10 + int(steps[0]-'0')
+		}
+		if n >= s.NumFields() {
+			return nil
+		}
+		f = s.Field(n)
+		t = f.Type()
+	}
+	if f == nil {
+		return nil
+	}
+	return f.Origin()
+}
+
+// writtenField returns the field of a struct that w writes, or an element of an array in one, or nil if it is not one: a
+// map or slice, also one that a field holds, may be held by anything else as well, and so may what a call writes.
+func writtenField(w elemWrite) *types.Var {
+	if deepWrite(w.ins) {
+		return nil
+	}
+	for v := w.addr; ; {
+		switch x := v.(type) {
+		case *ssa.FieldAddr:
+			return fieldVar(x)
+		case *ssa.IndexAddr:
+			if !isPointer(x.X.Type()) {
+				return nil
+			}
+			v = x.X
 		default:
-			t.other = true // also for a mutex: RLock, TryLock, or its address in a variable
+			return nil
 		}
 	}
+}
+
+func fieldVar(x *ssa.FieldAddr) *types.Var {
+	s, ok := derefStruct(x.X.Type())
+	if !ok {
+		return nil
+	}
+	return s.Field(x.Field).Origin()
+}
+
+// fieldsHeld reports whether k is held wherever the package uses one of the fields of an object that is not new
+// in the function. A test mostly reads them when all it started is done, so tests are not looked at.
+func (l *elemLocks) fieldsHeld(k elemLock, fields map[*types.Var]bool) bool {
+	for f := range fields {
+		for _, ins := range l.memoryUses().fields[f] {
+			switch x := ins.(type) {
+			case *ssa.FieldAddr:
+				if !isNew(x.X, x) && !l.usesHeld(k, x, structsAround(x), map[ssa.Value]bool{}) {
+					return false
+				}
+			case *ssa.UnOp:
+				if !isNew(x.X, x) && !l.holds(k, x, structsAround(x.X)) {
+					return false
+				}
+			}
+		}
+		for _, h := range l.memoryUses().handed {
+			if hasField(h.v.Type(), f, map[types.Type]bool{}) && !isNew(h.v, h.ins) && !l.holds(k, h.ins, structsAround(h.v)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// hasField reports whether a value of type t is, holds or leads to a struct with the field f.
+func hasField(t types.Type, f *types.Var, seen map[types.Type]bool) bool {
+	t = types.Unalias(t)
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		for g := range u.Fields() {
+			if g.Origin() == f || hasField(g.Type(), f, seen) {
+				return true
+			}
+		}
+	case *types.Map:
+		return hasField(u.Key(), f, seen) || hasField(u.Elem(), f, seen)
+	case interface{ Elem() types.Type }: // a pointer, slice, array or channel
+		return hasField(u.Elem(), f, seen)
+	}
+	return false
+}
+
+func (l *elemLocks) memoryUses() *memoryUses {
+	if l.uses != nil {
+		return l.uses
+	}
+	u := &memoryUses{fields: map[*types.Var][]ssa.Instruction{}}
+	l.uses = u
+	for _, fn := range l.st.globalFns {
+		if l.gs.initOnly[fn] || l.test.inTest(fn) {
+			continue
+		}
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			switch x := ins.(type) {
+			case *ssa.FieldAddr:
+				if f := fieldVar(x); f != nil {
+					u.fields[f] = append(u.fields[f], x)
+				}
+			case *ssa.UnOp:
+				for _, f := range fieldsIn(x.Type(), nil) {
+					u.fields[f] = append(u.fields[f], x)
+				}
+			case *ssa.MakeInterface:
+				u.handed = append(u.handed, handedOver{x.X, x})
+			case ssa.CallInstruction:
+				cc := x.Common()
+				if _, ok := cc.Value.(*ssa.Builtin); ok {
+					break
+				}
+				if callee := cc.StaticCallee(); callee == nil || len(callee.Blocks) == 0 {
+					for _, a := range cc.Args {
+						u.handed = append(u.handed, handedOver{a, x})
+					}
+				}
+			}
+		})
+	}
+	return u
+}
+
+// fieldsIn appends the fields of a struct or array of structs of type t, and of the structs in it by value, to out.
+func fieldsIn(t types.Type, out []*types.Var) []*types.Var {
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		for f := range u.Fields() {
+			out = fieldsIn(f.Type(), append(out, f.Origin()))
+		}
+	case *types.Array:
+		out = fieldsIn(u.Elem(), out)
+	}
+	return out
+}
+
+// isNew reports whether v is the address of a local variable, or of a part of it, that was not given away before at.
+func isNew(v ssa.Value, at ssa.Instruction) bool {
+	for {
+		switch x := v.(type) {
+		case *ssa.Alloc:
+			return !slices.ContainsFunc(*x.Referrers(), func(ref ssa.Instruction) bool {
+				switch r := ref.(type) {
+				case *ssa.DebugRef, *ssa.UnOp, *ssa.FieldAddr, *ssa.IndexAddr:
+					return false
+				case *ssa.Store:
+					if r.Addr == x {
+						return false
+					}
+				}
+				return ssautil.ReachableAfter(ref)(at)
+			})
+		case *ssa.FieldAddr:
+			v = x.X
+		default:
+			return false
+		}
+	}
+}
+
+// usesHeld reports whether k is held at every use of v, an address or memory of an element, and of what is read
+// through it, and v goes nowhere where that is not seen.
+func (l *elemLocks) usesHeld(k elemLock, v ssa.Value, around []guardPath, seen map[ssa.Value]bool) bool {
+	if seen[v] {
+		return true
+	}
+	seen[v] = true
+	if v.Referrers() == nil {
+		return false
+	}
+	for _, ref := range *v.Referrers() {
+		if !l.useHeld(k, v, ref, around, seen) {
+			return false
+		}
+	}
+	return true
+}
+
+func (l *elemLocks) useHeld(k elemLock, v ssa.Value, ref ssa.Instruction, around []guardPath, seen map[ssa.Value]bool) bool {
+	switch x := ref.(type) {
+	case *ssa.DebugRef:
+		return true
+	case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Phi, *ssa.ChangeType, *ssa.Slice, *ssa.Extract:
+		r := x.(ssa.Value) // computes an address, and reads nothing
+		return leadsNowhere(r.Type()) || l.usesHeld(k, r, around, seen)
+	case *ssa.UnOp, *ssa.Lookup, *ssa.Range, *ssa.Next, *ssa.Field, *ssa.Index:
+		if !l.holds(k, ref, around) {
+			return false
+		}
+		r := x.(ssa.Value)
+		return leadsNowhere(r.Type()) || l.usesHeld(k, r, around, seen)
+	case *ssa.BinOp:
+		return true
+	case *ssa.Store:
+		return x.Addr == v && x.Val != v && l.holds(k, ref, around)
+	case *ssa.MapUpdate:
+		return x.Map == v && x.Value != v && l.holds(k, ref, around)
+	case *ssa.Call:
+		return l.holds(k, ref, around)
+	}
+	return false
 }
 
 // leadsNowhere reports whether a value of type t is a copy that no memory is reached from.
@@ -247,117 +454,272 @@ func leadsNowhere(t types.Type) bool {
 	return ok && b.Kind() != types.UnsafePointer
 }
 
-func isMutex(t types.Type) bool {
-	n, ok := types.Unalias(t).(*types.Named)
-	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "sync" && (n.Obj().Name() == "Mutex" || n.Obj().Name() == "RWMutex")
+// heldAt is what is held at ins: what its function locked (locksOf), and what the callers of that hold.
+func (l *elemLocks) heldAt(ins ssa.Instruction) lockset {
+	out := l.lockedBefore(ins.Parent())[ins].clone()
+	for p, m := range l.entries()[ins.Parent()] {
+		out[p] = max(out[p], m)
+	}
+	return out
 }
 
-// lockCall returns the mutex that ins locks for writing (ADD) or unlocks (SUB), also in a defer, by a direct call of the
-// method, and the element that it is a field of.
-func (l *lockedElems) lockCall(ins ssa.Instruction) (k elemLock, v ssa.Value, op token.Token) {
-	c, ok := ins.(ssa.CallInstruction)
-	if !ok {
-		return k, nil, 0
+// lockedBefore walks fn as state.locksOf does, but a package mutex that no function unlocks for another one (soleNamed)
+// stays held across every call.
+func (l *elemLocks) lockedBefore(fn *ssa.Function) map[ssa.Instruction]lockset {
+	if b, ok := l.before[fn]; ok {
+		return b
 	}
-	callee := c.Common().StaticCallee()
-	if callee == nil || callee.Signature.Recv() == nil || len(c.Common().Args) != 1 {
-		return k, nil, 0
-	}
-	recv, ok := callee.Signature.Recv().Type().(*types.Pointer)
-	if !ok || !isMutex(recv.Elem()) {
-		return k, nil, 0
-	}
-	_, isCall := ins.(*ssa.Call)
-	_, isDefer := ins.(*ssa.Defer)
-	switch {
-	case callee.Name() == "Lock" && isCall:
-		op = token.ADD
-	case callee.Name() == "Unlock" && (isCall || isDefer):
-		op = token.SUB
-	default:
-		return k, nil, 0
-	}
-	switch x := c.Common().Args[0].(type) {
-	case *ssa.Global:
-		return elemLock{g: x}, nil, op
-	case *ssa.FieldAddr:
-		if ptr, ok := x.X.Type().Underlying().(*types.Pointer); ok {
-			if n, ok := types.Unalias(ptr.Elem()).(*types.Named); ok && l.types[n.Obj()] != nil {
-				return elemLock{t: n.Obj(), field: x.Field}, x.X, op
+	b := l.st.flowBy(fn, l.st.entryLocks(l.gs, fn), func(s lockset, ins ssa.Instruction) {
+		kept := lockset{}
+		if c, ok := ins.(ssa.CallInstruction); ok {
+			if kind, _ := lockOp(c.Common()); kind == 0 {
+				for p, m := range s {
+					if l.keeps(p) {
+						kept[p] = m
+					}
+				}
 			}
 		}
-	}
-	return k, nil, 0
-}
-
-// lockedAlike reports whether one mutex is held at every access to an element of type tn.
-func (l *lockedElems) lockedAlike(tn *types.TypeName) bool {
-	t := l.types[tn]
-	if t.other || len(t.accesses) == 0 {
-		return false
-	}
-	return slices.ContainsFunc(l.taken[t.accesses[0].ins.Parent()], func(k elemLock) bool {
-		if k.g != nil && (k.g.Pkg != l.pkg || ast.IsExported(k.g.Name())) || k.g == nil && k.t != tn {
-			return false
-		}
-		return !slices.ContainsFunc(t.accesses, func(u elemUse) bool { return !l.held(k, u) }) && l.heldByUnlocks(k)
+		l.st.lockStep(l.gs, s, ins)
+		maps.Copy(s, kept)
 	})
+	l.before[fn] = b
+	return b
 }
 
-// heldByUnlocks reports whether k is only locked and unlocked, and each Unlock is of a mutex that its function locked,
-// so that no call unlocks it for its caller. A deferred Unlock has to be the only one: it runs when the function ends.
-func (l *lockedElems) heldByUnlocks(k elemLock) bool {
-	uses := l.usesOf(k)
-	perFunc := map[*ssa.Function]int{}
-	for _, u := range uses.unlocks {
-		perFunc[u.ins.Parent()]++
-	}
-	return !uses.other && !slices.ContainsFunc(uses.unlocks, func(u elemUse) bool {
-		_, isDefer := u.ins.(*ssa.Defer)
-		return isDefer && perFunc[u.ins.Parent()] > 1 || !l.held(k, u)
-	})
+func (l *elemLocks) keeps(p guardPath) bool {
+	g, ok := p.root.(*ssa.Global)
+	return ok && l.st.mutexUses(l.gs).soleNamed(g, p.steps)
 }
 
-// held reports whether every way to u in its function has a Lock of k, for the element of u, with no Unlock of k for
-// any element after it.
-func (l *lockedElems) held(k elemLock, u elemUse) bool {
-	var made ssa.Instruction // what computes u.v: before it, u.v was another element
-	if k.g == nil {
-		made, _ = u.v.(ssa.Instruction)
+// entries is, for each function of which all calls are seen, what is held at all of them and is not unlocked in it.
+func (l *elemLocks) entries() map[*ssa.Function]lockset {
+	if l.entry != nil {
+		return l.entry
 	}
-	seen := map[*ssa.BasicBlock]bool{}
-	var from func(b *ssa.BasicBlock, end int) bool
-	from = func(b *ssa.BasicBlock, end int) bool {
-		for i := end - 1; i >= 0; i-- {
-			if l.budget--; l.budget < 0 {
-				return false
+	l.findSites()
+	l.entry = map[*ssa.Function]lockset{}
+	// A function without an entry yet has only callers without one, which may hold anything. Entries only shrink.
+	for changed := true; changed; {
+		changed = false
+		for _, fn := range l.st.globalFns {
+			var held lockset
+			for _, s := range l.sites[fn] {
+				if l.entry[s.fn] != nil || len(l.sites[s.fn]) == 0 {
+					held = meet(held, l.passedOn(s, fn))
+				}
 			}
-			ins := b.Instrs[i]
-			if _, ok := ins.(*ssa.RunDefers); ok || ins == made {
-				return false
-			}
-			at, v, op := l.lockCall(ins)
-			if at != k {
+			if held == nil {
 				continue
 			}
-			if _, isDefer := ins.(*ssa.Defer); op == token.ADD && (k.g != nil || v == u.v) {
-				return true
-			} else if op == token.SUB && !isDefer {
-				return false
+			maps.DeleteFunc(held, func(p guardPath, _ lockMode) bool { return l.unlocks(fn, p) })
+			if old := l.entry[fn]; old == nil || !sameLockset(old, held) {
+				l.entry[fn] = held
+				changed = true
 			}
 		}
-		if len(b.Preds) == 0 {
+	}
+	return l.entry
+}
+
+// unlocks reports whether fn may unlock the mutex p that its caller holds.
+func (l *elemLocks) unlocks(fn *ssa.Function, p guardPath) bool {
+	return slices.ContainsFunc(l.gs.releases[fn], func(r release) bool {
+		var root ssa.Value
+		switch {
+		case r.global != nil:
+			root = r.global
+		case r.param >= 0:
+			root = fn.Params[r.param]
+		case r.free >= 0:
+			root = fn.FreeVars[r.free]
+		}
+		return root == p.root && (p.steps == r.steps || r.prefix && hasStepPrefix(p.steps, r.steps))
+	})
+}
+
+// passedOn is what is held at the call s, as fn, which it calls, names it.
+func (l *elemLocks) passedOn(s callSite, fn *ssa.Function) lockset {
+	held := l.heldAt(s.ins)
+	out := lockset{}
+	if s.handed {
+		// What the function that calls it may unlock first is not known to be held.
+		for p, m := range held {
+			if l.keeps(p) {
+				out[p] = m
+			}
+		}
+		return out
+	}
+	if s.mc != nil {
+		for p, m := range translate(held, s.mc) {
+			switch p.root.(type) {
+			case *ssa.Global, *ssa.FreeVar:
+				out[p] = m
+			}
+		}
+		return out
+	}
+	for p, m := range held {
+		if _, ok := p.root.(*ssa.Global); ok {
+			out[p] = m
+			continue
+		}
+		for i, a := range s.ins.Call.Args {
+			if ap, ok := pathOf(a); ok && ap.root == p.root && i < len(fn.Params) && strings.HasPrefix(p.steps, ap.steps) {
+				out[guardPath{fn.Params[i], p.steps[len(ap.steps):]}] = m
+			}
+		}
+	}
+	return out
+}
+
+// findSites lists the calls of the functions that are only called, in this package.
+func (l *elemLocks) findSites() {
+	l.sites = map[*ssa.Function][]callSite{}
+	loose := map[*ssa.Function]bool{}
+	invoked := map[string]bool{}
+	var opBuf [8]*ssa.Value
+	for _, fn := range l.st.globalFns {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			if c, ok := ins.(ssa.CallInstruction); ok && c.Common().IsInvoke() {
+				invoked[c.Common().Method.Name()] = true
+			}
+			call, isCall := ins.(*ssa.Call)
+			if isCall && !call.Call.IsInvoke() {
+				if callee := call.Call.StaticCallee(); callee != nil {
+					mc, _ := call.Call.Value.(*ssa.MakeClosure)
+					l.sites[callee] = append(l.sites[callee], callSite{fn: fn, ins: call, mc: mc})
+				} else if _, ok := call.Call.Value.(*ssa.Builtin); !ok {
+					if f, mc := closureOf(call.Call.Value); f != nil {
+						l.sites[f] = append(l.sites[f], callSite{fn: fn, ins: call, mc: mc})
+					}
+				}
+			}
+			for _, op := range ins.Operands(opBuf[:0]) {
+				if isCall && l.callsInPlace(call, *op) {
+					l.sites[funcOf(*op)] = append(l.sites[funcOf(*op)], callSite{fn: fn, ins: call, handed: true})
+					continue
+				}
+				switch f := (*op).(type) {
+				case *ssa.Function:
+					if _, ok := ins.(*ssa.MakeClosure); !ok && !(isCall && call.Call.Value == ssa.Value(f) && !usedAsArg(call, f, -1)) {
+						loose[f] = true
+					}
+				case *ssa.MakeClosure:
+					if !(isCall && call.Call.Value == ssa.Value(f) && !usedAsArg(call, f, -1)) && !onlyCalledVariable(ins, f) {
+						loose[f.Fn.(*ssa.Function)] = true
+					}
+				}
+			}
+		})
+	}
+	for fn := range l.sites {
+		obj, ok := fn.Object().(*types.Func)
+		if loose[fn] || ok && (obj.Exported() || invoked[obj.Name()]) {
+			delete(l.sites, fn)
+		}
+	}
+}
+
+// callsInPlace reports whether v is a function that call is given and only calls before it returns: the body of a
+// range over a function, or an argument for a parameter that is called and not kept.
+func (l *elemLocks) callsInPlace(call *ssa.Call, v ssa.Value) bool {
+	f := funcOf(v)
+	if f == nil || call.Call.IsInvoke() || call.Call.Value == v {
+		return false
+	}
+	if f.Synthetic == "range-over-func yield" {
+		return true
+	}
+	callee := call.Call.StaticCallee()
+	if callee == nil {
+		return false
+	}
+	if _, isSpawn := l.st.spawnOf(call.Parent(), call); isSpawn {
+		return false
+	}
+	sum := l.st.summary(callee)
+	for i, a := range call.Call.Args {
+		if a == v && !sum.syncCalls(i) {
 			return false
 		}
-		for _, p := range b.Preds {
-			if !seen[p] {
-				seen[p] = true
-				if !from(p, len(p.Instrs)) {
-					return false
+	}
+	return true
+}
+
+// closureOf returns the closure that v is read from the variable of.
+func closureOf(v ssa.Value) (*ssa.Function, *ssa.MakeClosure) {
+	load, ok := v.(*ssa.UnOp)
+	if !ok {
+		return nil, nil
+	}
+	switch cell := load.X.(type) {
+	case *ssa.Alloc:
+		for _, r := range *cell.Referrers() {
+			if s, ok := r.(*ssa.Store); ok && s.Addr == cell {
+				if mc, ok := s.Val.(*ssa.MakeClosure); ok && onlyCalledVariable(s, mc) {
+					return mc.Fn.(*ssa.Function), mc
 				}
+			}
+		}
+	}
+	return nil, nil
+}
+
+// onlyCalledVariable reports whether ins gives the closure mc to a local variable that holds nothing else and is
+// only called, in the function around it and in mc itself:
+//
+//	var visit func(k string)
+//	visit = func(k string) { ... visit(d) ... }
+func onlyCalledVariable(ins ssa.Instruction, mc *ssa.MakeClosure) bool {
+	s, ok := ins.(*ssa.Store)
+	if !ok || s.Val != ssa.Value(mc) {
+		return false
+	}
+	cell, ok := s.Addr.(*ssa.Alloc)
+	if !ok {
+		return false
+	}
+	onlyCalled := func(ref ssa.Instruction) bool {
+		load, ok := ref.(*ssa.UnOp)
+		if !ok || load.Referrers() == nil {
+			return false
+		}
+		for _, r := range *load.Referrers() {
+			c, ok := r.(*ssa.Call)
+			if !ok || c.Call.Value != ssa.Value(load) || usedAsArg(c, load, -1) {
+				return false
 			}
 		}
 		return true
 	}
-	return from(u.ins.Block(), ssautil.IndexIn(u.ins))
+	for _, ref := range *cell.Referrers() {
+		switch x := ref.(type) {
+		case *ssa.DebugRef:
+		case *ssa.Store:
+			if x != s {
+				return false
+			}
+		case *ssa.MakeClosure:
+			if x != mc {
+				return false
+			}
+			for i, b := range mc.Bindings {
+				if b != ssa.Value(cell) {
+					continue
+				}
+				for _, r := range *mc.Fn.(*ssa.Function).FreeVars[i].Referrers() {
+					if _, ok := r.(*ssa.DebugRef); !ok && !onlyCalled(r) {
+						return false
+					}
+				}
+			}
+		default:
+			if !onlyCalled(ref) {
+				return false
+			}
+		}
+	}
+	return true
 }

@@ -22,6 +22,9 @@ type CallForwardRule struct {
 	MethodName  string
 	Slot        int
 	ArgParam    int
+	// Path, if not empty, says that it is not the argument but the address of what is at Path from it (pathFrom) that is
+	// forwarded, as in p.Put(&w.J). Only a fact says it, it is Sure then, and only handover.go looks at such a rule.
+	Path string
 	// Sure: whenever the function returns no error it has made this call, which has returned none either, and
 	// nothing on the way may have waited (handover.go). Only a fact says it.
 	Sure bool
@@ -169,6 +172,9 @@ type FuncFact struct {
 	// OwnFields are the fields of results that were given a new map, slice or pointer although GlobalResult holds for the
 	// result: A is the result, a struct, and B the field. What the new memory leads to may be the variable's.
 	OwnFields []ParamPair
+	// GlobalIfNil are the results that are a parameter itself wherever that is not nil: A is the result, and B the
+	// parameter, which the function puts nowhere else. What it leads to may be the variable's.
+	GlobalIfNil []ParamPair
 	// Stores[i]: a store in the function, or in one it calls, goes to argument i or to memory reached
 	// from it step by step (storesTo). Where Writes says the function may write what argument i leads to,
 	// this says that it was seen to.
@@ -208,8 +214,9 @@ const (
 
 // The bits of a third flags byte, after all that the second stands for, which is there only when one is set.
 const (
-	factOwnFields = 1 << 0
-	factHeld      = 1 << 1
+	factOwnFields   = 1 << 0
+	factHeld        = 1 << 1
+	factGlobalIfNil = 1 << 2
 )
 
 // AFact marks FuncFact as an analysis fact.
@@ -377,9 +384,12 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 		buf = append(binary.AppendUvarint(buf, uint64(len(f.Proven))), f.Proven...)
 	}
 	last := byte(0)
-	// OwnFields says more about GlobalResult, and Held about Proven, and are nothing without it.
+	// OwnFields and GlobalIfNil say more about GlobalResult, and Held about Proven, and are nothing without it.
 	if len(f.OwnFields) > 0 && len(f.GlobalResult) > 0 {
 		last |= factOwnFields
+	}
+	if len(f.GlobalIfNil) > 0 && len(f.GlobalResult) > 0 {
+		last |= factGlobalIfNil
 	}
 	if len(f.Held) > 0 && len(f.Proven) > 0 {
 		last |= factHeld
@@ -389,6 +399,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	}
 	if last&factOwnFields != 0 {
 		buf = appendPairs(buf, f.OwnFields)
+	}
+	if last&factGlobalIfNil != 0 {
+		buf = appendPairs(buf, f.GlobalIfNil)
 	}
 	if last&factHeld != 0 {
 		buf = appendHeld(buf, f.Held)
@@ -541,7 +554,7 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	}
 	f.CallForwards, f.Started, f.Starts, f.Waits, f.Strict = nil, nil, nil, nil, nil
 	f.GlobalResult, f.Stores, f.Proven, f.Together, f.Apart = nil, nil, nil, nil, nil
-	f.OwnFields = nil
+	f.OwnFields, f.GlobalIfNil = nil, nil
 	f.AtOnce, f.Held = nil, nil
 	if len(rest) == 0 {
 		return nil
@@ -627,8 +640,8 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	if len(rest) != 0 {
 		last := rest[0]
 		rest = rest[1:]
-		if last == 0 || last&^(factOwnFields|factHeld) != 0 ||
-			last&factOwnFields != 0 && more&factGlobalResult == 0 || last&factHeld != 0 && more&factProven == 0 {
+		if last == 0 || last&^(factOwnFields|factGlobalIfNil|factHeld) != 0 ||
+			last&(factOwnFields|factGlobalIfNil) != 0 && more&factGlobalResult == 0 || last&factHeld != 0 && more&factProven == 0 {
 			return errors.New("unknown FuncFact fields")
 		}
 		if last&factOwnFields != 0 {
@@ -637,6 +650,14 @@ func (f *FuncFact) GobDecode(data []byte) error {
 			}
 			if len(f.OwnFields) == 0 {
 				return errors.New("corrupt FuncFact OwnFields length")
+			}
+		}
+		if last&factGlobalIfNil != 0 {
+			if f.GlobalIfNil, rest, err = readPairs(rest); err != nil {
+				return err
+			}
+			if len(f.GlobalIfNil) == 0 {
+				return errors.New("corrupt FuncFact GlobalIfNil length")
 			}
 		}
 		if last&factHeld != 0 {
@@ -794,17 +815,28 @@ func appendForwards(buf []byte, rules []CallForwardRule) []byte {
 	for _, r := range rules {
 		buf = binary.AppendUvarint(buf, uint64(r.TargetParam))
 		buf = appendStringBytes(buf, r.MethodName)
-		slot := uint64(r.Slot) << 2
+		slot := uint64(r.Slot) << 3
 		if r.Sure {
 			slot |= 1
 		}
 		if r.Fails {
 			slot |= 2
 		}
+		if r.Path != "" {
+			slot |= 4
+		}
 		buf = binary.AppendUvarint(buf, slot)
 		buf = binary.AppendUvarint(buf, uint64(r.ArgParam))
+		if r.Path != "" {
+			buf = appendStringBytes(buf, r.Path)
+		}
 	}
 	return buf
+}
+
+// wholeForwards returns the rules that forward an argument itself, not a part of it.
+func wholeForwards(rules []CallForwardRule) []CallForwardRule {
+	return slices.DeleteFunc(slices.Clone(rules), func(r CallForwardRule) bool { return r.Path != "" })
 }
 
 func readForwards(data []byte) ([]CallForwardRule, []byte, error) {
@@ -812,9 +844,13 @@ func readForwards(data []byte) ([]CallForwardRule, []byte, error) {
 	var out []CallForwardRule
 	for range r.number(uint64(len(data) / 4)) {
 		rule := CallForwardRule{TargetParam: r.number(1 << 20), MethodName: r.text()}
-		slot := r.number(1<<22 | 3)
-		rule.Slot, rule.Sure, rule.Fails = slot>>2, slot&1 != 0, slot&2 != 0
+		slot := r.number(1<<23 | 7)
+		rule.Slot, rule.Sure, rule.Fails = slot>>3, slot&1 != 0, slot&2 != 0
 		rule.ArgParam = r.number(1 << 20)
+		if slot&4 != 0 {
+			rule.Path = r.text()
+			r.bad = r.bad || rule.Path == ""
+		}
 		out = append(out, rule)
 	}
 	if r.bad {
@@ -1359,7 +1395,7 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		freshResult:      f.FreshResult,
 		links:            f.Links,
 		acquires:         f.Acquires,
-		callForwards:     f.CallForwards,
+		callForwards:     wholeForwards(f.CallForwards),
 		chanReleaseParam: f.ChanReleases,
 		futureInit:       f.FutureInit,
 		futureWait:       f.FutureWait,

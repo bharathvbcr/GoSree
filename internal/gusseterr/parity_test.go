@@ -209,7 +209,7 @@ func TestDifferentialParityRandomizedCFGs(t *testing.T) {
 		nFuncs := 1 + rng.IntN(16)
 		nBlocks := 2 + rng.IntN(14)
 		if trial%25 == 0 {
-			// Force >4 KiB payload to exercise NewBuffer + CallBuffer path!
+			// Force >4 KiB payload to exercise gusset's Rust buffer path.
 			nFuncs = 40
 			nBlocks = 18
 		}

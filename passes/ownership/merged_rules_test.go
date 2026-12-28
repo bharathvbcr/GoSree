@@ -16,9 +16,8 @@ type counter struct {
 	n  int
 }
 
-// Elements that are found by an assertion, each with its own lock. An element in an interface ends the rule for locked
-// elements, so the write is reported like the one below.
-var held = map[string]any{"a": &counter{}} // want "SAFE006: package variable held is written outside init"
+// Elements that are found by an assertion, each with its own lock.
+var held = map[string]any{"a": &counter{}}
 
 func Inc() { // want Inc:"ownership summary"
 	c := held["a"].(*counter)

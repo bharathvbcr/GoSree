@@ -1138,7 +1138,7 @@ func (st *state) validateFrozenFuncs(fns []*ssa.Function) {
 		}
 		if valid {
 			st.frozenFuncObjs[obj.Origin()] = true
-			if st.returnsAlone(g) && !st.returnsShared(g) {
+			if c := (&newContents{st: st, g: g}); st.returnsAlone(c, -1) && c.put.empty() {
 				if st.frozenAlone == nil {
 					st.frozenAlone = map[*types.Func]bool{}
 				}
@@ -1148,17 +1148,25 @@ func (st *state) validateFrozenFuncs(fns []*ssa.Function) {
 	}
 }
 
-// returnsAlone reports whether nothing g.fn did can write or find what it returns once it has returned. That is
-// more than validateFrozenFuncs asks, which reports what is seen to.
-func (st *state) returnsAlone(g *graph) bool {
+// returnsAlone reports whether nothing the function of c did can write or find what it returns once it has returned. That is
+// more than validateFrozenFuncs asks, which reports what is seen to. It looks at the result with
+// index result, or at all but errors if that is -1. What came from the arguments c.put does not count.
+func (st *state) returnsAlone(c *newContents, result int) bool {
+	g := c.g
 	for _, b := range g.fn.Blocks {
 		ret, ok := lastInstr(b).(*ssa.Return)
 		if !ok {
 			continue
 		}
-		for _, r := range ret.Results {
+		for i, r := range ret.Results {
+			if result >= 0 && i != result {
+				continue
+			}
 			n := g.val(r)
 			if n == nil {
+				if result >= 0 && !c.resultAlone(ret, r, nil) {
+					return false
+				}
 				continue
 			}
 			reg := g.region(n)
@@ -1168,24 +1176,12 @@ func (st *state) returnsAlone(g *graph) bool {
 					return false
 				}
 			}
-		}
-	}
-	return true
-}
-
-// returnsShared is sharesContents for what g.fn returns.
-func (st *state) returnsShared(g *graph) bool {
-	reg := map[*node]bool{}
-	for _, b := range g.fn.Blocks {
-		if ret, ok := lastInstr(b).(*ssa.Return); ok {
-			for _, r := range ret.Results {
-				if n := g.val(r); n != nil {
-					maps.Copy(reg, g.region(n))
-				}
+			if !c.resultAlone(ret, r, reg) {
+				return false
 			}
 		}
 	}
-	return st.sharesContents(g, reg, nil)
+	return true
 }
 
 // validateFrozenLocals verifies local //gosree:frozen bindings in g.fn using O(V + E) forward
@@ -1311,9 +1307,7 @@ func (st *state) validateFrozenLocals(g *graph) {
 
 		if valid {
 			st.recordFrozenLocal(g.fn, reg, fr)
-			if !st.sharesContents(g, reg, fr) {
-				st.shareFrozen(g, freezeIns, reg, fr)
-			}
+			st.shareFrozen(g, freezeIns, reg, fr)
 		}
 	}
 }
@@ -1357,9 +1351,7 @@ func (st *state) shareInlinedLocals(g *graph) {
 				continue
 			}
 			if n := g.val(frozenVals[pi]); n != nil {
-				if fr := newFrozenRegion(g, freezeInstrs[pi], fp.DirPos); !st.sharesContents(g, g.region(n), fr) {
-					st.shareFrozen(g, freezeInstrs[pi], g.region(n), fr)
-				}
+				st.shareFrozen(g, freezeInstrs[pi], g.region(n), newFrozenRegion(g, freezeInstrs[pi], fp.DirPos))
 			}
 		}
 	}
@@ -1545,8 +1537,13 @@ func (st *state) sharedFrozen(g *graph, freezeIns ssa.Instruction, reg map[*node
 			}
 		}
 	}
-	// The same for the errors that are read from reg, and what they are asserted to be.
-	for ins, e := range st.opaqueEffects(g, reg) {
+	// The same for the errors that are read from reg, and what they are asserted to be. Nobody else may have those that
+	// were put there.
+	in := &newContents{st: st, g: g, frozenAt: fr}
+	if !in.regionNew(reg) || !in.fillsNew() || !in.put.empty() {
+		return false
+	}
+	for ins, e := range st.opaqueEffects(g, reg, in).at {
 		if st.onlyStarts(g, ins) {
 			e &= effectStart // what the literal does is counted where it is made
 		}

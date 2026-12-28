@@ -1,0 +1,1600 @@
+Programs with values under a lock in a package variable, or with a sync.Once in a handler, each run with go test -race. Those
+whose name starts with r_ race, those with c_ do not. A line that ends in "// REPORT" has a SAFE006 or SAFE008. In a program
+of the second kind that is a false report, of the write in a helper that both the function of the Do and the handler call. TestFormsLockedAndOnce checks them.
+
+-- r_cb_inc/lib/lib.go --
+package lib
+
+import (
+	"sync"
+)
+
+type Counter struct{ N int }
+
+var mu sync.Mutex
+var counters = map[string]*Counter{"a": {}} // REPORT
+
+func Inc(k string) { mu.Lock(); counters[k].N++; mu.Unlock() }
+func Each(f func(string, *Counter)) {
+	for k, c := range counters {
+		f(k, c)
+	}
+}
+
+-- r_cb_inc/main.go --
+package main
+
+import (
+	"sync"
+	"testmod/r_cb_inc/lib"
+)
+
+func a() { lib.Each(func(k string, c *lib.Counter) { c.N++ }) }
+func b() { lib.Inc("a") }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- r_cb_read/lib/lib.go --
+package lib
+
+import (
+	"sync"
+)
+
+type Counter struct{ N int }
+
+var mu sync.Mutex
+var counters = map[string]*Counter{"a": {}} // REPORT
+
+func Inc(k string) { mu.Lock(); counters[k].N++; mu.Unlock() }
+func Each(f func(string, *Counter)) {
+	for k, c := range counters {
+		f(k, c)
+	}
+}
+
+-- r_cb_read/main.go --
+package main
+
+import (
+	"strconv"
+	"sync"
+	"testmod/r_cb_read/lib"
+)
+
+var sum int
+
+func a() { lib.Each(func(k string, c *lib.Counter) { _ = strconv.Itoa(c.N) }) }
+func b() { lib.Inc("a") }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- r_cb_ownmu/lib/lib.go --
+package lib
+
+import (
+	"sync"
+)
+
+type Counter struct {
+	mu sync.Mutex
+	N  int
+}
+
+var counters = map[string]*Counter{"a": {}} // REPORT
+
+func Inc(k string) { c := counters[k]; c.mu.Lock(); c.N++; c.mu.Unlock() }
+func Each(f func(*Counter)) {
+	for _, c := range counters {
+		f(c)
+	}
+}
+
+-- r_cb_ownmu/main.go --
+package main
+
+import (
+	"strconv"
+	"sync"
+	"testmod/r_cb_ownmu/lib"
+)
+
+func a() { lib.Each(func(c *lib.Counter) { _ = strconv.Itoa(c.N) }) }
+func b() { lib.Inc("a") }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- r_iter_read2/lib/lib.go --
+package lib
+
+import (
+	"iter"
+	"sync"
+)
+
+type Counter struct {
+	mu sync.Mutex
+	N  int
+}
+
+var counters = map[string]*Counter{"a": {}} // REPORT
+
+func Inc(k string) { c := counters[k]; c.mu.Lock(); c.N++; c.mu.Unlock() }
+func All() iter.Seq2[string, *Counter] {
+	return func(y func(string, *Counter) bool) {
+		for k, c := range counters {
+			if !y(k, c) {
+				return
+			}
+		}
+	}
+}
+
+-- r_iter_read2/main.go --
+package main
+
+import (
+	"strconv"
+	"sync"
+	"testmod/r_iter_read2/lib"
+)
+
+func a() {
+	for _, c := range lib.All() {
+		_ = strconv.Itoa(c.N)
+	}
+}
+func b() { lib.Inc("a") }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- r_exportedhook/lib/lib.go --
+package lib
+
+import (
+	"sync"
+)
+
+type Counter struct{ N int }
+
+var Hook func(*Counter)
+var mu sync.Mutex
+var m = map[string]*Counter{"a": {}} // REPORT
+
+func Fire()        { Hook(m["a"]) }
+func Inc(k string) { mu.Lock(); m[k].N++; mu.Unlock() }
+
+-- r_exportedhook/main.go --
+package main
+
+import (
+	"sync"
+	"testmod/r_exportedhook/lib"
+)
+
+func init() { lib.Hook = func(c *lib.Counter) { c.N++ } }
+func a()    { lib.Fire() }
+func b()    { lib.Inc("a") }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- r_exportedseq/lib/lib.go --
+package lib
+
+import (
+	"sync"
+)
+
+type Counter struct{ N int }
+
+var mu sync.Mutex
+var m = map[string]*Counter{"a": {}} // REPORT
+
+func All(y func(*Counter) bool) {
+	for _, c := range m {
+		if !y(c) {
+			return
+		}
+	}
+}
+func Inc(k string) { mu.Lock(); m[k].N++; mu.Unlock() }
+
+-- r_exportedseq/main.go --
+package main
+
+import (
+	"sync"
+	"testmod/r_exportedseq/lib"
+)
+
+func a() {
+	for c := range lib.All {
+		c.N++
+	}
+}
+func b() { lib.Inc("a") }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- r_exportedseq2/lib/lib.go --
+package lib
+
+import (
+	"sync"
+)
+
+type Counter struct{ N int }
+
+var mu sync.Mutex
+var m = map[string]*Counter{"a": {}} // REPORT
+
+func All() func(func(*Counter) bool) {
+	return func(y func(*Counter) bool) {
+		for _, c := range m {
+			if !y(c) {
+				return
+			}
+		}
+	}
+}
+func Inc(k string) { mu.Lock(); m[k].N++; mu.Unlock() }
+
+-- r_exportedseq2/main.go --
+package main
+
+import (
+	"sync"
+	"testmod/r_exportedseq2/lib"
+)
+
+func a() {
+	for c := range lib.All() {
+		c.N++
+	}
+}
+func b() { lib.Inc("a") }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- r_promoted_get/main.go --
+package main
+
+import (
+	"sync"
+)
+
+type base struct{ n int }
+
+func (b *base) get() int { return b.n }
+
+type st struct {
+	base
+	mu sync.Mutex
+}
+type getter interface{ get() int }
+
+var m = map[string]*st{"a": {}} // REPORT
+
+func a() { s := m["a"]; s.mu.Lock(); s.n++; s.mu.Unlock() }
+func b() { var g getter = m["a"]; _ = g.get() }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- r_promoted/main.go --
+package main
+
+import (
+	"sync"
+)
+
+type base struct{ n int }
+
+func (b *base) inc() { b.n++ }
+
+type st struct {
+	base
+	mu sync.Mutex
+}
+type incer interface{ inc() }
+
+var m = map[string]*st{"a": {}} // REPORT
+
+func a() { s := m["a"]; s.mu.Lock(); s.n++; s.mu.Unlock() }
+func b() { incAll(m["a"]) }
+func incAll(is ...incer) {
+	for _, i := range is {
+		i.inc()
+	}
+}
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- r_promoted_string/main.go --
+package main
+
+import (
+	"fmt"
+	"strconv"
+	"sync"
+)
+
+type base struct{ n int }
+
+func (b *base) String() string { return strconv.Itoa(b.n) }
+
+type st struct {
+	base
+	mu sync.Mutex
+}
+
+var m = map[string]*st{"a": {}} // REPORT
+
+func a() { s := m["a"]; s.mu.Lock(); s.n++; s.mu.Unlock() }
+func b() { _ = fmt.Sprint(m["a"]) }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- r_promoted_json/main.go --
+package main
+
+import (
+	"encoding/json"
+	"strconv"
+	"sync"
+)
+
+type base struct{ N int }
+
+func (b *base) MarshalJSON() ([]byte, error) { return []byte(strconv.Itoa(b.N)), nil }
+
+type st struct {
+	base
+	mu sync.Mutex
+}
+
+var m = map[string]*st{"a": {}} // REPORT
+
+func a() { s := m["a"]; s.mu.Lock(); s.N++; s.mu.Unlock() }
+func b() { _, _ = json.Marshal(m["a"]) }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- r_embed_iface/main.go --
+package main
+
+import (
+	"sync"
+)
+
+type base struct{ n int }
+type incer interface{ inc() }
+type st struct {
+	base
+	mu sync.Mutex
+}
+
+var m = map[string]*st{"a": {}} // REPORT
+
+func (s *base) inc() { s.n++ }
+func a()             { m["a"].mu.Lock(); m["a"].n++; m["a"].mu.Unlock() }
+func b()             { var i incer = m["a"]; i.inc() }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- r_gensum_lib1/lib/lib.go --
+package lib
+
+import ()
+
+func Sum[T interface{ Get() int }](xs ...T) (n int) {
+	for _, v := range xs {
+		n += v.Get()
+	}
+	return
+}
+
+-- r_gensum_lib1/main.go --
+package main
+
+import (
+	"sync"
+	"testmod/r_gensum_lib1/lib"
+)
+
+type St struct{ N int }
+
+func (s *St) Get() int { return s.N }
+
+var mu sync.Mutex
+var m = map[string]*St{"a": {}} // REPORT
+
+func a() { mu.Lock(); m["a"].N++; _ = m["a"].Get(); mu.Unlock() }
+func b() { _ = lib.Sum(m["a"]) }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- c_anon_mu/main.go --
+package main
+
+import (
+	"sync"
+)
+
+type st struct{ n int }
+
+var r = struct {
+	mu sync.Mutex
+	m  map[string]*st
+}{m: map[string]*st{"a": {}}}
+
+func a() { r.mu.Lock(); r.m["a"].n++; r.mu.Unlock() }
+func b() { r.mu.Lock(); _ = r.m["a"].n; r.mu.Unlock() }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- c_anon_embed/main.go --
+package main
+
+import (
+	"sync"
+)
+
+type st struct{ n int }
+
+var r = struct {
+	sync.Mutex
+	m map[string]*st
+}{m: map[string]*st{"a": {}}}
+
+func a() { r.Lock(); r.m["a"].n++; r.Unlock() }
+func b() { r.Lock(); _ = r.m["a"].n; r.Unlock() }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- c_regstruct_anon/main.go --
+package main
+
+import (
+	"sync"
+)
+
+type st struct{ n int }
+
+var r = struct {
+	sync.Mutex
+	m map[string]*st
+}{m: map[string]*st{"a": {}}}
+
+func a() { r.Lock(); defer r.Unlock(); r.m["a"].n++ }
+func b() { r.Lock(); _ = r.m["a"].n; r.Unlock() }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- c_named_val/main.go --
+package main
+
+import (
+	"sync"
+)
+
+type st struct{ n int }
+type reg struct {
+	mu sync.Mutex
+	m  map[string]*st
+}
+
+var r = reg{m: map[string]*st{"a": {}}}
+
+func a() { r.mu.Lock(); r.m["a"].n++; r.mu.Unlock() }
+func b() { r.mu.Lock(); _ = r.m["a"].n; r.mu.Unlock() }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- c_assign_libres/lib/lib.go --
+package lib
+
+import ()
+
+func Add(l []int, v int) []int { return append(l, v) }
+
+-- c_assign_libres/main.go --
+package main
+
+import (
+	"sync"
+	"testmod/c_assign_libres/lib"
+)
+
+type st struct{ l []int }
+
+var mu sync.Mutex
+var m = map[string]*st{"a": {}}
+
+func a() { mu.Lock(); m["a"].l = lib.Add(m["a"].l, 1); mu.Unlock() }
+func b() { mu.Lock(); _ = len(m["a"].l); mu.Unlock() }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- c_assign_slices/main.go --
+package main
+
+import (
+	"slices"
+	"sync"
+)
+
+type st struct {
+	mu sync.Mutex
+	l  []int
+}
+
+var m = map[string]*st{"a": {}}
+
+func a() {
+	s := m["a"]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.l = append(s.l, 1)
+	s.l = slices.DeleteFunc(s.l, func(i int) bool { return i > 3 })
+}
+func b() {
+	s := m["a"]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	slices.Sort(s.l)
+	_ = slices.Contains(s.l, 2)
+}
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- c_snap_exported_one/lib/lib.go --
+package lib
+
+import (
+	"sync"
+)
+
+type Stat struct{ N int }
+
+var mu sync.Mutex
+var m = map[string]*Stat{"a": {}, "b": {}}
+
+func Inc(k string)      { mu.Lock(); m[k].N++; mu.Unlock() }
+func Get(k string) Stat { mu.Lock(); defer mu.Unlock(); return *m[k] }
+
+-- c_snap_exported_one/main.go --
+package main
+
+import (
+	"sync"
+	"testmod/c_snap_exported_one/lib"
+)
+
+func a() { lib.Inc("a") }
+func b() { _ = lib.Get("a").N }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- c_snap_exported_type/lib/lib.go --
+package lib
+
+import (
+	"sync"
+)
+
+type Stat struct{ N int }
+
+var mu sync.Mutex
+var m = map[string]*Stat{"a": {}, "b": {}}
+
+func Inc(k string) { mu.Lock(); m[k].N++; mu.Unlock() }
+func Snapshot() []Stat {
+	mu.Lock()
+	defer mu.Unlock()
+	var o []Stat
+	for _, v := range m {
+		o = append(o, *v)
+	}
+	return o
+}
+
+-- c_snap_exported_type/main.go --
+package main
+
+import (
+	"sync"
+	"testmod/c_snap_exported_type/lib"
+)
+
+func a() { lib.Inc("a") }
+func b() { _ = lib.Snapshot() }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- c_libtypeexp/lib/lib.go --
+package lib
+
+import (
+	"sync"
+)
+
+type Stat struct{ N int }
+
+var mu sync.Mutex
+var m = map[string]*Stat{"a": {}, "b": {}}
+
+func Inc(k string) { mu.Lock(); m[k].N++; mu.Unlock() }
+func Snapshot() map[string]Stat {
+	mu.Lock()
+	defer mu.Unlock()
+	o := map[string]Stat{}
+	for k, v := range m {
+		o[k] = *v
+	}
+	return o
+}
+
+-- c_libtypeexp/main.go --
+package main
+
+import (
+	"sync"
+	"testmod/c_libtypeexp/lib"
+)
+
+func a() { lib.Inc("a") }
+func b() { _ = lib.Snapshot() }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- c_snap_exported_ptrcopy/lib/lib.go --
+package lib
+
+import (
+	"sync"
+)
+
+type Stat struct{ N int }
+
+var mu sync.Mutex
+var m = map[string]*Stat{"a": {}, "b": {}}
+
+func Inc(k string)       { mu.Lock(); m[k].N++; mu.Unlock() }
+func Get(k string) *Stat { mu.Lock(); defer mu.Unlock(); c := *m[k]; return &c }
+
+-- c_snap_exported_ptrcopy/main.go --
+package main
+
+import (
+	"sync"
+	"testmod/c_snap_exported_ptrcopy/lib"
+)
+
+func a() { lib.Inc("a") }
+func b() { _ = lib.Get("a").N }
+func main() {
+	for range 3 {
+		st := make(chan int)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { <-st; a() })
+			wg.Go(func() { <-st; b() })
+		}
+		close(st)
+		wg.Wait()
+	}
+	println("ran")
+}
+
+-- c_urlcopy1/main.go --
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync"
+)
+
+func newServer() *server { return &server{} }
+
+type server struct {
+	once sync.Once
+	u    *url.URL
+}
+
+func (s *server) serve(w http.ResponseWriter, r *http.Request) {
+	s.once.Do(func() { u := *r.URL; s.u = &u })
+	r.URL.Path = "x"
+	_, _ = io.WriteString(w, s.u.String())
+}
+func main() {
+	s := newServer()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.serve)
+	st := make(chan int)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() { <-st; mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/a", nil)) })
+	}
+	close(st)
+	wg.Wait()
+	println("ran")
+}
+
+-- c_urlproxy/main.go --
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+)
+
+func newServer() *server { return &server{} }
+
+type server struct {
+	once  sync.Once
+	first *url.URL
+}
+
+func (s *server) serve(w http.ResponseWriter, r *http.Request) {
+	s.once.Do(func() { u := *r.URL; s.first = &u })
+	r.URL.Path = strings.TrimPrefix(r.URL.Path, "/a")
+	_, _ = io.WriteString(w, r.URL.Path+s.first.Path)
+}
+func main() {
+	s := newServer()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.serve)
+	st := make(chan int)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() { <-st; mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/a", nil)) })
+	}
+	close(st)
+	wg.Wait()
+	println("ran")
+}
+
+-- c_twolevel_struct2/main.go --
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+)
+
+func newServer() *server { return &server{} }
+
+type node struct {
+	kids []*node
+	name string
+}
+
+func rename(n *node) {
+	n.name = "q"
+	for _, k := range n.kids {
+		rename(k)
+	}
+}
+
+type server struct {
+	once sync.Once
+	root *node
+}
+
+func (s *server) load() { s.root = &node{name: "r"}; s.root.kids = []*node{{name: "a"}} }
+func (s *server) serve(w http.ResponseWriter, r *http.Request) {
+	s.once.Do(s.load)
+	t := &node{kids: []*node{{}}}
+	rename(t)
+	_, _ = io.WriteString(w, s.root.kids[0].name+t.kids[0].name)
+}
+func main() {
+	s := newServer()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.serve)
+	st := make(chan int)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() { <-st; mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/a", nil)) })
+	}
+	close(st)
+	wg.Wait()
+	println("ran")
+}
+
+-- c_set_noseen/main.go --
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
+)
+
+func newServer() *server { return &server{} }
+
+type conf struct{ m map[string]int }
+
+func (c *conf) set(k string, v int) {
+	if c.m == nil {
+		c.m = map[string]int{} // REPORT
+	}
+	c.m[k] = v // REPORT
+}
+
+type server struct {
+	once sync.Once
+	c    *conf
+}
+
+func (s *server) load() { s.c = &conf{}; s.c.set("a", 1) }
+func (s *server) serve(w http.ResponseWriter, r *http.Request) {
+	s.once.Do(s.load)
+	c := &conf{}
+	c.set("z", 1)
+	_, _ = io.WriteString(w, strconv.Itoa(len(c.m)+len(s.c.m)))
+}
+func main() {
+	s := newServer()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.serve)
+	st := make(chan int)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() { <-st; mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/a", nil)) })
+	}
+	close(st)
+	wg.Wait()
+	println("ran")
+}
+
+-- c_merge_mapfield/main.go --
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
+)
+
+func newServer() *server { return &server{} }
+
+type conf struct{ m map[string]int }
+
+func merge(dst, src *conf) {
+	if dst.m == nil {
+		dst.m = map[string]int{} // REPORT
+	}
+	for k, v := range src.m {
+		dst.m[k] = v // REPORT
+	}
+}
+
+type server struct {
+	once sync.Once
+	c    *conf
+}
+
+func (s *server) load() { s.c = &conf{}; merge(s.c, &conf{m: map[string]int{"a": 1}}) }
+func (s *server) serve(w http.ResponseWriter, r *http.Request) {
+	s.once.Do(s.load)
+	c := &conf{}
+	merge(c, s.c)
+	_, _ = io.WriteString(w, strconv.Itoa(len(c.m)))
+}
+func main() {
+	s := newServer()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.serve)
+	st := make(chan int)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() { <-st; mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/a", nil)) })
+	}
+	close(st)
+	wg.Wait()
+	println("ran")
+}
+
+-- c_merge_tags/main.go --
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+)
+
+func newServer() *server { return &server{} }
+
+type conf struct {
+	name string
+	tags []string
+}
+
+func merge(dst, src *conf) {
+	if dst.name == "" {
+		dst.name = src.name // REPORT
+	}
+	dst.tags = append(dst.tags, src.tags...) // REPORT
+}
+
+type server struct {
+	once sync.Once
+	c    *conf
+}
+
+func (s *server) load() { s.c = &conf{}; merge(s.c, &conf{name: "x", tags: []string{"a"}}) }
+func (s *server) serve(w http.ResponseWriter, r *http.Request) {
+	s.once.Do(s.load)
+	c := &conf{name: r.URL.Path}
+	merge(c, s.c)
+	_, _ = io.WriteString(w, c.name)
+}
+func main() {
+	s := newServer()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.serve)
+	st := make(chan int)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() { <-st; mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/a", nil)) })
+	}
+	close(st)
+	wg.Wait()
+	println("ran")
+}
+
+-- c_insertrec/main.go --
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
+)
+
+func newServer() *server { return &server{} }
+
+type node struct {
+	l, r *node
+	v    int
+}
+
+func ins(n *node, v int) *node {
+	if n == nil {
+		return &node{v: v}
+	}
+	if v < n.v {
+		n.l = ins(n.l, v) // REPORT
+	} else {
+		n.r = ins(n.r, v) // REPORT
+	}
+	return n
+}
+func sum(n *node) int {
+	if n == nil {
+		return 0
+	}
+	return n.v + sum(n.l) + sum(n.r)
+}
+
+type server struct {
+	once sync.Once
+	t    *node
+}
+
+func (s *server) load() {
+	for _, v := range []int{3, 1, 2} {
+		s.t = ins(s.t, v)
+	}
+}
+func (s *server) serve(w http.ResponseWriter, r *http.Request) {
+	s.once.Do(s.load)
+	var t *node
+	for i := range 4 {
+		t = ins(t, i)
+	}
+	_, _ = io.WriteString(w, strconv.Itoa(sum(t)+sum(s.t)))
+}
+func main() {
+	s := newServer()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.serve)
+	st := make(chan int)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() { <-st; mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/a", nil)) })
+	}
+	close(st)
+	wg.Wait()
+	println("ran")
+}
+
+-- c_treeadd/main.go --
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+func newServer() *server { return &server{} }
+
+type node struct {
+	kids map[string]*node
+	end  bool
+}
+
+func (n *node) add(p string) {
+	for _, x := range strings.Split(p, "/") {
+		k := n.kids[x]
+		if k == nil {
+			k = &node{kids: map[string]*node{}}
+			n.kids[x] = k // REPORT
+		}
+		n = k
+	}
+	n.end = true // REPORT
+}
+func (n *node) has(p string) bool {
+	for _, x := range strings.Split(p, "/") {
+		if n = n.kids[x]; n == nil {
+			return false
+		}
+	}
+	return n.end
+}
+
+type server struct {
+	once sync.Once
+	t    *node
+}
+
+func (s *server) load() { s.t = &node{kids: map[string]*node{}}; s.t.add("a/b"); s.t.add("a/c") }
+func (s *server) serve(w http.ResponseWriter, r *http.Request) {
+	s.once.Do(s.load)
+	if s.t.has(r.URL.Path) {
+		return
+	}
+	l := &node{kids: map[string]*node{}}
+	l.add(r.URL.Path)
+	_, _ = io.WriteString(w, strconv.FormatBool(l.has("x")))
+}
+func main() {
+	s := newServer()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.serve)
+	st := make(chan int)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() { <-st; mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/a", nil)) })
+	}
+	close(st)
+	wg.Wait()
+	println("ran")
+}
+
+-- c_merge_srv/main.go --
+package main
+import (
+"fmt"
+"sync"
+"io"
+"strconv"
+"net/http"
+"math/rand"
+"testmod/drive"
+)
+func key() string { return "k" + strconv.Itoa(rand.Intn(3)) }
+type conf struct { name string; m map[string]int }
+func merge(dst, src *conf) { if dst.name == "" { dst.name = src.name }; if dst.m == nil { dst.m = map[string]int{} }; for k, v := range src.m { dst.m[k] = v } } // REPORT
+type srv struct { once sync.Once; c *conf }
+func (s *srv) init() { s.c = &conf{}; merge(s.c, &conf{name: "x", m: map[string]int{"a": 1}}) }
+type server struct { mux *http.ServeMux; s *srv }
+func (sv *server) hA(rw http.ResponseWriter, req *http.Request) { s := sv.s; _ = s; var w io.Writer = rw; _ = w
+s.once.Do(s.init)
+var c conf
+merge(&c, s.c)
+fmt.Fprintln(w, c.name)
+}
+func (sv *server) hB(rw http.ResponseWriter, req *http.Request) { s := sv.s; _ = s; var w io.Writer = rw; _ = w
+s.once.Do(s.init)
+fmt.Fprintln(w, len(s.c.m))
+}
+func main() {
+sv := &server{mux: http.NewServeMux(), s: &srv{}}
+sv.mux.HandleFunc("/a", sv.hA)
+sv.mux.HandleFunc("/b", sv.hB)
+drive.Drive(sv.mux)
+}
+
+-- c_merge_mux/main.go --
+package main
+import (
+"fmt"
+"sync"
+"io"
+"strconv"
+"net/http"
+"math/rand"
+"testmod/drive"
+)
+func key() string { return "k" + strconv.Itoa(rand.Intn(3)) }
+type conf struct { name string; m map[string]int }
+func merge(dst, src *conf) { if dst.name == "" { dst.name = src.name }; if dst.m == nil { dst.m = map[string]int{} }; for k, v := range src.m { dst.m[k] = v } } // REPORT
+type srv struct { once sync.Once; c *conf }
+func (s *srv) init() { s.c = &conf{}; merge(s.c, &conf{name: "x", m: map[string]int{"a": 1}}) }
+func main() {
+var s *srv = &srv{}
+mux := http.NewServeMux()
+mux.HandleFunc("/a", func(rw http.ResponseWriter, req *http.Request) { var w io.Writer = rw; _ = w
+s.once.Do(s.init)
+var c conf
+merge(&c, s.c)
+fmt.Fprintln(w, c.name)
+})
+mux.HandleFunc("/b", func(rw http.ResponseWriter, req *http.Request) { var w io.Writer = rw; _ = w
+s.once.Do(s.init)
+fmt.Fprintln(w, len(s.c.m))
+})
+drive.Drive(mux)
+}
+
+-- c_setter_main/main.go --
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+)
+
+type conf struct{ name string }
+type server struct {
+	once sync.Once
+	c    *conf
+}
+
+func (s *server) load()            { s.c = &conf{name: "d"} }
+func (s *server) SetName(n string) { s.once.Do(s.load); s.c.name = n }
+func (s *server) handle(w http.ResponseWriter, r *http.Request) {
+	s.once.Do(s.load)
+	_, _ = io.WriteString(w, s.c.name)
+}
+func main() {
+	s := &server{}
+	s.SetName("x")
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.handle)
+	var wg sync.WaitGroup
+	for range 9 {
+		wg.Go(func() { mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/a", nil)) })
+	}
+	wg.Wait()
+	println("ran")
+}
+
+-- c_setter_main_unexp/main.go --
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+)
+
+type conf struct{ name string }
+type server struct {
+	once sync.Once
+	c    *conf
+}
+
+func (s *server) load()            { s.c = &conf{name: "d"} }
+func (s *server) setName(n string) { s.once.Do(s.load); s.c.name = n }
+func (s *server) handle(w http.ResponseWriter, r *http.Request) {
+	s.once.Do(s.load)
+	_, _ = io.WriteString(w, s.c.name)
+}
+func main() {
+	s := &server{}
+	s.setName("x")
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.handle)
+	var wg sync.WaitGroup
+	for range 9 {
+		wg.Go(func() { mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/a", nil)) })
+	}
+	wg.Wait()
+	println("ran")
+}
+
+-- c_setter_lib/lib/lib.go --
+package lib
+
+import (
+	"io"
+	"net/http"
+	"sync"
+)
+
+type conf struct{ name string }
+type Server struct {
+	once sync.Once
+	c    *conf
+}
+
+func New() *Server                 { return &Server{} }
+func (s *Server) load()            { s.c = &conf{name: "d"} }
+func (s *Server) SetName(n string) { s.once.Do(s.load); s.c.name = n }
+func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
+	s.once.Do(s.load)
+	_, _ = io.WriteString(w, s.c.name)
+}
+func (s *Server) Routes(mux *http.ServeMux) { mux.HandleFunc("/", s.handle) }
+
+-- c_setter_lib/main.go --
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testmod/c_setter_lib/lib"
+)
+
+func main() {
+	s := lib.New()
+	s.SetName("x")
+	mux := http.NewServeMux()
+	s.Routes(mux)
+	var wg sync.WaitGroup
+	for range 9 {
+		wg.Go(func() { mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/a", nil)) })
+	}
+	wg.Wait()
+	println("ran")
+}
+
+-- drive/drive.go --
+package drive
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"sync"
+)
+
+func Drive(h http.Handler) {
+	for range 3 {
+		var wg sync.WaitGroup
+		st := make(chan int)
+		for i := range 16 {
+			p := "/a"
+			if i%2 == 1 {
+				p = "/b"
+			}
+			wg.Go(func() { <-st; h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", p, nil)) })
+		}
+		close(st)
+		wg.Wait()
+	}
+}
+
+-- c_setter_test/main.go --
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"sync"
+)
+
+type opts struct{ name string }
+type server struct {
+	once     sync.Once
+	def, cur *opts
+}
+
+func newServer() *server           { return &server{def: &opts{}} }
+func (s *server) SetName(n string) { s.def.name = n }
+func (s *server) load()            { s.cur = s.def }
+func (s *server) serve(w http.ResponseWriter, r *http.Request) {
+	s.once.Do(s.load)
+	w.Header().Set("X", s.cur.name)
+}
+func main() {
+	s := newServer()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.serve)
+	st := make(chan int)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() { <-st; mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/a", nil)) })
+	}
+	close(st)
+	wg.Wait()
+	println("ran")
+}
+
+-- c_setter_test/s_test.go --
+package main
+
+import (
+	"net/http/httptest"
+	"testing"
+)
+
+func TestName(t *testing.T) {
+	s := newServer()
+	s.SetName("x")
+	w := httptest.NewRecorder()
+	s.serve(w, httptest.NewRequest("GET", "/", nil))
+	if w.Header().Get("X") != "x" {
+		t.Fatal()
+	}
+}
