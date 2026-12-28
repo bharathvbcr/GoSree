@@ -89,6 +89,26 @@ var Analyzer = &analysis.Analyzer{
 // lowered, before it is solved.
 var closurePlanWorkHook func(work uint64)
 
+// solverOverride, when non-nil, overrides the solver used by run for A/B benchmarks and tests.
+// Production runs leave this nil and use gusseterr.Solve with gusseterr.NativeActive().
+type solverOverride struct {
+	solve          func(context.Context, []gusseterr.FuncIR) (gusseterr.PackageResult, error)
+	usedRustGusset bool
+}
+
+var activeSolverOverride *solverOverride
+
+// withSolver runs fn with Analyzer.Run routed to solve and Summary.UsedRustGusset set to usedRust.
+func withSolver(solve func(context.Context, []gusseterr.FuncIR) (gusseterr.PackageResult, error), usedRust bool, fn func()) {
+	prev := activeSolverOverride
+	activeSolverOverride = &solverOverride{
+		solve:          solve,
+		usedRustGusset: usedRust,
+	}
+	defer func() { activeSolverOverride = prev }()
+	fn()
+}
+
 type siteMeta struct {
 	pos    token.Pos
 	detail string
@@ -113,9 +133,15 @@ func run(pass *analysis.Pass) (any, error) {
 		}
 	}
 	funcs := collectPackageFuncs(ssaRes.SrcFuncs, extraRoots...)
+	solveFn := gusseterr.Solve
+	usedRust := gusseterr.NativeActive()
+	if ov := activeSolverOverride; ov != nil {
+		solveFn = ov.solve
+		usedRust = ov.usedRustGusset
+	}
 	summary := &Summary{
 		FunctionsAnalyzed: len(funcs),
-		UsedRustGusset:    gusseterr.NativeActive(),
+		UsedRustGusset:    usedRust,
 	}
 	if len(funcs) == 0 {
 		return summary, nil
@@ -127,7 +153,7 @@ func run(pass *analysis.Pass) (any, error) {
 		closurePlanWorkHook(b.planWork)
 	}
 
-	res, err := gusseterr.Solve(context.Background(), irFuncs)
+	res, err := solveFn(context.Background(), irFuncs)
 	if err != nil {
 		return nil, fmt.Errorf("safeerr solver failed on package %s: %w", pass.Pkg.Path(), err)
 	}

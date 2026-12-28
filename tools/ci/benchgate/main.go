@@ -1,18 +1,22 @@
 // Command benchgate enforces GoSree's CI benchmark regression and allocation gates.
 //
 //	benchgate allocs -max Name=N [-max Name=N ...] results.txt
-//	benchgate regress -threshold PCT [-min-samples N] [-allow-one-sided Name]... benchstat.csv
+//	benchgate regress [-threshold PCT] [-metric Metric=PCT ...] [-min-samples N] [-allow-one-sided Name]... benchstat.csv
 //
 // allocs reads raw `go test -bench -benchmem` output and fails when any sample of
 // a named benchmark reports more allocs/op than its bound, or when a named
 // benchmark has no sample at all.
 //
-// regress reads `benchstat -format csv old new` and fails on a sec/op row that is
-// slower by more than the threshold AND whose confidence intervals do not overlap
-// (honouring benchstat's "~" noise marker first). Base-only rows (dropped or
-// renamed benchmarks) fail closed unless passed to -allow-one-sided; new-only
-// rows emit a ::notice. Every compared row must have at least -min-samples
-// (default 6, the minimum for benchstat confidence intervals) on its smaller side.
+// regress reads `benchstat -format csv old new` and fails on any row in a
+// configured metric table (default sec/op at -threshold PCT, or the metrics
+// listed via repeatable -metric Metric=PCT flags) that regresses by more than
+// its threshold AND whose confidence intervals do not overlap (honouring
+// benchstat's "~" noise marker first). A significant change from 0 always
+// fails, as it has no percentage. Base-only rows (dropped or renamed
+// benchmarks) fail closed unless passed to -allow-one-sided; new-only rows
+// emit a ::notice. Every compared row must have at least -min-samples
+// (default 6, the minimum for benchstat confidence intervals) on its smaller
+// side, and every configured metric must have at least one compared row.
 package main
 
 import (
@@ -22,6 +26,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"regexp"
 	"sort"
@@ -164,9 +169,33 @@ func (s nameSet) Set(v string) error {
 	return nil
 }
 
+// metricThresholds is the repeatable -metric Metric=ThresholdPct map.
+type metricThresholds map[string]float64
+
+func (m metricThresholds) String() string { return fmt.Sprint(map[string]float64(m)) }
+
+func (m metricThresholds) Set(v string) error {
+	idx := strings.LastIndex(v, "=")
+	if idx <= 0 {
+		return fmt.Errorf("-metric %q: want Metric=ThresholdPct", v)
+	}
+	name, num := strings.TrimSpace(v[:idx]), strings.TrimSpace(v[idx+1:])
+	if name == "" {
+		return fmt.Errorf("-metric %q: empty metric name", v)
+	}
+	n, err := strconv.ParseFloat(num, 64)
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 {
+		return fmt.Errorf("-metric %q: threshold must be a non-negative finite number", v)
+	}
+	m[name] = n
+	return nil
+}
+
 func runRegress(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("regress", flag.ContinueOnError)
-	threshold := fs.Float64("threshold", 10, "percent slower, beyond which a significant row fails")
+	threshold := fs.Float64("threshold", 10, "default sec/op percent regression threshold when no -metric flag is given")
+	metrics := metricThresholds{}
+	fs.Var(metrics, "metric", "Metric=ThresholdPct: metric table to gate and its percent regression threshold (repeatable)")
 	minSamples := fs.Int("min-samples", 6, "fewest samples either side of a compared row may have; below it the gate fails (benchstat cannot give a confidence interval under 6)")
 	allow := nameSet{}
 	fs.Var(allow, "allow-one-sided", "benchmark present on only one side; repeatable, default none (a renamed benchmark fails)")
@@ -174,17 +203,23 @@ func runRegress(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: benchgate regress -threshold PCT [-min-samples N] [-allow-one-sided Name]... benchstat.csv")
+		return errors.New("usage: benchgate regress [-threshold PCT] [-metric Metric=PCT ...] [-min-samples N] [-allow-one-sided Name]... benchstat.csv")
 	}
 	if *minSamples < 1 {
 		return fmt.Errorf("-min-samples %d: must be at least 1", *minSamples)
+	}
+	if len(metrics) == 0 {
+		if math.IsNaN(*threshold) || math.IsInf(*threshold, 0) || *threshold < 0 {
+			return fmt.Errorf("-threshold %v: must be a non-negative finite number", *threshold)
+		}
+		metrics["sec/op"] = *threshold
 	}
 	f, err := os.Open(fs.Arg(0))
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	return checkRegress(f, *threshold, *minSamples, allow, stdout)
+	return checkRegress(f, metrics, *minSamples, allow, stdout)
 }
 
 func parsePercent(s string) (float64, bool) {
@@ -193,7 +228,10 @@ func parsePercent(s string) (float64, bool) {
 	return v, err == nil
 }
 
-func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided map[string]struct{}, stdout io.Writer) error {
+func checkRegress(r io.Reader, metrics map[string]float64, minSamples int, allowOneSided map[string]struct{}, stdout io.Writer) error {
+	if len(metrics) == 0 {
+		return errors.New("no metrics configured for regression check")
+	}
 	cr := csv.NewReader(r)
 	cr.FieldsPerRecord = -1
 	cr.LazyQuotes = true
@@ -202,9 +240,9 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 		return fmt.Errorf("benchstat csv: %w", err)
 	}
 	base, head, placed := fileSides(records)
-	inTable := false
+	activeMetric := ""
 	tableSide := sideUnknown
-	rows := 0
+	rowsByMetric := make(map[string]int, len(metrics))
 	var failures []string
 	for _, rec := range records {
 		if len(rec) == 0 {
@@ -221,68 +259,93 @@ func checkRegress(r io.Reader, threshold float64, minSamples int, allowOneSided 
 						tableSide = sideBase
 					}
 				}
+				activeMetric = ""
+				continue
 			}
-			inTable = len(rec) > 1 && rec[1] == "sec/op"
+			activeMetric = ""
+			if len(rec) > 1 {
+				metric := strings.TrimSpace(rec[1])
+				if _, ok := metrics[metric]; ok {
+					activeMetric = metric
+				}
+			}
 			continue
 		}
 		if len(rec) == 1 && strings.Contains(rec[0], ": ") {
-			inTable = false
+			activeMetric = ""
 			continue
 		}
-		if !inTable || rec[0] == "geomean" {
+		if activeMetric == "" || rec[0] == "geomean" {
 			continue
 		}
+		threshold := metrics[activeMetric]
 		if len(rec) < 7 {
 			switch {
 			case allowed(allowOneSided, rec[0]):
 			case tableSide == sideHead || (tableSide != sideBase && newOnly(rec)):
-				fmt.Fprintf(stdout, "::notice title=New benchmark::%s has no base sample, so it was not compared\n", rec[0])
+				fmt.Fprintf(stdout, "::notice title=New benchmark::%s (%s) has no base sample, so it was not compared\n", rec[0], activeMetric)
 			default:
-				failures = append(failures, fmt.Sprintf("%s: base-only sec/op row (%d fields); a renamed or dropped benchmark is not a pass (allow it with -allow-one-sided)", rec[0], len(rec)))
+				failures = append(failures, fmt.Sprintf("%s: base-only %s row (%d fields); a renamed or dropped benchmark is not a pass (allow it with -allow-one-sided)", rec[0], activeMetric, len(rec)))
 			}
 			continue
 		}
-		rows++
+		rowsByMetric[activeMetric]++
 		if lo, ok := minSampleCount(rec[6]); !ok {
-			failures = append(failures, fmt.Sprintf("%s: no sample count in %q; cannot show the comparison had %d samples per side", rec[0], rec[6], minSamples))
+			failures = append(failures, fmt.Sprintf("%s [%s]: no sample count in %q; cannot show the comparison had %d samples per side", rec[0], activeMetric, rec[6], minSamples))
 			continue
 		} else if lo < minSamples {
-			failures = append(failures, fmt.Sprintf("%s: %d sample(s) on the smaller side, fewer than -min-samples %d; a comparison that thin reports \"~\" for everything and is not a pass", rec[0], lo, minSamples))
+			failures = append(failures, fmt.Sprintf("%s [%s]: %d sample(s) on the smaller side, fewer than -min-samples %d; a comparison that thin reports \"~\" for everything and is not a pass", rec[0], activeMetric, lo, minSamples))
 			continue
 		}
 		delta := strings.TrimSpace(rec[5])
 		if delta == "~" || delta == "" {
 			continue
 		}
+		oldC, e1 := strconv.ParseFloat(rec[1], 64)
+		newC, e2 := strconv.ParseFloat(rec[3], 64)
 		pct, ok := parsePercent(delta)
 		if !ok {
-			return fmt.Errorf("%s: unreadable delta %q", rec[0], delta)
+			// benchstat prints "?" for a significant change from 0, which has no percentage.
+			if e1 == nil && e2 == nil && oldC == 0 && newC > 0 {
+				failures = append(failures, fmt.Sprintf("%s [%s]: went from 0 to %v, which is beyond any percent threshold", rec[0], activeMetric, newC))
+			} else {
+				failures = append(failures, fmt.Sprintf("%s [%s]: unreadable delta %q (old %q, new %q)", rec[0], activeMetric, delta, rec[1], rec[3]))
+			}
+			continue
 		}
 		if pct <= threshold {
 			continue
 		}
-		oldC, e1 := strconv.ParseFloat(rec[1], 64)
-		newC, e2 := strconv.ParseFloat(rec[3], 64)
 		oldCI, ok1 := parsePercent(rec[2])
 		newCI, ok2 := parsePercent(rec[4])
 		if e1 != nil || e2 != nil || !ok1 || !ok2 {
-			return fmt.Errorf("%s: slower by %s but its confidence interval is unreadable (%q, %q); not enough samples to call it noise or a regression", rec[0], delta, rec[2], rec[4])
+			failures = append(failures, fmt.Sprintf("%s [%s]: regressed by %s but its confidence interval is unreadable (%q, %q); not enough samples to call it noise or a regression", rec[0], activeMetric, delta, rec[2], rec[4]))
+			continue
 		}
 		oldHigh := oldC * (1 + oldCI/100)
 		newLow := newC * (1 - newCI/100)
 		if newLow <= oldHigh {
-			fmt.Fprintf(stdout, "noise %s: %s but intervals overlap (old %v ± %v%%, new %v ± %v%%)\n", rec[0], delta, oldC, oldCI, newC, newCI)
+			fmt.Fprintf(stdout, "noise %s [%s]: %s but intervals overlap (old %v ± %v%%, new %v ± %v%%)\n", rec[0], activeMetric, delta, oldC, oldCI, newC, newCI)
 			continue
 		}
-		failures = append(failures, fmt.Sprintf("%s: %s slower with non-overlapping intervals (old %v ± %v%%, new %v ± %v%%), beyond %v%%", rec[0], delta, oldC, oldCI, newC, newCI, threshold))
+		failures = append(failures, fmt.Sprintf("%s [%s]: %s regression with non-overlapping intervals (old %v ± %v%%, new %v ± %v%%), beyond %v%%", rec[0], activeMetric, delta, oldC, oldCI, newC, newCI, threshold))
+	}
+	metricNames := make([]string, 0, len(metrics))
+	for metric := range metrics {
+		metricNames = append(metricNames, metric)
+	}
+	sort.Strings(metricNames)
+	for _, metric := range metricNames {
+		if rowsByMetric[metric] == 0 {
+			failures = append(failures, fmt.Sprintf("no %s rows in the benchstat output; the comparison did not happen", metric))
+		}
 	}
 	if len(failures) > 0 {
 		return errors.New(strings.Join(sorted(failures), "\n"))
 	}
-	if rows == 0 {
-		return errors.New("no sec/op rows in the benchstat output; the comparison did not happen")
+	for _, metric := range metricNames {
+		fmt.Fprintf(stdout, "ok   %s: no regression beyond %v%% across %d benchmarks\n", metric, metrics[metric], rowsByMetric[metric])
 	}
-	fmt.Fprintf(stdout, "no regression beyond %v%% across %d benchmarks\n", threshold, rows)
 	return nil
 }
 

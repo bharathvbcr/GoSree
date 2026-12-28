@@ -24,6 +24,7 @@ import (
 	"golang.org/x/tools/go/analysis/unitchecker"
 
 	"github.com/bharathvbcr/gosree/internal/pipeline"
+	"github.com/bharathvbcr/gosree/internal/stdlib"
 )
 
 func main() {
@@ -67,7 +68,8 @@ func run(rawArgs []string) int {
 		code := runTool(tool, args)
 		if code == pipeline.ExitClean && ca.isAttestationCandidate() {
 			if fp := attestFingerprint(); fp != "" {
-				if err := attestCgoOutputs(ca, resolveAttestDir(), fp); err != nil {
+				goroot := stdlib.ResolveGOROOT(tool)
+				if err := attestCgoOutputsWithGOROOT(ca, goroot, resolveAttestDir(), fp); err != nil {
 					// From Go 1.28 the go command caches the files of a cgo run that succeeds.
 					fmt.Fprintf(os.Stderr, "gosree-gate: recording the files cgo generated for %s: %v\n", ca.importPath, err)
 					return pipeline.ExitFailed
@@ -116,11 +118,12 @@ func run(rawArgs []string) int {
 	}
 
 	// 5. Skip genuine standard library compilation units.
+	goroot := stdlib.ResolveGOROOT(tool)
 	cacheDir := resolveCacheDir()
-	if isStandardLibrary(ca, resolveAttestDir(), attestFingerprint()) {
+	if isStandardLibraryWithGOROOT(ca, goroot, resolveAttestDir(), attestFingerprint()) {
 		code := runTool(tool, args)
 		if code == pipeline.ExitClean && ca.hasTestFiles() {
-			recordTypes(ca, pol, fingerprint, cacheDir)
+			recordTypes(ca, goroot, pol, fingerprint, cacheDir)
 		}
 		return code
 	}
@@ -134,7 +137,7 @@ func run(rawArgs []string) int {
 	if mode == ModeSkip {
 		code := runTool(tool, args)
 		if code == pipeline.ExitClean {
-			recordTypes(ca, pol, fingerprint, cacheDir)
+			recordTypes(ca, goroot, pol, fingerprint, cacheDir)
 		}
 		return code
 	}
@@ -151,7 +154,7 @@ func run(rawArgs []string) int {
 	vetxOut := filepath.Join(tmpDir, "out.vetx")
 	vetxOnly := mode == ModeFactsOnly
 
-	cfg, err := buildUnitcheckerConfig(ca, pol, fingerprint, cacheDir, vetxOut, vetxOnly)
+	cfg, err := buildUnitcheckerConfig(ca, goroot, pol, fingerprint, cacheDir, vetxOut, vetxOnly)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gosree-gate: %v\n", err)
 		return pipeline.ExitFindings
@@ -169,7 +172,7 @@ func run(rawArgs []string) int {
 		return pipeline.ExitFindings
 	}
 
-	if err := runUnitchecker(gosreeBin, cfgPath); err != nil {
+	if err := runUnitchecker(gosreeBin, cfgPath, goroot); err != nil {
 		// Compilation halted: suppress object emission and abort the build.
 		return pipeline.ExitFindings
 	}
