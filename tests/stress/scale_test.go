@@ -528,6 +528,29 @@ func scaleShapes() []scaleShape {
 			b.WriteString("func Use(p []byte, ch chan *Job) {\n\tvar w putter = &B{}\n\tw.put(p)\n\tj := &Job{}\n\tch <- j\n\tj.ID = 1\n}\n")
 			return scaleOne(b.String())
 		}},
+		// Structs that hold a package variable and are sorted by swaps: what a field has was looked for once for every
+		// way there, so 20 of them, with 190 swaps, took 12 s.
+		{name: "N swaps that sort structs", sizes: []int{45, 91, 190}, maxRatio: 14, gen: func(swaps int) map[string]string {
+			n := 2
+			for n*(n-1)/2 < swaps {
+				n++
+			}
+			var b strings.Builder
+			b.WriteString("var def = &Job{}\n\ntype S struct {\n\ta, b *Job\n\tk    int\n}\n\nfunc Sort(ch chan *Job) {\n")
+			for i := range n {
+				fmt.Fprintf(&b, "\ts%d := S{a: def, k: %d}\n", i, i)
+			}
+			for i := range n {
+				for j := i + 1; j < n; j++ {
+					fmt.Fprintf(&b, "\tif s%d.k < s%d.k {\n\t\ts%d, s%d = s%d, s%d\n\t}\n", i, j, i, j, j, i)
+				}
+			}
+			for i := range n {
+				fmt.Fprintf(&b, "\ts%d.a.ID = 1\n", i)
+			}
+			b.WriteString("\tj := &Job{}\n\tch <- j\n\tj.ID = 1\n}\n")
+			return scaleOne(b.String())
+		}},
 		{name: "N small functions (baseline)", sizes: []int{100, 200, 400}, maxRatio: 10, gen: func(n int) map[string]string {
 			var b strings.Builder
 			for i := range n {
