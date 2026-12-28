@@ -70,16 +70,13 @@ func main() {
 		t.Fatalf("write main.go: %v", err)
 	}
 
-	// Locate fmt's export archive once for both -I (direct compile) and -importcfg tests.
-	listCmd := exec.Command("go", "list", "-export", "-f", "{{.Export}}", "fmt")
-	listCmd.Dir = pkgDir
-	fmtExportBytes, err := listCmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go list -export fmt failed: %v\n%s", err, string(fmtExportBytes))
-	}
-	fmtExport := strings.TrimSpace(string(fmtExportBytes))
-	if fmtExport == "" {
-		t.Fatalf("go list -export fmt returned empty path")
+	// Build fmt's archive once for both -I (direct compile) and -importcfg tests. What "go list -export"
+	// names is, from Go 1.28, a file for other tools, which the compiler cannot import.
+	fmtArchive := filepath.Join(tmpDir, "fmt.a")
+	buildFmt := exec.Command("go", "build", "-o", fmtArchive, "fmt")
+	buildFmt.Dir = pkgDir
+	if out, err := buildFmt.CombinedOutput(); err != nil {
+		t.Fatalf("go build -o fmt.a fmt failed: %v\n%s", err, string(out))
 	}
 
 	cacheDir := filepath.Join(tmpDir, "vetx-cache")
@@ -89,9 +86,9 @@ func main() {
 		if err := os.MkdirAll(incDir, 0o755); err != nil {
 			t.Fatalf("mkdir inc: %v", err)
 		}
-		fmtBytes, err := os.ReadFile(fmtExport)
+		fmtBytes, err := os.ReadFile(fmtArchive)
 		if err != nil {
-			t.Fatalf("read fmt export: %v", err)
+			t.Fatalf("read fmt archive: %v", err)
 		}
 		if err := os.WriteFile(filepath.Join(incDir, "fmt.a"), fmtBytes, 0o600); err != nil {
 			t.Fatalf("write fmt.a: %v", err)
@@ -120,7 +117,7 @@ func main() {
 
 	t.Run("compile_with_importcfg", func(t *testing.T) {
 		importCfgPath := filepath.Join(tmpDir, "importcfg")
-		if err := os.WriteFile(importCfgPath, []byte("packagefile fmt="+fmtExport+"\n"), 0o600); err != nil {
+		if err := os.WriteFile(importCfgPath, []byte("packagefile fmt="+fmtArchive+"\n"), 0o600); err != nil {
 			t.Fatalf("write importcfg: %v", err)
 		}
 
