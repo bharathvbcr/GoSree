@@ -25,9 +25,9 @@ import (
 //
 // Two conditions that exclude each other, or a wait that is not seen, would make such a report wrong. So only
 // what is executed for certain counts, and only if nothing on the way may wait (straight): in Apply, in start, on
-// the goroutine up to its use, and in the caller from the call to its use. The caller's branch on the error of the
-// call is followed to where there is none, and in Apply and start a branch whose other side panics or returns an
-// error.
+// the goroutine up to its use. In Apply and start a branch is followed whose other side panics or returns an error. In
+// the caller nothing that may wait is passed on the way from the call to its use either, and one branch at most of which
+// it is not known that it is taken (usesAfter).
 
 // handover is a CallForwardRule that is Sure: the function, if it returns no error, has handed argument arg, or the
 // address of what is at path from it (pathFrom), to argument slot of the function that is its argument target, or of the
@@ -759,17 +759,12 @@ func (st *state) checkHandovers(fn *ssa.Function) {
 }
 
 func (st *state) checkHandover(call *ssa.Call, h handedTo) {
-	err, has := errorOf(call)
-	done := !has // it is known that the call returned no error
-	side := func(branch *ssa.If) *ssa.BasicBlock {
-		if v, isNil, _ := nilSide(branch); err != nil && v == err {
-			done = true
-			return isNil
-		}
-		return nil
-	}
+	_, has := errorOf(call)
 	st.transferMuted, st.transferAt = false, call.Pos()
-	straight(call.Block(), ssautil.IndexIn(call)+1, side, func(ins ssa.Instruction) bool {
+	st.usesAfter(call, !has, func(ins ssa.Instruction, done bool) (on, stop bool) {
+		if v, ok := ins.(ssa.Value); ok && v == h.v {
+			return false, false // in the next turn of a loop this is another value
+		}
 		var as []touch
 		if next, ok := ins.(*ssa.Call); ok {
 			for _, o := range st.handedOver(next) {
@@ -788,11 +783,67 @@ func (st *state) checkHandover(call *ssa.Call, h handedTo) {
 				how = "captured by a function passed to %s, which calls it on a goroutine"
 			}
 			st.report(posOf(ins, call), UseAfter, describe(h.v)+" is used after it was "+fmt.Sprintf(how, calleeName(h.to))+st.at(call.Pos()))
-			return false
+			return false, true
 		}
-		return !waits
+		return !waits, false
 	})
 	st.transferMuted, st.transferAt = false, token.NoPos
+}
+
+// usesAfter calls visit for the instructions that may be executed after call, up to those for which on is false, and
+// until stop is. done says that call has returned no error, which it is at the start if there is none.
+//
+// Each way there takes one branch at most of which it is not known that it is taken: of two, one may exclude the other,
+// as in if b { p.Wait() }; if b { j.N++ }. The branch on the error of the call is known, and only where that is nil is
+// looked at. If the call itself is made under a condition there is no other branch, since that may depend on it.
+func (st *state) usesAfter(call *ssa.Call, done bool, visit func(ins ssa.Instruction, done bool) (on, stop bool)) {
+	type at struct {
+		b             *ssa.BasicBlock
+		done, decided bool
+	}
+	err, _ := errorOf(call)
+	again := ssautil.ReachableAfter(call)
+	decided := slices.ContainsFunc(st.conditionsAt(call), func(k known) bool {
+		ins, ok := k.cond.(ssa.Instruction)
+		return !ok || !again(ins) // the condition of a loop around the call is not one
+	})
+	seen := map[at]bool{}
+	todo := []at{{call.Block(), done, decided}}
+	from := ssautil.IndexIn(call) + 1
+next:
+	for len(todo) > 0 {
+		w := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		for _, ins := range w.b.Instrs[from:] {
+			on, stop := visit(ins, w.done)
+			if stop {
+				return
+			}
+			if !on {
+				from = 0
+				continue next
+			}
+		}
+		from = 0
+		to := w.b.Succs
+		if branch, ok := lastInstr(w.b).(*ssa.If); ok {
+			if v, isNil, _ := nilSide(branch); err != nil && v == err {
+				w.done, to = true, []*ssa.BasicBlock{isNil}
+			} else if c, ok := branch.Cond.(*ssa.Const); ok {
+				to = to[boolSide(constTrue(c)):][:1]
+			} else if w.decided {
+				continue
+			} else {
+				w.decided = true
+			}
+		}
+		for _, b := range slices.Backward(to) {
+			if n := (at{b, w.done, w.decided}); !seen[n] {
+				seen[n] = true
+				todo = append(todo, n)
+			}
+		}
+	}
 }
 
 // mayWait reports whether ins may wait for a goroutine: a channel operation, a lock, an atomic operation, which

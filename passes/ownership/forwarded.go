@@ -15,8 +15,8 @@ import (
 
 // What a helper of another package hands to a function that starts a goroutine with it has moved at the call of the
 // helper (CallForwards): lib.Apply(start, p) is judged as start(p) is, and a later use of p is reported. Where the
-// function that is given is one of this package, its body says more than that p moves. Six rules use it. Each says of a
-// path, or of a use, that there is no race:
+// function or the method that is given is one of this package, its body says more than that p moves. Six rules use it.
+// Each says of a path, or of a use, that there is no race:
 //
 //   - The error: start(p) returned an error, and it does that only before it starts the goroutine, and the helper
 //     returns an error only if start did (CallForwardRule.Fails). So the branch where the helper's is not nil is none.
@@ -34,6 +34,9 @@ import (
 //
 // All other uses stay reported, though some of them are free of races for a reason that these rules do not know, such as
 // two conditions that depend on each other. Whatever is changed here must keep to that: if in doubt, report.
+//
+// Where the body is in a third package none of this can be asked, and a report of every use would be wrong more often
+// than right. Such a move counts only as far as it is certain (unseenMove, handover.go).
 
 // startOf is where a function starts a goroutine that uses its parameter.
 type startOf struct {
@@ -74,17 +77,19 @@ func (st *state) forwardedMove(g *graph, t transfer) *forwardedMove {
 		if r.ArgParam != t.index {
 			continue
 		}
-		if r.MethodName != "" || r.TargetParam >= len(args) || st.summary(callee).spawns(r.TargetParam) {
+		if r.TargetParam >= len(args) || st.summary(callee).spawns(r.TargetParam) {
 			return nil
 		}
-		targets, all := st.calledFunctions(g.fnAt(call), args[r.TargetParam])
+		targets, all := st.forwardTargets(g, call, r)
 		if !all {
 			return nil
 		}
 		for _, to := range targets {
 			fn, slot := to.fn, r.Slot
-			var bound ssa.Value // the receiver of a method value
-			if method := methodBehind(fn); method != nil {
+			bound := to.recv // the receiver of a method
+			if bound != nil {
+				slot++
+			} else if method := methodBehind(fn); method != nil {
 				if isBoundMethodWrapper(fn) {
 					if to.mc == nil || len(to.mc.Bindings) != 1 {
 						return nil
@@ -94,7 +99,7 @@ func (st *state) forwardedMove(g *graph, t transfer) *forwardedMove {
 				fn = method
 			}
 			fn = canonicalBodyFn(fn)
-			if len(fn.Blocks) == 0 || slot >= len(fn.Params) || bound == nil && isMethodThunk(to.fn) && !types.Identical(fn.Params[0].Type(), to.fn.Params[0].Type()) {
+			if fn == nil || len(fn.Blocks) == 0 || slot >= len(fn.Params) || bound == nil && isMethodThunk(to.fn) && !types.Identical(fn.Params[0].Type(), to.fn.Params[0].Type()) {
 				return nil // or a promoted method, that is called on a part of the argument
 			}
 			w := st.startsOf(fn, slot)
@@ -120,7 +125,7 @@ func (st *state) forwardedMove(g *graph, t transfer) *forwardedMove {
 				}
 			}
 			// What a literal captured, or the receiver of a method value, may lead to the argument too.
-			if to.mc != nil && slices.ContainsFunc(to.mc.Bindings, func(b ssa.Value) bool { return g.meets(b, t.v) }) {
+			if to.mc != nil && slices.ContainsFunc(to.mc.Bindings, func(b ssa.Value) bool { return g.meets(b, t.v) }) || to.recv != nil && g.meets(to.recv, t.v) {
 				m.usesKnown = false
 			}
 			m.failsFirst = m.failsFirst && r.Fails && st.failsBeforeStart(fn, w.sites)
@@ -130,6 +135,86 @@ func (st *state) forwardedMove(g *graph, t transfer) *forwardedMove {
 		return nil
 	}
 	return m
+}
+
+// forwardTarget is a function that a helper calls with what it is given.
+type forwardTarget struct {
+	calledFunc
+	recv ssa.Value // the receiver, if the helper is given a value and calls this method of it
+	// elsewhere: its body is in another package, or it is a method of an embedded field, on whose groups nothing is
+	// known.
+	elsewhere bool
+}
+
+// forwardTargets returns the functions that r hands the argument to at call, which is in g. all is false if there may be
+// others.
+func (st *state) forwardTargets(g *graph, call *ssa.Call, r CallForwardRule) (out []forwardTarget, all bool) {
+	v := call.Call.Args[r.TargetParam]
+	if r.MethodName == "" {
+		targets, all := st.calledFunctions(g.fnAt(call), v)
+		for _, to := range targets {
+			fn := to.fn
+			if m := methodBehind(fn); m != nil {
+				fn = m
+			}
+			out = append(out, forwardTarget{calledFunc: to, elsewhere: st.elsewhere(canonicalBodyFn(fn))})
+		}
+		return out, all
+	}
+	concretes, incomplete := []types.Type{v.Type()}, false
+	if types.IsInterface(v.Type()) {
+		concretes, incomplete = st.ask().resolveInterfaceTypes(call.Parent(), v)
+	}
+	recv := v
+	if m, ok := v.(*ssa.MakeInterface); ok {
+		recv = m.X
+	}
+	prog := call.Parent().Prog
+	for _, t := range concretes {
+		if types.IsInterface(t) {
+			return out, false
+		}
+		sel := prog.MethodSets.MethodSet(t).Lookup(nil, r.MethodName)
+		if sel == nil {
+			return out, false
+		}
+		fn := prog.MethodValue(sel)
+		out = append(out, forwardTarget{calledFunc: calledFunc{fn: fn}, recv: recv, elsewhere: sel.Obj().Pkg() != st.pass.Pkg || len(sel.Index()) > 1})
+	}
+	return out, !incomplete && len(out) > 0
+}
+
+// elsewhere reports whether fn is a function of another package.
+func (st *state) elsewhere(fn *ssa.Function) bool {
+	return fn != nil && fn.Object() != nil && fn.Object().Pkg() != nil && fn.Object().Pkg() != st.pass.Pkg
+}
+
+// unseenMove reports whether t is made only by a helper of another package that hands the argument to a function which
+// has its body in another package too, or to a method and may do something else as well, such as to wait. When that is
+// through with the argument, and what it does with it, is not known here. A use after t is then no reason to report
+// one: checkHandovers reports it if the race is certain.
+func (st *state) unseenMove(g *graph, t transfer) bool {
+	call, ok := t.instr.(*ssa.Call)
+	if !ok || !t.byHelper || t.index < 0 || call.Call.IsInvoke() {
+		return false
+	}
+	callee := canonicalBodyFn(call.Call.StaticCallee())
+	if callee == nil || len(callee.Blocks) > 0 || st.summary(callee).transferKind(t.index) != transferNone {
+		return false
+	}
+	for _, r := range st.importedCallForwards(callee) {
+		if r.ArgParam != t.index || r.TargetParam >= len(call.Call.Args) {
+			continue
+		}
+		if r.MethodName != "" && !r.Sure {
+			return true
+		}
+		targets, _ := st.forwardTargets(g, call, r)
+		if slices.ContainsFunc(targets, func(to forwardTarget) bool { return to.elsewhere }) {
+			return true
+		}
+	}
+	return false
 }
 
 // mapPlaces returns the places of fn as the function that calls it sees them, where arg says what fn is given. A place
@@ -824,7 +909,7 @@ func (st *state) failsWith(fn *ssa.Function, r CallForwardRule) (sure bool) {
 	}
 	st.failsCache[key] = false // while it is computed, for a function that calls itself
 	defer func() { st.failsCache[key] = sure }()
-	if len(fn.Blocks) == 0 || r.MethodName != "" || !slices.ContainsFunc(slices.Collect(results(fn)), mayBeError) {
+	if len(fn.Blocks) == 0 || !slices.ContainsFunc(slices.Collect(results(fn)), mayBeError) {
 		return false
 	}
 	is := func(v ssa.Value, i int) bool { return paramFlowIndex(v, fn) == i }
@@ -832,16 +917,19 @@ func (st *state) failsWith(fn *ssa.Function, r CallForwardRule) (sure bool) {
 	sure = true
 	ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 		c, ok := ins.(ssa.CallInstruction)
-		if !ok || c.Common().IsInvoke() {
+		if !ok {
 			return
 		}
 		cc := c.Common()
 		hands, fails := false, false
 		if is(cc.Value, r.TargetParam) {
+			if cc.IsInvoke() != (r.MethodName != "") || cc.IsInvoke() && cc.Method.Name() != r.MethodName {
+				return
+			}
 			hands, fails = r.Slot < len(cc.Args) && is(cc.Args[r.Slot], r.ArgParam), true
 		} else if callee := cc.StaticCallee(); callee != nil {
 			for _, in := range st.callForwardsOf(callee) {
-				if in.TargetParam < len(cc.Args) && in.ArgParam < len(cc.Args) && in.Slot == r.Slot && in.MethodName == "" &&
+				if in.TargetParam < len(cc.Args) && in.ArgParam < len(cc.Args) && in.Slot == r.Slot && in.MethodName == r.MethodName &&
 					is(cc.Args[in.TargetParam], r.TargetParam) && is(cc.Args[in.ArgParam], r.ArgParam) {
 					hands = true
 					fails = in.Fails || st.failsWith(canonicalBodyFn(callee), in)
