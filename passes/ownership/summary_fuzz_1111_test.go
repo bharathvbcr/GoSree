@@ -164,7 +164,7 @@ func FuzzFuncFactDecode(f *testing.F) {
 		},
 		{Starts: []startEffect{{callback: 1, sync: 0, field: "wg"}, {callback: 200, sync: 3}}},
 		{Leaks: []bool{true}, Waits: []waitEffect{{sync: 0, field: "wg"}, {sync: 1}}},
-		{Moves: []bool{true}, CallForwards: []CallForwardRule{{TargetParam: 0, Slot: 1, ArgParam: 2, Sure: true}, {TargetParam: 2, MethodName: "Go", ArgParam: 1}}, Starts: []startEffect{{callback: 1}}},
+		{Moves: []bool{true}, CallForwards: []CallForwardRule{{TargetParam: 0, Slot: 1, ArgParam: 2, Sure: true}, {TargetParam: 2, MethodName: "Go", ArgParam: 1, Else: true}}, Starts: []startEffect{{callback: 1}}},
 		{Leaks: []bool{true}, Proven: []byte{1}, Held: []HeldPlace{{Path: "*.1", From: 1}, {Result: 1, From: 1 << 63}}},
 	}
 	for _, s := range seeds {

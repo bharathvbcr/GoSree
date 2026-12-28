@@ -221,7 +221,19 @@ func (st *state) unseenMove(g *graph, t transfer) bool {
 // comparison, and so does a call of another function or method that it is given, unless that is of a context.
 func (st *state) doesElse(fn *ssa.Function, r CallForwardRule) bool {
 	r.Sure, r.Fails, r.Else, r.Path = false, false, false, ""
-	return st.doesElseIn(fn, r, map[ruleOf]bool{})
+	open := map[ruleOf]bool{}
+	found := st.doesElseIn(fn, r, open)
+	if st.elseCache == nil {
+		st.elseCache = map[ruleOf]bool{}
+	}
+	if found {
+		st.elseCache[ruleOf{canonicalBodyFn(fn), r}] = true
+	} else {
+		for key := range open { // none that was opened does, or this one would
+			st.elseCache[key] = false
+		}
+	}
+	return found
 }
 
 type ruleOf struct {
@@ -231,14 +243,17 @@ type ruleOf struct {
 
 func (st *state) doesElseIn(fn *ssa.Function, r CallForwardRule, open map[ruleOf]bool) bool {
 	fn = canonicalBodyFn(fn)
-	if fn == nil || r.TargetParam >= len(fn.Params) {
+	if fn == nil || len(fn.Blocks) > 0 && r.TargetParam >= len(fn.Params) { // one without a body has none
 		return true
 	}
-	if key := (ruleOf{fn, r}); open[key] {
-		return false // what else is in it is seen where it was opened
-	} else {
-		open[key] = true
+	key := ruleOf{fn, r}
+	if found, known := st.elseCache[key]; known {
+		return found
 	}
+	if open[key] {
+		return false // what else is in it is seen where it was opened
+	}
+	open[key] = true
 	if len(fn.Blocks) == 0 {
 		return !slices.ContainsFunc(st.importedCallForwards(fn), func(in CallForwardRule) bool {
 			return !in.Else && in.TargetParam == r.TargetParam && in.ArgParam == r.ArgParam && in.Slot == r.Slot && in.MethodName == r.MethodName
@@ -267,6 +282,10 @@ func (st *state) doesElseIn(fn *ssa.Function, r CallForwardRule, open map[ruleOf
 				return
 			}
 			callee := canonicalBodyFn(cc.StaticCallee())
+			if _, builtin := cc.Value.(*ssa.Builtin); callee == nil && !builtin && !cc.IsInvoke() || callee != nil && waitsElsewhere(callee, cc.Args) {
+				found = true // a function that is found in a field, say
+				return
+			}
 			handed := target
 			for k, a := range cc.Args {
 				if _, builtin := cc.Value.(*ssa.Builtin); builtin || paramFlowIndex(a, fn) != r.TargetParam {
@@ -303,10 +322,22 @@ func waitsItself(ins ssa.Instruction) bool {
 	case *ssa.UnOp:
 		return ins.Op == token.ARROW
 	case ssa.CallInstruction:
-		callee := ins.Common().StaticCallee()
-		return callee != nil && callee.Name() == "Wait"
+		if cc := ins.Common(); cc.IsInvoke() {
+			return cc.Method.Name() == "Wait"
+		} else if callee := cc.StaticCallee(); callee != nil {
+			return callee.Name() == "Wait"
+		}
 	}
 	return false
+}
+
+// waitsElsewhere reports whether fn is a function of another package, other than sync, that is given something to wait for.
+func waitsElsewhere(fn *ssa.Function, args []ssa.Value) bool {
+	return len(fn.Blocks) == 0 && (fn.Pkg == nil || fn.Pkg.Pkg.Path() != "sync") && slices.ContainsFunc(args, func(a ssa.Value) bool {
+		_, ch := a.Type().Underlying().(*types.Chan)
+		p, ok := a.Type().Underlying().(*types.Pointer)
+		return ch || ok && isSyncType(p.Elem(), "WaitGroup", "Cond")
+	})
 }
 
 // waitsInside reports whether fn, or a function of this package that it calls, does what waitsItself says.

@@ -164,6 +164,25 @@ func scaleOne(body string) map[string]string {
 	return map[string]string{"p/p.go": scalePrelude + body}
 }
 
+// scaleHandovers returns a program that hands jobs over to a pool of a third package, whose goroutine uses another field
+// of them than the program, and one that does race.
+// The two other packages take most of the time, and that does not grow: hence the low maxRatio of these shapes.
+func scaleHandovers(params string, n int, before string, turn func(i int) string, after string) map[string]string {
+	var b strings.Builder
+	b.WriteString("package p\n\nimport (\n\t\"scaletest/lib\"\n\t\"scaletest/own\"\n)\n\n")
+	b.WriteString("func G() {\n\tj, p := &lib.J{}, &own.Pool{}\n\tlib.Put(p, j)\n\tj.N++\n}\n\n")
+	fmt.Fprintf(&b, "func F(%s) {\n\tj, p := &lib.J{}, &own.Pool{}\n%s", params, before)
+	for i := range n {
+		b.WriteString(turn(i))
+	}
+	b.WriteString(after + "}\n")
+	return map[string]string{
+		"p/p.go":     b.String(),
+		"lib/lib.go": "package lib\n\ntype J struct{ N, M int }\n\ntype Putter interface{ Put(j *J) }\n\nfunc Put(p Putter, j *J) { p.Put(j) }\n",
+		"own/own.go": "package own\n\nimport (\n\t\"sync\"\n\n\t\"scaletest/lib\"\n)\n\ntype Pool struct{ WG sync.WaitGroup }\n\nfunc (p *Pool) Put(j *lib.J) {\n\tp.WG.Add(1)\n\tgo func() {\n\t\tdefer p.WG.Done()\n\t\tj.N++\n\t}()\n}\n",
+	}
+}
+
 func scaleShapes() []scaleShape {
 	return []scaleShape{
 		// N layers of 4 pointer variables, each holding the address of every variable one layer
@@ -328,6 +347,21 @@ func scaleShapes() []scaleShape {
 			b.WriteString(strings.Repeat("id(", n) + "j" + strings.Repeat(")", n))
 			b.WriteString("\n\tch <- k\n\tj.ID = 1\n}\n")
 			return scaleOne(b.String())
+		}},
+		{name: "N hand-overs, each under a condition of its own", sizes: []int{100, 200, 400}, maxRatio: 3, gen: func(n int) map[string]string {
+			return scaleHandovers("a []bool", n, "", func(i int) string {
+				return fmt.Sprintf("\tif a[%d] {\n\t\tlib.Put(p, j)\n\t}\n\tif a[%d] {\n\t\tj.M++\n\t}\n", i, i+n)
+			}, "")
+		}},
+		{name: "N hand-overs in the cases of a switch in a loop", sizes: []int{100, 200, 400}, maxRatio: 3, gen: func(n int) map[string]string {
+			return scaleHandovers("k int", n, "\tfor {\n\tswitch k {\n", func(i int) string {
+				return fmt.Sprintf("\tcase %d:\n\t\tlib.Put(p, j)\n\tcase %d:\n\t\tj.M++\n", i, i+n)
+			}, "\t}\n\t}\n")
+		}},
+		{name: "N hand-overs of what one field holds", sizes: []int{100, 200, 400}, maxRatio: 3, gen: func(n int) map[string]string {
+			return scaleHandovers("s *struct{ j *lib.J }", n, "\t_ = j\n", func(int) string {
+				return "\tlib.Put(p, s.j)\n\ts.j.M++\n"
+			}, "")
 		}},
 		{name: "N packages in an import chain", sizes: []int{20, 40, 80}, maxRatio: 10, gen: func(n int) map[string]string {
 			files := map[string]string{}

@@ -325,6 +325,8 @@ type state struct {
 	handoverCache map[*ssa.Function][]handover
 	handedCache   map[*ssa.Call][]handedTo
 	startedCache  map[paramOf]startedBy
+	handoverFlows map[*ssa.Function]*handoverFlow
+	elseCache     map[ruleOf]bool
 	touchCache    map[paramOf][]touch
 	waiting       map[*ssa.Function]bool
 	// setCells and makers cache setOnce and makerOf, which go over all uses of a variable and all of a function. They are
