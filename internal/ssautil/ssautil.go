@@ -529,6 +529,11 @@ func (w *globalWalk) callResult(call *ssa.Call, idx int, s walkState) (GlobalOri
 	if callee == nil {
 		return GlobalOrigin{}, false
 	}
+	if w.all && !s.deep {
+		if arg := w.private.givenBack(call, callee, idx); arg != nil {
+			return w.root(arg, s)
+		}
+	}
 	if len(callee.Blocks) == 0 {
 		if w.returnsGlobal != nil && w.returnsGlobal(callee, idx) {
 			return w.at(GlobalOrigin{Getter: callee})

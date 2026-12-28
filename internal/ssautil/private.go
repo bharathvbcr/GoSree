@@ -29,6 +29,9 @@ type Private struct {
 	Field func(fn *ssa.Function, k, field int) bool
 	// Address says what call may do with the memory that argument i leads to: write to it, and keep it for later.
 	Address func(call *ssa.CallCommon, i int) (writes, keeps bool)
+	// GivenBack says that result k of fn is parameter i where that is not nil (ReturnsUnlessNil), and that fn puts what
+	// it is given for that parameter nowhere else.
+	GivenBack func(fn *ssa.Function, k, i int) bool
 	// Known holds what was found for a load of a field of a local struct. It may be nil.
 	Known map[*ssa.UnOp]bool
 }
@@ -60,7 +63,7 @@ func (p *Private) resultField(fn *ssa.Function, k, f, depth int) bool {
 			return false // it may be or hold the same memory: return c, c
 		}
 	}
-	return everyReturn(fn, k, func(v ssa.Value) bool { return p.fieldOf(v, f, nil, depth) })
+	return everyReturn(fn, k, func(v ssa.Value, _ *ssa.BasicBlock) bool { return p.fieldOf(v, f, nil, depth) })
 }
 
 // fieldOf is field for a struct that is put nowhere but in cell.
@@ -285,7 +288,7 @@ func (p *Private) isNew(v ssa.Value, cell *ssa.Alloc, f int, seen map[ssa.Value]
 		case isStdClone(callee):
 		case callee.Signature.Results().Len() != 1:
 			return false
-		case !everyReturn(callee, 0, func(r ssa.Value) bool { return p.isNew(r, nil, 0, seen, depth+1) }):
+		case !everyReturn(callee, 0, func(r ssa.Value, _ *ssa.BasicBlock) bool { return p.isNew(r, nil, 0, seen, depth+1) }):
 			return false
 		}
 	default:
@@ -447,7 +450,7 @@ func pointerFree(t types.Type) bool {
 }
 
 // everyReturn reports whether ok holds for result k at every return of fn, which has at least one.
-func everyReturn(fn *ssa.Function, k int, ok func(v ssa.Value) bool) bool {
+func everyReturn(fn *ssa.Function, k int, ok func(v ssa.Value, b *ssa.BasicBlock) bool) bool {
 	some := false
 	for _, b := range fn.Blocks {
 		if len(b.Instrs) == 0 {
@@ -457,10 +460,115 @@ func everyReturn(fn *ssa.Function, k int, ok func(v ssa.Value) bool) bool {
 		if !isRet {
 			continue
 		}
-		if k >= len(ret.Results) || !ok(ret.Results[k]) {
+		if k >= len(ret.Results) || !ok(ret.Results[k], b) {
 			return false
 		}
 		some = true
 	}
 	return some
+}
+
+// givenBack returns the argument of call, a new value, that result k of callee is, or nil.
+func (p *Private) givenBack(call *ssa.Call, callee *ssa.Function, k int) ssa.Value {
+	for i, a := range call.Call.Args {
+		if _, isNew := a.(*ssa.Alloc); isNew && p.GivenBack != nil && p.GivenBack(callee, k, i) {
+			return a
+		}
+	}
+	return nil
+}
+
+// ReturnsUnlessNil reports whether result k of fn is parameter i itself, or nil, wherever that is not nil.
+func ReturnsUnlessNil(fn *ssa.Function, k, i int) bool {
+	if i >= len(fn.Params) || !comparedWithNil(fn.Params[i]) {
+		return false
+	}
+	p := fn.Params[i]
+	seen := map[ssa.Value]bool{}
+	var is func(v ssa.Value) bool
+	is = func(v ssa.Value) bool {
+		if v == p || seen[v] {
+			return true
+		}
+		seen[v] = true
+		switch x := v.(type) {
+		case *ssa.Const:
+			return x.IsNil()
+		case *ssa.Phi:
+			for j, e := range x.Edges {
+				if !edgeNeedsNil(p, x.Block(), j) && !is(e) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	return everyReturn(fn, k, func(v ssa.Value, b *ssa.BasicBlock) bool { return needsNil(p, b) || is(v) })
+}
+
+func comparedWithNil(p *ssa.Parameter) bool {
+	if p.Referrers() == nil {
+		return false
+	}
+	return slices.ContainsFunc(*p.Referrers(), func(r ssa.Instruction) bool {
+		b, ok := r.(*ssa.BinOp)
+		return ok && nilCompare(b, p)
+	})
+}
+
+// nilCompare reports whether b is v == nil or v != nil.
+func nilCompare(b *ssa.BinOp, v ssa.Value) bool {
+	if b.Op != token.EQL && b.Op != token.NEQ {
+		return false
+	}
+	other := b.Y
+	if b.X != v {
+		if b.Y != v {
+			return false
+		}
+		other = b.X
+	}
+	c, ok := other.(*ssa.Const)
+	return ok && c.IsNil()
+}
+
+// nilSucc returns which successor of b is taken where p is nil, or -1 if b does not branch on that.
+func nilSucc(p *ssa.Parameter, b *ssa.BasicBlock) int {
+	if len(b.Instrs) == 0 {
+		return -1
+	}
+	iff, ok := b.Instrs[len(b.Instrs)-1].(*ssa.If)
+	if !ok {
+		return -1
+	}
+	c, ok := iff.Cond.(*ssa.BinOp)
+	if !ok || !nilCompare(c, p) {
+		return -1
+	}
+	if c.Op == token.EQL {
+		return 0
+	}
+	return 1
+}
+
+// needsNil reports whether b runs only where p is nil.
+func needsNil(p *ssa.Parameter, b *ssa.BasicBlock) bool {
+	for d := b.Idom(); d != nil; d = d.Idom() {
+		if i := nilSucc(p, d); i >= 0 {
+			if t := d.Succs[i]; len(t.Preds) == 1 && t.Dominates(b) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// edgeNeedsNil is needsNil for the way into b from its predecessor i.
+func edgeNeedsNil(p *ssa.Parameter, b *ssa.BasicBlock, i int) bool {
+	pred := b.Preds[i]
+	if n := nilSucc(p, pred); n >= 0 && pred.Succs[n] == b && pred.Succs[1-n] != b {
+		return true
+	}
+	return needsNil(p, pred)
 }

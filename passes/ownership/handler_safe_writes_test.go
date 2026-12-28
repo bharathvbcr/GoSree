@@ -509,19 +509,34 @@ func (s *alias) serve(http.ResponseWriter, *http.Request) { s.load(); println(s.
 
 func (s *alias) set(k string) { s.def[k]++ }
 
-// No race: the map is only written under the mutex. It is reported since it is written after the Do.
+// No race: the map is only used under the mutex after the Do.
 type locked struct {
 	once sync.Once
 	mu   sync.Mutex
 	tab  map[string]int
 }
 
-func (s *locked) load() { s.once.Do(func() { s.tab = map[string]int{} }) } // want "SAFE008"
+func (s *locked) load() { s.once.Do(func() { s.tab = map[string]int{} }) }
 
 func (s *locked) serve(http.ResponseWriter, *http.Request) {
 	s.load()
 	func() { s.mu.Lock(); defer s.mu.Unlock(); s.tab["a"]++ }() // want "SAFE008"
 }
+
+// A race: get reads without the mutex.
+type half struct {
+	once sync.Once
+	mu   sync.Mutex
+	tab  map[string]int
+}
+
+func (s *half) load() { s.once.Do(func() { s.tab = map[string]int{} }) } // want "SAFE008"
+
+func (s *half) serve(http.ResponseWriter, *http.Request) { s.load(); println(s.get("a")) }
+
+func (s *half) get(k string) int { s.load(); return s.tab[k] }
+
+func (s *half) set(k string) { s.load(); s.mu.Lock(); defer s.mu.Unlock(); s.tab[k]++ }
 
 type clean struct {
 	once sync.Once
@@ -564,6 +579,7 @@ func register(m *http.ServeMux) {
 	m.HandleFunc("/7", (&alias{def: map[string]int{}}).serve)
 	m.HandleFunc("/8", (&locked{}).serve)
 	m.HandleFunc("/9", (&clean{}).serve)
+	m.HandleFunc("/10", (&half{}).serve)
 }
 
 func local(m *http.ServeMux) (update func()) {
@@ -1308,6 +1324,14 @@ func (s *picker) load() {
 	})
 }
 
+// The memory that is stored above is written where it came from: this races with the handler.
+func (s *picker) poke() {
+	s.tables["b"]["a"] = 2
+	s.all[0] = 2
+	s.opt.limit = 2
+	s.confs[0].limit = 2
+}
+
 func (s *picker) serve(http.ResponseWriter, *http.Request) {
 	s.load()
 	println(s.looked["a"], s.checked["a"], s.top[0], s.byDef.limit, s.inside.tab["a"], s.listed[0]["a"], s.fresh.tab["a"], s.built[0], s.added["a"], s.copied[0].limit, s.sized[0].limit, len(s.keys), s.copied2[0])
@@ -1322,7 +1346,7 @@ func register(s *server, p *picker) {
 }
 
 // TestHandlerWriteInOnceGivenAway: what a Do stores is given to something else as well, or something else is put into it.
-// Each marked one is a race if that writes it. The others put new memory together.
+// Each marked one is a race, since poke writes what was given away. The others put new memory together.
 func TestHandlerWriteInOnceGivenAway(t *testing.T) {
 	runHandlerFiles(t, map[string]string{
 		"given/given.go": `package given
@@ -1430,6 +1454,30 @@ func (s *server) more(http.ResponseWriter, *http.Request) {
 
 func (c *conf) each(f func(*opts)) { for _, o := range c.all { f(o) } }
 
+// What writes the memory that the Dos have given away or taken from here: this races with the handlers.
+func (r *reg) poke() {
+	r.all[0].n = 2
+	r.any[0].(*conf).n = 2
+	r.tabs[0]["a"] = 2
+	r.subs[0].n = 2
+	r.last.n = 2
+}
+
+func (s *server) poke() {
+	s.shared["a"] = 2
+	s.base.n = 2
+	s.bases["a"].n = 2
+	s.other.opts.tab["a"] = 2
+	last.n = 2
+	(<-s.ch).n = 2
+	if c, ok := s.sm.Load(1); ok {
+		c.(*conf).n = 2 // want "SAFE005"
+	}
+	for _, f := range hooks {
+		f()
+	}
+}
+
 var (
 	hmu   sync.Mutex
 	hooks []func() // want "SAFE006"
@@ -1494,7 +1542,7 @@ func register(s *server) {
 }
 
 // TestOnceMemoryGivenToAnotherPackage: what a Do stored is passed to a function of another package. The write in the Do
-// is reported unless that function is seen neither to write nor to keep it, and gives back nothing that leads to it.
+// is reported if that function is seen to write it, or if what it gives back is written.
 func TestOnceMemoryGivenToAnotherPackage(t *testing.T) {
 	values := map[string]string{
 		"[]string":       `[]string{"a", "b", "c"}`,
@@ -1606,13 +1654,10 @@ func (s *s%[1]d) serve(http.ResponseWriter, *http.Request) {
 	} {
 		add(c[0], c[1], ` // want "SAFE008"`, ` // want "SAFE008"`)
 	}
-	// The call itself is not said to be a write here, but it keeps the memory for one.
-	for _, c := range [][2]string{
-		{"[]string", `lib.Keep(s.v); lib.Touch()`},
-		{"[]string", `lib.Later(s.v)()`},
-	} {
-		add(c[0], c[1], ` // want "SAFE008"`, "")
-	}
+	// The call itself is not said to be a write here.
+	add("[]string", `lib.Later(s.v)()`, ` // want "SAFE008"`, "")
+	// All that is written is written under the mutex of lib, and nothing is read without it: no race.
+	add("[]string", `lib.Keep(s.v); lib.Touch()`, "", "")
 	add("[]string", `lib.Go(s.v)`, ` // want "SAFE008"`, ` // want "SAFE002"`)
 	t.Parallel()
 	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
@@ -1714,4 +1759,172 @@ func Routes(mux *http.ServeMux) {
 	}
 	defer cleanup()
 	analysistest.Run(noFacts{t}, dir, ownership.Analyzer, "lib", "given")
+}
+
+// TestOnceMemoryThatNothingWritesLater: ordinary uses of what a Do stored, which only read it or copy it. None is
+// reported in the Do, known to the check or not. Those in the second list are reported where the value is used, by the rule
+// that a call may write what it is given (docs/RULES.md). The third list has the same values written after the Do: a race.
+func TestOnceMemoryThatNothingWritesLater(t *testing.T) {
+	const loadTags, loadEnv = `s.c = load()`, `s.c = &conf{env: map[string]string{"a": "b"}}`
+	type use struct{ do, later string }
+	clean := []use{
+		// copies
+		{loadTags, `l := make([]string, len(s.c.tags)); copy(l, s.c.tags); l[0] = "x"`},
+		{loadTags, `l := append([]string(nil), s.c.tags...); l[0] = "x"`},
+		{loadTags, `l := append([]string{"a"}, s.c.tags...); sort.Strings(l)`},
+		{loadTags, `l := slices.Sorted(slices.Values(s.c.tags)); l[0] = "x"`},
+		{loadEnv, `m := map[string]string{}; maps.Copy(m, s.c.env); m["x"] = "y"`},
+		{loadEnv, `for _, k := range slices.Sorted(maps.Keys(s.c.env)) { println(k) }`},
+		{loadEnv, `for k := range maps.Keys(s.c.env) { println(k) }`},
+		{loadTags, `c := *s.c; c.name = "x"; c.tags = append([]string{"y"}, c.tags...); println(c.name)`},
+		// calls
+		{loadTags, `println(sort.Search(len(s.c.tags), func(i int) bool { return s.c.tags[i] >= "a" }))`},
+		{loadTags, `fmt.Fprintln(w, s.c, s.c.tags)`},
+		{loadTags, `log.Printf("%v", s.c)`},
+		{loadTags, `println(s.c.getTags()[0], len(s.c.getTags()))`},
+		// what the Do does with it before it is stored
+		{`c := load(); c.tags = append(c.tags, "z"); s.c = c`, `println(s.c.name)`},
+		{`c, err := loadE("a"); if err != nil { s.err = err; return }; c.tags = append(c.tags, "z"); s.c = c`, `println(s.c, s.err)`},
+		{`c := load(); slices.Sort(c.tags); c.tags = slices.Compact(c.tags); s.c = c`, `println(s.c.name)`},
+		{`c := load(); c.sub = &sub{}; c.sub.l = append(c.sub.l, "x"); s.c = c`, `println(s.c.name)`},
+		{`c := load(); c.subs = append(c.subs, &sub{n: 1}); s.c = c`, `println(s.c.name)`},
+		{`a, b := load(), load(); a.tags = append(a.tags, b.tags...); s.c = a`, `println(s.c.name)`},
+		{`c := load(); c.by = map[string]*sub{}; for _, x := range c.subs { c.by[x.l[0]] = x }; s.c = c`, `println(s.c.name)`},
+		{`c := load(); for _, f := range []func(*conf){func(c *conf) { c.name = "x" }} { f(c) }; s.c = c`, `println(s.c.name)`},
+		{`m := map[string][]string{}; for _, k := range os.Args { m[k] = append(m[k], k) }; s.m = m`, `println(len(s.m["a"]))`},
+		{`c := &conf{}; if json.Unmarshal([]byte("{}"), c) == nil { s.c = c }`, `println(s.c.name)`},
+	}
+	passed := []use{
+		{loadTags, `l := slices.Concat(s.c.tags, []string{"x"}); l[0] = "y"`},
+		{loadTags, `l := slices.Clone(s.c.tags); sort.Strings(l); println(len(l))`},
+		{loadEnv, `m := maps.Clone(s.c.env); m["x"] = "y"`},
+		{loadTags, `println(slices.ContainsFunc(s.c.tags, func(t string) bool { return t == "a" }))`},
+		{loadTags, `println(slices.IndexFunc(s.c.tags, func(t string) bool { return t == "a" }))`},
+		{`s.b = []byte("ab")`, `println(bytes.Count(s.b, []byte("a")))`},
+		{`s.b = []byte("ab")`, `println(sha256.Sum256(s.b)[0], crc32.ChecksumIEEE(s.b))`},
+		{`s.b = []byte("ab")`, `_, _ = w.Write(s.b)`},
+		{loadTags, `_ = json.NewEncoder(w).Encode(s.c)`},
+		{loadTags, `b, _ := json.Marshal(s.c); println(len(b))`},
+		{`s.t = template.Must(template.New("").Parse("{{.}}")); s.c = load()`, `_ = s.t.Execute(w, s.c)`},
+		{loadTags, `var n named = s.c; println(n.getName())`},
+		{`s.n = load()`, `println(s.n.getName())`},
+		{loadTags, `println(s.f(s.c))`},
+	}
+	racing := []use{
+		{loadTags, `copy(s.c.tags, []string{"x"})`},
+		{loadTags, `l := s.c.tags; l[0] = "x"`},
+		{loadTags, `sort.Strings(s.c.tags)`},
+		{loadTags, `slices.SortFunc(s.c.tags, strings.Compare)`},
+		{loadEnv, `maps.Copy(s.c.env, map[string]string{"x": "y"})`},
+		{loadTags, `c := *s.c; c.tags[0] = "x"`},
+		{`s.b = []byte("ab")`, `copy(s.b, "x"); println(bytes.Count(s.b, []byte("a")))`},
+		{loadTags, `s.c.name = "x"; fmt.Fprintln(w, s.c)`},
+		{loadTags, `_ = json.Unmarshal([]byte("{\"N\":1}"), s.c)`},
+		{loadTags, `s.c.getTags()[0] = "x"`},
+		{`c := load(); c.tags = append(c.tags, "z"); s.c = c`, `s.c.tags[0] = "x"`},
+		{`c := load(); c.sub = &sub{}; s.c = c`, `s.c.sub.n++`},
+		{`c := load(); c.subs = append(c.subs, &sub{n: 1}); s.c = c`, `for _, x := range s.c.subs { x.n++ }`},
+		{`m := map[string][]string{"a": {"b"}}; s.m = m`, `s.m["a"][0] = "x"`},
+		{`s.c = load(); s.c2 = s.c`, `s.c2.name = "x"`},
+	}
+	var src, routes strings.Builder
+	n := 0
+	add := func(c use, wantDo, want string) {
+		fmt.Fprintf(&src, `
+type s%[1]d struct {
+	once  sync.Once
+	c, c2 *conf
+	b     []byte
+	m     map[string][]string
+	n     named
+	t     *template.Template
+	f     func(*conf) string
+	err   error
+}
+
+func (s *s%[1]d) serve(w http.ResponseWriter, _ *http.Request) {
+	s.once.Do(func() { %[2]s })%[4]s
+	%[3]s%[5]s
+}
+`, n, c.do, c.later, wantDo, want)
+		fmt.Fprintf(&routes, "\tmux.HandleFunc(\"/%[1]d\", (&s%[1]d{}).serve)\n", n)
+		n++
+	}
+	for _, c := range clean {
+		add(c, "", "")
+	}
+	for _, c := range passed {
+		add(c, "", ` // want "SAFE008"`)
+	}
+	for _, c := range racing {
+		add(c, ` // want "SAFE008"`, ` // want "SAFE008"`)
+	}
+	add(use{loadTags, `l := append(s.c.tags[:0], "x"); println(l[0])`}, "", ` // want "SAFE008"`)
+	// These are only reported in the Do, or where the function that is called writes.
+	add(use{loadEnv, `for k := range maps.Keys(s.c.env) { delete(s.c.env, k) }`}, ` // want "SAFE008"`, "")
+	add(use{loadTags, `s.c.setName("x")`}, ` // want "SAFE008"`, "")
+	add(use{`c := load(); s.c = c; last = c`, `last.name = "x"`}, ` // want "SAFE008"`, "")
+	t.Parallel()
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{"used/used.go": `package used
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"log"
+	"maps"
+	"net/http"
+	"os"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"text/template"
+)
+
+type sub struct {
+	n int
+	l []string
+}
+
+type conf struct {
+	N    int
+	name string
+	tags []string
+	env  map[string]string
+	sub  *sub
+	subs []*sub
+	by   map[string]*sub
+}
+
+type named interface{ getName() string }
+
+var last *conf // want "SAFE006"
+
+func (c *conf) getTags() []string { return c.tags }
+func (c *conf) getName() string   { return c.name }
+func (c *conf) setName(n string)  { c.name = n } // want "SAFE008"
+
+func load() *conf { return &conf{name: "a", tags: []string{"b", "a"}} }
+
+func loadE(n string) (*conf, error) {
+	if n == "" {
+		return nil, errors.New("no name")
+	}
+	return load(), nil
+}
+` + src.String() + `
+func Routes(mux *http.ServeMux) {
+` + routes.String() + `}
+
+var _ = strings.Compare
+`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(noFacts{t}, dir, ownership.Analyzer, "used")
 }

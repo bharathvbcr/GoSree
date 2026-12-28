@@ -103,6 +103,44 @@ func incRead(k string) {
 	c.mu.RUnlock()
 }
 
+type b2 struct {
+	mu sync.RWMutex
+	n  int
+}
+
+var readAfter = map[string]*b2{"in": {}} // want "SAFE006: package variable readAfter is written outside init"
+
+func incB2(k string) {
+	c := readAfter[k]
+	c.mu.Lock()
+	c.n++
+	c.mu.Unlock()
+}
+
+func readB2(k string) int {
+	c := readAfter[k]
+	c.mu.RLock()
+	n := c.n
+	c.mu.RUnlock()
+	return n + c.n
+}
+
+type b3 struct {
+	mu sync.RWMutex
+	n  int
+}
+
+var upgraded = map[string]*b3{"in": {}} // want "SAFE006: package variable upgraded is written outside init"
+
+func incB3(k string) {
+	c := upgraded[k]
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.n == 0 {
+		c.n = 1
+	}
+}
+
 type c struct {
 	mu sync.Mutex
 	n  int
@@ -659,6 +697,34 @@ func total() (n int) {
 		n += s.hits + s.misses
 	}
 	mu.Unlock()
+	return n
+}
+
+func hits(k string) int {
+	mu.RLock()
+	defer mu.RUnlock()
+	return stats[k].hits
+}
+
+type session struct {
+	mu   sync.RWMutex
+	seen int
+}
+
+var sessions = map[string]*session{"a": {}}
+
+func see(k string) {
+	s := sessions[k]
+	s.mu.Lock()
+	s.seen++
+	s.mu.Unlock()
+}
+
+func seen(k string) int {
+	s := sessions[k]
+	s.mu.RLock()
+	n := s.seen
+	s.mu.RUnlock()
 	return n
 }
 `,

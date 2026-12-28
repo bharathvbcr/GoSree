@@ -501,8 +501,8 @@ func inTwoMaps(id int) {
 	}, "use")
 }
 
-// A function that returns its argument, and a package variable only for a nil one, is one that returns the variable: what
-// it does with the argument besides is not known here. own and use in the packages below are false reports (FINDINGS.md).
+// A function that returns its argument, and a package variable only for a nil one, gives back the caller's own value if it
+// puts it nowhere else. The memory that the argument leads to may be the variable's all the same.
 func TestDefaultForNilArgument(t *testing.T) {
 	checkPackages(t, map[string]string{
 		"lib/lib.go": `package lib
@@ -563,10 +563,10 @@ import "lib"
 
 func own() {
 	c := lib.OrDefault(&lib.Config{})
-	c.Name = "n" // want "SAFE006: package variable returned by lib\\.OrDefault is written outside init"
+	c.Name = "n"
 	d := lib.Merge(&lib.Config{})
-	d.Env = map[string]string{} // want "SAFE006: package variable returned by lib\\.Merge is written outside init"
-	lib.Fill(&lib.Config{}).Name = "n" // want "SAFE006: package variable returned by lib\\.Fill is written outside init"
+	d.Env = map[string]string{}
+	lib.Fill(&lib.Config{}).Name = "n"
 }
 
 func filled() {
@@ -574,7 +574,7 @@ func filled() {
 	c.Env["a"] = "b" // want "SAFE006: package variable returned by lib\\.Fill is written outside init"
 	lib.Other(&lib.Config{}, lib.DefaultP).Name = "n" // want "SAFE006: package variable returned by lib\\.Other is written outside init"
 	d := lib.OrDefault(&lib.Config{})
-	d.Env = lib.DefaultP.Env // want "SAFE006: package variable returned by lib\\.OrDefault is written outside init"
+	d.Env = lib.DefaultP.Env
 	d.Env["a"] = "b" // want "SAFE006: package variable returned by lib\\.OrDefault is written outside init"
 }
 
@@ -595,7 +595,7 @@ type config struct {
 	env  map[string]string
 }
 
-var def = &config{} // want "SAFE006: package variable def is written outside init"
+var def = &config{}
 
 func orDefault(c *config) *config {
 	if c == nil {

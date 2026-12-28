@@ -220,6 +220,7 @@ type state struct {
 	storedAtInit   map[*ssa.Global][]initStore
 	noLockOps      bool                                       // no function of the package takes a lock (underLock)
 	writtenFree    map[freeKey]bool                           // writesSeenFree
+	onceHarms      map[harmKey]bool                           // onceHarm
 	seenClean      map[string]bool                            // seenWrite
 	lockSteps      map[*ssa.Function]lockStep                 // locksFor
 	lockedBefore   map[*ssa.Function]map[*ssa.BasicBlock]bool // lockedAtBlocks
@@ -674,7 +675,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		if !s.pessimistic && slices.Contains(f.Crosses, true) {
 			f.Together, f.Apart, f.AtOnce = st.runsTogether(fn), st.runsApart(fn), st.runsAtOnce(fn)
 		}
-		f.GlobalResult, f.OwnFields = st.globalResults(fn)
+		f.GlobalResult, f.OwnFields, f.GlobalIfNil = st.globalResults(fn)
 		if s := st.storesTo(fn); slices.Contains(s, true) {
 			f.Stores = slices.Clone(s)
 		}

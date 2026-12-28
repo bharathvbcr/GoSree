@@ -7,6 +7,7 @@ import (
 	"go/types"
 	"maps"
 	"slices"
+	"strings"
 
 	"golang.org/x/tools/go/ssa"
 
@@ -32,7 +33,9 @@ import (
 //     copied or overwritten whole, and all that touches one is a field access x.f in this package.
 //   - Each such access loads or stores a field of a basic type, and the same mutex, x.mu or the variable, was locked
 //     before it in the same function, on every way, and not unlocked since (held).
-//   - That mutex is only used by direct calls of Lock and Unlock, and whoever unlocks it has locked it (heldByUnlocks).
+//     For a load, RLock is enough.
+//   - That mutex is only used by direct calls of Lock, RLock and their unlocks, and whoever unlocks it has locked it
+//     (heldByUnlocks).
 //
 // This is a list of what is allowed. A use that is not on it, harmless or not, ends the rule for all maps of *T.
 
@@ -45,8 +48,9 @@ type elemLock struct {
 
 // elemUse is an instruction that uses element v, or a mutex in it. v is nil for a mutex that is a package variable.
 type elemUse struct {
-	v   ssa.Value
-	ins ssa.Instruction
+	v    ssa.Value
+	ins  ssa.Instruction
+	read bool // a lock for reading is enough, or it is an RUnlock
 }
 
 // elemUses is what the package does with the elements of type T.
@@ -56,7 +60,7 @@ type elemUses struct {
 }
 
 type lockUses struct {
-	other   bool // something but Lock and Unlock
+	other   bool // something but Lock, RLock and their unlocks
 	unlocks []elemUse
 }
 
@@ -149,12 +153,12 @@ func (l *lockedElems) usesOf(k elemLock) *lockUses {
 
 // collect records what ins does with elements and mutexes. inInit says that it is in the initialiser of a variable.
 func (l *lockedElems) collect(ins ssa.Instruction, inInit bool) {
-	k, v, op := l.lockCall(ins)
+	k, v, op, read := l.lockCall(ins)
 	switch op {
 	case token.ADD:
 		l.taken[ins.Parent()] = append(l.taken[ins.Parent()], k)
 	case token.SUB:
-		l.usesOf(k).unlocks = append(l.usesOf(k).unlocks, elemUse{v, ins})
+		l.usesOf(k).unlocks = append(l.usesOf(k).unlocks, elemUse{v, ins, read})
 	}
 	check := func(v ssa.Value) {
 		if g, ok := v.(*ssa.Global); ok && op == 0 && isMutex(g.Type().(*types.Pointer).Elem()) {
@@ -229,14 +233,14 @@ func (l *lockedElems) field(t *elemUses, x *ssa.FieldAddr, inInit bool) {
 		}
 		load, isLoad := ref.(*ssa.UnOp)
 		store, isStore := ref.(*ssa.Store)
-		_, _, op := l.lockCall(ref)
+		_, _, op, _ := l.lockCall(ref)
 		switch {
 		case inInit && isNew && isStore && store.Addr == x: // a composite literal
 		case op != 0:
 		case leadsNowhere(ft) && (isLoad && load.Op == token.MUL || isStore && store.Addr == x):
-			t.accesses = append(t.accesses, elemUse{x.X, ref})
+			t.accesses = append(t.accesses, elemUse{x.X, ref, isLoad})
 		default:
-			t.other = true // also for a mutex: RLock, TryLock, or its address in a variable
+			t.other = true // also for a mutex: TryLock, or its address in a variable
 		}
 	}
 }
@@ -252,42 +256,43 @@ func isMutex(t types.Type) bool {
 	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "sync" && (n.Obj().Name() == "Mutex" || n.Obj().Name() == "RWMutex")
 }
 
-// lockCall returns the mutex that ins locks for writing (ADD) or unlocks (SUB), also in a defer, by a direct call of the
-// method, and the element that it is a field of.
-func (l *lockedElems) lockCall(ins ssa.Instruction) (k elemLock, v ssa.Value, op token.Token) {
+// lockCall returns the mutex that ins locks (ADD) or unlocks (SUB), also in a defer, by a direct call of the method, the
+// element that it is a field of, and whether that is for reading.
+func (l *lockedElems) lockCall(ins ssa.Instruction) (k elemLock, v ssa.Value, op token.Token, read bool) {
 	c, ok := ins.(ssa.CallInstruction)
 	if !ok {
-		return k, nil, 0
+		return k, nil, 0, false
 	}
 	callee := c.Common().StaticCallee()
 	if callee == nil || callee.Signature.Recv() == nil || len(c.Common().Args) != 1 {
-		return k, nil, 0
+		return k, nil, 0, false
 	}
 	recv, ok := callee.Signature.Recv().Type().(*types.Pointer)
 	if !ok || !isMutex(recv.Elem()) {
-		return k, nil, 0
+		return k, nil, 0, false
 	}
 	_, isCall := ins.(*ssa.Call)
 	_, isDefer := ins.(*ssa.Defer)
+	name, read := strings.CutPrefix(callee.Name(), "R")
 	switch {
-	case callee.Name() == "Lock" && isCall:
+	case name == "Lock" && isCall:
 		op = token.ADD
-	case callee.Name() == "Unlock" && (isCall || isDefer):
+	case name == "Unlock" && (isCall || isDefer):
 		op = token.SUB
 	default:
-		return k, nil, 0
+		return k, nil, 0, false
 	}
 	switch x := c.Common().Args[0].(type) {
 	case *ssa.Global:
-		return elemLock{g: x}, nil, op
+		return elemLock{g: x}, nil, op, read
 	case *ssa.FieldAddr:
 		if ptr, ok := x.X.Type().Underlying().(*types.Pointer); ok {
 			if n, ok := types.Unalias(ptr.Elem()).(*types.Named); ok && l.types[n.Obj()] != nil {
-				return elemLock{t: n.Obj(), field: x.Field}, x.X, op
+				return elemLock{t: n.Obj(), field: x.Field}, x.X, op, read
 			}
 		}
 	}
-	return k, nil, 0
+	return k, nil, 0, false
 }
 
 // lockedAlike reports whether one mutex is held at every access to an element of type tn.
@@ -336,12 +341,12 @@ func (l *lockedElems) held(k elemLock, u elemUse) bool {
 			if _, ok := ins.(*ssa.RunDefers); ok || ins == made {
 				return false
 			}
-			at, v, op := l.lockCall(ins)
+			at, v, op, read := l.lockCall(ins)
 			if at != k {
 				continue
 			}
 			if _, isDefer := ins.(*ssa.Defer); op == token.ADD && (k.g != nil || v == u.v) {
-				return true
+				return !read || u.read
 			} else if op == token.SUB && !isDefer {
 				return false
 			}

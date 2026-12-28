@@ -101,6 +101,23 @@ type seenSearch struct {
 	values  map[valueKey]seenValue
 	steps   int    // of all calls of reach
 	only    string // of seenWrite
+	*accessSearch
+}
+
+// accessSearch makes a search one for all accesses to some memory, under a lock or not, and not for the first write
+// that is not under one.
+type accessSearch struct {
+	root  func(v ssa.Value) bool // whether v, in any function, leads to the memory
+	each  func(seenAccess)
+	reads bool // each is called for reads too
+	under bool // the walk is in a call that is made where a lock may be held
+}
+
+type seenAccess struct {
+	ins    ssa.Instruction
+	addr   ssa.Value // or the map, or an argument of a call
+	write  bool
+	locked bool // it may be made under a lock
 }
 
 type reachKey struct {
@@ -197,7 +214,16 @@ func (s *seenSearch) walk(f *seenFrame) (found string) {
 	if f == nil || len(f.fn.Blocks) == 0 || !s.st.followable(f.fn) || len(s.been) >= seenBodyLimit {
 		return ""
 	}
-	if f.shared == nil {
+	if s.accessSearch != nil {
+		key := f.key
+		if s.under {
+			key += "locked"
+		}
+		if s.been[key] {
+			return ""
+		}
+		s.been[key] = true
+	} else if f.shared == nil {
 		if s.been[f.key] || s.st.seenClean[s.only+f.key] {
 			return ""
 		}
@@ -214,6 +240,14 @@ func (s *seenSearch) walk(f *seenFrame) (found string) {
 			found = s.write(f, x, x.Map)
 		case ssa.CallInstruction:
 			found = s.call(f, x)
+		case *ssa.UnOp:
+			if x.Op == token.MUL {
+				s.read(f, x, x.X)
+			}
+		case *ssa.Lookup:
+			s.read(f, x, x.X)
+		case *ssa.Range:
+			s.read(f, x, x.X)
 		}
 	})
 	return found
@@ -225,13 +259,24 @@ func (s *seenSearch) counts(name string) bool { return name != "" && (s.only == 
 // write returns the name of the shared memory that ins writes at addr.
 func (s *seenSearch) write(f *seenFrame, ins ssa.Instruction, addr ssa.Value) string {
 	name := s.reach(f, addr, 0)
-	if !s.counts(name) || s.st.acceptedWrite(ins) || s.st.mayBeLocked(ins) {
+	if !s.counts(name) || s.st.acceptedWrite(ins) || s.accessSearch == nil && s.st.mayBeLocked(ins) {
 		return ""
 	}
 	if _, guarded := s.st.slotOf(addr); guarded { // SAFE009 checks every access to it
 		return ""
 	}
+	if s.accessSearch != nil {
+		s.each(seenAccess{ins, addr, true, s.under || s.st.mayBeLocked(ins)})
+		return ""
+	}
 	return name
+}
+
+// read tells an accessSearch that asks for it of a read.
+func (s *seenSearch) read(f *seenFrame, ins ssa.Instruction, addr ssa.Value) {
+	if s.accessSearch != nil && s.reads && s.counts(s.reach(f, addr, 0)) {
+		s.each(seenAccess{ins, addr, false, s.under || s.st.mayBeLocked(ins)})
+	}
 }
 
 func (s *seenSearch) call(f *seenFrame, ins ssa.CallInstruction) string {
@@ -244,8 +289,16 @@ func (s *seenSearch) call(f *seenFrame, ins ssa.CallInstruction) string {
 		return ""
 	}
 	callee := s.callee(f, cc)
-	if callee == nil || s.st.mayBeLocked(ins) {
+	if callee == nil {
+		s.returnedLiteral(f, ins)
 		return ""
+	}
+	if s.st.mayBeLocked(ins) {
+		if s.accessSearch == nil {
+			return ""
+		}
+		defer func(was bool) { s.under = was }(s.under)
+		s.under = true
 	}
 	to := s.enter(callee, s.args(f, cc))
 	if len(to.fn.Blocks) > 0 && s.st.followable(to.fn) {
@@ -271,6 +324,17 @@ func (s *seenSearch) foreign(f *seenFrame, ins ssa.CallInstruction, to *seenFram
 	}
 	sum := s.st.summary(fn)
 	for i, v := range to.params {
+		if s.accessSearch != nil && args != nil && s.counts(v.at) && slices.ContainsFunc(s.st.startedWith(fn, i), func(t touch) bool { return t.write }) {
+			s.each(seenAccess{ins, args[i], true, false}) // on a goroutine
+			continue
+		}
+		if s.accessSearch != nil && args != nil && i == 0 && s.counts(v.at) && slices.Contains(movesElems, obj.FullName()) {
+			s.each(seenAccess{ins, args[i], true, s.under})
+			continue
+		}
+		if s.accessSearch != nil && !s.st.surelyWrites(fn, i) {
+			continue
+		}
 		if !s.counts(v.at) || !sum.writes(i) || runsArg(fn, i) || s.st.acceptedWrite(ins) {
 			continue
 		}
@@ -290,7 +354,12 @@ func (s *seenSearch) foreign(f *seenFrame, ins ssa.CallInstruction, to *seenFram
 			}
 		}
 		if t != nil && !s.st.cls.Shareable(t) && isPlainData(t, map[types.Type]bool{}) && !synchronises(t, map[types.Type]bool{}) {
-			return v.at
+			if s.accessSearch == nil {
+				return v.at
+			}
+			if args != nil {
+				s.each(seenAccess{ins, args[i], true, s.under})
+			}
 		}
 	}
 	if path := obj.Pkg().Path(); isStdPath(path) && path != "sync" || obj.FullName() == "(*sync.Map).Range" {
@@ -303,6 +372,43 @@ func (s *seenSearch) foreign(f *seenFrame, ins ssa.CallInstruction, to *seenFram
 		}
 	}
 	return ""
+}
+
+// surelyWrites reports whether the fact of fn, a function of another package, says that it writes argument i because a
+// write was seen, not because it ends in assembly, as bytes.Count does, or calls what it is given, as slices.IndexFunc:
+// of such a function it is not known either whether it keeps the argument. Some that do write are known by their name.
+func (st *state) surelyWrites(fn *ssa.Function, i int) bool {
+	if e := st.paramEffect(fn, i, useShared); e&(effectKeep|effectStart) == 0 {
+		return e&effectWrite != 0
+	}
+	name := ssaFuncObj(fn).Name()
+	return fillsAny(name) || strings.HasPrefix(name, "Read") || strings.HasPrefix(name, "Sort")
+}
+
+// returnedLiteral tells an accessSearch of a write by a literal that a function of another package made and that is called
+// here: lib.Later(list)(). Its fact does not say that the function only reads, and does say that it does not keep the
+// argument. So it is known all through, and the write is there.
+func (s *seenSearch) returnedLiteral(f *seenFrame, ins ssa.CallInstruction) {
+	made, ok := ins.Common().Value.(*ssa.Call)
+	if !ok || s.accessSearch == nil || made.Call.StaticCallee() == nil {
+		return
+	}
+	callee := canonicalBodyFn(made.Call.StaticCallee())
+	if s.st.followable(callee) {
+		return
+	}
+	for i, a := range made.Call.Args {
+		if e := s.st.paramEffect(callee, i, useShared); e&effectWrite != 0 && e&(effectKeep|effectStart) == 0 && s.counts(s.reach(f, a, 0)) {
+			s.each(seenAccess{ins, a, true, s.under || s.st.mayBeLocked(ins)})
+		}
+	}
+}
+
+// movesElems are functions that write the elements they are given, though their summary does not tell them from
+// slices.Clone or from what only reads an any.
+var movesElems = []string{
+	"slices.Compact", "slices.CompactFunc", "slices.Delete", "slices.DeleteFunc", "slices.Insert", "slices.Replace",
+	"sort.Slice", "sort.SliceStable", "maps.DeleteFunc",
 }
 
 // isPlainData reports whether a value of type t leads to nothing but data of which a summary can tell who writes it:
@@ -493,6 +599,10 @@ func (s *seenSearch) findReach(f *seenFrame, v ssa.Value, loads int) (name strin
 		}
 		next := func(v ssa.Value, more int) { todo = append(todo, step{v, at.loads + more}) }
 		leaf := ""
+		if s.accessSearch != nil && s.root(at.v) {
+			name = givenMemory
+			continue
+		}
 		if f.shared != nil {
 			if leaf = f.shared[at.v]; leaf != "" {
 				name = leaf
@@ -562,7 +672,7 @@ func (s *seenSearch) findReach(f *seenFrame, v ssa.Value, loads int) (name strin
 			next(x.X, 0)
 			continue
 		case *ssa.UnOp:
-			if x.Op == token.MUL {
+			if x.Op == token.MUL || x.Op == token.ARROW && s.accessSearch != nil {
 				next(x.X, 1)
 				continue
 			}
@@ -604,6 +714,9 @@ func (s *seenSearch) findReach(f *seenFrame, v ssa.Value, loads int) (name strin
 
 // result is reach for result i of a call of a function of this package.
 func (s *seenSearch) result(f *seenFrame, call *ssa.Call, i, loads int) (name string) {
+	if callee := call.Call.StaticCallee(); s.accessSearch != nil && callee != nil && !s.st.followable(canonicalBodyFn(callee)) {
+		return s.foreignResult(f, call, callee, i, loads)
+	}
 	s.returns(f, call, func(in *seenFrame, r *ssa.Return) bool {
 		if i >= len(r.Results) {
 			name = ""
@@ -616,6 +729,30 @@ func (s *seenSearch) result(f *seenFrame, call *ssa.Call, i, loads int) (name st
 		return name != ""
 	})
 	return name
+}
+
+// foreignResult is result for a function of another package, whose summary may say that the result leads where an argument
+// does.
+func (s *seenSearch) foreignResult(f *seenFrame, call *ssa.Call, callee *ssa.Function, i, loads int) string {
+	sum := s.st.summary(callee)
+	if obj := ssaFuncObj(callee); obj != nil && obj.Name() == "Clone" { // slices.Clone appends to an empty part of its argument
+		return ""
+	}
+	res := callee.Signature.Results()
+	if obj := ssaFuncObj(callee); obj != nil && obj.Pkg() != nil && slices.Contains([]string{"sync", atomicPkg}, obj.Pkg().Path()) &&
+		callee.Signature.Recv() != nil && s.st.leadsBy(res.At(i).Type(), useShared) != 0 {
+		return s.reach(f, call.Call.Args[0], loads) // (*sync.Map).Load
+	}
+	for a, v := range call.Call.Args {
+		if s.st.linksArg(callee, sum, a) && s.st.leadsBy(res.At(i).Type(), useShared) != 0 && slices.ContainsFunc(sum.links, func(l Link) bool {
+			return l.A == a && l.B == len(call.Call.Args)+i
+		}) {
+			if name := s.reach(f, v, loads); name != "" {
+				return name
+			}
+		}
+	}
+	return ""
 }
 
 // returns calls visit for the return statements of the function of this package that call calls, until it returns false.
