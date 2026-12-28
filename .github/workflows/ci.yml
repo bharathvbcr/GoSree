@@ -705,18 +705,6 @@ jobs:
             -metric sec/op=10 \
             -metric B/op=10 \
             -metric rust-live-B=10 \
-            -allow-one-sided SafeErrAnalyzer/TinyPkg_1Func/FullAnalyzer/NativeRust \
-            -allow-one-sided SafeErrAnalyzer/TinyPkg_1Func/SolveOnly/NativeRust \
-            -allow-one-sided SafeErrAnalyzer/TinyPkg_1Func/LowerAndSolve/NativeRust \
-            -allow-one-sided SafeErrAnalyzer/SmallPkg_5Funcs/FullAnalyzer/NativeRust \
-            -allow-one-sided SafeErrAnalyzer/SmallPkg_5Funcs/SolveOnly/NativeRust \
-            -allow-one-sided SafeErrAnalyzer/SmallPkg_5Funcs/LowerAndSolve/NativeRust \
-            -allow-one-sided SafeErrAnalyzer/MediumPkg_50Funcs/FullAnalyzer/NativeRust \
-            -allow-one-sided SafeErrAnalyzer/MediumPkg_50Funcs/SolveOnly/NativeRust \
-            -allow-one-sided SafeErrAnalyzer/MediumPkg_50Funcs/LowerAndSolve/NativeRust \
-            -allow-one-sided SafeErrAnalyzer/LargePkg_200Funcs/FullAnalyzer/NativeRust \
-            -allow-one-sided SafeErrAnalyzer/LargePkg_200Funcs/SolveOnly/NativeRust \
-            -allow-one-sided SafeErrAnalyzer/LargePkg_200Funcs/LowerAndSolve/NativeRust \
             delta.csv
           go run ./tools/ci/benchgate regress \
             -min-samples 8 \
