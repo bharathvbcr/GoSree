@@ -108,16 +108,16 @@ func TestUseAfterScratchWraparound(t *testing.T) {
 	if sc.cur != math.MaxUint32 {
 		t.Fatalf("expected cur == MaxUint32, got %d", sc.cur)
 	}
-	if !sc.markVisited(b0, false, &fb) {
+	if !sc.markVisited(b0, 0, &fb) {
 		t.Fatal("expected first visit of b0 unsynced to return true")
 	}
-	if sc.markVisited(b0, false, &fb) {
+	if sc.markVisited(b0, 0, &fb) {
 		t.Fatal("expected duplicate visit of b0 unsynced to return false")
 	}
-	if !sc.markVisited(b0, true, &fb) {
+	if !sc.markVisited(b0, 1, &fb) {
 		t.Fatal("expected first visit of b0 synced to return true")
 	}
-	if !sc.markVisited(b1, true, &fb) {
+	if !sc.markVisited(b1, 1, &fb) {
 		t.Fatal("expected first visit of b1 synced to return true")
 	}
 
@@ -127,13 +127,13 @@ func TestUseAfterScratchWraparound(t *testing.T) {
 		t.Fatalf("expected cur == 1 after wraparound, got %d", sc.cur)
 	}
 	// Previously marked blocks must be fresh after wraparound reset.
-	if !sc.markVisited(b0, false, &fb) {
+	if !sc.markVisited(b0, 0, &fb) {
 		t.Fatal("b0 unsynced should be unvisited after wraparound")
 	}
-	if !sc.markVisited(b1, true, &fb) {
+	if !sc.markVisited(b1, 1, &fb) {
 		t.Fatal("b1 synced should be unvisited after wraparound")
 	}
-	if sc.markVisited(b0, false, &fb) {
+	if sc.markVisited(b0, 0, &fb) {
 		t.Fatal("b0 unsynced duplicate visit after wraparound should return false")
 	}
 }

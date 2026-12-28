@@ -150,10 +150,14 @@ func TestFuncFactRoundTripEveryField(t *testing.T) {
 		SyncCall:       []bool{false, true, false, false, false, true},
 		Moves:          []bool{false, true},
 		GlobalResult:   []bool{true, false, true, false},
+		OwnFields:      []ParamPair{{0, 3}, {2, 1}},
+		GlobalIfNil:    []ParamPair{{2, 0}},
 		Stores:         []bool{false, true},
 		Proven:         []byte{0, provenBits, provenNoKeep},
+		Held:           []HeldPlace{{Result: 1, Path: "*.2", From: 5}, {Path: "[]", From: 1 << 40}},
 		Together:       []ParamPair{{0, 1}, {1, 1}},
 		Apart:          []ParamPair{{1, 0}},
+		AtOnce:         []ParamPair{{1, 1}},
 		Links:          []Link{{A: 1, DepthA: 2, B: 3, DepthB: 4}},
 		Acquires:       []acquire{{Param: 1, Free: 2, Steps: "ab", Mode: 1}},
 		ChanReleases:   []bool{true, true, false},
@@ -163,7 +167,8 @@ func TestFuncFactRoundTripEveryField(t *testing.T) {
 		Starts:         []startEffect{{callback: 1, sync: 0, field: "wg"}},
 		Waits:          []waitEffect{{sync: 0, field: "wg"}},
 		Strict:         []byte{strictSame, strictLinks},
-		Handovers:      []handover{{target: 2, slot: 1, arg: 3}, {target: 1}},
+		CallForwards:   []CallForwardRule{{TargetParam: 1, MethodName: "Run", Slot: 2, ArgParam: 3, Sure: true}, {TargetParam: 1, ArgParam: 2}},
+		Started:        []startedUse{{0, touch{path: ".1;", write: true}}, {2, called}},
 	}
 	v := reflect.ValueOf(want)
 	for i := range v.NumField() {
