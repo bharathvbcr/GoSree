@@ -4,30 +4,75 @@ on:
   schedule:
     - cron: '30 5 * * *' # Daily
   workflow_dispatch:
+    inputs:
+      lane:
+        description: 'Toolchain lane to run (all, go-rc, go-tip, rust, linux-only)'
+        type: choice
+        default: all
+        options:
+          - all
+          - go-rc
+          - go-tip
+          - rust
+          - linux-only
+      report_issue:
+        description: 'Post failures to the tracking issue on main'
+        type: boolean
+        default: false
 
 # Read-only for every build and test job; only the report job below holds
-# issues: write to file or update the tracking issue on main.
+# actions: read and issues: write to inspect job steps and update the tracking issue on main.
 permissions:
   contents: read
 
+# Every scheduled run has a group of its own, so nothing cancels the daily coverage.
+# A repeated manual run cancels only an earlier manual run of the same lane.
 concurrency:
-  group: leading-edge-${{ github.ref }}-${{ github.run_id }}
-  cancel-in-progress: false
+  group: leading-edge-${{ github.ref }}-${{ github.event_name == 'schedule' && github.run_id || format('manual-{0}', inputs.lane) }}
+  cancel-in-progress: true
 
 env:
-  GUSSET_PIN: 58c8f307428cd2978a1f74fa6383dcd47f78db22
+  GUSSET_PIN: 0e28a863bee04df2cc498415c3b650c25c94c09f
   RUSTUP_VERSION: 1.29.2
   RUSTUP_INIT_SHA256_X86_64_MUSL: 2ba97d668c06dc4b1884f2a3fa6f4cf14b9bd0c1db379af7e4f87a705ff19edd
 
 jobs:
+  resolve-toolchains:
+    name: Resolve leading-edge toolchains
+    if: >-
+      github.event_name == 'schedule' || inputs.lane == 'all' ||
+      inputs.lane == 'go-rc' || inputs.lane == 'linux-only'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      go_rc_version: ${{ steps.resolve-go-rc.outputs.go_rc_version }}
+      go_rc_linux_amd64_file: ${{ steps.resolve-go-rc.outputs.go_rc_linux_amd64_file }}
+      go_rc_linux_amd64_sha256: ${{ steps.resolve-go-rc.outputs.go_rc_linux_amd64_sha256 }}
+    steps:
+      - name: Checkout GoSree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve Go RC version and Linux amd64 archive metadata
+        id: resolve-go-rc
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/ci/resolve_go_rc.py | tee -a "$GITHUB_OUTPUT"
+
   go-rc:
     name: Go RC (${{ matrix.os }})
+    needs: [resolve-toolchains]
+    if: >-
+      github.event_name == 'schedule' || inputs.lane == 'all' ||
+      inputs.lane == 'go-rc' || inputs.lane == 'linux-only'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.lane == 'linux-only') && '["ubuntu-latest","ubuntu-24.04-arm"]' || '["ubuntu-latest","ubuntu-24.04-arm","macos-latest"]') }}
     steps:
       - name: Checkout GoSree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,7 +107,7 @@ jobs:
       - name: Setup Go RC
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.28.0-rc.1'
+          go-version: ${{ needs.resolve-toolchains.outputs.go_rc_version }}
           cache: false
 
       - name: Build and stage Rust solver archive
@@ -99,6 +144,10 @@ jobs:
 
   go-rc-musl:
     name: Go RC (Linux musl)
+    needs: [resolve-toolchains]
+    if: >-
+      github.event_name == 'schedule' || inputs.lane == 'all' ||
+      inputs.lane == 'go-rc' || inputs.lane == 'linux-only'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
@@ -117,23 +166,20 @@ jobs:
           persist-credentials: false
 
       - name: Install musl toolchain and Go RC
+        env:
+          GO_RC_FILE: ${{ needs.resolve-toolchains.outputs.go_rc_linux_amd64_file }}
+          GO_RC_SHA256: ${{ needs.resolve-toolchains.outputs.go_rc_linux_amd64_sha256 }}
         run: |
           set -eu
-          apk add --no-cache bash git build-base musl-dev binutils curl python3
+          apk add --no-cache bash git build-base musl-dev binutils curl
           wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
           echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
           chmod +x /tmp/rustup-init
           /tmp/rustup-init -y --default-toolchain stable --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-          eval "$(curl -fsSL 'https://go.dev/dl/?mode=json&include=all' | python3 -c '
-          import json, sys
-          releases = json.load(sys.stdin)
-          rc = next((r for r in releases if "rc" in r["version"]), releases[0])
-          f = next(x for x in rc["files"] if x["os"] == "linux" and x["arch"] == "amd64" and x["kind"] == "archive")
-          print("GO_RC_FILE=" + f["filename"])
-          print("GO_RC_SHA256=" + f["sha256"])
-          ')"
+          test -n "$GO_RC_FILE"
+          test -n "$GO_RC_SHA256"
           curl -fsSL "https://go.dev/dl/$GO_RC_FILE" -o "/tmp/$GO_RC_FILE"
           echo "$GO_RC_SHA256  /tmp/$GO_RC_FILE" | sha256sum -c -
           mkdir -p "$HOME/go-rc"
@@ -179,12 +225,15 @@ jobs:
 
   go-tip:
     name: Go Tip (${{ matrix.os }})
+    if: >-
+      github.event_name == 'schedule' || inputs.lane == 'all' ||
+      inputs.lane == 'go-tip' || inputs.lane == 'linux-only'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.lane == 'linux-only') && '["ubuntu-latest","ubuntu-24.04-arm"]' || '["ubuntu-latest","ubuntu-24.04-arm","macos-latest"]') }}
     steps:
       - name: Checkout GoSree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -287,6 +336,9 @@ jobs:
 
   go-tip-musl:
     name: Go Tip (Linux musl)
+    if: >-
+      github.event_name == 'schedule' || inputs.lane == 'all' ||
+      inputs.lane == 'go-tip' || inputs.lane == 'linux-only'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
@@ -365,6 +417,9 @@ jobs:
 
   x-tools:
     name: golang.org/x/tools (${{ matrix.ref }})
+    if: >-
+      github.event_name == 'schedule' || inputs.lane == 'all' ||
+      inputs.lane == 'linux-only'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -430,12 +485,15 @@ jobs:
 
   rust-leading-edge:
     name: Rust ${{ matrix.channel }} (${{ matrix.os }})
+    if: >-
+      github.event_name == 'schedule' || inputs.lane == 'all' ||
+      inputs.lane == 'rust' || inputs.lane == 'linux-only'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.lane == 'linux-only') && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
         channel: [beta, nightly]
     steps:
       - name: Checkout GoSree
@@ -494,6 +552,9 @@ jobs:
 
   rust-leading-edge-musl:
     name: Rust ${{ matrix.channel }} (Linux musl)
+    if: >-
+      github.event_name == 'schedule' || inputs.lane == 'all' ||
+      inputs.lane == 'rust' || inputs.lane == 'linux-only'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
@@ -553,6 +614,9 @@ jobs:
 
   cgo-disabled:
     name: Pure-Go Fallback (CGO_ENABLED=0)
+    if: >-
+      github.event_name == 'schedule' || inputs.lane == 'all' ||
+      inputs.lane == 'linux-only'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -580,13 +644,15 @@ jobs:
 
   report:
     name: Open or update leading-edge tracking issue
-    needs: [go-rc, go-rc-musl, go-tip, go-tip-musl, x-tools, rust-leading-edge, rust-leading-edge-musl, cgo-disabled]
+    needs: [resolve-toolchains, go-rc, go-rc-musl, go-tip, go-tip-musl, x-tools, rust-leading-edge, rust-leading-edge-musl, cgo-disabled]
     if: >-
       always() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || inputs.report_issue == true) &&
       (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      actions: read
       issues: write
     steps:
       - name: File or update tracking issue on main
@@ -594,23 +660,51 @@ jobs:
         with:
           script: |
             const title = 'Leading-edge CI failed on GoSree';
-            const byResult = {};
-            for (const [name, job] of Object.entries(${{ toJSON(needs) }})) {
-              if (job.result !== 'success') {
-                (byResult[job.result] ??= []).push(name);
+            const reportJobName = 'Open or update leading-edge tracking issue';
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId,
+              per_page: 100,
+            });
+            const byConclusion = {};
+            for (const job of jobs) {
+              if (job.name === reportJobName) {
+                continue;
+              }
+              if (job.conclusion === 'failure' || job.conclusion === 'timed_out') {
+                (byConclusion[job.conclusion] ??= []).push(job.name);
+              } else if (job.conclusion === 'cancelled') {
+                const hasStartedStep = Array.isArray(job.steps) && job.steps.some((step) => Boolean(step.started_at));
+                if (hasStartedStep) {
+                  (byConclusion.cancelled ??= []).push(job.name);
+                } else if (context.eventName === 'schedule') {
+                  // Nothing cancels a scheduled run on purpose, so this coverage was lost.
+                  (byConclusion.never_started ??= []).push(job.name);
+                }
               }
             }
-            if (Object.keys(byResult).length === 0) {
+            if (Object.keys(byConclusion).length === 0) {
+              core.info('Skipping issue report: no started jobs failed or timed out (all non-passing jobs were cancelled before starting).');
               return;
             }
-            const label = { failure: 'Failed', cancelled: 'Cancelled or timed out', skipped: 'Skipped' };
-            const lines = Object.entries(byResult)
-              .map(([result, names]) => `${label[result] ?? `Result ${result}`} jobs: ${names.join(', ')}`);
+            const label = {
+              failure: 'Failed',
+              timed_out: 'Timed out',
+              cancelled: 'Cancelled or timed out',
+              never_started: 'Never started',
+            };
+            const lines = Object.entries(byConclusion)
+              .map(([conclusion, names]) => `${label[conclusion] ?? `Result ${conclusion}`} jobs: ${names.join(', ')}`);
+            const triggerLabel = context.eventName === 'schedule'
+              ? 'scheduled'
+              : `manual (${context.eventName})`;
             const body = [
-              'The scheduled leading-edge CI workflow failed or timed out on `main`.',
+              `The ${triggerLabel} leading-edge CI workflow failed or timed out on \`main\`.`,
               '',
               ...lines,
               '',
+              `Event: \`${context.eventName}\``,
               `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
               `Commit: ${context.sha}`,
             ].join('\n');

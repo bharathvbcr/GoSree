@@ -1,0 +1,970 @@
+# BenchmarkSolvePackageAB, recorded 2026-12-27
+#
+# Commit: 0f66584580bb28f0abcd35628b68b6b5e692508e (gusset 58c8f307428cd2978a1f74fa6383dcd47f78db22)
+# Build:
+#   bash scripts/build-gusset.sh
+# Command:
+#   go test -run '^$' -bench '^BenchmarkSolvePackageAB$' -benchtime=250ms -benchmem -count=6 ./internal/gusseterr
+# Machine: Linux x86_64 (linux/amd64), Intel(R) Xeon(R) CPU @ 2.30GHz (4 cores), go1.27.5, rustc 1.100.1
+# Host load average: 2.41, 0.64, 0.21 before (1m decaying from preceding release build; 15m 0.21 idle)
+#   and 3.20, 1.89, 0.79 after (4-CPU Parallel* sub-benchmarks at end of sweep).
+# Scope: all 10 sweep sizes (TinyPkg_1Func through LargePkg_200Funcs), all 4 execution modes
+#   (/SolveFrame/, /EndToEndSolve/, /ParallelSolveFrame/, /ParallelEndToEndSolve/),
+#   with -benchmem, frame-B, and rust-live-B custom metrics.
+#
+# benchstat summary (median and 95% confidence interval spread; computed with `benchstat solver-ab-2026-12-27.txt`):
+# goos: linux
+# goarch: amd64
+# pkg: github.com/bharathvbcr/gosree/internal/gusseterr
+# cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+#                                                                        │ solver-ab-2026-12-27.txt │
+#                                                                        │          sec/op          │
+# SolvePackageAB/TinyPkg_1Func/SolveFrame/GoOracle-4                                   6.175µ ±  2%
+# SolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset-4                                 10.56µ ±  9%
+# SolvePackageAB/TinyPkg_1Func/EndToEndSolve/GoOracle-4                                4.317µ ± 14%
+# SolvePackageAB/TinyPkg_1Func/EndToEndSolve/RustGusset-4                              13.35µ ± 15%
+# SolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/GoOracle-4                           4.624µ ±  7%
+# SolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/RustGusset-4                         12.26µ ±  4%
+# SolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/GoOracle-4                        3.107µ ±  5%
+# SolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/RustGusset-4                      12.40µ ±  3%
+# SolvePackageAB/SmallPkg_5Funcs/SolveFrame/GoOracle-4                                 111.9µ ±  3%
+# SolvePackageAB/SmallPkg_5Funcs/SolveFrame/RustGusset-4                               74.35µ ± 12%
+# SolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/GoOracle-4                              104.8µ ±  7%
+# SolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/RustGusset-4                            117.5µ ± 90%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/GoOracle-4                         125.7µ ± 31%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/RustGusset-4                       64.82µ ± 17%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/GoOracle-4                      64.36µ ±  9%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/RustGusset-4                    65.93µ ±  7%
+# SolvePackageAB/InlinePkg_12Funcs/SolveFrame/GoOracle-4                               173.0µ ±  3%
+# SolvePackageAB/InlinePkg_12Funcs/SolveFrame/RustGusset-4                             122.9µ ± 14%
+# SolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/GoOracle-4                            147.9µ ±  2%
+# SolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/RustGusset-4                          161.3µ ± 17%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/GoOracle-4                       134.9µ ±  6%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/RustGusset-4                     118.5µ ±  4%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/GoOracle-4                    111.5µ ± 11%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/RustGusset-4                  120.3µ ±  2%
+# SolvePackageAB/SmallPkg_4Funcs/SolveFrame/GoOracle-4                                 95.10µ ±  7%
+# SolvePackageAB/SmallPkg_4Funcs/SolveFrame/RustGusset-4                               86.96µ ± 16%
+# SolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/GoOracle-4                              77.24µ ±  9%
+# SolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/RustGusset-4                            114.9µ ± 11%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/GoOracle-4                         85.26µ ± 11%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/RustGusset-4                       85.83µ ±  4%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/GoOracle-4                      67.94µ ± 14%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/RustGusset-4                    84.57µ ±  1%
+# SolvePackageAB/SmallPkg_8Funcs/SolveFrame/GoOracle-4                                 158.6µ ±  4%
+# SolvePackageAB/SmallPkg_8Funcs/SolveFrame/RustGusset-4                               121.4µ ± 10%
+# SolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/GoOracle-4                              136.4µ ±  4%
+# SolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/RustGusset-4                            163.4µ ± 17%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/GoOracle-4                         139.1µ ±  7%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/RustGusset-4                       116.9µ ±  2%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/GoOracle-4                      98.63µ ±  9%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/RustGusset-4                    119.1µ ±  3%
+# SolvePackageAB/SmallPkg_10Funcs/SolveFrame/GoOracle-4                                198.5µ ± 13%
+# SolvePackageAB/SmallPkg_10Funcs/SolveFrame/RustGusset-4                              152.1µ ± 12%
+# SolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/GoOracle-4                             164.7µ ±  6%
+# SolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/RustGusset-4                           225.1µ ± 13%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/GoOracle-4                        198.7µ ± 17%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/RustGusset-4                      153.2µ ±  5%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/GoOracle-4                     136.3µ ±  9%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/RustGusset-4                   148.2µ ±  3%
+# SolvePackageAB/Crossover8K_18Funcs/SolveFrame/GoOracle-4                             398.0µ ±  3%
+# SolvePackageAB/Crossover8K_18Funcs/SolveFrame/RustGusset-4                           425.6µ ±  9%
+# SolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/GoOracle-4                          326.0µ ±  5%
+# SolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/RustGusset-4                        465.9µ ±  8%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/GoOracle-4                     326.0µ ± 10%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/RustGusset-4                   258.0µ ±  2%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/GoOracle-4                  263.1µ ± 14%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/RustGusset-4                266.7µ ±  3%
+# SolvePackageAB/Crossover16K_28Funcs/SolveFrame/GoOracle-4                            1.014m ±  3%
+# SolvePackageAB/Crossover16K_28Funcs/SolveFrame/RustGusset-4                          837.8µ ±  6%
+# SolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/GoOracle-4                         863.1µ ±  7%
+# SolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/RustGusset-4                       911.7µ ± 15%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/GoOracle-4                    828.3µ ±  4%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/RustGusset-4                  496.4µ ±  3%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/GoOracle-4                 631.0µ ±  9%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/RustGusset-4               522.5µ ±  3%
+# SolvePackageAB/MediumPkg_50Funcs/SolveFrame/GoOracle-4                               1.919m ±  7%
+# SolvePackageAB/MediumPkg_50Funcs/SolveFrame/RustGusset-4                             1.343m ±  6%
+# SolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/GoOracle-4                            1.576m ±  3%
+# SolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/RustGusset-4                          1.420m ±  8%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/GoOracle-4                       1.592m ± 10%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/RustGusset-4                     894.3µ ±  1%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/GoOracle-4                    1.233m ± 21%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/RustGusset-4                  927.4µ ±  4%
+# SolvePackageAB/LargePkg_200Funcs/SolveFrame/GoOracle-4                               15.44m ± 36%
+# SolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset-4                             7.551m ±  6%
+# SolvePackageAB/LargePkg_200Funcs/EndToEndSolve/GoOracle-4                            8.431m ±  7%
+# SolvePackageAB/LargePkg_200Funcs/EndToEndSolve/RustGusset-4                          5.607m ±  1%
+# SolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/GoOracle-4                       4.898m ± 10%
+# SolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/RustGusset-4                     4.394m ±  1%
+# SolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/GoOracle-4                    6.445m ±  3%
+# SolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/RustGusset-4                  4.324m ±  2%
+# geomean                                                                              226.3µ
+# 
+#                                                                        │ solver-ab-2026-12-27.txt │
+#                                                                        │           B/s            │
+# SolvePackageAB/TinyPkg_1Func/SolveFrame/GoOracle-4                                  41.85Mi ±  1%
+# SolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset-4                                24.48Mi ±  9%
+# SolvePackageAB/TinyPkg_1Func/EndToEndSolve/GoOracle-4                               59.87Mi ± 12%
+# SolvePackageAB/TinyPkg_1Func/EndToEndSolve/RustGusset-4                             19.40Mi ± 17%
+# SolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/GoOracle-4                          55.90Mi ±  7%
+# SolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/RustGusset-4                        21.09Mi ±  4%
+# SolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/GoOracle-4                       83.19Mi ±  5%
+# SolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/RustGusset-4                     20.85Mi ±  3%
+# SolvePackageAB/SmallPkg_5Funcs/SolveFrame/GoOracle-4                                17.43Mi ±  3%
+# SolvePackageAB/SmallPkg_5Funcs/SolveFrame/RustGusset-4                              26.25Mi ± 12%
+# SolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/GoOracle-4                             18.61Mi ±  6%
+# SolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/RustGusset-4                           16.73Mi ± 48%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/GoOracle-4                        15.52Mi ± 45%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/RustGusset-4                      30.09Mi ± 14%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/GoOracle-4                     30.31Mi ± 10%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/RustGusset-4                   29.58Mi ±  7%
+# SolvePackageAB/InlinePkg_12Funcs/SolveFrame/GoOracle-4                              20.41Mi ±  3%
+# SolvePackageAB/InlinePkg_12Funcs/SolveFrame/RustGusset-4                            28.75Mi ± 13%
+# SolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/GoOracle-4                           23.86Mi ±  2%
+# SolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/RustGusset-4                         21.92Mi ± 20%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/GoOracle-4                      26.16Mi ±  5%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/RustGusset-4                    29.79Mi ±  4%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/GoOracle-4                   31.79Mi ± 10%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/RustGusset-4                 29.35Mi ±  2%
+# SolvePackageAB/SmallPkg_4Funcs/SolveFrame/GoOracle-4                                24.68Mi ±  6%
+# SolvePackageAB/SmallPkg_4Funcs/SolveFrame/RustGusset-4                              27.01Mi ± 14%
+# SolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/GoOracle-4                             30.38Mi ±  8%
+# SolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/RustGusset-4                           20.43Mi ± 12%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/GoOracle-4                        27.53Mi ± 13%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/RustGusset-4                      27.35Mi ±  4%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/GoOracle-4                     34.56Mi ± 12%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/RustGusset-4                   27.75Mi ±  1%
+# SolvePackageAB/SmallPkg_8Funcs/SolveFrame/GoOracle-4                                23.26Mi ±  4%
+# SolvePackageAB/SmallPkg_8Funcs/SolveFrame/RustGusset-4                              30.39Mi ± 11%
+# SolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/GoOracle-4                             27.05Mi ±  4%
+# SolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/RustGusset-4                           22.58Mi ± 21%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/GoOracle-4                        26.51Mi ±  7%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/RustGusset-4                      31.56Mi ±  2%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/GoOracle-4                     37.40Mi ±  8%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/RustGusset-4                   30.98Mi ±  3%
+# SolvePackageAB/SmallPkg_10Funcs/SolveFrame/GoOracle-4                               23.12Mi ± 12%
+# SolvePackageAB/SmallPkg_10Funcs/SolveFrame/RustGusset-4                             30.20Mi ± 11%
+# SolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/GoOracle-4                            27.87Mi ±  7%
+# SolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/RustGusset-4                          20.41Mi ± 15%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/GoOracle-4                       23.10Mi ± 20%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/RustGusset-4                     29.96Mi ±  5%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/GoOracle-4                    33.66Mi ±  9%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/RustGusset-4                  30.96Mi ±  3%
+# SolvePackageAB/Crossover8K_18Funcs/SolveFrame/GoOracle-4                            20.27Mi ±  3%
+# SolvePackageAB/Crossover8K_18Funcs/SolveFrame/RustGusset-4                          18.96Mi ±  9%
+# SolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/GoOracle-4                         24.76Mi ±  4%
+# SolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/RustGusset-4                       17.32Mi ±  7%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/GoOracle-4                    24.75Mi ±  9%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/RustGusset-4                  31.27Mi ±  2%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/GoOracle-4                 30.70Mi ± 12%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/RustGusset-4               30.25Mi ±  3%
+# SolvePackageAB/Crossover16K_28Funcs/SolveFrame/GoOracle-4                           15.24Mi ±  3%
+# SolvePackageAB/Crossover16K_28Funcs/SolveFrame/RustGusset-4                         18.45Mi ±  6%
+# SolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/GoOracle-4                        17.91Mi ±  7%
+# SolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/RustGusset-4                      16.96Mi ± 13%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/GoOracle-4                   18.66Mi ±  4%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/RustGusset-4                 31.14Mi ±  3%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/GoOracle-4                24.53Mi ±  9%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/RustGusset-4              29.58Mi ±  3%
+# SolvePackageAB/MediumPkg_50Funcs/SolveFrame/GoOracle-4                              14.37Mi ±  7%
+# SolvePackageAB/MediumPkg_50Funcs/SolveFrame/RustGusset-4                            20.52Mi ±  7%
+# SolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/GoOracle-4                           17.50Mi ±  3%
+# SolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/RustGusset-4                         19.41Mi ±  7%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/GoOracle-4                      17.31Mi ±  9%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/RustGusset-4                    30.82Mi ±  1%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/GoOracle-4                   22.38Mi ± 17%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/RustGusset-4                 29.73Mi ±  4%
+# SolvePackageAB/LargePkg_200Funcs/SolveFrame/GoOracle-4                              8.163Mi ± 56%
+# SolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset-4                            16.68Mi ±  6%
+# SolvePackageAB/LargePkg_200Funcs/EndToEndSolve/GoOracle-4                           14.94Mi ±  7%
+# SolvePackageAB/LargePkg_200Funcs/EndToEndSolve/RustGusset-4                         22.46Mi ±  1%
+# SolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/GoOracle-4                      25.71Mi ± 11%
+# SolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/RustGusset-4                    28.66Mi ±  1%
+# SolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/GoOracle-4                   19.54Mi ±  3%
+# SolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/RustGusset-4                 29.13Mi ±  2%
+# geomean                                                                             24.78Mi
+# 
+#                                                                        │ solver-ab-2026-12-27.txt │
+#                                                                        │         frame-B          │
+# SolvePackageAB/TinyPkg_1Func/SolveFrame/GoOracle-4                                     271.0 ± 0%
+# SolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset-4                                   271.0 ± 0%
+# SolvePackageAB/TinyPkg_1Func/EndToEndSolve/GoOracle-4                                  271.0 ± 0%
+# SolvePackageAB/TinyPkg_1Func/EndToEndSolve/RustGusset-4                                271.0 ± 0%
+# SolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/GoOracle-4                             271.0 ± 0%
+# SolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/RustGusset-4                           271.0 ± 0%
+# SolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/GoOracle-4                          271.0 ± 0%
+# SolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/RustGusset-4                        271.0 ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/SolveFrame/GoOracle-4                                 1.997Ki ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/SolveFrame/RustGusset-4                               1.997Ki ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/GoOracle-4                              1.997Ki ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/RustGusset-4                            1.997Ki ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/GoOracle-4                         1.997Ki ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/RustGusset-4                       1.997Ki ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/GoOracle-4                      1.997Ki ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/RustGusset-4                    1.997Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/SolveFrame/GoOracle-4                               3.614Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/SolveFrame/RustGusset-4                             3.614Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/GoOracle-4                            3.614Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/RustGusset-4                          3.614Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/GoOracle-4                       3.614Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/RustGusset-4                     3.614Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/GoOracle-4                    3.614Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/RustGusset-4                  3.614Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/SolveFrame/GoOracle-4                                 2.403Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/SolveFrame/RustGusset-4                               2.403Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/GoOracle-4                              2.403Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/RustGusset-4                            2.403Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/GoOracle-4                         2.403Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/RustGusset-4                       2.403Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/GoOracle-4                      2.403Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/RustGusset-4                    2.403Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/SolveFrame/GoOracle-4                                 3.777Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/SolveFrame/RustGusset-4                               3.777Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/GoOracle-4                              3.777Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/RustGusset-4                            3.777Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/GoOracle-4                         3.777Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/RustGusset-4                       3.777Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/GoOracle-4                      3.777Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/RustGusset-4                    3.777Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/SolveFrame/GoOracle-4                                4.699Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/SolveFrame/RustGusset-4                              4.699Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/GoOracle-4                             4.699Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/RustGusset-4                           4.699Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/GoOracle-4                        4.699Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/RustGusset-4                      4.699Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/GoOracle-4                     4.699Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/RustGusset-4                   4.699Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/SolveFrame/GoOracle-4                             8.262Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/SolveFrame/RustGusset-4                           8.262Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/GoOracle-4                          8.262Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/RustGusset-4                        8.262Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/GoOracle-4                     8.262Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/RustGusset-4                   8.262Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/GoOracle-4                  8.262Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/RustGusset-4                8.262Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/SolveFrame/GoOracle-4                            15.83Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/SolveFrame/RustGusset-4                          15.83Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/GoOracle-4                         15.83Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/RustGusset-4                       15.83Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/GoOracle-4                    15.83Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/RustGusset-4                  15.83Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/GoOracle-4                 15.83Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/RustGusset-4               15.83Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/SolveFrame/GoOracle-4                               28.23Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/SolveFrame/RustGusset-4                             28.23Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/GoOracle-4                            28.23Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/RustGusset-4                          28.23Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/GoOracle-4                       28.23Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/RustGusset-4                     28.23Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/GoOracle-4                    28.23Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/RustGusset-4                  28.23Ki ± 0%
+# SolvePackageAB/LargePkg_200Funcs/SolveFrame/GoOracle-4                               129.0Ki ± 0%
+# SolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset-4                             129.0Ki ± 0%
+# SolvePackageAB/LargePkg_200Funcs/EndToEndSolve/GoOracle-4                            129.0Ki ± 0%
+# SolvePackageAB/LargePkg_200Funcs/EndToEndSolve/RustGusset-4                          129.0Ki ± 0%
+# SolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/GoOracle-4                       129.0Ki ± 0%
+# SolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/RustGusset-4                     129.0Ki ± 0%
+# SolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/GoOracle-4                    129.0Ki ± 0%
+# SolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/RustGusset-4                  129.0Ki ± 0%
+# geomean                                                                              5.739Ki
+# 
+#                                                                        │ solver-ab-2026-12-27.txt │
+#                                                                        │           B/op           │
+# SolvePackageAB/TinyPkg_1Func/SolveFrame/GoOracle-4                                   4.570Ki ± 0%
+# SolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset-4                                   80.00 ± 0%
+# SolvePackageAB/TinyPkg_1Func/EndToEndSolve/GoOracle-4                                3.266Ki ± 0%
+# SolvePackageAB/TinyPkg_1Func/EndToEndSolve/RustGusset-4                                672.0 ± 0%
+# SolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/GoOracle-4                           4.570Ki ± 0%
+# SolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/RustGusset-4                           80.00 ± 0%
+# SolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/GoOracle-4                        3.265Ki ± 0%
+# SolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/RustGusset-4                        672.0 ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/SolveFrame/GoOracle-4                                 66.02Ki ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/SolveFrame/RustGusset-4                                 528.0 ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/GoOracle-4                              56.05Ki ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/RustGusset-4                            6.021Ki ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/GoOracle-4                         66.02Ki ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/RustGusset-4                         528.0 ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/GoOracle-4                      56.05Ki ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/RustGusset-4                    6.021Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/SolveFrame/GoOracle-4                               109.0Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/SolveFrame/RustGusset-4                               688.0 ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/GoOracle-4                            91.71Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/RustGusset-4                          12.50Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/GoOracle-4                       109.0Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/RustGusset-4                       688.0 ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/GoOracle-4                    91.71Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/RustGusset-4                  12.50Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/SolveFrame/GoOracle-4                                 72.35Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/SolveFrame/RustGusset-4                                 240.0 ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/GoOracle-4                              60.47Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/RustGusset-4                            10.10Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/GoOracle-4                         72.35Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/RustGusset-4                         240.0 ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/GoOracle-4                      60.47Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/RustGusset-4                    10.10Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/SolveFrame/GoOracle-4                                 110.3Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/SolveFrame/RustGusset-4                                 400.0 ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/GoOracle-4                              91.50Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/RustGusset-4                            8.836Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/GoOracle-4                         110.3Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/RustGusset-4                         400.0 ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/GoOracle-4                      91.50Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/RustGusset-4                    8.836Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/SolveFrame/GoOracle-4                                135.7Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/SolveFrame/RustGusset-4                              1.306Ki ± 1%
+# SolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/GoOracle-4                             112.6Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/RustGusset-4                           10.94Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/GoOracle-4                        135.7Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/RustGusset-4                      1.310Ki ± 1%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/GoOracle-4                     112.6Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/RustGusset-4                   10.95Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/SolveFrame/GoOracle-4                             238.8Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/SolveFrame/RustGusset-4                           2.023Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/GoOracle-4                          198.1Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/RustGusset-4                        19.55Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/GoOracle-4                     238.8Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/RustGusset-4                   2.023Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/GoOracle-4                  198.1Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/RustGusset-4                19.55Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/SolveFrame/GoOracle-4                            542.6Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/SolveFrame/RustGusset-4                          4.773Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/GoOracle-4                         465.3Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/RustGusset-4                       66.80Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/GoOracle-4                    542.6Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/RustGusset-4                  4.773Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/GoOracle-4                 465.3Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/RustGusset-4               66.81Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/SolveFrame/GoOracle-4                               988.9Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/SolveFrame/RustGusset-4                             8.273Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/GoOracle-4                            850.8Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/RustGusset-4                          114.6Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/GoOracle-4                       988.9Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/RustGusset-4                     8.274Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/GoOracle-4                    850.8Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/RustGusset-4                  114.6Ki ± 0%
+# SolvePackageAB/LargePkg_200Funcs/SolveFrame/GoOracle-4                               4.580Mi ± 0%
+# SolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset-4                             14.31Ki ± 0%
+# SolvePackageAB/LargePkg_200Funcs/EndToEndSolve/GoOracle-4                            3.959Mi ± 0%
+# SolvePackageAB/LargePkg_200Funcs/EndToEndSolve/RustGusset-4                          423.1Ki ± 0%
+# SolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/GoOracle-4                       4.580Mi ± 0%
+# SolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/RustGusset-4                     14.32Ki ± 0%
+# SolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/GoOracle-4                    3.959Mi ± 0%
+# SolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/RustGusset-4                  423.2Ki ± 0%
+# geomean                                                                              26.46Ki
+# 
+#                                                                        │ solver-ab-2026-12-27.txt │
+#                                                                        │        allocs/op         │
+# SolvePackageAB/TinyPkg_1Func/SolveFrame/GoOracle-4                                     96.00 ± 0%
+# SolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset-4                                   2.000 ± 0%
+# SolvePackageAB/TinyPkg_1Func/EndToEndSolve/GoOracle-4                                  84.00 ± 0%
+# SolvePackageAB/TinyPkg_1Func/EndToEndSolve/RustGusset-4                                6.000 ± 0%
+# SolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/GoOracle-4                             96.00 ± 0%
+# SolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/RustGusset-4                           2.000 ± 0%
+# SolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/GoOracle-4                          84.00 ± 0%
+# SolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/RustGusset-4                        6.000 ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/SolveFrame/GoOracle-4                                  1.259k ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/SolveFrame/RustGusset-4                                 2.000 ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/GoOracle-4                               1.187k ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/RustGusset-4                              7.000 ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/GoOracle-4                          1.259k ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/RustGusset-4                         2.000 ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/GoOracle-4                       1.187k ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/RustGusset-4                      7.000 ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/SolveFrame/GoOracle-4                                1.987k ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/SolveFrame/RustGusset-4                               2.000 ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/GoOracle-4                             1.854k ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/RustGusset-4                            7.000 ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/GoOracle-4                        1.987k ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/RustGusset-4                       2.000 ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/GoOracle-4                     1.854k ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/RustGusset-4                    7.000 ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/SolveFrame/GoOracle-4                                  1.209k ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/SolveFrame/RustGusset-4                                 2.000 ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/GoOracle-4                               1.124k ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/RustGusset-4                              8.000 ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/GoOracle-4                          1.209k ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/RustGusset-4                         2.000 ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/GoOracle-4                       1.124k ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/RustGusset-4                      8.000 ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/SolveFrame/GoOracle-4                                  1.857k ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/SolveFrame/RustGusset-4                                 2.000 ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/GoOracle-4                               1.724k ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/RustGusset-4                              7.000 ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/GoOracle-4                          1.857k ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/RustGusset-4                         2.000 ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/GoOracle-4                       1.724k ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/RustGusset-4                      7.000 ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/SolveFrame/GoOracle-4                                 2.224k ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/SolveFrame/RustGusset-4                                7.000 ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/GoOracle-4                              2.063k ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/RustGusset-4                             12.00 ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/GoOracle-4                         2.224k ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/RustGusset-4                        7.000 ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/GoOracle-4                      2.063k ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/RustGusset-4                     12.00 ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/SolveFrame/GoOracle-4                              4.201k ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/SolveFrame/RustGusset-4                             7.000 ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/GoOracle-4                           3.929k ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/RustGusset-4                          12.00 ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/GoOracle-4                      4.201k ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/RustGusset-4                     7.000 ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/GoOracle-4                   3.929k ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/RustGusset-4                  12.00 ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/SolveFrame/GoOracle-4                             9.702k ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/SolveFrame/RustGusset-4                            7.000 ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/GoOracle-4                          9.156k ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/RustGusset-4                         13.00 ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/GoOracle-4                     9.702k ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/RustGusset-4                    7.000 ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/GoOracle-4                  9.156k ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/RustGusset-4                 13.00 ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/SolveFrame/GoOracle-4                                17.92k ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/SolveFrame/RustGusset-4                               7.000 ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/GoOracle-4                             16.95k ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/RustGusset-4                            13.00 ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/GoOracle-4                        17.92k ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/RustGusset-4                       7.000 ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/GoOracle-4                     16.95k ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/RustGusset-4                    13.00 ± 0%
+# SolvePackageAB/LargePkg_200Funcs/SolveFrame/GoOracle-4                                84.99k ± 0%
+# SolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset-4                               8.000 ± 0%
+# SolvePackageAB/LargePkg_200Funcs/EndToEndSolve/GoOracle-4                             80.60k ± 0%
+# SolvePackageAB/LargePkg_200Funcs/EndToEndSolve/RustGusset-4                            14.00 ± 0%
+# SolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/GoOracle-4                        84.99k ± 0%
+# SolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/RustGusset-4                       8.000 ± 0%
+# SolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/GoOracle-4                     80.60k ± 0%
+# SolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/RustGusset-4                    14.00 ± 0%
+# geomean                                                                                133.1
+# 
+#                                                                        │ solver-ab-2026-12-27.txt │
+#                                                                        │       rust-live-B        │
+# SolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset-4                                 6.258Ki ± 0%
+# SolvePackageAB/TinyPkg_1Func/EndToEndSolve/RustGusset-4                              6.258Ki ± 0%
+# SolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/RustGusset-4                         6.324Ki ± 1%
+# SolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/RustGusset-4                      6.324Ki ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/SolveFrame/RustGusset-4                               6.676Ki ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/RustGusset-4                            6.676Ki ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/RustGusset-4                       6.898Ki ± 0%
+# SolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/RustGusset-4                    6.898Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/SolveFrame/RustGusset-4                             6.898Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/RustGusset-4                          6.898Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/RustGusset-4                     6.922Ki ± 0%
+# SolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/RustGusset-4                  6.898Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/SolveFrame/RustGusset-4                               6.898Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/RustGusset-4                            6.898Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/RustGusset-4                       6.898Ki ± 0%
+# SolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/RustGusset-4                    6.898Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/SolveFrame/RustGusset-4                               6.898Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/RustGusset-4                            6.898Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/RustGusset-4                       6.922Ki ± 0%
+# SolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/RustGusset-4                    6.910Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/SolveFrame/RustGusset-4                              6.898Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/RustGusset-4                           6.898Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/RustGusset-4                      6.996Ki ± 0%
+# SolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/RustGusset-4                   6.996Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/SolveFrame/RustGusset-4                           6.996Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/RustGusset-4                        6.996Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/RustGusset-4                   6.996Ki ± 0%
+# SolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/RustGusset-4                6.996Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/SolveFrame/RustGusset-4                          6.996Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/RustGusset-4                       6.996Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/RustGusset-4                  6.996Ki ± 0%
+# SolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/RustGusset-4               6.996Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/SolveFrame/RustGusset-4                             6.996Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/RustGusset-4                          6.996Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/RustGusset-4                     6.996Ki ± 0%
+# SolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/RustGusset-4                  6.996Ki ± 0%
+# SolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset-4                             6.996Ki ± 0%
+# SolvePackageAB/LargePkg_200Funcs/EndToEndSolve/RustGusset-4                          6.996Ki ± 0%
+# SolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/RustGusset-4                     6.996Ki ± 0%
+# SolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/RustGusset-4                  7.191Ki ± 3%
+# geomean                                                                              6.873Ki
+#
+# Raw go test -bench output:
+goos: linux
+goarch: amd64
+pkg: github.com/bharathvbcr/gosree/internal/gusseterr
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+BenchmarkSolvePackageAB/TinyPkg_1Func/SolveFrame/GoOracle-4         	   45276	      6165 ns/op	  43.95 MB/s	       271.0 frame-B	    4680 B/op	      96 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/SolveFrame/GoOracle-4         	   48337	      6269 ns/op	  43.23 MB/s	       271.0 frame-B	    4680 B/op	      96 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/SolveFrame/GoOracle-4         	   47092	      6093 ns/op	  44.48 MB/s	       271.0 frame-B	    4680 B/op	      96 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/SolveFrame/GoOracle-4         	   49410	      6092 ns/op	  44.49 MB/s	       271.0 frame-B	    4680 B/op	      96 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/SolveFrame/GoOracle-4         	   47804	      6185 ns/op	  43.82 MB/s	       271.0 frame-B	    4680 B/op	      96 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/SolveFrame/GoOracle-4         	   48836	      6220 ns/op	  43.57 MB/s	       271.0 frame-B	    4680 B/op	      96 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset-4       	   26726	     11464 ns/op	  23.64 MB/s	       271.0 frame-B	      6408 rust-live-B	      80 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset-4       	   27812	     10416 ns/op	  26.02 MB/s	       271.0 frame-B	      6408 rust-live-B	      80 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset-4       	   26473	     11224 ns/op	  24.14 MB/s	       271.0 frame-B	      6408 rust-live-B	      80 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset-4       	   31450	     10124 ns/op	  26.77 MB/s	       271.0 frame-B	      6408 rust-live-B	      80 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset-4       	   28968	      9666 ns/op	  28.04 MB/s	       271.0 frame-B	      6408 rust-live-B	      80 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset-4       	   29836	     10703 ns/op	  25.32 MB/s	       271.0 frame-B	      6408 rust-live-B	      80 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/EndToEndSolve/GoOracle-4      	   72225	      4115 ns/op	  65.86 MB/s	       271.0 frame-B	    3344 B/op	      84 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/EndToEndSolve/GoOracle-4      	   76030	      4304 ns/op	  62.96 MB/s	       271.0 frame-B	    3344 B/op	      84 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/EndToEndSolve/GoOracle-4      	   62823	      4330 ns/op	  62.59 MB/s	       271.0 frame-B	    3344 B/op	      84 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/EndToEndSolve/GoOracle-4      	   63819	      4861 ns/op	  55.74 MB/s	       271.0 frame-B	    3344 B/op	      84 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/EndToEndSolve/GoOracle-4      	   65758	      4926 ns/op	  55.01 MB/s	       271.0 frame-B	    3344 B/op	      84 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/EndToEndSolve/GoOracle-4      	   70773	      4264 ns/op	  63.55 MB/s	       271.0 frame-B	    3344 B/op	      84 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/EndToEndSolve/RustGusset-4    	   23716	     11394 ns/op	  23.78 MB/s	       271.0 frame-B	      6408 rust-live-B	     672 B/op	       6 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/EndToEndSolve/RustGusset-4    	   27286	     12512 ns/op	  21.66 MB/s	       271.0 frame-B	      6408 rust-live-B	     672 B/op	       6 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/EndToEndSolve/RustGusset-4    	   21538	     12780 ns/op	  21.20 MB/s	       271.0 frame-B	      6408 rust-live-B	     672 B/op	       6 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/EndToEndSolve/RustGusset-4    	   25185	     13957 ns/op	  19.42 MB/s	       271.0 frame-B	      6408 rust-live-B	     672 B/op	       6 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/EndToEndSolve/RustGusset-4    	   19858	     13911 ns/op	  19.48 MB/s	       271.0 frame-B	      6408 rust-live-B	     672 B/op	       6 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/EndToEndSolve/RustGusset-4    	   25483	     14130 ns/op	  19.18 MB/s	       271.0 frame-B	      6408 rust-live-B	     672 B/op	       6 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/GoOracle-4 	   78775	      4566 ns/op	  59.35 MB/s	       271.0 frame-B	    4680 B/op	      96 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/GoOracle-4 	   55470	      4958 ns/op	  54.66 MB/s	       271.0 frame-B	    4680 B/op	      96 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/GoOracle-4 	   74632	      4649 ns/op	  58.29 MB/s	       271.0 frame-B	    4680 B/op	      96 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/GoOracle-4 	   76432	      4511 ns/op	  60.08 MB/s	       271.0 frame-B	    4680 B/op	      96 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/GoOracle-4 	   62899	      4598 ns/op	  58.94 MB/s	       271.0 frame-B	    4680 B/op	      96 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/GoOracle-4 	   69830	      4784 ns/op	  56.65 MB/s	       271.0 frame-B	    4679 B/op	      96 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/RustGusset-4         	   23337	     12426 ns/op	  21.81 MB/s	       271.0 frame-B	      6476 rust-live-B	      80 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/RustGusset-4         	   25012	     12237 ns/op	  22.15 MB/s	       271.0 frame-B	      6476 rust-live-B	      80 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/RustGusset-4         	   24932	     11735 ns/op	  23.09 MB/s	       271.0 frame-B	      6525 rust-live-B	      80 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/RustGusset-4         	   25178	     12231 ns/op	  22.16 MB/s	       271.0 frame-B	      6476 rust-live-B	      80 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/RustGusset-4         	   23835	     12453 ns/op	  21.76 MB/s	       271.0 frame-B	      6476 rust-live-B	      80 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelSolveFrame/RustGusset-4         	   24678	     12282 ns/op	  22.07 MB/s	       271.0 frame-B	      6476 rust-live-B	      80 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/GoOracle-4        	  111570	      3067 ns/op	  88.36 MB/s	       271.0 frame-B	    3343 B/op	      84 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/GoOracle-4        	   92959	      3030 ns/op	  89.43 MB/s	       271.0 frame-B	    3344 B/op	      84 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/GoOracle-4        	  113220	      3272 ns/op	  82.82 MB/s	       271.0 frame-B	    3344 B/op	      84 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/GoOracle-4        	   97706	      3088 ns/op	  87.76 MB/s	       271.0 frame-B	    3343 B/op	      84 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/GoOracle-4        	  108775	      3275 ns/op	  82.75 MB/s	       271.0 frame-B	    3343 B/op	      84 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/GoOracle-4        	   99230	      3126 ns/op	  86.70 MB/s	       271.0 frame-B	    3343 B/op	      84 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/RustGusset-4      	   24121	     12548 ns/op	  21.60 MB/s	       271.0 frame-B	      6476 rust-live-B	     672 B/op	       6 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/RustGusset-4      	   23841	     12225 ns/op	  22.17 MB/s	       271.0 frame-B	      6476 rust-live-B	     672 B/op	       6 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/RustGusset-4      	   23779	     12822 ns/op	  21.14 MB/s	       271.0 frame-B	      6476 rust-live-B	     672 B/op	       6 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/RustGusset-4      	   23923	     12248 ns/op	  22.13 MB/s	       271.0 frame-B	      6476 rust-live-B	     672 B/op	       6 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/RustGusset-4      	   23697	     12568 ns/op	  21.56 MB/s	       271.0 frame-B	      6476 rust-live-B	     672 B/op	       6 allocs/op
+BenchmarkSolvePackageAB/TinyPkg_1Func/ParallelEndToEndSolve/RustGusset-4      	   24807	     12007 ns/op	  22.57 MB/s	       271.0 frame-B	      6476 rust-live-B	     672 B/op	       6 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/SolveFrame/GoOracle-4                 	    2648	    111702 ns/op	  18.31 MB/s	      2045 frame-B	   67608 B/op	    1259 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/SolveFrame/GoOracle-4                 	    2422	    115499 ns/op	  17.71 MB/s	      2045 frame-B	   67608 B/op	    1259 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/SolveFrame/GoOracle-4                 	    2790	    112102 ns/op	  18.24 MB/s	      2045 frame-B	   67608 B/op	    1259 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/SolveFrame/GoOracle-4                 	    2667	    111083 ns/op	  18.41 MB/s	      2045 frame-B	   67608 B/op	    1259 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/SolveFrame/GoOracle-4                 	    2889	    112967 ns/op	  18.10 MB/s	      2045 frame-B	   67608 B/op	    1259 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/SolveFrame/GoOracle-4                 	    2685	    110617 ns/op	  18.49 MB/s	      2045 frame-B	   67608 B/op	    1259 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/SolveFrame/RustGusset-4               	    3471	     83464 ns/op	  24.50 MB/s	      2045 frame-B	      6836 rust-live-B	     528 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/SolveFrame/RustGusset-4               	    3639	     76582 ns/op	  26.70 MB/s	      2045 frame-B	      6836 rust-live-B	     528 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/SolveFrame/RustGusset-4               	    3945	     81937 ns/op	  24.96 MB/s	      2045 frame-B	      6836 rust-live-B	     528 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/SolveFrame/RustGusset-4               	    3866	     66172 ns/op	  30.90 MB/s	      2045 frame-B	      6836 rust-live-B	     528 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/SolveFrame/RustGusset-4               	    4872	     66367 ns/op	  30.81 MB/s	      2045 frame-B	      6836 rust-live-B	     528 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/SolveFrame/RustGusset-4               	    4318	     72109 ns/op	  28.36 MB/s	      2045 frame-B	      6836 rust-live-B	     528 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/GoOracle-4              	    2894	    100106 ns/op	  20.43 MB/s	      2045 frame-B	   57400 B/op	    1187 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/GoOracle-4              	    2976	    104903 ns/op	  19.49 MB/s	      2045 frame-B	   57400 B/op	    1187 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/GoOracle-4              	    2882	    104664 ns/op	  19.54 MB/s	      2045 frame-B	   57400 B/op	    1187 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/GoOracle-4              	    3049	    108456 ns/op	  18.86 MB/s	      2045 frame-B	   57400 B/op	    1187 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/GoOracle-4              	    2884	    102828 ns/op	  19.89 MB/s	      2045 frame-B	   57400 B/op	    1187 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/GoOracle-4              	    2673	    112085 ns/op	  18.25 MB/s	      2045 frame-B	   57400 B/op	    1187 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/RustGusset-4            	    2260	    128033 ns/op	  15.97 MB/s	      2045 frame-B	      6836 rust-live-B	    6165 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/RustGusset-4            	    3546	    106941 ns/op	  19.12 MB/s	      2045 frame-B	      6836 rust-live-B	    6165 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/RustGusset-4            	    3399	     82549 ns/op	  24.77 MB/s	      2045 frame-B	      6836 rust-live-B	    6165 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/RustGusset-4            	    4054	    103847 ns/op	  19.69 MB/s	      2045 frame-B	      6836 rust-live-B	    6165 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/RustGusset-4            	    1710	    206191 ns/op	   9.92 MB/s	      2045 frame-B	      6836 rust-live-B	    6165 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/EndToEndSolve/RustGusset-4            	    1430	    223553 ns/op	   9.15 MB/s	      2045 frame-B	      6836 rust-live-B	    6165 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/GoOracle-4         	    2344	    148271 ns/op	  13.79 MB/s	      2045 frame-B	   67607 B/op	    1259 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/GoOracle-4         	    2167	    127831 ns/op	  16.00 MB/s	      2045 frame-B	   67608 B/op	    1259 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/GoOracle-4         	    3164	    127285 ns/op	  16.07 MB/s	      2045 frame-B	   67607 B/op	    1259 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/GoOracle-4         	    3574	    124152 ns/op	  16.47 MB/s	      2045 frame-B	   67607 B/op	    1259 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/GoOracle-4         	    3302	     86776 ns/op	  23.57 MB/s	      2045 frame-B	   67607 B/op	    1259 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/GoOracle-4         	    4298	    101894 ns/op	  20.07 MB/s	      2045 frame-B	   67607 B/op	    1259 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/RustGusset-4       	    4816	     75666 ns/op	  27.03 MB/s	      2045 frame-B	      7088 rust-live-B	     528 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/RustGusset-4       	    4473	     64006 ns/op	  31.95 MB/s	      2045 frame-B	      7064 rust-live-B	     528 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/RustGusset-4       	    3998	     66422 ns/op	  30.79 MB/s	      2045 frame-B	      7064 rust-live-B	     528 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/RustGusset-4       	    4228	     65635 ns/op	  31.16 MB/s	      2045 frame-B	      7088 rust-live-B	     528 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/RustGusset-4       	    4372	     61556 ns/op	  33.22 MB/s	      2045 frame-B	      7064 rust-live-B	     528 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelSolveFrame/RustGusset-4       	    4246	     61482 ns/op	  33.26 MB/s	      2045 frame-B	      7064 rust-live-B	     528 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/GoOracle-4      	    4407	     70009 ns/op	  29.21 MB/s	      2045 frame-B	   57400 B/op	    1187 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/GoOracle-4      	    5212	     63361 ns/op	  32.28 MB/s	      2045 frame-B	   57400 B/op	    1187 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/GoOracle-4      	    5354	     58658 ns/op	  34.86 MB/s	      2045 frame-B	   57400 B/op	    1187 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/GoOracle-4      	    5532	     65365 ns/op	  31.29 MB/s	      2045 frame-B	   57400 B/op	    1187 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/GoOracle-4      	    6094	     66473 ns/op	  30.76 MB/s	      2045 frame-B	   57400 B/op	    1187 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/GoOracle-4      	    4108	     62985 ns/op	  32.47 MB/s	      2045 frame-B	   57400 B/op	    1187 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/RustGusset-4    	    4258	     70635 ns/op	  28.95 MB/s	      2045 frame-B	      7064 rust-live-B	    6165 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/RustGusset-4    	    4306	     68421 ns/op	  29.89 MB/s	      2045 frame-B	      7064 rust-live-B	    6165 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/RustGusset-4    	    4509	     63207 ns/op	  32.35 MB/s	      2045 frame-B	      7064 rust-live-B	    6165 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/RustGusset-4    	    4180	     66066 ns/op	  30.95 MB/s	      2045 frame-B	      7064 rust-live-B	    6165 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/RustGusset-4    	    4341	     65785 ns/op	  31.09 MB/s	      2045 frame-B	      7088 rust-live-B	    6165 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_5Funcs/ParallelEndToEndSolve/RustGusset-4    	    4476	     63819 ns/op	  32.04 MB/s	      2045 frame-B	      7064 rust-live-B	    6165 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/SolveFrame/GoOracle-4               	    1674	    170037 ns/op	  21.77 MB/s	      3701 frame-B	  111664 B/op	    1987 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/SolveFrame/GoOracle-4               	    1857	    168216 ns/op	  22.00 MB/s	      3701 frame-B	  111664 B/op	    1987 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/SolveFrame/GoOracle-4               	    1759	    167930 ns/op	  22.04 MB/s	      3701 frame-B	  111664 B/op	    1987 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/SolveFrame/GoOracle-4               	    1766	    175871 ns/op	  21.04 MB/s	      3701 frame-B	  111665 B/op	    1987 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/SolveFrame/GoOracle-4               	    1807	    176565 ns/op	  20.96 MB/s	      3701 frame-B	  111664 B/op	    1987 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/SolveFrame/GoOracle-4               	    1786	    176565 ns/op	  20.96 MB/s	      3701 frame-B	  111664 B/op	    1987 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/SolveFrame/RustGusset-4             	    1980	    126683 ns/op	  29.21 MB/s	      3701 frame-B	      7064 rust-live-B	     688 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/SolveFrame/RustGusset-4             	    2487	    117209 ns/op	  31.58 MB/s	      3701 frame-B	      7064 rust-live-B	     688 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/SolveFrame/RustGusset-4             	    2410	    130969 ns/op	  28.26 MB/s	      3701 frame-B	      7064 rust-live-B	     688 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/SolveFrame/RustGusset-4             	    2676	    119085 ns/op	  31.08 MB/s	      3701 frame-B	      7064 rust-live-B	     688 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/SolveFrame/RustGusset-4             	    2034	    140293 ns/op	  26.38 MB/s	      3701 frame-B	      7064 rust-live-B	     688 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/SolveFrame/RustGusset-4             	    2305	    108667 ns/op	  34.06 MB/s	      3701 frame-B	      7064 rust-live-B	     688 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/GoOracle-4            	    2028	    146003 ns/op	  25.35 MB/s	      3701 frame-B	   93912 B/op	    1854 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/GoOracle-4            	    1826	    148543 ns/op	  24.92 MB/s	      3701 frame-B	   93912 B/op	    1854 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/GoOracle-4            	    2228	    151009 ns/op	  24.51 MB/s	      3701 frame-B	   93912 B/op	    1854 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/GoOracle-4            	    2028	    147351 ns/op	  25.12 MB/s	      3701 frame-B	   93912 B/op	    1854 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/GoOracle-4            	    2186	    151273 ns/op	  24.47 MB/s	      3701 frame-B	   93912 B/op	    1854 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/GoOracle-4            	    2042	    146064 ns/op	  25.34 MB/s	      3701 frame-B	   93912 B/op	    1854 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/RustGusset-4          	    2173	    167412 ns/op	  22.11 MB/s	      3701 frame-B	      7064 rust-live-B	   12800 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/RustGusset-4          	    2196	    133841 ns/op	  27.65 MB/s	      3701 frame-B	      7064 rust-live-B	   12800 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/RustGusset-4          	    1848	    155177 ns/op	  23.85 MB/s	      3701 frame-B	      7064 rust-live-B	   12800 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/RustGusset-4          	    1698	    169064 ns/op	  21.89 MB/s	      3701 frame-B	      7064 rust-live-B	   12800 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/RustGusset-4          	    2298	    169116 ns/op	  21.88 MB/s	      3701 frame-B	      7064 rust-live-B	   12800 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/EndToEndSolve/RustGusset-4          	    1788	    154749 ns/op	  23.92 MB/s	      3701 frame-B	      7064 rust-live-B	   12800 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/GoOracle-4       	    2907	    133536 ns/op	  27.72 MB/s	      3701 frame-B	  111666 B/op	    1987 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/GoOracle-4       	    1966	    141334 ns/op	  26.19 MB/s	      3701 frame-B	  111666 B/op	    1987 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/GoOracle-4       	    2377	    133801 ns/op	  27.66 MB/s	      3701 frame-B	  111666 B/op	    1987 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/GoOracle-4       	    2224	    142436 ns/op	  25.98 MB/s	      3701 frame-B	  111666 B/op	    1987 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/GoOracle-4       	    2398	    131730 ns/op	  28.10 MB/s	      3701 frame-B	  111666 B/op	    1987 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/GoOracle-4       	    2076	    136016 ns/op	  27.21 MB/s	      3701 frame-B	  111666 B/op	    1987 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/RustGusset-4     	    2659	    119085 ns/op	  31.08 MB/s	      3701 frame-B	      7088 rust-live-B	     688 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/RustGusset-4     	    2480	    119447 ns/op	  30.98 MB/s	      3701 frame-B	      7088 rust-live-B	     688 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/RustGusset-4     	    2395	    117887 ns/op	  31.39 MB/s	      3701 frame-B	      7064 rust-live-B	     688 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/RustGusset-4     	    2364	    121547 ns/op	  30.45 MB/s	      3701 frame-B	      7088 rust-live-B	     688 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/RustGusset-4     	    2486	    116101 ns/op	  31.88 MB/s	      3701 frame-B	      7088 rust-live-B	     688 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelSolveFrame/RustGusset-4     	    2511	    113430 ns/op	  32.63 MB/s	      3701 frame-B	      7088 rust-live-B	     688 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/GoOracle-4    	    2472	    121243 ns/op	  30.53 MB/s	      3701 frame-B	   93913 B/op	    1854 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/GoOracle-4    	    2898	    102324 ns/op	  36.17 MB/s	      3701 frame-B	   93914 B/op	    1854 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/GoOracle-4    	    2239	    123213 ns/op	  30.04 MB/s	      3701 frame-B	   93915 B/op	    1854 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/GoOracle-4    	    2218	    118519 ns/op	  31.23 MB/s	      3701 frame-B	   93914 B/op	    1854 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/GoOracle-4    	    3382	    104443 ns/op	  35.44 MB/s	      3701 frame-B	   93914 B/op	    1854 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/GoOracle-4    	    2862	    102957 ns/op	  35.95 MB/s	      3701 frame-B	   93915 B/op	    1854 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/RustGusset-4  	    2397	    117538 ns/op	  31.49 MB/s	      3701 frame-B	      7064 rust-live-B	   12800 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/RustGusset-4  	    2366	    120344 ns/op	  30.75 MB/s	      3701 frame-B	      7064 rust-live-B	   12800 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/RustGusset-4  	    2409	    120164 ns/op	  30.80 MB/s	      3701 frame-B	      7064 rust-live-B	   12800 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/RustGusset-4  	    2655	    120774 ns/op	  30.64 MB/s	      3701 frame-B	      7064 rust-live-B	   12800 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/RustGusset-4  	    2433	    120084 ns/op	  30.82 MB/s	      3701 frame-B	      7064 rust-live-B	   12800 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/InlinePkg_12Funcs/ParallelEndToEndSolve/RustGusset-4  	    2460	    120438 ns/op	  30.73 MB/s	      3701 frame-B	      7088 rust-live-B	   12800 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/SolveFrame/GoOracle-4                 	    2881	     95096 ns/op	  25.88 MB/s	      2461 frame-B	   74088 B/op	    1209 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/SolveFrame/GoOracle-4                 	    3181	     89801 ns/op	  27.40 MB/s	      2461 frame-B	   74088 B/op	    1209 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/SolveFrame/GoOracle-4                 	    3423	     93106 ns/op	  26.43 MB/s	      2461 frame-B	   74088 B/op	    1209 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/SolveFrame/GoOracle-4                 	    3327	    101580 ns/op	  24.23 MB/s	      2461 frame-B	   74088 B/op	    1209 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/SolveFrame/GoOracle-4                 	    3115	     95101 ns/op	  25.88 MB/s	      2461 frame-B	   74088 B/op	    1209 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/SolveFrame/GoOracle-4                 	    2848	     97146 ns/op	  25.33 MB/s	      2461 frame-B	   74088 B/op	    1209 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/SolveFrame/RustGusset-4               	    3176	    101305 ns/op	  24.29 MB/s	      2461 frame-B	      7064 rust-live-B	     240 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/SolveFrame/RustGusset-4               	    2972	     97513 ns/op	  25.24 MB/s	      2461 frame-B	      7064 rust-live-B	     240 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/SolveFrame/RustGusset-4               	    2883	     89288 ns/op	  27.56 MB/s	      2461 frame-B	      7064 rust-live-B	     240 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/SolveFrame/RustGusset-4               	    4190	     84636 ns/op	  29.08 MB/s	      2461 frame-B	      7064 rust-live-B	     240 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/SolveFrame/RustGusset-4               	    3498	     84189 ns/op	  29.23 MB/s	      2461 frame-B	      7064 rust-live-B	     240 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/SolveFrame/RustGusset-4               	    3499	     81652 ns/op	  30.14 MB/s	      2461 frame-B	      7064 rust-live-B	     240 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/GoOracle-4              	    3445	     77001 ns/op	  31.96 MB/s	      2461 frame-B	   61920 B/op	    1124 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/GoOracle-4              	    3877	     84064 ns/op	  29.28 MB/s	      2461 frame-B	   61920 B/op	    1124 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/GoOracle-4              	    3957	     77488 ns/op	  31.76 MB/s	      2461 frame-B	   61920 B/op	    1124 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/GoOracle-4              	    4130	     79098 ns/op	  31.11 MB/s	      2461 frame-B	   61920 B/op	    1124 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/GoOracle-4              	    4706	     75641 ns/op	  32.54 MB/s	      2461 frame-B	   61920 B/op	    1124 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/GoOracle-4              	    5097	     73057 ns/op	  33.69 MB/s	      2461 frame-B	   61920 B/op	    1124 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/RustGusset-4            	    2678	    108987 ns/op	  22.58 MB/s	      2461 frame-B	      7064 rust-live-B	   10340 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/RustGusset-4            	    3074	    118616 ns/op	  20.75 MB/s	      2461 frame-B	      7064 rust-live-B	   10340 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/RustGusset-4            	    3664	    102664 ns/op	  23.97 MB/s	      2461 frame-B	      7064 rust-live-B	   10340 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/RustGusset-4            	    2618	    112010 ns/op	  21.97 MB/s	      2461 frame-B	      7064 rust-live-B	   10340 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/RustGusset-4            	    2356	    119098 ns/op	  20.66 MB/s	      2461 frame-B	      7064 rust-live-B	   10340 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/EndToEndSolve/RustGusset-4            	    2630	    117874 ns/op	  20.88 MB/s	      2461 frame-B	      7064 rust-live-B	   10340 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/GoOracle-4         	    5832	     82826 ns/op	  29.71 MB/s	      2461 frame-B	   74088 B/op	    1209 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/GoOracle-4         	    4047	     75490 ns/op	  32.60 MB/s	      2461 frame-B	   74088 B/op	    1209 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/GoOracle-4         	    3598	     84104 ns/op	  29.26 MB/s	      2461 frame-B	   74088 B/op	    1209 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/GoOracle-4         	    4221	     88093 ns/op	  27.94 MB/s	      2461 frame-B	   74087 B/op	    1209 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/GoOracle-4         	    3255	     86412 ns/op	  28.48 MB/s	      2461 frame-B	   74087 B/op	    1209 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/GoOracle-4         	    3762	     93035 ns/op	  26.45 MB/s	      2461 frame-B	   74088 B/op	    1209 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/RustGusset-4       	    4142	     83962 ns/op	  29.31 MB/s	      2461 frame-B	      7064 rust-live-B	     240 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/RustGusset-4       	    3452	     82514 ns/op	  29.83 MB/s	      2461 frame-B	      7064 rust-live-B	     240 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/RustGusset-4       	    3429	     88512 ns/op	  27.80 MB/s	      2461 frame-B	      7088 rust-live-B	     240 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/RustGusset-4       	    3381	     86466 ns/op	  28.46 MB/s	      2461 frame-B	      7064 rust-live-B	     240 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/RustGusset-4       	    3355	     86125 ns/op	  28.57 MB/s	      2461 frame-B	      7064 rust-live-B	     240 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelSolveFrame/RustGusset-4       	    3406	     85525 ns/op	  28.78 MB/s	      2461 frame-B	      7088 rust-live-B	     240 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/GoOracle-4      	    4603	     77262 ns/op	  31.85 MB/s	      2461 frame-B	   61920 B/op	    1124 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/GoOracle-4      	    4455	     69709 ns/op	  35.30 MB/s	      2461 frame-B	   61921 B/op	    1124 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/GoOracle-4      	    5222	     63445 ns/op	  38.79 MB/s	      2461 frame-B	   61920 B/op	    1124 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/GoOracle-4      	    7588	     64393 ns/op	  38.22 MB/s	      2461 frame-B	   61920 B/op	    1124 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/GoOracle-4      	    5834	     66869 ns/op	  36.80 MB/s	      2461 frame-B	   61920 B/op	    1124 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/GoOracle-4      	    4057	     69001 ns/op	  35.67 MB/s	      2461 frame-B	   61920 B/op	    1124 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/RustGusset-4    	    3916	     84426 ns/op	  29.15 MB/s	      2461 frame-B	      7064 rust-live-B	   10340 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/RustGusset-4    	    3501	     84604 ns/op	  29.09 MB/s	      2461 frame-B	      7064 rust-live-B	   10340 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/RustGusset-4    	    3483	     85555 ns/op	  28.77 MB/s	      2461 frame-B	      7064 rust-live-B	   10340 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/RustGusset-4    	    3595	     85109 ns/op	  28.92 MB/s	      2461 frame-B	      7088 rust-live-B	   10340 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/RustGusset-4    	    3680	     84037 ns/op	  29.28 MB/s	      2461 frame-B	      7064 rust-live-B	   10340 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_4Funcs/ParallelEndToEndSolve/RustGusset-4    	    3355	     84528 ns/op	  29.11 MB/s	      2461 frame-B	      7064 rust-live-B	   10340 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/SolveFrame/GoOracle-4                 	    1616	    157291 ns/op	  24.59 MB/s	      3868 frame-B	  112952 B/op	    1857 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/SolveFrame/GoOracle-4                 	    1852	    164040 ns/op	  23.58 MB/s	      3868 frame-B	  112952 B/op	    1857 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/SolveFrame/GoOracle-4                 	    1890	    155183 ns/op	  24.93 MB/s	      3868 frame-B	  112952 B/op	    1857 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/SolveFrame/GoOracle-4                 	    1825	    159963 ns/op	  24.18 MB/s	      3868 frame-B	  112952 B/op	    1857 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/SolveFrame/GoOracle-4                 	    1887	    153714 ns/op	  25.16 MB/s	      3868 frame-B	  112952 B/op	    1857 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/SolveFrame/GoOracle-4                 	    1698	    164355 ns/op	  23.53 MB/s	      3868 frame-B	  112952 B/op	    1857 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/SolveFrame/RustGusset-4               	    2637	    122292 ns/op	  31.63 MB/s	      3868 frame-B	      7064 rust-live-B	     400 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/SolveFrame/RustGusset-4               	    2368	    123524 ns/op	  31.31 MB/s	      3868 frame-B	      7064 rust-live-B	     400 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/SolveFrame/RustGusset-4               	    2424	    124740 ns/op	  31.01 MB/s	      3868 frame-B	      7064 rust-live-B	     400 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/SolveFrame/RustGusset-4               	    2649	    109000 ns/op	  35.49 MB/s	      3868 frame-B	      7064 rust-live-B	     400 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/SolveFrame/RustGusset-4               	    2385	    120480 ns/op	  32.11 MB/s	      3868 frame-B	      7064 rust-live-B	     400 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/SolveFrame/RustGusset-4               	    2476	    116786 ns/op	  33.12 MB/s	      3868 frame-B	      7064 rust-live-B	     400 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/GoOracle-4              	    2157	    137573 ns/op	  28.12 MB/s	      3868 frame-B	   93696 B/op	    1724 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/GoOracle-4              	    2001	    140004 ns/op	  27.63 MB/s	      3868 frame-B	   93696 B/op	    1724 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/GoOracle-4              	    2554	    131462 ns/op	  29.42 MB/s	      3868 frame-B	   93696 B/op	    1724 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/GoOracle-4              	    2606	    131161 ns/op	  29.49 MB/s	      3868 frame-B	   93696 B/op	    1724 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/GoOracle-4              	    2042	    136723 ns/op	  28.29 MB/s	      3868 frame-B	   93696 B/op	    1724 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/GoOracle-4              	    2492	    136067 ns/op	  28.43 MB/s	      3868 frame-B	   93696 B/op	    1724 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/RustGusset-4            	    1886	    183059 ns/op	  21.13 MB/s	      3868 frame-B	      7064 rust-live-B	    9048 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/RustGusset-4            	    1857	    159661 ns/op	  24.23 MB/s	      3868 frame-B	      7064 rust-live-B	    9048 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/RustGusset-4            	    1976	    146056 ns/op	  26.48 MB/s	      3868 frame-B	      7064 rust-live-B	    9048 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/RustGusset-4            	    2046	    182327 ns/op	  21.21 MB/s	      3868 frame-B	      7064 rust-live-B	    9048 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/RustGusset-4            	    1596	    167196 ns/op	  23.13 MB/s	      3868 frame-B	      7064 rust-live-B	    9048 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/EndToEndSolve/RustGusset-4            	    2038	    134945 ns/op	  28.66 MB/s	      3868 frame-B	      7064 rust-live-B	    9048 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/GoOracle-4         	    2539	    137589 ns/op	  28.11 MB/s	      3868 frame-B	  112954 B/op	    1857 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/GoOracle-4         	    2053	    133239 ns/op	  29.03 MB/s	      3868 frame-B	  112954 B/op	    1857 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/GoOracle-4         	    2672	    147217 ns/op	  26.27 MB/s	      3868 frame-B	  112954 B/op	    1857 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/GoOracle-4         	    2025	    149309 ns/op	  25.91 MB/s	      3868 frame-B	  112955 B/op	    1857 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/GoOracle-4         	    2756	    140696 ns/op	  27.49 MB/s	      3868 frame-B	  112954 B/op	    1857 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/GoOracle-4         	    2319	    129472 ns/op	  29.88 MB/s	      3868 frame-B	  112954 B/op	    1857 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/RustGusset-4       	    2398	    118264 ns/op	  32.71 MB/s	      3868 frame-B	      7088 rust-live-B	     400 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/RustGusset-4       	    2536	    115824 ns/op	  33.40 MB/s	      3868 frame-B	      7088 rust-live-B	     400 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/RustGusset-4       	    2530	    117524 ns/op	  32.91 MB/s	      3868 frame-B	      7064 rust-live-B	     400 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/RustGusset-4       	    2434	    119160 ns/op	  32.46 MB/s	      3868 frame-B	      7064 rust-live-B	     400 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/RustGusset-4       	    2538	    116275 ns/op	  33.27 MB/s	      3868 frame-B	      7088 rust-live-B	     400 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelSolveFrame/RustGusset-4       	    2431	    115972 ns/op	  33.35 MB/s	      3868 frame-B	      7088 rust-live-B	     400 B/op	       2 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/GoOracle-4      	    2757	     99004 ns/op	  39.07 MB/s	      3868 frame-B	   93696 B/op	    1724 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/GoOracle-4      	    2947	     95115 ns/op	  40.67 MB/s	      3868 frame-B	   93696 B/op	    1724 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/GoOracle-4      	    3829	     95612 ns/op	  40.46 MB/s	      3868 frame-B	   93697 B/op	    1724 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/GoOracle-4      	    2796	     98262 ns/op	  39.36 MB/s	      3868 frame-B	   93696 B/op	    1724 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/GoOracle-4      	    2827	    107270 ns/op	  36.06 MB/s	      3868 frame-B	   93697 B/op	    1724 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/GoOracle-4      	    3116	    107527 ns/op	  35.97 MB/s	      3868 frame-B	   93697 B/op	    1724 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/RustGusset-4    	    2269	    116111 ns/op	  33.31 MB/s	      3868 frame-B	      7064 rust-live-B	    9048 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/RustGusset-4    	    2462	    118573 ns/op	  32.62 MB/s	      3868 frame-B	      7088 rust-live-B	    9048 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/RustGusset-4    	    2386	    119540 ns/op	  32.36 MB/s	      3868 frame-B	      7064 rust-live-B	    9048 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/RustGusset-4    	    2362	    120026 ns/op	  32.23 MB/s	      3868 frame-B	      7064 rust-live-B	    9048 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/RustGusset-4    	    2397	    122352 ns/op	  31.61 MB/s	      3868 frame-B	      7088 rust-live-B	    9048 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_8Funcs/ParallelEndToEndSolve/RustGusset-4    	    2568	    116608 ns/op	  33.17 MB/s	      3868 frame-B	      7088 rust-live-B	    9048 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/SolveFrame/GoOracle-4                	    1507	    196257 ns/op	  24.52 MB/s	      4812 frame-B	  138936 B/op	    2224 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/SolveFrame/GoOracle-4                	    1296	    225300 ns/op	  21.36 MB/s	      4812 frame-B	  138936 B/op	    2224 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/SolveFrame/GoOracle-4                	    1546	    197404 ns/op	  24.38 MB/s	      4812 frame-B	  138937 B/op	    2224 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/SolveFrame/GoOracle-4                	    1568	    203901 ns/op	  23.60 MB/s	      4812 frame-B	  138936 B/op	    2224 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/SolveFrame/GoOracle-4                	    1460	    199637 ns/op	  24.10 MB/s	      4812 frame-B	  138936 B/op	    2224 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/SolveFrame/GoOracle-4                	    1422	    191707 ns/op	  25.10 MB/s	      4812 frame-B	  138937 B/op	    2224 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/SolveFrame/RustGusset-4              	    1646	    158708 ns/op	  30.32 MB/s	      4812 frame-B	      7064 rust-live-B	    1330 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/SolveFrame/RustGusset-4              	    2181	    146282 ns/op	  32.90 MB/s	      4812 frame-B	      7064 rust-live-B	    1340 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/SolveFrame/RustGusset-4              	    1878	    157050 ns/op	  30.64 MB/s	      4812 frame-B	      7064 rust-live-B	    1333 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/SolveFrame/RustGusset-4              	    2012	    147178 ns/op	  32.70 MB/s	      4812 frame-B	      7064 rust-live-B	    1345 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/SolveFrame/RustGusset-4              	    2308	    141246 ns/op	  34.07 MB/s	      4812 frame-B	      7064 rust-live-B	    1335 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/SolveFrame/RustGusset-4              	    2143	    170058 ns/op	  28.30 MB/s	      4812 frame-B	      7064 rust-live-B	    1340 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/GoOracle-4             	    1843	    165052 ns/op	  29.15 MB/s	      4812 frame-B	  115328 B/op	    2063 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/GoOracle-4             	    1872	    164845 ns/op	  29.19 MB/s	      4812 frame-B	  115328 B/op	    2063 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/GoOracle-4             	    1756	    165203 ns/op	  29.13 MB/s	      4812 frame-B	  115328 B/op	    2063 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/GoOracle-4             	    1786	    154339 ns/op	  31.18 MB/s	      4812 frame-B	  115328 B/op	    2063 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/GoOracle-4             	    2031	    164518 ns/op	  29.25 MB/s	      4812 frame-B	  115328 B/op	    2063 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/GoOracle-4             	    2080	    161762 ns/op	  29.75 MB/s	      4812 frame-B	  115328 B/op	    2063 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/RustGusset-4           	    1297	    217854 ns/op	  22.09 MB/s	      4812 frame-B	      7064 rust-live-B	   11194 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/RustGusset-4           	    1306	    232310 ns/op	  20.71 MB/s	      4812 frame-B	      7064 rust-live-B	   11209 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/RustGusset-4           	    1072	    241959 ns/op	  19.89 MB/s	      4812 frame-B	      7064 rust-live-B	   11209 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/RustGusset-4           	    1370	    198970 ns/op	  24.18 MB/s	      4812 frame-B	      7064 rust-live-B	   11193 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/RustGusset-4           	    1748	    196134 ns/op	  24.53 MB/s	      4812 frame-B	      7064 rust-live-B	   11205 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/EndToEndSolve/RustGusset-4           	    1492	    233165 ns/op	  20.64 MB/s	      4812 frame-B	      7064 rust-live-B	   11206 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/GoOracle-4        	    1854	    165270 ns/op	  29.12 MB/s	      4812 frame-B	  138938 B/op	    2224 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/GoOracle-4        	    2029	    180008 ns/op	  26.73 MB/s	      4812 frame-B	  138938 B/op	    2224 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/GoOracle-4        	    1591	    198083 ns/op	  24.29 MB/s	      4812 frame-B	  138939 B/op	    2224 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/GoOracle-4        	    1542	    219756 ns/op	  21.90 MB/s	      4812 frame-B	  138936 B/op	    2224 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/GoOracle-4        	    1896	    199239 ns/op	  24.15 MB/s	      4812 frame-B	  138936 B/op	    2224 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/GoOracle-4        	    1600	    203397 ns/op	  23.66 MB/s	      4812 frame-B	  138937 B/op	    2224 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/RustGusset-4      	    1921	    154262 ns/op	  31.19 MB/s	      4812 frame-B	      7164 rust-live-B	    1331 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/RustGusset-4      	    1911	    154162 ns/op	  31.21 MB/s	      4812 frame-B	      7164 rust-live-B	    1341 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/RustGusset-4      	    1887	    145407 ns/op	  33.09 MB/s	      4812 frame-B	      7164 rust-live-B	    1347 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/RustGusset-4      	    1863	    156082 ns/op	  30.83 MB/s	      4812 frame-B	      7164 rust-live-B	    1341 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/RustGusset-4      	    1969	    152143 ns/op	  31.63 MB/s	      4812 frame-B	      7164 rust-live-B	    1337 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelSolveFrame/RustGusset-4      	    1998	    146086 ns/op	  32.94 MB/s	      4812 frame-B	      7164 rust-live-B	    1351 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/GoOracle-4     	    1875	    142884 ns/op	  33.68 MB/s	      4812 frame-B	  115329 B/op	    2063 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/GoOracle-4     	    2238	    130002 ns/op	  37.01 MB/s	      4812 frame-B	  115329 B/op	    2063 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/GoOracle-4     	    2710	    149149 ns/op	  32.26 MB/s	      4812 frame-B	  115329 B/op	    2063 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/GoOracle-4     	    2494	    127965 ns/op	  37.60 MB/s	      4812 frame-B	  115328 B/op	    2063 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/GoOracle-4     	    2988	    135276 ns/op	  35.57 MB/s	      4812 frame-B	  115330 B/op	    2063 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/GoOracle-4     	    2754	    137418 ns/op	  35.02 MB/s	      4812 frame-B	  115329 B/op	    2063 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/RustGusset-4   	    1977	    153124 ns/op	  31.43 MB/s	      4812 frame-B	      7164 rust-live-B	   11211 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/RustGusset-4   	    1899	    145322 ns/op	  33.11 MB/s	      4812 frame-B	      7164 rust-live-B	   11209 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/RustGusset-4   	    1930	    147080 ns/op	  32.72 MB/s	      4812 frame-B	      7164 rust-live-B	   11195 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/RustGusset-4   	    2030	    149515 ns/op	  32.18 MB/s	      4812 frame-B	      7164 rust-live-B	   11202 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/RustGusset-4   	    2042	    146488 ns/op	  32.85 MB/s	      4812 frame-B	      7164 rust-live-B	   11220 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/SmallPkg_10Funcs/ParallelEndToEndSolve/RustGusset-4   	    2091	    149417 ns/op	  32.21 MB/s	      4812 frame-B	      7188 rust-live-B	   11215 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/SolveFrame/GoOracle-4             	     739	    385239 ns/op	  21.96 MB/s	      8460 frame-B	  244520 B/op	    4201 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/SolveFrame/GoOracle-4             	     727	    403849 ns/op	  20.95 MB/s	      8460 frame-B	  244520 B/op	    4201 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/SolveFrame/GoOracle-4             	     795	    398033 ns/op	  21.25 MB/s	      8460 frame-B	  244520 B/op	    4201 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/SolveFrame/GoOracle-4             	     770	    405670 ns/op	  20.85 MB/s	      8460 frame-B	  244520 B/op	    4201 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/SolveFrame/GoOracle-4             	     705	    396874 ns/op	  21.32 MB/s	      8460 frame-B	  244520 B/op	    4201 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/SolveFrame/GoOracle-4             	     764	    397942 ns/op	  21.26 MB/s	      8460 frame-B	  244520 B/op	    4201 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/SolveFrame/RustGusset-4           	     634	    423711 ns/op	  19.97 MB/s	      8460 frame-B	      7164 rust-live-B	    2072 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/SolveFrame/RustGusset-4           	     772	    388841 ns/op	  21.76 MB/s	      8460 frame-B	      7164 rust-live-B	    2072 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/SolveFrame/RustGusset-4           	     786	    436108 ns/op	  19.40 MB/s	      8460 frame-B	      7164 rust-live-B	    2072 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/SolveFrame/RustGusset-4           	     694	    427565 ns/op	  19.79 MB/s	      8460 frame-B	      7164 rust-live-B	    2072 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/SolveFrame/RustGusset-4           	     667	    429889 ns/op	  19.68 MB/s	      8460 frame-B	      7164 rust-live-B	    2072 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/SolveFrame/RustGusset-4           	     957	    417816 ns/op	  20.25 MB/s	      8460 frame-B	      7164 rust-live-B	    2072 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/GoOracle-4          	     889	    331567 ns/op	  25.52 MB/s	      8460 frame-B	  202896 B/op	    3929 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/GoOracle-4          	     997	    341049 ns/op	  24.81 MB/s	      8460 frame-B	  202896 B/op	    3929 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/GoOracle-4          	     897	    331888 ns/op	  25.49 MB/s	      8460 frame-B	  202896 B/op	    3929 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/GoOracle-4          	     954	    320464 ns/op	  26.40 MB/s	      8460 frame-B	  202896 B/op	    3929 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/GoOracle-4          	    1004	    317626 ns/op	  26.64 MB/s	      8460 frame-B	  202896 B/op	    3929 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/GoOracle-4          	     918	    315363 ns/op	  26.83 MB/s	      8460 frame-B	  202896 B/op	    3929 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/RustGusset-4        	     603	    503674 ns/op	  16.80 MB/s	      8460 frame-B	      7164 rust-live-B	   20016 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/RustGusset-4        	     572	    463419 ns/op	  18.26 MB/s	      8460 frame-B	      7164 rust-live-B	   20016 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/RustGusset-4        	     789	    475580 ns/op	  17.79 MB/s	      8460 frame-B	      7164 rust-live-B	   20016 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/RustGusset-4        	     638	    467633 ns/op	  18.09 MB/s	      8460 frame-B	      7164 rust-live-B	   20016 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/RustGusset-4        	     630	    464175 ns/op	  18.23 MB/s	      8460 frame-B	      7164 rust-live-B	   20016 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/EndToEndSolve/RustGusset-4        	     669	    459133 ns/op	  18.43 MB/s	      8460 frame-B	      7164 rust-live-B	   20016 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/GoOracle-4     	    1002	    319723 ns/op	  26.46 MB/s	      8460 frame-B	  244521 B/op	    4201 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/GoOracle-4     	     860	    303741 ns/op	  27.85 MB/s	      8460 frame-B	  244522 B/op	    4201 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/GoOracle-4     	     810	    356002 ns/op	  23.76 MB/s	      8460 frame-B	  244524 B/op	    4201 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/GoOracle-4     	     879	    331335 ns/op	  25.53 MB/s	      8460 frame-B	  244525 B/op	    4201 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/GoOracle-4     	     895	    359560 ns/op	  23.53 MB/s	      8460 frame-B	  244522 B/op	    4201 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/GoOracle-4     	     825	    320647 ns/op	  26.38 MB/s	      8460 frame-B	  244523 B/op	    4201 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/RustGusset-4   	    1112	    260735 ns/op	  32.45 MB/s	      8460 frame-B	      7188 rust-live-B	    2072 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/RustGusset-4   	    1150	    258397 ns/op	  32.74 MB/s	      8460 frame-B	      7188 rust-live-B	    2072 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/RustGusset-4   	    1191	    257611 ns/op	  32.84 MB/s	      8460 frame-B	      7164 rust-live-B	    2072 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/RustGusset-4   	    1147	    258551 ns/op	  32.72 MB/s	      8460 frame-B	      7164 rust-live-B	    2072 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/RustGusset-4   	    1132	    253799 ns/op	  33.33 MB/s	      8460 frame-B	      7164 rust-live-B	    2072 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelSolveFrame/RustGusset-4   	    1180	    254897 ns/op	  33.19 MB/s	      8460 frame-B	      7164 rust-live-B	    2072 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/GoOracle-4  	     843	    299587 ns/op	  28.24 MB/s	      8460 frame-B	  202898 B/op	    3929 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/GoOracle-4  	    1092	    253615 ns/op	  33.36 MB/s	      8460 frame-B	  202898 B/op	    3929 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/GoOracle-4  	    1008	    248900 ns/op	  33.99 MB/s	      8460 frame-B	  202899 B/op	    3929 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/GoOracle-4  	    1314	    239049 ns/op	  35.39 MB/s	      8460 frame-B	  202899 B/op	    3929 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/GoOracle-4  	    1227	    272649 ns/op	  31.03 MB/s	      8460 frame-B	  202898 B/op	    3929 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/GoOracle-4  	     932	    281943 ns/op	  30.01 MB/s	      8460 frame-B	  202902 B/op	    3929 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/RustGusset-4         	    1172	    263760 ns/op	  32.07 MB/s	      8460 frame-B	      7164 rust-live-B	   20016 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/RustGusset-4         	    1147	    268015 ns/op	  31.57 MB/s	      8460 frame-B	      7164 rust-live-B	   20016 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/RustGusset-4         	    1224	    268807 ns/op	  31.47 MB/s	      8460 frame-B	      7164 rust-live-B	   20016 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/RustGusset-4         	    1114	    267685 ns/op	  31.60 MB/s	      8460 frame-B	      7164 rust-live-B	   20016 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/RustGusset-4         	    1160	    265706 ns/op	  31.84 MB/s	      8460 frame-B	      7164 rust-live-B	   20016 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/Crossover8K_18Funcs/ParallelEndToEndSolve/RustGusset-4         	    1136	    259279 ns/op	  32.63 MB/s	      8460 frame-B	      7164 rust-live-B	   20016 B/op	      12 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/SolveFrame/GoOracle-4                     	     288	   1001736 ns/op	  16.18 MB/s	     16207 frame-B	  555634 B/op	    9702 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/SolveFrame/GoOracle-4                     	     288	    994509 ns/op	  16.30 MB/s	     16207 frame-B	  555634 B/op	    9702 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/SolveFrame/GoOracle-4                     	     302	   1048983 ns/op	  15.45 MB/s	     16207 frame-B	  555635 B/op	    9702 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/SolveFrame/GoOracle-4                     	     303	   1026454 ns/op	  15.79 MB/s	     16207 frame-B	  555634 B/op	    9702 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/SolveFrame/GoOracle-4                     	     295	    992929 ns/op	  16.32 MB/s	     16207 frame-B	  555635 B/op	    9702 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/SolveFrame/GoOracle-4                     	     302	   1047064 ns/op	  15.48 MB/s	     16207 frame-B	  555634 B/op	    9702 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/SolveFrame/RustGusset-4                   	     387	    815178 ns/op	  19.88 MB/s	     16207 frame-B	      7164 rust-live-B	    4888 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/SolveFrame/RustGusset-4                   	     364	    788445 ns/op	  20.56 MB/s	     16207 frame-B	      7164 rust-live-B	    4888 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/SolveFrame/RustGusset-4                   	     373	    835723 ns/op	  19.39 MB/s	     16207 frame-B	      7164 rust-live-B	    4888 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/SolveFrame/RustGusset-4                   	     351	    839887 ns/op	  19.30 MB/s	     16207 frame-B	      7164 rust-live-B	    4888 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/SolveFrame/RustGusset-4                   	     343	    847879 ns/op	  19.11 MB/s	     16207 frame-B	      7164 rust-live-B	    4888 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/SolveFrame/RustGusset-4                   	     373	    842538 ns/op	  19.24 MB/s	     16207 frame-B	      7164 rust-live-B	    4888 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/GoOracle-4                  	     312	    924045 ns/op	  17.54 MB/s	     16207 frame-B	  476448 B/op	    9156 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/GoOracle-4                  	     340	    865504 ns/op	  18.73 MB/s	     16207 frame-B	  476450 B/op	    9156 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/GoOracle-4                  	     361	    837618 ns/op	  19.35 MB/s	     16207 frame-B	  476449 B/op	    9156 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/GoOracle-4                  	     356	    852876 ns/op	  19.00 MB/s	     16207 frame-B	  476449 B/op	    9156 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/GoOracle-4                  	     360	    860693 ns/op	  18.83 MB/s	     16207 frame-B	  476449 B/op	    9156 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/GoOracle-4                  	     330	    893353 ns/op	  18.14 MB/s	     16207 frame-B	  476450 B/op	    9156 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/RustGusset-4                	     331	    895455 ns/op	  18.10 MB/s	     16207 frame-B	      7164 rust-live-B	   68409 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/RustGusset-4                	     322	    928003 ns/op	  17.46 MB/s	     16207 frame-B	      7164 rust-live-B	   68409 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/RustGusset-4                	     326	    982843 ns/op	  16.49 MB/s	     16207 frame-B	      7164 rust-live-B	   68408 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/RustGusset-4                	     324	    892090 ns/op	  18.17 MB/s	     16207 frame-B	      7164 rust-live-B	   68408 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/RustGusset-4                	     314	    864537 ns/op	  18.75 MB/s	     16207 frame-B	      7164 rust-live-B	   68408 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/EndToEndSolve/RustGusset-4                	     330	   1048798 ns/op	  15.45 MB/s	     16207 frame-B	      7164 rust-live-B	   68408 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/GoOracle-4             	     390	    800766 ns/op	  20.24 MB/s	     16207 frame-B	  555646 B/op	    9702 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/GoOracle-4             	     332	    828163 ns/op	  19.57 MB/s	     16207 frame-B	  555645 B/op	    9702 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/GoOracle-4             	     304	    828395 ns/op	  19.56 MB/s	     16207 frame-B	  555645 B/op	    9702 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/GoOracle-4             	     417	    861498 ns/op	  18.81 MB/s	     16207 frame-B	  555649 B/op	    9702 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/GoOracle-4             	     374	    851090 ns/op	  19.04 MB/s	     16207 frame-B	  555648 B/op	    9702 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/GoOracle-4             	     420	    795497 ns/op	  20.37 MB/s	     16207 frame-B	  555650 B/op	    9702 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/RustGusset-4           	     626	    504140 ns/op	  32.15 MB/s	     16207 frame-B	      7164 rust-live-B	    4888 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/RustGusset-4           	     602	    505723 ns/op	  32.05 MB/s	     16207 frame-B	      7164 rust-live-B	    4888 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/RustGusset-4           	     596	    495500 ns/op	  32.71 MB/s	     16207 frame-B	      7188 rust-live-B	    4888 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/RustGusset-4           	     596	    488343 ns/op	  33.19 MB/s	     16207 frame-B	      7188 rust-live-B	    4888 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/RustGusset-4           	     598	    497350 ns/op	  32.59 MB/s	     16207 frame-B	      7164 rust-live-B	    4888 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelSolveFrame/RustGusset-4           	     595	    479650 ns/op	  33.79 MB/s	     16207 frame-B	      7164 rust-live-B	    4888 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/GoOracle-4          	     397	    667027 ns/op	  24.30 MB/s	     16207 frame-B	  476448 B/op	    9156 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/GoOracle-4          	     506	    657158 ns/op	  24.66 MB/s	     16207 frame-B	  476453 B/op	    9156 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/GoOracle-4          	     544	    609148 ns/op	  26.61 MB/s	     16207 frame-B	  476452 B/op	    9156 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/GoOracle-4          	     462	    597347 ns/op	  27.13 MB/s	     16207 frame-B	  476448 B/op	    9156 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/GoOracle-4          	     471	    576360 ns/op	  28.12 MB/s	     16207 frame-B	  476450 B/op	    9156 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/GoOracle-4          	     474	    652817 ns/op	  24.83 MB/s	     16207 frame-B	  476450 B/op	    9156 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/RustGusset-4        	     570	    533599 ns/op	  30.37 MB/s	     16207 frame-B	      7164 rust-live-B	   68409 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/RustGusset-4        	     574	    524082 ns/op	  30.92 MB/s	     16207 frame-B	      7164 rust-live-B	   68409 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/RustGusset-4        	     577	    523432 ns/op	  30.96 MB/s	     16207 frame-B	      7188 rust-live-B	   68409 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/RustGusset-4        	     559	    521666 ns/op	  31.07 MB/s	     16207 frame-B	      7164 rust-live-B	   68408 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/RustGusset-4        	     554	    506940 ns/op	  31.97 MB/s	     16207 frame-B	      7164 rust-live-B	   68408 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/Crossover16K_28Funcs/ParallelEndToEndSolve/RustGusset-4        	     608	    515657 ns/op	  31.43 MB/s	     16207 frame-B	      7188 rust-live-B	   68409 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/SolveFrame/GoOracle-4                        	     158	   1843121 ns/op	  15.68 MB/s	     28904 frame-B	 1012596 B/op	   17916 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/SolveFrame/GoOracle-4                        	     166	   1790514 ns/op	  16.14 MB/s	     28904 frame-B	 1012597 B/op	   17916 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/SolveFrame/GoOracle-4                        	     152	   1983719 ns/op	  14.57 MB/s	     28904 frame-B	 1012598 B/op	   17916 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/SolveFrame/GoOracle-4                        	     152	   1952236 ns/op	  14.81 MB/s	     28904 frame-B	 1012597 B/op	   17916 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/SolveFrame/GoOracle-4                        	     151	   1952228 ns/op	  14.81 MB/s	     28904 frame-B	 1012596 B/op	   17916 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/SolveFrame/GoOracle-4                        	     157	   1886169 ns/op	  15.32 MB/s	     28904 frame-B	 1012598 B/op	   17916 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/SolveFrame/RustGusset-4                      	     234	   1329152 ns/op	  21.75 MB/s	     28904 frame-B	      7164 rust-live-B	    8472 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/SolveFrame/RustGusset-4                      	     218	   1391640 ns/op	  20.77 MB/s	     28904 frame-B	      7164 rust-live-B	    8472 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/SolveFrame/RustGusset-4                      	     214	   1357404 ns/op	  21.29 MB/s	     28904 frame-B	      7164 rust-live-B	    8472 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/SolveFrame/RustGusset-4                      	     205	   1375482 ns/op	  21.01 MB/s	     28904 frame-B	      7164 rust-live-B	    8472 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/SolveFrame/RustGusset-4                      	     236	   1258172 ns/op	  22.97 MB/s	     28904 frame-B	      7164 rust-live-B	    8472 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/SolveFrame/RustGusset-4                      	     226	   1295142 ns/op	  22.32 MB/s	     28904 frame-B	      7164 rust-live-B	    8472 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/GoOracle-4                     	     192	   1554637 ns/op	  18.59 MB/s	     28904 frame-B	  871235 B/op	   16952 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/GoOracle-4                     	     188	   1535582 ns/op	  18.82 MB/s	     28904 frame-B	  871236 B/op	   16952 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/GoOracle-4                     	     182	   1615503 ns/op	  17.89 MB/s	     28904 frame-B	  871236 B/op	   16952 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/GoOracle-4                     	     196	   1553676 ns/op	  18.60 MB/s	     28904 frame-B	  871236 B/op	   16952 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/GoOracle-4                     	     183	   1629630 ns/op	  17.74 MB/s	     28904 frame-B	  871237 B/op	   16952 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/GoOracle-4                     	     190	   1596610 ns/op	  18.10 MB/s	     28904 frame-B	  871235 B/op	   16952 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/RustGusset-4                   	     208	   1412258 ns/op	  20.47 MB/s	     28904 frame-B	      7164 rust-live-B	  117336 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/RustGusset-4                   	     213	   1412392 ns/op	  20.46 MB/s	     28904 frame-B	      7164 rust-live-B	  117337 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/RustGusset-4                   	     214	   1427425 ns/op	  20.25 MB/s	     28904 frame-B	      7164 rust-live-B	  117336 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/RustGusset-4                   	     196	   1533120 ns/op	  18.85 MB/s	     28904 frame-B	      7164 rust-live-B	  117338 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/RustGusset-4                   	     199	   1463678 ns/op	  19.75 MB/s	     28904 frame-B	      7164 rust-live-B	  117336 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/EndToEndSolve/RustGusset-4                   	     210	   1398175 ns/op	  20.67 MB/s	     28904 frame-B	      7164 rust-live-B	  117337 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/GoOracle-4                	     184	   1539545 ns/op	  18.77 MB/s	     28904 frame-B	 1012612 B/op	   17916 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/GoOracle-4                	     205	   1587873 ns/op	  18.20 MB/s	     28904 frame-B	 1012602 B/op	   17916 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/GoOracle-4                	     189	   1596656 ns/op	  18.10 MB/s	     28904 frame-B	 1012610 B/op	   17916 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/GoOracle-4                	     193	   1486966 ns/op	  19.44 MB/s	     28904 frame-B	 1012624 B/op	   17916 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/GoOracle-4                	     180	   1743031 ns/op	  16.58 MB/s	     28904 frame-B	 1012617 B/op	   17916 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/GoOracle-4                	     145	   1755469 ns/op	  16.47 MB/s	     28904 frame-B	 1012622 B/op	   17916 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/RustGusset-4              	     322	    891557 ns/op	  32.42 MB/s	     28904 frame-B	      7188 rust-live-B	    8473 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/RustGusset-4              	     336	    893362 ns/op	  32.35 MB/s	     28904 frame-B	      7164 rust-live-B	    8474 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/RustGusset-4              	     334	    902222 ns/op	  32.04 MB/s	     28904 frame-B	      7188 rust-live-B	    8473 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/RustGusset-4              	     325	    881096 ns/op	  32.80 MB/s	     28904 frame-B	      7164 rust-live-B	    8473 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/RustGusset-4              	     336	    895230 ns/op	  32.29 MB/s	     28904 frame-B	      7164 rust-live-B	    8473 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelSolveFrame/RustGusset-4              	     327	    900713 ns/op	  32.09 MB/s	     28904 frame-B	      7164 rust-live-B	    8473 B/op	       7 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/GoOracle-4             	     218	   1150013 ns/op	  25.13 MB/s	     28904 frame-B	  871245 B/op	   16952 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/GoOracle-4             	     229	   1363540 ns/op	  21.20 MB/s	     28904 frame-B	  871243 B/op	   16952 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/GoOracle-4             	     264	   1268186 ns/op	  22.79 MB/s	     28904 frame-B	  871238 B/op	   16952 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/GoOracle-4             	     246	   1167839 ns/op	  24.75 MB/s	     28904 frame-B	  871237 B/op	   16952 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/GoOracle-4             	     272	   1197476 ns/op	  24.14 MB/s	     28904 frame-B	  871247 B/op	   16952 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/GoOracle-4             	     190	   1485835 ns/op	  19.45 MB/s	     28904 frame-B	  871241 B/op	   16952 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/RustGusset-4           	     324	    940103 ns/op	  30.75 MB/s	     28904 frame-B	      7164 rust-live-B	  117338 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/RustGusset-4           	     325	    924164 ns/op	  31.28 MB/s	     28904 frame-B	      7164 rust-live-B	  117338 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/RustGusset-4           	     333	    930680 ns/op	  31.06 MB/s	     28904 frame-B	      7164 rust-live-B	  117340 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/RustGusset-4           	     322	    957929 ns/op	  30.17 MB/s	     28904 frame-B	      7164 rust-live-B	  117337 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/RustGusset-4           	     324	    893691 ns/op	  32.34 MB/s	     28904 frame-B	      7188 rust-live-B	  117338 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/MediumPkg_50Funcs/ParallelEndToEndSolve/RustGusset-4           	     331	    917840 ns/op	  31.49 MB/s	     28904 frame-B	      7164 rust-live-B	  117338 B/op	      13 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/SolveFrame/GoOracle-4                        	      30	   9870696 ns/op	  13.38 MB/s	    132063 frame-B	 4802080 B/op	   84992 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/SolveFrame/GoOracle-4                        	      32	  13372524 ns/op	   9.88 MB/s	    132063 frame-B	 4802080 B/op	   84992 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/SolveFrame/GoOracle-4                        	      22	  16271622 ns/op	   8.12 MB/s	    132063 frame-B	 4802080 B/op	   84992 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/SolveFrame/GoOracle-4                        	      19	  14948716 ns/op	   8.83 MB/s	    132063 frame-B	 4802069 B/op	   84992 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/SolveFrame/GoOracle-4                        	      18	  15924893 ns/op	   8.29 MB/s	    132063 frame-B	 4802077 B/op	   84992 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/SolveFrame/GoOracle-4                        	      18	  15972963 ns/op	   8.27 MB/s	    132063 frame-B	 4802086 B/op	   84992 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset-4                      	      40	   7245333 ns/op	  18.23 MB/s	    132063 frame-B	      7164 rust-live-B	   14656 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset-4                      	      39	   7441478 ns/op	  17.75 MB/s	    132063 frame-B	      7164 rust-live-B	   14656 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset-4                      	      36	   7548332 ns/op	  17.50 MB/s	    132063 frame-B	      7164 rust-live-B	   14656 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset-4                      	      40	   7575749 ns/op	  17.43 MB/s	    132063 frame-B	      7164 rust-live-B	   14656 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset-4                      	      39	   8031022 ns/op	  16.44 MB/s	    132063 frame-B	      7164 rust-live-B	   14656 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset-4                      	      36	   7553144 ns/op	  17.48 MB/s	    132063 frame-B	      7164 rust-live-B	   14656 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/EndToEndSolve/GoOracle-4                     	      32	   8846010 ns/op	  14.93 MB/s	    132063 frame-B	 4150868 B/op	   80600 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/EndToEndSolve/GoOracle-4                     	      43	   8297221 ns/op	  15.92 MB/s	    132063 frame-B	 4150858 B/op	   80600 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/EndToEndSolve/GoOracle-4                     	      38	   8399464 ns/op	  15.72 MB/s	    132063 frame-B	 4150864 B/op	   80600 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/EndToEndSolve/GoOracle-4                     	      39	   9042536 ns/op	  14.60 MB/s	    132063 frame-B	 4150871 B/op	   80600 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/EndToEndSolve/GoOracle-4                     	      32	   8440383 ns/op	  15.65 MB/s	    132063 frame-B	 4150879 B/op	   80600 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/EndToEndSolve/GoOracle-4                     	      40	   8422094 ns/op	  15.68 MB/s	    132063 frame-B	 4150868 B/op	   80600 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/EndToEndSolve/RustGusset-4                   	      52	   5643713 ns/op	  23.40 MB/s	    132063 frame-B	      7164 rust-live-B	  433300 B/op	      14 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/EndToEndSolve/RustGusset-4                   	      56	   5630207 ns/op	  23.46 MB/s	    132063 frame-B	      7164 rust-live-B	  433298 B/op	      14 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/EndToEndSolve/RustGusset-4                   	      52	   5584665 ns/op	  23.65 MB/s	    132063 frame-B	      7164 rust-live-B	  433302 B/op	      14 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/EndToEndSolve/RustGusset-4                   	      49	   5566551 ns/op	  23.72 MB/s	    132063 frame-B	      7164 rust-live-B	  433300 B/op	      14 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/EndToEndSolve/RustGusset-4                   	      54	   5668603 ns/op	  23.30 MB/s	    132063 frame-B	      7164 rust-live-B	  433302 B/op	      14 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/EndToEndSolve/RustGusset-4                   	      52	   5527110 ns/op	  23.89 MB/s	    132063 frame-B	      7164 rust-live-B	  433296 B/op	      14 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/GoOracle-4                	      58	   4426648 ns/op	  29.83 MB/s	    132063 frame-B	 4802118 B/op	   84992 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/GoOracle-4                	      60	   4877897 ns/op	  27.07 MB/s	    132063 frame-B	 4802123 B/op	   84992 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/GoOracle-4                	      60	   5038582 ns/op	  26.21 MB/s	    132063 frame-B	 4802099 B/op	   84992 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/GoOracle-4                	      51	   4918287 ns/op	  26.85 MB/s	    132063 frame-B	 4802077 B/op	   84992 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/GoOracle-4                	      56	   4970402 ns/op	  26.57 MB/s	    132063 frame-B	 4802109 B/op	   84992 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/GoOracle-4                	      62	   4763684 ns/op	  27.72 MB/s	    132063 frame-B	 4802123 B/op	   84992 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/RustGusset-4              	      68	   4374744 ns/op	  30.19 MB/s	    132063 frame-B	      7188 rust-live-B	   14661 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/RustGusset-4              	      63	   4360841 ns/op	  30.28 MB/s	    132063 frame-B	      7164 rust-live-B	   14662 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/RustGusset-4              	      62	   4457534 ns/op	  29.63 MB/s	    132063 frame-B	      7164 rust-live-B	   14662 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/RustGusset-4              	      67	   4417622 ns/op	  29.89 MB/s	    132063 frame-B	      7164 rust-live-B	   14661 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/RustGusset-4              	      63	   4368112 ns/op	  30.23 MB/s	    132063 frame-B	      7164 rust-live-B	   14662 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelSolveFrame/RustGusset-4              	      62	   4414086 ns/op	  29.92 MB/s	    132063 frame-B	      7188 rust-live-B	   14662 B/op	       8 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/GoOracle-4             	      46	   6621458 ns/op	  19.94 MB/s	    132063 frame-B	 4150897 B/op	   80600 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/GoOracle-4             	      44	   6273562 ns/op	  21.05 MB/s	    132063 frame-B	 4150954 B/op	   80600 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/GoOracle-4             	      43	   6391377 ns/op	  20.66 MB/s	    132063 frame-B	 4150944 B/op	   80600 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/GoOracle-4             	      48	   6498456 ns/op	  20.32 MB/s	    132063 frame-B	 4150918 B/op	   80600 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/GoOracle-4             	      43	   6550789 ns/op	  20.16 MB/s	    132063 frame-B	 4150934 B/op	   80600 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/GoOracle-4             	      45	   6239713 ns/op	  21.16 MB/s	    132063 frame-B	 4150973 B/op	   80600 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/RustGusset-4           	      66	   4373273 ns/op	  30.20 MB/s	    132063 frame-B	      7164 rust-live-B	  433306 B/op	      14 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/RustGusset-4           	      68	   4377176 ns/op	  30.17 MB/s	    132063 frame-B	      7364 rust-live-B	  433311 B/op	      14 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/RustGusset-4           	      60	   4219585 ns/op	  31.30 MB/s	    132063 frame-B	      7364 rust-live-B	  433309 B/op	      14 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/RustGusset-4           	      68	   4352073 ns/op	  30.34 MB/s	    132063 frame-B	      7364 rust-live-B	  433316 B/op	      14 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/RustGusset-4           	      70	   4296042 ns/op	  30.74 MB/s	    132063 frame-B	      7364 rust-live-B	  433301 B/op	      14 allocs/op
+BenchmarkSolvePackageAB/LargePkg_200Funcs/ParallelEndToEndSolve/RustGusset-4           	      68	   4248037 ns/op	  31.09 MB/s	    132063 frame-B	      7364 rust-live-B	  433304 B/op	      14 allocs/op
+PASS
+ok  	github.com/bharathvbcr/gosree/internal/gusseterr	164.366s

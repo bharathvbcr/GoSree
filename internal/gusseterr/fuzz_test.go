@@ -72,7 +72,7 @@ func FuzzDecoders(f *testing.F) {
 		twoBranchTuplePackage(true),
 		buildRandomPackage(rand.New(rand.NewPCG(1, 2)), 4, 6),
 		buildRandomPackage(rand.New(rand.NewPCG(3, 4)), 8, 10),
-		// >4096 bytes to exercise the Gusset CallBuffer zero-copy path.
+		// >4096 bytes to exercise gusset's Rust buffer path.
 		buildRandomPackage(rand.New(rand.NewPCG(5, 6)), 40, 14),
 	} {
 		req, err := gusseterr.EncodePackage(pkg)
@@ -131,12 +131,12 @@ func (r *irReader) intN(n int) int {
 
 // buildStructuredPackageFromBytes deterministically turns arbitrary fuzzer bytes into a
 // well-formed []gusseterr.FuncIR exercising structured CFGs, SSA phis, call-graph SCCs,
-// all 11 OpIR kinds, and both <=4096-byte inline and >4096-byte CallBuffer frames.
+// all 11 OpIR kinds, and both <=4096-byte inline and >4096-byte buffer frames.
 func buildStructuredPackageFromBytes(data []byte) []gusseterr.FuncIR {
 	r := &irReader{data: data}
 	header := r.u8()
 	// High bit selects a large package shape (>= 28 functions, >= 10 blocks) so the encoded
-	// GSE1 frame crosses the 4096-byte maxInlineFrame threshold into h.CallBuffer.
+	// GSE1 frame crosses gusset's 4096-byte inline limit.
 	largeMode := header&0x80 != 0
 	nFuncs := 1 + int(header&0x3f)
 	if largeMode && nFuncs < 32 {
@@ -156,7 +156,7 @@ func buildStructuredPackageFromBytes(data []byte) []gusseterr.FuncIR {
 			slotFlags[s] = r.u8() & (gusseterr.SlotIsError | gusseterr.SlotInitMayNilParam | gusseterr.SlotInitWritable)
 		}
 
-		nTuples := 1 + r.intN(4)
+		nTuples := r.intN(5)
 		tuples := make([]gusseterr.TupleMeta, nTuples)
 		for ti := range nTuples {
 			tf := r.u8() & (gusseterr.TupleErrBlanked | gusseterr.TupleIORead)
@@ -227,6 +227,9 @@ func buildStructuredPackageFromBytes(data []byte) []gusseterr.FuncIR {
 				case gusseterr.OpUnhandledErr:
 					ops = append(ops, gusseterr.OpIR{Kind: gusseterr.OpUnhandledErr, SiteID: siteSeq})
 				case gusseterr.OpBindTuple:
+					if nTuples == 0 {
+						continue
+					}
 					tid := uint32(r.intN(nTuples))
 					nComp := 1 + r.intN(3)
 					comps := make([]uint32, nComp)
@@ -351,7 +354,7 @@ func buildStructuredPackageFromBytes(data []byte) []gusseterr.FuncIR {
 }
 
 // FuzzDifferentialStructuredIR builds structured multi-function CFG/SSA/SCC packages from fuzzer
-// bytes—including >4096-byte frames that exercise Gusset's CallBuffer path—and verifies exact
+// bytes—including >4096-byte frames that exercise gusset's Rust buffer path—and verifies exact
 // differential parity (response bytes and error sentinels) between the Rust engine and the
 // pure-Go reference oracle.
 func FuzzDifferentialStructuredIR(f *testing.F) {
@@ -361,7 +364,7 @@ func FuzzDifferentialStructuredIR(f *testing.F) {
 	f.Add([]byte{0x04, 0x01, 0x07, 0x03, 0x05, 0x02, 0x06, 0x04, 0x08, 0x09, 0x0a, 0x0b})
 	f.Add([]byte{0x08, 0x02, 0x05, 0x06, 0x01, 0x04, 0x07, 0x03, 0x09, 0x02, 0x0b, 0x01})
 	f.Add([]byte{0x0c, 0x03, 0x03, 0x07, 0x04, 0x05, 0x08, 0x06, 0x02, 0x09, 0x0a, 0x04})
-	// Large-mode seeds (high bit set) that encode to >4096 bytes, exercising CallBuffer.
+	// Large-mode seeds (high bit set) that encode to >4096 bytes, exercising the Rust buffer path.
 	largeSeedA := make([]byte, 128)
 	largeSeedA[0] = 0x80 | 40
 	largeSeedA[1] = 1 // ring SCC
@@ -409,7 +412,7 @@ func FuzzDifferentialStructuredIR(f *testing.F) {
 	})
 }
 
-func TestStructuredIRBuilderCoversCallBufferAndParity(t *testing.T) {
+func TestStructuredIRBuilderCoversBufferPathAndParity(t *testing.T) {
 	ctx := context.Background()
 	if err := gusseterr.Check(ctx); err != nil {
 		t.Fatal(err)
@@ -428,16 +431,16 @@ func TestStructuredIRBuilderCoversCallBufferAndParity(t *testing.T) {
 		t.Fatalf("EncodePackage: %v", err)
 	}
 	if len(req) <= 4096 {
-		t.Fatalf("expected large structured seed to exceed 4096-byte CallBuffer threshold, got %d bytes", len(req))
+		t.Fatalf("expected large structured seed to exceed 4096-byte inline limit, got %d bytes", len(req))
 	}
 	want, oracleErr := gusseterr.SolveFrameOracle(ctx, req)
 	got, err := gusseterr.SolveFrame(ctx, req)
 	if gusseterr.Opens() != opens {
-		t.Fatal("shared handle was retired on structured CallBuffer frame")
+		t.Fatal("shared handle was retired on structured buffer frame")
 	}
-	assertErrorParity(t, "structured CallBuffer seed", err, oracleErr)
+	assertErrorParity(t, "structured buffer seed", err, oracleErr)
 	if err == nil && !bytes.Equal(got, want) {
-		t.Fatalf("engines disagree on structured CallBuffer seed (%d bytes)", len(req))
+		t.Fatalf("engines disagree on structured buffer seed (%d bytes)", len(req))
 	}
 }
 

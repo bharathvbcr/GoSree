@@ -18,9 +18,33 @@ env:
 
 jobs:
   go-fuzz:
-    name: Go differential fuzzing
+    name: Go fuzz (${{ matrix.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: FuzzDecoders
+            package: ./internal/gusseterr
+            crasher_path: internal/gusseterr/testdata/fuzz/
+            needs_rust: true
+          - target: FuzzDifferentialStructuredIR
+            package: ./internal/gusseterr
+            crasher_path: internal/gusseterr/testdata/fuzz/
+            needs_rust: true
+          - target: FuzzStripDirectives
+            package: ./cmd/gosree-erase
+            crasher_path: cmd/gosree-erase/testdata/fuzz/
+            needs_rust: false
+          - target: FuzzFuncFactDecode
+            package: ./passes/ownership
+            crasher_path: passes/ownership/testdata/fuzz/
+            needs_rust: false
+          - target: FuzzGlobalVarFactDecode
+            package: ./passes/ownership
+            crasher_path: passes/ownership/testdata/fuzz/
+            needs_rust: false
     steps:
       - name: Checkout GoSree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -28,14 +52,16 @@ jobs:
           persist-credentials: false
 
       - name: Checkout pinned Gusset sibling
+        if: matrix.needs_rust
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
-          ref: 58c8f307428cd2978a1f74fa6383dcd47f78db22
+          ref: 0e28a863bee04df2cc498415c3b650c25c94c09f
           path: third_party/gusset
           persist-credentials: false
 
       - name: Link Gusset where rust/gusset-engine resolves ../../../gusset
+        if: matrix.needs_rust
         shell: bash
         run: |
           set -euo pipefail
@@ -49,6 +75,7 @@ jobs:
           test -f "$dest/go.mod"
 
       - name: Setup Rust toolchain
+        if: matrix.needs_rust
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
           toolchain: stable
@@ -61,6 +88,7 @@ jobs:
           cache: false
 
       - name: Build and stage Rust release archive
+        if: matrix.needs_rust
         shell: bash
         run: |
           set -euo pipefail
@@ -77,27 +105,28 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ${{ env.GO_FUZZ_CACHE }}
-          key: go-fuzz-corpus-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: go-fuzz-corpus-${{ runner.os }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            go-fuzz-corpus-${{ runner.os }}-${{ matrix.target }}-
             go-fuzz-corpus-${{ runner.os }}-
 
-      - name: Run Go differential fuzz targets
+      - name: Run Go fuzz target
         shell: bash
         env:
           GOWORK: "off"
+          CGO_ENABLED: ${{ matrix.needs_rust && '1' || '0' }}
+          FUZZ_TARGET: ${{ matrix.target }}
+          FUZZ_PACKAGE: ${{ matrix.package }}
         run: |
           set -euo pipefail
-          go test -run '^$' -fuzz '^FuzzDecoders$' -fuzztime 300s ./internal/gusseterr
-          go test -run '^$' -fuzz '^FuzzDifferentialStructuredIR$' -fuzztime 300s ./internal/gusseterr
+          go test -run '^$' -fuzz "^${FUZZ_TARGET}$" -fuzztime 300s "$FUZZ_PACKAGE"
 
       - name: Upload Go fuzz crashers
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: go-fuzz-crashers
-          path: |
-            internal/gusseterr/testdata/fuzz/
-            testdata/fuzz/
+          name: go-fuzz-crashers-${{ matrix.target }}
+          path: ${{ matrix.crasher_path }}
 
   cargo-fuzz:
     name: Rust cargo-fuzz (gosree-errsolve)

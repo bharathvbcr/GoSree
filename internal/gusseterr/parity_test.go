@@ -3,6 +3,7 @@ package gusseterr_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"sync"
@@ -208,7 +209,7 @@ func TestDifferentialParityRandomizedCFGs(t *testing.T) {
 		nFuncs := 1 + rng.IntN(16)
 		nBlocks := 2 + rng.IntN(14)
 		if trial%25 == 0 {
-			// Force >4 KiB payload to exercise NewBuffer + CallBuffer path!
+			// Force >4 KiB payload to exercise gusset's Rust buffer path.
 			nFuncs = 40
 			nBlocks = 18
 		}
@@ -713,5 +714,101 @@ func TestPhiMonotonicityAndParityCompletePartialAndEntry(t *testing.T) {
 			gotRes, _ := gusseterr.DecodeResult(gotBytes)
 			t.Fatalf("Rust vs Oracle Phi parity mismatch:\nRust:   %+v\nOracle: %+v", gotRes, wantRes)
 		}
+	}
+}
+
+func TestAcyclicDAGIterationBudgetParity(t *testing.T) {
+	ctx := context.Background()
+
+	// Construct a valid acyclic DAG with Flags=0, Tuples=nil, 500 slots, and 1,550 blocks
+	// (500 spine blocks + 500 wave trigger blocks + 550 tail blocks).
+	// Under FIFO worklist order, each of the 500 staggered waves marks a distinct slot
+	// writable and propagates through all 550 tail blocks (500 + 500 + 500*550 = 276,000 steps),
+	// exceeding MaxIterationsPerFunc (250,000). Both native Rust and the pure-Go oracle must
+	// refuse with ErrIterationBudgetExceeded and identical error text.
+	const (
+		nWaves = 500
+		nTail  = 550
+		nSlots = nWaves
+	)
+	const (
+		waveBase = nWaves
+		tailBase = 2 * nWaves
+		nBlocks  = tailBase + nTail // 1,550
+	)
+
+	blocks := make([]gusseterr.BlockIR, nBlocks)
+	for k := range nWaves {
+		if k+1 < nWaves {
+			blocks[k] = gusseterr.BlockIR{
+				Term: gusseterr.Terminator{
+					Kind:     gusseterr.TermCond,
+					Target:   uint32(waveBase + k),
+					FalseBB:  uint32(k + 1),
+					CondKind: gusseterr.CondOpaque,
+					CondSlot: gusseterr.NoneU32,
+				},
+			}
+		} else {
+			blocks[k] = gusseterr.BlockIR{
+				Term: gusseterr.Terminator{
+					Kind:   gusseterr.TermJump,
+					Target: uint32(waveBase + k),
+				},
+			}
+		}
+
+		blocks[waveBase+k] = gusseterr.BlockIR{
+			Ops: []gusseterr.OpIR{{
+				Kind:   gusseterr.OpMarkWritable,
+				SiteID: uint32(k + 1),
+				SlotA:  uint32(k),
+			}},
+			Term: gusseterr.Terminator{
+				Kind:   gusseterr.TermJump,
+				Target: uint32(tailBase),
+			},
+		}
+	}
+	for j := range nTail {
+		if j+1 < nTail {
+			blocks[tailBase+j] = gusseterr.BlockIR{
+				Term: gusseterr.Terminator{
+					Kind:   gusseterr.TermJump,
+					Target: uint32(tailBase + j + 1),
+				},
+			}
+		} else {
+			blocks[tailBase+j] = gusseterr.BlockIR{
+				Term: gusseterr.Terminator{
+					Kind: gusseterr.TermStop,
+				},
+			}
+		}
+	}
+
+	pkg := []gusseterr.FuncIR{{
+		Flags:     0,
+		SlotFlags: make([]uint8, nSlots),
+		Tuples:    nil,
+		Blocks:    blocks,
+	}}
+
+	req, err := gusseterr.EncodePackage(pkg)
+	if err != nil {
+		t.Fatalf("EncodePackage: %v", err)
+	}
+
+	_, gotErr := gusseterr.SolveFrame(ctx, req)
+	_, oracleErr := gusseterr.SolveFrameOracle(ctx, req)
+
+	if !errors.Is(gotErr, gusseterr.ErrIterationBudgetExceeded) {
+		t.Fatalf("SolveFrame error = %v, want ErrIterationBudgetExceeded", gotErr)
+	}
+	if !errors.Is(oracleErr, gusseterr.ErrIterationBudgetExceeded) {
+		t.Fatalf("SolveFrameOracle error = %v, want ErrIterationBudgetExceeded", oracleErr)
+	}
+	if gotErr.Error() != oracleErr.Error() {
+		t.Fatalf("error text mismatch: engine=%q oracle=%q", gotErr.Error(), oracleErr.Error())
 	}
 }

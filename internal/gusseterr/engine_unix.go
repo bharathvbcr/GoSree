@@ -26,46 +26,16 @@ import (
 const (
 	opcodeSolve         uint32 = 0
 	opcodeSelfTestPanic uint32 = 0x7fff_0001
-	maxInlineFrame             = 4096
 	poolSize                   = 4
 )
 
-type engineBuffer interface {
-	Bytes() []byte
-	Free() error
-}
-
 type engineHandle interface {
-	Call(ctx context.Context, payload []byte) ([]byte, error)
-	NewBuffer(size int) (engineBuffer, error)
-	CallBuffer(ctx context.Context, in engineBuffer) (engineBuffer, error)
+	CallBytes(ctx context.Context, in []byte) ([]byte, error)
 	Close() error
-}
-
-type gussetHandleAdapter struct {
-	*gusset.Handle
-}
-
-func (a gussetHandleAdapter) NewBuffer(size int) (engineBuffer, error) {
-	b, err := a.Handle.NewBuffer(size)
-	if err != nil {
-		return nil, err
-	}
-	return b, nil
-}
-
-func (a gussetHandleAdapter) CallBuffer(ctx context.Context, in engineBuffer) (engineBuffer, error) {
-	b, err := a.Handle.CallBuffer(ctx, in.(*gusset.Buffer))
-	if err != nil {
-		return nil, err
-	}
-	return b, nil
 }
 
 type managedHandle struct {
 	engineHandle
-	// bufferMem orders reads/writes of Rust-owned Buffer slices against Handle.Close.
-	bufferMem sync.RWMutex
 }
 
 var (
@@ -87,11 +57,14 @@ var cGosreeGussetInit = func() int {
 }
 
 func defaultOpenHandle() (engineHandle, error) {
-	h, err := gusset.Open(gusset.WithPoolSize(poolSize))
+	h, err := gusset.Open(
+		gusset.WithPoolSize(poolSize),
+		gusset.WithAllowedOpcodes(opcodeSolve),
+	)
 	if err != nil {
 		return nil, err
 	}
-	return gussetHandleAdapter{h}, nil
+	return h, nil
 }
 
 func registerError(rc int) error {
@@ -148,60 +121,12 @@ func sharedHandle() (*managedHandle, error) {
 
 func retire(h *managedHandle) {
 	if current.CompareAndSwap(h, nil) {
-		go func() { _ = closeHandle(h) }()
+		go func() { _ = h.Close() }()
 	}
-}
-
-func closeHandle(h *managedHandle) error {
-	h.bufferMem.Lock()
-	defer h.bufferMem.Unlock()
-	return h.Close()
 }
 
 func poisoned(err error) bool {
 	return errors.Is(err, gusset.ErrPanic) || errors.Is(err, gusset.ErrPoisoned)
-}
-
-func withBuffer(h *managedHandle, b engineBuffer, fn func([]byte) bool) bool {
-	h.bufferMem.RLock()
-	defer h.bufferMem.RUnlock()
-	return fn(b.Bytes())
-}
-
-func roundTrip(ctx context.Context, h *managedHandle, frame []byte) ([]byte, error) {
-	if len(frame) <= maxInlineFrame {
-		return h.Call(ctx, frame)
-	}
-	in, err := h.NewBuffer(len(frame))
-	if err != nil {
-		return nil, err
-	}
-	defer in.Free()
-	if !withBuffer(h, in, func(dst []byte) bool {
-		if len(dst) != len(frame) {
-			return false
-		}
-		copy(dst, frame)
-		return true
-	}) {
-		return nil, fmt.Errorf("gusseterr: input buffer unavailable: %w", gusset.ErrClosed)
-	}
-	out, err := h.CallBuffer(ctx, in)
-	if err != nil {
-		return nil, err
-	}
-	defer out.Free()
-	var result []byte
-	if !withBuffer(h, out, func(src []byte) bool {
-		if src == nil {
-			return false
-		}
-		result = append([]byte(nil), src...)
-		return true
-	}) {
-		return nil, fmt.Errorf("gusseterr: output buffer unavailable: %w", gusset.ErrClosed)
-	}
-	return result, nil
 }
 
 // SolveFrame sends a GSE1 request frame to the Rust Gusset engine and returns
@@ -211,15 +136,13 @@ func SolveFrame(ctx context.Context, frame []byte) ([]byte, error) {
 	if ctx == nil {
 		return nil, errors.New("gusseterr: nil context")
 	}
-	// Pin opcode 0 so no caller context carrying opcodeSelfTestPanic can reach the shared handle.
-	sctx := gusset.ContextWithOpcode(ctx, opcodeSolve)
 	for attempt := range 2 {
 		h, err := sharedHandle()
 		if err != nil {
 			return nil, err
 		}
 		crossings.Add(1)
-		out, err := roundTrip(sctx, h, frame)
+		out, err := h.CallBytes(ctx, frame)
 		if err == nil {
 			return out, nil
 		}
@@ -348,7 +271,7 @@ func Close() error {
 	if h == nil {
 		return nil
 	}
-	return closeHandle(h)
+	return h.Close()
 }
 
 // Shutdown drains Gusset process-wide within drain and closes the shared handle.

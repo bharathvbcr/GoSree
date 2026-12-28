@@ -48,7 +48,7 @@ The prefix is the area. `GOSREE_STRESS_ROOTS` matches on it.
 
 `_w_` (and the older `_wit_`, `_witness`, `_race_` spellings) names a fixture that is a runtime
 witness. The harness gives the name no meaning: a fixture is a witness only if a file carries a
-`// WITNESS:` marker (`witnessRE`, `harness_test.go:61`; `TestWitnesses`, `stress_test.go:156`).
+`// WITNESS:` marker (`witnessRE` in `harness_test.go`; `TestWitnesses` in `stress_test.go`).
 A witness may carry `MISS` markers (the checker accepts a program the runtime convicts) or `HIT`
 markers (the checker convicts it statically and the runtime agrees), as `er_w_typednil`,
 `er_w_unchecked` (both `WITNESS: panic`, ERR004 and ERR002) and `adv_w_race` do.
@@ -104,8 +104,9 @@ lines: `//line` directives do not move them.
 4. Check the area: `GOSREE_STRESS_ROOTS=<area>_ go test ./tests/stress`. A run with
    `GOSREE_STRESS_ROOTS` set is partial and says so.
 
-The analyzers run in the order of `cmd/gosree/main.go`: annot, unsafeban, ownership, borrow, errcheck
-(`cliAnalyzers`, `harness_test.go:53`).
+<!-- gosree:begin stress-analyzers -->
+The 7 analyzers run in the canonical order of `pipeline.Analyzers()` (used by `cmd/gosree/main.go` and `cliAnalyzers` in `harness_test.go`): `safeannot`, `safeunsafe`, `safeownership`, `borrow`, `safeerr`, `syncproto`, `safestale`.
+<!-- gosree:end stress-analyzers -->
 
 ## Running
 
