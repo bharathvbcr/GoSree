@@ -7,13 +7,9 @@ import (
 	"github.com/bharathvbcr/gosree/internal/sharedstd/analysistest"
 )
 
-// TestHandedClosuresAndMethods: a helper of another package hands on a closure, or hands its argument to a method of
-// an interface, and a goroutine uses what the closure captured or the argument (handover.go). Functions c.. (closures)
-// and e.. (methods, and starters in a third package) have no race, as go test -race confirms, or start nothing for
-// certain, or not known which (e27 to e30); those named r.. have one.
-func TestHandedClosuresAndMethods(t *testing.T) {
-	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
-		"handed/lib/l.go": `package lib
+// handedLib has helpers that hand on what they are given, handedOwn what starts goroutines.
+const (
+	handedLib = `package lib
 
 import "fmt"
 
@@ -55,8 +51,8 @@ func Maybe(b bool, p Putter, j *J) {
 }
 func Apply2(f func(j, k *J), j, k *J) { f(j, k) }
 func Many(p, q Putter, j *J) { p.Put(j); q.Put(j) }
-`,
-		"handed/own/o.go": `package own
+`
+	handedOwn = `package own
 
 import (
 	"errors"
@@ -117,7 +113,17 @@ func StartMaybe(j *lib.J, b bool) {
 		Start(j)
 	}
 }
-`,
+`
+)
+
+// TestHandedClosuresAndMethods: a helper of another package hands on a closure, or hands its argument to a method of
+// an interface, and a goroutine uses what the closure captured or the argument (handover.go). Functions c.. (closures)
+// and e.. (methods, and starters in a third package) have no race, as go test -race confirms, or start nothing for
+// certain, or not known which (e27 to e30); those named r.. have one.
+func TestHandedClosuresAndMethods(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"handed/lib/l.go": handedLib,
+		"handed/own/o.go": handedOwn,
 		"handed/user/a.go": `package user
 
 import (
@@ -447,8 +453,7 @@ func c40() {
 func r18() { j, p := &J{}, &wrap{}; lib.Put(p, j); j.N++ } // want "SAFE003: .* on a goroutine"
 func r19() { n := 0; lib.Run(startSelf, func() { n++ }); n++ } // want "SAFE003: .* on a goroutine"
 
-// The address of a field is another value each time it is taken, so this race is missed.
-func m01() { j, p := &wrapN{}, &wrap{}; lib.Put(p, &j.J); j.J.N++ }
+func r20() { j, p := &wrapN{}, &wrap{}; lib.Put(p, &j.J); j.J.N++ } // want "SAFE003: .* on a goroutine"
 `,
 	})
 	if err != nil {
@@ -456,6 +461,300 @@ func m01() { j, p := &wrapN{}, &wrap{}; lib.Put(p, &j.J); j.J.N++ }
 	}
 	defer cleanup()
 	analysistest.Run(t, dir, Analyzer, "handed/user")
+}
+
+// TestHandedFieldAddress: a helper of another package hands on the address of a field or of an element, or one is
+// taken on the way, and the caller uses the whole of it or the same part (rootOf). Functions c.. have no race, as
+// go test -race confirms; those named r.. have one.
+func TestHandedFieldAddress(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"handed/lib/l.go": handedLib,
+		"handed/own/o.go": handedOwn,
+		"handed/gen/l.go": `package gen
+
+func Apply[T any](f func(*T), v *T) { f(v) }
+`,
+		"handed/fields/a.go": `package fields
+
+import (
+	"sync"
+
+	"handed/lib"
+	"handed/own"
+	"handed/gen"
+)
+
+type J = lib.J
+
+var wg sync.WaitGroup
+
+func start(f func()) { wg.Go(f) }
+
+type K struct{ N, M int }
+
+func (k *K) bump()  { k.N++ }
+func (k *K) mbump() { k.M++ }
+
+type W struct {
+	K
+	J  J
+	J2 J
+	P  *J
+	A  [2]J
+	B  [2]J
+	S  []J
+	N  int
+}
+
+func startW(w *W)   { wg.Go(func() { w.J.N++ }) } // want "SAFE002"
+func startIn(w *W)  { own.Start(&w.J) }
+func startIn2(w *W) { startJ(&w.J2) }
+func startJ(j *J)   { wg.Go(func() { j.N++ }) } // want "SAFE002"
+func startK(k *K)   { wg.Go(func() { k.bump() }) } // want "SAFE002"
+func startP(w *W)   { wg.Go(w.bump) } // want "SAFE002"
+func (k *K) start() { wg.Go(func() { k.N++ }) } // want "SAFE002"
+func set(j *J)      { j.N = 1 }
+func setM(j *J)     { j.M = 1 }
+func get(w *W) int  { return w.J.N }
+func newW() *W      { return &W{P: &J{}, S: make([]J, 2)} }
+
+func c01() {
+	w, p := newW(), &own.Pool{}
+	lib.Put(p, &w.J)
+	w.J.M++
+	w.N++
+	w.J2.N++
+	p.Wait()
+	w.J.N++
+}
+func c02() {
+	w, p := newW(), &own.Pool{}
+	lib.Put(p, &w.J)
+	setM(&w.J)
+	set(&w.J2)
+	w.bump()
+	p.Wait()
+}
+func c03() { w, p := newW(), &own.Pool{}; lib.Put(p, &w.A[0]); w.A[1].N++; w.B[0].N++; p.Wait() }
+func c04() { w, p := newW(), &own.Pool{}; lib.Put(p, w.P); w.P = &J{}; w.P.N++; p.Wait() }
+func c05() { w, p := newW(), &own.Pool{}; lib.Put(p, &w.J); w = newW(); w.J.N++; p.Wait() }
+func c06() {
+	w, p := newW(), &own.Pool{}
+	lib.Put(p, &w.S[0])
+	w.S = make([]J, 2)
+	w.S[0].N++
+	p.Wait()
+}
+func c07() {
+	w, p := newW(), &own.Pool{}
+	for i := range w.S {
+		lib.Put(p, &w.S[i])
+	}
+	p.Wait()
+}
+func c08() {
+	w, p := newW(), &own.Pool{}
+	i := 0
+	lib.Put(p, &w.S[i])
+	i++
+	w.S[i].N++
+	p.Wait()
+}
+func c09() {
+	var w W
+	p := &own.Pool{}
+	lib.Put(p, &w.J)
+	w.J2 = J{}
+	w.N = w.J.M
+	p.Wait()
+}
+func c10() {
+	w := newW()
+	lib.Run(start, w.bump)
+	w.mbump()
+	w.N++
+	w.J.N++
+	wg.Wait()
+}
+func c11() {
+	w := newW()
+	j := &w.J
+	lib.Run(start, func() { j.N++ })
+	w.J.M++
+	w.J2.N++
+	wg.Wait()
+}
+func c12() { w := newW(); lib.Apply(startJ, &w.J); w.J2.N++; wg.Wait(); w.J.N++ }
+func c13() {
+	ws := []*W{newW(), newW()}
+	for _, w := range ws {
+		lib.Apply(startJ, &w.J)
+		w.J.M++
+	}
+	wg.Wait()
+}
+func c14() {
+	s := make([]J, 2)
+	lib.Apply(startJ, &s[0])
+	s[1].N++
+	wg.Wait()
+}
+func c15() { w := newW(); f := func(w *W) { w.J.N++ }; lib.Apply(startJ, &w.J); wg.Wait(); f(w) }
+func c16() { w, p := newW(), &own.Sync{}; lib.Put(p, &w.J); w.J.N++ }
+func c17() {
+	w, p := newW(), &own.Pool{}
+	lib.Put(p, &w.J)
+	_ = &w.J
+	q := &w.J.M
+	*q = 1
+	p.Wait()
+}
+func c18() {
+	w, p := newW(), &own.Pool{}
+	lib.Put(p, &w.J)
+	lib.Put(p, &w.J2)
+	lib.Put(p, &w.A[0])
+	lib.Put(p, &w.A[1])
+	p.Wait()
+}
+func c19(b bool) {
+	w, v, p := newW(), newW(), &own.Pool{}
+	x := w
+	if b {
+		x = v
+	}
+	lib.Put(p, &x.J)
+	if b {
+		w.J.N++
+	} else {
+		v.J.N++
+	}
+	p.Wait()
+}
+func c20()         { s := make([]J, 2); t := s[1:]; lib.Apply(startJ, &s[0]); t[0].N++; wg.Wait() }
+func c21()         { w := newW(); gen.Apply(startW2, w); w.J2.M++; w.J.N++; wg.Wait() }
+func c22()         { w := newW(); old := *w; lib.Apply(startJ, &w.J); old.J.N++; wg.Wait() }
+func c23()         { w := newW(); j := w.J; lib.Apply(startJ, &w.J); j.N++; wg.Wait() }
+func c24()         { w := newW(); lib.Apply(startJ, w.P); w.P, w.J.N = nil, 1; wg.Wait() }
+func startW2(w *W) { startJ(&w.J2) }
+
+func r01()     { w, p := newW(), &own.Pool{}; lib.Put(p, &w.J); w.J.N++ } // want "SAFE003: .* on a goroutine"
+func r02()     { w, p := newW(), &own.Pool{}; lib.Put(p, &w.J); set(&w.J) } // want "SAFE003: .* on a goroutine"
+func r03() int { w, p := newW(), &own.Pool{}; lib.Put(p, &w.J); return get(w) } // want "SAFE003: .* on a goroutine"
+func r04()     { w, p := newW(), &own.Pool{}; lib.Put(p, &w.J); w.J = J{} } // want "SAFE003: .* on a goroutine"
+func r05()     { w, p := newW(), &own.Pool{}; lib.Put(p, &w.J); *w = W{} } // want "SAFE003: .* on a goroutine"
+func r06()     { var w W; p := &own.Pool{}; lib.Put(p, &w.J); w.J.N++ } // want "SAFE003: .* on a goroutine"
+func r07()     { w, p := newW(), &own.Pool{}; lib.Put(p, &w.A[1]); w.A[1].N++ } // want "SAFE003: .* on a goroutine"
+func r08()     { w := newW(); lib.Run(start, w.bump); w.K.N++ } // want "SAFE003: .* on a goroutine"
+func r09()     { w := newW(); lib.Run(start, w.bump); w.bump() } // want "SAFE003: .* on a goroutine"
+func r10()     { w := newW(); j := &w.J; lib.Run(start, func() { j.N++ }); w.J.N++ } // want "SAFE003: .* on a goroutine"
+func r11()     { w := newW(); gen.Apply(startIn, w); w.J.N++ } // want "SAFE003: .* on a goroutine"
+func r12()     { w := newW(); gen.Apply(startIn2, w); w.J2.N++ } // want "SAFE003: .* on a goroutine"
+func r13()     { w := newW(); gen.Apply((*W).start, w); w.N, w.K.N = 1, 2 } // want "SAFE003: .* on a goroutine"
+func r14()     { w := newW(); lib.Apply(startJ, &w.J); lib.Apply(startJ, &w.J) } // want "SAFE003: .* on a goroutine"
+func r15()     { w := newW(); gen.Apply(startW, w); lib.Apply(startJ, &w.J) } // want "SAFE003: .* on a goroutine"
+func r16()     { s := make([]J, 2); lib.Apply(startJ, &s[0]); s[0].N++ } // want "SAFE003: .* on a goroutine"
+func r17()     { w := newW(); lib.Apply(startJ, &w.J); func() { w.J.N++ }() } // want "SAFE003: .* on a goroutine"
+func r18()     { w := newW(); lib.Run(start, func() { set(&w.J) }); w.J.N++ } // want "SAFE003: .* on a goroutine"
+func r19()     { w := newW(); gen.Apply(startP, w); w.bump() } // want "SAFE003: .* on a goroutine"
+func r20()     { w := newW(); lib.Apply(startJ, &w.J); j := &w.J; f := func() { j.N++ }; f() } // want "SAFE003: .* on a goroutine"
+
+func c34() { w := newW(); gen.Apply((*W).start, w); w.M++; w.N++; w.J.N++; wg.Wait() }
+
+func read(j *J) int       { return j.N }
+func startRead(w *W)      { wg.Go(func() { println(read(&w.J)) }) } // want "SAFE002"
+func startBoth(w *W)      { wg.Go(func() { set(&w.J); set(&w.J2) }) } // want "SAFE002"
+func c35()                { w := newW(); gen.Apply(startRead, w); println(w.J.N, read(&w.J)); wg.Wait() }
+func c36()                { w, i := newW(), len(newW().S)-1; lib.Apply(startJ, &w.A[i]); w.K.N++; wg.Wait() }
+func c37()                { w := newW(); gen.Apply(startBoth, w); w.J2.M++; w.A[0].N++; wg.Wait() }
+func r26() { w := newW(); gen.Apply(startBoth, w); w.J2.N++ } // want "SAFE003: .* on a goroutine"
+func r27() { var v, w W; lib.Apply(startJ, &w.J); func() { v.N++; w.J.N++ }() } // want "SAFE003: .* on a goroutine"
+
+type Deep struct {
+	W
+	In struct{ J, Q J }
+	E  *K
+}
+type like W
+
+func newDeep() *Deep { return &Deep{W: *newW(), E: &K{}} }
+
+func c25() {
+	d := newDeep()
+	lib.Apply(startJ, &d.In.J)
+	d.In.Q.N++
+	d.J.N++
+	d.W.J2.N++
+	wg.Wait()
+}
+func c26() {
+	d := newDeep()
+	lib.Run(start, d.E.bump)
+	d.K.N++
+	d.E.M++
+	d.E = nil
+	wg.Wait()
+}
+func c27() { d := newDeep(); lib.Apply(startJ, &d.W.J); d.In.J.N++; d.J.M++; wg.Wait() }
+func c28() { w := newW(); l := (*like)(w); lib.Apply(startJ, &l.J); w.J2.N++; wg.Wait() }
+func c29() {
+	a := [2][2]J{}
+	lib.Apply(startJ, &a[0][1])
+	a[1][0].N++
+	a[0][0].N++
+	a[1][1].N++
+	wg.Wait()
+}
+func c30() {
+	for i := range 3 {
+		w := newW()
+		if i > 0 {
+			w.J.N++
+		}
+		lib.Apply(startJ, &w.J)
+	}
+	wg.Wait()
+}
+func c31() {
+	w := newW()
+	var last *J
+	for range 3 {
+		if last != nil {
+			last.M++
+		}
+		last = &w.J
+		w.J.S = ""
+	}
+	lib.Apply(startJ, &w.J)
+	wg.Wait()
+}
+func c32() {
+	var w W
+	f := func() { w.J.N++ }
+	f()
+	lib.Apply(startJ, &w.J)
+	wg.Wait()
+	f()
+}
+func c33() {
+	ws := [2]W{}
+	for i := range ws {
+		lib.Apply(startJ, &ws[i].J)
+	}
+	wg.Wait()
+}
+func r21() { d := newDeep(); lib.Apply(startJ, &d.In.J); d.In.J.N++ } // want "SAFE003: .* on a goroutine"
+func r22() { d := newDeep(); lib.Apply(startJ, &d.W.J); d.J.N++ } // want "SAFE003: .* on a goroutine"
+func r23() { w := newW(); l := (*like)(w); lib.Apply(startJ, &l.J); w.J.N++ } // want "SAFE003: .* on a goroutine"
+func r24() { a := [2][2]J{}; lib.Apply(startJ, &a[0][1]); a[0][1].N++ } // want "SAFE003: .* on a goroutine"
+func r25() { var w W; lib.Apply(startJ, &w.J); func() { w.J.N++ }() } // want "SAFE003: .* on a goroutine"
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, Analyzer, "handed/fields")
 }
 
 // Nothing races on an argument that is safe to share, so it is not recorded, as for the string of io.WriteString.
