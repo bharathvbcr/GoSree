@@ -1,6 +1,7 @@
 package ownership
 
 import (
+	"go/constant"
 	"go/token"
 	"go/types"
 	"slices"
@@ -199,6 +200,13 @@ func (st *state) mayWaitIn(f *handoverFlow, l *flowLoop) bool {
 	return l.waits
 }
 
+// mayWaitBeside reports whether something in l other than call may wait.
+func (st *state) mayWaitBeside(f *handoverFlow, l *flowLoop, call *ssa.Call) bool {
+	return slices.ContainsFunc(f.fn.Blocks, func(b *ssa.BasicBlock) bool {
+		return l.blocks[b.Index] && slices.ContainsFunc(b.Instrs, func(ins ssa.Instruction) bool { return ins != call && st.mayWait(ins) })
+	})
+}
+
 // waitsBetween reports whether the way from b to next leaves a loop that may wait for what call, which is not in it, has
 // started, or goes past one: for _, p := range pools { p.Wait() }.
 func (st *state) waitsBetween(f *handoverFlow, b, next *ssa.BasicBlock, call *ssa.BasicBlock) bool {
@@ -219,7 +227,7 @@ func (st *state) waitsBetween(f *handoverFlow, b, next *ssa.BasicBlock, call *ss
 }
 
 // usesAfter calls visit for the instructions that may be executed after call, up to those for which on is false, and
-// until stop is. done says that call has returned no error, which it is at the start if there is none.
+// until stop is. arg is the argument that call hands over. done says that call has returned no error, which it is at the start if there is none.
 //
 // Each way there takes one branch at most of which it is not known that it is taken: of two, one may exclude the other,
 // as in if b { p.Wait() }; if b { j.N++ }. If the call itself is made under a condition there is no other branch, since
@@ -227,9 +235,9 @@ func (st *state) waitsBetween(f *handoverFlow, b, next *ssa.BasicBlock, call *ss
 // looked at. If where it is not nil goes on to the same place, as in if err == nil { sent = true }, what comes later may
 // depend on it, and there is no other branch either.
 //
-// A loop that may wait is taken to do so (waitsBetween), and so is what is only done if there is something to wait for
+// A loop that may wait is taken to do so (waitsBetween), also one around the call that does not make it in every turn, and so is what is only done if there is something to wait for
 // (onlyIfThere).
-func (st *state) usesAfter(call *ssa.Call, done bool, visit func(ins ssa.Instruction, done bool) (on, stop bool)) {
+func (st *state) usesAfter(call *ssa.Call, arg int, done bool, visit func(ins ssa.Instruction, done bool) (on, stop bool)) {
 	type at struct {
 		b             *ssa.BasicBlock
 		done, decided bool
@@ -243,6 +251,7 @@ func (st *state) usesAfter(call *ssa.Call, done bool, visit func(ins ssa.Instruc
 	todo := []at{{b: call.Block(), done: done, decided: cond.here}}
 	from := ssautil.IndexIn(call) + 1
 	meet := map[*ssa.BasicBlock][]bool{}
+	var turnAsked, turnWaits bool
 next:
 	for len(todo) > 0 {
 		w := todo[len(todo)-1]
@@ -269,7 +278,7 @@ next:
 				continue
 			} else {
 				w.decided = true
-				if !flow.leavesLoopOf(call.Block(), w.b) && st.onlyIfThere(branch.Cond, call) {
+				if !flow.leavesLoopOf(call.Block(), w.b) && st.onlyIfThere(branch.Cond, call, arg) {
 					w.until = w.b
 					if meet[w.b] == nil {
 						meet[w.b] = st.waitUntil(flow, w.b)
@@ -278,6 +287,14 @@ next:
 			}
 		}
 		for _, b := range slices.Backward(to) {
+			if l := cond.turn; l != nil && l.blocks[w.b.Index] && !l.blocks[b.Index] && (w.b == l.head || w.b.Comment == "rangeint.loop") {
+				if !turnAsked {
+					turnAsked, turnWaits = true, st.mayWaitBeside(flow, l, call)
+				}
+				if turnWaits {
+					continue // it was handed over in one turn, and waited for in another
+				}
+			}
 			if w.until != nil && meet[w.until][b.Index] || st.waitsBetween(flow, w.b, b, call.Block()) {
 				continue
 			}
@@ -293,9 +310,9 @@ next:
 }
 
 // onlyIfThere reports whether cond asks if there is something that can be waited for: whether something is nil that is no
-// error, such as the pool, where that is a field too, or a channel that call returned, whether an argument of call has
-// another method, or whether the slice or map that it is an element of is empty.
-func (st *state) onlyIfThere(cond ssa.Value, call *ssa.Call) bool {
+// error, such as the pool or a channel that call returned, whether an argument of call, other than arg, has another method
+// or is in the map that it was found in, or whether the slice or map that it is an element of is empty.
+func (st *state) onlyIfThere(cond ssa.Value, call *ssa.Call, arg int) bool {
 	from := func(v ssa.Value) ssa.Value {
 		for {
 			switch x := v.(type) {
@@ -312,12 +329,26 @@ func (st *state) onlyIfThere(cond ssa.Value, call *ssa.Call) bool {
 			}
 		}
 	}
+	others := slices.Delete(slices.Clone(call.Call.Args), arg, arg+1)
 	same := func(v ssa.Value) bool {
 		v = from(v)
-		return slices.ContainsFunc(call.Call.Args, func(a ssa.Value) bool {
+		return slices.ContainsFunc(others, func(a ssa.Value) bool {
 			a = from(a)
 			if a == v {
 				return true
+			}
+			if x, ok := a.(*ssa.Lookup); ok { // m["a"]
+				if y, ok := v.(*ssa.Lookup); ok && st.valueOf(x.X) == st.valueOf(y.X) && sameKey(x.Index, y.Index) {
+					return true
+				}
+			}
+			if x, ok := a.(*ssa.UnOp); ok && x.Op == token.MUL { // s.p
+				if y, ok := v.(*ssa.UnOp); ok && y.Op == token.MUL {
+					root, path := st.rootAndPath(x.X)
+					if other, at := st.rootAndPath(y.X); path != "" && root == other && path == at {
+						return true
+					}
+				}
 			}
 			if l, ok := a.(*ssa.UnOp); ok && l.Op == token.MUL {
 				a = l.X
@@ -333,11 +364,13 @@ func (st *state) onlyIfThere(cond ssa.Value, call *ssa.Call) bool {
 	}
 	switch x := cond.(type) {
 	case *ssa.Extract:
-		assert, ok := x.Tuple.(*ssa.TypeAssert)
-		return ok && same(assert.X)
+		switch x.Tuple.(type) {
+		case *ssa.TypeAssert, *ssa.Lookup: // not what a call returns next to the pool
+			return same(x.Tuple)
+		}
 	case *ssa.BinOp:
 		for _, v := range []ssa.Value{x.X, x.Y} {
-			if isNilCheck(x, v) && (same(v) || !mayBeError(v.Type())) {
+			if isNilCheck(x, v) && (same(v) || neverNil(st.valueOf(v)) || !mayBeError(v.Type())) {
 				return true
 			}
 			if c, ok := v.(*ssa.Call); ok {
@@ -350,11 +383,26 @@ func (st *state) onlyIfThere(cond ssa.Value, call *ssa.Call) bool {
 	return false
 }
 
+func sameKey(a, b ssa.Value) bool {
+	x, ok := a.(*ssa.Const)
+	y, also := b.(*ssa.Const)
+	return a == b || ok && also && x.Value != nil && y.Value != nil && constant.Compare(x.Value, token.EQL, y.Value)
+}
+
+// neverNil reports whether v is a function value or an address made here.
+func neverNil(v ssa.Value) bool {
+	switch v.(type) {
+	case *ssa.MakeClosure, *ssa.Function, *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Alloc:
+		return true
+	}
+	return false
+}
+
 // waitUntil returns the blocks where the sides of the branch at the end of b have met, if one of them may wait before.
 func (st *state) waitUntil(f *handoverFlow, b *ssa.BasicBlock) []bool {
 	n := len(f.fn.Blocks)
-	again := func(x *ssa.BasicBlock) bool { return x == b } // in the next turn of a loop each side leads to the other
-	one, other := blocksFrom(f.fn, b.Succs[:1], again), blocksFrom(f.fn, b.Succs[1:], again)
+	turn := func(x *ssa.BasicBlock) bool { return x == b || turnsAt(x, b) } // in another turn every block is reached
+	one, other := blocksFrom(f.fn, b.Succs[:1], turn), blocksFrom(f.fn, b.Succs[1:], turn)
 	both, waits := make([]bool, n), false
 	for i, x := range f.fn.Blocks {
 		both[i] = one[i] && other[i]
