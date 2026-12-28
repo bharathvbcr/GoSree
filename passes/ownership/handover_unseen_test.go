@@ -979,6 +979,212 @@ func r31() { j, p := &J{}, &pool{}; mid.Locked(p, j); j.N++; p.wg.Wait() } // wa
 
 type box struct{ j *J }
 `,
+		"handed/turns/a.go": `package turns
+
+import (
+	"os"
+	"sync"
+
+	lib "handed/early"
+	own "handed/earlyown"
+)
+
+type J = lib.J
+
+type cpool struct{ C chan int }
+
+func (p *cpool) Put(j *lib.JM) { go func() { j.N++; p.C <- 1 }() } // want Put:"ownership summary" "SAFE002"
+
+type mpool struct{ wg sync.WaitGroup }
+
+func (p *mpool) Put(j *lib.JM) { p.wg.Add(1); go func() { defer p.wg.Done(); j.N++ }() } // want Put:"ownership summary" "SAFE002"
+func (p *mpool) Wait()         { p.wg.Wait() } // want Wait:"ownership summary"
+
+func c01() {
+	s := struct{ p *mpool }{&mpool{}}
+	j := &lib.JM{}
+	lib.PutJM(s.p, j)
+	if s.p != nil {
+		s.p.Wait()
+	}
+	j.N++
+}
+func c02() {
+	j, p := &J{}, &own.Pool{}
+	wait := p.WG.Wait
+	lib.Put(p, j)
+	if wait != nil {
+		wait()
+	}
+	j.N++
+}
+func c03() {
+	j, ps := &J{}, map[string]*own.Pool{"a": {}}
+	lib.Put(ps["a"], j)
+	if p, ok := ps["a"]; ok {
+		p.WG.Wait()
+	}
+	j.N++
+}
+func c04() {
+	j, ps := &J{}, map[string]*own.Pool{"a": {}}
+	lib.Put(ps["a"], j)
+	if p := ps["a"]; p != nil {
+		p.WG.Wait()
+	}
+	j.N++
+}
+func c05() {
+	j, p := &J{}, &own.Pool{}
+	lib.Put(p, j)
+	wg := &p.WG
+	if wg != nil {
+		wg.Wait()
+	}
+	j.N++
+}
+func c06() {
+	j, p := &J{}, &own.Pool{}
+	for _, s := range []string{"a", "b"} {
+		switch s {
+		case "a":
+			lib.Put(p, j)
+		case "b":
+			p.WG.Wait()
+		}
+	}
+	j.N++
+}
+func c07() {
+	j, p := &J{}, &own.Pool{}
+	for _, s := range []string{"a", "b"} {
+		if s == "a" {
+			lib.Put(p, j)
+		} else {
+			p.WG.Wait()
+		}
+	}
+	j.N++
+}
+func c08() {
+	j, p := &J{}, &own.Pool{}
+	for i := range 2 {
+		if i == 0 {
+			lib.Put(p, j)
+			continue
+		}
+		p.WG.Wait()
+	}
+	j.N++
+}
+func c09() {
+	j, p := &lib.JM{}, &mpool{}
+	for _, x := range []int{0, 1} {
+		if x == 0 {
+			lib.PutJM(p, j)
+			continue
+		}
+		p.Wait()
+	}
+	j.N++
+}
+func c10() {
+	j, p, start := &lib.JM{}, &cpool{make(chan int, 1)}, make(chan int, 1)
+	start <- 1
+	for n := 0; n < 1; {
+		select {
+		case <-start:
+			lib.PutJM(p, j)
+		case <-p.C:
+			n++
+		}
+	}
+	j.N++
+}
+func c11() {
+	j, p := &J{}, &own.Pool{}
+	state := 0
+	for state != 2 {
+		switch state {
+		case 0:
+			lib.Put(p, j)
+			state = 1
+		case 1:
+			p.WG.Wait()
+			state = 2
+		}
+	}
+	j.N++
+}
+func c12() {
+	j, p := &J{}, &own.Pool{}
+	started, done := false, false
+	for !done {
+		if !started {
+			lib.Put(p, j)
+			started = true
+			continue
+		}
+		p.WG.Wait()
+		done = true
+	}
+	j.N++
+}
+
+func r01() {
+	j, p := &J{}, &own.Pool{}
+	var mu sync.Mutex
+	for i := range 5 {
+		mu.Lock()
+		mu.Unlock()
+		if i == 1 {
+			lib.Put(p, j)
+			break
+		}
+	}
+	j.N++ // want "SAFE003: .* a goroutine"
+	p.WG.Wait()
+}
+func r02() {
+	j, p := &J{}, &own.Pool{}
+	for i := range 5 {
+		if i == 1 {
+			continue
+		}
+		println()
+		lib.Put(p, j)
+	}
+	j.N++ // want "SAFE003: .* a goroutine"
+	p.WG.Wait()
+}
+func r03() {
+	j, ps := &J{}, map[string]*own.Pool{"a": {}, "b": {}}
+	lib.Put(ps["a"], j)
+	if p, ok := ps["b"]; ok {
+		p.WG.Wait()
+	}
+	j.N++ // want "SAFE003: .* a goroutine"
+	ps["a"].WG.Wait()
+}
+func r04() {
+	j, p := &J{}, &own.Pool{}
+	lib.Put(p, j)
+	if len(os.Args) > 99 {
+		p.WG.Wait()
+	}
+	j.N++ // want "SAFE003: .* a goroutine"
+	p.WG.Wait()
+}
+func r05() {
+	j, p, q := &J{}, &own.Pool{}, &own.Pool{}
+	for range 2 {
+		q.WG.Wait()
+		lib.Put(p, j)
+	}
+	j.N++ // want "SAFE003: .* a goroutine"
+	p.WG.Wait()
+}
+`,
 		"handed/earlyown/o.go": `package earlyown
 
 import (
@@ -1876,5 +2082,5 @@ func r08() {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	analysistest.Run(t, dir, Analyzer, "handed/unseen", "handed/bodies", "handed/helpers", "handed/laterown", "handed/two", "handed/conds", "handed/ways")
+	analysistest.Run(t, dir, Analyzer, "handed/unseen", "handed/bodies", "handed/helpers", "handed/laterown", "handed/turns", "handed/two", "handed/conds", "handed/ways")
 }
