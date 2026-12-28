@@ -1634,6 +1634,7 @@ func (s *s%[1]d) serve(http.ResponseWriter, *http.Request) {
 		{"[]byte", `_ = bytes.Equal(s.v, s.v)`},
 		{"[]byte", `_ = bytes.HasPrefix(s.v, s.v)`},
 		{"[]byte", `_ = bytes.LastIndex(s.v, []byte("a"))`},
+		{"[]byte", `_ = bytes.LastIndexByte(s.v, 'a')`},
 		{"[]byte", `_ = bytes.EqualFold(s.v, s.v)`},
 		{"[]byte", `_ = utf8.Valid(s.v)`},
 		{"[]byte", `_ = utf8.RuneCount(s.v)`},

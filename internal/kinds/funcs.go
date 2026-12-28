@@ -104,6 +104,20 @@ var funcOverrides = []FuncOverride{
 		Why:    "returns a slice it allocates and copies into, with a function that has no Go body",
 	},
 	{
+		Name:   "bytes.LastIndex",
+		Leaks:  []bool{false, false},
+		Writes: []bool{false, false},
+		Fresh:  true,
+		Why:    "only reads its arguments and returns no memory; what it calls is assembly from Go 1.28, which has no summary",
+	},
+	{
+		Name:   "bytes.LastIndexByte",
+		Leaks:  []bool{false, false},
+		Writes: []bool{false, false},
+		Fresh:  true,
+		Why:    "only reads its arguments and returns no memory; what it calls is assembly from Go 1.28, which has no summary",
+	},
+	{
 		Name:   "bytes.Repeat",
 		Leaks:  []bool{false, false},
 		Writes: []bool{false, false},
