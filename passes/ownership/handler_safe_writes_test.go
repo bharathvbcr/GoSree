@@ -1384,6 +1384,9 @@ type server struct {
 	bases  map[string]*opts
 	words  []string
 	hook   func(*conf)
+	other  *conf
+	q0, q1, q2 sync.Once
+	h0, h1, h2 *conf
 	p26, p27, p28, p29, p30, p31, p32, p33, p34, p35, p36 sync.Once
 	g26, g27, g28, g29, g30, g31, g32, g33, g34, g35, g36 *conf
 	o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15, o16, o17, o18, o19, o20, o21, o22, o23, o24, o25 sync.Once
@@ -1407,6 +1410,14 @@ func (s *server) more(http.ResponseWriter, *http.Request) {
 	s.p32.Do(func() { s.g32 = defaults(); for _, o := range s.g32.byName { s.reg.addSub(o) } }) // want "SAFE008"
 	s.p33.Do(func() { c := defaults(); c.each(func(o *opts) { o.n = c.n }); s.g33 = c })
 	s.p34.Do(func() { s.g34 = &conf{}; s.g34.tab = map[string]int{}; s.g34.n = 1 })
+	// put in one of two maps
+	s.q0.Do(func() { m := map[string]*opts{}; dst := s.bases; if dst == nil { dst = m }; for _, k := range s.words { o := &opts{}; m[k] = o; dst[k] = o } // want "SAFE008"
+		s.h0 = &conf{byName: m} }) // want "SAFE008"
+	// put in a part of one of two
+	s.q1.Do(func() { c := &conf{opts: &opts{}}; d := s.other; if d == nil { d = c }; t := map[string]int{}; d.opts.tab = t; c.tab = t // want "SAFE008"
+		s.h1 = c }) // want "SAFE008"
+	s.q2.Do(func() { m := map[string]*opts{}; dst := map[string]*opts{}; if s.on { dst = m }; for _, k := range s.words { o := &opts{}; m[k] = o; dst[k] = o }; s.h2 = &conf{byName: m} })
+	println(s.h0.n, s.h1.n, s.h2.n)
 	// written after the Do
 	c := defaults()
 	s.p35.Do(func() { s.g35 = c }) // want "SAFE008"

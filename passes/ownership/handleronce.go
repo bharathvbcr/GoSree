@@ -935,10 +935,12 @@ func (n *newMemory) staysIn(ref ssa.Instruction, v ssa.Value) bool {
 		return true
 	case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Slice, *ssa.SliceToArrayPointer, *ssa.Range:
 		return n.stays(r.(ssa.Value))
-	case *ssa.UnOp, *ssa.Field, *ssa.Index, *ssa.Lookup, *ssa.Next, *ssa.Extract, *ssa.Phi,
+	case *ssa.UnOp, *ssa.Field, *ssa.Index, *ssa.Lookup, *ssa.Next, *ssa.Extract,
 		*ssa.ChangeType, *ssa.Convert, *ssa.ChangeInterface, *ssa.MakeInterface, *ssa.TypeAssert:
 		val := r.(ssa.Value)
 		return n.leadsNowhere(val.Type()) || n.stays(val)
+	case *ssa.Phi: // dst := s.all; if dst == nil { dst = m }: what is put in dst may go to s.all
+		return n.own(r) && n.stays(r)
 	case *ssa.Store:
 		if r.Val != v {
 			return n.own(r.Val)
