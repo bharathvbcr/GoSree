@@ -3,7 +3,7 @@
 #
 # Subcommands:
 #   link-workspace [workspace]
-#     Atomically links $(dirname "$workspace")/gusset -> "$workspace/third_party/gusset"
+#     Links $(dirname "$workspace")/gusset -> "$workspace/third_party/gusset"
 #     using `ln -sfn`, failing fast if the destination is an existing non-symlink.
 #
 #   prepare-base [base_dir] [runner_temp] [workspace]

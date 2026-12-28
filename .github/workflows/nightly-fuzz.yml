@@ -108,6 +108,7 @@ jobs:
           key: go-fuzz-corpus-${{ runner.os }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             go-fuzz-corpus-${{ runner.os }}-${{ matrix.target }}-
+            go-fuzz-corpus-${{ runner.os }}-
 
       - name: Run Go fuzz target
         shell: bash
