@@ -46,14 +46,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
-          test -f "$src/go.mod"
-          test -f "$src/crates/gusset/Cargo.toml"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
-          test -f "$dest/go.mod"
+          bash tools/ci/setup-gusset.sh link-workspace
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -108,14 +101,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
-          test -f "$src/go.mod"
-          test -f "$src/crates/gusset/Cargo.toml"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
-          test -f "$dest/go.mod"
+          bash tools/ci/setup-gusset.sh link-workspace
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -236,7 +222,7 @@ jobs:
             fi
           done
 
-      - name: Bounded Go differential smoke fuzzing
+      - name: Bounded Go smoke fuzzing
         shell: bash
         env:
           GOWORK: "off"
@@ -244,6 +230,9 @@ jobs:
           set -euo pipefail
           go test -run '^$' -fuzz '^FuzzDecoders$' -fuzztime 15s ./internal/gusseterr
           go test -run '^$' -fuzz '^FuzzDifferentialStructuredIR$' -fuzztime 15s ./internal/gusseterr
+          go test -run '^$' -fuzz '^FuzzStripDirectives$' -fuzztime 15s ./cmd/gosree-erase
+          go test -run '^$' -fuzz '^FuzzFuncFactDecode$' -fuzztime 15s ./passes/ownership
+          go test -run '^$' -fuzz '^FuzzGlobalVarFactDecode$' -fuzztime 15s ./passes/ownership
 
       - name: Install pinned Lean 4 kernel and lean4checker
         shell: bash
@@ -380,14 +369,7 @@ jobs:
           /tmp/rustup-init -y --default-toolchain stable --profile minimal
           export PATH="$HOME/.cargo/bin:$PATH"
 
-          src="/work/GoSree/third_party/gusset"
-          dest="/work/gusset"
-          test -f "$src/go.mod"
-          test -f "$src/crates/gusset/Cargo.toml"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
-          test -f "$dest/go.mod"
+          GITHUB_WORKSPACE=/work/GoSree bash tools/ci/setup-gusset.sh link-workspace
 
           # The Go half of gusset comes from the go.mod pin and the Rust half from the
           # sibling checkout above; they must be the same commit. This parses a
@@ -439,14 +421,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
-          test -f "$src/go.mod"
-          test -f "$src/crates/gusset/Cargo.toml"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
-          test -f "$dest/go.mod"
+          bash tools/ci/setup-gusset.sh link-workspace
 
       - name: Setup Rust Nightly with Miri
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
@@ -498,14 +473,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
-          test -f "$src/go.mod"
-          test -f "$src/crates/gusset/Cargo.toml"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
-          test -f "$dest/go.mod"
+          bash tools/ci/setup-gusset.sh link-workspace
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -596,15 +564,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          test -f "$src/go.mod"
-          test -f "$src/crates/gusset/Cargo.toml"
-          for dest in "$(dirname "$GITHUB_WORKSPACE")/gusset" "$RUNNER_TEMP/gusset"; do
-            if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-              ln -s "$src" "$dest"
-            fi
-            test -f "$dest/go.mod"
-          done
+          bash tools/ci/setup-gusset.sh link-workspace
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -653,6 +613,26 @@ jobs:
           fi
           echo "BENCH_BASE=$BASE_SHA" >> "$GITHUB_ENV"
 
+          build_rust_solver_bench() {
+            local dest=$1
+            local bin
+            bin="$(cargo bench --manifest-path rust/Cargo.toml --locked -p gosree-errsolve --bench solver --no-run --message-format=json | python3 -c '
+          import json, sys
+          exe = ""
+          for line in sys.stdin:
+              try:
+                  msg = json.loads(line)
+              except json.JSONDecodeError:
+                  continue
+              t = msg.get("target") or {}
+              if msg.get("reason") == "compiler-artifact" and t.get("name") == "solver" and "bench" in (t.get("kind") or []) and msg.get("executable"):
+                  exe = msg["executable"]
+          print(exe)
+          ')"
+            test -x "$bin" || { echo "::error title=Rust solver benchmark binary missing::could not locate compiled solver benchmark binary for $dest"; exit 1; }
+            cp "$bin" "$dest"
+          }
+
           bash scripts/build-gusset.sh
           # -count=1: a cached pass of this test writes no file. Self-hosted runners keep the
           # Go test cache between jobs but empty RUNNER_TEMP, so a cache hit leaves no frame.
@@ -661,11 +641,13 @@ jobs:
           go test -c -o "$RUNNER_TEMP/new-gusseterr.test" ./internal/gusseterr
           go test -c -o "$RUNNER_TEMP/new-errcheck.test" ./passes/errcheck
           go test -c -o "$RUNNER_TEMP/new-cap.test" ./cap
+          build_rust_solver_bench "$RUNNER_TEMP/new-solver.bench"
 
           # A self-hosted runner keeps the checkout between jobs but empties RUNNER_TEMP,
           # so a previous run's base worktree is registered and missing; clear it first.
           git worktree prune
           git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          bash tools/ci/setup-gusset.sh prepare-base "$RUNNER_TEMP/base" "$RUNNER_TEMP"
           (
             cd "$RUNNER_TEMP/base"
             if [[ -f scripts/build-gusset.sh ]]; then
@@ -677,6 +659,7 @@ jobs:
             go test -c -o "$RUNNER_TEMP/old-gusseterr.test" ./internal/gusseterr
             go test -c -o "$RUNNER_TEMP/old-errcheck.test" ./passes/errcheck
             go test -c -o "$RUNNER_TEMP/old-cap.test" ./cap
+            build_rust_solver_bench "$RUNNER_TEMP/old-solver.bench"
           )
 
       - name: Benchmark both, interleaved
@@ -685,19 +668,25 @@ jobs:
         run: |
           set -euo pipefail
           bench_side() {
-            local tag=$1 dir=$2 out=$3
+            local tag=$1 dir=$2 out=$3 rust_out=$4
+            # Both sides benchmark the packages of this revision, or a pull request that only
+            # adds code would look like a slower solver.
+            local corpus=$PWD
             local common=(-test.run '^$' -test.benchtime=250ms -test.count=1 -test.benchmem)
             {
               (cd "$dir/internal/gusseterr" && GUSSETERR_BENCH_FRAME="$RUNNER_TEMP/bench.frame" "$RUNNER_TEMP/$tag-gusseterr.test" "${common[@]}" -test.bench '^(BenchmarkSolvePackageAB|BenchmarkSolveFrameFile)$')
-              (cd "$dir/passes/errcheck" && "$RUNNER_TEMP/$tag-errcheck.test" "${common[@]}" -test.bench '^BenchmarkShadowScan$')
+              (cd "$dir/passes/errcheck" && GOSREE_BENCH_CORPUS="$corpus" "$RUNNER_TEMP/$tag-errcheck.test" "${common[@]}" -test.bench '^(BenchmarkShadowScan|BenchmarkSafeErrAnalyzer|BenchmarkSafeErrRealCorpusAB)$')
               (cd "$dir/cap" && "$RUNNER_TEMP/$tag-cap.test" "${common[@]}" -test.bench '^(BenchmarkBorrowMut|BenchmarkMove)$')
             } >> "$out"
+            "$RUNNER_TEMP/$tag-solver.bench" --rounds 6 >> "$rust_out"
           }
           : > old.txt
           : > new.txt
+          : > old-rust.txt
+          : > new-rust.txt
           for _ in $(seq 8); do
-            bench_side old "$RUNNER_TEMP/base" old.txt
-            bench_side new "$PWD" new.txt
+            bench_side old "$RUNNER_TEMP/base" old.txt old-rust.txt
+            bench_side new "$PWD" new.txt new-rust.txt
           done
 
       - name: Compare and enforce the 10% threshold
@@ -709,7 +698,30 @@ jobs:
           set -euo pipefail
           benchstat old.txt new.txt | tee delta.txt
           benchstat -format csv old.txt new.txt > delta.csv
-          go run ./tools/ci/benchgate regress -threshold 10 -min-samples 8 delta.csv
+          benchstat old-rust.txt new-rust.txt | tee delta-rust.txt
+          benchstat -format csv old-rust.txt new-rust.txt > delta-rust.csv
+          go run ./tools/ci/benchgate regress \
+            -min-samples 8 \
+            -metric sec/op=10 \
+            -metric B/op=10 \
+            -metric rust-live-B=10 \
+            -allow-one-sided SafeErrAnalyzer/TinyPkg_1Func/FullAnalyzer/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/TinyPkg_1Func/SolveOnly/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/TinyPkg_1Func/LowerAndSolve/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/SmallPkg_5Funcs/FullAnalyzer/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/SmallPkg_5Funcs/SolveOnly/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/SmallPkg_5Funcs/LowerAndSolve/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/MediumPkg_50Funcs/FullAnalyzer/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/MediumPkg_50Funcs/SolveOnly/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/MediumPkg_50Funcs/LowerAndSolve/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/LargePkg_200Funcs/FullAnalyzer/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/LargePkg_200Funcs/SolveOnly/NativeRust \
+            -allow-one-sided SafeErrAnalyzer/LargePkg_200Funcs/LowerAndSolve/NativeRust \
+            delta.csv
+          go run ./tools/ci/benchgate regress \
+            -min-samples 8 \
+            -metric sec/op=10 \
+            delta-rust.csv
 
       - name: Benchmark this revision (no base)
         if: env.BENCH_BASE == ''
@@ -724,8 +736,12 @@ jobs:
           GUSSETERR_WRITE_FRAME="$RUNNER_TEMP/bench.frame" go test -count=1 -run '^TestWriteBenchFrame$' ./internal/gusseterr
           test -s "$RUNNER_TEMP/bench.frame" || { echo "::error title=Benchmark frame missing::TestWriteBenchFrame wrote no frame to $RUNNER_TEMP/bench.frame"; exit 1; }
           GUSSETERR_BENCH_FRAME="$RUNNER_TEMP/bench.frame" go test -run '^$' -bench '^(BenchmarkSolvePackageAB|BenchmarkSolveFrameFile)$' -benchtime=250ms -benchmem -count=8 ./internal/gusseterr > new.txt
-          go test -run '^$' -bench '^BenchmarkShadowScan$' -benchtime=250ms -benchmem -count=8 ./passes/errcheck >> new.txt
+          go test -run '^$' -bench '^(BenchmarkShadowScan|BenchmarkSafeErrAnalyzer|BenchmarkSafeErrRealCorpusAB)$' -benchtime=250ms -benchmem -count=8 ./passes/errcheck >> new.txt
           go test -run '^$' -bench '^(BenchmarkBorrowMut|BenchmarkMove)$' -benchtime=250ms -benchmem -count=8 ./cap >> new.txt
+          cargo bench --manifest-path rust/Cargo.toml --locked -p gosree-errsolve --bench solver -- --rounds 8 | tee new-rust.txt
+          for arm in hubChain hubChainClosed hubLadder scatteredTwoChainPackage syntheticMixedCFG; do
+            grep -q "^BenchmarkSolver/${arm}[[:space:]]" new-rust.txt
+          done
 
       - name: Allocation gate
         if: success() || failure()
@@ -743,6 +759,9 @@ jobs:
             -max SolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset=8 \
             -max SolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset=16 \
             -max ShadowScan/N=100=400 \
+            -max SafeErrAnalyzer/LargePkg_200Funcs/SolveOnly/RustGusset=32 \
+            -max SafeErrAnalyzer/LargePkg_200Funcs/LowerOnly=20000 \
+            -max SafeErrRealCorpusAB/SolveOnly/RustGusset=256 \
             new.txt
 
       - name: Fail when nothing was compared

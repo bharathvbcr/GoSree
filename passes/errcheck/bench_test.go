@@ -23,17 +23,17 @@ type benchFixture struct {
 	frameBytes int
 }
 
-func benchEngineTag() string {
-	if gusseterr.NativeActive() {
-		return "NativeRust"
+func requireNative(b *testing.B) {
+	b.Helper()
+	if !gusseterr.NativeActive() {
+		b.Skip("native Rust Gusset engine inactive (CGO_ENABLED=0 or not Linux/macOS)")
 	}
-	return "FallbackGoOracle"
 }
 
-func reportBenchMetrics(b *testing.B, frameBytes int, includeEngine bool) {
+func reportBenchMetrics(b *testing.B, frameBytes int, includeRustLive bool) {
 	b.Helper()
 	b.ReportMetric(float64(frameBytes), "frame-B")
-	if includeEngine && gusseterr.NativeActive() {
+	if includeRustLive && gusseterr.NativeActive() {
 		b.ReportMetric(float64(gusseterr.RustAllocatedBytes()), "rust-live-B")
 	}
 }
@@ -228,7 +228,6 @@ func buildBenchFixture(b *testing.B, nFuncs int) *benchFixture {
 
 func BenchmarkSafeErrAnalyzer(b *testing.B) {
 	ctx := context.Background()
-	engine := benchEngineTag()
 	sizes := []struct {
 		name   string
 		nFuncs int
@@ -242,23 +241,47 @@ func BenchmarkSafeErrAnalyzer(b *testing.B) {
 	for _, tc := range sizes {
 		fx := buildBenchFixture(b, tc.nFuncs)
 
-		b.Run(tc.name+"/FullAnalyzer/"+engine, func(b *testing.B) {
-			b.ReportAllocs()
-			b.SetBytes(int64(fx.frameBytes))
-			for b.Loop() {
-				res, err := Analyzer.Run(fx.pass)
-				if err != nil {
-					b.Fatalf("Analyzer.Run failed: %v", err)
+		b.Run(tc.name+"/FullAnalyzer/GoOracle", func(b *testing.B) {
+			withSolver(gusseterr.SolveOracle, false, func() {
+				b.ReportAllocs()
+				b.SetBytes(int64(fx.frameBytes))
+				for b.Loop() {
+					res, err := Analyzer.Run(fx.pass)
+					if err != nil {
+						b.Fatalf("Analyzer.Run (GoOracle) failed: %v", err)
+					}
+					sum, ok := res.(*Summary)
+					if !ok || sum == nil {
+						b.Fatalf("unexpected summary type: %T", res)
+					}
+					if sum.UsedRustGusset {
+						b.Fatalf("UsedRustGusset = true, want false for GoOracle")
+					}
 				}
-				sum, ok := res.(*Summary)
-				if !ok || sum == nil {
-					b.Fatalf("unexpected summary type: %T", res)
+				reportBenchMetrics(b, fx.frameBytes, false)
+			})
+		})
+
+		b.Run(tc.name+"/FullAnalyzer/RustGusset", func(b *testing.B) {
+			requireNative(b)
+			withSolver(gusseterr.Solve, true, func() {
+				b.ReportAllocs()
+				b.SetBytes(int64(fx.frameBytes))
+				for b.Loop() {
+					res, err := Analyzer.Run(fx.pass)
+					if err != nil {
+						b.Fatalf("Analyzer.Run (RustGusset) failed: %v", err)
+					}
+					sum, ok := res.(*Summary)
+					if !ok || sum == nil {
+						b.Fatalf("unexpected summary type: %T", res)
+					}
+					if !sum.UsedRustGusset {
+						b.Fatalf("UsedRustGusset = false, want true for RustGusset")
+					}
 				}
-				if sum.UsedRustGusset != gusseterr.NativeActive() {
-					b.Fatalf("UsedRustGusset = %v, want %v", sum.UsedRustGusset, gusseterr.NativeActive())
-				}
-			}
-			reportBenchMetrics(b, fx.frameBytes, true)
+				reportBenchMetrics(b, fx.frameBytes, true)
+			})
 		})
 
 		b.Run(tc.name+"/LowerOnly", func(b *testing.B) {
@@ -274,7 +297,19 @@ func BenchmarkSafeErrAnalyzer(b *testing.B) {
 			reportBenchMetrics(b, fx.frameBytes, false)
 		})
 
-		b.Run(tc.name+"/SolveOnly/"+engine, func(b *testing.B) {
+		b.Run(tc.name+"/SolveOnly/GoOracle", func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(fx.frameBytes))
+			for b.Loop() {
+				if _, err := gusseterr.SolveOracle(ctx, fx.irFuncs); err != nil {
+					b.Fatalf("SolveOracle failed: %v", err)
+				}
+			}
+			reportBenchMetrics(b, fx.frameBytes, false)
+		})
+
+		b.Run(tc.name+"/SolveOnly/RustGusset", func(b *testing.B) {
+			requireNative(b)
 			b.ReportAllocs()
 			b.SetBytes(int64(fx.frameBytes))
 			for b.Loop() {
@@ -285,7 +320,21 @@ func BenchmarkSafeErrAnalyzer(b *testing.B) {
 			reportBenchMetrics(b, fx.frameBytes, true)
 		})
 
-		b.Run(tc.name+"/LowerAndSolve/"+engine, func(b *testing.B) {
+		b.Run(tc.name+"/LowerAndSolve/GoOracle", func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(fx.frameBytes))
+			for b.Loop() {
+				pb := newPackageBuilder(fx.pass, fx.funcs)
+				ir := pb.lowerAll()
+				if _, err := gusseterr.SolveOracle(ctx, ir); err != nil {
+					b.Fatalf("SolveOracle failed: %v", err)
+				}
+			}
+			reportBenchMetrics(b, fx.frameBytes, false)
+		})
+
+		b.Run(tc.name+"/LowerAndSolve/RustGusset", func(b *testing.B) {
+			requireNative(b)
 			b.ReportAllocs()
 			b.SetBytes(int64(fx.frameBytes))
 			for b.Loop() {
