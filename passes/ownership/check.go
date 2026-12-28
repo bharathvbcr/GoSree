@@ -74,17 +74,20 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 		return false
 	}
 	borrowEscaped := t.lent == nil && st.checkBorrowEscape(g, t)
-	// unproven: t registers a handler that may write what it shares, and SAFE008 says nothing of it.
-	unproven := false
+	// quiet: t registers handler, and SAFE008 says nothing of it.
+	quiet, isHandler := false, false
+	var handler spawnSite
 	if sp, ok := st.spawnOf(g.fnAt(t.instr), t.instr); ok && sp.Repeated && t.v == sp.fn && !borrowEscaped {
 		before := st.findings
-		unproven = !st.checkHandlerWrites(sp, t.pos) && st.findings == before
+		st.checkHandlerWrites(sp, t.pos)
+		quiet, isHandler, handler = st.findings == before, true, sp
 	}
 	if borrowEscaped && t.what != "captured by a goroutine" {
 		return true
 	}
 	n := g.val(t.v)
 	if n == nil {
+		st.checkStartedAgain(g, t)
 		return borrowEscaped
 	}
 	if st.frozenShared[n.Find()] {
@@ -132,7 +135,16 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 		if _, isSig := param.Type().Underlying().(*types.Signature); isSig && param.Parent() != nil {
 			for i, p := range param.Parent().Params {
 				if p == param && st.summary(param.Parent()).spawns(i) {
-					isForwardedCallback = true
+					// Who calls the function reports it, but for a literal that is checked in place: a call of it is no
+					// transfer. SAFE008 has looked at a handler.
+					switch {
+					case g.inlineCallee[param.Parent()] == nil:
+						isForwardedCallback = true
+					case isHandler:
+						isForwardedCallback = !quiet || st.writeOutOfSight(handler) == ""
+					case isTestingCall(t.instr, "Run"):
+						isForwardedCallback = true // it is waited for
+					}
 					break
 				}
 			}
@@ -155,11 +167,13 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 	}
 	if !borrowEscaped && len(foreign) == 0 && len(escape) == 0 {
 		st.checkSharedStart(g, t)
-		if v := g.capturedAround(t.instr, t.v); unproven && v != nil {
+		if v := g.capturedAround(t.instr, t.v); quiet && v != nil {
 			// As in a literal that is not inlined. The function around it owns the variable, and a handler shares
 			// it with every request.
-			st.report(t.pos, NotOwned, fmt.Sprintf("%s is %s but is not owned here: it may alias %s%s, which the handler may write",
-				what, t.what, describe(v), st.at(v.Pos())))
+			if may := st.unprovenWrite(handler); may != "" {
+				st.report(t.pos, NotOwned, fmt.Sprintf("%s is %s but is not owned here: it may alias %s%s%s",
+					what, t.what, describe(v), st.at(v.Pos()), may))
+			}
 		}
 	}
 	if t.kept && len(foreign) == 0 && len(escape) == 0 && !g.goesRound(reg) {
@@ -168,6 +182,42 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 	}
 	st.checkUseAfter(g, t, n, reg, reach)
 	return borrowEscaped
+}
+
+// checkStartedAgain reports a function that captured nothing, the parameter of a literal that is checked in place, if it
+// is started on a goroutine and used again, and may write a package variable with no report at the write:
+//
+//	run := func(f func()) { for range 2 { wg.Go(f) } }
+//	run(func() { inc := counter.Inc; inc() })
+func (st *state) checkStartedAgain(g *graph, t transfer) {
+	p, ok := t.v.(*ssa.Parameter)
+	if !ok || g.inlineCallee[p.Parent()] == nil {
+		return
+	}
+	if sp, isSpawn := st.spawnOf(g.fnAt(t.instr), t.instr); !isSpawn || sp.Repeated || sp.fn != t.v || isTestingCall(t.instr, "Run") {
+		return
+	}
+	targets, _ := st.passedFunctions(p, map[*ssa.Parameter]bool{})
+	written := ""
+	for _, target := range targets {
+		if written = st.globalWrittenBy(target.fn); written != "" {
+			break
+		}
+	}
+	if written == "" {
+		return
+	}
+	u, ok, _ := useAfterForGraph(g, t.instr, t.caseBlock, p, st.joins(g, t), nil, &st.useScratch, nil, nil)
+	if !ok {
+		return
+	}
+	cat, note := UseAfter, ""
+	if u.synced {
+		cat = UseAfterSynced
+		note = " (after a synchronisation point, but not one that joins the goroutine it was moved to)"
+	}
+	st.report(g.usePos(u, t), cat, fmt.Sprintf("%s is used after it was %s%s%s, and it may write package variable %s",
+		describe(p), t.what, st.at(t.pos), note, written))
 }
 
 func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]bool, reach transferReach) {
@@ -211,6 +261,7 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 	}
 	var joins joinSet
 	var skipUse func(ssa.Instruction, ssa.Value) bool
+	var quiet func(ssa.Instruction) bool // of forwardedUses
 	joinsReady := false
 	for _, w := range vals {
 		if t.freezesToImm && st.directInitOnlyGlobal(w) {
@@ -230,7 +281,16 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 					}
 				}
 			}
+			if quiet = st.forwardedUses(g, t, joins); quiet != nil {
+				skipUse = func(ins ssa.Instruction, _ ssa.Value) bool { return quiet(ins) }
+			}
 			joinsReady = true
+		}
+		// The walk below finds no use of w if all are quiet. Many calls in one function make it slow.
+		if refs := w.Referrers(); quiet != nil && refs != nil && !g.hasInlined() && !slices.ContainsFunc(*refs, func(r ssa.Instruction) bool {
+			return !quiet(r) && (r != t.instr || reach.after(r))
+		}) {
+			continue
 		}
 		var ignoreUse func(ssa.Instruction) bool
 		if t.lent != nil {
@@ -314,6 +374,12 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		if u.synced {
 			cat = UseAfterSynced
 			note = " (after a synchronisation point, but not one that joins the goroutine it was moved to)"
+		}
+		if t.byHelper {
+			if st.movedAt == nil {
+				st.movedAt = map[movedArg]bool{}
+			}
+			st.movedAt[movedArg{t.instr, t.index}] = true
 		}
 		st.report(g.usePos(u, t), cat, fmt.Sprintf("%s is used after it was %s%s%s",
 			describe(w), t.what, st.at(t.pos), note))
@@ -1327,7 +1393,7 @@ func (st *state) identifyCapturedBorrowsSpawn(g *graph, sp spawnSite) []captured
 // function's alias graph, covering direct captures, nested closures, struct tuples, and bound
 // method values.
 func (st *state) borrowsInClosureValue(g *graph, v ssa.Value) []capturedBorrow {
-	if g == nil || v == nil {
+	if g == nil || v == nil || !st.mayBorrow() {
 		return nil
 	}
 	var out []capturedBorrow
@@ -1384,6 +1450,12 @@ func (st *state) borrowsInClosureValue(g *graph, v ssa.Value) []capturedBorrow {
 		return out[i].vr.Pos() < out[j].vr.Pos()
 	})
 	return out
+}
+
+// mayBorrow reports whether the package marks a borrow anywhere, or can call a function of package cap that makes one.
+func (st *state) mayBorrow() bool {
+	return len(st.ix.MubVars)+len(st.ix.RobVars) > 0 ||
+		slices.ContainsFunc(st.pass.Pkg.Imports(), func(p *types.Package) bool { return p.Path() == annot.CapPkgPath })
 }
 
 type borrowCallKey struct {

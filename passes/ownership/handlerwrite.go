@@ -316,10 +316,51 @@ func holdsMemory(t types.Type) bool {
 	return !basic
 }
 
-// checkHandlerWrites reports SAFE008 for the handler registered at sp. It returns whether the handler was seen to
-// write no memory that it shares: each function it may be was found, and none of their summaries says that it writes
-// what this check found no write of.
-func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool) {
+// writeOutOfSight returns what the handler registered at sp is seen to write of the memory it shares although
+// checkHandlerWrites found no write (seenwrite.go), as the end of a message, or "".
+func (st *state) writeOutOfSight(sp spawnSite) string {
+	bodies, _ := st.handlerRoots(sp)
+	for _, h := range bodies {
+		for v := range h.roots {
+			if p, ok := v.(*ssa.Parameter); ok && st.writesSeenParam(h.fn, slices.Index(h.fn.Params, p)) {
+				return ", which the handler may write"
+			}
+			if fv, ok := v.(*ssa.FreeVar); ok && st.writesSeenFree(h.fn, slices.Index(h.fn.FreeVars, fv)) {
+				return ", which the handler may write"
+			}
+		}
+	}
+	for _, h := range bodies {
+		if g := st.globalWrittenBy(h.fn); g != "" {
+			return ", and the handler may write package variable " + g
+		}
+	}
+	return ""
+}
+
+// unprovenWrite is writeOutOfSight where the handler shares a variable of the function around the literal that registers
+// it. There a function that is not known, or a summary that says it writes, is enough.
+func (st *state) unprovenWrite(sp spawnSite) string {
+	bodies, all := st.handlerRoots(sp)
+	if !all {
+		return ", which the handler may write"
+	}
+	for _, h := range bodies {
+		sum := st.summary(h.fn)
+		for v := range h.roots {
+			if p, ok := v.(*ssa.Parameter); ok && sum.writes(slices.Index(h.fn.Params, p)) {
+				return ", which the handler may write"
+			}
+			if fv, ok := v.(*ssa.FreeVar); ok && sum.writesFree(slices.Index(h.fn.FreeVars, fv)) {
+				return ", which the handler may write"
+			}
+		}
+	}
+	return st.writeOutOfSight(sp)
+}
+
+// checkHandlerWrites reports SAFE008 for the handler registered at sp.
+func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) {
 	walk := st.summaryWalk()
 	before := walk.total
 	shared := map[frame]map[ssa.Value]string{}
@@ -332,17 +373,10 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 	// per value scanned a function with a hundred shared parameters a hundred times.
 	var queue []frame
 	queued := map[frame]bool{}
-	bodies, proven := st.handlerRoots(sp)
+	bodies, _ := st.handlerRoots(sp)
+	started := map[*ssa.Function]bool{}
 	for _, h := range bodies {
-		sum := st.summary(h.fn)
-		for v := range h.roots {
-			if i := slices.IndexFunc(h.fn.Params, func(p *ssa.Parameter) bool { return p == v }); i >= 0 && sum.writes(i) {
-				proven = false
-			}
-			if j := slices.IndexFunc(h.fn.FreeVars, func(fv *ssa.FreeVar) bool { return fv == v }); j >= 0 && sum.writesFree(j) {
-				proven = false
-			}
-		}
+		started[h.fn] = true
 		if start := (frame{fn: h.fn}); len(h.roots) > 0 {
 			shared[start] = h.roots
 			queue = append(queue, start)
@@ -350,7 +384,7 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 		}
 	}
 	if len(queue) == 0 {
-		return proven
+		return
 	}
 	add := func(fr frame, v ssa.Value, desc string) {
 		if shared[fr] == nil {
@@ -409,6 +443,10 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 		queued[cur] = false
 		fn := cur.fn
 		at := func(ins ssa.Instruction) token.Pos { return cur.at(ins, regPos) }
+		// safe reports whether ins may write the shared memory v points to: see handleronce.go.
+		safe := func(ins ssa.Instruction, v ssa.Value) bool {
+			return !started[fn] && st.lockedWrite(fn, ins, v) || st.onceWrite(fn, v)
+		}
 		into := func(callee *ssa.Function, ins ssa.Instruction) frame { return cur.into(callee, ins, regPos) }
 		// Guarded memory found inside new memory (a copy of a guarded list, say) is left to SAFE009.
 		// Where v itself is guarded memory the caller has decided that already.
@@ -493,7 +531,7 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 				if _, guarded := st.slotOf(acc.addr); guarded {
 					return // SAFE009 checks guarded memory at every access
 				}
-				if desc, ok := root(acc.addr); ok && once(at(ins)) {
+				if desc, ok := root(acc.addr); ok && !safe(ins, acc.addr) && once(at(ins)) {
 					st.report(at(ins), HandlerWrite, fmt.Sprintf(
 						"%s is written here by a handler registered with %s%s, which shares it with every concurrent request",
 						desc, sp.via, st.at(regPos)))
@@ -588,7 +626,19 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 			for _, t := range targets {
 				callee := t.fn
 				if len(callee.Blocks) == 0 || !st.followable(callee) {
-					st.checkCalleeWrites(at(ins), cc, callee, func(v ssa.Value) (string, bool) { return given(v, ins) }, sp, regPos, once)
+					sum := st.summary(callee)
+					st.checkCalleeWrites(at(ins), cc, callee, func(v ssa.Value) (string, bool) {
+						desc, ok := given(v, ins)
+						// What the callee keeps it may write later.
+						kept := false
+						for i, a := range cc.Args {
+							kept = kept || a == v && sum.leaks(i)
+						}
+						if ok && !kept && safe(ins, v) {
+							return "", false
+						}
+						return desc, ok
+					}, sp, regPos, once)
 					continue
 				}
 				for i, a := range cc.Args {
@@ -613,7 +663,6 @@ func (st *state) checkHandlerWrites(sp spawnSite, regPos token.Pos) (proven bool
 			"the write check of the handler registered with %s stopped after scanning %d function bodies with shared memory still to follow, so a write to memory the handler shares with every concurrent request may be unreported",
 			sp.via, steps))
 	}
-	return proven
 }
 
 // sharedClosureWrites reports whether a called value that leads back to shared memory (one of
@@ -852,7 +901,9 @@ func (st *state) handlerRoots(sp spawnSite) (out []handlerBody, all bool) {
 		}
 		seen[v] = true
 		switch x := v.(type) {
-		case *ssa.Function, *ssa.Const:
+		case *ssa.Const:
+		case *ssa.Function:
+			add(x, map[ssa.Value]string{}) // it captured nothing, but may use package variables
 		case *ssa.ChangeType:
 			resolve(x.X)
 		case *ssa.Phi:
@@ -896,6 +947,13 @@ func (st *state) handlerRoots(sp spawnSite) (out []handlerBody, all bool) {
 					resolve(st.Val)
 				}
 			default:
+				if vals, ok := st.heldAtInit(x); ok {
+					all = all && len(vals) > 0
+					for _, val := range vals {
+						resolve(val)
+					}
+					return
+				}
 				// A field, say. What another value stands for is only taken from an answer that is complete.
 				leaves, incomplete := st.ask().origins(x.Parent(), x)
 				if incomplete || len(leaves) == 0 {

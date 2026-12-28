@@ -299,6 +299,12 @@ func TestCallersThatAskForAnyTargetAreListed(t *testing.T) {
 // walkBounds lists every fixed number in this package that can end a walk or a fixpoint before it
 // is done, as "function: bound", with what the code does when the number is reached.
 var walkBounds = map[string]string{
+	"onlyInOnce: maxOnceCalls":                         "the write is not taken to be in a sync.Once: errs toward reporting",
+	"afterOnce: maxOnceCalls":                          "the use is not taken to come after a Do: errs toward reporting",
+	"does: maxOnceCalls":                               "as afterOnce",
+	"does: maxHeldPlace":                               "a write that a function makes through a pointer that long is not said to be one: SAFE004 for a filled result may be missing, as it was before that rule (tests/stress/FINDINGS.md)",
+	"own: maxNewSteps":                                 "the memory is not taken for new: SAFE008 for the write in the Do, as without that rule",
+	"stays: maxNewSteps":                               "the memory is not taken for new: SAFE008 for the write in the Do, as without that rule",
 	"handsOut: depth > 3":                              "the function value is taken to hand out what it captured: errs toward reporting a broken promise",
 	"handovers: handoverLimit":                         "the function is taken to hand over nothing: a race with what it hands over is not reported, as only one that is certain is (TestHandoverLimit)",
 	"addTouches: touchLimit":                           "uses past that many are left out: a race with one of them is not reported, as only one that is certain is",
@@ -312,6 +318,15 @@ var walkBounds = map[string]string{
 	"releaseSummaries: maxReleaseSteps":                "the summary is cut to that many steps and the release is taken as one that may happen: errs toward reporting (docs/RULES.md)",
 	"releaseSummaries: maxReleasesPerFn":               "past that many releases the function is taken to release: errs toward reporting (docs/RULES.md)",
 	"acquireSummaries: maxAcquireRounds":               "the acquisition is not credited: errs toward reporting (docs/RULES.md)",
+	"walk: seenBodyLimit":                              "no write is found in the bodies not gone into, and no report is made that rests on one: errs toward silence, as all of seenwrite.go does",
+	"seenWrite: seenBodyLimit":                         "the bodies gone into are not remembered as free of writes",
+	"seenWrite: seenTotalLimit":                        "as seenBodyLimit",
+	"findReach: seenStepLimit":                         "the address is not taken to lead to shared memory: errs toward silence",
+	"findReach: seenTotalLimit":                        "as seenStepLimit, and all that the search asks after that",
+	"funcAt: seenStepLimit":                            "the function value is taken as unknown; only a variable that is set from itself (f = f) is meant to get here",
+	"held: seenStepLimit":                              "as in funcAt, for the type of an interface value",
+	"returns: seenResultDepth":                         "what the call returns is taken as unknown: errs toward silence",
+	"funcAt: seenFuncDepth":                            "the function value is taken as unknown, and what it writes is not seen: errs toward silence",
 	"sharedLoadExempt: for range 16":                   "only the search for a reason not to check the write stops (a shareable type, a guarded field); the write is then checked like any other, so past 16 steps the check reports more, never less",
 	"sharedParts: sharedPartBudget":                    "the whole value is taken to be shared, not only the parts found: errs toward reporting",
 	"foldParts: sharedPartBudget":                      "as sharedParts",
@@ -334,6 +349,13 @@ var walkBounds = map[string]string{
 	"useAfterVirtual: useAfterStepBudget":              "returns cut=true with any use found so far, and checkUseAfter reports SAFE003-incomplete at the transfer",
 	"computeSummaries: summaryIterBudget":              "gives the function the pessimistic summary, re-queues its readers and reports SAFE002-incomplete at the function",
 	"strictSummary: maxStrictRounds":                   "no literal counts as only called, so what it captured is taken to go where it goes: errs toward reporting a broken promise",
+	"heldPlaces: maxHeldSteps":                         "the results are taken to hold nothing: a function that is run on several goroutines and writes what is in them is then not reported (writesFilled). Nothing says so, as for a getter whose stores are not all seen; heldPlaces answers only what it sees",
+	"of: maxHeldSteps":                                 "as heldPlaces",
+	"stores: maxHeldSteps":                             "as heldPlaces",
+	"sameForAll: maxHeldSteps":                         "the index is taken as one that is another for each caller, and what is there does not count: as heldPlaces",
+	"all: maxHeldPlaces":                               "the fields past the 32nd that lead to memory are left out: as heldPlaces",
+	"stored: maxHeldPlaces":                            "as all",
+	"elem: for range 4":                                "not a walk: a pointer to a map of pointers to a type is the longest type that is looked for",
 	"GobDecode: for range 4":                           "not a walk: a function fact holds four lists of bits and each is decoded",
 }
 

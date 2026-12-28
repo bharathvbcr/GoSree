@@ -52,13 +52,24 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"no strict":        append(append([]byte{}, factPrefix...), 0, factStrict, 0),
 		"strict value":     append(append([]byte{}, factPrefix...), 0, factStrict, 1, 4),
 		"huge strict":      append(append(append([]byte{}, factPrefix...), 0, factStrict), huge...),
-		"no handovers":     append(append([]byte{}, factPrefix...), 0, factHandovers, 0, 0),
-		"handover path":    append(append([]byte{}, factPrefix...), 0, factHandovers, 1, 0, 0, 1, 0, 9, 0),
-		"started cut":      append(append([]byte{}, factPrefix...), 0, factHandovers, 0, 1, 0, 1),
-		"started write":    append(append([]byte{}, factPrefix...), 0, factHandovers, 0, 1, 0, 2, 0),
-		"started path":     append(append([]byte{}, factPrefix...), 0, factHandovers, 0, 1, 0, 1, 9),
-		"handover cut":     append(append([]byte{}, factPrefix...), 0, factHandovers, 1, 0, 1),
-		"huge handovers":   append(append(append([]byte{}, factPrefix...), 0, factHandovers), huge...),
+		"no forwards":      append(append([]byte{}, factPrefix...), 0, factForwards, 0, 0),
+		"forwards count":   append(append([]byte{}, factPrefix...), 0, factForwards, 2, 0, 0, 0, 1),
+		"forward cut":      append(append([]byte{}, factPrefix...), 0, factForwards, 1, 0, 2, 'G', 'o', 0),
+		"forward name":     append(append([]byte{}, factPrefix...), 0, factForwards, 1, 0, 9, 'G', 0, 1),
+		"forward too big":  append(append([]byte{}, factPrefix...), 0, factForwards, 1, 0xff, 0xff, 0xff, 0x7f, 0, 0, 1),
+		"forward path":     append(append([]byte{}, factPrefix...), 0, factForwards, 1, 0, 0, 5, 1, 9, 0),
+		"forward no path":  append(append([]byte{}, factPrefix...), 0, factForwards, 1, 0, 0, 5, 1, 0, 0),
+		"path not sure":    append(append([]byte{}, factPrefix...), 0, factForwards, 1, 0, 0, 4, 1, 1, '*', 0),
+		"huge forwards":    append(append(append([]byte{}, factPrefix...), 0, factForwards), huge...),
+		"no started":       append(append([]byte{}, factPrefix...), 0, factForwards, 1, 1, 0, 0, 0),
+		"started cut":      append(append([]byte{}, factPrefix...), 0, factForwards, 0, 1, 0, 1),
+		"started write":    append(append([]byte{}, factPrefix...), 0, factForwards, 0, 1, 0, 2, 0),
+		"started path":     append(append([]byte{}, factPrefix...), 0, factForwards, 0, 1, 0, 1, 9),
+		"huge started":     append(append(append([]byte{}, factPrefix...), 0, factForwards, 0), huge...),
+		"no held":          append(append([]byte{}, factPrefix...), 0, factProven, 1, 1, factHeld, 0),
+		"held cut":         append(append([]byte{}, factPrefix...), 0, factProven, 1, 1, factHeld, 1, 0, 1, 2, '*'),
+		"huge held":        append(append(append([]byte{}, factPrefix...), 0, factProven, 1, 1, factHeld), huge...),
+		"held alone":       append(append([]byte{}, factPrefix...), 0, factStores, 1, 1, factHeld, 1, 0, 1, 1, '*'),
 		"no results":       append(append([]byte{}, factPrefix...), 0, factGlobalResult, 0),
 		"results cut":      append(append([]byte{}, factPrefix...), 0, factGlobalResult, 2),
 		"no stores":        append(append([]byte{}, factPrefix...), 0, factStores, 0),
@@ -70,6 +81,12 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"pairs cut":        append(append([]byte{}, factPrefix...), 0, factTogether, 1, 0),
 		"no apart pairs":   append(append([]byte{}, factPrefix...), 0, factTogether, 1, 0, 0),
 		"left over result": append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, 0),
+		"no last flags":    append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, 0),
+		"last flag":        append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, 1<<3, 1, 0, 0),
+		"last flags alone": append(append([]byte{}, factPrefix...), 0, factStores, 1, 1, factOwnFields, 1, 0, 0),
+		"no own fields":    append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, factOwnFields, 0),
+		"own fields cut":   append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, factOwnFields, 1, 0),
+		"own field huge":   append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, factOwnFields, 1, 0, 0xff, 0xff, 0xff, 0x7f),
 		"empty":            {},
 		"flags only":       {0},
 	}
@@ -88,6 +105,8 @@ func TestGlobalVarFactDecodeRoundTripAndCorrupt(t *testing.T) {
 		{Guarded: true, GuardName: "Mu"},
 		{Unsafe: true},
 		{Guarded: true, Unsafe: true, GuardName: "mu"},
+		{Reset: true},
+		{Loose: true},
 	}
 	for _, want := range valid {
 		raw, err := want.GobEncode()
@@ -109,7 +128,7 @@ func TestGlobalVarFactDecodeRoundTripAndCorrupt(t *testing.T) {
 		"flags only":     {1},
 		"truncated name": {1, 5, 'a', 'b'},
 		"trailing byte":  {1, 0, 99},
-		"unknown flag":   {4, 0},
+		"unknown flag":   {16, 0},
 		"huge length":    append([]byte{1}, huge...),
 		"2^20 length":    {1, 0x80, 0x80, 0x40},
 	}
@@ -127,8 +146,11 @@ func TestGlobalVarFactDecodeRoundTripAndCorrupt(t *testing.T) {
 func FuzzFuncFactDecode(f *testing.F) {
 	seeds := []*FuncFact{
 		{},
-		{Leaks: []bool{true, true}, Handovers: []handover{{target: 1, slot: 2, arg: 0}, {target: 0, slot: 0, arg: 1, method: "Go", path: ".1;"}}, Started: []startedUse{{1, touch{path: ".0;", write: true}}}},
+		{Leaks: []bool{true, true}, CallForwards: []CallForwardRule{{TargetParam: 1, Slot: 2, Path: ".1;", Sure: true}, {MethodName: "Go", ArgParam: 1}}, Started: []startedUse{{1, touch{path: ".0;", write: true}}}},
 		{Fresh: true, Unknown: true, Leaks: []bool{true, false, true}, Writes: []bool{true}, GlobalResult: []bool{false, true}, Stores: []bool{true}, Together: []ParamPair{{0, 0}, {0, 2}}, Apart: []ParamPair{{0, 1}}},
+		{GlobalResult: []bool{true}, OwnFields: []ParamPair{{0, 1}, {0, 300}}},
+		{GlobalResult: []bool{false, true}, OwnFields: []ParamPair{{1, 2}}, Proven: []byte{provenNoKeep}},
+		{GlobalResult: []bool{true}, OwnFields: []ParamPair{{0, 1}}, Proven: []byte{1}, Held: []HeldPlace{{Path: "*", From: 1}}},
 		{
 			Leaks: []bool{true, false, false, true, false, false, false, false, true}, Iso: []bool{false, true},
 			Spawns: []bool{false, false, true}, FreshResult: []bool{true, false}, Writes: []bool{true, false, true},
@@ -140,7 +162,8 @@ func FuzzFuncFactDecode(f *testing.F) {
 		},
 		{Starts: []startEffect{{callback: 1, sync: 0, field: "wg"}, {callback: 200, sync: 3}}},
 		{Leaks: []bool{true}, Waits: []waitEffect{{sync: 0, field: "wg"}, {sync: 1}}},
-		{Moves: []bool{true}, Starts: []startEffect{{callback: 1}}},
+		{Moves: []bool{true}, CallForwards: []CallForwardRule{{TargetParam: 0, Slot: 1, ArgParam: 2, Sure: true}, {TargetParam: 2, MethodName: "Go", ArgParam: 1}}, Starts: []startEffect{{callback: 1}}},
+		{Leaks: []bool{true}, Proven: []byte{1}, Held: []HeldPlace{{Path: "*.1", From: 1}, {Result: 1, From: 1 << 63}}},
 	}
 	for _, s := range seeds {
 		raw, err := s.GobEncode()
@@ -217,4 +240,28 @@ func FuzzGlobalVarFactDecode(f *testing.F) {
 			t.Fatalf("round trip changed GlobalVarFact:\n first %+v\nsecond %+v", first, second)
 		}
 	})
+}
+
+// A fact of before OwnFields has nothing after what it says of the results, and one cut there reads the same. The result
+// then counts as a package variable whole, as it did.
+func TestFuncFactWithoutLastFlags(t *testing.T) {
+	want := &FuncFact{GlobalResult: []bool{true}, Stores: []bool{true}, OwnFields: []ParamPair{{0, 1}}}
+	raw, err := want.GobEncode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := 0
+	for n := range raw {
+		got := &FuncFact{OwnFields: []ParamPair{{5, 5}}}
+		if got.GobDecode(raw[:n]) != nil {
+			continue
+		}
+		accepted++
+		if got.OwnFields != nil {
+			t.Errorf("cut at %d: read OwnFields %v", n, got.OwnFields)
+		}
+	}
+	if accepted != 2 { // before the second flags byte, and before the last
+		t.Errorf("%d cuts were accepted, want 2", accepted)
+	}
 }

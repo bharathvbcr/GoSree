@@ -839,6 +839,23 @@ func it(y func(int) bool)     { y(1) }
 
 func With(m map[string]int) func(*View) { return func(v *View) { v.Labels = m } }
 
+type setter interface{ Set(m map[string]int) }
+type tagger interface{ SetTags(t []string) }
+type adder interface{ AddTags(t []string) }
+type labeler interface{ Get() map[string]int }
+type filler interface{ FillView(v *View) }
+
+func (v *View) AddTags(t []string)    { v.Tags = append(v.Tags, t...) }
+func (c *Config) Get() map[string]int { return c.Labels }
+func (c *Config) FillView(v *View)    { v.Labels = c.Labels }
+
+func apply(s setter, m map[string]int)    { s.Set(m) }
+func applyFar(v *View, m map[string]int)  { apply(v, m) }
+func applyTags(t tagger, tags []string)   { t.SetTags(tags) }
+func applyCopy(a adder, tags []string)    { a.AddTags(tags) }
+func applyOption(v *View, o func(*View))  { o(v) }
+func collect(v *View, c *Config)          { v.MM = maps.Collect(maps.All(c.MM)) }
+
 func FillIn(v *View, c *Config)          { func() { v.Labels = c.Labels }() }
 func fillFar(v *View, c *Config)         { FillIn(v, c) }
 func fillPtr(v **View, c *Config)        { func() { *v = &View{Labels: c.Labels} }() }
@@ -910,6 +927,21 @@ func (c *Config) p3(n int) *View { if n > 1 { return c.q3(n - 1) }; v := &View{}
 		`return func(c *Config) *View { return &View{Labels: c.Labels} }(c)`,
 		`w := func() *View { return &View{Tags: append([]string{}, c.Tags...)} }(); w.Labels = c.Labels; return &View{Next: w}`,
 		`w := func() *View { w := &View{Tags: append([]string{}, c.Tags...)}; w.Set(c.Labels); return w }(); return &View{Next: w}`,
+		// What the literal does, it does by a method of an interface.
+		`v := &View{}; func() { apply(v, c.Labels) }(); return v`,
+		`v := &View{}; func() { applyFar(v, c.Labels) }(); return v`,
+		`v := &View{}; for range slices.Values(c.Tags) { apply(v, c.Labels) }; return v`,
+		`v := &View{}; func() { var s setter = v; s.Set(c.Labels) }(); return v`,
+		`v := &View{}; func() { applyTags(v, c.Tags) }(); return v`,
+		`v := &View{}; func() { var l labeler = c; v.Labels = l.Get() }(); return v`,
+		`v := &View{}; func() { var f filler = c; f.FillView(v) }(); return v`,
+		// By an option, or an iterator, in a helper.
+		`v := &View{}; func() { applyOption(v, With(c.Labels)) }(); return v`,
+		`v := &View{}; func() { collect(v, c) }(); return v`,
+		// The iterator hands out the memory.
+		`v := &View{}; for _, m := range maps.All(c.MM) { v.Labels = m }; return v`,
+		`v := &View{}; for m := range maps.Values(c.MM) { v.L = append(v.L, m) }; return v`,
+		`v := &View{}; func() { for m := range maps.Values(c.MM) { v.L = append(v.L, m) } }(); return v`,
 	}
 	copied := []string{
 		`v := &View{}; func() { v.Tags = append([]string{}, c.Tags...) }(); return v`,
@@ -937,6 +969,13 @@ func (c *Config) p3(n int) *View { if n > 1 { return c.q3(n - 1) }; v := &View{}
 		`v := &View{}; FillCopy(v, c); return v`,
 		`v := &View{}; fillGrown(v, c); return v`,
 		`return func(c *Config) *View { return &View{Tags: append([]string{}, c.Tags...)} }(c)`,
+		`v := &View{}; func() { applyCopy(v, c.Tags) }(); return v`,
+		`v := &View{}; func() { var a adder = v; a.AddTags(c.Tags) }(); return v`,
+		`v := &View{}; func() { var l labeler = c; v.N = len(l.Get()) }(); return v`,
+		`v := &View{Labels: map[string]int{"a": 1}}; func() { maps.DeleteFunc(v.Labels, func(k string, _ int) bool { return c.Labels[k] == 0 }) }(); return v`,
+		`v := &View{Labels: map[string]int{}}; for k, n := range maps.All(c.Labels) { v.Labels[k] = n }; return v`,
+		`v := &View{}; for _, m := range maps.All(c.MM) { v.L = append(v.L, maps.Clone(m)) }; return v`,
+		`v := &View{}; for _, m := range maps.All(c.MM) { v.N += len(m) }; return v`,
 		// A store by the function itself.
 		`v := &View{}; fill(v, c); return v`,
 	}
@@ -977,6 +1016,6 @@ func (g *G) deep() *conf.View    { g.mu.Lock(); defer g.mu.Unlock(); return view
 	noFacts := func(src string) string { // the facts of exported functions are not what is asked here
 		return strings.ReplaceAll(strings.ReplaceAll(src, "View0_", "view0_"), "View1_", "view1_")
 	}
-	near = strings.NewReplacer("Set(", "set(", "SetTags(", "setTags(", "Z()", "z()", "FillIn(", "fillIn(", "FillCopy(", "fillCopy(", "With(", "with(").Replace(noFacts(near))
+	near = strings.NewReplacer("Set(", "set(", "SetTags(", "setTags(", "AddTags(", "addTags(", "FillView(", "fillView(", "Get()", "get()", "Z()", "z()", "FillIn(", "fillIn(", "FillCopy(", "fillCopy(", "With(", "with(").Replace(noFacts(near))
 	runFiles(t, map[string]string{"conf/conf.go": conf, "mid/mid.go": mid, "a/a.go": near, "b/b.go": far}, "a", "b")
 }

@@ -3,6 +3,7 @@ package ownership
 import (
 	"go/token"
 	"go/types"
+	"maps"
 	"slices"
 	"strings"
 
@@ -86,6 +87,10 @@ const (
 	// (fillsArgument).
 	provenOpaque   = provenRunNoWrite
 	provenNoReturn = provenRunNoKeep
+
+	// writesGlobal is of the one byte behind all of these, which is there only if this holds: the function is seen to
+	// write a package variable of its package (globalWrittenBy).
+	writesGlobal = 1
 )
 
 // provenResults are the bits about results for the effect e.
@@ -111,6 +116,9 @@ func (st *state) paramEffect(fn *ssa.Function, i int, use memUse) memEffect {
 	use = use.strongest()
 	if use == useOpaque {
 		if e, ok := errorEffect(fn); ok {
+			if st.errorMethodsWrite(calledByStd[ssaFuncObj(fn).Pkg().Path()]...) {
+				return effectAll
+			}
 			return e
 		}
 	}
@@ -121,7 +129,7 @@ func (st *state) paramEffect(fn *ssa.Function, i int, use memUse) memEffect {
 }
 
 // errorEffect returns what fn may do with an error, or with a value that holds some, if fn is an exported function of a
-// package that only prints, compares and wraps them. It calls their methods, which are taken to be reads.
+// package that only prints, compares and wraps them. It calls their methods: see errorMethodsWrite.
 // errors.As stores the error in its other argument (effectWalk.call).
 func errorEffect(fn *ssa.Function) (memEffect, bool) {
 	obj := ssaFuncObj(fn)
@@ -297,6 +305,9 @@ func (st *state) proven(fn *ssa.Function, s *summary) []byte {
 			out[i] |= bits(st.paramEffect(fn, i, useClosure)) * provenRunNoWrite
 		}
 	}
+	if !isStdPath(st.pass.Pkg.Path()) && st.globalWrittenBy(fn) != "" {
+		return append(out, writesGlobal)
+	}
 	some := func(b byte) bool { return b != 0 }
 	if !slices.ContainsFunc(out[n:], some) {
 		out = out[:n]
@@ -325,6 +336,11 @@ type effectWalk struct {
 	// what was found, for each instruction.
 	g  *graph
 	at map[ssa.Instruction]memEffect
+	// into has the values that intoKnown said yes to, for each holder. That stays so.
+	into map[memUse]map[ssa.Value]bool
+	// lists has the answers of loadedLocal, by their first element, that this call of putIn has gone through. All loads
+	// of one variable have the same.
+	lists map[*ssa.Value]bool
 }
 
 // run follows the marked values to the end.
@@ -731,8 +747,16 @@ func (st *state) opaqueEffects(g *graph, reg map[*node]bool) map[ssa.Instruction
 					}
 					return
 				}
-				if leads(x.Type()) != 0 && st.callEffect(g, fn, x.Common(), reg)&(effectReturn|effectReturnOpaque) != 0 {
+				_, value := x.Call.Value.(*ssa.Call)
+				value = value && !in(x) && !st.cls.Shareable(x.Type())
+				if leads(x.Type()) == 0 && !value {
+					return
+				}
+				if e := st.callEffect(g, fn, x.Common(), reg); e&(effectReturn|effectReturnOpaque) != 0 {
 					read(x)
+					if value && e&effectReturn != 0 {
+						w.mark(x, useShared) // the graph does not join what comes out of a function that another one returned
+					}
 				}
 			}
 		})
@@ -755,9 +779,20 @@ func (w *effectWalk) write(addr ssa.Value) {
 // where dst is new memory of this function, all of whose uses are then followed too, or where dst is what the
 // function was given.
 func (w *effectWalk) putIn(dst ssa.Value, use memUse) {
-	if !w.intoKnown(dst, holderOf(use), map[ssa.Value]bool{}) {
+	holder, seen := holderOf(use), map[ssa.Value]bool{}
+	w.lists = map[*ssa.Value]bool{}
+	if !w.intoKnown(dst, holder, seen) {
 		w.found |= effectKeep
+		return
 	}
+	if w.into == nil {
+		w.into = map[memUse]map[ssa.Value]bool{}
+	}
+	if w.into[holder] == nil {
+		w.into[holder] = seen
+		return
+	}
+	maps.Copy(w.into[holder], seen)
 }
 
 // holderOf returns what new memory has to do with the memory asked about once a value that use is of is in it.
@@ -771,7 +806,7 @@ func holderOf(use memUse) memUse {
 // intoKnown marks the memory that dst leads to as holder, which holderOf returned, and reports whether that is all
 // of it.
 func (w *effectWalk) intoKnown(dst ssa.Value, holder memUse, seen map[ssa.Value]bool) bool {
-	if seen[dst] {
+	if seen[dst] || w.into[holder][dst] {
 		return true
 	}
 	seen[dst] = true
@@ -813,6 +848,12 @@ func (w *effectWalk) intoKnown(dst ssa.Value, holder memUse, seen map[ssa.Value]
 		return true
 	case *ssa.UnOp:
 		vals, ok := w.st.loadedLocal(nil, x)
+		if ok && len(vals) > 0 {
+			if w.lists[&vals[0]] {
+				return true
+			}
+			w.lists[&vals[0]] = true
+		}
 		return ok && !slices.ContainsFunc(vals, func(v ssa.Value) bool { return !w.intoKnown(v, holder, seen) })
 	case *ssa.Call:
 		if b, ok := x.Call.Value.(*ssa.Builtin); ok && b.Name() == "append" {
@@ -930,11 +971,15 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 	} else if use := w.uses[cc.Value]; use&^(useClosure|useOpaque) != 0 {
 		e = effectAll // a method of an interface value, or a function value, that leads to the memory
 	} else if use&useOpaque != 0 {
-		if e = effectReturnOpaque; cc.IsInvoke() && !onlyAsks(cc) {
+		if e = effectReturnOpaque; cc.IsInvoke() && (!onlyAsks(cc) || w.st.errorMethodsWrite(cc.Method.Name())) {
 			e = effectAll
 		}
 	}
 	if len(cc.Args) > 1 && w.uses[cc.Args[0]] == useOpaque && isErrorsAs(callee) {
+		if w.st.errorMethodsWrite(calledByStd["errors"]...) {
+			w.found = effectAll
+			return effectAll
+		}
 		// The error is stored in the variable of the caller that the other argument points to.
 		use := useShared
 		if b, ok := cc.Args[1].(*ssa.MakeInterface); ok {
@@ -949,6 +994,8 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 		use := w.uses[a]
 		switch {
 		case use == 0 || w.st.locksOnly(callee, a):
+		case i == 0 && result != nil && len(*result.Referrers()) == 0 && putsInContainer(callee):
+			// It is no write to the value, and what Swap and LoadOrStore hand back is not used.
 		case i == 0 && loadsAtomically(callee):
 			e |= effectReturn
 		case cc.IsInvoke() || callee == nil:
@@ -967,7 +1014,7 @@ func (w *effectWalk) call(cc *ssa.CallCommon, result ssa.Value) memEffect {
 }
 
 // onlyAsks reports whether the interface method that cc calls takes nothing and returns something, as Error, Unwrap
-// and Timeout do. Such a method is taken to be a read.
+// and Timeout do. Such a method is a read unless errorMethodsWrite holds for it.
 func onlyAsks(cc *ssa.CallCommon) bool {
 	sig := cc.Signature()
 	return sig.Params().Len() == 0 && sig.Results().Len() > 0
