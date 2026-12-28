@@ -292,8 +292,9 @@ next:
 	}
 }
 
-// onlyIfThere reports whether cond asks if there is something that can be waited for: whether an argument of call is nil
-// or has another method, or whether the slice or map that it is an element of is empty.
+// onlyIfThere reports whether cond asks if there is something that can be waited for: whether something is nil that is no
+// error, such as the pool, where that is a field too, or a channel that call returned, whether an argument of call has
+// another method, or whether the slice or map that it is an element of is empty.
 func (st *state) onlyIfThere(cond ssa.Value, call *ssa.Call) bool {
 	from := func(v ssa.Value) ssa.Value {
 		for {
@@ -336,7 +337,7 @@ func (st *state) onlyIfThere(cond ssa.Value, call *ssa.Call) bool {
 		return ok && same(assert.X)
 	case *ssa.BinOp:
 		for _, v := range []ssa.Value{x.X, x.Y} {
-			if isNilCheck(x, v) && same(v) {
+			if isNilCheck(x, v) && (same(v) || !mayBeError(v.Type())) {
 				return true
 			}
 			if c, ok := v.(*ssa.Call); ok {
@@ -352,7 +353,8 @@ func (st *state) onlyIfThere(cond ssa.Value, call *ssa.Call) bool {
 // waitUntil returns the blocks where the sides of the branch at the end of b have met, if one of them may wait before.
 func (st *state) waitUntil(f *handoverFlow, b *ssa.BasicBlock) []bool {
 	n := len(f.fn.Blocks)
-	one, other := blocksFrom(f.fn, b.Succs[:1], nil), blocksFrom(f.fn, b.Succs[1:], nil)
+	again := func(x *ssa.BasicBlock) bool { return x == b } // in the next turn of a loop each side leads to the other
+	one, other := blocksFrom(f.fn, b.Succs[:1], again), blocksFrom(f.fn, b.Succs[1:], again)
 	both, waits := make([]bool, n), false
 	for i, x := range f.fn.Blocks {
 		both[i] = one[i] && other[i]

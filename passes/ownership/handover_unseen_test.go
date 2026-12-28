@@ -1956,3 +1956,140 @@ func r03() {
 	defer cleanup()
 	analysistest.Run(t, dir, Analyzer, "handed/failed")
 }
+
+// What is only waited for if it is not nil is taken to be waited for, whatever the pool is held in, and so is a channel
+// that the call returned. Functions c.. have no race and those named r.. have one, as go test -race says.
+func TestWaitIfNotNil(t *testing.T) {
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"handed/chlib/l.go": `package chlib
+
+import "sync"
+
+type J struct {
+	Mu sync.Mutex
+	N  int
+}
+
+type Putter interface{ Put(*J) }
+type Starter interface{ Start(*J) <-chan struct{} }
+
+func Put(p Putter, j *J)                      { p.Put(j) }
+func Start(s Starter, j *J) <-chan struct{} { return s.Start(j) }
+func Run(start func(func()), f func())        { start(f) }
+`,
+		"handed/chown/o.go": `package chown
+
+import (
+	"sync"
+
+	"handed/chlib"
+)
+
+type Pool struct{ WG sync.WaitGroup }
+
+func (p *Pool) Put(j *chlib.J) { p.WG.Add(1); go func() { defer p.WG.Done(); j.N++ }() }
+func (p *Pool) Go(f func())    { p.WG.Add(1); go func() { defer p.WG.Done(); f() }() }
+func (p *Pool) Wait()          { p.WG.Wait() }
+func (p *Pool) Start(j *chlib.J) <-chan struct{} {
+	done := make(chan struct{})
+	go func() { j.N++; close(done) }()
+	return done
+}
+`,
+		"handed/notnil/a.go": `package notnil
+
+import (
+	"errors"
+	"os"
+
+	"handed/chlib"
+	"handed/chown"
+)
+
+type server struct{ pool *chown.Pool }
+type embeds struct{ *chown.Pool }
+
+func check() error {
+	if len(os.Args) > 100 {
+		return errors.New("args")
+	}
+	return nil
+}
+
+func (s *server) c01() int {
+	j := &chlib.J{}
+	chlib.Put(s.pool, j)
+	if s.pool != nil {
+		s.pool.Wait()
+	}
+	return j.N
+}
+func c02(p *chown.Pool) int {
+	n := 0
+	chlib.Run(p.Go, func() { n++ })
+	if p != nil {
+		p.Wait()
+	}
+	return n
+}
+func c03(e embeds) int {
+	j := &chlib.J{}
+	chlib.Put(e, j)
+	if e.Pool != nil {
+		e.Wait()
+	}
+	return j.N
+}
+func c04(p *chown.Pool) int {
+	j := &chlib.J{}
+	if done := chlib.Start(p, j); done != nil {
+		<-done
+	}
+	return j.N
+}
+func c05(p *chown.Pool) (n int) {
+	for range 3 {
+		j := &chlib.J{}
+		done := chlib.Start(p, j)
+		if done != nil {
+			<-done
+		}
+		n += j.N
+	}
+	return n
+}
+func (s *server) r01() int {
+	j := &chlib.J{}
+	chlib.Put(s.pool, j)
+	if s.pool != nil {
+		println("queued")
+	}
+	return j.N // want "SAFE003"
+}
+func r03(p *chown.Pool) (n int) {
+	for range 3 {
+		j := &chlib.J{}
+		done := chlib.Start(p, j)
+		if done != nil {
+			println("started")
+		}
+		n += j.N // want "SAFE003"
+	}
+	return n
+}
+func r02(p *chown.Pool) int {
+	j := &chlib.J{}
+	chlib.Put(p, j)
+	if err := check(); err != nil {
+		p.Wait()
+	}
+	return j.N // want "SAFE003"
+}
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, Analyzer, "handed/notnil")
+}
