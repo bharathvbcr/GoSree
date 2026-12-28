@@ -30,8 +30,30 @@ type Private struct {
 	GivenBack func(fn *ssa.Function, k int) []int
 	// Address says what call may do with the memory that argument i leads to: write to it, and keep it for later.
 	Address func(call *ssa.CallCommon, i int) (writes, keeps bool)
-	// Known holds what was found for a load of a field of a local struct. It may be nil.
-	Known map[*ssa.UnOp]bool
+	// Known holds the answers found so far, which must not change any more: no question may come before the summaries
+	// that Address reads are done. It may be nil.
+	Known map[PrivateAsk]bool
+}
+
+// PrivateAsk is a question with an answer in Private.Known: whether a load of a struct or of its field, or a result of
+// a function, has new memory in the field, after depth calls and copies. Without the answers, every store to a struct is
+// followed again for each copy of it, and so on to maxPrivateDepth, which takes minutes for structs sorted by swaps.
+type PrivateAsk struct {
+	of                   any // *ssa.UnOp or *ssa.Function
+	result, field, depth int
+}
+
+// known returns the answer to q, which ask finds if it is new. Every step of the walk goes to a greater depth, so q cannot
+// come up again while ask runs.
+func (p *Private) known(q PrivateAsk, ask func() bool) bool {
+	if ok, found := p.Known[q]; found {
+		return ok
+	}
+	ok := ask()
+	if p.Known != nil {
+		p.Known[q] = ok
+	}
+	return ok
 }
 
 // maxPrivateDepth is how many calls and copies are followed from a field to where it was given its value.
@@ -52,7 +74,9 @@ func (p *Private) fieldAt(cell *ssa.Alloc, f int, load *ssa.UnOp, deep bool) boo
 func (p *Private) ResultField(fn *ssa.Function, k, f int) bool { return p.resultField(fn, k, f, 0) }
 
 func (p *Private) resultField(fn *ssa.Function, k, f, depth int) bool {
-	return everyReturn(fn, k, func(v ssa.Value, _ *ssa.BasicBlock) bool { return p.fieldOf(v, f, depth) })
+	return p.known(PrivateAsk{fn, k, f, depth}, func() bool {
+		return everyReturn(fn, k, func(v ssa.Value, _ *ssa.BasicBlock) bool { return p.fieldOf(v, f, depth) })
+	})
 }
 
 func (p *Private) fieldOf(v ssa.Value, f, depth int) bool {
@@ -84,14 +108,7 @@ func (p *Private) fieldOf(v ssa.Value, f, depth int) bool {
 
 // replaced reports whether field f of cell was given new memory on every way to load, and not changed after.
 func (p *Private) replaced(cell *ssa.Alloc, f int, load *ssa.UnOp, depth int) bool {
-	if known, ok := p.Known[load]; ok && depth == 0 {
-		return known
-	}
-	ok := p.isReplaced(cell, f, load, depth)
-	if depth == 0 && p.Known != nil {
-		p.Known[load] = ok
-	}
-	return ok
+	return p.known(PrivateAsk{load, 0, f, depth}, func() bool { return p.isReplaced(cell, f, load, depth) })
 }
 
 func (p *Private) isReplaced(cell *ssa.Alloc, f int, load *ssa.UnOp, depth int) bool {

@@ -513,7 +513,7 @@ func (st *state) privateMemory() ssautil.Private {
 				s := st.summary(callee)
 				return s.writes(i), s.leaks(i) || s.crosses(i)
 			},
-			Known: map[*ssa.UnOp]bool{},
+			Known: map[ssautil.PrivateAsk]bool{},
 		}
 	}
 	return st.private
