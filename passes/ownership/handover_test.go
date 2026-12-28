@@ -449,7 +449,7 @@ func g7(b *J)    { lib.Apply(startN, b); b.N++ } // want "SAFE003: .* a goroutin
 func g8() {
 	j := &J{}
 	for range 2 {
-		lib.Apply(startN, j)
+		lib.Apply(startN, j) // want "SAFE003: .* a goroutine"
 	}
 }
 func g9(out chan *J) { j := &J{}; lib.Apply(func(j *J) { out <- j }, j); j.N++ } // want "SAFE002"

@@ -125,6 +125,11 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 				if t.heldMC != nil && e.instr == ssa.Instruction(t.heldMC) {
 					continue
 				}
+				// Of another argument of the same call, such as the pool in lib.Put(pool, j), that a literal captured
+				// together with this one.
+				if e.instr != nil && e.instr == t.instr && st.unseenMove(g, t) {
+					continue
+				}
 				escape = append(escape, e)
 			}
 		}
@@ -273,6 +278,9 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		}
 		// Tier 2: location-sensitive BFS with reusable walkgen scratchpad.
 		if !joinsReady {
+			if st.unseenMove(g, t) {
+				break
+			}
 			joins = st.joins(g, t)
 			if mc, ok := t.v.(*ssa.MakeClosure); ok && g.closureProj != nil && len(g.closureProj[mc]) > 0 {
 				if disjoint := g.disjointProjectedInstrs(mc); len(disjoint) > 0 {
@@ -459,6 +467,9 @@ func (st *state) checkDeferredUse(g *graph, t transfer, reg map[*node]bool, reac
 				continue
 			}
 			if n := g.alias.Lookup(*op); n != nil && reg[n] {
+				if st.unseenMove(g, t) {
+					return // the deferred call may wait first
+				}
 				st.report(d.Pos(), UseAfter, fmt.Sprintf("this deferred call uses %s, which runs when the function returns, after it was %s%s",
 					describe(*op), t.what, st.at(t.pos)))
 				break

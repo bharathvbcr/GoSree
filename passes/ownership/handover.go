@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
+	"strings"
 
 	"golang.org/x/tools/go/ssa"
 
@@ -25,9 +26,9 @@ import (
 //
 // Two conditions that exclude each other, or a wait that is not seen, would make such a report wrong. So only
 // what is executed for certain counts, and only if nothing on the way may wait (straight): in Apply, in start, on
-// the goroutine up to its use, and in the caller from the call to its use. The caller's branch on the error of the
-// call is followed to where there is none, and in Apply and start a branch whose other side panics or returns an
-// error.
+// the goroutine up to its use. In Apply and start a branch is followed whose other side panics or returns an error. In
+// the caller nothing that may wait is passed on the way from the call to its use either, and one branch at most of which
+// it is not known that it is taken (usesAfter).
 
 // handover is a CallForwardRule that is Sure: the function, if it returns no error, has handed argument arg, or the
 // address of what is at path from it (pathFrom), to argument slot of the function that is its argument target, or of the
@@ -44,6 +45,8 @@ type handover struct {
 type startedUse struct {
 	arg int
 	touch
+	// waited: the function may have waited first, for what was started before.
+	waited bool
 }
 
 func appendStarted(buf []byte, uses []startedUse) []byte {
@@ -52,6 +55,9 @@ func appendStarted(buf []byte, uses []startedUse) []byte {
 		write := uint64(0)
 		if u.write {
 			write = 1
+		}
+		if u.waited {
+			write |= 2
 		}
 		buf = binary.AppendUvarint(binary.AppendUvarint(buf, uint64(u.arg)), write)
 		buf = appendStringBytes(buf, u.path)
@@ -62,7 +68,8 @@ func appendStarted(buf []byte, uses []startedUse) []byte {
 func readStarted(data []byte) (uses []startedUse, rest []byte, err error) {
 	r := &effectReader{data: data}
 	for range r.number(uint64(len(data) / 3)) {
-		uses = append(uses, startedUse{r.number(1 << 20), touch{write: r.number(1) == 1, path: r.text()}})
+		arg, how := r.number(1<<20), r.number(3)
+		uses = append(uses, startedUse{arg, touch{write: how&1 != 0, path: r.text()}, how&2 != 0})
 	}
 	if r.bad {
 		return nil, nil, errors.New("corrupt FuncFact started uses")
@@ -167,12 +174,12 @@ func nilSide(branch *ssa.If) (v ssa.Value, isNil, notNil *ssa.BasicBlock) {
 
 // surely calls visit for the calls and go statements that fn has done when it returns no error, if that is known
 // and none of them, but those for which visit returns true, may wait. ok is false otherwise, and then what visit
-// was told does not hold. A call that visit returns true for and that returns an error has not returned one if fn
+// was told does not hold. Unless late, what may wait before the first of those does not count, but waited says so. A call that visit returns true for and that returns an error has not returned one if fn
 // does not. Unless late, nothing is known either if fn may still fail after such a call or go statement for a reason of
 // its own: it may do that always.
-func (st *state) surely(fn *ssa.Function, late bool, visit func(ssa.CallInstruction) bool) (ok bool) {
+func (st *state) surely(fn *ssa.Function, late bool, visit func(ssa.CallInstruction) bool) (ok, waited bool) {
 	if len(fn.Blocks) == 0 {
-		return false
+		return false, false
 	}
 	var errs []ssa.Value // of calls that visit returned true for, not looked at yet
 	visited := false
@@ -210,19 +217,24 @@ func (st *state) surely(fn *ssa.Function, late bool, visit func(ssa.CallInstruct
 			}
 			return true
 		}
-		return !st.mayWait(ins)
+		// What is started later cannot be waited for.
+		if !st.mayWait(ins) {
+			return true
+		}
+		waited = true
+		return !late && !visited
 	})
 	if ret == nil {
-		return false
+		return false, waited
 	}
 	if n := len(ret.Results); n > 0 && mayBeError(fn.Signature.Results().At(n-1).Type()) {
 		last := ret.Results[n-1]
 		if none, ok := last.(*ssa.Const); !ok || !none.IsNil() {
 			// Another error than that of the call may never be nil.
-			return len(errs) == 1 && last == errs[0]
+			return len(errs) == 1 && last == errs[0], waited
 		}
 	}
-	return len(errs) == 0
+	return len(errs) == 0, waited
 }
 
 // handovers returns what fn, a canonicalBodyFn, hands over.
@@ -272,7 +284,7 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 		}
 		return h
 	}
-	if !st.surely(fn, true, func(c ssa.CallInstruction) bool {
+	if sure, _ := st.surely(fn, true, func(c ssa.CallInstruction) bool {
 		call, ok := c.(*ssa.Call)
 		if !ok {
 			return false
@@ -302,7 +314,7 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 		})
 		out = appendNew(out, hs)
 		return len(hs) > 0 && len(out) <= handoverLimit
-	}) || slices.ContainsFunc(out, func(h handover) bool { return h.target != out[0].target || h.method != out[0].method }) {
+	}); !sure || slices.ContainsFunc(out, func(h handover) bool { return h.target != out[0].target || h.method != out[0].method }) {
 		// One of two functions may wait for what the other starts, as in Run(start, stop, v), and so may one
 		// of two methods.
 		out = nil
@@ -566,36 +578,37 @@ func (st *state) touchesIn(fn *ssa.Function, v ssa.Value) (out []touch) {
 	return out
 }
 
-// startedWith returns what goroutines that fn has started when it returns no error do with its argument i.
-func (st *state) startedWith(fn *ssa.Function, i int) []touch {
+// startedWith returns what goroutines that fn has started when it returns no error do with its argument i, and whether fn
+// may have waited before it started one.
+func (st *state) startedWith(fn *ssa.Function, i int) (_ []touch, waited bool) {
 	if fn == nil {
-		return nil
+		return nil, false
 	}
 	if len(fn.Blocks) == 0 {
 		var out []touch
 		if f := st.importedFact(fn); f != nil {
 			for _, u := range f.Started {
 				if u.arg == i {
-					out = append(out, u.touch)
+					out, waited = append(out, u.touch), waited || u.waited
 				}
 			}
 		}
-		return out
+		return out, waited
 	}
 	if i >= len(fn.Params) {
-		return nil
+		return nil, false
 	}
 	v := ssa.Value(fn.Params[i])
 	key := paramOf{fn, v}
-	if as, known := st.startedCache[key]; known {
-		return as
+	if s, known := st.startedCache[key]; known {
+		return s.does, s.waited
 	}
 	if st.startedCache == nil {
-		st.startedCache = map[paramOf][]touch{}
+		st.startedCache = map[paramOf]startedBy{}
 	}
-	st.startedCache[key] = nil // of a function that calls itself nothing is known
+	st.startedCache[key] = startedBy{} // of a function that calls itself nothing is known
 	var out []touch
-	if !st.surely(fn, false, func(c ssa.CallInstruction) bool {
+	sure, first := st.surely(fn, false, func(c ssa.CallInstruction) bool {
 		callee := c.Common().StaticCallee()
 		if _, started := c.(*ssa.Go); started || callee != nil && startsNow(callee) {
 			out = addTouches(out, st.touches(c, v))
@@ -605,26 +618,33 @@ func (st *state) startedWith(fn *ssa.Function, i int) []touch {
 		if _, called := c.(*ssa.Call); called && callee != nil {
 			for k, a := range c.Common().Args {
 				if path, ok := st.pathFrom(a, v); ok {
-					as := below(path, st.startedWith(canonicalBodyFn(callee), k))
-					out = addTouches(out, as)
+					as, w := st.startedWith(canonicalBodyFn(callee), k)
+					out, waited = addTouches(out, below(path, as)), waited || w
 					found = found || len(as) > 0
 				}
 			}
 		}
 		return found
-	}) {
-		out = nil
+	})
+	if waited = waited || first; !sure {
+		out, waited = nil, false
 	}
-	st.startedCache[key] = out
-	return out
+	st.startedCache[key] = startedBy{out, waited}
+	return out, waited
+}
+
+type startedBy struct {
+	does   []touch
+	waited bool
 }
 
 // startedUses returns startedWith for every argument of fn.
 func (st *state) startedUses(fn *ssa.Function) (uses []startedUse) {
 	for i, p := range fn.Params {
 		if !st.cls.Shareable(p.Type()) {
-			for _, a := range st.startedWith(fn, i) {
-				uses = append(uses, startedUse{i, a})
+			as, waited := st.startedWith(fn, i)
+			for _, a := range as {
+				uses = append(uses, startedUse{i, a, waited})
 			}
 		}
 	}
@@ -646,6 +666,7 @@ type handedTo struct {
 	to       *ssa.Function
 	does     []touch
 	captured bool
+	waited   bool // to may wait first
 }
 
 // handedOver returns what call, of a function of another package, hands over so when it returns no error. The
@@ -665,13 +686,13 @@ func (st *state) handedOver(call *ssa.Call) []handedTo {
 			continue
 		}
 		to, slot := st.handedTarget(call, args[h.target], h)
-		as := st.startedWith(canonicalBodyFn(to), slot)
+		as, waited := st.startedWith(canonicalBodyFn(to), slot)
 		if slices.Contains(as, called) {
-			out = append(out, st.capturedUses(args, h.arg, to)...)
+			out = append(out, st.capturedUses(args, h.arg, to, waited)...)
 		}
 		if as = slices.DeleteFunc(slices.Clone(as), func(a touch) bool { return a == called }); len(as) > 0 {
 			root, path := st.rootAndPath(args[h.arg])
-			out = append(out, handedTo{arg: h.arg, v: root, to: to, does: below(path+h.path, as)})
+			out = append(out, handedTo{arg: h.arg, v: root, to: to, does: below(path+h.path, as), waited: waited})
 		}
 	}
 	if st.handedCache == nil {
@@ -713,7 +734,7 @@ func (st *state) handedTarget(call *ssa.Call, v ssa.Value, h handover) (*ssa.Fun
 
 // capturedUses returns what a call of args[arg], if that is a closure made here, does for certain with each variable that it
 // captures and with what such a variable holds, if it is set once.
-func (st *state) capturedUses(args []ssa.Value, arg int, to *ssa.Function) (out []handedTo) {
+func (st *state) capturedUses(args []ssa.Value, arg int, to *ssa.Function, waited bool) (out []handedTo) {
 	mc, ok := st.valueOf(args[arg]).(*ssa.MakeClosure)
 	if !ok {
 		return nil
@@ -721,7 +742,7 @@ func (st *state) capturedUses(args []ssa.Value, arg int, to *ssa.Function) (out 
 	add := func(fn *ssa.Function, inside, outside ssa.Value) {
 		if as := st.touchesIn(fn, inside); len(as) > 0 {
 			root, path := st.rootAndPath(outside)
-			out = append(out, handedTo{arg: arg, v: root, to: to, does: below(path, as), captured: true})
+			out = append(out, handedTo{arg: arg, v: root, to: to, does: below(path, as), captured: true, waited: waited})
 		}
 	}
 	fn := mc.Fn.(*ssa.Function)
@@ -759,21 +780,17 @@ func (st *state) checkHandovers(fn *ssa.Function) {
 }
 
 func (st *state) checkHandover(call *ssa.Call, h handedTo) {
-	err, has := errorOf(call)
-	done := !has // it is known that the call returned no error
-	side := func(branch *ssa.If) *ssa.BasicBlock {
-		if v, isNil, _ := nilSide(branch); err != nil && v == err {
-			done = true
-			return isNil
-		}
-		return nil
-	}
+	_, has := errorOf(call)
+	same := st.loadsOfSame(call, h.v)
 	st.transferMuted, st.transferAt = false, call.Pos()
-	straight(call.Block(), ssautil.IndexIn(call)+1, side, func(ins ssa.Instruction) bool {
+	st.usesAfter(call, !has, func(ins ssa.Instruction, done bool) (on, stop bool) {
+		if v, ok := ins.(ssa.Value); ok && (v == h.v || same.from[v]) {
+			return false, false // in the next turn of a loop this is another value
+		}
 		var as []touch
 		if next, ok := ins.(*ssa.Call); ok {
 			for _, o := range st.handedOver(next) {
-				if _, fails := errorOf(next); o.v == h.v && !fails {
+				if _, fails := errorOf(next); o.v == h.v && !fails && !o.waited {
 					as = append(as, o.does...)
 				}
 			}
@@ -781,6 +798,9 @@ func (st *state) checkHandover(call *ssa.Call, h handedTo) {
 		waits := st.mayWait(ins)
 		if !waits {
 			as = append(as, st.touches(ins, h.v)...)
+			for _, v := range same.loads {
+				as = append(as, st.touches(ins, v)...)
+			}
 		}
 		if done && slices.ContainsFunc(as, func(a touch) bool { return slices.ContainsFunc(h.does, a.conflicts) }) {
 			how := "passed to %s, which uses it on a goroutine"
@@ -788,11 +808,227 @@ func (st *state) checkHandover(call *ssa.Call, h handedTo) {
 				how = "captured by a function passed to %s, which calls it on a goroutine"
 			}
 			st.report(posOf(ins, call), UseAfter, describe(h.v)+" is used after it was "+fmt.Sprintf(how, calleeName(h.to))+st.at(call.Pos()))
-			return false
+			return false, true
 		}
-		return !waits
+		return !waits, false
 	})
 	st.transferMuted, st.transferAt = false, token.NoPos
+}
+
+// sameLoads are loads of what a value was loaded from, and the values that the address of that is made of.
+type sameLoads struct {
+	loads []ssa.Value
+	from  map[ssa.Value]bool
+}
+
+// loadsOfSame returns the loads after call that find v again: v is loaded from a field or an element with a constant
+// index, as in lib.Put(p, s.j); s.j.N++, and nothing between the call and the load may set that.
+func (st *state) loadsOfSame(call *ssa.Call, v ssa.Value) (out sameLoads) {
+	load, ok := v.(*ssa.UnOp)
+	if !ok || load.Op != token.MUL {
+		return out
+	}
+	root, path := st.rootAndPath(load.X)
+	if path == "" {
+		return out
+	}
+	after := ssautil.ReachableAfter(call)
+	var changes []ssa.Instruction
+	var loads []*ssa.UnOp
+	ssautil.ForEachInstr(call.Parent(), func(ins ssa.Instruction) {
+		if ins == ssa.Instruction(call) || !after(ins) {
+			return
+		}
+		switch x := ins.(type) {
+		case *ssa.UnOp:
+			if x != load && x.Op == token.MUL {
+				if r, p := st.rootAndPath(x.X); r == root && p == path {
+					loads = append(loads, x)
+				}
+			}
+		case *ssa.Store:
+			set := types.Identical(x.Val.Type(), v.Type())
+			switch x.Val.Type().Underlying().(type) {
+			case *types.Struct, *types.Array: // it may have such a field
+				set = true
+			}
+			if set {
+				changes = append(changes, ins)
+			}
+		case ssa.CallInstruction:
+			if _, started := ins.(*ssa.Go); !started && !st.setsNothing(x.Common()) {
+				changes = append(changes, ins)
+			}
+		}
+	})
+	for _, l := range loads {
+		if !slices.ContainsFunc(changes, func(c ssa.Instruction) bool { return ssautil.ReachableAfter(c)(l) }) {
+			out.loads = append(out.loads, l)
+		}
+	}
+	if len(out.loads) > 0 {
+		out.from = map[ssa.Value]bool{root: true}
+	}
+	return out
+}
+
+// setsNothing reports whether a call sets no memory that is not its own: one of a function of the standard library that
+// does not wait (mayWait), or of a built-in function other than copy, append and clear.
+func (st *state) setsNothing(cc *ssa.CallCommon) bool {
+	if b, ok := cc.Value.(*ssa.Builtin); ok {
+		return !slices.Contains([]string{"copy", "append", "clear"}, b.Name())
+	}
+	fn := canonicalBodyFn(cc.StaticCallee())
+	if fn == nil || len(fn.Blocks) > 0 || fn.Pkg == nil {
+		return false
+	}
+	return printsOnly(fn) || slices.Contains([]string{"errors", "fmt", "math", "strconv", "strings", "sync", "time"}, fn.Pkg.Pkg.Path())
+}
+
+// usesAfter calls visit for the instructions that may be executed after call, up to those for which on is false, and
+// until stop is. done says that call has returned no error, which it is at the start if there is none.
+//
+// Each way there takes one branch at most of which it is not known that it is taken: of two, one may exclude the other,
+// as in if b { p.Wait() }; if b { j.N++ }. The branch on the error of the call is known, and only where that is nil is
+// looked at. If the call itself is made under a condition there is no other branch, since that may depend on it
+// (conditionOn).
+func (st *state) usesAfter(call *ssa.Call, done bool, visit func(ins ssa.Instruction, done bool) (on, stop bool)) {
+	type at struct {
+		b             *ssa.BasicBlock
+		done, decided bool
+	}
+	err, _ := errorOf(call)
+	decided, last := conditionOn(call)
+	seen := map[at]bool{}
+	todo := []at{{call.Block(), done, decided}}
+	from := ssautil.IndexIn(call) + 1
+next:
+	for len(todo) > 0 {
+		w := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		for _, ins := range w.b.Instrs[from:] {
+			on, stop := visit(ins, w.done)
+			if stop {
+				return
+			}
+			if !on {
+				from = 0
+				continue next
+			}
+		}
+		from = 0
+		to := w.b.Succs
+		if branch, ok := lastInstr(w.b).(*ssa.If); ok {
+			if v, isNil, _ := nilSide(branch); err != nil && v == err {
+				w.done, to = true, []*ssa.BasicBlock{isNil}
+			} else if c, ok := branch.Cond.(*ssa.Const); ok {
+				to = to[boolSide(constTrue(c)):][:1]
+			} else if w.decided || slices.Contains(last, w.b) || err != nil && tellsOf(branch.Cond, err, map[ssa.Value]bool{}) {
+				continue
+			} else {
+				w.decided = true
+			}
+		}
+		for _, b := range slices.Backward(to) {
+			if n := (at{b, w.done, w.decided}); !seen[n] {
+				seen[n] = true
+				todo = append(todo, n)
+			}
+		}
+	}
+}
+
+// tellsOf reports whether cond may tell that a call has failed, whose error is err, other than by a test of err for nil: it is
+// made of err, or of what is set only where such a test has found an error, as in
+// if err != nil { failed = true }; if failed { ... }. What is on its sides may be done only after a failure.
+func tellsOf(cond, err ssa.Value, seen map[ssa.Value]bool) bool {
+	if cond == err {
+		return true
+	}
+	ins, ok := cond.(ssa.Instruction)
+	if !ok || seen[cond] {
+		return false
+	}
+	seen[cond] = true
+	if phi, ok := cond.(*ssa.Phi); ok {
+		for _, ref := range *err.Referrers() {
+			test, ok := ref.(*ssa.BinOp)
+			if !ok {
+				continue
+			}
+			for _, ref := range *test.Referrers() {
+				branch, ok := ref.(*ssa.If)
+				if !ok {
+					continue
+				}
+				v, _, failed := nilSide(branch)
+				if v == err && slices.ContainsFunc(phi.Block().Preds, func(b *ssa.BasicBlock) bool {
+					return failed == phi.Block() && b == branch.Block() || len(failed.Preds) == 1 && failed.Dominates(b)
+				}) {
+					return true
+				}
+			}
+		}
+	}
+	return slices.ContainsFunc(ins.Operands(nil), func(op *ssa.Value) bool { return *op != nil && tellsOf(*op, err, seen) })
+}
+
+// conditionOn looks at the branches before call from which it can be missed. here says that after one of them what is
+// executed after the call can be reached without it: a condition later on may exclude the call. again are those from
+// where that is reached only by the same branch: in another turn of a loop, whose state may exclude it, as in
+// for { switch state { case 0: call; state = 1; case 1: ... } }.
+//
+// Not among them are the condition of a loop around the call, which only ends that, and a branch whose other side
+// returns. Nor is here true where the two meet only at the head of a loop around both, as after a continue: that has a
+// condition of its own, which counts as the one branch (usesAfter).
+func conditionOn(call *ssa.Call) (here bool, again []*ssa.BasicBlock) {
+	at := call.Block()
+	after := blocksFrom(at.Succs, func(*ssa.BasicBlock) bool { return false })
+	for d := at.Idom(); d != nil; d = d.Idom() {
+		if branch, ok := lastInstr(d).(*ssa.If); !ok || d.Succs[0] == d.Succs[1] {
+			continue
+		} else if _, ok := branch.Cond.(*ssa.Const); ok || d.Succs[0].Comment == "rangeint.body" {
+			continue
+		}
+		head := func(b *ssa.BasicBlock) bool { return b.Dominates(d) || b.Comment == "rangeint.loop" }
+		direct := blocksFrom(at.Succs, head)
+		for _, s := range d.Succs {
+			if s == at {
+				continue
+			}
+			missed := blocksFrom([]*ssa.BasicBlock{s}, func(b *ssa.BasicBlock) bool { return b == at })
+			delete(missed, at)
+			if strings.HasSuffix(d.Comment, ".loop") && strings.HasSuffix(s.Comment, ".done") && !missed[d] {
+				continue
+			}
+			meet := false
+			for b := range missed {
+				here = here || direct[b] && !head(b)
+				meet = meet || after[b]
+			}
+			if meet {
+				again = append(again, d)
+			}
+		}
+	}
+	return here, again
+}
+
+// blocksFrom returns the blocks that can be reached from those of from, and those, without going on from one for which end is true.
+func blocksFrom(from []*ssa.BasicBlock, end func(*ssa.BasicBlock) bool) map[*ssa.BasicBlock]bool {
+	seen := map[*ssa.BasicBlock]bool{}
+	for todo := slices.Clone(from); len(todo) > 0; {
+		b := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		if seen[b] {
+			continue
+		}
+		seen[b] = true
+		if !end(b) {
+			todo = append(todo, b.Succs...)
+		}
+	}
+	return seen
 }
 
 // mayWait reports whether ins may wait for a goroutine: a channel operation, a lock, an atomic operation, which
@@ -822,6 +1058,9 @@ func (st *state) mayWait(ins ssa.Instruction) bool {
 		if !ok || obj.Pkg() == nil {
 			return true
 		}
+		if printsOnly(callee) {
+			return false
+		}
 		if obj.Pkg().Path() == "sync" {
 			return !slices.Contains([]string{"Unlock", "RUnlock", "Add", "Done", "Go"}, obj.Name())
 		}
@@ -834,6 +1073,22 @@ func (st *state) mayWait(ins ssa.Instruction) bool {
 			}
 			return false
 		})
+	}
+	return false
+}
+
+// printsOnly reports whether fn is one of the functions that write a line of log, or print to the standard output. They take
+// a lock, but not one that says that a goroutine is through, and what is printed is not expected to wait.
+func printsOnly(fn *ssa.Function) bool {
+	obj, ok := fn.Object().(*types.Func)
+	if !ok || obj.Pkg() == nil {
+		return false
+	}
+	switch obj.Pkg().Path() {
+	case "fmt", "log":
+		return strings.HasPrefix(obj.Name(), "Print")
+	case "log/slog":
+		return slices.Contains([]string{"Debug", "Info", "Warn", "Error"}, obj.Name())
 	}
 	return false
 }
