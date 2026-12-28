@@ -167,7 +167,7 @@ func TestFuncFactRoundTripEveryField(t *testing.T) {
 		Starts:         []startEffect{{callback: 1, sync: 0, field: "wg"}},
 		Waits:          []waitEffect{{sync: 0, field: "wg"}},
 		Strict:         []byte{strictSame, strictLinks},
-		CallForwards:   []CallForwardRule{{TargetParam: 1, MethodName: "Run", Slot: 2, ArgParam: 3, Sure: true}, {TargetParam: 1, ArgParam: 2}},
+		CallForwards:   []CallForwardRule{{TargetParam: 1, MethodName: "Run", Slot: 2, ArgParam: 3, Sure: true}, {TargetParam: 1, ArgParam: 2}, {TargetParam: 1, MethodName: "Put", Path: ".2;[1;", Sure: true}},
 		Started:        []startedUse{{0, touch{path: ".1;", write: true}}, {2, called}},
 	}
 	v := reflect.ValueOf(want)

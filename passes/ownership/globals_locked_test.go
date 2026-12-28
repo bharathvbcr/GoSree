@@ -102,6 +102,44 @@ func incRead(k string) {
 	c.mu.RUnlock()
 }
 
+type b2 struct {
+	mu sync.RWMutex
+	n  int
+}
+
+var readAfter = map[string]*b2{"in": {}} // want "SAFE006: package variable readAfter is written outside init"
+
+func incB2(k string) {
+	c := readAfter[k]
+	c.mu.Lock()
+	c.n++
+	c.mu.Unlock()
+}
+
+func readB2(k string) int {
+	c := readAfter[k]
+	c.mu.RLock()
+	n := c.n
+	c.mu.RUnlock()
+	return n + c.n
+}
+
+type b3 struct {
+	mu sync.RWMutex
+	n  int
+}
+
+var upgraded = map[string]*b3{"in": {}} // want "SAFE006: package variable upgraded is written outside init"
+
+func incB3(k string) {
+	c := upgraded[k]
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.n == 0 {
+		c.n = 1
+	}
+}
+
 type c struct {
 	mu sync.Mutex
 	n  int
@@ -568,4 +606,466 @@ func getP(k string) int {
 }
 `,
 	}, "own", "racy")
+}
+
+// What the rule for elements under a lock allows.
+func TestElementsLockedInPlace(t *testing.T) {
+	checkPackages(t, map[string]string{
+		"own/own.go": `package own
+
+import "sync"
+
+type counter struct {
+	mu   sync.Mutex
+	n    int
+	last string
+}
+
+var counters = map[string]*counter{"in": {}, "out": {last: "x"}}
+
+func add(k string) {
+	if c, ok := counters[k]; ok {
+		c.mu.Lock()
+		c.n++
+		c.mu.Unlock()
+	}
+}
+
+func (c *counter) set(s string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.last == s {
+		return false
+	}
+	c.last = s
+	return true
+}
+
+func setAll(s string) {
+	for _, c := range counters {
+		c.set(s)
+	}
+}
+
+func snapshot() map[string]int {
+	out := make(map[string]int, len(counters))
+	for k, c := range counters {
+		c.mu.Lock()
+		if c.n == 0 {
+			c.mu.Unlock()
+			continue
+		}
+		out[k] = c.n
+		c.mu.Unlock()
+	}
+	return out
+}
+
+func either(a, b string) {
+	c := counters[a]
+	if c == nil {
+		c = counters[b]
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.n--
+}
+
+type stat struct{ hits, misses int }
+
+var (
+	mu    sync.RWMutex
+	stats = map[string]*stat{"a": {}}
+)
+
+func hit(k string, ok bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	if s := stats[k]; ok {
+		s.hits++
+	} else {
+		s.misses++
+	}
+}
+
+func total() (n int) {
+	mu.Lock()
+	for _, s := range stats {
+		n += s.hits + s.misses
+	}
+	mu.Unlock()
+	return n
+}
+
+func hits(k string) int {
+	mu.RLock()
+	defer mu.RUnlock()
+	return stats[k].hits
+}
+
+type session struct {
+	mu   sync.RWMutex
+	seen int
+}
+
+var sessions = map[string]*session{"a": {}}
+
+func see(k string) {
+	s := sessions[k]
+	s.mu.Lock()
+	s.seen++
+	s.mu.Unlock()
+}
+
+func seen(k string) int {
+	s := sessions[k]
+	s.mu.RLock()
+	n := s.seen
+	s.mu.RUnlock()
+	return n
+}
+`,
+	}, "own")
+}
+
+// Races of elements that are written under a lock, but not only. Those marked as a known miss are not reported: the rule goes
+// by the uses of the field that is written, and does not see that the whole struct is overwritten, a use by another package
+// of what was handed on under the lock, a use while the package is initialised, or a Wait that releases the mutex
+// (tests/stress/FINDINGS.md).
+func TestElementsAlsoUsedWithoutTheLock(t *testing.T) {
+	checkPackages(t, map[string]string{
+		"racy/racy.go": `package racy
+
+import (
+	"encoding/json"
+	"expvar"
+	"io"
+	"sync"
+)
+
+var mu, mu2 sync.Mutex
+
+type a struct{ N int }
+
+var overwritten = map[string]*a{"in": {}} // known miss
+
+func incA() { mu.Lock(); defer mu.Unlock(); overwritten["in"].N++ }
+
+func resetA() {
+	for _, s := range overwritten {
+		*s = a{}
+	}
+}
+
+type in struct{ N int }
+
+type b struct{ S in }
+
+var part = map[string]*b{"in": {}} // known miss
+
+func incB() { mu.Lock(); defer mu.Unlock(); part["in"].S.N++ }
+
+func resetB() {
+	for _, s := range part {
+		s.S = in{}
+	}
+}
+
+type c struct {
+	mu sync.Mutex
+	N  int
+}
+
+var ownMutex = map[string]*c{"in": {}} // want "SAFE006: package variable ownMutex is written outside init"
+
+func incC() { c := ownMutex["in"]; c.mu.Lock(); c.N++; c.mu.Unlock() }
+
+func resetC() { *ownMutex["in"] = c{} }
+
+type d struct{ Hits int }
+
+var status = map[string]*d{"in": {}} // known miss
+
+func incD() { mu.Lock(); defer mu.Unlock(); status["in"].Hits++ }
+
+func statusTo(w io.Writer) {
+	mu.Lock()
+	data := map[string]any{"in": status["in"]}
+	mu.Unlock()
+	json.NewEncoder(w).Encode(data)
+}
+
+type e struct{ N int }
+
+var returned = map[string]*e{"in": {}} // known miss
+
+func incE() { mu.Lock(); defer mu.Unlock(); returned["in"].N++ }
+
+func snapE() any { mu.Lock(); defer mu.Unlock(); return returned["in"] }
+
+type f struct{ N int }
+
+var deferred = map[string]*f{"in": {}} // known miss
+
+func incF() { mu.Lock(); defer mu.Unlock(); deferred["in"].N++ }
+
+func putF(w io.Writer) { mu.Lock(); defer json.NewEncoder(w).Encode(deferred["in"]); mu.Unlock() }
+
+type g struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (g *g) count() any { return g.n }
+
+var published = map[string]*g{"in": {}} // known miss
+
+func incG() { g := published["in"]; g.mu.Lock(); g.n++; g.count(); g.mu.Unlock() }
+
+func publish() {
+	for k, g := range published {
+		expvar.Publish(k, expvar.Func(g.count)) //gosree:unsafe(SAFE002,SAFE003,SAFE004) what is tested is SAFE006
+	}
+}
+
+type h struct{ N int }
+
+var address = map[string]*h{"in": {}} // known miss
+
+func incH() { mu.Lock(); defer mu.Unlock(); address["in"].N++ }
+
+type source struct{ p *int }
+
+func newSource(p *int) *source { return &source{p} }
+
+func readH() int {
+	mu.Lock()
+	s := newSource(&address["in"].N)
+	mu.Unlock()
+	return *s.p
+}
+
+type i struct{ n int }
+
+var atInit = map[string]*i{"in": {}} // known miss
+
+func incI() { mu.Lock(); defer mu.Unlock(); atInit["in"].n++ }
+
+func init() {
+	go incI()
+	println(atInit["in"].n)
+}
+
+type k struct {
+	mu sync.Mutex
+	n  int
+}
+
+var nextInLoop = map[string]*k{"in": {}, "out": {}} // want "SAFE006: package variable nextInLoop is written outside init"
+
+func incK() {
+	for _, name := range []string{"in", "out"} {
+		k := nextInLoop[name]
+		if name == "in" {
+			k.mu.Lock()
+		}
+		k.n++
+	}
+}
+
+type l struct{ n int }
+
+var releasedByCallee = map[string]*l{"in": {}} // want "SAFE006: package variable releasedByCallee is written outside init"
+
+func incL() { mu2.Lock(); wait(); releasedByCallee["in"].n++; mu2.Unlock() }
+
+func wait() { mu2.Unlock(); mu2.Lock() }
+
+type n struct{ n int }
+
+type pair struct{ a, b n }
+
+var both = &pair{}
+
+var ofPair = map[string]*n{"a": &both.a} // known miss
+
+func incN() { mu.Lock(); defer mu.Unlock(); ofPair["a"].n++ }
+
+func resetN(p *pair) { *p = pair{} }
+
+type m struct{ n int }
+
+var condMu sync.Mutex
+
+var cond = sync.NewCond(&condMu)
+
+var releasedByWait = map[string]*m{"in": {}} // known miss
+
+func incM() { condMu.Lock(); cond.Wait(); releasedByWait["in"].n++; condMu.Unlock() }
+`,
+	}, "racy")
+}
+
+// Elements that do not race, by how they are written and by what else is done with them. Those marked are reported all the
+// same, as before the rule: it only knows elements of a map, and only fields that are written in place (docs/RULES.md).
+func TestElementsWithTheLockInPlainForms(t *testing.T) {
+	checkMarkedLines(t, map[string]string{
+		"own/own.go": `package own
+
+import (
+	"encoding/json"
+	"fmt"
+	"sync"
+)
+
+type counter struct {
+	mu   sync.Mutex
+	name string
+	n    int
+	hist []int
+	by   map[string]int
+}
+
+func newCounter(name string) *counter {
+	c := &counter{name: name}
+	c.hist = make([]int, 3)
+	c.by = map[string]int{}
+	return c
+}
+
+var counters = map[string]*counter{"in": newCounter("in"), "out": newCounter("out")} // REPORT
+
+func init() {
+	for k, c := range counters {
+		c.name = k
+	}
+}
+
+func names() (out []string) {
+	for _, c := range counters {
+		out = append(out, c.name)
+	}
+	return out
+}
+
+func add(k string) {
+	c := counters[k]
+	c.mu.Lock()
+	defer func() { c.mu.Unlock() }()
+	c.incLocked()
+	c.hist[0]++
+	c.by[k]++
+}
+
+func (c *counter) incLocked() { c.n++ }
+
+func get(k string) *counter { return counters[k] }
+
+func viaGet(k string) { c := get(k); c.mu.Lock(); c.n++; c.mu.Unlock() }
+
+func inPlace() { counters["in"].mu.Lock(); counters["in"].n++; counters["in"].mu.Unlock() }
+
+func copied(k string) (n int, by map[string]int) {
+	c := counters[k]
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	by = make(map[string]int, len(c.by))
+	for k, v := range c.by {
+		by[k] = v
+	}
+	return c.n, by
+}
+
+func (c *counter) String() string { c.mu.Lock(); defer c.mu.Unlock(); return fmt.Sprint(c.name, c.n) }
+
+func show(k string) { fmt.Println(counters[k]) }
+
+type inner struct{ N int }
+type stat struct {
+	in  *inner
+	Hits int
+}
+
+var (
+	mu     sync.Mutex
+	stats  = map[string]*stat{"a": {in: &inner{}}} // REPORT
+	groups = map[string][]*stat{"a": {{in: &inner{}}}} // REPORT
+)
+
+func with(f func()) { mu.Lock(); defer mu.Unlock(); f() }
+
+func deep()  { mu.Lock(); stats["a"].in.N++; mu.Unlock() }
+func group() { mu.Lock(); groups["a"][0].Hits++; mu.Unlock() }
+func inLit() { with(func() { stats["a"].Hits++ }) }
+
+var list = []*counter{newCounter("a")} // REPORT
+var table = &struct{ by map[string]*counter }{by: map[string]*counter{"a": newCounter("a")}} // REPORT
+
+func addList()  { c := list[0]; c.mu.Lock(); c.n++; c.mu.Unlock() }
+func addTable() { c := table.by["a"]; c.mu.Lock(); c.n++; c.mu.Unlock() }
+
+func dump() ([]byte, error) { mu.Lock(); defer mu.Unlock(); return json.Marshal(stats) }
+`,
+	}, "SAFE006")
+}
+
+// Races of elements whose lock is not the one that is held, or not held any more, or not by all.
+func TestElementsWithTheWrongLock(t *testing.T) {
+	line := func(k, body string) string {
+		return "\ntype " + k + " struct { mu sync.Mutex; n int; hist []int; next *" + k + " }\n" +
+			"var m" + k + ` = map[string]*` + k + `{"a": {}, "b": {}} // REPORT` + "\n" +
+			"func _() { x := m" + k + `["a"]; mu.Lock(); x.n++; x.hist[0]++; mu.Unlock() }` + "\n" + body + "\n"
+	}
+	src := "package racy\n\nimport (\"encoding/json\"; \"fmt\"; \"io\"; \"sort\"; \"sync\"; \"time\")\n\nvar mu, mu2 sync.Mutex\n\nfunc unlocked(f func()) { mu.Lock(); mu.Unlock(); f() }\n" +
+		line("t1", `func _() { x := mt1["a"]; mu2.Lock(); x.n++; mu2.Unlock() }`) +
+		line("t2", `func _() { x := mt2["a"]; x.mu.Lock(); x.n++; x.mu.Unlock() }`) +
+		line("t3", `func _() { x := mt3["a"]; unlocked(func() { x.n++ }) }`) +
+		line("t4", `func (x *t4) inc() { x.n++ }; func _() { mu.Lock(); mt4["a"].inc(); mu.Unlock(); mt4["a"].inc() }`) +
+		line("t5", `func (x *t5) inc() { x.n++ }; func _() { mu.Lock(); defer mu.Unlock(); go mt5["a"].inc() }`) +
+		line("t6", `func (x *t6) inc() { x.n++ }; func _() { mu.Lock(); defer mt6["a"].inc(); mu.Unlock() }`) +
+		line("t7", `func _() { x := mt7["a"]; mu.Lock(); time.AfterFunc(0, func() { x.n++ }); mu.Unlock() }`) +
+		line("t8", `func (x *t8) ptr() *int { return &x.n }; func _() { *mt8["a"].ptr()++ }`) +
+		line("t9", `func _() { x := *mt9["a"]; println(x.n) }`) + // copies the mutex as well, which is not the matter here
+		line("t10", `func _() { fmt.Fprintln(io.Discard, mt10["a"]) }`) +
+		line("t11", `func _() { _ = json.Unmarshal(nil, mt11["a"]) }`) +
+		line("t12", `func _() { xs := []*t12{mt12["a"]}; sort.Slice(xs, func(i, j int) bool { return xs[i].n < xs[j].n }) }`) +
+		line("t13", `func _() { mu.Lock(); h := mt13["a"].hist; mu.Unlock(); println(h[0]) }`) +
+		line("t14", `func _() { mu.Lock(); defer func() { mu.Unlock(); mt14["a"].n++ }() }`) +
+		line("t15", `func hook15(x *t15) { x.n++ }; var h15 = hook15; func _() { h15(mt15["a"]) }`) +
+		line("t16", `type d16 t16; func _() { (*d16)(mt16["a"]).n++ }`) +
+		`
+type own struct { mu sync.Mutex; n int; hist []int; next *own }
+
+var owned = map[string]*own{"a": {}, "b": {}} // REPORT
+
+func _() { owned["a"].mu.Lock(); owned["b"].n++; owned["a"].mu.Unlock() }
+
+type own2 struct { mu sync.Mutex; n int; next *own2 }
+
+var chained = map[string]*own2{"a": {}, "b": {}} // REPORT
+
+func _() { x := chained["a"]; x.mu.Lock(); for y := x; y != nil; y = y.next { y.n++ }; x.mu.Unlock() }
+
+type own3 struct { mu sync.Mutex; hist []int }
+
+var hist = make([]int, 3)
+var shared = map[string]*own3{"a": {hist: hist}, "b": {hist: hist}} // REPORT
+
+func _() { x := shared["a"]; x.mu.Lock(); x.hist[0]++; x.mu.Unlock() }
+
+type own5 struct { mu sync.Mutex; n int }
+
+var list = []*own5{{}, {}} // REPORT
+var table = &struct{ by map[string]*own5 }{} // REPORT
+
+func _() { list[0].mu.Lock(); list[1].n++; list[0].mu.Unlock() }
+func _() { x := table.by["a"]; x.mu.Lock(); x.n++; x.mu.Unlock() }
+
+type own4 struct { mu sync.Mutex; n int }
+
+var moved = map[string]*own4{"a": {}, "b": {}} // REPORT
+
+func _() { x := moved["a"]; next := func() { x = moved["b"] }; x.mu.Lock(); next(); x.n++; moved["a"].mu.Unlock() }
+`
+	checkMarkedLines(t, map[string]string{"racy/racy.go": src}, "SAFE006")
 }

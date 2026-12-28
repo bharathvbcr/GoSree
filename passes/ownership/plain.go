@@ -49,7 +49,7 @@ func (st *state) plainAt(fn *ssa.Function, callback *ssa.Parameter, ins ssa.Inst
 		case cc.IsInvoke():
 			return false
 		case !builtin && cc.StaticCallee() == nil:
-			if root, _ := givenAs(fn, cc.Value); callback == nil || root != callback {
+			if root, _ := st.givenAs(fn, cc.Value); callback == nil || root != callback {
 				return false
 			}
 		}
@@ -58,7 +58,7 @@ func (st *state) plainAt(fn *ssa.Function, callback *ssa.Parameter, ins ssa.Inst
 		if *op == nil {
 			continue
 		}
-		root, field := givenAs(fn, *op)
+		root, field := st.givenAs(fn, *op)
 		if root == nil || callback != nil && root == callback {
 			continue // what is done with the callback is for startSites
 		}
@@ -83,9 +83,9 @@ func (st *state) passedOn(ins ssa.Instruction, v ssa.Value) bool {
 	case *ssa.FieldAddr, *ssa.Field, *ssa.BinOp:
 		return true
 	case *ssa.MakeClosure:
-		return makerOf(x.Fn.(*ssa.Function)) == x
+		return st.makerOf(x.Fn.(*ssa.Function)) == x
 	case *ssa.Store:
-		return x.Val == v && setOnce(x.Addr) != nil
+		return x.Val == v && st.setOnce(x.Addr) != nil
 	case ssa.CallInstruction:
 		callee := x.Common().StaticCallee()
 		if callee == nil {
@@ -107,7 +107,7 @@ func (st *state) passedOn(ins ssa.Instruction, v ssa.Value) bool {
 
 // givenAs returns the parameter or captured variable of fn that v is, or whose field v is, or the address of one;
 // or nil. A field of a field counts as one of the first.
-func givenAs(fn *ssa.Function, v ssa.Value) (root ssa.Value, field *types.Var) {
+func (st *state) givenAs(fn *ssa.Function, v ssa.Value) (root ssa.Value, field *types.Var) {
 	for {
 		switch x := v.(type) {
 		case *ssa.Parameter:
@@ -119,7 +119,7 @@ func givenAs(fn *ssa.Function, v ssa.Value) (root ssa.Value, field *types.Var) {
 			if x.Parent() == fn {
 				return x, field
 			}
-			b := boundValue(x)
+			b := st.boundValue(x)
 			if b == v {
 				return x, field // not known what it is
 			}
@@ -138,7 +138,7 @@ func givenAs(fn *ssa.Function, v ssa.Value) (root ssa.Value, field *types.Var) {
 			if x.Op != token.MUL {
 				return nil, nil
 			}
-			if set := setOnce(boundValue(x.X)); set != nil {
+			if set := st.setOnce(st.boundValue(x.X)); set != nil {
 				v = set
 			} else {
 				v = x.X

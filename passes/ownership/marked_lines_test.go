@@ -13,7 +13,7 @@ import (
 )
 
 // checkMarkedLines checks the module of files and demands that the lines that end in "// REPORT", and no others, have a
-// finding of one of rules.
+// finding of one of rules. Those that end in "// EITHER" are not looked at.
 func checkMarkedLines(t *testing.T, files map[string]string, rules ...string) {
 	t.Helper()
 	g, err := checker.Analyze([]*analysis.Analyzer{ownership.Analyzer}, loadTempModule(t, "1.27", files), nil)
@@ -40,6 +40,9 @@ func checkMarkedLines(t *testing.T, files map[string]string, rules ...string) {
 				if at.n == i+1 && strings.HasSuffix(at.file, "/"+name) {
 					found = msg
 				}
+			}
+			if strings.HasSuffix(l, "// EITHER") {
+				continue
 			}
 			if want := strings.HasSuffix(l, "// REPORT"); want != (found != "") {
 				t.Errorf("%s:%d: report wanted: %v, got %q\n%s", name, i+1, want, found, l)

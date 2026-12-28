@@ -29,12 +29,13 @@ import (
 // call is followed to where there is none, and in Apply and start a branch whose other side panics or returns an
 // error.
 
-// handover is a CallForwardRule that is Sure: the function, if it returns no error, has handed argument arg to argument
-// slot of the function that is its argument target, or of the method of that argument, whose receiver is its argument 0
-// (a CallForwardRule does not count it), and that one has returned no error either.
+// handover is a CallForwardRule that is Sure: the function, if it returns no error, has handed argument arg, or the
+// address of what is at path from it (pathFrom), to argument slot of the function that is its argument target, or of the
+// method of that argument, whose receiver is its argument 0 (a CallForwardRule does not count it), and that one has
+// returned no error either.
 type handover struct {
 	target, slot, arg int
-	method            string
+	method, path      string
 	// abroad: the call is in another package.
 	abroad bool
 }
@@ -71,7 +72,7 @@ func readStarted(data []byte) (uses []startedUse, rest []byte, err error) {
 
 // asRule returns h as the fact of a function has it.
 func (h handover) asRule() CallForwardRule {
-	r := CallForwardRule{TargetParam: h.target, MethodName: h.method, Slot: h.slot, ArgParam: h.arg}
+	r := CallForwardRule{TargetParam: h.target, MethodName: h.method, Slot: h.slot, ArgParam: h.arg, Path: h.path}
 	if h.method != "" {
 		r.Slot--
 	}
@@ -123,6 +124,23 @@ func appendNew[T comparable](to, from []T) []T {
 		if !slices.Contains(to, x) {
 			to = append(to, x)
 		}
+	}
+	return to
+}
+
+const (
+	// handoverLimit is how much one function may hand over. Of one that hands over more nothing is known: what is left
+	// out could be a call that waits.
+	handoverLimit = 256
+	// touchLimit is how many uses of one value are kept for a function. Others are left out, so that no race with them
+	// is seen.
+	touchLimit = 1024
+)
+
+// addTouches is appendNew up to touchLimit.
+func addTouches(to, from []touch) []touch {
+	if to = appendNew(to, from); len(to) > touchLimit {
+		to = to[:touchLimit]
 	}
 	return to
 }
@@ -226,7 +244,7 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 				if !r.Sure {
 					continue
 				}
-				h := handover{target: r.TargetParam, slot: r.Slot, arg: r.ArgParam, method: r.MethodName, abroad: true}
+				h := handover{target: r.TargetParam, slot: r.Slot, arg: r.ArgParam, method: r.MethodName, path: r.Path, abroad: true}
 				if h.method != "" {
 					h.slot++
 				}
@@ -243,7 +261,16 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 		return nil
 	}
 	param := func(v ssa.Value) int {
-		return slices.IndexFunc(fn.Params, func(p *ssa.Parameter) bool { return ssa.Value(p) == valueOf(v) })
+		return slices.IndexFunc(fn.Params, func(p *ssa.Parameter) bool { return ssa.Value(p) == st.valueOf(v) })
+	}
+	// of returns h with the parameter that v is, or is the address of a part of, as what is handed over.
+	of := func(v ssa.Value, h handover) handover {
+		root, path := st.rootAndPath(v)
+		h.arg, h.path = param(root), path+h.path
+		if st.cls.Shareable(v.Type()) {
+			h.arg = -1
+		}
+		return h
 	}
 	if !st.surely(fn, true, func(c ssa.CallInstruction) bool {
 		call, ok := c.(*ssa.Call)
@@ -255,18 +282,18 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 		if target := param(call.Call.Value); call.Call.IsInvoke() {
 			for i, a := range args {
 				if m := call.Call.Method; m.Exported() {
-					hs = append(hs, handover{target: target, slot: i + 1, arg: param(a), method: m.Name()})
+					hs = append(hs, of(a, handover{target: target, slot: i + 1, method: m.Name()}))
 				}
 			}
 		} else if target >= 0 {
 			for slot, a := range args {
-				hs = append(hs, handover{target: target, slot: slot, arg: param(a)})
+				hs = append(hs, of(a, handover{target: target, slot: slot}))
 			}
 		} else {
 			for _, h := range st.handovers(canonicalBodyFn(call.Call.StaticCallee())) {
 				if h.target < len(args) && h.arg < len(args) {
-					h.target, h.arg = param(args[h.target]), param(args[h.arg])
-					hs = append(hs, h)
+					h.target = param(args[h.target])
+					hs = append(hs, of(args[h.arg], h))
 				}
 			}
 		}
@@ -274,7 +301,7 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 			return h.target < 0 || h.arg < 0 || st.cls.Shareable(fn.Params[h.arg].Type())
 		})
 		out = appendNew(out, hs)
-		return len(hs) > 0
+		return len(hs) > 0 && len(out) <= handoverLimit
 	}) || slices.ContainsFunc(out, func(h handover) bool { return h.target != out[0].target || h.method != out[0].method }) {
 		// One of two functions may wait for what the other starts, as in Run(start, stop, v), and so may one
 		// of two methods.
@@ -285,7 +312,7 @@ func (st *state) handovers(fn *ssa.Function) []handover {
 }
 
 // valueOf returns what v is a copy of: a variable that is set once holds what it is set to.
-func valueOf(v ssa.Value) ssa.Value {
+func (st *state) valueOf(v ssa.Value) ssa.Value {
 	for {
 		switch x := v.(type) {
 		case *ssa.ChangeType:
@@ -293,19 +320,19 @@ func valueOf(v ssa.Value) ssa.Value {
 			continue
 		case *ssa.UnOp:
 			if x.Op == token.MUL {
-				if set := setOnce(boundValue(x.X)); set != nil {
+				if set := st.setOnce(st.boundValue(x.X)); set != nil {
 					v = set
 					continue
 				}
 			}
 		}
-		return boundOnce(v)
+		return st.boundOnce(v)
 	}
 }
 
 // boundOnce is boundValue for a captured value; a variable that is captured is a cell, and stays one.
-func boundOnce(v ssa.Value) ssa.Value {
-	if b := boundValue(v); b != v {
+func (st *state) boundOnce(v ssa.Value) ssa.Value {
+	if b := st.boundValue(v); b != v {
 		if _, cell := b.(*ssa.Alloc); !cell {
 			return b
 		}
@@ -357,32 +384,32 @@ func (a touch) conflicts(b touch) bool {
 }
 
 // accessAt returns what ins loads or stores of the memory at v itself, not further on.
-func accessAt(ins ssa.Instruction, v ssa.Value) (touch, bool) {
+func (st *state) accessAt(ins ssa.Instruction, v ssa.Value) (touch, bool) {
 	switch ins := ins.(type) {
 	case *ssa.UnOp:
 		// A range over an array loads it for nothing.
-		if path, ok := pathFrom(ins.X, v); ok && ins.Op == token.MUL && loads(ins) {
+		if path, ok := st.pathFrom(ins.X, v); ok && ins.Op == token.MUL && loads(ins) {
 			return touch{path, false}, true
 		}
 	case *ssa.Store:
-		if path, ok := pathFrom(ins.Addr, v); ok && !storesItself(ins) {
+		if path, ok := st.pathFrom(ins.Addr, v); ok && !storesItself(ins) {
 			return touch{path, true}, true
 		}
 	case *ssa.MapUpdate:
-		if valueOf(ins.Map) == v {
+		if st.valueOf(ins.Map) == v {
 			return touch{"", true}, true
 		}
 	case *ssa.Lookup:
-		if valueOf(ins.X) == v {
+		if st.valueOf(ins.X) == v {
 			return touch{"", false}, true
 		}
 	case *ssa.Range:
-		if valueOf(ins.X) == v {
+		if st.valueOf(ins.X) == v {
 			return touch{"", false}, true
 		}
 	case *ssa.Call:
 		b, ok := ins.Call.Value.(*ssa.Builtin)
-		if !ok || len(ins.Call.Args) == 0 || valueOf(ins.Call.Args[0]) != v {
+		if !ok || len(ins.Call.Args) == 0 || st.valueOf(ins.Call.Args[0]) != v {
 			break
 		}
 		if _, isMap := v.Type().Underlying().(*types.Map); isMap && slices.Contains([]string{"len", "delete", "clear"}, b.Name()) {
@@ -404,19 +431,19 @@ func storesItself(ins ssa.Instruction) bool {
 }
 
 // pathFrom returns how addr is reached from v by fields and constant indices.
-func pathFrom(addr, v ssa.Value) (path string, ok bool) {
-	addr = valueOf(addr)
+func (st *state) pathFrom(addr, v ssa.Value) (path string, ok bool) {
+	addr = st.valueOf(addr)
 	if addr == v {
 		return "", true
 	}
 	switch x := addr.(type) {
 	case *ssa.FieldAddr:
-		if path, ok = pathFrom(x.X, v); ok {
+		if path, ok = st.pathFrom(x.X, v); ok {
 			path += fieldStep(x)
 		}
 	case *ssa.IndexAddr:
 		if step := indexStep(x); step != "" {
-			if path, ok = pathFrom(x.X, v); ok {
+			if path, ok = st.pathFrom(x.X, v); ok {
 				path += step
 			}
 		}
@@ -426,19 +453,19 @@ func pathFrom(addr, v ssa.Value) (path string, ok bool) {
 
 // rootAndPath returns the value that v is reached from by fields and constant indices, and how: w and the path of J for
 // &w.J. Any other value is its own root.
-func rootAndPath(v ssa.Value) (root ssa.Value, path string) {
-	root = valueOf(v)
+func (st *state) rootAndPath(v ssa.Value) (root ssa.Value, path string) {
+	root = st.valueOf(v)
 	for at := root; ; at = root {
 		switch x := at.(type) {
 		case *ssa.FieldAddr:
-			root = valueOf(x.X)
+			root = st.valueOf(x.X)
 		case *ssa.IndexAddr:
 			if _, ok := x.Index.(*ssa.Const); ok {
-				root = valueOf(x.X)
+				root = st.valueOf(x.X)
 			}
 		}
 		if root == at {
-			path, _ = pathFrom(v, root)
+			path, _ = st.pathFrom(v, root)
 			return root, path
 		}
 	}
@@ -464,7 +491,7 @@ type paramOf struct {
 // touches returns what ins does for certain with the memory at v: itself, in a function of this package that it
 // calls, or on a goroutine that it starts.
 func (st *state) touches(ins ssa.Instruction, v ssa.Value) []touch {
-	if a, ok := accessAt(ins, v); ok {
+	if a, ok := st.accessAt(ins, v); ok {
 		return []touch{a}
 	}
 	var cc *ssa.CallCommon
@@ -483,12 +510,12 @@ func (st *state) touches(ins ssa.Instruction, v ssa.Value) []touch {
 	if fn := cc.StaticCallee(); fn != nil && startsNow(fn) && len(args) == 2 {
 		f, args = args[1], nil
 	}
-	if valueOf(f) == v {
+	if st.valueOf(f) == v {
 		return []touch{called}
 	}
 	var out []touch
 	var fn *ssa.Function
-	switch f := valueOf(f).(type) {
+	switch f := st.valueOf(f).(type) {
 	case *ssa.Function:
 		fn = f
 	case *ssa.MakeClosure:
@@ -511,7 +538,7 @@ func (st *state) touches(ins ssa.Instruction, v ssa.Value) []touch {
 		if k >= len(fn.Params) {
 			break
 		}
-		if path, ok := pathFrom(a, v); ok {
+		if path, ok := st.pathFrom(a, v); ok {
 			out = append(out, below(path, st.touchesIn(fn, fn.Params[k]))...)
 		}
 	}
@@ -530,8 +557,8 @@ func (st *state) touchesIn(fn *ssa.Function, v ssa.Value) (out []touch) {
 	st.touchCache[key] = nil // of a function that calls itself nothing is known
 	straight(fn.Blocks[0], 0, noSide, func(ins ssa.Instruction) bool {
 		waits := st.mayWait(ins)
-		if call, ok := ins.(*ssa.Call); !waits || ok && !call.Call.IsInvoke() && valueOf(call.Call.Value) == v {
-			out = appendNew(out, st.touches(ins, v)) // v itself may wait, but it is called
+		if call, ok := ins.(*ssa.Call); !waits || ok && !call.Call.IsInvoke() && st.valueOf(call.Call.Value) == v {
+			out = addTouches(out, st.touches(ins, v)) // v itself may wait, but it is called
 		}
 		return !waits
 	})
@@ -571,15 +598,15 @@ func (st *state) startedWith(fn *ssa.Function, i int) []touch {
 	if !st.surely(fn, false, func(c ssa.CallInstruction) bool {
 		callee := c.Common().StaticCallee()
 		if _, started := c.(*ssa.Go); started || callee != nil && startsNow(callee) {
-			out = appendNew(out, st.touches(c, v))
+			out = addTouches(out, st.touches(c, v))
 			return true
 		}
 		found := false
 		if _, called := c.(*ssa.Call); called && callee != nil {
 			for k, a := range c.Common().Args {
-				if path, ok := pathFrom(a, v); ok {
+				if path, ok := st.pathFrom(a, v); ok {
 					as := below(path, st.startedWith(canonicalBodyFn(callee), k))
-					out = appendNew(out, as)
+					out = addTouches(out, as)
 					found = found || len(as) > 0
 				}
 			}
@@ -643,8 +670,8 @@ func (st *state) handedOver(call *ssa.Call) []handedTo {
 			out = append(out, st.capturedUses(args, h.arg, to)...)
 		}
 		if as = slices.DeleteFunc(slices.Clone(as), func(a touch) bool { return a == called }); len(as) > 0 {
-			root, path := rootAndPath(args[h.arg])
-			out = append(out, handedTo{arg: h.arg, v: root, to: to, does: below(path, as)})
+			root, path := st.rootAndPath(args[h.arg])
+			out = append(out, handedTo{arg: h.arg, v: root, to: to, does: below(path+h.path, as)})
 		}
 	}
 	if st.handedCache == nil {
@@ -687,25 +714,25 @@ func (st *state) handedTarget(call *ssa.Call, v ssa.Value, h handover) (*ssa.Fun
 // capturedUses returns what a call of args[arg], if that is a closure made here, does for certain with each variable that it
 // captures and with what such a variable holds, if it is set once.
 func (st *state) capturedUses(args []ssa.Value, arg int, to *ssa.Function) (out []handedTo) {
-	mc, ok := valueOf(args[arg]).(*ssa.MakeClosure)
+	mc, ok := st.valueOf(args[arg]).(*ssa.MakeClosure)
 	if !ok {
 		return nil
 	}
 	add := func(fn *ssa.Function, inside, outside ssa.Value) {
 		if as := st.touchesIn(fn, inside); len(as) > 0 {
-			root, path := rootAndPath(outside)
+			root, path := st.rootAndPath(outside)
 			out = append(out, handedTo{arg: arg, v: root, to: to, does: below(path, as), captured: true})
 		}
 	}
 	fn := mc.Fn.(*ssa.Function)
 	if m := canonicalBodyFn(methodBehind(fn)); m != nil && len(m.Params) > 0 { // p.work
-		add(m, m.Params[0], valueOf(mc.Bindings[0]))
+		add(m, m.Params[0], st.valueOf(mc.Bindings[0]))
 		return out
 	}
 	for i, b := range mc.Bindings {
 		add(fn, fn.FreeVars[i], b)
-		if set := setOnce(boundValue(b)); set != nil {
-			add(fn, valueOf(set), valueOf(set))
+		if set := st.setOnce(st.boundValue(b)); set != nil {
+			add(fn, st.valueOf(set), st.valueOf(set))
 		}
 	}
 	return out

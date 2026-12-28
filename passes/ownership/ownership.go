@@ -296,9 +296,12 @@ type state struct {
 	effectStack []effectKey
 	effectIns   map[*graph][]ssa.Instruction
 
-	// writingMethods is for errorMethodsWrite, and nil until it is asked. aloneFuncs is for funcAlone.
+	// writingMethods is for errorMethodsWrite, and nil until it is asked. aloneFuncs, aloneOwns and
+	// aloneRound are for askBody.
 	writingMethods map[string]bool
 	aloneFuncs     map[aloneKey]aloneAnswer
+	aloneOwns      map[aloneKey]int // how many sets own were asked about
+	aloneRound     *aloneRound
 	plainErrors    map[*ssa.Global]bool // plainError
 
 	// ifaceContracts caches InterfaceFact for local and imported named interfaces.
@@ -324,11 +327,15 @@ type state struct {
 	startedCache  map[paramOf][]touch
 	touchCache    map[paramOf][]touch
 	waiting       map[*ssa.Function]bool
+	// setCells and makers cache setOnce and makerOf, which go over all uses of a variable and all of a function. They are
+	// asked for each instruction after each call that hands something over.
+	setCells map[*ssa.Alloc]ssa.Value
+	makers   map[*ssa.Function]*ssa.MakeClosure
 	// failsCache and startsCache cache failsWith and startsOf.
 	failsCache  map[forwardOf]bool
 	startsCache map[paramOf]*startWalk
-	// flowCache and findsCache cache flowOf and findsMemory.
-	flowCache  map[*ssa.Function]*flow
+	// flowCache and findsCache cache exitsOf and findsMemory.
+	flowCache  map[*ssa.Function]*exitFlow
 	findsCache map[*ssa.Function]bool
 	// solving is set while solvingJoins runs: what forwardedMove would read of the summaries can still change.
 	solving bool
@@ -339,6 +346,7 @@ type state struct {
 	together map[*ssa.Function][]ParamPair
 	atOnce   map[*ssa.Function][]ParamPair // runsAtOnce
 	apart    map[*ssa.Function][]ParamPair
+	copies   map[*ssa.Parameter]bool // onlyCopies
 	wgFields map[*types.Var]bool
 	// globalFacts caches imported GlobalFact for package-level function variables.
 	globalFacts map[*types.Var]*GlobalFact

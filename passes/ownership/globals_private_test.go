@@ -501,8 +501,8 @@ func inTwoMaps(id int) {
 	}, "use")
 }
 
-// A function that returns its argument, and a package variable only for a nil one. The memory that the argument leads to
-// may be the variable's all the same.
+// A function that returns its argument, and a package variable only for a nil one, gives back the caller's own value if it
+// puts it nowhere else. The memory that the argument leads to may be the variable's all the same.
 func TestDefaultForNilArgument(t *testing.T) {
 	checkPackages(t, map[string]string{
 		"lib/lib.go": `package lib
@@ -634,4 +634,281 @@ func fill(c *config) *config {
 func use3() { fill(&config{}).env["a"] = "b" }
 `,
 	}, "use", "own")
+}
+
+// The argument that is given back is also kept. Whether something else reads it by then is not known: s.Add(l).Level = 2 is
+// common while a program starts. So this is a known miss.
+func TestArgumentGivenBackIsKept(t *testing.T) {
+	checkPackages(t, map[string]string{
+		"lib/lib.go": `package lib
+
+import "sync"
+
+type Logger struct{ Level int }
+
+type Set struct {
+	mu   sync.Mutex
+	list []*Logger
+}
+
+var std = &Logger{}
+
+func (s *Set) Add(l *Logger) *Logger {
+	if l == nil {
+		return std
+	}
+	s.mu.Lock()
+	s.list = append(s.list, l)
+	s.mu.Unlock()
+	return l
+}
+
+func Start(l *Logger) *Logger {
+	if l == nil {
+		return std
+	}
+	go func() { println(l.Level) }() //gosree:unsafe(SAFE002) what is tested is SAFE006
+	return l                       //gosree:unsafe(SAFE003) what is tested is SAFE006
+}
+`,
+		"use/use.go": `package use
+
+import "lib"
+
+func add(s *lib.Set) {
+	s.Add(&lib.Logger{}).Level = 2 // known miss
+	lib.Start(&lib.Logger{}).Level = 2 // want "SAFE006: package variable returned by lib\\.Start is written outside init"
+}
+`,
+		"own/own.go": `package own
+
+import "sync/atomic"
+
+type config struct{ n int }
+
+var (
+	dflt    = &config{}
+	current atomic.Pointer[config]
+)
+
+func install(c *config) *config {
+	if c == nil {
+		return dflt
+	}
+	current.Store(c) //gosree:unsafe(SAFE002,SAFE004) what is tested is SAFE006
+	return c         //gosree:unsafe(SAFE003) what is tested is SAFE006
+}
+
+func use() { install(&config{}).n = 2 } // known miss
+`,
+	}, "use", "own")
+}
+
+// The new map of a copied struct is in a package variable when it is written: under the name of another copy, of the
+// map itself, or put there by a closure or by a function that is given one of them. These are known misses: a write to a
+// new map is accepted, wherever that was put before.
+func TestPrivateCopyIsPublished(t *testing.T) {
+	checkPackages(t, map[string]string{
+		"lib/lib.go": `package lib
+
+import "maps"
+
+type C struct{ Env, Tags map[string]string }
+
+var Default = C{Env: map[string]string{}}
+
+func New() C {
+	c := Default
+	c.Env = maps.Clone(c.Env)
+	return c
+}
+`,
+		"use/use.go": `package use
+
+import (
+	"lib"
+	"maps"
+	"sync"
+)
+
+var mu sync.Mutex
+
+//gosree:guarded_by mu
+var pub lib.C
+
+//gosree:guarded_by mu
+var env map[string]string
+
+func secondCopy() {
+	c := lib.Default
+	c.Env = maps.Clone(c.Env)
+	d := c
+	mu.Lock()
+	pub = c
+	mu.Unlock()
+	d.Env["a"] = "b" // known miss
+}
+
+func secondCopyOfResult() {
+	c := lib.New()
+	d := c
+	mu.Lock()
+	pub = c
+	mu.Unlock()
+	d.Env["a"] = "b" // known miss
+}
+
+func mapRead() {
+	c := lib.New()
+	m := c.Env
+	mu.Lock()
+	pub = c
+	mu.Unlock()
+	m["a"] = "b" // want "SAFE003"
+}
+
+func byClosure() {
+	c := lib.New()
+	save := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		pub = c //gosree:unsafe(SAFE002,SAFE003,SAFE004) what is tested is SAFE006
+	}
+	save()
+	c.Env["a"] = "b" // known miss
+}
+
+func otherField() {
+	c := lib.Default
+	m := maps.Clone(c.Env)
+	c.Env, c.Tags = m, m
+	mu.Lock()
+	env = c.Tags //gosree:unsafe(SAFE003,SAFE004) what is tested is SAFE006
+	mu.Unlock()
+	c.Env["a"] = "b" // known miss
+}
+
+func same(m map[string]string) map[string]string { return m }
+
+func ofFunction() {
+	c := lib.New()
+	m := same(c.Env)
+	mu.Lock()
+	env = m //gosree:unsafe(SAFE003,SAFE004) what is tested is SAFE006
+	mu.Unlock()
+	c.Env["a"] = "b" // known miss
+}
+
+func two() (lib.C, map[string]string) {
+	c := lib.New()
+	return c, c.Env
+}
+
+func ofTwoResults() {
+	c, m := two()
+	mu.Lock()
+	env = m
+	mu.Unlock()
+	c.Env["a"] = "b" // known miss
+}
+
+type server struct{ c lib.C }
+
+// Nothing writes the map after it was put in the server.
+func publishedLast() *server {
+	c := lib.New()
+	c.Env["a"] = "b"
+	return &server{c}
+}
+`,
+	}, "use")
+}
+
+// A map or slice that a method stores in a shared struct, or that a function of package slices gives back, is
+// published too, and not reported either.
+func TestPrivateCopyIsPublishedByACall(t *testing.T) {
+	checkPackages(t, map[string]string{
+		"lib/lib.go": `package lib
+
+type C struct {
+	Env   map[string]string
+	Hosts []string
+}
+
+var Default = C{Env: map[string]string{}, Hosts: []string{"a", "b"}}
+`,
+		"use/use.go": `package use
+
+import (
+	"lib"
+	"maps"
+	"slices"
+	"sync"
+)
+
+type Server struct {
+	mu    sync.Mutex
+	cfg   lib.C
+	env   map[string]string
+	hosts []string
+}
+
+func (s *Server) SetConfig(c lib.C)          { s.mu.Lock(); s.cfg = c; s.mu.Unlock() } // want SetConfig:"ownership summary"
+func (s *Server) SetEnv(m map[string]string) { s.mu.Lock(); s.env = m; s.mu.Unlock() } // want SetEnv:"ownership summary"
+func (s *Server) SetHosts(h []string)        { s.mu.Lock(); s.hosts = h; s.mu.Unlock() } // want SetHosts:"ownership summary"
+
+type setter interface{ SetEnv(map[string]string) }
+
+func setVia(s setter, m map[string]string) { s.SetEnv(m) }
+
+func wholeStruct(s *Server) {
+	c := lib.Default
+	c.Env = maps.Clone(c.Env)
+	s.SetConfig(c)
+	c.Env["a"] = "b" // known miss
+}
+
+func field(s *Server) {
+	c := lib.Default
+	c.Env = maps.Clone(c.Env)
+	s.SetEnv(c.Env)
+	c.Env["a"] = "b" // known miss
+}
+
+func byInterface(s *Server) {
+	c := lib.Default
+	c.Env = maps.Clone(c.Env)
+	setVia(s, c.Env)
+	c.Env["a"] = "b" // known miss
+}
+
+func clipped(s *Server) {
+	c := lib.Default
+	c.Hosts = slices.Clone(c.Hosts)
+	s.SetHosts(slices.Clip(c.Hosts))
+	c.Hosts[0] = "b" // known miss
+}
+
+func chunked(s *Server) [][]string {
+	c := lib.Default
+	c.Hosts = slices.Clone(c.Hosts)
+	parts := slices.Collect(slices.Chunk(c.Hosts, 2))
+	s.SetHosts(parts[0])
+	c.Hosts[0] = "b" // known miss
+	return nil
+}
+
+func cloned(s *Server) {
+	c := lib.Default
+	c.Env = maps.Clone(c.Env)
+	c.Hosts = slices.Clone(c.Hosts)
+	s.SetEnv(maps.Clone(c.Env))
+	s.SetHosts(slices.Clone(c.Hosts))
+	slices.Sort(c.Hosts)
+	println(len(slices.Sorted(maps.Keys(c.Env))))
+	c.Env["a"] = "b"
+	c.Hosts[0] = "b"
+}
+`,
+	}, "use")
 }
