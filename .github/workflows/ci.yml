@@ -485,12 +485,13 @@ jobs:
           # `cargo kani setup` still runs `rustup toolchain install` for Kani's pinned
           # nightly, which lands in rustup's home like the Miri job's nightly does.
           kani_root="$RUNNER_TEMP/kani"
+          kani_bundle="$kani_root/kani-bundle.tar.gz"
           rm -rf -- "$kani_root"
           mkdir -p -- "$kani_root/bin"
-          TOOL_INSTALL_DIR="$kani_root" sh tools/ci/install-tool.sh kani-verifier
+          TOOL_INSTALL_DIR="$kani_root" KANI_BUNDLE_OUT="$kani_bundle" sh tools/ci/install-tool.sh kani-verifier kani-bundle
           echo "$kani_root/bin" >> "$GITHUB_PATH"
           echo "KANI_HOME=$kani_root/home" >> "$GITHUB_ENV"
-          PATH="$kani_root/bin:$PATH" KANI_HOME="$kani_root/home" cargo kani setup
+          PATH="$kani_root/bin:$PATH" KANI_HOME="$kani_root/home" cargo kani setup --use-local-bundle "$kani_bundle"
 
       - name: Run #126's Kani harnesses
         working-directory: rust/gosree-errsolve

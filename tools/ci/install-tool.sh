@@ -10,10 +10,13 @@
 #   cargo-deny     crates.io crate cargo-deny
 #   cargo-fuzz     crates.io crate cargo-fuzz
 #   kani-verifier  crates.io crate kani-verifier
+#   kani-bundle    Linux x86_64 Kani release tarball (verified against versions.env)
 #
 # Set TOOL_INSTALL_DIR to isolate installation into a directory (e.g.
 # $RUNNER_TEMP/bench-tools on self-hosted runners). Go binaries land in
 # $TOOL_INSTALL_DIR/bin and Cargo crates install with --root $TOOL_INSTALL_DIR.
+# For kani-bundle, set KANI_BUNDLE_OUT to control the output tarball path
+# (defaults to $TOOL_INSTALL_DIR/kani-$KANI_VERSION-x86_64-unknown-linux-gnu.tar.gz).
 
 set -u
 
@@ -73,6 +76,43 @@ install_cargo_crate() {
 	)
 }
 
+# install_kani_bundle downloads Kani's pinned Linux x86_64 release tarball,
+# verifies its SHA-256 against versions.env, and moves it to KANI_BUNDLE_OUT
+# (or $TOOL_INSTALL_DIR/kani-$KANI_VERSION-x86_64-unknown-linux-gnu.tar.gz).
+install_kani_bundle() {
+	os=$(uname -s)
+	arch=$(uname -m)
+	if [ "$os" != "Linux" ] || [ "$arch" != "x86_64" ]; then
+		echo "install-tool.sh: kani-bundle is only pinned for Linux x86_64 (found: $os $arch); not installed" >&2
+		return 1
+	fi
+	dest=${KANI_BUNDLE_OUT:-}
+	if [ -z "$dest" ]; then
+		if [ -z "${TOOL_INSTALL_DIR:-}" ]; then
+			echo "install-tool.sh: kani-bundle requires TOOL_INSTALL_DIR or KANI_BUNDLE_OUT; not installed" >&2
+			return 1
+		fi
+		dest="$TOOL_INSTALL_DIR/kani-$KANI_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+	fi
+	(
+		tmp=$(mktemp -d) || exit 1
+		trap 'rm -rf -- "$tmp"' EXIT
+		name="kani-$KANI_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+		if [ -z "${KANI_BUNDLE_URL_LINUX_X86_64:-}" ]; then
+			echo "install-tool.sh: KANI_BUNDLE_URL_LINUX_X86_64 is empty (tools/ci/versions.env); not installed" >&2
+			exit 1
+		fi
+		curl -fsSL --retry 3 -o "$tmp/$name" "$KANI_BUNDLE_URL_LINUX_X86_64" || exit 1
+		got=$(sha256_of "$tmp/$name")
+		if [ -z "${KANI_BUNDLE_SHA256_LINUX_X86_64:-}" ] || [ "$got" != "$KANI_BUNDLE_SHA256_LINUX_X86_64" ]; then
+			echo "install-tool.sh: $name has sha256 '$got', want '${KANI_BUNDLE_SHA256_LINUX_X86_64:-}' (tools/ci/versions.env); not installed" >&2
+			exit 1
+		fi
+		mkdir -p -- "$(dirname -- "$dest")" || exit 1
+		mv -f -- "$tmp/$name" "$dest"
+	)
+}
+
 if [ -n "${TOOL_INSTALL_DIR:-}" ]; then
 	mkdir -p -- "$TOOL_INSTALL_DIR/bin" || exit 1
 fi
@@ -98,6 +138,9 @@ for tool in "$@"; do
 		;;
 	kani-verifier)
 		install_cargo_crate kani-verifier "$KANI_VERSION" "$KANI_SHA256" || failed=1
+		;;
+	kani-bundle)
+		install_kani_bundle || failed=1
 		;;
 	*)
 		echo "install-tool.sh: unknown tool '$tool'" >&2

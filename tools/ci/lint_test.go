@@ -504,10 +504,20 @@ func TestWorkflowToolInstallDrift(t *testing.T) {
 	for _, want := range []string{
 		"$RUNNER_TEMP/kani",
 		"TOOL_INSTALL_DIR=",
-		"tools/ci/install-tool.sh kani-verifier",
+		"tools/ci/install-tool.sh kani-verifier kani-bundle",
+		"cargo kani setup --use-local-bundle",
 	} {
 		if !strings.Contains(kaniJob, want) {
 			t.Errorf("ci.yml kani job missing %q:\n%s", want, kaniJob)
+		}
+	}
+	for line := range strings.Lines(kaniJob) {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.Contains(trimmed, "cargo kani setup") && !strings.Contains(trimmed, "--use-local-bundle") {
+			t.Errorf("ci.yml kani job runs unverified cargo kani setup without --use-local-bundle: %s", trimmed)
 		}
 	}
 	if strings.Contains(kaniJob, "KANI_VERSION:") {
@@ -533,4 +543,112 @@ func TestWorkflowToolInstallDrift(t *testing.T) {
 	if strings.Contains(nightlyYML, "CARGO_FUZZ_VERSION:") {
 		t.Errorf("nightly-fuzz.yml duplicates CARGO_FUZZ_VERSION instead of using tools/ci/versions.env")
 	}
+}
+
+// TestInstallToolKaniBundleChecksum verifies that install-tool.sh kani-bundle
+// refuses a release tarball with a mismatching SHA-256, accepts a matching
+// tarball into KANI_BUNDLE_OUT, and fails closed on non-Linux/x86_64 hosts.
+func TestInstallToolKaniBundleChecksum(t *testing.T) {
+	vers := versionsEnvMap(t)
+	bundleURL := vers["KANI_BUNDLE_URL_LINUX_X86_64"]
+	bundleSHA := vers["KANI_BUNDLE_SHA256_LINUX_X86_64"]
+	if bundleURL == "" || bundleSHA == "" {
+		t.Fatalf("versions.env missing KANI_BUNDLE_URL_LINUX_X86_64 (%q) or KANI_BUNDLE_SHA256_LINUX_X86_64 (%q)", bundleURL, bundleSHA)
+	}
+
+	t.Run("refuses_wrong_checksum", func(t *testing.T) {
+		bin, root := t.TempDir(), t.TempDir()
+		bundleOut := filepath.Join(root, "kani", "kani-bundle.tar.gz")
+		for name, script := range map[string]string{
+			"uname": "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n",
+			"curl": `#!/bin/sh
+while [ $# -gt 0 ]; do
+	[ "$1" = -o ] && echo bogus-bundle >"$2"
+	shift
+done
+`,
+		} {
+			if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, err := runInstallTool(t, []string{
+			"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"TOOL_INSTALL_DIR=" + filepath.Join(root, "kani"),
+			"KANI_BUNDLE_OUT=" + bundleOut,
+		}, "kani-bundle")
+		if err == nil {
+			t.Fatalf("install-tool.sh kani-bundle succeeded on wrong SHA-256:\n%s", out)
+		}
+		if !strings.Contains(out, "not installed") {
+			t.Errorf("expected refusal message containing 'not installed', got:\n%s", out)
+		}
+		if _, err := os.Stat(bundleOut); err == nil {
+			t.Errorf("unverified kani bundle was written to %s", bundleOut)
+		}
+	})
+
+	t.Run("accepts_matching_checksum", func(t *testing.T) {
+		bin, root := t.TempDir(), t.TempDir()
+		bundleOut := filepath.Join(root, "kani", "kani-bundle.tar.gz")
+		for name, script := range map[string]string{
+			"uname": "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n",
+			"curl": `#!/bin/sh
+out=""
+url=""
+while [ $# -gt 0 ]; do
+	if [ "$1" = -o ]; then
+		out="$2"
+		shift 2
+		continue
+	fi
+	url="$1"
+	shift
+done
+printf '%s\n' "$url" >"$out"
+`,
+			"sha256sum": `#!/bin/sh
+IFS= read -r url
+if [ "$url" = "$WANT_BUNDLE_URL" ]; then
+	printf '%s  -\n' "$WANT_BUNDLE_SHA256"
+else
+	printf '0000000000000000000000000000000000000000000000000000000000000000  -\n'
+fi
+`,
+		} {
+			if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, err := runInstallTool(t, []string{
+			"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"TOOL_INSTALL_DIR=" + filepath.Join(root, "kani"),
+			"KANI_BUNDLE_OUT=" + bundleOut,
+			"WANT_BUNDLE_URL=" + bundleURL,
+			"WANT_BUNDLE_SHA256=" + bundleSHA,
+		}, "kani-bundle")
+		if err != nil {
+			t.Fatalf("install-tool.sh kani-bundle failed on matching SHA-256: %v\n%s", err, out)
+		}
+		got := strings.TrimSpace(readFile(t, bundleOut))
+		if got != bundleURL {
+			t.Errorf("bundle downloaded from %q, want %q", got, bundleURL)
+		}
+	})
+
+	t.Run("refuses_unsupported_platform", func(t *testing.T) {
+		bin, root := t.TempDir(), t.TempDir()
+		bundleOut := filepath.Join(root, "kani", "kani-bundle.tar.gz")
+		if err := os.WriteFile(filepath.Join(bin, "uname"), []byte("#!/bin/sh\ncase \"$1\" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out, err := runInstallTool(t, []string{
+			"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"TOOL_INSTALL_DIR=" + filepath.Join(root, "kani"),
+			"KANI_BUNDLE_OUT=" + bundleOut,
+		}, "kani-bundle")
+		if err == nil || !strings.Contains(out, "not installed") {
+			t.Fatalf("expected unsupported platform refusal, got err=%v\n%s", err, out)
+		}
+	})
 }
