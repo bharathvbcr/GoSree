@@ -2218,8 +2218,13 @@ where
     // Single diagnostic extraction pass over converged block states.
     let mut findings = Vec::new();
     let mut deferred_closes: Vec<(u32, u32, u32, bool)> = Vec::new();
+    let mut diag_steps: usize = 0;
 
     for (bb_idx, block) in fn_ir.blocks.iter().enumerate() {
+        diag_steps += 1;
+        if (diag_steps & 63) == 0 && !check_cancel() {
+            return Err(SolveError::Cancelled);
+        }
         let bb = bb_idx as u32;
         if !in_states[bb_idx].reachable {
             continue;
@@ -2232,6 +2237,10 @@ where
             deferred_closes: &mut deferred_closes,
         };
         for op in &block.ops {
+            diag_steps += 1;
+            if (diag_steps & 63) == 0 && !check_cancel() {
+                return Err(SolveError::Cancelled);
+            }
             step_op(op, &mut scratch, fn_ir, may_return_nil, Some(&mut sink));
         }
 
@@ -2265,30 +2274,212 @@ where
         }
     }
 
-    // Evaluate deferred Close() calls against reachable Return blocks (and registration state).
-    for (defer_bb, site_id, res_slot, writable_at_reg) in deferred_closes {
-        let mut writable_on_exit = writable_at_reg;
-        if !writable_on_exit {
-            let reach = reachable_blocks_from(fn_ir, defer_bb);
-            for (bb_idx, &can_reach) in reach.iter().enumerate() {
-                if !can_reach || !end_states[bb_idx].reachable {
-                    continue;
-                }
-                if matches!(fn_ir.blocks[bb_idx].term, Terminator::Return { .. })
-                    && end_states[bb_idx].cells[res_slot as usize].writable == WriteMode::Writable
-                {
-                    writable_on_exit = true;
-                    break;
-                }
+    // Evaluate deferred Close() calls against reachable Return blocks (and registration state)
+    // using per-slot reverse-CFG multi-source BFS.
+    if !deferred_closes.is_empty() {
+        let mut needs_reverse_cfg = false;
+        for (idx, &(_, _, _, writable_at_reg)) in deferred_closes.iter().enumerate() {
+            if ((idx + 1) & 63) == 0 && !check_cancel() {
+                return Err(SolveError::Cancelled);
+            }
+            if !writable_at_reg {
+                needs_reverse_cfg = true;
+                break;
             }
         }
-        if writable_on_exit {
-            findings.push(Finding {
-                func_idx,
-                site_id,
-                rule_code: RULE_ERR005,
-                sub_kind: SUB_ERR005_DEFER_CLOSE,
-            });
+
+        if !needs_reverse_cfg {
+            for (idx, &(_, site_id, _, _)) in deferred_closes.iter().enumerate() {
+                if ((idx + 1) & 63) == 0 && !check_cancel() {
+                    return Err(SolveError::Cancelled);
+                }
+                findings.push(Finding {
+                    func_idx,
+                    site_id,
+                    rule_code: RULE_ERR005,
+                    sub_kind: SUB_ERR005_DEFER_CLOSE,
+                });
+            }
+        } else {
+            let mut return_blocks: Vec<u32> = try_vec(n_blocks, "return blocks")?;
+            for (bb_idx, block) in fn_ir.blocks.iter().enumerate() {
+                if ((bb_idx + 1) & 63) == 0 && !check_cancel() {
+                    return Err(SolveError::Cancelled);
+                }
+                if end_states[bb_idx].reachable && matches!(block.term, Terminator::Return { .. }) {
+                    return_blocks.push(bb_idx as u32);
+                }
+            }
+
+            if return_blocks.is_empty() {
+                for (idx, &(_, site_id, _, writable_at_reg)) in deferred_closes.iter().enumerate() {
+                    if ((idx + 1) & 63) == 0 && !check_cancel() {
+                        return Err(SolveError::Cancelled);
+                    }
+                    if writable_at_reg {
+                        findings.push(Finding {
+                            func_idx,
+                            site_id,
+                            rule_code: RULE_ERR005,
+                            sub_kind: SUB_ERR005_DEFER_CLOSE,
+                        });
+                    }
+                }
+            } else {
+                // Emit findings for registration-writable defers and compact !writable_at_reg
+                // entries in-place for grouping by resource slot.
+                let mut pending_len = 0usize;
+                for i in 0..deferred_closes.len() {
+                    if ((i + 1) & 63) == 0 && !check_cancel() {
+                        return Err(SolveError::Cancelled);
+                    }
+                    let entry = deferred_closes[i];
+                    if entry.3 {
+                        findings.push(Finding {
+                            func_idx,
+                            site_id: entry.1,
+                            rule_code: RULE_ERR005,
+                            sub_kind: SUB_ERR005_DEFER_CLOSE,
+                        });
+                    } else {
+                        deferred_closes[pending_len] = entry;
+                        pending_len += 1;
+                    }
+                }
+                deferred_closes.truncate(pending_len);
+
+                // Build a compact CSR reverse adjacency list (at most 2 * n_blocks edges).
+                let mut rev_offsets: Vec<u32> = try_vec(n_blocks + 1, "reverse cfg offsets")?;
+                rev_offsets.resize(n_blocks + 1, 0);
+                for (bb_idx, block) in fn_ir.blocks.iter().enumerate() {
+                    if ((bb_idx + 1) & 63) == 0 && !check_cancel() {
+                        return Err(SolveError::Cancelled);
+                    }
+                    match block.term {
+                        Terminator::Jump { target } => {
+                            rev_offsets[target as usize + 1] += 1;
+                        }
+                        Terminator::Cond {
+                            true_bb, false_bb, ..
+                        } => {
+                            rev_offsets[true_bb as usize + 1] += 1;
+                            if false_bb != true_bb {
+                                rev_offsets[false_bb as usize + 1] += 1;
+                            }
+                        }
+                        Terminator::Return { .. } | Terminator::Stop => {}
+                    }
+                }
+                for i in 1..=n_blocks {
+                    rev_offsets[i] += rev_offsets[i - 1];
+                }
+                let total_rev_edges = rev_offsets[n_blocks] as usize;
+                let mut rev_preds: Vec<u32> = try_vec(total_rev_edges, "reverse cfg edges")?;
+                rev_preds.resize(total_rev_edges, 0);
+                {
+                    let mut rev_cursor: Vec<u32> = try_vec(n_blocks, "reverse cfg cursor")?;
+                    rev_cursor.extend_from_slice(&rev_offsets[..n_blocks]);
+                    for (bb_idx, block) in fn_ir.blocks.iter().enumerate() {
+                        if ((bb_idx + 1) & 63) == 0 && !check_cancel() {
+                            return Err(SolveError::Cancelled);
+                        }
+                        let pred = bb_idx as u32;
+                        match block.term {
+                            Terminator::Jump { target } => {
+                                let pos = rev_cursor[target as usize] as usize;
+                                rev_preds[pos] = pred;
+                                rev_cursor[target as usize] += 1;
+                            }
+                            Terminator::Cond {
+                                true_bb, false_bb, ..
+                            } => {
+                                let pos = rev_cursor[true_bb as usize] as usize;
+                                rev_preds[pos] = pred;
+                                rev_cursor[true_bb as usize] += 1;
+                                if false_bb != true_bb {
+                                    let pos = rev_cursor[false_bb as usize] as usize;
+                                    rev_preds[pos] = pred;
+                                    rev_cursor[false_bb as usize] += 1;
+                                }
+                            }
+                            Terminator::Return { .. } | Terminator::Stop => {}
+                        }
+                    }
+                }
+
+                // Group pending deferred closes by unique active res_slot in-place.
+                deferred_closes.sort_unstable_by_key(|&(_, _, res_slot, _)| res_slot);
+
+                // Reuse one generation-stamped visited array and queue across all slots.
+                let mut visited: Vec<u32> = try_vec(n_blocks, "reverse cfg visited")?;
+                visited.resize(n_blocks, 0);
+                let mut bfs_queue: Vec<u32> = try_vec(n_blocks, "reverse cfg queue")?;
+                let mut visit_gen: u32 = 0;
+                let mut bfs_steps: usize = 0;
+                let mut eval_steps: usize = 0;
+
+                let mut i = 0usize;
+                while i < deferred_closes.len() {
+                    let res_slot = deferred_closes[i].2;
+                    let group_start = i;
+                    while i < deferred_closes.len() && deferred_closes[i].2 == res_slot {
+                        i += 1;
+                    }
+                    let group = &deferred_closes[group_start..i];
+
+                    visit_gen += 1;
+                    bfs_queue.clear();
+                    for &ret_bb in &return_blocks {
+                        bfs_steps += 1;
+                        if (bfs_steps & 63) == 0 && !check_cancel() {
+                            return Err(SolveError::Cancelled);
+                        }
+                        if end_states[ret_bb as usize].cells[res_slot as usize].writable
+                            == WriteMode::Writable
+                        {
+                            visited[ret_bb as usize] = visit_gen;
+                            bfs_queue.push(ret_bb);
+                        }
+                    }
+
+                    if bfs_queue.is_empty() {
+                        continue;
+                    }
+
+                    let mut head = 0usize;
+                    while head < bfs_queue.len() {
+                        bfs_steps += 1;
+                        if (bfs_steps & 63) == 0 && !check_cancel() {
+                            return Err(SolveError::Cancelled);
+                        }
+                        let bb = bfs_queue[head] as usize;
+                        head += 1;
+                        let start = rev_offsets[bb] as usize;
+                        let end = rev_offsets[bb + 1] as usize;
+                        for &pred in &rev_preds[start..end] {
+                            if visited[pred as usize] != visit_gen {
+                                visited[pred as usize] = visit_gen;
+                                bfs_queue.push(pred);
+                            }
+                        }
+                    }
+
+                    for &(defer_bb, site_id, _, _) in group {
+                        eval_steps += 1;
+                        if (eval_steps & 63) == 0 && !check_cancel() {
+                            return Err(SolveError::Cancelled);
+                        }
+                        if visited[defer_bb as usize] == visit_gen {
+                            findings.push(Finding {
+                                func_idx,
+                                site_id,
+                                rule_code: RULE_ERR005,
+                                sub_kind: SUB_ERR005_DEFER_CLOSE,
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
 

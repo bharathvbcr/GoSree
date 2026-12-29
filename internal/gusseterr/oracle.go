@@ -1775,8 +1775,15 @@ func solveFuncOracleWithOrder(
 
 	var findings []Finding
 	var defers []deferCloseRec
+	diagSteps := 0
 
 	for bbIdx := range fn.Blocks {
+		diagSteps++
+		if (diagSteps & 63) == 0 {
+			if err := ctx.Err(); err != nil {
+				return convergedFuncOracle{}, err
+			}
+		}
 		if !inStates[bbIdx].reachable {
 			continue
 		}
@@ -1784,6 +1791,12 @@ func solveFuncOracleWithOrder(
 		block := &fn.Blocks[bbIdx]
 		st := applyPhisOracle(block, &inStates[bbIdx], outEdges, bb)
 		for i := range block.Ops {
+			diagSteps++
+			if (diagSteps & 63) == 0 {
+				if err := ctx.Err(); err != nil {
+					return convergedFuncOracle{}, err
+				}
+			}
 			stepOpOracle(&block.Ops[i], &st, fn, mayReturnNil, funcIdx, &findings, &defers, bb)
 		}
 		if block.Term.Kind == TermReturn && (fn.Flags&FuncReturnsError) != 0 && (block.Term.RetFlags&RetLiteralNilErr) != 0 {
@@ -1805,27 +1818,205 @@ func solveFuncOracleWithOrder(
 		}
 	}
 
-	for _, dc := range defers {
-		writableOnExit := dc.writableAtReg
-		if !writableOnExit {
-			reach := reachableBlocksFromOracle(fn, dc.bb)
-			for bbIdx, canReach := range reach {
-				if !canReach || !endStates[bbIdx].reachable {
-					continue
-				}
-				if fn.Blocks[bbIdx].Term.Kind == TermReturn && endStates[bbIdx].writable[dc.resSlot] == writableWritable {
-					writableOnExit = true
-					break
+	if len(defers) > 0 {
+		needsReverseCFG := false
+		for idx, dc := range defers {
+			if ((idx + 1) & 63) == 0 {
+				if err := ctx.Err(); err != nil {
+					return convergedFuncOracle{}, err
 				}
 			}
+			if !dc.writableAtReg {
+				needsReverseCFG = true
+				break
+			}
 		}
-		if writableOnExit {
-			findings = append(findings, Finding{
-				FuncIdx:  funcIdx,
-				SiteID:   dc.siteID,
-				RuleCode: RuleERR005,
-				SubKind:  SubERR005DeferClose,
-			})
+
+		if !needsReverseCFG {
+			for idx, dc := range defers {
+				if ((idx + 1) & 63) == 0 {
+					if err := ctx.Err(); err != nil {
+						return convergedFuncOracle{}, err
+					}
+				}
+				findings = append(findings, Finding{
+					FuncIdx:  funcIdx,
+					SiteID:   dc.siteID,
+					RuleCode: RuleERR005,
+					SubKind:  SubERR005DeferClose,
+				})
+			}
+		} else {
+			returnBlocks := make([]uint32, 0, nBlocks)
+			for bbIdx := range fn.Blocks {
+				if ((bbIdx + 1) & 63) == 0 {
+					if err := ctx.Err(); err != nil {
+						return convergedFuncOracle{}, err
+					}
+				}
+				if endStates[bbIdx].reachable && fn.Blocks[bbIdx].Term.Kind == TermReturn {
+					returnBlocks = append(returnBlocks, uint32(bbIdx))
+				}
+			}
+
+			if len(returnBlocks) == 0 {
+				for idx, dc := range defers {
+					if ((idx + 1) & 63) == 0 {
+						if err := ctx.Err(); err != nil {
+							return convergedFuncOracle{}, err
+						}
+					}
+					if dc.writableAtReg {
+						findings = append(findings, Finding{
+							FuncIdx:  funcIdx,
+							SiteID:   dc.siteID,
+							RuleCode: RuleERR005,
+							SubKind:  SubERR005DeferClose,
+						})
+					}
+				}
+			} else {
+				pendingLen := 0
+				for i, dc := range defers {
+					if ((i + 1) & 63) == 0 {
+						if err := ctx.Err(); err != nil {
+							return convergedFuncOracle{}, err
+						}
+					}
+					if dc.writableAtReg {
+						findings = append(findings, Finding{
+							FuncIdx:  funcIdx,
+							SiteID:   dc.siteID,
+							RuleCode: RuleERR005,
+							SubKind:  SubERR005DeferClose,
+						})
+					} else {
+						defers[pendingLen] = dc
+						pendingLen++
+					}
+				}
+				defers = defers[:pendingLen]
+
+				revOffsets := make([]uint32, nBlocks+1)
+				for bbIdx := range fn.Blocks {
+					if ((bbIdx + 1) & 63) == 0 {
+						if err := ctx.Err(); err != nil {
+							return convergedFuncOracle{}, err
+						}
+					}
+					term := fn.Blocks[bbIdx].Term
+					switch term.Kind {
+					case TermJump:
+						revOffsets[term.Target+1]++
+					case TermCond:
+						revOffsets[term.Target+1]++
+						if term.FalseBB != term.Target {
+							revOffsets[term.FalseBB+1]++
+						}
+					}
+				}
+				for i := 1; i <= nBlocks; i++ {
+					revOffsets[i] += revOffsets[i-1]
+				}
+				revPreds := make([]uint32, revOffsets[nBlocks])
+				revCursor := make([]uint32, nBlocks)
+				copy(revCursor, revOffsets[:nBlocks])
+				for bbIdx := range fn.Blocks {
+					if ((bbIdx + 1) & 63) == 0 {
+						if err := ctx.Err(); err != nil {
+							return convergedFuncOracle{}, err
+						}
+					}
+					pred := uint32(bbIdx)
+					term := fn.Blocks[bbIdx].Term
+					switch term.Kind {
+					case TermJump:
+						pos := revCursor[term.Target]
+						revPreds[pos] = pred
+						revCursor[term.Target] = pos + 1
+					case TermCond:
+						pos := revCursor[term.Target]
+						revPreds[pos] = pred
+						revCursor[term.Target] = pos + 1
+						if term.FalseBB != term.Target {
+							pos = revCursor[term.FalseBB]
+							revPreds[pos] = pred
+							revCursor[term.FalseBB] = pos + 1
+						}
+					}
+				}
+
+				slices.SortFunc(defers, func(a, b deferCloseRec) int {
+					return cmp.Compare(a.resSlot, b.resSlot)
+				})
+
+				visited := make([]uint32, nBlocks)
+				bfsQueue := make([]uint32, 0, nBlocks)
+				var visitGen uint32
+				bfsSteps := 0
+				evalSteps := 0
+
+				for i := 0; i < len(defers); {
+					resSlot := defers[i].resSlot
+					groupStart := i
+					for i < len(defers) && defers[i].resSlot == resSlot {
+						i++
+					}
+					group := defers[groupStart:i]
+
+					visitGen++
+					bfsQueue = bfsQueue[:0]
+					for _, retBB := range returnBlocks {
+						bfsSteps++
+						if (bfsSteps & 63) == 0 {
+							if err := ctx.Err(); err != nil {
+								return convergedFuncOracle{}, err
+							}
+						}
+						if endStates[retBB].writable[resSlot] == writableWritable {
+							visited[retBB] = visitGen
+							bfsQueue = append(bfsQueue, retBB)
+						}
+					}
+
+					if len(bfsQueue) == 0 {
+						continue
+					}
+
+					for head := 0; head < len(bfsQueue); head++ {
+						bfsSteps++
+						if (bfsSteps & 63) == 0 {
+							if err := ctx.Err(); err != nil {
+								return convergedFuncOracle{}, err
+							}
+						}
+						bb := bfsQueue[head]
+						for _, pred := range revPreds[revOffsets[bb]:revOffsets[bb+1]] {
+							if visited[pred] != visitGen {
+								visited[pred] = visitGen
+								bfsQueue = append(bfsQueue, pred)
+							}
+						}
+					}
+
+					for _, dc := range group {
+						evalSteps++
+						if (evalSteps & 63) == 0 {
+							if err := ctx.Err(); err != nil {
+								return convergedFuncOracle{}, err
+							}
+						}
+						if visited[dc.bb] == visitGen {
+							findings = append(findings, Finding{
+								FuncIdx:  funcIdx,
+								SiteID:   dc.siteID,
+								RuleCode: RuleERR005,
+								SubKind:  SubERR005DeferClose,
+							})
+						}
+					}
+				}
+			}
 		}
 	}
 
