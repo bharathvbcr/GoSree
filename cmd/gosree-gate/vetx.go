@@ -53,8 +53,9 @@ type compileArgs struct {
 	msan         bool
 	asan         bool
 	goFiles      []string
-	// notSource holds the positional arguments that do not name a .go file. The compiler reads every
-	// positional argument as Go source, whatever its name, so the gate refuses these.
+	// notSource holds positional arguments that do not name a .go file, as well as @ response files
+	// found in flag-value positions. The compiler reads positional arguments as Go source and expands
+	// standalone @ arguments before flag parsing, so the gate refuses these.
 	notSource []string
 }
 
@@ -146,6 +147,10 @@ func parseCompileArgs(args []string) compileArgs {
 			if compileValueFlags[norm] && i+1 < len(args) {
 				val := args[i+1]
 				i++
+				if strings.HasPrefix(val, "@") {
+					ca.notSource = append(ca.notSource, val)
+					continue
+				}
 				switch norm {
 				case "-p":
 					ca.pkgPath = val
