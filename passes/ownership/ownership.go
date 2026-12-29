@@ -345,11 +345,16 @@ type state struct {
 	// says nothing of them.
 	movedAt map[movedArg]bool
 	// together and apart cache runsTogether and runsApart.
-	together map[*ssa.Function][]ParamPair
-	atOnce   map[*ssa.Function][]ParamPair // runsAtOnce
-	apart    map[*ssa.Function][]ParamPair
-	copies   map[*ssa.Parameter]bool // onlyCopies
-	wgFields map[*types.Var]bool
+	together  map[*ssa.Function][]ParamPair
+	atOnce    map[*ssa.Function][]ParamPair // runsAtOnce
+	apart     map[*ssa.Function][]ParamPair
+	copies    map[*ssa.Parameter]bool // onlyCopies
+	certain   map[ssa.Value]byte      // certainRunsOf
+	panics    map[*ssa.Function]bool  // mayPanic
+	varies    map[*ssa.Function]bool  // mayVary
+	sure      *heldAsks               // for a write that each goroutine comes to (sureAsks)
+	heldAgain int                     // maxHeldAgainAll
+	wgFields  map[*types.Var]bool
 	// globalFacts caches imported GlobalFact for package-level function variables.
 	globalFacts map[*types.Var]*GlobalFact
 	// ifaceCallCache memoizes interfaceCallTargets per CallCommon.
@@ -680,6 +685,9 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		if !s.pessimistic && slices.Contains(f.Crosses, true) {
 			f.Together, f.Apart, f.AtOnce = st.runsTogether(fn), st.runsApart(fn), st.runsAtOnce(fn)
 		}
+		if runs := st.certainRunsAll(fn); !s.pessimistic && len(runs) > 0 {
+			f.Runs = runs
+		}
 		f.GlobalResult, f.OwnFields, f.GlobalIfNil = st.globalResults(fn)
 		if s := st.storesTo(fn); slices.Contains(s, true) {
 			f.Stores = slices.Clone(s)
@@ -688,6 +696,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 			f.Proven = st.proven(fn, s)
 			if slices.ContainsFunc(f.Proven, func(b byte) bool { return b&argFills != 0 }) {
 				f.Held = st.heldPlaces(fn)
+				f.Varies = len(f.Held) > 0 && st.mayVary(fn)
 			}
 		}
 		st.pass.ExportObjectFact(obj, f)

@@ -72,9 +72,19 @@ func (st *state) checkSharedStart(g *graph, t transfer) {
 			return
 		}
 	}
-	if callee := call.Common().StaticCallee(); callee != nil && slices.Contains(st.runsAtOnce(callee), ParamPair{t.index, t.index}) {
+	if callee := call.Common().StaticCallee(); callee != nil {
+		atOnce := slices.Contains(st.runsAtOnce(callee), ParamPair{t.index, t.index})
+		how := st.certainRunsIn(callee, t.index, args, false)
+		certain := how&^recoverBit == startsSeveral
 		for _, mc := range started {
-			if callee := st.writesFilled(mc); callee != nil {
+			var callee *ssa.Function
+			if atOnce {
+				callee = st.writesFilled(mc, false, false)
+			}
+			if callee == nil && certain {
+				callee = st.writesFilled(mc, true, how&recoverBit != 0)
+			}
+			if callee != nil {
 				st.report(t.pos, Escapes, fmt.Sprintf("%s is %s but also escapes: it writes what %s returns, which leads to memory that it captured, and the call may run it on more than one goroutine",
 					what, t.what, calleeName(callee)))
 				return
@@ -658,12 +668,14 @@ func (st *state) seenToRace(a, b *ssa.MakeClosure) bool {
 // function fills with it (fillsResult), if mc writes the memory that is in the result: two goroutines that run mc race.
 // The result itself is new for each of them, so a write to a field of it, or to what mc put in one, does not count
 // (heldPlaces, writesHeld). Neither does it if mc does anything that may order it with another goroutine, nor if it uses
-// a parameter: that may pick another part for each goroutine, or one goroutine that writes.
+// a parameter: that may pick another part for each goroutine, or one goroutine that writes. With certain it may use one,
+// and it is asked that each goroutine comes to the write, of the same memory, whatever the parameters are (picked), and
+// with recovers also that none may panic before.
 //
 //	f := func() { c.View().Labels["a"] = "b" }
-func (st *state) writesFilled(mc *ssa.MakeClosure) *ssa.Function {
+func (st *state) writesFilled(mc *ssa.MakeClosure, certain, recovers bool) *ssa.Function {
 	fn := mc.Fn.(*ssa.Function)
-	if slices.ContainsFunc(fn.Params, func(p *ssa.Parameter) bool { return len(*p.Referrers()) > 0 }) {
+	if !certain && slices.ContainsFunc(fn.Params, func(p *ssa.Parameter) bool { return len(*p.Referrers()) > 0 }) {
 		return nil
 	}
 	g := st.graphOf(fn)
@@ -677,6 +689,7 @@ func (st *state) writesFilled(mc *ssa.MakeClosure) *ssa.Function {
 	}
 	var calls []filled
 	orders := false
+	seen := map[*ssa.Function]bool{}
 	for _, fn := range g.funcs() {
 		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 			call, ok := ins.(*ssa.Call)
@@ -703,14 +716,39 @@ func (st *state) writesFilled(mc *ssa.MakeClosure) *ssa.Function {
 					return
 				}
 			}
-			orders = insMayOrder(ins, map[*ssa.Function]bool{})
+			orders = insMayOrder(ins, seen)
 		})
 	}
-	if orders {
+	if orders || len(calls) == 0 {
 		return nil
 	}
-	asked := map[heldAsk]bool{}
+	asks := &heldAsks{}
+	var picks *picked
+	if certain {
+		asks = st.sureAsks()
+		made := map[ssa.Value]bool{}
+		for _, c := range calls {
+			made[c.call] = true
+			for k := range c.call.Call.Signature().Results().Len() {
+				for _, r := range resultsOf(c.call, k) {
+					made[r] = true
+				}
+			}
+		}
+		params := make([]rune, len(fn.Params))
+		for i := range params {
+			params[i] = rune(i)
+		}
+		picks = st.newPicked(g, params, made, false, recovers)
+	}
 	for _, c := range calls {
+		if certain && slices.ContainsFunc(c.call.Call.Args, func(a ssa.Value) bool {
+			held, _ := w.of(g, a)
+			_, captured := whole(held)
+			return picks.other(a) || !captured && picks.leadsToOther(a)
+		}) {
+			continue // it may return another part to each
+		}
 		for k := range c.call.Call.Signature().Results().Len() {
 			var places []string
 			for _, h := range c.held {
@@ -719,7 +757,7 @@ func (st *state) writesFilled(mc *ssa.MakeClosure) *ssa.Function {
 				}
 			}
 			for _, r := range resultsOf(c.call, k) {
-				if st.writesHeld(g, c.call, r, places, captured, asked) {
+				if st.writesHeld(g, c.call, r, places, captured, asks, picks) {
 					return c.call.Call.StaticCallee()
 				}
 			}
@@ -1059,6 +1097,415 @@ func (st *state) runsAtOnce(fn *ssa.Function) []ParamPair {
 	return out
 }
 
+// What a function does for certain with a parameter that is a function (FuncFact.Runs): on every way through it, with
+// nothing before that which may order two goroutines or change what a later call does.
+const (
+	runsIt        = 1 + iota // it calls it, or starts it and may wait for that
+	startsIt                 // it starts it on another goroutine, and waits for nothing after that
+	startsSeveral            // on several goroutines, with no wait between the starts
+
+	recoverBit = 4 // added to one of these: where it is called, a recover may keep the program going if it panics
+)
+
+// certainRuns returns what fn does for certain with its parameter i, or 0.
+func (st *state) certainRuns(fn *ssa.Function, i int) byte {
+	if runs := st.certainRunsAll(fn); i < len(runs) {
+		return runs[i]
+	}
+	return 0
+}
+
+// certainRunsIn is certainRuns for a call of fn with args. It is 0 if one of these is a count that is not known to be two or
+// more, or a small list (several.go): each(1, f) starts one goroutine, and each(0, f) none. In a helper a count that is a
+// parameter is asked about where the helper is called.
+func (st *state) certainRunsIn(fn *ssa.Function, i int, args []ssa.Value, inHelper bool) byte {
+	how := st.certainRuns(fn, i)
+	if how&^recoverBit == startsSeveral && slices.ContainsFunc(args, st.newSeveral(inHelper).argMayBeOne) {
+		return 0
+	}
+	return how
+}
+
+// certainRunsAll returns FuncFact.Runs of fn.
+func (st *state) certainRunsAll(fn *ssa.Function) []byte {
+	if fn = fillBody(fn); fn == nil {
+		return nil
+	}
+	if len(fn.Blocks) == 0 {
+		var f FuncFact
+		if obj := ssaFuncObj(fn); obj != nil && obj.Pkg() != st.pass.Pkg && st.pass.ImportObjectFact(obj, &f) && !f.Unknown {
+			return f.Runs
+		}
+		return nil
+	}
+	var out []byte
+	for i, p := range fn.Params {
+		if !isFunc(p.Type()) {
+			continue
+		}
+		if how := st.certainRunsOf(fn, p); how != 0 {
+			out = append(out, make([]byte, i+1-len(out))...)
+			out[i] = how
+		}
+	}
+	return out
+}
+
+// certainRunsOf is certainRuns for v, a parameter of fn or a variable that it captured.
+func (st *state) certainRunsOf(fn *ssa.Function, v ssa.Value) byte {
+	return remember(&st.certain, v, func() byte {
+		type run struct {
+			ins ssa.CallInstruction
+			how byte
+		}
+		var runs []run
+		recovers := byte(0)
+		if recoversIn(fn) {
+			recovers = recoverBit
+		}
+		from := map[*ssa.BasicBlock]int{} // where in a block something is done that is not known to be harmless
+		var after []*ssa.BasicBlock
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			if call, ok := ins.(ssa.CallInstruction); ok {
+				if how := st.certainRunBy(call, v); how != 0 {
+					recovers |= how & recoverBit
+					runs = append(runs, run{call, how &^ recoverBit})
+					return
+				}
+			}
+			if _, found := from[ins.Block()]; !found && !harmless(ins) {
+				from[ins.Block()] = ssautil.IndexIn(ins)
+				after = append(after, ins.Block().Succs...)
+			}
+		})
+		if len(runs) == 0 {
+			return 0
+		}
+		for len(after) > 0 {
+			b := after[len(after)-1]
+			if after = after[:len(after)-1]; from[b] != -1 {
+				from[b] = -1
+				after = append(after, b.Succs...)
+			}
+		}
+		always := map[*ssa.BasicBlock]bool{}
+		for _, b := range passedAlways(fn.Blocks[0]) {
+			always[b] = true
+		}
+		var first ssa.Instruction                      // the first start
+		loops := map[*ssa.BasicBlock]*ssa.BasicBlock{} // caches everyRound
+		bodies := map[*ssa.BasicBlock]map[*ssa.BasicBlock]bool{}
+		found := byte(0)
+		runs = slices.DeleteFunc(runs, func(r run) bool {
+			if at, bad := from[r.ins.Block()]; bad && at < ssautil.IndexIn(r.ins) {
+				return true
+			}
+			b := r.ins.Block()
+			looped := !always[b]
+			if looped && !always[remember(&loops, b, func() *ssa.BasicBlock { return st.everyRound(b, bodies) })] {
+				return true
+			}
+			if looped && r.how != startsIt {
+				return true // how often it is done may be another number at each call, or none
+			}
+			if looped {
+				r.how = startsSeveral
+			}
+			found = max(found, r.how)
+			if r.how == startsIt && (first == nil || ssautil.Dominates(r.ins, first)) {
+				first = r.ins
+			}
+			return false
+		})
+		if found == 0 {
+			return 0
+		}
+		if found != startsIt {
+			return found | recovers
+		}
+		if slices.ContainsFunc(runs, func(r run) bool { return r.ins != first && ssautil.Dominates(first, r.ins) }) {
+			return startsSeveral | recovers
+		}
+		later := ssautil.ReachableAfter(first)
+		seen := map[*ssa.Function]bool{}
+		waits := false
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			_, isGo := ins.(*ssa.Go)
+			_, deferred := ins.(*ssa.Defer)
+			waits = waits || !isGo && !harmless(ins) && (deferred || later(ins)) && insMayOrder(ins, seen)
+		})
+		if waits {
+			return runsIt | recovers
+		}
+		return startsIt | recovers
+	})
+}
+
+// certainRunBy returns what call does with v, a parameter of its function or a variable that it captured, or 0.
+func (st *state) certainRunBy(call ssa.CallInstruction, v ssa.Value) byte {
+	// is reports whether x is v. A variable that a literal captured is a pointer to it, as is what holds a parameter
+	// that a literal captures. Variables may be set from each other in a circle: known has those that were looked at.
+	var is, holds func(x ssa.Value) bool
+	var known map[*ssa.Alloc]bool
+	is = func(x ssa.Value) bool {
+		switch y := x.(type) {
+		case *ssa.ChangeType:
+			return is(y.X)
+		case *ssa.UnOp:
+			return y.Op == token.MUL && holds(y.X)
+		}
+		return x == v && isFunc(v.Type())
+	}
+	holds = func(x ssa.Value) bool {
+		if cell, ok := x.(*ssa.Alloc); ok && isFunc(pointedTo(cell.Type())) {
+			return remember(&known, cell, func() bool {
+				stores := usesOfCell(cell).stores
+				return len(stores) == 1 && is(stores[0].Val)
+			})
+		}
+		return x == v && !isFunc(v.Type())
+	}
+	if _, deferred := call.(*ssa.Defer); deferred {
+		return 0
+	}
+	cc := call.Common()
+	target, args := cc.Value, cc.Args
+	_, starts := call.(*ssa.Go)
+	callee := cc.StaticCallee()
+	if obj := ssaFuncObj(callee); obj != nil && obj.FullName() == "(*sync.WaitGroup).Go" && !starts {
+		if len(args) != 2 {
+			return 0 // a method value
+		}
+		target, args, starts = args[1], nil, true
+		callee, _ = target.(*ssa.Function)
+	}
+	how, recovers := byte(0), byte(0)
+	also := func(more byte) {
+		how, recovers = max(how, more&^recoverBit), recovers|more&recoverBit
+	}
+	if is(target) {
+		how = runsIt
+	}
+	for k, a := range args {
+		if callee != nil && is(a) {
+			also(st.certainRunsIn(callee, k, args, true))
+		}
+	}
+	if mc := unwrapClosureArg(target); mc != nil {
+		fn := mc.Fn.(*ssa.Function)
+		for j, b := range mc.Bindings {
+			if len(fn.Blocks) > 0 && (is(b) || holds(b)) {
+				also(st.certainRunsOf(fn, fn.FreeVars[j]))
+			}
+		}
+	}
+	if starts && how != 0 {
+		how = max(how, startsIt)
+	}
+	return how | recovers
+}
+
+// harmless reports whether ins is known to order no goroutine and to change nothing that a later call may ask: it is
+// what a helper does around a function that it starts, on a WaitGroup, for a panic or to log.
+func harmless(ins ssa.Instruction) bool {
+	switch x := ins.(type) {
+	case *ssa.MapUpdate, *ssa.Send, *ssa.Select:
+		return false
+	case *ssa.UnOp:
+		return x.Op != token.ARROW
+	case *ssa.Store:
+		addr := x.Addr
+		for {
+			switch y := addr.(type) {
+			case *ssa.FieldAddr:
+				addr = y.X
+			case *ssa.IndexAddr:
+				addr = y.X
+			default:
+				_, local := addr.(*ssa.Alloc)
+				return local
+			}
+		}
+	case *ssa.Go:
+		return true
+	case ssa.CallInstruction:
+		cc := x.Common()
+		if b, ok := cc.Value.(*ssa.Builtin); ok {
+			return slices.Contains([]string{"cap", "len", "max", "min", "print", "println", "recover", "ssa:wrapnilchk"}, b.Name())
+		}
+		callee := cc.StaticCallee()
+		if callee == nil {
+			return false
+		}
+		if _, deferred := x.(*ssa.Defer); deferred && callee.Parent() != nil {
+			ok := true
+			ssautil.ForEachInstr(callee, func(ins ssa.Instruction) {
+				_, deferred := ins.(*ssa.Defer)
+				ok = ok && !deferred && harmless(ins)
+			})
+			return ok
+		}
+		obj := ssaFuncObj(callee)
+		if obj == nil || obj.Pkg() == nil {
+			return false
+		}
+		switch obj.FullName() {
+		case "(*sync.WaitGroup).Add", "(*sync.WaitGroup).Done", "(*sync.WaitGroup).Go":
+			return true
+		}
+		switch obj.Pkg().Path() {
+		case "fmt", "log":
+			return strings.HasPrefix(obj.Name(), "Print")
+		case "log/slog":
+			return slices.Contains([]string{"Debug", "Info", "Warn", "Error"}, obj.Name())
+		}
+		return false
+	}
+	return true
+}
+
+// everyRound returns the block before the innermost loop around b, or its start, if b runs in each round of it and only
+// what the loop counts, or ranges over, says how many there are. Else it returns nil. bodies has the loops that were looked
+// at, by their start.
+func (st *state) everyRound(b *ssa.BasicBlock, bodies map[*ssa.BasicBlock]map[*ssa.BasicBlock]bool) *ssa.BasicBlock {
+	for head := b; head != nil; head = head.Idom() {
+		var last []*ssa.BasicBlock
+		for _, pred := range head.Preds {
+			if head.Dominates(pred) {
+				last = append(last, pred)
+			}
+		}
+		if len(last) == 0 {
+			continue
+		}
+		in := bodies[head]
+		if in == nil {
+			in = map[*ssa.BasicBlock]bool{head: true}
+			for todo := slices.Clone(last); len(todo) > 0; {
+				x := todo[len(todo)-1]
+				if todo = todo[:len(todo)-1]; !in[x] {
+					in[x] = true
+					todo = append(todo, x.Preds...)
+				}
+			}
+			bodies[head] = in
+		}
+		if !in[b] {
+			continue
+		}
+		if slices.ContainsFunc(last, func(x *ssa.BasicBlock) bool { return !b.Dominates(x) }) {
+			return nil
+		}
+		var end *ssa.BasicBlock
+		for x := range in {
+			if len(x.Succs) == 0 || slices.ContainsFunc(x.Succs, func(s *ssa.BasicBlock) bool { return !in[s] }) {
+				if end != nil {
+					return nil
+				}
+				end = x
+			}
+		}
+		if end == nil || end != head && !slices.Contains(last, end) {
+			return nil
+		}
+		limit, counts := st.countsRounds(head, end, in)
+		if !counts {
+			return nil
+		}
+		// for range n asks before the loop whether there is a first round.
+		if before := head.Idom(); slices.Contains(last, end) && before != nil && limit != nil {
+			if test, ok := lastInstr(before).(*ssa.If); ok {
+				if cmp, ok := test.Cond.(*ssa.BinOp); ok && cmp.Y == limit && before.Succs[0] == head {
+					if _, ok := cmp.X.(*ssa.Const); ok {
+						return before
+					}
+				}
+			}
+		}
+		return head
+	}
+	return nil
+}
+
+// countsRounds reports whether the test at the end of the block end of the loop in, which starts at head, is one of its
+// count against limit, or of whether a range has more.
+func (st *state) countsRounds(head, end *ssa.BasicBlock, in map[*ssa.BasicBlock]bool) (limit ssa.Value, ok bool) {
+	test, ok := lastInstr(end).(*ssa.If)
+	if !ok {
+		return nil, false
+	}
+	if more, ok := test.Cond.(*ssa.Extract); ok {
+		next, ranges := more.Tuple.(*ssa.Next)
+		if !ranges || more.Index != 0 {
+			return nil, false
+		}
+		over, ok := next.Iter.(*ssa.Range)
+		return nil, ok && st.newSeveral(true).of(over.X)
+	}
+	cmp, ok := test.Cond.(*ssa.BinOp)
+	if !ok || cmp.Op == token.EQL {
+		return nil, false
+	}
+	step := func(e, of ssa.Value) bool {
+		b, ok := e.(*ssa.BinOp)
+		return ok && b.X == of && (b.Op == token.ADD || b.Op == token.SUB)
+	}
+	count := cmp.X
+	stepped := false
+	if b, ok := count.(*ssa.BinOp); ok && step(b, b.X) {
+		count, stepped = b.X, true
+	}
+	if load, ok := count.(*ssa.UnOp); ok && load.Op == token.MUL {
+		count = load.X // a variable that each round has for itself
+	}
+	phi, ok := count.(*ssa.Phi)
+	if !ok || phi.Block() != head {
+		return nil, false
+	}
+	var first ssa.Value
+	byOne := true
+	for i, e := range phi.Edges {
+		if in[head.Preds[i]] {
+			if !step(e, phi) && !nextRound(phi, e) {
+				return nil, false
+			}
+			byOne = byOne && (isStep(e, phi) || nextRound(phi, e))
+			continue
+		}
+		if cell, ok := e.(*ssa.Alloc); ok {
+			if stores := usesOfCell(cell).stores; len(stores) > 0 {
+				e = stores[0].Val
+			}
+		}
+		first = e
+	}
+	// A count may also be of a type that has no whole numbers, or that is a type parameter.
+	from, known := constInt(first)
+	if !known || !byOne {
+		return nil, false
+	}
+	if to, isConst := cmp.Y.(*ssa.Const); isConst {
+		last, known := constInt(to)
+		if !known {
+			return nil, false
+		}
+		rounds := last - from
+		if rounds < 0 {
+			rounds = -rounds
+		}
+		if stepped && end == head {
+			rounds-- // for i := range [4]int{} counts from -1
+		}
+		return to, rounds != 0 && rounds != 1
+	}
+	// for i := 1; i < n; i++ and for i := 0; i < n; i += k may have one round where n is two or more.
+	if from > 0 || !st.newSeveral(true).of(cmp.Y) {
+		return nil, false
+	}
+	to, made := cmp.Y.(ssa.Instruction)
+	return cmp.Y, !made || !in[to.Block()] // the same in each round
+}
+
 // calleeRunsBoth reports whether one call hands on both parameters to a function that runs them at the same time.
 func (st *state) calleeRunsBoth(as, bs []paramRun) bool {
 	return slices.ContainsFunc(as, func(a paramRun) bool {
@@ -1332,7 +1779,11 @@ func isStep(e, of ssa.Value) bool {
 	if !ok || b.X != of || b.Op != token.ADD && b.Op != token.SUB {
 		return false
 	}
-	switch t, _ := b.Type().Underlying().(*types.Basic); t.Kind() {
+	t, ok := b.Type().Underlying().(*types.Basic)
+	if !ok {
+		return false // a type parameter
+	}
+	switch t.Kind() {
 	case types.Int, types.Int32, types.Int64, types.Uint, types.Uint32, types.Uint64, types.Uintptr:
 	default:
 		return false

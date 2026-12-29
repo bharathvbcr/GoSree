@@ -3,6 +3,7 @@ package ownership
 import (
 	"go/token"
 	"go/types"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -816,24 +817,145 @@ type heldWrite struct {
 	active map[ssa.Value]bool
 	// read is the instruction that last read what is at place, for the value that was asked about.
 	read ssa.Instruction
+	asks *heldAsks
+	// picks is what differs between the goroutines that run g's function, or nil if that is not asked.
+	picks *picked
+	loose bool // behind also follows what differs (sets)
+	// known has the answers of behind and value for h.place. In a loop these depend on what is active: free and cut are the
+	// values for which the question that is being answered asked isActive, and was told no, or yes. again counts the
+	// questions that were asked again and had no answer to use. After too many nothing is said to be written.
+	known            map[placeAsk][]placeAnswer
+	free, cut, inUse *big.Int          // by the number in cycles; inUse are the active ones
+	cycles, groups   map[ssa.Value]int // inCycle; groups has the first number of those that lead to each other
+	mixed            map[placeAsk]bool // joined has no answer
+	numbered         int
+	again            int
+	tooMany          bool
+}
+
+// placeAsk is a question of behind, or else of value.
+type placeAsk struct {
+	v             ssa.Value
+	behind, loose bool
+}
+
+// placeAnswer is the answer, and what it set heldWrite.read to, or nil. That of a value that leads to itself holds while all
+// of cut are active and none of free is. They are nil if that is not known.
+type placeAnswer struct {
+	at        string
+	ok        bool
+	read      ssa.Instruction
+	free, cut *big.Int
+}
+
+const (
+	// maxHeldAgain is how often, for each value that was asked about, those of a loop are looked at again for one place, if
+	// it is asked what all goroutines are certain to write. Else maxHeldAgainAll is how often that is done in the package.
+	// That takes seconds, and to keep no answers would take many times as long.
+	maxHeldAgain    = 200
+	maxHeldAgainAll = 20_000_000
+	// maxHeldAnswers is how many answers are kept for one question.
+	maxHeldAnswers = 8
+	// maxHeldCycles is how many values in loops a function may have for the answers for them to be kept.
+	maxHeldCycles = 4096
+)
+
+// holds reports whether a is right while inUse are active.
+func (a placeAnswer) holds(inUse *big.Int) bool {
+	if a.free == nil {
+		return false
+	}
+	used := inUse.Bits()
+	for i, w := range a.free.Bits() {
+		if i < len(used) && w&used[i] != 0 {
+			return false
+		}
+	}
+	for i, w := range a.cut.Bits() {
+		if i >= len(used) && w != 0 || i < len(used) && w&^used[i] != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // maxHeldPlace is how long a place may be that writesHeld follows into a call. Behind that nothing is said to be written.
 const maxHeldPlace = 200
 
-// heldAsk is a question of heldWrite.does: whether fn writes memory at place of its parameter i.
+// heldAsk is a question of heldWrite.does: whether fn writes memory at place of its parameter i. by has the parameters
+// that may be something else in each goroutine, one rune for each, and with other so may be what any of them leads to. With
+// recovers a goroutine that panics in fn may end alone.
 type heldAsk struct {
-	fn    *ssa.Function
-	i     int
-	place string
+	fn       *ssa.Function
+	i        int
+	place    string
+	by       string
+	other    bool
+	recovers bool
+}
+
+// heldAsks are the answers for one function literal, false for a question that is being looked at. With certain, only a
+// write counts that each goroutine comes to, to the same memory. picks has what differs in a function, for no place, and
+// searches how often each was looked at for that.
+type heldAsks struct {
+	writes   map[heldAsk]bool
+	certain  bool
+	picks    map[heldAsk]*picked
+	searches map[*ssa.Function]int
+}
+
+// sureAsks returns the answers with certain, which all literals of the package share.
+func (st *state) sureAsks() *heldAsks {
+	if st.sure == nil {
+		st.sure = &heldAsks{certain: true, searches: map[*ssa.Function]int{}}
+	}
+	return st.sure
+}
+
+// picksOf returns what differs in k.fn, whose parameter k.i, if that is not -1, is new for each goroutine. It is nil while
+// that is being looked for.
+func (a *heldAsks) picksOf(st *state, k heldAsk) *picked {
+	k.place = ""
+	return remember(&a.picks, k, func() *picked {
+		if a.searches[k.fn]++; a.searches[k.fn] > maxPickedSearches {
+			return &picked{all: true}
+		}
+		made := map[ssa.Value]bool{}
+		if k.i >= 0 {
+			made[k.fn.Params[k.i]] = true
+		}
+		return st.newPicked(st.graphOf(k.fn), []rune(k.by), made, k.other, k.recovers)
+	})
+}
+
+// heldIn answers k.
+func (a *heldAsks) heldIn(st *state, k heldAsk) bool {
+	fn, i := k.fn, k.i
+	// A function that calls itself with a pointer to what it was given has a new place each time.
+	if len(fn.Blocks) == 0 || i >= len(fn.Params) || len(k.place) > maxHeldPlace || strings.ContainsRune(k.by, rune(i)) {
+		return false
+	}
+	return remember(&a.writes, k, func() bool {
+		g := st.graphOf(fn)
+		var picks *picked
+		if a.certain {
+			picks = a.picksOf(st, k)
+		}
+		return st.writesHeld(g, nil, fn.Params[i], []string{k.place}, func(*ssa.FreeVar) bool { return false }, a, picks)
+	})
 }
 
 // writesHeld reports whether the function of g, after ins, or from its start if ins is nil, writes memory that v leads to
-// at one of places, before it puts something else there. places hold in v, as HeldPlace.Path. asked has the
-// answers for the functions that it calls, each looked at once, and false for one that is being looked at.
-func (st *state) writesHeld(g *graph, ins ssa.Instruction, v ssa.Value, places []string, captured func(*ssa.FreeVar) bool, asked map[heldAsk]bool) bool {
+// at one of places, before it puts something else there. places hold in v, as HeldPlace.Path. asks has the
+// answers for the functions that it calls, each looked at once. picks, if it is not nil, is what differs between the
+// goroutines that run the function: a write that not all of them come to, or to other memory in each, does not count.
+func (st *state) writesHeld(g *graph, ins ssa.Instruction, v ssa.Value, places []string, captured func(*ssa.FreeVar) bool, asks *heldAsks, picks *picked) bool {
+	if picks != nil && picks.all {
+		return false
+	}
 	w := &heldWalk{st: st, active: map[ssa.Value]bool{}, captured: captured}
-	h := &heldWrite{st: st, g: g, w: w, root: v, active: map[ssa.Value]bool{}}
+	h := &heldWrite{st: st, g: g, w: w, root: v, active: map[ssa.Value]bool{}, asks: asks, picks: picks,
+		known: map[placeAsk][]placeAnswer{}, mixed: map[placeAsk]bool{}, cycles: map[ssa.Value]int{}, groups: map[ssa.Value]int{}, free: new(big.Int), cut: new(big.Int), inUse: new(big.Int)}
 	// A literal that is run later, or several times, may put something else there.
 	for _, fn := range g.funcs() {
 		later := false
@@ -847,11 +969,13 @@ func (st *state) writesHeld(g *graph, ins ssa.Instruction, v ssa.Value, places [
 		}
 	}
 	for _, h.place = range places {
+		h.known, h.mixed, h.again = map[placeAsk][]placeAnswer{}, map[placeAsk]bool{}, 0
 		var writes, sets []ssa.Instruction
+		differs := false
 		for _, fn := range g.funcs() {
 			ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
 				h.read = nil
-				switch h.does(ins, asked) {
+				switch h.does(ins) {
 				case writesThere:
 					// Once it is read, it does not matter what is put there.
 					if h.read != nil {
@@ -860,13 +984,19 @@ func (st *state) writesHeld(g *graph, ins ssa.Instruction, v ssa.Value, places [
 					writes = append(writes, ins)
 				case setsAnew:
 					sets = append(sets, ins)
+					differs = differs || picks != nil && picks.maybe[ins.Block()]
+				case setsOne:
+					differs = true
 				}
 			})
 		}
 		for _, write := range writes {
-			if h.reaches(ins, write, sets) {
-				return true
+			if !differs && h.reaches(ins, write, sets) {
+				return !h.tooMany
 			}
+		}
+		if h.tooMany {
+			return false
 		}
 	}
 	return false
@@ -875,10 +1005,11 @@ func (st *state) writesHeld(g *graph, ins ssa.Instruction, v ssa.Value, places [
 const (
 	writesThere = 1 + iota // memory at the place
 	setsAnew               // the place itself
+	setsOne                // the place itself, or another one, in some goroutines
 )
 
 // does tells what ins does with the memory at h.place.
-func (h *heldWrite) does(ins ssa.Instruction, asked map[heldAsk]bool) int {
+func (h *heldWrite) does(ins ssa.Instruction) int {
 	// A pointer on the way to the place that is put where it is not followed: what is stored through that is not seen.
 	var kept ssa.Value
 	switch x := ins.(type) {
@@ -899,6 +1030,9 @@ func (h *heldWrite) does(ins ssa.Instruction, asked map[heldAsk]bool) int {
 			continue
 		}
 		at, ok := h.behind(acc.addr)
+		if (!ok || h.picks != nil && h.picks.maybe[ins.Block()]) && h.maySet(acc.addr) {
+			return setsOne
+		}
 		if !ok {
 			continue
 		}
@@ -906,7 +1040,7 @@ func (h *heldWrite) does(ins ssa.Instruction, asked map[heldAsk]bool) int {
 			if h.inVariable(acc.addr) {
 				continue
 			}
-			if _, guarded := h.st.slotOf(acc.addr); guarded {
+			if _, guarded := h.st.slotOf(acc.addr); guarded || h.picks != nil && (h.picks.decided[ins.Block()] || h.picks.sizeDiffers(ins)) {
 				continue
 			}
 			return writesThere
@@ -919,10 +1053,16 @@ func (h *heldWrite) does(ins ssa.Instruction, asked map[heldAsk]bool) int {
 			at += "[]"
 		}
 		if startsWith(h.place, at) {
+			if h.picks != nil && h.picks.sizeDiffers(ins) {
+				return setsOne
+			}
 			return setsAnew
 		}
 	}
 	call, ok := ins.(*ssa.Call)
+	if later, isCall := ins.(ssa.CallInstruction); isCall && !ok && slices.ContainsFunc(later.Common().Args, h.maySet) {
+		return setsOne // when it is run is not looked at
+	}
 	if !ok || h.g.inlineSites[call] != nil {
 		return 0
 	}
@@ -931,9 +1071,24 @@ func (h *heldWrite) does(ins ssa.Instruction, asked map[heldAsk]bool) int {
 		return 0
 	}
 	does := 0
+	var by []rune
+	for i, a := range call.Call.Args {
+		if h.picks != nil && h.picks.other(a) {
+			if at, ok := h.behind(a); !ok || !startsWith(at, h.place+"*") { // else it is what all goroutines have
+				by = append(by, rune(i))
+			}
+		}
+	}
+	ask := func(i int, place string) bool {
+		return h.asks.heldIn(h.st, heldAsk{fillBody(callee), i, place, string(by), h.picks != nil && h.picks.writesMemory(), h.picks != nil && h.picks.recovers})
+	}
+	decided := h.picks != nil && h.picks.decided[ins.Block()]
 	for i, a := range call.Call.Args {
 		at, ok := h.behind(a)
 		if !ok {
+			if h.st.summary(callee).writes(i) && h.maySet(a) {
+				return setsOne
+			}
 			continue
 		}
 		if sum := h.st.summary(callee); !sum.writes(i) {
@@ -943,7 +1098,7 @@ func (h *heldWrite) does(ins ssa.Instruction, asked map[heldAsk]bool) int {
 			continue
 		}
 		if startsWith(at, h.place+"*") {
-			if h.inVariable(a) {
+			if h.inVariable(a) || decided || h.picks != nil && !ask(i, "") {
 				continue
 			}
 			return writesThere
@@ -952,19 +1107,27 @@ func (h *heldWrite) does(ins ssa.Instruction, asked map[heldAsk]bool) int {
 			continue
 		}
 		does = setsAnew
-		if fn := fillBody(callee); len(fn.Blocks) > 0 && i < len(fn.Params) {
-			ask := heldAsk{fn, i, "*" + h.place[len(at):]}
-			// A function that calls itself with a pointer to what it was given has a new place each time.
-			if _, ok := asked[ask]; !ok && len(ask.place) <= maxHeldPlace {
-				asked[ask] = false
-				asked[ask] = h.st.writesHeld(h.st.graphOf(fn), nil, fn.Params[i], []string{ask.place}, func(*ssa.FreeVar) bool { return false }, asked)
-			}
-			if asked[ask] {
-				return writesThere
-			}
+		if !decided && ask(i, "*"+h.place[len(at):]) {
+			return writesThere
 		}
 	}
 	return does
+}
+
+// maySet reports whether addr, which behind does not follow, points to h.place in some of the goroutines.
+func (h *heldWrite) maySet(addr ssa.Value) bool {
+	if h.picks == nil || h.st.cls.Shareable(addr.Type()) {
+		return false
+	}
+	h.loose = true
+	defer func() { h.loose = false }()
+	at, ok := h.behind(addr)
+	return ok && startsWith(h.place, at)
+}
+
+// sameElement reports whether i, an index or a key, is the same in all the goroutines.
+func (h *heldWrite) sameElement(i ssa.Value) bool {
+	return h.loose || h.w.sameForAll(h.g, i, nil) && (h.picks == nil || !h.picks.vals[i])
 }
 
 // inVariable reports whether addr points into a variable, which has a copy of what it was set to.
@@ -1000,17 +1163,176 @@ func (h *heldWrite) leadsTo(v ssa.Value) (string, bool) {
 
 // behind returns the place that v, a pointer, map or slice, leads to. ok is false if it is not known to be in h.root.
 func (h *heldWrite) behind(v ssa.Value) (at string, ok bool) {
-	if h.active[v] {
+	if h.isActive(v) {
 		return "", false
 	}
+	return h.ask(placeAsk{v, true, h.loose})
+}
+
+// isActive reports whether v is being looked at.
+func (h *heldWrite) isActive(v ssa.Value) bool {
+	if i := h.inCycle(v); i > 0 && h.active[v] {
+		h.cut.SetBit(h.cut, i, 1)
+	} else if i > 0 {
+		h.free.SetBit(h.free, i, 1)
+	}
+	return h.active[v]
+}
+
+// enter makes v active, and returns what ends that.
+func (h *heldWrite) enter(v ssa.Value) func() {
+	i := h.inCycle(v)
 	h.active[v] = true
-	defer delete(h.active, v)
+	h.inUse.SetBit(h.inUse, i, 1)
+	return func() {
+		delete(h.active, v)
+		h.inUse.SetBit(h.inUse, i, 0)
+	}
+}
+
+// ask answers k, whose value is not active, and keeps the answer.
+func (h *heldWrite) ask(k placeAsk) (at string, ok bool) {
+	cycle := h.inCycle(k.v) > 0
+	for _, a := range h.known[k] {
+		if !cycle || a.holds(h.inUse) {
+			if cycle {
+				h.free.Or(h.free, a.free)
+				h.cut.Or(h.cut, a.cut)
+			}
+			if a.read != nil {
+				h.read = a.read
+			}
+			return a.at, a.ok
+		}
+	}
+	if len(h.known[k]) > 0 {
+		h.again++
+		if h.picks != nil {
+			h.tooMany = h.tooMany || h.again/(100+len(h.known)) >= maxHeldAgain
+		} else {
+			h.st.heldAgain++
+			h.tooMany = h.tooMany || h.st.heldAgain > maxHeldAgainAll
+		}
+	}
+	if h.tooMany {
+		return "", false
+	}
+	read, free, cut := h.read, h.free, h.cut
+	h.read = nil
+	if cycle {
+		h.free, h.cut = new(big.Int), new(big.Int)
+	}
+	if k.behind {
+		at, ok = h.findBehind(k.v)
+	} else {
+		at, ok = h.findValue(k.v)
+	}
+	a := placeAnswer{at: at, ok: ok, read: h.read}
+	if cycle {
+		// Those stay that were active before, not those that were so only while this was looked at. One of them may be k.v,
+		// for which whoever asks records that it is free.
+		h.cut.AndNot(h.cut, h.free)
+		if !h.active[k.v] {
+			h.cut.SetBit(h.cut, h.inCycle(k.v), 0)
+		}
+		free.Or(free, h.free)
+		cut.Or(cut, h.cut)
+		if h.numbered <= maxHeldCycles {
+			a.free, a.cut = h.free, h.cut
+		}
+		h.free, h.cut = free, cut
+	}
+	if answers := h.known[k]; len(answers) < maxHeldAnswers {
+		h.known[k] = append(answers, a)
+	} else {
+		answers[h.again%maxHeldAnswers] = a
+	}
+	if h.read == nil {
+		h.read = read
+	}
+	return at, ok
+}
+
+// inCycle returns a number for v if behind or value may come from v to v again, or 0. It looks at what v leads to for the
+// groups of values that lead to each other, each value once.
+func (h *heldWrite) inCycle(v ssa.Value) int {
+	if i, done := h.cycles[v]; done {
+		return i
+	}
+	var open []ssa.Value // those whose group is not complete
+	at := map[ssa.Value]int{}
+	var visit func(v ssa.Value) int
+	visit = func(v ssa.Value) int { // the first in open that v leads to
+		start := len(open)
+		at[v], open = start, append(open, v)
+		first, itself := start, false
+		for _, next := range h.asksFor(v) {
+			if _, done := h.cycles[next]; done {
+				continue
+			}
+			i, isOpen := at[next]
+			if !isOpen {
+				i = visit(next)
+			}
+			first, itself = min(first, i), itself || next == v
+		}
+		if first == start {
+			group := h.numbered + 1
+			for _, x := range open[start:] {
+				h.cycles[x] = 0
+				if itself || len(open) > start+1 {
+					h.numbered++
+					h.cycles[x], h.groups[x] = h.numbered, group
+				}
+			}
+			open = open[:start]
+		}
+		return first
+	}
+	visit(v)
+	return h.cycles[v]
+}
+
+// asksFor returns the values that behind or value may ask about to answer for v.
+func (h *heldWrite) asksFor(v ssa.Value) (out []ssa.Value) {
+	if v == h.root {
+		return nil
+	}
+	switch x := v.(type) {
+	case *ssa.Alloc:
+		for _, s := range h.st.usesOfLocal(x).stores {
+			out = append(out, s.val)
+		}
+	case *ssa.FreeVar:
+		out = append(out, h.g.inlinedBindings[x])
+	case *ssa.Parameter:
+		out = append(out, h.g.inlinedArgs[x])
+	case *ssa.Phi:
+		out = slices.Clone(x.Edges)
+		for _, pred := range x.Block().Preds { // isNilOn
+			if cmp := nilTest(pred); cmp != nil {
+				out = append(out, cmp.X)
+			}
+		}
+	case *ssa.Call, *ssa.BinOp:
+	case ssa.Instruction:
+		// What it is read from is the first operand. An index is not followed.
+		if ops := x.Operands(nil); len(ops) > 0 {
+			out = append(out, *ops[0])
+		}
+	}
+	return slices.DeleteFunc(out, func(v ssa.Value) bool { return v == nil })
+}
+
+// findBehind answers behind.
+func (h *heldWrite) findBehind(v ssa.Value) (at string, ok bool) {
+	defer h.enter(v)()
 	switch x := v.(type) {
 	case *ssa.FieldAddr:
 		at, ok = h.behind(x.X)
 		return at + "." + strconv.Itoa(x.Field), ok
 	case *ssa.IndexAddr:
-		if !h.w.sameForAll(h.g, x.Index, nil) {
+		if !h.sameElement(x.Index) {
 			return "", false
 		}
 		at, ok = h.behind(x.X)
@@ -1034,6 +1356,15 @@ func (h *heldWrite) behind(v ssa.Value) (at string, ok bool) {
 			return h.behind(b)
 		}
 		return "", false
+	case *ssa.Phi:
+		if h.loose { // one that may point to h.place
+			for _, e := range x.Edges {
+				if at, ok = h.behind(e); ok && startsWith(h.place, at) {
+					return at, true
+				}
+			}
+			return "", false
+		}
 	}
 	at, ok = h.value(v)
 	return at + "*", ok
@@ -1044,6 +1375,14 @@ func (h *heldWrite) value(v ssa.Value) (at string, ok bool) {
 	if v == h.root {
 		return "", true
 	}
+	if _, phi := v.(*ssa.Phi); phi && h.isActive(v) {
+		return "", false
+	}
+	return h.ask(placeAsk{v, false, h.loose})
+}
+
+// findValue answers value.
+func (h *heldWrite) findValue(v ssa.Value) (at string, ok bool) {
 	switch v.(type) {
 	case *ssa.UnOp, *ssa.Lookup, *ssa.Extract:
 		defer func() {
@@ -1057,10 +1396,16 @@ func (h *heldWrite) value(v ssa.Value) (at string, ok bool) {
 		return at + path, ok
 	}
 	element := func(m, key ssa.Value) (string, bool) {
-		if !h.w.sameForAll(h.g, key, nil) {
+		if !h.sameElement(key) {
 			return "", false
 		}
 		return in(m, "*[]")
+	}
+	if x, same := h.sameAs(v); same {
+		if x == nil {
+			return "", false
+		}
+		return h.value(x)
 	}
 	switch x := v.(type) {
 	case *ssa.UnOp:
@@ -1069,30 +1414,14 @@ func (h *heldWrite) value(v ssa.Value) (at string, ok bool) {
 		}
 	case *ssa.Field:
 		return in(x.X, "."+strconv.Itoa(x.Field))
-	case *ssa.ChangeType:
-		return h.value(x.X)
-	case *ssa.ChangeInterface:
-		return h.value(x.X)
-	case *ssa.MakeInterface:
-		return h.value(x.X)
-	case *ssa.TypeAssert:
-		if !x.CommaOk {
-			return h.value(x.X)
-		}
-	case *ssa.Slice:
-		if _, isSlice := x.X.Type().Underlying().(*types.Slice); isSlice {
-			return h.value(x.X)
-		}
-	case *ssa.Parameter:
-		if a := h.g.inlinedArgs[x]; a != nil {
-			return h.value(a)
-		}
 	case *ssa.Phi:
-		if h.active[x] {
+		if h.joinDiffers(x) {
 			return "", false
 		}
-		h.active[x] = true
-		defer delete(h.active, x)
+		if at, ok, done := h.joined(x); done {
+			return at, ok
+		}
+		defer h.enter(x)()
 		for i, e := range x.Edges {
 			from, known := h.value(e)
 			pred := x.Block().Preds[i]
@@ -1100,7 +1429,7 @@ func (h *heldWrite) value(v ssa.Value) (at string, ok bool) {
 				continue
 			}
 			if ok && from != at {
-				return "", false
+				return "", h.loose // it may be any place
 			}
 			at, ok = from, true
 		}
@@ -1120,12 +1449,134 @@ func (h *heldWrite) value(v ssa.Value) (at string, ok bool) {
 				return element(t.X, t.Index)
 			}
 		case *ssa.Next:
-			if r, ok := t.Iter.(*ssa.Range); ok && x.Index == 2 {
+			if r, ok := t.Iter.(*ssa.Range); ok && x.Index == 2 && (h.loose || h.picks == nil || !h.picks.maybe[t.Block()]) {
 				return in(r.X, "*[]")
 			}
 		}
 	}
 	return "", false
+}
+
+// sameAs reports whether value has the same answer for v as for x. x is nil if that is none.
+func (h *heldWrite) sameAs(v ssa.Value) (x ssa.Value, same bool) {
+	switch v := v.(type) {
+	case *ssa.ChangeType:
+		return v.X, true
+	case *ssa.ChangeInterface:
+		return v.X, true
+	case *ssa.MakeInterface:
+		return v.X, true
+	case *ssa.TypeAssert:
+		return v.X, !v.CommaOk
+	case *ssa.Slice:
+		if _, isSlice := v.X.Type().Underlying().(*types.Slice); isSlice {
+			for _, bound := range []ssa.Value{v.Low, v.High} {
+				if h.picks != nil && bound != nil && !h.sameElement(bound) {
+					return nil, true
+				}
+			}
+			return v.X, true
+		}
+	case *ssa.Parameter:
+		if a := h.g.inlinedArgs[v]; a != nil {
+			return a, true
+		}
+	}
+	return nil, false
+}
+
+// joinDiffers reports whether goroutines may come to x on different ways.
+func (h *heldWrite) joinDiffers(x *ssa.Phi) bool {
+	return h.picks != nil && !h.loose && (h.picks.joins[x.Block()] || h.picks.maybe[x.Block()])
+}
+
+// joined answers value at once for x, a join in a loop, where the order in which what leads to it is looked at makes no
+// difference: all that comes into the loop leads to one place, or to none, and is only joined there, with no test for nil.
+// Joins that are active lead to none. Else done is false. To look at each way through the loop takes too long where many
+// variables are set from each other.
+func (h *heldWrite) joined(x *ssa.Phi) (at string, ok, done bool) {
+	k := placeAsk{x, false, h.loose}
+	if h.inCycle(x) == 0 || h.mixed[k] {
+		return "", false, false
+	}
+	var from []ssa.Value                      // what comes into the loop
+	next := map[ssa.Value][]ssa.Value{x: nil} // what those in the loop are, in order
+	for todo := []ssa.Value{x}; len(todo) > 0; {
+		v := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		if h.inCycle(v) == 0 || h.groups[v] != h.groups[x] {
+			from = append(from, v)
+			continue
+		}
+		if phi, isPhi := v.(*ssa.Phi); isPhi {
+			if phi != x && h.isActive(phi) || h.joinDiffers(phi) {
+				continue
+			}
+			next[v] = phi.Edges
+			h.mixed[k] = slices.ContainsFunc(phi.Block().Preds, func(b *ssa.BasicBlock) bool { return nilTest(b) != nil })
+		} else if same, ok := h.sameAs(v); !ok {
+			h.mixed[k] = true // it is read from another place
+		} else if same != nil {
+			next[v] = []ssa.Value{same}
+		}
+		if h.mixed[k] {
+			return "", false, false
+		}
+		for _, e := range next[v] {
+			if _, seen := next[e]; !seen {
+				next[e] = nil
+				todo = append(todo, e)
+			}
+		}
+	}
+	read := h.read
+	reads := map[ssa.Value]ssa.Instruction{}
+	for _, v := range from {
+		h.read = nil
+		p, known := h.value(v)
+		if h.read != nil {
+			reads[v] = h.read
+		}
+		if known && ok && p != at {
+			h.read, h.mixed[k] = read, true
+			return "", false, false
+		}
+		if known {
+			at, ok = p, true
+		}
+	}
+	if h.read = read; len(reads) > 0 {
+		h.read = lastRead(x, next, reads)
+	}
+	return at, ok, true
+}
+
+// lastRead returns the one of reads that is come to last from x, if next is followed in order, and no join from itself.
+func lastRead(x ssa.Value, next map[ssa.Value][]ssa.Value, reads map[ssa.Value]ssa.Instruction) ssa.Instruction {
+	on := map[ssa.Value]bool{} // the joins on the way to x
+	for reads[x] == nil {
+		if _, isPhi := x.(*ssa.Phi); isPhi {
+			on[x] = true
+		}
+		seen := map[ssa.Value]bool{}
+		var leads func(v ssa.Value) bool
+		leads = func(v ssa.Value) bool {
+			if on[v] || seen[v] {
+				return false
+			}
+			seen[v] = true
+			return reads[v] != nil || slices.ContainsFunc(next[v], leads)
+		}
+		i := len(next[x]) - 1
+		for i >= 0 && !leads(next[x][i]) {
+			i--
+		}
+		if i < 0 {
+			return nil
+		}
+		x = next[x][i]
+	}
+	return reads[x]
 }
 
 // reaches reports whether write may run after from, or from the start if it is nil, without one of sets between, nor
@@ -1181,20 +1632,24 @@ func (h *heldWrite) reaches(from, write ssa.Instruction, sets []ssa.Instruction)
 
 // isNilOn reports whether b goes to its successor i only if what is at place, or on the way to it, is nil.
 func (h *heldWrite) isNilOn(b *ssa.BasicBlock, i int, place string) bool {
-	branch, ok := lastInstr(b).(*ssa.If)
-	if !ok {
+	cmp := nilTest(b)
+	if cmp == nil {
 		return false
 	}
-	cmp, ok := branch.Cond.(*ssa.BinOp)
-	if !ok || cmp.Op != token.EQL && cmp.Op != token.NEQ {
-		return false
-	}
-	v := cmp.X
-	if c, ok := cmp.Y.(*ssa.Const); !ok || !c.IsNil() {
-		return false
-	}
-	at, ok := h.value(v)
+	at, ok := h.value(cmp.X)
 	return ok && startsWith(place, at) && (cmp.Op == token.EQL) == (i == 0)
+}
+
+// nilTest returns the comparison with nil that decides where b goes, or nil.
+func nilTest(b *ssa.BasicBlock) *ssa.BinOp {
+	if branch, ok := lastInstr(b).(*ssa.If); ok {
+		if cmp, ok := branch.Cond.(*ssa.BinOp); ok && (cmp.Op == token.EQL || cmp.Op == token.NEQ) {
+			if c, ok := cmp.Y.(*ssa.Const); ok && c.IsNil() {
+				return cmp
+			}
+		}
+	}
+	return nil
 }
 
 // pointedTo returns the type of what a value of type t leads to: what a pointer points to, or an element.

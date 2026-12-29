@@ -81,7 +81,7 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"no apart pairs":   append(append([]byte{}, factPrefix...), 0, factTogether, 1, 0, 0),
 		"left over result": append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, 0),
 		"no last flags":    append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, 0),
-		"last flag":        append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, 1<<3, 1, 0, 0),
+		"last flag":        append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, factVaries<<1, 1, 0, 0),
 		"last flags alone": append(append([]byte{}, factPrefix...), 0, factStores, 1, 1, factOwnFields, 1, 0, 0),
 		"no own fields":    append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, factOwnFields, 0),
 		"own fields cut":   append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, factOwnFields, 1, 0),
@@ -89,6 +89,10 @@ func TestFuncFactDecodeRejectsCorruptLengths(t *testing.T) {
 		"no if-nil pairs":  append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, factGlobalIfNil, 0),
 		"if-nil cut":       append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, factGlobalIfNil, 2, 0, 0),
 		"left over if-nil": append(append([]byte{}, factPrefix...), 0, factGlobalResult, 1, 1, factGlobalIfNil, 1, 0, 0, 0),
+		"no runs":          append(append([]byte{}, factPrefix...), 0, 0, factRuns, 0),
+		"runs cut":         append(append([]byte{}, factPrefix...), 0, 0, factRuns, 2, 1),
+		"varies alone":     append(append([]byte{}, factPrefix...), 0, 0, factVaries|factRuns, 1, 1),
+		"flags cut":        append(append([]byte{}, factPrefix...), 0, 0),
 		"empty":            {},
 		"flags only":       {0},
 	}
@@ -165,7 +169,9 @@ func FuzzFuncFactDecode(f *testing.F) {
 		{Starts: []startEffect{{callback: 1, sync: 0, field: "wg"}, {callback: 200, sync: 3}}},
 		{Leaks: []bool{true}, Waits: []waitEffect{{sync: 0, field: "wg"}, {sync: 1}}},
 		{Moves: []bool{true}, CallForwards: []CallForwardRule{{TargetParam: 0, Slot: 1, ArgParam: 2, Sure: true}, {TargetParam: 2, MethodName: "Go", ArgParam: 1, Else: true}}, Starts: []startEffect{{callback: 1}}},
+		{Leaks: []bool{true}, Runs: []byte{0, runsIt}},
 		{Leaks: []bool{true}, Proven: []byte{1}, Held: []HeldPlace{{Path: "*.1", From: 1}, {Result: 1, From: 1 << 63}}},
+		{Leaks: []bool{true}, Proven: []byte{1}, Held: []HeldPlace{{Path: "*.1", From: 1}}, Varies: true},
 	}
 	for _, s := range seeds {
 		raw, err := s.GobEncode()
