@@ -217,7 +217,8 @@ type g struct {
 	n  int
 }
 
-var one = &g{} // want "SAFE006: package variable one is written outside init"
+// one is an unexported pointer-to-struct global whose every post-init access holds one.mu.
+var one = &g{}
 
 func incOneVar() {
 	one.mu.Lock()

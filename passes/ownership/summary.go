@@ -821,7 +821,14 @@ type InterfaceMethodFact struct {
 	Iso    []bool
 	Spawns []bool
 	Holds  []string
+	// Writes[i] reports whether any concrete implementation in the interface's package may write
+	// memory reachable from parameter i. Nil when no concrete implementation exists in the package.
+	Writes []bool
 }
+
+// ifaceFactWrites is the trailing versioned extension flag indicating that each method's Writes
+// bitset follows the v1 InterfaceFact payload.
+const ifaceFactWrites = 1 << 0
 
 // InterfaceFact summarizes ownership and lock contracts on a named interface's methods,
 // from explicit //gosree:iso and //gosree:holds directives on the interface and from
@@ -962,6 +969,7 @@ func readStringBytes(data []byte) (string, []byte, error) {
 func (f *InterfaceFact) GobEncode() ([]byte, error) {
 	buf := make([]byte, 0, 32)
 	buf = binary.AppendUvarint(buf, uint64(len(f.Methods)))
+	hasWrites := false
 	for _, m := range f.Methods {
 		buf = appendStringBytes(buf, m.Name)
 		buf = appendBoolBits(buf, m.Iso)
@@ -969,6 +977,15 @@ func (f *InterfaceFact) GobEncode() ([]byte, error) {
 		buf = binary.AppendUvarint(buf, uint64(len(m.Holds)))
 		for _, h := range m.Holds {
 			buf = appendStringBytes(buf, h)
+		}
+		if len(m.Writes) > 0 {
+			hasWrites = true
+		}
+	}
+	if hasWrites {
+		buf = append(buf, ifaceFactWrites)
+		for _, m := range f.Methods {
+			buf = appendBoolBits(buf, m.Writes)
 		}
 	}
 	return buf, nil
@@ -982,6 +999,9 @@ func (f *InterfaceFact) GobDecode(data []byte) error {
 	rest := data[r:]
 	if nMethods == 0 {
 		f.Methods = nil
+		if len(rest) != 0 {
+			return errors.New("bytes left over in InterfaceFact payload")
+		}
 		return nil
 	}
 	f.Methods = make([]InterfaceMethodFact, int(nMethods))
@@ -1011,6 +1031,24 @@ func (f *InterfaceFact) GobDecode(data []byte) error {
 			}
 		}
 		f.Methods[i] = m
+	}
+	if len(rest) == 0 {
+		return nil
+	}
+	flags := rest[0]
+	rest = rest[1:]
+	if flags == 0 || flags&^ifaceFactWrites != 0 {
+		return errors.New("unknown InterfaceFact flags")
+	}
+	if flags&ifaceFactWrites != 0 {
+		for i := range f.Methods {
+			if f.Methods[i].Writes, rest, err = readBoolBits(rest); err != nil {
+				return err
+			}
+		}
+	}
+	if len(rest) != 0 {
+		return errors.New("bytes left over in InterfaceFact payload")
 	}
 	return nil
 }

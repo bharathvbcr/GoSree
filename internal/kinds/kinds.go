@@ -48,6 +48,10 @@ var overrides = []Override{
 	{"log/slog.Logger", true, "documented safe for concurrent use"},
 	{"log/slog.TextHandler", true, "documented: a Handler may be called concurrently from multiple goroutines"},
 	{"log/slog.JSONHandler", true, "documented: a Handler may be called concurrently from multiple goroutines"},
+	{"embed.FS", false, "documented: read-only collection of files safe for concurrent use"},
+	{"net/http.Client", true, "documented: Clients are safe for concurrent use by multiple goroutines"},
+	{"html/template.Template", true, "documented: a template may be executed safely in parallel"},
+	{"text/template.Template", true, "documented: a template may be executed safely in parallel"},
 }
 
 // genericOverrides lists generic named types that are shareable by value only when every type

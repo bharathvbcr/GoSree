@@ -202,34 +202,35 @@ type state struct {
 	joinCache map[joinKey]joinSet
 	// localGuards maps the cells of guarded local variables (their Alloc, and the free variables of
 	// closures that capture them) to their guard.
-	localGuards    map[ssa.Value]localGuard
-	guardSums      *guardState
-	contracts      *contractIndex
-	globalWrites   map[*ssa.Global][]token.Pos
-	elemWrites     []elemWrite     // globals_locked.go
-	private        ssautil.Private // privateMemory
-	mutatedGlobals map[*ssa.Global]bool
-	foreignWrites  []foreignWrite             // writes to variables of other packages (globals_foreign.go)
-	foreignFound   *foreignFindings           // foreignReported
-	stores         map[*ssa.Function][]bool   // storesTo
-	assigned       map[*ssa.Global]bool       // assignedGlobals, of every function
-	origins        map[writtenAt]originsOf    // writtenOrigins
-	origin         map[ssa.Value]originsOf    // globalOrigin
-	openGlobals    map[*ssa.Global]bool       // openOrigin
-	importing      map[[2]*types.Package]bool // importsPkg
-	initRun        map[*ssa.Function]bool     // initFuncs, for heldAtInit
-	storedAtInit   map[*ssa.Global][]initStore
-	noLockOps      bool                                       // no function of the package takes a lock (underLock)
-	writtenFree    map[freeKey]bool                           // writesSeenFree
-	seenClean      map[string]bool                            // seenWrite
-	lockSteps      map[*ssa.Function]lockStep                 // locksFor
-	lockedBefore   map[*ssa.Function]map[*ssa.BasicBlock]bool // lockedAtBlocks
-	writtenGlobal  map[*ssa.Function]string                   // globalWrittenBy
-	held           map[*ssa.Function][]HeldPlace              // heldPlaces
-	fills          *fillState                                 // fillsResult
-	localUses      map[*ssa.Alloc]*localUses                  // localstores.go
-	localLoads     map[localLoadKey]localValues
-	leads          map[leadKey]memUse // leadsBy
+	localGuards      map[ssa.Value]localGuard
+	guardSums        *guardState
+	contracts        *contractIndex
+	globalWrites     map[*ssa.Global][]token.Pos
+	globalWriteSites map[*ssa.Global][]globalWriteSite // globals_locked.go
+	elemWrites       []elemWrite                       // globals_locked.go
+	private          ssautil.Private                   // privateMemory
+	mutatedGlobals   map[*ssa.Global]bool
+	foreignWrites    []foreignWrite             // writes to variables of other packages (globals_foreign.go)
+	foreignFound     *foreignFindings           // foreignReported
+	stores           map[*ssa.Function][]bool   // storesTo
+	assigned         map[*ssa.Global]bool       // assignedGlobals, of every function
+	origins          map[writtenAt]originsOf    // writtenOrigins
+	origin           map[ssa.Value]originsOf    // globalOrigin
+	openGlobals      map[*ssa.Global]bool       // openOrigin
+	importing        map[[2]*types.Package]bool // importsPkg
+	initRun          map[*ssa.Function]bool     // initFuncs, for heldAtInit
+	storedAtInit     map[*ssa.Global][]initStore
+	noLockOps        bool                                       // no function of the package takes a lock (underLock)
+	writtenFree      map[freeKey]bool                           // writesSeenFree
+	seenClean        map[string]bool                            // seenWrite
+	lockSteps        map[*ssa.Function]lockStep                 // locksFor
+	lockedBefore     map[*ssa.Function]map[*ssa.BasicBlock]bool // lockedAtBlocks
+	writtenGlobal    map[*ssa.Function]string                   // globalWrittenBy
+	held             map[*ssa.Function][]HeldPlace              // heldPlaces
+	fills            *fillState                                 // fillsResult
+	localUses        map[*ssa.Alloc]*localUses                  // localstores.go
+	localLoads       map[localLoadKey]localValues
+	leads            map[leadKey]memUse // leadsBy
 	// globalFns are the functions collectGlobalMutations read; escapedGlobals is built from them
 	// the first time globalEscapes is asked, and is nil until then.
 	globalFns      []*ssa.Function
@@ -765,6 +766,8 @@ func (st *state) buildLocalInterfaceContracts() {
 			nParams := sig.Params().Len()
 			iso := make([]bool, nParams)
 			spawns := make([]bool, nParams)
+			writes := make([]bool, nParams)
+			hasImpl := false
 			var holds []string
 			addHold := func(mu string) {
 				if mu != "" && !slices.Contains(holds, mu) {
@@ -797,6 +800,7 @@ func (st *state) buildLocalInterfaceContracts() {
 						spawns[idx] = true
 					}
 				}
+				hasImpl = true
 				if mFn := st.ssa.Pkg.Prog.FuncValue(origObj); mFn != nil {
 					sum := st.summary(mFn)
 					for p := range nParams {
@@ -806,14 +810,33 @@ func (st *state) buildLocalInterfaceContracts() {
 						if sum.spawns(p + 1) {
 							spawns[p] = true
 						}
+						if sum.writes(p + 1) {
+							writes[p] = true
+						}
 					}
 					for _, mu := range st.holdsOf(mFn) {
 						addHold(mu.Name())
 					}
+				} else {
+					for p := range nParams {
+						writes[p] = true
+					}
 				}
 			}
+			hasReadOnlyNonShareable := false
+			if hasImpl && nParams > 0 {
+				for p := range nParams {
+					if !writes[p] && !st.cls.Shareable(sig.Params().At(p).Type()) {
+						hasReadOnlyNonShareable = true
+						break
+					}
+				}
+			}
+			if !hasReadOnlyNonShareable {
+				writes = nil
+			}
 			sort.Strings(holds)
-			methodHas := slices.Contains(iso, true) || slices.Contains(spawns, true) || len(holds) > 0
+			methodHas := slices.Contains(iso, true) || slices.Contains(spawns, true) || len(holds) > 0 || len(writes) > 0
 			if methodHas {
 				hasAny = true
 				methods = append(methods, InterfaceMethodFact{
@@ -821,6 +844,7 @@ func (st *state) buildLocalInterfaceContracts() {
 					Iso:    iso,
 					Spawns: spawns,
 					Holds:  holds,
+					Writes: writes,
 				})
 			}
 		}
@@ -843,10 +867,19 @@ func (st *state) exportInterfaceFacts() {
 		if !ok || !tn.Exported() {
 			continue
 		}
-		if f, ok := st.ifaceContracts[tn]; ok && len(f.Methods) > 0 {
+		if f, ok := st.ifaceContracts[tn]; ok && len(f.Methods) > 0 && hasExportableInterfaceContract(f) {
 			st.pass.ExportObjectFact(tn, f)
 		}
 	}
+}
+
+func hasExportableInterfaceContract(f *InterfaceFact) bool {
+	for _, m := range f.Methods {
+		if slices.Contains(m.Iso, true) || slices.Contains(m.Spawns, true) || len(m.Holds) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (st *state) exportGlobalFacts() {

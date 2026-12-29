@@ -166,6 +166,13 @@ var funcOverrides = []FuncOverride{
 		Fresh:  true,
 		Why:    "the runtime changes it under its own lock and keeps nothing it did not have",
 	},
+	{
+		Name:   "crypto/rand.Int",
+		Leaks:  []bool{false, false},
+		Writes: []bool{false, false},
+		Fresh:  true,
+		Why:    "returns a freshly allocated *big.Int; only reads max and reads random bytes from rand without retaining either",
+	},
 }
 
 // FuncOverrides returns the function override table, sorted by name.

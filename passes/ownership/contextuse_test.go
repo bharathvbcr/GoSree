@@ -662,7 +662,7 @@ type impl struct{}
 
 func (*impl) start(c context.Context) { go use(c) } // want "SAFE002"
 
-var global iface = &impl{} // want "SAFE006"
+var global iface = &impl{}
 
 func h6()        { t := &T{}; global.start(context.WithValue(bg, K{}, t)); t.N = 1 } // want "SAFE003"
 func mkI() iface { return &impl{} }
