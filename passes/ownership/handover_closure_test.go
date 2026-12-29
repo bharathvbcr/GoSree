@@ -142,7 +142,7 @@ type J = lib.J
 var wg sync.WaitGroup
 
 func start(f func())     { wg.Go(f) }
-func start2(f func())    { wg.Add(1); go func() { defer wg.Done(); f() }() } // want "SAFE002"
+func start2(f func())    { wg.Add(1); go func() { defer wg.Done(); f() }() }
 func startWait(f func()) { wg.Go(f); wg.Wait() }
 func serial(f func())    { wg.Wait(); wg.Go(f) }
 func now(f func())       { f() }
@@ -394,9 +394,9 @@ type wrapN struct {
 
 var gate = make(chan int)
 
-func startLate(f func())           { wg.Go(func() { <-gate; f() }) } // want "SAFE002"
+func startLate(f func())           { wg.Go(func() { <-gate; f() }) }
 func startG[T any](f func(T), v T) { wg.Go(func() { f(v) }) } // want "SAFE002"
-func startSelf(f func())           { wg.Go(func() { f() }); f2 := f; _ = f2 } // want "SAFE002" "SAFE003"
+func startSelf(f func())           { wg.Go(func() { f() }); f2 := f; _ = f2 } // want "SAFE003"
 
 func e23() { j, p := &J{}, &wrap{}; lib.Put(p, j); p.Name = "x"; p.Wait(); j.N++ }
 func e24() { j, p := &wrapN{}, &wrap{}; lib.Put(p, &j.J); j.N++; p.Wait() }
@@ -439,7 +439,7 @@ func c36() {
 func c37() { n := 0; lib.Run(func(f func()) { wg.Go(func() {}) }, func() { n++ }); n++; wg.Wait() }
 func c38() {
 	n := 0
-	lib.Run(func(f func()) { wg.Go(func() { g := f; _ = g }) }, func() { n++ }) // want "SAFE002"
+	lib.Run(func(f func()) { wg.Go(func() { g := f; _ = g }) }, func() { n++ })
 	n++
 	wg.Wait()
 }

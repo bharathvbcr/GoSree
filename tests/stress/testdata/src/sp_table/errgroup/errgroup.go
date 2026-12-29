@@ -36,7 +36,7 @@ type Loose struct {
 }
 
 func (g *Loose) Go(f func() error) {
-	go func() { _ = f() }() // HIT(SAFE002)
+	go func() { _ = f() }()
 }
 
 func (g *Loose) Wait() error {

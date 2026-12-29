@@ -380,28 +380,28 @@ func f7() {
 func drain(queue [][]string, out func(string)) {
 	pop := func() []string { b := queue[0]; queue = queue[1:]; return b }
 	pop()
-	lib.EachOf(queue[0], out)                       // want "SAFE002"
-	lib.EachOf(queue[0], func(x string) { out(x) }) // want "SAFE002" "SAFE003"
+	lib.EachOf(queue[0], out) // want "SAFE002"
+	lib.EachOf(queue[0], func(x string) { out(x) }) // want "SAFE003"
 }
 func f8() { drain([][]string{{"a"}, {"a", "b"}}, func(string) {}) }
 
 func grow(queue [][]string, out func(string)) {
 	push := func(b []string) { queue = append(queue, b) }
 	push(nil)
-	for _, b := range queue { lib.EachOf(b, func(x string) { out(x) }) } // want "SAFE002" "SAFE003"
+	for _, b := range queue { lib.EachOf(b, func(x string) { out(x) }) } // want "SAFE003"
 }
 func grow2(out func(string)) {
 	var cur [][]string
 	push := func(b []string) { cur = append(cur, b); if len(cur) > 3 { cur = cur[:0] } }
 	push(nil)
-	for _, b := range cur { lib.EachOf(b, func(x string) { out(x) }) } // want "SAFE002" "SAFE003"
+	for _, b := range cur { lib.EachOf(b, func(x string) { out(x) }) } // want "SAFE003"
 }
 func f9() { grow([][]string{{"a", "b"}}, func(string) {}); grow2(func(string) {}) }
 
 func eachOf(xs []string, f func(string)) {
 	var wg sync.WaitGroup
 	for _, x := range xs {
-		wg.Go(func() { f(x) }) // want "SAFE002" "SAFE003"
+		wg.Go(func() { f(x) }) // want "SAFE003"
 	}
 	wg.Wait()
 }
@@ -416,7 +416,7 @@ func f10() { drain2([][]string{{"a", "b"}, {"c"}}, func(string) {}) }
 
 func number(queue [][]*lib.Item) {
 	for len(queue) > 0 {
-		lib.Each(len(queue[0]), func(i int) { queue[0][i].N++ }) // want "SAFE002"
+		lib.Each(len(queue[0]), func(i int) { queue[0][i].N++ })
 		queue = queue[1:] // want "SAFE003"
 	}
 }

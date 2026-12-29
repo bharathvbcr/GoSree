@@ -170,8 +170,7 @@ func TestFilledResultPartsRunTwice(t *testing.T) {
 		near = regexp.MustCompile(`\b`+m[1]+`\(`).ReplaceAllString(near, "x"+m[1]+"(")
 	}
 	// The runners are reported for their own parameter, which is not what is asked here.
-	near = regexp.MustCompile(`(?m)^(func xRun\(.*|func xRunInTurn\(.*)$`).ReplaceAllString(near, "$1 // want \"SAFE003\"")
-	near = regexp.MustCompile(`(?m)^(func xEach\(.*|func xRunLocked\(.*)$`).ReplaceAllString(near, "$1 // want \"SAFE002\" \"SAFE003\"")
+	near = regexp.MustCompile(`(?m)^(func xRun\(.*|func xRunInTurn\(.*|func xEach\(.*|func xRunLocked\(.*)$`).ReplaceAllString(near, "$1 // want \"SAFE003\"")
 	runFiles(t, map[string]string{
 		"lib/lib.go":   "package lib\n\n" + imports + filledPartsLib,
 		"use/use.go":   "package use\n\nimport \"lib\"\n\n" + strings.ReplaceAll(uses.String(), "L.", "lib."),

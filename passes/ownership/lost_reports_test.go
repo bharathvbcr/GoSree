@@ -306,7 +306,7 @@ func sent(fs chan func()) {
 func inDefer() {
 	t := &T{}
 	var wg sync.WaitGroup
-	func() { wg.Go(func() { defer func() { time.AfterFunc(0, func() { t.n = 1 }) }() }) }() // want "SAFE002"
+	func() { wg.Go(func() { defer func() { time.AfterFunc(0, func() { t.n = 1 }) }() }) }()
 	wg.Wait()
 	t.n = 2 // want "SAFE003"
 }

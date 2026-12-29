@@ -154,6 +154,8 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 				}
 			}
 		}
+	} else if mc, ok := t.v.(*ssa.MakeClosure); ok && len(foreign) > 0 && len(mc.Bindings) > 0 && g.fn != nil && g.inlineCallee[g.fn] == nil {
+		isForwardedCallback = st.isForwardedCallbackClosure(g, mc, foreign)
 	}
 	// A variable published by a closure that captured it (t.held): whether it was the closure's
 	// to publish is said in the closure, where the publish is, and not a second time here.

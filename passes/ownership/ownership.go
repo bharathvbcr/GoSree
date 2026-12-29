@@ -364,6 +364,11 @@ type state struct {
 	// fns are the functions of the package. onces is for onceWrite and lockedWrite.
 	fns   []*ssa.Function
 	onces *onceIndex
+	// inferredIsoParams and inferredIsoFree hold package-internal parameters and non-goroutine
+	// closure free variables proven uniquely owned at every in-package call site (infer_iso.go).
+	// They are never exported in FuncFact.
+	inferredIsoParams map[*ssa.Parameter]bool
+	inferredIsoFree   map[*ssa.FreeVar]bool
 }
 
 func (st *state) usesOfAddress(addr ssa.Value) cellUses {
@@ -476,6 +481,7 @@ func run(pass *analysis.Pass) (any, error) {
 	st.localGuards = st.guardedCells(fns)
 	st.contracts = st.buildContractIndex(fns)
 	st.computeSummaries(fns)
+	st.inferInternalIso(fns)
 	st.buildLocalInterfaceContracts()
 	st.collectGlobalMutations(fns)
 	st.validateFrozenGlobals()
