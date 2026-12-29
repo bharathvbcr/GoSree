@@ -1274,10 +1274,7 @@ func (gl *globalLocks) globalUseHeld(k guardPath, v ssa.Value, ref ssa.Instructi
 			}
 			for i, a := range cc.Args {
 				if a == v {
-					if readOnlyIfaceArg(cc, i) {
-						return true
-					}
-					return false
+					return readOnlyIfaceArg(cc, i)
 				}
 			}
 			return false

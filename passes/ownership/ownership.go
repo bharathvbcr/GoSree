@@ -202,35 +202,35 @@ type state struct {
 	joinCache map[joinKey]joinSet
 	// localGuards maps the cells of guarded local variables (their Alloc, and the free variables of
 	// closures that capture them) to their guard.
-	localGuards    map[ssa.Value]localGuard
-	guardSums      *guardState
-	contracts      *contractIndex
+	localGuards      map[ssa.Value]localGuard
+	guardSums        *guardState
+	contracts        *contractIndex
 	globalWrites     map[*ssa.Global][]token.Pos
 	globalWriteSites map[*ssa.Global][]globalWriteSite // globals_locked.go
 	elemWrites       []elemWrite                       // globals_locked.go
-	private        ssautil.Private // privateMemory
-	mutatedGlobals map[*ssa.Global]bool
-	foreignWrites  []foreignWrite             // writes to variables of other packages (globals_foreign.go)
-	foreignFound   *foreignFindings           // foreignReported
-	stores         map[*ssa.Function][]bool   // storesTo
-	assigned       map[*ssa.Global]bool       // assignedGlobals, of every function
-	origins        map[writtenAt]originsOf    // writtenOrigins
-	origin         map[ssa.Value]originsOf    // globalOrigin
-	openGlobals    map[*ssa.Global]bool       // openOrigin
-	importing      map[[2]*types.Package]bool // importsPkg
-	initRun        map[*ssa.Function]bool     // initFuncs, for heldAtInit
-	storedAtInit   map[*ssa.Global][]initStore
-	noLockOps      bool                                       // no function of the package takes a lock (underLock)
-	writtenFree    map[freeKey]bool                           // writesSeenFree
-	seenClean      map[string]bool                            // seenWrite
-	lockSteps      map[*ssa.Function]lockStep                 // locksFor
-	lockedBefore   map[*ssa.Function]map[*ssa.BasicBlock]bool // lockedAtBlocks
-	writtenGlobal  map[*ssa.Function]string                   // globalWrittenBy
-	held           map[*ssa.Function][]HeldPlace              // heldPlaces
-	fills          *fillState                                 // fillsResult
-	localUses      map[*ssa.Alloc]*localUses                  // localstores.go
-	localLoads     map[localLoadKey]localValues
-	leads          map[leadKey]memUse // leadsBy
+	private          ssautil.Private                   // privateMemory
+	mutatedGlobals   map[*ssa.Global]bool
+	foreignWrites    []foreignWrite             // writes to variables of other packages (globals_foreign.go)
+	foreignFound     *foreignFindings           // foreignReported
+	stores           map[*ssa.Function][]bool   // storesTo
+	assigned         map[*ssa.Global]bool       // assignedGlobals, of every function
+	origins          map[writtenAt]originsOf    // writtenOrigins
+	origin           map[ssa.Value]originsOf    // globalOrigin
+	openGlobals      map[*ssa.Global]bool       // openOrigin
+	importing        map[[2]*types.Package]bool // importsPkg
+	initRun          map[*ssa.Function]bool     // initFuncs, for heldAtInit
+	storedAtInit     map[*ssa.Global][]initStore
+	noLockOps        bool                                       // no function of the package takes a lock (underLock)
+	writtenFree      map[freeKey]bool                           // writesSeenFree
+	seenClean        map[string]bool                            // seenWrite
+	lockSteps        map[*ssa.Function]lockStep                 // locksFor
+	lockedBefore     map[*ssa.Function]map[*ssa.BasicBlock]bool // lockedAtBlocks
+	writtenGlobal    map[*ssa.Function]string                   // globalWrittenBy
+	held             map[*ssa.Function][]HeldPlace              // heldPlaces
+	fills            *fillState                                 // fillsResult
+	localUses        map[*ssa.Alloc]*localUses                  // localstores.go
+	localLoads       map[localLoadKey]localValues
+	leads            map[leadKey]memUse // leadsBy
 	// globalFns are the functions collectGlobalMutations read; escapedGlobals is built from them
 	// the first time globalEscapes is asked, and is nil until then.
 	globalFns      []*ssa.Function
