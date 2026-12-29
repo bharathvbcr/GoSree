@@ -26,19 +26,121 @@ import (
 const contextUseBudget = 2000
 
 type contextUses struct {
-	st    *state
-	seen  map[ssa.Value]bool
-	steps int
+	st       *state
+	seen     map[ssa.Value]bool
+	steps    int
+	retFn    *ssa.Function
+	returned map[int]bool
 }
 
-// keptInContext reports whether ins, in fn, is a call of context.WithValue that does not move the value.
-func (st *state) keptInContext(fn *ssa.Function, ins ssa.Instruction) bool {
+// keptInContext reports whether ins, in fn, is a call of context.WithValue (or a helper with a
+// context-return summary for argIdx) whose derived context or request does not move the value.
+func (st *state) keptInContext(fn *ssa.Function, ins ssa.Instruction, argIdx int) bool {
 	c, ok := ins.(*ssa.Call)
-	if !ok || contextFunc(c.Call.StaticCallee()) != "WithValue" {
+	if !ok {
+		return false
+	}
+	resIndices := st.contextReturnResultsForCall(c, argIdx)
+	if len(resIndices) == 0 {
 		return false
 	}
 	u := &contextUses{st: st, seen: map[ssa.Value]bool{}}
-	return u.stays(c, fn)
+	return u.callResultsStay(c, fn, resIndices)
+}
+
+// helperContextReturn analyses ins inside fn in helper-analysis mode: every non-return use of the
+// derived context or request must stay on one goroutine, and *ssa.Return of fn may return a derived
+// context.Context or *http.Request. It returns the sorted result indices receiving the derived
+// context/request and ok=true if all uses stayed on one goroutine.
+func (st *state) helperContextReturn(fn *ssa.Function, c *ssa.Call, argIdx int) ([]int, bool) {
+	resIndices := st.contextReturnResultsForCall(c, argIdx)
+	if len(resIndices) == 0 {
+		return nil, false
+	}
+	u := &contextUses{st: st, seen: map[ssa.Value]bool{}, retFn: fn}
+	if !u.callResultsStay(c, fn, resIndices) {
+		return nil, false
+	}
+	if len(u.returned) == 0 {
+		return nil, true
+	}
+	out := make([]int, 0, len(u.returned))
+	for idx := range u.returned {
+		out = append(out, idx)
+	}
+	slices.Sort(out)
+	return out, true
+}
+
+// contextReturnResultsForCall returns the result indices of c that carry a derived context/request
+// storing argument argIdx, or nil if c is not context.WithValue or a context-return helper.
+func (st *state) contextReturnResultsForCall(c *ssa.Call, argIdx int) []int {
+	if c == nil || c.Call.IsInvoke() {
+		return nil
+	}
+	callee := c.Call.StaticCallee()
+	if callee == nil {
+		return nil
+	}
+	if contextFunc(callee) == "WithValue" {
+		if argIdx == 2 {
+			return []int{0}
+		}
+		return nil
+	}
+	paramIdx := argIdx
+	if isBoundMethodWrapper(callee) {
+		paramIdx++
+	}
+	pairs := st.contextReturnOf(callee)
+	if len(pairs) == 0 {
+		return nil
+	}
+	var out []int
+	for _, p := range pairs {
+		if p.A == paramIdx && !slices.Contains(out, p.B) {
+			out = append(out, p.B)
+		}
+	}
+	return out
+}
+
+func (u *contextUses) callResultsStay(c *ssa.Call, fn *ssa.Function, resIndices []int) bool {
+	if len(resIndices) == 0 {
+		return false
+	}
+	nRes := c.Call.Signature().Results().Len()
+	if nRes == 0 {
+		return false
+	}
+	if nRes == 1 {
+		for _, idx := range resIndices {
+			if idx != 0 {
+				return false
+			}
+		}
+		return u.stays(c, fn)
+	}
+	if c.Referrers() == nil {
+		return true
+	}
+	want := map[int]bool{}
+	for _, idx := range resIndices {
+		if idx < 0 || idx >= nRes {
+			return false
+		}
+		want[idx] = true
+	}
+	for _, r := range *c.Referrers() {
+		ext, ok := r.(*ssa.Extract)
+		if !ok {
+			return false
+		}
+		if want[ext.Index] && !u.stays(ext, fn) {
+			return false
+		}
+	}
+	return true
 }
 
 // contextFunc is the name of fn if it is a function of package context.
@@ -127,6 +229,21 @@ func (u *contextUses) use(v ssa.Value, r ssa.Instruction, fn *ssa.Function) bool
 		return u.call(v, x, x, fn)
 	case *ssa.Defer:
 		return u.call(v, x, nil, fn)
+	case *ssa.Return:
+		if u.retFn == nil || fn != u.retFn || (!isContextType(v.Type()) && !isRequestPtr(v.Type())) {
+			return false
+		}
+		matched := false
+		for i, res := range x.Results {
+			if res == v {
+				if u.returned == nil {
+					u.returned = map[int]bool{}
+				}
+				u.returned[i] = true
+				matched = true
+			}
+		}
+		return matched
 	}
 	return false
 }
@@ -145,15 +262,18 @@ func (u *contextUses) call(v ssa.Value, ins ssa.CallInstruction, result *ssa.Cal
 			return isContextType(v.Type()) && !passes(cc.Args, v) && (cc.Method.Name() != "Value" || kept())
 		}
 		return cc.Method.Name() == "ServeHTTP" && isNamedIn(cc.Value.Type(), "net/http", "Handler") &&
-			u.handler(v, cc, fn)
+			u.handler(v, cc.Value, cc.Args, cc, fn)
 	}
 	callee := cc.StaticCallee()
 	if callee == nil {
-		return cc.Value != v && isNamedIn(cc.Value.Type(), "net/http", "HandlerFunc") && u.handler(v, cc, fn)
+		return cc.Value != v && isNamedIn(cc.Value.Type(), "net/http", "HandlerFunc") && u.handler(v, cc.Value, cc.Args, cc, fn)
 	}
 	if body := u.body(callee); body != nil {
 		// What the function returns is not followed (use): it returns nothing of the context's.
 		return u.into(v, cc.Args, body, 0)
+	}
+	if isConcreteServeHTTP(callee) && len(cc.Args) == 3 && cc.Args[0] != v && cc.Args[2] == v {
+		return u.handler(v, cc.Args[0], cc.Args[1:], cc, fn)
 	}
 	switch contextFunc(callee) {
 	case "WithValue":
@@ -219,16 +339,34 @@ func (u *contextUses) body(fn *ssa.Function) *ssa.Function {
 	return fn
 }
 
-// handler reports whether the http.Handler or http.HandlerFunc called by cc is done with the request v
-// when it returns. Those that it is known to be are followed. One that is not known is trusted, unless
-// it comes from a variable, a map or a slice of this package, or is http.TimeoutHandler's, which leaves
-// a goroutine running.
-func (u *contextUses) handler(v ssa.Value, cc *ssa.CallCommon, fn *ssa.Function) bool {
-	if !isRequestPtr(v.Type()) || ownHandler(cc.Value, map[ssa.Value]bool{}) {
+// isConcreteServeHTTP reports whether callee is a concrete method matching
+// ServeHTTP(http.ResponseWriter, *http.Request).
+func isConcreteServeHTTP(callee *ssa.Function) bool {
+	if callee == nil {
+		return false
+	}
+	obj, ok := callee.Object().(*types.Func)
+	if !ok || obj.Name() != "ServeHTTP" {
+		return false
+	}
+	sig := obj.Signature()
+	return sig.Recv() != nil &&
+		sig.Results().Len() == 0 &&
+		sig.Params().Len() == 2 &&
+		isNamedIn(sig.Params().At(0).Type(), "net/http", "ResponseWriter") &&
+		isRequestPtr(sig.Params().At(1).Type())
+}
+
+// handler reports whether the http.Handler, http.HandlerFunc, or concrete ServeHTTP receiver h
+// called by cc is done with the request v when it returns. Those that it is known to be are
+// followed. One that is not known is trusted, unless it comes from a variable, a map or a slice of
+// this package, or is http.TimeoutHandler's, which leaves a goroutine running.
+func (u *contextUses) handler(v ssa.Value, h ssa.Value, args []ssa.Value, cc *ssa.CallCommon, fn *ssa.Function) bool {
+	if !isRequestPtr(v.Type()) || ownHandler(h, map[ssa.Value]bool{}) {
 		return false
 	}
 	q := u.st.ask()
-	leaves, _ := q.origins(fn, cc.Value)
+	leaves, _ := q.origins(fn, h)
 	if q.cut {
 		return false
 	}
@@ -243,7 +381,7 @@ func (u *contextUses) handler(v ssa.Value, cc *ssa.CallCommon, fn *ssa.Function)
 		if f == nil {
 			continue // boxed, or where the walk ended
 		}
-		if body := u.body(f); body == nil || !u.into(v, cc.Args, body, 0) {
+		if body := u.body(f); body == nil || !u.into(v, args, body, 0) {
 			return false
 		}
 	}
@@ -255,7 +393,7 @@ func (u *contextUses) handler(v ssa.Value, cc *ssa.CallCommon, fn *ssa.Function)
 		return false
 	}
 	for _, t := range targets {
-		if body := u.body(t); body == nil || !u.into(v, cc.Args, body, 1) {
+		if body := u.body(t); body == nil || !u.into(v, args, body, 1) {
 			return false
 		}
 	}
@@ -323,11 +461,36 @@ func ownHandler(v ssa.Value, seen map[ssa.Value]bool) bool {
 // has the context may read or write the value at the same time.
 func (st *state) checkKept(g *graph, t transfer, reg map[*node]bool) {
 	leaves := map[ssa.Instruction]event{}
+	hasGlobalEscape := false
 	for c := range reg {
 		for _, e := range c.Data {
 			if (e.kind == evEscape || e.kind == evTransfer) && e.instr != nil && !g.keptAt[e.instr] {
 				if old, ok := leaves[e.instr]; !ok || e.desc < old.desc {
 					leaves[e.instr] = e
+				}
+			} else if e.kind == evEscape && e.instr == nil && e.global != nil {
+				hasGlobalEscape = true
+			}
+		}
+	}
+	if hasGlobalEscape {
+		classVals := g.ensureClassVals()
+		for c := range reg {
+			for _, v := range classVals[c] {
+				if v.Referrers() == nil {
+					continue
+				}
+				for _, r := range *v.Referrers() {
+					s, ok := r.(*ssa.Store)
+					if !ok || s.Val != v {
+						continue
+					}
+					if gv := globalOfAddr(s.Addr); gv != nil {
+						e := ev(evEscape, s, "stored in package variable "+gv.Name())
+						if old, ok := leaves[s]; !ok || e.desc < old.desc {
+							leaves[s] = e
+						}
+					}
 				}
 			}
 		}
@@ -338,10 +501,77 @@ func (st *state) checkKept(g *graph, t transfer, reg map[*node]bool) {
 	made := g.madeAgainAt(t.instr, reg)
 	after := g.reached(t.instr, made)
 	for ins, e := range leaves {
-		_, deferred := ins.(*ssa.Defer)
+		d, deferred := ins.(*ssa.Defer)
+		if deferred && e.kind == evEscape && st.isSyncDeferredClosure(d) {
+			continue
+		}
 		if after(ins) || deferred && g.reached(ins, made)(t.instr) {
 			st.report(posOfWithGraph(g, ins, t.instr), UseAfter, fmt.Sprintf("%s is used after it was %s%s: it is %s while the context may still lead to it",
 				describe(t.v), t.what, st.at(t.pos), e.desc))
+		}
+	}
+}
+
+// isSyncDeferredClosure reports whether d defers a closure literal that runs synchronously on the
+// same goroutine without spawning goroutines, sending on channels, or performing non-kept transfers.
+func (st *state) isSyncDeferredClosure(d *ssa.Defer) bool {
+	if d == nil || d.Call.IsInvoke() {
+		return false
+	}
+	var f *ssa.Function
+	switch v := d.Call.Value.(type) {
+	case *ssa.MakeClosure:
+		f, _ = v.Fn.(*ssa.Function)
+	case *ssa.Function:
+		if v.Parent() != nil {
+			f = v
+		}
+	}
+	if f == nil || len(f.Blocks) == 0 {
+		return false
+	}
+	for _, b := range f.Blocks {
+		for _, ins := range b.Instrs {
+			switch ins.(type) {
+			case *ssa.Go, *ssa.Send:
+				return false
+			}
+		}
+	}
+	sum := st.summary(f)
+	if sum.pessimistic || sum.hasAnySpawn() {
+		return false
+	}
+	for i := range sum.transferParam {
+		if sum.transferKind(i) != transferNone {
+			return false
+		}
+	}
+	for j := range f.FreeVars {
+		if sum.transfersFree(j) {
+			return false
+		}
+	}
+	fg := st.graphOf(f)
+	for _, tr := range fg.transfers {
+		if !tr.kept {
+			return false
+		}
+	}
+	return true
+}
+
+func globalOfAddr(addr ssa.Value) *ssa.Global {
+	for {
+		switch x := addr.(type) {
+		case *ssa.Global:
+			return x
+		case *ssa.FieldAddr:
+			addr = x.X
+		case *ssa.IndexAddr:
+			addr = x.X
+		default:
+			return nil
 		}
 	}
 }

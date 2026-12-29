@@ -181,7 +181,7 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 			}
 		}
 	}
-	if t.kept && len(foreign) == 0 && len(escape) == 0 && !g.goesRound(reg) {
+	if t.kept && !g.goesRound(reg) {
 		st.checkKept(g, t, reg)
 		return borrowEscaped
 	}

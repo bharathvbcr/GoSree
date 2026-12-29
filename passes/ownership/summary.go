@@ -207,9 +207,13 @@ type FuncFact struct {
 	// Runs[i] is what the function does for certain with parameter i, a function (runsIt and so on, sharedstart.go). It is
 	// there only if that is not 0 for all.
 	Runs []byte
+	// ContextReturn records (param, result) pairs where a published parameter flows only into a
+	// derived context.Context or *http.Request returned at result, with every other use staying on
+	// one goroutine (contextuse.go).
+	ContextReturn []ParamPair
 }
 
-// The bits of FuncFact's second flags byte, which is there only when one is set, or factRuns. What each stands for
+// The bits of FuncFact's second flags byte, which is there only when one is set, or factRuns / factContextReturn. What each stands for
 // follows in this order.
 const (
 	factForwards     = 1 << 0 // CallForwards and Started
@@ -224,11 +228,12 @@ const (
 
 // The bits of a third flags byte, after all that the second stands for, which is there only when one is set.
 const (
-	factOwnFields   = 1 << 0
-	factHeld        = 1 << 1
-	factGlobalIfNil = 1 << 2
-	factRuns        = 1 << 3
-	factVaries      = 1 << 4
+	factOwnFields     = 1 << 0
+	factHeld          = 1 << 1
+	factGlobalIfNil   = 1 << 2
+	factRuns          = 1 << 3
+	factVaries        = 1 << 4
+	factContextReturn = 1 << 5
 )
 
 // AFact marks FuncFact as an analysis fact.
@@ -368,7 +373,7 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if len(f.Together) > 0 {
 		more |= factTogether
 	}
-	if more != 0 || len(f.Runs) > 0 {
+	if more != 0 || len(f.Runs) > 0 || len(f.ContextReturn) > 0 {
 		buf = append(buf, more)
 	}
 	if len(f.CallForwards)+len(f.Started) > 0 {
@@ -412,6 +417,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	if len(f.Runs) > 0 {
 		last |= factRuns
 	}
+	if len(f.ContextReturn) > 0 {
+		last |= factContextReturn
+	}
 	if last != 0 {
 		buf = append(buf, last)
 	}
@@ -426,6 +434,9 @@ func (f *FuncFact) GobEncode() ([]byte, error) {
 	}
 	if last&factRuns != 0 {
 		buf = append(binary.AppendUvarint(buf, uint64(len(f.Runs))), f.Runs...)
+	}
+	if last&factContextReturn != 0 {
+		buf = appendPairs(buf, f.ContextReturn)
 	}
 	return buf, nil
 }
@@ -577,6 +588,7 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	f.GlobalResult, f.Stores, f.Proven, f.Together, f.Apart = nil, nil, nil, nil, nil
 	f.OwnFields, f.GlobalIfNil = nil, nil
 	f.AtOnce, f.Held, f.Runs, f.Varies = nil, nil, nil, false
+	f.ContextReturn = nil
 	if len(rest) == 0 {
 		return nil
 	}
@@ -661,7 +673,7 @@ func (f *FuncFact) GobDecode(data []byte) error {
 	if len(rest) != 0 {
 		last := rest[0]
 		rest = rest[1:]
-		if last == 0 || last&^(factOwnFields|factGlobalIfNil|factHeld|factRuns|factVaries) != 0 || last&factVaries != 0 && last&factHeld == 0 ||
+		if last == 0 || last&^(factOwnFields|factGlobalIfNil|factHeld|factRuns|factVaries|factContextReturn) != 0 || last&factVaries != 0 && last&factHeld == 0 ||
 			last&(factOwnFields|factGlobalIfNil) != 0 && more&factGlobalResult == 0 || last&factHeld != 0 && more&factProven == 0 {
 			return errors.New("unknown FuncFact fields")
 		}
@@ -694,6 +706,14 @@ func (f *FuncFact) GobDecode(data []byte) error {
 			}
 			rest = rest[read:]
 			f.Runs, rest = slices.Clone(rest[:n]), rest[n:]
+		}
+		if last&factContextReturn != 0 {
+			if f.ContextReturn, rest, err = readPairs(rest); err != nil {
+				return err
+			}
+			if len(f.ContextReturn) == 0 {
+				return errors.New("corrupt FuncFact ContextReturn length")
+			}
 		}
 	}
 	if len(rest) != 0 {
@@ -1119,9 +1139,10 @@ type summary struct {
 	links []Link
 	// leftOut are those that it joins by calls of interface methods, all of which are known. They are not in links
 	// (graph.leaveOut).
-	leftOut      []Link
-	acquires     []acquire
-	callForwards []CallForwardRule
+	leftOut       []Link
+	acquires      []acquire
+	callForwards  []CallForwardRule
+	contextReturn []ParamPair
 	// chanReleaseParam[i]: parameter i is cleanly released by this function (FuncFact.ChanReleases).
 	chanReleaseParam  []bool
 	chanMayCloseParam []bool
@@ -1429,6 +1450,7 @@ func (st *state) summary(fn *ssa.Function) *summary {
 		links:            f.Links,
 		acquires:         f.Acquires,
 		callForwards:     wholeForwards(f.CallForwards),
+		contextReturn:    f.ContextReturn,
 		chanReleaseParam: f.ChanReleases,
 		futureInit:       f.FutureInit,
 		futureWait:       f.FutureWait,
