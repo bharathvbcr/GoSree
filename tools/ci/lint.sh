@@ -298,62 +298,8 @@ step_cargo_deny() {
 	return $deny_rc
 }
 
-# install_go_tool <package path under module> <module> <version> <h1 sum>
-# `go install` alone would trust whatever the proxy and checksum database agree
-# on; comparing with the sum in versions.env pins the source to this repository.
-install_go_tool() {
-	got=$(GOWORK=off go mod download -json "$2@$3" | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*/\1/p')
-	if [ -z "$4" ] || [ "$got" != "$4" ]; then
-		echo "lint.sh: $2@$3 has checksum '$got', want '$4' (tools/ci/versions.env); not installed" >&2
-		return 1
-	fi
-	if [ -n "${LINT_INSTALL_DIR:-}" ]; then
-		GOWORK=off GOBIN="$LINT_INSTALL_DIR/bin" go install "$2/$1@$3"
-	else
-		GOWORK=off go install "$2/$1@$3"
-	fi
-}
-
-sha256_of() {
-	if command -v sha256sum >/dev/null 2>&1; then
-		sha256sum <"$1" | cut -d' ' -f1
-	else
-		shasum -a 256 <"$1" | cut -d' ' -f1
-	fi
-}
-
-# The crate is checked against versions.env before anything in it is built; its
-# own Cargo.lock (--locked) then fixes every dependency by checksum.
-install_cargo_deny() {
-	(
-		tmp=$(mktemp -d) || exit 1
-		trap 'rm -rf -- "$tmp"' EXIT
-		name="cargo-deny-$CARGO_DENY_VERSION"
-		curl -fsSL --retry 3 -o "$tmp/$name.crate" "https://static.crates.io/crates/cargo-deny/$name.crate" || exit 1
-		got=$(sha256_of "$tmp/$name.crate")
-		if [ -z "$CARGO_DENY_SHA256" ] || [ "$got" != "$CARGO_DENY_SHA256" ]; then
-			echo "lint.sh: $name.crate has sha256 '$got', want '$CARGO_DENY_SHA256' (tools/ci/versions.env); not installed" >&2
-			exit 1
-		fi
-		tar -xzf "$tmp/$name.crate" -C "$tmp" || exit 1
-		if [ -n "${LINT_INSTALL_DIR:-}" ]; then
-			cargo install --locked --force --root "$LINT_INSTALL_DIR" --path "$tmp/$name"
-		else
-			cargo install --locked --force --path "$tmp/$name"
-		fi
-	)
-}
-
 install_tools() {
-	if [ -n "${LINT_INSTALL_DIR:-}" ]; then
-		mkdir -p -- "$LINT_INSTALL_DIR/bin" || return 1
-	fi
-	# Independent: a failed Go install must not leave cargo-deny uninstalled.
-	failed=0
-	install_go_tool cmd/staticcheck honnef.co/go/tools "$STATICCHECK_VERSION" "$STATICCHECK_SUM" || failed=1
-	install_go_tool cmd/govulncheck golang.org/x/vuln "$GOVULNCHECK_VERSION" "$GOVULNCHECK_SUM" || failed=1
-	install_cargo_deny || failed=1
-	return $failed
+	TOOL_INSTALL_DIR="${LINT_INSTALL_DIR:-}" sh "$here/install-tool.sh" staticcheck govulncheck cargo-deny
 }
 
 run_step() {

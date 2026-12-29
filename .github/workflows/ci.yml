@@ -453,8 +453,6 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-    env:
-      KANI_VERSION: 0.68.0
     steps:
       - name: Checkout GoSree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -487,11 +485,13 @@ jobs:
           # `cargo kani setup` still runs `rustup toolchain install` for Kani's pinned
           # nightly, which lands in rustup's home like the Miri job's nightly does.
           kani_root="$RUNNER_TEMP/kani"
-          rm -rf "$kani_root"
-          cargo install --locked --root "$kani_root" kani-verifier --version "$KANI_VERSION"
+          kani_bundle="$kani_root/kani-bundle.tar.gz"
+          rm -rf -- "$kani_root"
+          mkdir -p -- "$kani_root/bin"
+          TOOL_INSTALL_DIR="$kani_root" KANI_BUNDLE_OUT="$kani_bundle" sh tools/ci/install-tool.sh kani-verifier kani-bundle
           echo "$kani_root/bin" >> "$GITHUB_PATH"
           echo "KANI_HOME=$kani_root/home" >> "$GITHUB_ENV"
-          PATH="$kani_root/bin:$PATH" KANI_HOME="$kani_root/home" cargo kani setup
+          PATH="$kani_root/bin:$PATH" KANI_HOME="$kani_root/home" cargo kani setup --use-local-bundle "$kani_bundle"
 
       - name: Run #126's Kani harnesses
         working-directory: rust/gosree-errsolve
@@ -577,13 +577,17 @@ jobs:
           go-version-file: go.mod
           cache: false
 
-      - name: Install benchstat
+      - name: Install pinned benchstat into RUNNER_TEMP
         shell: bash
         env:
           GOWORK: "off"
         run: |
           set -euo pipefail
-          go install golang.org/x/perf/cmd/benchstat@v0.0.0-20260908200009-22c9c6c9d4da
+          bench_root="$RUNNER_TEMP/bench-tools"
+          rm -rf -- "$bench_root"
+          mkdir -p -- "$bench_root/bin"
+          TOOL_INSTALL_DIR="$bench_root" sh tools/ci/install-tool.sh benchstat
+          echo "$bench_root/bin" >> "$GITHUB_PATH"
 
       - name: Build this revision and its base
         shell: bash

@@ -299,3 +299,356 @@ func TestLintForbiddenPatterns(t *testing.T) {
 		})
 	}
 }
+
+func runInstallTool(t *testing.T, env []string, args ...string) (string, error) {
+	t.Helper()
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	cmd := exec.Command(sh, append([]string{"install-tool.sh"}, args...)...)
+	cmd.Env = append(os.Environ(), env...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func versionsEnvMap(t *testing.T) map[string]string {
+	t.Helper()
+	m := make(map[string]string)
+	for line := range strings.Lines(readFile(t, "versions.env")) {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok {
+			m[k] = v
+		}
+	}
+	return m
+}
+
+// TestInstallToolRefusesWrongChecksum verifies that install-tool.sh refuses
+// benchstat, cargo-fuzz, and kani-verifier when downloaded checksums do not
+// match tools/ci/versions.env, leaving nothing installed.
+func TestInstallToolRefusesWrongChecksum(t *testing.T) {
+	bin, root := t.TempDir(), t.TempDir()
+	log := filepath.Join(root, "installed")
+	for name, script := range map[string]string{
+		"go": `#!/bin/sh
+case "$1" in
+mod) printf '{\n\t"Sum": "h1:bogus="\n}\n' ;;
+install) echo "go $*" >>"$FAKE_LOG" ;;
+esac
+`,
+		"cargo": "#!/bin/sh\necho \"cargo $*\" >>\"$FAKE_LOG\"\n",
+		"curl": `#!/bin/sh
+while [ $# -gt 0 ]; do
+	[ "$1" = -o ] && echo bogus >"$2"
+	shift
+done
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := runInstallTool(t, []string{
+		"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"FAKE_LOG=" + log,
+		"TOOL_INSTALL_DIR=" + filepath.Join(root, "tools"),
+	}, "benchstat", "cargo-fuzz", "kani-verifier")
+	if err == nil {
+		t.Fatalf("install-tool.sh succeeded on mismatching checksums:\n%s", out)
+	}
+	if n := strings.Count(out, "not installed"); n != 3 {
+		t.Errorf("got %d refusals, want 3:\n%s", n, out)
+	}
+	if b, err := os.ReadFile(log); err == nil {
+		t.Errorf("an unverified tool was installed: %s", b)
+	}
+}
+
+// TestInstallToolIsolatesIntoToolInstallDir verifies that install-tool.sh
+// installs verified Go and Cargo tools into TOOL_INSTALL_DIR (via GOBIN and
+// cargo --root) rather than persistent GOPATH/bin or ~/.cargo/bin, and rejects
+// unknown tool names.
+func TestInstallToolIsolatesIntoToolInstallDir(t *testing.T) {
+	vers := versionsEnvMap(t)
+	for _, key := range []string{
+		"BENCHSTAT_VERSION", "BENCHSTAT_SUM",
+		"CARGO_FUZZ_VERSION", "CARGO_FUZZ_SHA256",
+		"KANI_VERSION", "KANI_SHA256",
+	} {
+		if vers[key] == "" {
+			t.Fatalf("versions.env missing required key %s", key)
+		}
+	}
+
+	bin, root := t.TempDir(), t.TempDir()
+	installDir := filepath.Join(root, "runner-temp-tools")
+	log := filepath.Join(root, "installed")
+	for name, script := range map[string]string{
+		"go": `#!/bin/sh
+case "$1" in
+mod) printf '{\n\t"Sum": "%s"\n}\n' "$WANT_BENCHSTAT_SUM" ;;
+install) echo "GOBIN=$GOBIN go $*" >>"$FAKE_LOG" ;;
+esac
+`,
+		"cargo": "#!/bin/sh\necho \"cargo $*\" >>\"$FAKE_LOG\"\n",
+		"curl": `#!/bin/sh
+out=""
+url=""
+while [ $# -gt 0 ]; do
+	if [ "$1" = -o ]; then
+		out="$2"
+		shift 2
+		continue
+	fi
+	url="$1"
+	shift
+done
+printf '%s\n' "$url" >"$out"
+`,
+		"sha256sum": `#!/bin/sh
+IFS= read -r url
+case "$url" in
+*cargo-fuzz*) printf '%s  -\n' "$WANT_CARGO_FUZZ_SHA256" ;;
+*kani-verifier*) printf '%s  -\n' "$WANT_KANI_SHA256" ;;
+*) printf '0000000000000000000000000000000000000000000000000000000000000000  -\n' ;;
+esac
+`,
+		"tar": "#!/bin/sh\nexit 0\n",
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	env := []string{
+		"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"FAKE_LOG=" + log,
+		"TOOL_INSTALL_DIR=" + installDir,
+		"GOPATH=" + filepath.Join(root, "persistent-gopath"),
+		"WANT_BENCHSTAT_SUM=" + vers["BENCHSTAT_SUM"],
+		"WANT_CARGO_FUZZ_SHA256=" + vers["CARGO_FUZZ_SHA256"],
+		"WANT_KANI_SHA256=" + vers["KANI_SHA256"],
+	}
+	out, err := runInstallTool(t, env, "benchstat", "cargo-fuzz", "kani-verifier")
+	if err != nil {
+		t.Fatalf("install-tool.sh failed on matching checksums: %v\n%s", err, out)
+	}
+	gotLog := readFile(t, log)
+	wantBench := "GOBIN=" + filepath.Join(installDir, "bin") + " go install golang.org/x/perf/cmd/benchstat@" + vers["BENCHSTAT_VERSION"]
+	if !strings.Contains(gotLog, wantBench) {
+		t.Errorf("expected isolated benchstat install %q, got:\n%s", wantBench, gotLog)
+	}
+	wantRoot := "--locked --force --root " + installDir
+	if n := strings.Count(gotLog, wantRoot); n != 2 {
+		t.Errorf("expected 2 isolated cargo installs with %q, got %d:\n%s", wantRoot, n, gotLog)
+	}
+
+	if out, err := runInstallTool(t, env, "no-such-tool"); err == nil {
+		t.Errorf("expected unknown tool to fail, got exit 0:\n%s", out)
+	}
+}
+
+// TestWorkflowToolInstallDrift ensures CI workflows install benchstat,
+// cargo-fuzz, and kani-verifier exclusively through tools/ci/install-tool.sh
+// into RUNNER_TEMP with no unverified go install or cargo install calls.
+func TestWorkflowToolInstallDrift(t *testing.T) {
+	repo, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflows, err := filepath.Glob(filepath.Join(repo, ".github", "workflows", "*.yml"))
+	if err != nil || len(workflows) == 0 {
+		t.Fatalf("finding workflows: %v (found %d)", err, len(workflows))
+	}
+	for _, wfPath := range workflows {
+		content := readFile(t, wfPath)
+		rel, _ := filepath.Rel(repo, wfPath)
+		for line := range strings.Lines(content) {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			for _, forbidden := range []string{
+				"go install golang.org/x/perf/cmd/benchstat",
+				"cargo install --locked --root \"$kani_root\" kani-verifier",
+				"cargo install kani-verifier",
+				"cargo install cargo-fuzz",
+			} {
+				if strings.Contains(trimmed, forbidden) {
+					t.Errorf("%s contains unverified tool install %q: %s", rel, forbidden, trimmed)
+				}
+			}
+		}
+	}
+
+	ciYML := readFile(t, filepath.Join(repo, ".github", "workflows", "ci.yml"))
+	nightlyYML := readFile(t, filepath.Join(repo, ".github", "workflows", "nightly-fuzz.yml"))
+
+	benchJob := extractJobBlock(t, ciYML, "bench")
+	for _, want := range []string{
+		"$RUNNER_TEMP/bench-tools",
+		"TOOL_INSTALL_DIR=",
+		"tools/ci/install-tool.sh benchstat",
+		"GITHUB_PATH",
+	} {
+		if !strings.Contains(benchJob, want) {
+			t.Errorf("ci.yml bench job missing %q:\n%s", want, benchJob)
+		}
+	}
+
+	kaniJob := extractJobBlock(t, ciYML, "kani")
+	for _, want := range []string{
+		"$RUNNER_TEMP/kani",
+		"TOOL_INSTALL_DIR=",
+		"tools/ci/install-tool.sh kani-verifier kani-bundle",
+		"cargo kani setup --use-local-bundle",
+	} {
+		if !strings.Contains(kaniJob, want) {
+			t.Errorf("ci.yml kani job missing %q:\n%s", want, kaniJob)
+		}
+	}
+	for line := range strings.Lines(kaniJob) {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.Contains(trimmed, "cargo kani setup") && !strings.Contains(trimmed, "--use-local-bundle") {
+			t.Errorf("ci.yml kani job runs unverified cargo kani setup without --use-local-bundle: %s", trimmed)
+		}
+	}
+	if strings.Contains(kaniJob, "KANI_VERSION:") {
+		t.Errorf("ci.yml kani job duplicates KANI_VERSION instead of using tools/ci/versions.env")
+	}
+
+	lintJob := extractJobBlock(t, ciYML, "supply-chain-lint")
+	if !strings.Contains(lintJob, "LINT_INSTALL_DIR=\"$lint_root\" sh tools/ci/lint.sh install") {
+		t.Errorf("ci.yml supply-chain-lint job must keep LINT_INSTALL_DIR lint.sh install compatibility")
+	}
+
+	fuzzJob := extractJobBlock(t, nightlyYML, "cargo-fuzz")
+	for _, want := range []string{
+		"$RUNNER_TEMP/cargo-fuzz",
+		"TOOL_INSTALL_DIR=",
+		"tools/ci/install-tool.sh cargo-fuzz",
+		"GITHUB_PATH",
+	} {
+		if !strings.Contains(fuzzJob, want) {
+			t.Errorf("nightly-fuzz.yml cargo-fuzz job missing %q:\n%s", want, fuzzJob)
+		}
+	}
+	if strings.Contains(nightlyYML, "CARGO_FUZZ_VERSION:") {
+		t.Errorf("nightly-fuzz.yml duplicates CARGO_FUZZ_VERSION instead of using tools/ci/versions.env")
+	}
+}
+
+// TestInstallToolKaniBundleChecksum verifies that install-tool.sh kani-bundle
+// refuses a release tarball with a mismatching SHA-256, accepts a matching
+// tarball into KANI_BUNDLE_OUT, and fails closed on non-Linux/x86_64 hosts.
+func TestInstallToolKaniBundleChecksum(t *testing.T) {
+	vers := versionsEnvMap(t)
+	bundleURL := vers["KANI_BUNDLE_URL_LINUX_X86_64"]
+	bundleSHA := vers["KANI_BUNDLE_SHA256_LINUX_X86_64"]
+	if bundleURL == "" || bundleSHA == "" {
+		t.Fatalf("versions.env missing KANI_BUNDLE_URL_LINUX_X86_64 (%q) or KANI_BUNDLE_SHA256_LINUX_X86_64 (%q)", bundleURL, bundleSHA)
+	}
+
+	t.Run("refuses_wrong_checksum", func(t *testing.T) {
+		bin, root := t.TempDir(), t.TempDir()
+		bundleOut := filepath.Join(root, "kani", "kani-bundle.tar.gz")
+		for name, script := range map[string]string{
+			"uname": "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n",
+			"curl": `#!/bin/sh
+while [ $# -gt 0 ]; do
+	[ "$1" = -o ] && echo bogus-bundle >"$2"
+	shift
+done
+`,
+		} {
+			if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, err := runInstallTool(t, []string{
+			"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"TOOL_INSTALL_DIR=" + filepath.Join(root, "kani"),
+			"KANI_BUNDLE_OUT=" + bundleOut,
+		}, "kani-bundle")
+		if err == nil {
+			t.Fatalf("install-tool.sh kani-bundle succeeded on wrong SHA-256:\n%s", out)
+		}
+		if !strings.Contains(out, "not installed") {
+			t.Errorf("expected refusal message containing 'not installed', got:\n%s", out)
+		}
+		if _, err := os.Stat(bundleOut); err == nil {
+			t.Errorf("unverified kani bundle was written to %s", bundleOut)
+		}
+	})
+
+	t.Run("accepts_matching_checksum", func(t *testing.T) {
+		bin, root := t.TempDir(), t.TempDir()
+		bundleOut := filepath.Join(root, "kani", "kani-bundle.tar.gz")
+		for name, script := range map[string]string{
+			"uname": "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n",
+			"curl": `#!/bin/sh
+out=""
+url=""
+while [ $# -gt 0 ]; do
+	if [ "$1" = -o ]; then
+		out="$2"
+		shift 2
+		continue
+	fi
+	url="$1"
+	shift
+done
+printf '%s\n' "$url" >"$out"
+`,
+			"sha256sum": `#!/bin/sh
+IFS= read -r url
+if [ "$url" = "$WANT_BUNDLE_URL" ]; then
+	printf '%s  -\n' "$WANT_BUNDLE_SHA256"
+else
+	printf '0000000000000000000000000000000000000000000000000000000000000000  -\n'
+fi
+`,
+		} {
+			if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, err := runInstallTool(t, []string{
+			"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"TOOL_INSTALL_DIR=" + filepath.Join(root, "kani"),
+			"KANI_BUNDLE_OUT=" + bundleOut,
+			"WANT_BUNDLE_URL=" + bundleURL,
+			"WANT_BUNDLE_SHA256=" + bundleSHA,
+		}, "kani-bundle")
+		if err != nil {
+			t.Fatalf("install-tool.sh kani-bundle failed on matching SHA-256: %v\n%s", err, out)
+		}
+		got := strings.TrimSpace(readFile(t, bundleOut))
+		if got != bundleURL {
+			t.Errorf("bundle downloaded from %q, want %q", got, bundleURL)
+		}
+	})
+
+	t.Run("refuses_unsupported_platform", func(t *testing.T) {
+		bin, root := t.TempDir(), t.TempDir()
+		bundleOut := filepath.Join(root, "kani", "kani-bundle.tar.gz")
+		if err := os.WriteFile(filepath.Join(bin, "uname"), []byte("#!/bin/sh\ncase \"$1\" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out, err := runInstallTool(t, []string{
+			"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"TOOL_INSTALL_DIR=" + filepath.Join(root, "kani"),
+			"KANI_BUNDLE_OUT=" + bundleOut,
+		}, "kani-bundle")
+		if err == nil || !strings.Contains(out, "not installed") {
+			t.Fatalf("expected unsupported platform refusal, got err=%v\n%s", err, out)
+		}
+	})
+}
