@@ -1169,6 +1169,12 @@ func TestParseCompileArgsPositionals(t *testing.T) {
 		{"other suffix after --", []string{"-p", "main", "--", "a.go", "evil.txt"}, []string{"a.go"}, []string{"evil.txt"}},
 		{"dash and empty", []string{"-p", "main", "-", "", "a.go"}, []string{"a.go"}, []string{"-", ""}},
 		{"response file", []string{"-p", "main", "@args.go", "a.go"}, []string{"a.go"}, []string{"@args.go"}},
+		{"flag value response file", []string{"-trimpath", "@args1.txt"}, nil, []string{"@args1.txt"}},
+		{"double-dash flag value response file", []string{"--trimpath", "@args1.txt"}, nil, []string{"@args1.txt"}},
+		{"pkg flag value response file", []string{"-p", "@args.txt"}, nil, []string{"@args.txt"}},
+		{"flag value response file with source", []string{"-trimpath", "@args2.txt", "clean.go"}, []string{"clean.go"}, []string{"@args2.txt"}},
+		{"version query with flag value response file", []string{"-V", "-trimpath", "@args.txt"}, nil, []string{"@args.txt"}},
+		{"inline equals @ literal", []string{"-p", "main", "-trimpath=@literal", "clean.go"}, []string{"clean.go"}, nil},
 		{"only source files", []string{"-p", "main", "-pack", "./a.go", "/x/b.go"}, []string{"./a.go", "/x/b.go"}, nil},
 		{"-- then only source files", []string{"-p", "main", "--", "-a.go", "b.go"}, []string{"-a.go", "b.go"}, nil},
 		{"no source files", []string{"-V=full"}, nil, nil},
@@ -1181,6 +1187,9 @@ func TestParseCompileArgsPositionals(t *testing.T) {
 			}
 			if ca.std {
 				t.Error("-std after a positional argument is a file name, not a flag")
+			}
+			if strings.HasPrefix(ca.pkgPath, "@") {
+				t.Errorf("pkgPath should not capture response file token %q", ca.pkgPath)
 			}
 		})
 	}
@@ -1239,6 +1248,7 @@ func TestGatePositionalWithoutGoSuffixHalt(t *testing.T) {
 	evil := "package main\n\nimport \"unsafe\"\n\nfunc E(p *int) uintptr { return uintptr(unsafe.Pointer(p)) }\n"
 	for name, src := range map[string]string{
 		"a.go": clean, "evil.go": evil, "evil.txt": evil, "-D": "package main\n", "args": "evil.go", "args.go": "evil.go",
+		"args_trimpath.txt": "foo\nevil.go\n",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
 			t.Fatal(err)
@@ -1255,6 +1265,9 @@ func TestGatePositionalWithoutGoSuffixHalt(t *testing.T) {
 		{"other_suffix_alone_after_dashes", []string{"--", "evil.txt"}},
 		{"response_file", []string{"a.go", "@args"}},
 		{"response_file_go_suffix", []string{"a.go", "@args.go"}},
+		{"flag_value_response_file_pure", []string{"-trimpath", "@args_trimpath.txt"}},
+		{"flag_value_response_file_double_dash", []string{"--trimpath", "@args_trimpath.txt"}},
+		{"flag_value_response_file_mixed", []string{"-trimpath", "@args_trimpath.txt", "a.go"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
