@@ -33,8 +33,10 @@ concurrency:
 
 env:
   GUSSET_PIN: 0e28a863bee04df2cc498415c3b650c25c94c09f
+  ALPINE_IMAGE: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
   RUSTUP_VERSION: 1.29.2
   RUSTUP_INIT_SHA256_X86_64_MUSL: 2ba97d668c06dc4b1884f2a3fa6f4cf14b9bd0c1db379af7e4f87a705ff19edd
+  RUSTUP_INIT_SHA256_AARCH64_MUSL: 7fdbb23acf6495efee2e371580c52b365917551b4835090a225c44ac30915235
 
 jobs:
   resolve-toolchains:
@@ -48,13 +50,15 @@ jobs:
       go_rc_version: ${{ steps.resolve-go-rc.outputs.go_rc_version }}
       go_rc_linux_amd64_file: ${{ steps.resolve-go-rc.outputs.go_rc_linux_amd64_file }}
       go_rc_linux_amd64_sha256: ${{ steps.resolve-go-rc.outputs.go_rc_linux_amd64_sha256 }}
+      go_rc_linux_arm64_file: ${{ steps.resolve-go-rc.outputs.go_rc_linux_arm64_file }}
+      go_rc_linux_arm64_sha256: ${{ steps.resolve-go-rc.outputs.go_rc_linux_arm64_sha256 }}
     steps:
       - name: Checkout GoSree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Resolve Go RC version and Linux amd64 archive metadata
+      - name: Resolve Go RC version and Linux archive metadata
         id: resolve-go-rc
         shell: bash
         run: |
@@ -91,12 +95,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
-          test -f "$dest/go.mod"
+          bash tools/ci/setup-gusset.sh link-workspace
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
@@ -111,6 +110,7 @@ jobs:
           cache: false
 
       - name: Build and stage Rust solver archive
+        id: stage-rust
         shell: bash
         run: |
           set -euo pipefail
@@ -130,7 +130,7 @@ jobs:
           go test -timeout 30m -count=1 ./...
 
       - name: Go vet and test under GOEXPERIMENT=cgobindings
-        if: success() || failure()
+        if: (success() || failure()) && steps.stage-rust.outcome == 'success'
         shell: bash
         env:
           GOWORK: "off"
@@ -143,14 +143,17 @@ jobs:
           go test -timeout 30m -count=1 ./...
 
   go-rc-musl:
-    name: Go RC (Linux musl)
+    name: Go RC (Linux musl, ${{ matrix.os }})
     needs: [resolve-toolchains]
     if: >-
       github.event_name == 'schedule' || inputs.lane == 'all' ||
       inputs.lane == 'go-rc' || inputs.lane == 'linux-only'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - name: Checkout GoSree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -165,18 +168,60 @@ jobs:
           path: third_party/gusset
           persist-credentials: false
 
-      - name: Install musl toolchain and Go RC
+      # GitHub Actions does not support JavaScript actions (such as actions/checkout)
+      # inside Alpine containers on Linux Arm64 runners, so run checkout on the host
+      # runner and execute the Alpine musl build and test suite via docker run.
+      - name: Build and test Go RC inside Alpine musl container
+        shell: bash
         env:
-          GO_RC_FILE: ${{ needs.resolve-toolchains.outputs.go_rc_linux_amd64_file }}
-          GO_RC_SHA256: ${{ needs.resolve-toolchains.outputs.go_rc_linux_amd64_sha256 }}
+          GO_RC_LINUX_AMD64_FILE: ${{ needs.resolve-toolchains.outputs.go_rc_linux_amd64_file }}
+          GO_RC_LINUX_AMD64_SHA256: ${{ needs.resolve-toolchains.outputs.go_rc_linux_amd64_sha256 }}
+          GO_RC_LINUX_ARM64_FILE: ${{ needs.resolve-toolchains.outputs.go_rc_linux_arm64_file }}
+          GO_RC_LINUX_ARM64_SHA256: ${{ needs.resolve-toolchains.outputs.go_rc_linux_arm64_sha256 }}
         run: |
-          set -eu
+          set -euo pipefail
+          docker run --rm -i \
+            -v "$GITHUB_WORKSPACE:/work/GoSree" \
+            -w /work/GoSree \
+            -e RUSTUP_VERSION \
+            -e RUSTUP_INIT_SHA256_X86_64_MUSL \
+            -e RUSTUP_INIT_SHA256_AARCH64_MUSL \
+            -e GO_RC_LINUX_AMD64_FILE \
+            -e GO_RC_LINUX_AMD64_SHA256 \
+            -e GO_RC_LINUX_ARM64_FILE \
+            -e GO_RC_LINUX_ARM64_SHA256 \
+            "$ALPINE_IMAGE" \
+            sh -eu <<'EOF'
           apk add --no-cache bash git build-base musl-dev binutils curl
-          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
-          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          bash -euo pipefail <<'BASH'
+          git config --global --add safe.directory /work/GoSree
+          git config --global --add safe.directory /work/GoSree/third_party/gusset
+
+          case "$(uname -m)" in
+            x86_64)
+              RUSTUP_ARCH=x86_64-unknown-linux-musl
+              RUSTUP_SHA256="$RUSTUP_INIT_SHA256_X86_64_MUSL"
+              GO_RC_FILE="$GO_RC_LINUX_AMD64_FILE"
+              GO_RC_SHA256="$GO_RC_LINUX_AMD64_SHA256"
+              ;;
+            aarch64)
+              RUSTUP_ARCH=aarch64-unknown-linux-musl
+              RUSTUP_SHA256="$RUSTUP_INIT_SHA256_AARCH64_MUSL"
+              GO_RC_FILE="$GO_RC_LINUX_ARM64_FILE"
+              GO_RC_SHA256="$GO_RC_LINUX_ARM64_SHA256"
+              ;;
+            *)
+              echo "::error::unsupported musl architecture: $(uname -m)"
+              exit 1
+              ;;
+          esac
+
+          test -n "$RUSTUP_SHA256"
+          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$RUSTUP_ARCH/rustup-init"
+          echo "$RUSTUP_SHA256  /tmp/rustup-init" | sha256sum -c -
           chmod +x /tmp/rustup-init
           /tmp/rustup-init -y --default-toolchain stable --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
 
           test -n "$GO_RC_FILE"
           test -n "$GO_RC_SHA256"
@@ -184,44 +229,34 @@ jobs:
           echo "$GO_RC_SHA256  /tmp/$GO_RC_FILE" | sha256sum -c -
           mkdir -p "$HOME/go-rc"
           tar -xzf "/tmp/$GO_RC_FILE" -C "$HOME/go-rc" --strip-components=1
-          echo "$HOME/go-rc/bin" >> "$GITHUB_PATH"
-          echo "GOROOT=$HOME/go-rc" >> "$GITHUB_ENV"
-          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+          export GOROOT="$HOME/go-rc"
+          export PATH="$HOME/go-rc/bin:$PATH"
+          export GOTOOLCHAIN=local
 
-      - name: Link Gusset sibling, build, and stage Rust solver
-        shell: bash
-        run: |
-          set -euo pipefail
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
+          GITHUB_WORKSPACE=/work/GoSree bash tools/ci/setup-gusset.sh link-workspace
           cargo build --manifest-path rust/Cargo.toml --locked --release
           bash scripts/stage-gusset.sh
           test -f rust/target/gusset/libgusset.a
 
-      - name: Go vet and test on Go RC (musl)
-        shell: bash
-        env:
-          GOWORK: "off"
-        run: |
-          set -euo pipefail
+          export GOWORK=off
           go version
-          go vet ./...
-          go test -timeout 30m -count=1 ./...
 
-      - name: Go vet and test under GOEXPERIMENT=cgobindings (musl)
-        if: success() || failure()
-        shell: bash
-        env:
-          GOWORK: "off"
-          GOEXPERIMENT: cgobindings
-        run: |
-          set -euo pipefail
-          go version
-          go vet ./...
-          go test -timeout 30m -count=1 ./...
+          status=0
+          echo "::group::Go vet and test on Go RC (musl)"
+          if ! (go vet ./... && go test -timeout 30m -count=1 ./...); then
+            status=1
+          fi
+          echo "::endgroup::"
+
+          echo "::group::Go vet and test under GOEXPERIMENT=cgobindings (musl)"
+          if ! (GOEXPERIMENT=cgobindings go vet ./... && GOEXPERIMENT=cgobindings go test -timeout 30m -count=1 ./...); then
+            status=1
+          fi
+          echo "::endgroup::"
+
+          exit "$status"
+          BASH
+          EOF
 
   go-tip:
     name: Go Tip (${{ matrix.os }})
@@ -252,12 +287,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
-          test -f "$dest/go.mod"
+          bash tools/ci/setup-gusset.sh link-workspace
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
@@ -307,6 +337,7 @@ jobs:
           esac
 
       - name: Build and stage Rust solver archive
+        id: stage-rust
         shell: bash
         run: |
           set -euo pipefail
@@ -324,7 +355,7 @@ jobs:
           go test -timeout 30m -count=1 ./...
 
       - name: Go vet and test under GOEXPERIMENT=cgobindings
-        if: success() || failure()
+        if: (success() || failure()) && steps.stage-rust.outcome == 'success'
         shell: bash
         env:
           GOWORK: "off"
@@ -335,13 +366,16 @@ jobs:
           go test -timeout 30m -count=1 ./...
 
   go-tip-musl:
-    name: Go Tip (Linux musl)
+    name: Go Tip (Linux musl, ${{ matrix.os }})
     if: >-
       github.event_name == 'schedule' || inputs.lane == 'all' ||
       inputs.lane == 'go-tip' || inputs.lane == 'linux-only'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 90
-    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - name: Checkout GoSree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -356,28 +390,56 @@ jobs:
           path: third_party/gusset
           persist-credentials: false
 
-      - name: Install musl toolchain and build Go Tip
+      # GitHub Actions does not support JavaScript actions (such as actions/checkout)
+      # inside Alpine containers on Linux Arm64 runners, so run checkout on the host
+      # runner and execute the Alpine musl build and test suite via docker run.
+      - name: Build and test Go Tip inside Alpine musl container
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
+          docker run --rm -i \
+            -v "$GITHUB_WORKSPACE:/work/GoSree" \
+            -w /work/GoSree \
+            -e RUSTUP_VERSION \
+            -e RUSTUP_INIT_SHA256_X86_64_MUSL \
+            -e RUSTUP_INIT_SHA256_AARCH64_MUSL \
+            "$ALPINE_IMAGE" \
+            sh -eu <<'EOF'
           apk add --no-cache bash git build-base musl-dev binutils
-          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
-          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          bash -euo pipefail <<'BASH'
+          git config --global --add safe.directory /work/GoSree
+          git config --global --add safe.directory /work/GoSree/third_party/gusset
+
+          case "$(uname -m)" in
+            x86_64)
+              RUSTUP_ARCH=x86_64-unknown-linux-musl
+              RUSTUP_SHA256="$RUSTUP_INIT_SHA256_X86_64_MUSL"
+              ;;
+            aarch64)
+              RUSTUP_ARCH=aarch64-unknown-linux-musl
+              RUSTUP_SHA256="$RUSTUP_INIT_SHA256_AARCH64_MUSL"
+              ;;
+            *)
+              echo "::error::unsupported musl architecture: $(uname -m)"
+              exit 1
+              ;;
+          esac
+
+          test -n "$RUSTUP_SHA256"
+          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$RUSTUP_ARCH/rustup-init"
+          echo "$RUSTUP_SHA256  /tmp/rustup-init" | sha256sum -c -
           chmod +x /tmp/rustup-init
           /tmp/rustup-init -y --default-toolchain stable --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
 
           bootstrap="$(go env GOROOT)"
           echo "bootstrap $(go env GOVERSION) at ${bootstrap}"
           git clone --depth=1 https://go.googlesource.com/go "$HOME/gotip"
           (cd "$HOME/gotip/src" && GOROOT_BOOTSTRAP="$bootstrap" ./make.bash)
-          echo "$HOME/gotip/bin" >> "$GITHUB_PATH"
-          echo "GOROOT=$HOME/gotip" >> "$GITHUB_ENV"
-          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+          export GOROOT="$HOME/gotip"
+          export PATH="$HOME/gotip/bin:$PATH"
+          export GOTOOLCHAIN=local
 
-      - name: Link Gusset sibling, build, and stage Rust solver
-        shell: bash
-        run: |
-          set -euo pipefail
           go version
           case "$(go version)" in
             *devel*) ;;
@@ -386,34 +448,30 @@ jobs:
               exit 1
               ;;
           esac
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
+
+          GITHUB_WORKSPACE=/work/GoSree bash tools/ci/setup-gusset.sh link-workspace
           cargo build --manifest-path rust/Cargo.toml --locked --release
           bash scripts/stage-gusset.sh
           test -f rust/target/gusset/libgusset.a
 
-      - name: Go vet and test on Go Tip (musl)
-        shell: bash
-        env:
-          GOWORK: "off"
-        run: |
-          set -euo pipefail
-          go vet ./...
-          go test -timeout 30m -count=1 ./...
+          export GOWORK=off
 
-      - name: Go vet and test under GOEXPERIMENT=cgobindings (musl)
-        if: success() || failure()
-        shell: bash
-        env:
-          GOWORK: "off"
-          GOEXPERIMENT: cgobindings
-        run: |
-          set -euo pipefail
-          go vet ./...
-          go test -timeout 30m -count=1 ./...
+          status=0
+          echo "::group::Go vet and test on Go Tip (musl)"
+          if ! (go vet ./... && go test -timeout 30m -count=1 ./...); then
+            status=1
+          fi
+          echo "::endgroup::"
+
+          echo "::group::Go vet and test under GOEXPERIMENT=cgobindings (musl)"
+          if ! (GOEXPERIMENT=cgobindings go vet ./... && GOEXPERIMENT=cgobindings go test -timeout 30m -count=1 ./...); then
+            status=1
+          fi
+          echo "::endgroup::"
+
+          exit "$status"
+          BASH
+          EOF
 
   x-tools:
     name: golang.org/x/tools (${{ matrix.ref }})
@@ -444,11 +502,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
+          bash tools/ci/setup-gusset.sh link-workspace
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
@@ -493,7 +547,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.lane == 'linux-only') && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.lane == 'linux-only') && '["ubuntu-latest","ubuntu-24.04-arm"]' || '["ubuntu-latest","ubuntu-24.04-arm","macos-latest"]') }}
         channel: [beta, nightly]
     steps:
       - name: Checkout GoSree
@@ -513,11 +567,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
+          bash tools/ci/setup-gusset.sh link-workspace
 
       - name: Setup Rust ${{ matrix.channel }}
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
@@ -551,16 +601,16 @@ jobs:
           go test -timeout 30m -count=1 ./...
 
   rust-leading-edge-musl:
-    name: Rust ${{ matrix.channel }} (Linux musl)
+    name: Rust ${{ matrix.channel }} (Linux musl, ${{ matrix.os }})
     if: >-
       github.event_name == 'schedule' || inputs.lane == 'all' ||
       inputs.lane == 'rust' || inputs.lane == 'linux-only'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    container: golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa # golang:1.27-alpine, Go 1.27.5, Alpine 3.25.1, 2026-12-18
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
         channel: [beta, nightly]
     steps:
       - name: Checkout GoSree
@@ -576,41 +626,63 @@ jobs:
           path: third_party/gusset
           persist-credentials: false
 
-      - name: Install musl toolchain (Rust ${{ matrix.channel }})
+      # GitHub Actions does not support JavaScript actions (such as actions/checkout)
+      # inside Alpine containers on Linux Arm64 runners, so run checkout on the host
+      # runner and execute the Alpine musl build and test suite via docker run.
+      - name: Build and test Rust ${{ matrix.channel }} inside Alpine musl container
+        shell: bash
         env:
           RUST_CHANNEL: ${{ matrix.channel }}
         run: |
-          set -eu
+          set -euo pipefail
+          docker run --rm -i \
+            -v "$GITHUB_WORKSPACE:/work/GoSree" \
+            -w /work/GoSree \
+            -e RUSTUP_VERSION \
+            -e RUSTUP_INIT_SHA256_X86_64_MUSL \
+            -e RUSTUP_INIT_SHA256_AARCH64_MUSL \
+            -e RUST_CHANNEL \
+            "$ALPINE_IMAGE" \
+            sh -eu <<'EOF'
           apk add --no-cache bash git build-base musl-dev binutils
-          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
-          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          bash -euo pipefail <<'BASH'
+          git config --global --add safe.directory /work/GoSree
+          git config --global --add safe.directory /work/GoSree/third_party/gusset
+
+          case "$(uname -m)" in
+            x86_64)
+              RUSTUP_ARCH=x86_64-unknown-linux-musl
+              RUSTUP_SHA256="$RUSTUP_INIT_SHA256_X86_64_MUSL"
+              ;;
+            aarch64)
+              RUSTUP_ARCH=aarch64-unknown-linux-musl
+              RUSTUP_SHA256="$RUSTUP_INIT_SHA256_AARCH64_MUSL"
+              ;;
+            *)
+              echo "::error::unsupported musl architecture: $(uname -m)"
+              exit 1
+              ;;
+          esac
+
+          test -n "$RUSTUP_SHA256"
+          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$RUSTUP_ARCH/rustup-init"
+          echo "$RUSTUP_SHA256  /tmp/rustup-init" | sha256sum -c -
           chmod +x /tmp/rustup-init
           /tmp/rustup-init -y --default-toolchain "$RUST_CHANNEL" --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
 
-      - name: Link Gusset sibling, test, build, and stage Rust solver
-        shell: bash
-        run: |
-          set -euo pipefail
           rustc --version
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
+          GITHUB_WORKSPACE=/work/GoSree bash tools/ci/setup-gusset.sh link-workspace
           cargo test --manifest-path rust/Cargo.toml --locked --workspace
           cargo build --manifest-path rust/Cargo.toml --locked --release
           bash scripts/stage-gusset.sh
           test -f rust/target/gusset/libgusset.a
 
-      - name: Go vet and test (musl)
-        shell: bash
-        env:
-          GOWORK: "off"
-        run: |
-          set -euo pipefail
+          export GOWORK=off
           go vet ./...
           go test -timeout 30m -count=1 ./...
+          BASH
+          EOF
 
   cgo-disabled:
     name: Pure-Go Fallback (CGO_ENABLED=0)

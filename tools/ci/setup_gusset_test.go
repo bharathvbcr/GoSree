@@ -41,27 +41,53 @@ func writeFile(t *testing.T, path, content string) {
 	}
 }
 
-// TestCIWorkflowGussetIsolation verifies that .github/workflows/ci.yml has no
-// legacy [ ! -L "$dest" ] symlink guards, delegates workspace linking to
-// tools/ci/setup-gusset.sh, does not bind $RUNNER_TEMP/gusset during initial
-// bench setup, and prepares an isolated base Gusset checkout before building
-// $BASE_SHA.
+// TestCIWorkflowGussetIsolation verifies that no workflow under
+// .github/workflows/*.yml contains legacy [ ! -L "$dest" ] symlink guards,
+// Gusset-dependent workflows delegate workspace linking to
+// tools/ci/setup-gusset.sh, ci.yml does not bind $RUNNER_TEMP/gusset during
+// initial bench setup, and ci.yml prepares an isolated base Gusset checkout
+// before building $BASE_SHA.
 func TestCIWorkflowGussetIsolation(t *testing.T) {
 	repo, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ciYAML := readFile(t, filepath.Join(repo, ".github/workflows/ci.yml"))
-
-	if strings.Contains(ciYAML, `[ ! -L "$dest" ]`) {
-		t.Errorf(".github/workflows/ci.yml still contains legacy [ ! -L \"$dest\" ] symlink guard")
+	workflows, err := filepath.Glob(filepath.Join(repo, ".github/workflows/*.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(workflows) < 3 {
+		t.Fatalf("expected at least 3 workflow files under .github/workflows/*.yml, got %d", len(workflows))
 	}
 
-	linkCalls := strings.Count(ciYAML, "tools/ci/setup-gusset.sh link-workspace")
-	if linkCalls < 5 {
-		t.Errorf("expected at least 5 calls to tools/ci/setup-gusset.sh link-workspace in ci.yml, got %d", linkCalls)
+	contents := make(map[string]string, len(workflows))
+	for _, wfPath := range workflows {
+		name := filepath.Base(wfPath)
+		content := readFile(t, wfPath)
+		contents[name] = content
+		if strings.Contains(content, `[ ! -L "$dest" ]`) {
+			t.Errorf(".github/workflows/%s still contains legacy [ ! -L \"$dest\" ] symlink guard", name)
+		}
 	}
 
+	wantMinLinkCalls := map[string]int{
+		"ci.yml":           5,
+		"leading-edge.yml": 7,
+		"nightly-fuzz.yml": 1,
+	}
+	for name, minCalls := range wantMinLinkCalls {
+		content, ok := contents[name]
+		if !ok {
+			t.Errorf("expected workflow .github/workflows/%s to exist", name)
+			continue
+		}
+		linkCalls := strings.Count(content, "tools/ci/setup-gusset.sh link-workspace")
+		if linkCalls < minCalls {
+			t.Errorf("expected at least %d calls to tools/ci/setup-gusset.sh link-workspace in %s, got %d", minCalls, name, linkCalls)
+		}
+	}
+
+	ciYAML := contents["ci.yml"]
 	if !strings.Contains(ciYAML, "tools/ci/setup-gusset.sh prepare-base") {
 		t.Errorf(".github/workflows/ci.yml does not invoke tools/ci/setup-gusset.sh prepare-base in bench job")
 	}

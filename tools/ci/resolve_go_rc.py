@@ -11,7 +11,6 @@ import urllib.request
 
 DEFAULT_URL = "https://go.dev/dl/?mode=json&include=all"
 VERSION_RE = re.compile(r"^go(\d+)\.(\d+)(?:\.(\d+))?(?:-?rc\.?(\d+))?$")
-FILENAME_RE = re.compile(r"^go[0-9A-Za-z._-]+\.linux-amd64\.tar\.gz$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -70,25 +69,26 @@ def select_release(releases: list[dict]) -> tuple[dict, str]:
     raise ValueError("no valid Go RC or stable release found in feed")
 
 
-def extract_linux_amd64_archive(release: dict) -> tuple[str, str]:
-    """Extract and validate the linux/amd64 archive filename and SHA-256 digest."""
+def extract_linux_archive(release: dict, arch: str) -> tuple[str, str]:
+    """Extract and validate the linux/<arch> archive filename and SHA-256 digest."""
     files = release.get("files")
     if not isinstance(files, list):
         raise ValueError(f"release {release.get('version')!r} has no files list")
 
+    filename_re = re.compile(rf"^go[0-9A-Za-z._-]+\.linux-{re.escape(arch)}\.tar\.gz$")
     for f in files:
         if not isinstance(f, dict):
             continue
-        if f.get("os") == "linux" and f.get("arch") == "amd64" and f.get("kind") == "archive":
+        if f.get("os") == "linux" and f.get("arch") == arch and f.get("kind") == "archive":
             filename = str(f.get("filename", "")).strip()
             sha256 = str(f.get("sha256", "")).strip().lower()
-            if not FILENAME_RE.match(filename):
-                raise ValueError(f"unexpected linux/amd64 archive filename: {filename!r}")
+            if not filename_re.match(filename):
+                raise ValueError(f"unexpected linux/{arch} archive filename: {filename!r}")
             if not SHA256_RE.match(sha256):
                 raise ValueError(f"invalid sha256 digest for {filename!r}: {sha256!r}")
             return filename, sha256
 
-    raise ValueError(f"release {release.get('version')!r} has no linux/amd64 archive")
+    raise ValueError(f"release {release.get('version')!r} has no linux/{arch} archive")
 
 
 def load_feed(url: str, input_path: str | None) -> list[dict]:
@@ -115,14 +115,17 @@ def main(argv: list[str]) -> int:
     try:
         releases = load_feed(args.url, args.input_path)
         release, normalized_version = select_release(releases)
-        filename, sha256 = extract_linux_amd64_archive(release)
+        amd64_filename, amd64_sha256 = extract_linux_archive(release, "amd64")
+        arm64_filename, arm64_sha256 = extract_linux_archive(release, "arm64")
     except Exception as exc:  # noqa: BLE001
         print(f"resolve_go_rc.py: {exc}", file=sys.stderr)
         return 1
 
     print(f"go_rc_version={normalized_version}")
-    print(f"go_rc_linux_amd64_file={filename}")
-    print(f"go_rc_linux_amd64_sha256={sha256}")
+    print(f"go_rc_linux_amd64_file={amd64_filename}")
+    print(f"go_rc_linux_amd64_sha256={amd64_sha256}")
+    print(f"go_rc_linux_arm64_file={arm64_filename}")
+    print(f"go_rc_linux_arm64_sha256={arm64_sha256}")
     return 0
 
 
