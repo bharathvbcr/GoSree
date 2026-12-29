@@ -65,14 +65,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          src="$GITHUB_WORKSPACE/third_party/gusset"
-          dest="$(dirname "$GITHUB_WORKSPACE")/gusset"
-          test -f "$src/go.mod"
-          test -f "$src/crates/gusset/Cargo.toml"
-          if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
-            ln -s "$src" "$dest"
-          fi
-          test -f "$dest/go.mod"
+          bash tools/ci/setup-gusset.sh link-workspace
 
       - name: Setup Rust toolchain
         if: matrix.needs_rust
