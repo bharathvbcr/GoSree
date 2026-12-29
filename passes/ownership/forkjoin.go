@@ -338,6 +338,67 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 			continue
 		}
 		if !so.isChan && inLoop {
+			rels := so.releases[f]
+			if len(rels) > 0 && releasedClean(rels, accesses, defers) {
+				cl := innermostCountedLoop(fn, start)
+				if cl == nil || !loopSpawnDisjoint(st, g, sp, mc, f, cl) {
+					continue
+				}
+				for _, a := range so.acquires {
+					out.addInstr(a)
+				}
+				if cl.bodySucc != nil {
+					out.addEdge(cfgEdge{from: cl.header, to: cl.bodySucc})
+				}
+				for wcf, waits := range so.childWaits {
+					wmc := so.closures[wcf]
+					if wmc == nil || wmc == mc {
+						continue
+					}
+					if childWaitDominatesAccesses(st, g, wcf, wmc, mc, waits) {
+						out.addSkip(wmc)
+						if wsp := soleSpawnWithState(st, wmc, false); wsp != nil {
+							out.addSkip(wsp)
+						}
+					}
+				}
+				continue
+			}
+			// Child-goroutine wg.Wait() start barrier for read-only waiter loops
+			// (e.g. TestNoRaceWaitGroupMultipleWait3): when wg.Wait() dominates all
+			// reads of the shared array/slice inside the waiter closure and no writes
+			// occur in the waiter or its loop body, concurrent waiter iterations do not race.
+			if waits := so.childWaits[f]; len(waits) > 0 && !regionHasWrite(region) {
+				domAll := false
+				for _, w := range waits {
+					ok := true
+					for _, a := range accesses {
+						if a == w || !ssautil.Dominates(w, a) {
+							ok = false
+							break
+						}
+					}
+					if ok {
+						domAll = true
+						break
+					}
+				}
+				if domAll {
+					if lp := innermostNaturalLoop(fn, start); lp != nil && lp.bodySucc != nil {
+						movedNodes := map[*node]bool{}
+						for j, mb := range mc.Bindings {
+							if g.val(mb) != nil && !g.closureBindingSkipped(mc, j) && !isWaitGroupPtr(mb.Type()) {
+								for r := range g.region(g.val(mb)) {
+									movedNodes[r.Find()] = true
+								}
+							}
+						}
+						if loopBodyOnlyTouchesAtSpawn(g, lp, mc, sp.ins, movedNodes) {
+							out.addEdge(cfgEdge{from: lp.header, to: lp.bodySucc})
+						}
+					}
+				}
+			}
 			continue
 		}
 		if so.isChan && inLoop && !so.loopLocalOK(start) {
@@ -611,10 +672,12 @@ type inlineAcquire struct {
 type syncObj struct {
 	st             *state
 	g              *graph // see syncObjectOf
+	parent         *ssa.Function
 	isChan         bool
 	makeChan       *ssa.MakeChan                       // parent's MakeChan allocation (when isChan)
 	cellAlloc      *ssa.Alloc                          // captured channel variable's Alloc (when via walkCell)
 	acquires       []ssa.Instruction                   // parent unconditional receives / Wait calls
+	childWaits     map[*ssa.Function][]ssa.Instruction // child-goroutine WaitGroup.Wait calls
 	selectAcquires []selectAcquire                     // parent select receive cases
 	inlineAcquires []inlineAcquire                     // parent sync inline closures that receive
 	recvCount      int                                 // total receives on this channel across parent & closures
@@ -634,11 +697,13 @@ func syncObject(st *state, parent *ssa.Function, o ssa.Value) *syncObj {
 // syncObjectOf is syncObject where a literal inlined into the function of g may start goroutines on the WaitGroup o.
 func syncObjectOf(st *state, g *graph, parent *ssa.Function, o ssa.Value) *syncObj {
 	so := &syncObj{
-		st:       st,
-		g:        g,
-		releases: map[*ssa.Function][]ssa.Instruction{},
-		hasClose: map[*ssa.Function]bool{},
-		closures: map[*ssa.Function]*ssa.MakeClosure{},
+		st:         st,
+		g:          g,
+		parent:     parent,
+		childWaits: map[*ssa.Function][]ssa.Instruction{},
+		releases:   map[*ssa.Function][]ssa.Instruction{},
+		hasClose:   map[*ssa.Function]bool{},
+		closures:   map[*ssa.Function]*ssa.MakeClosure{},
 	}
 	ok := false
 	switch o := o.(type) {
@@ -894,6 +959,8 @@ func (so *syncObj) call(fn *ssa.Function, ins ssa.Instruction, cc *ssa.CallCommo
 	case "(*sync.WaitGroup).Wait":
 		if inParent && !deferred {
 			so.acquires = append(so.acquires, ins)
+		} else if !inParent && !deferred {
+			so.childWaits[fn] = append(so.childWaits[fn], ins)
 		}
 	case "(*sync.WaitGroup).Go":
 		if !inParent && !so.inlined(fn) || deferred {
@@ -973,17 +1040,19 @@ func givenBeside(c *ssa.Call, f ssa.Value) []ssa.Value {
 }
 
 // waitGroupOK checks that Wait returning implies every Done-calling goroutine has called Done:
-// every Done runs in a goroutine started once per run of the parent and at most once per path
-// through it; every Add is in the parent, adds a positive constant, runs at most once and before
-// any of those goroutines starts; and the Adds sum to the number of those goroutines.
+// every Done runs at most once per goroutine; every Add is in the parent and dominates the
+// corresponding spawn(s) with matching count (either non-loop constant Adds summing to len(starts),
+// or a loop-scoped Add(1)/Add(P) matching a counted spawn loop); and in an outer reuse loop,
+// every parent and child Wait is joined before the next Add.
 func (so *syncObj) waitGroupOK() bool {
 	var starts []ssa.Instruction
+	anyStartInLoop := false
 	for cf, rels := range so.releases {
 		mc := so.closures[cf]
 		if mc == nil {
 			return false
 		}
-		start := soleSpawn(mc, true)
+		start := soleSpawn(mc, false)
 		if start == nil {
 			return false
 		}
@@ -995,26 +1064,143 @@ func (so *syncObj) waitGroupOK() bool {
 				}
 			}
 		}
+		if ssautil.ReachableAfter(start)(start) {
+			anyStartInLoop = true
+		}
 		starts = append(starts, start)
 	}
-	var sum int64
+	anyAddInLoop := false
 	for _, a := range so.adds {
-		c, ok := a.Call.Args[1].(*ssa.Const)
-		if !ok || c.Value == nil {
+		if ssautil.ReachableAfter(a)(a) {
+			anyAddInLoop = true
+			break
+		}
+	}
+	if !anyStartInLoop && !anyAddInLoop {
+		var sum int64
+		for _, a := range so.adds {
+			c, ok := a.Call.Args[1].(*ssa.Const)
+			if !ok || c.Value == nil {
+				return false
+			}
+			k := c.Int64()
+			if k <= 0 {
+				return false
+			}
+			for _, s := range starts {
+				if !ssautil.Dominates(a, s) {
+					return false
+				}
+			}
+			sum += k
+		}
+		return sum == int64(len(starts))
+	}
+	return so.loopWaitGroupOK(starts)
+}
+
+// loopWaitGroupOK validates loop-scoped sync.WaitGroup usage:
+//   - wg.Add(1) inside the spawn loop dominating the spawn, OR
+//   - wg.Add(P) outside the spawn loop dominating a counted loop with matching trip count P;
+//   - if wg.Add can be reached again in an outer reuse loop, every path back to wg.Add must be
+//     killed by a parent wg.Wait(), and every child goroutine calling wg.Wait() that can reach
+//     wg.Add must be joined before the next wg.Add.
+func (so *syncObj) loopWaitGroupOK(starts []ssa.Instruction) bool {
+	if so.parent == nil || len(so.adds) != 1 || len(starts) != 1 {
+		return false
+	}
+	add := so.adds[0]
+	start := starts[0]
+	if !ssautil.Dominates(add, start) {
+		return false
+	}
+	cl := innermostCountedLoop(so.parent, start)
+	if cl == nil {
+		return false
+	}
+	addInSpawnLoop := cl.lp.bodyBlocks[add.Block()]
+	if addInSpawnLoop {
+		// wg.Add(1) inside the spawn loop: must be in the same innermost loop as start with delta == 1.
+		addLP := innermostNaturalLoop(so.parent, add)
+		if addLP == nil || addLP.header != cl.header {
 			return false
 		}
-		k := c.Int64()
-		if k <= 0 || ssautil.ReachableAfter(a)(a) {
+		k, ok := constInt64(add.Call.Args[1])
+		if !ok || k != 1 {
 			return false
 		}
-		for _, s := range starts {
-			if !ssautil.Dominates(a, s) {
+	} else {
+		// wg.Add(P) dominating the spawn loop: delta must match the loop trip count P.
+		arg := add.Call.Args[1]
+		if k, ok := constInt64(arg); ok {
+			if k <= 0 || !cl.hasConst || cl.constTrip != k {
+				return false
+			}
+		} else if cl.tripVal == nil || cl.tripVal != arg {
+			return false
+		}
+	}
+
+	// Check outer-loop reuse: if add can execute again across an outer loop, parent wg.Wait()
+	// must kill every path back to add.
+	if !addInSpawnLoop && ssautil.ReachableAfter(add)(add) {
+		if len(so.acquires) == 0 || reachableWithoutKills(add, add, so.acquires) {
+			return false
+		}
+	} else if addInSpawnLoop && cl.lp.exitSucc != nil && len(cl.lp.exitSucc.Instrs) > 0 {
+		// If the spawn loop itself is nested inside an outer loop that can re-enter add,
+		// require parent wg.Wait() between loop exit and add.
+		exitFirst := cl.lp.exitSucc.Instrs[0]
+		if ssautil.ReachableAfter(exitFirst)(add) {
+			if len(so.acquires) == 0 || reachableWithoutKills(exitFirst, add, so.acquires) {
 				return false
 			}
 		}
-		sum += k
 	}
-	return sum == int64(len(starts))
+
+	// Check every child goroutine calling wg.Wait(): if its spawn can reach a future wg.Add
+	// (outer reuse loop), the child waiter must be joined before the next wg.Add.
+	for cf, waits := range so.childWaits {
+		wmc := so.closures[cf]
+		if wmc == nil {
+			return false
+		}
+		wStart := soleSpawn(wmc, false)
+		if wStart == nil {
+			return false
+		}
+		if !ssautil.ReachableAfter(wStart)(add) {
+			continue
+		}
+		joinedBeforeAdd := false
+		for _, cb := range wmc.Bindings {
+			switch cb.(type) {
+			case *ssa.MakeChan:
+			case *ssa.Alloc:
+				if !isChanCell(cb.Type()) {
+					continue
+				}
+			default:
+				continue
+			}
+			cso := syncObject(so.st, so.parent, cb)
+			if cso == nil || !cso.isChan || !cso.loopLocalOK(wStart) {
+				continue
+			}
+			crels := cso.releases[cf]
+			if len(crels) == 0 || !releasedClean(crels, waits, nil) {
+				continue
+			}
+			if len(cso.acquires) > 0 && !reachableWithoutKills(wStart, add, cso.acquires) {
+				joinedBeforeAdd = true
+				break
+			}
+		}
+		if !joinedBeforeAdd {
+			return false
+		}
+	}
+	return true
 }
 
 // loopLocalOK reports whether a channel syncObj is freshly allocated inside the same loop body

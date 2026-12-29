@@ -458,19 +458,49 @@ func (st *state) memoryOf(cell ssa.Value, p placeAccess) (out []memory, ok bool)
 	}
 	at := memory{t: ptr.Elem(), near: true}
 	for i, step := range p.steps {
-		if step.deref {
+		switch step.kind {
+		case stepPlaceDeref:
 			ptr, ok := at.t.Underlying().(*types.Pointer)
 			if !ok {
 				return nil, false
 			}
 			out = append(out, at)
 			at = memory{t: ptr.Elem(), near: i == 0}
-		} else {
+		case stepPlaceField:
 			s, ok := at.t.Underlying().(*types.Struct)
 			if !ok || step.field >= s.NumFields() {
 				return nil, false
 			}
 			at = memory{t: s.Field(step.field).Type(), in: s, field: step.field, near: at.near}
+		case stepConstIndex, stepConstRange, stepLoopIndex:
+			switch u := at.t.Underlying().(type) {
+			case *types.Slice:
+				if p.headerOnly && step.kind == stepConstRange && i == len(p.steps)-1 {
+					break
+				}
+				if at.near || at.in != nil {
+					out = append(out, at)
+				}
+				if step.kind == stepConstRange && i < len(p.steps)-1 {
+					at = memory{t: u, element: true}
+				} else {
+					at = memory{t: u.Elem(), element: true}
+				}
+			case *types.Array:
+				if step.kind == stepConstRange {
+					if i < len(p.steps)-1 {
+						at = memory{t: types.NewSlice(u.Elem())}
+					} else {
+						at = memory{t: u.Elem(), element: true, near: at.near}
+					}
+				} else {
+					at = memory{t: u.Elem(), near: at.near}
+				}
+			default:
+				return nil, false
+			}
+		default:
+			return nil, false
 		}
 		at.path = p.steps[:i+1]
 	}
@@ -547,7 +577,7 @@ func (m memory) apartFrom(n memory) bool {
 			short, long = long, short
 		}
 		// A part is used with the whole of it, and what a pointer leads to is not used with the pointer.
-		return !slices.Equal(short, long[:len(short)]) || slices.Contains(long[len(short):], placeStep{deref: true})
+		return !placePathsOverlap(short, long[:len(short)]) || slices.Contains(long[len(short):], placeDerefStep())
 	}
 	if m.in != nil && n.in != nil && types.IdenticalIgnoreTags(m.in, n.in) {
 		return m.field != n.field
