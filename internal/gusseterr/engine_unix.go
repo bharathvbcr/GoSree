@@ -136,6 +136,12 @@ func SolveFrame(ctx context.Context, frame []byte) ([]byte, error) {
 	if ctx == nil {
 		return nil, errors.New("gusseterr: nil context")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(frame) > MaxFrameBytes {
+		return nil, limitErr("frame_bytes")
+	}
 	for attempt := range 2 {
 		h, err := sharedHandle()
 		if err != nil {
