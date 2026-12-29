@@ -2,9 +2,11 @@ package gusseterr
 
 import (
 	"context"
+	"errors"
 	"math/rand/v2"
 	"strings"
 	"testing"
+	"time"
 )
 
 // scanSweeps is the phase 1 of solveOracle before its sweeps were driven by heaps: every sweep
@@ -158,10 +160,89 @@ func TestFrameByteLimitFailsClosed(t *testing.T) {
 	}
 
 	huge := make([]byte, MaxFrameBytes+1)
-	if _, err := DecodePackage(huge); err == nil || !strings.Contains(err.Error(), "frame_bytes") {
-		t.Fatalf("oracle decoder, MaxFrameBytes+1: err = %v, want a frame_bytes limit error", err)
+	if _, err := DecodePackage(huge); err == nil || !errors.Is(err, ErrLimitExceeded) || !strings.Contains(err.Error(), "frame_bytes") {
+		t.Fatalf("oracle decoder, MaxFrameBytes+1: err = %v, want ErrLimitExceeded with frame_bytes", err)
 	}
-	if _, err := SolveFrameOracle(context.Background(), huge); err == nil || !strings.Contains(err.Error(), "frame_bytes") {
-		t.Fatalf("SolveFrameOracle, MaxFrameBytes+1: err = %v, want a frame_bytes limit error", err)
+	_, oracleErr := SolveFrameOracle(context.Background(), huge)
+	if oracleErr == nil || !errors.Is(oracleErr, ErrLimitExceeded) || !strings.Contains(oracleErr.Error(), "frame_bytes") {
+		t.Fatalf("SolveFrameOracle, MaxFrameBytes+1: err = %v, want ErrLimitExceeded with frame_bytes", oracleErr)
+	}
+	beforeCrossings := Crossings()
+	_, nativeErr := SolveFrame(context.Background(), huge)
+	if nativeErr == nil || !errors.Is(nativeErr, ErrLimitExceeded) {
+		t.Fatalf("SolveFrame, MaxFrameBytes+1: err = %v, want ErrLimitExceeded", nativeErr)
+	}
+	if nativeErr.Error() != oracleErr.Error() {
+		t.Fatalf("MaxFrameBytes+1 error mismatch:\n  SolveFrame:       %q\n  SolveFrameOracle: %q", nativeErr.Error(), oracleErr.Error())
+	}
+	if NativeActive() && Crossings() != beforeCrossings {
+		t.Fatalf("SolveFrame crossed FFI for oversized frame: crossings %d -> %d", beforeCrossings, Crossings())
+	}
+}
+
+func TestSolveFrameBoundaryValidationParity(t *testing.T) {
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	expiredCtx, expireCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer expireCancel()
+
+	var nilCtx context.Context
+	ctxCases := []struct {
+		name    string
+		ctx     context.Context
+		wantIs  error
+		wantMsg string
+	}{
+		{name: "nil_ctx", ctx: nilCtx, wantMsg: "gusseterr: nil context"},
+		{name: "canceled_ctx", ctx: canceledCtx, wantIs: context.Canceled},
+		{name: "deadline_exceeded_ctx", ctx: expiredCtx, wantIs: context.DeadlineExceeded},
+	}
+
+	frames := []struct {
+		name  string
+		frame []byte
+	}{
+		{name: "malformed", frame: []byte("not-a-valid-gse1-frame")},
+		{name: "oversized", frame: make([]byte, MaxFrameBytes+1)},
+	}
+
+	for _, cc := range ctxCases {
+		for _, fc := range frames {
+			t.Run(cc.name+"/"+fc.name, func(t *testing.T) {
+				beforeCrossings := Crossings()
+				_, nativeErr := SolveFrame(cc.ctx, fc.frame)
+				_, oracleErr := SolveFrameOracle(cc.ctx, fc.frame)
+
+				if nativeErr == nil {
+					t.Fatalf("SolveFrame returned nil error, want non-nil")
+				}
+				if oracleErr == nil {
+					t.Fatalf("SolveFrameOracle returned nil error, want non-nil")
+				}
+				if cc.wantIs != nil {
+					if !errors.Is(nativeErr, cc.wantIs) {
+						t.Fatalf("SolveFrame err = %v, want errors.Is(_, %v)", nativeErr, cc.wantIs)
+					}
+					if !errors.Is(oracleErr, cc.wantIs) {
+						t.Fatalf("SolveFrameOracle err = %v, want errors.Is(_, %v)", oracleErr, cc.wantIs)
+					}
+				}
+				if cc.wantMsg != "" {
+					if nativeErr.Error() != cc.wantMsg {
+						t.Fatalf("SolveFrame err = %q, want %q", nativeErr.Error(), cc.wantMsg)
+					}
+					if oracleErr.Error() != cc.wantMsg {
+						t.Fatalf("SolveFrameOracle err = %q, want %q", oracleErr.Error(), cc.wantMsg)
+					}
+				}
+				if nativeErr.Error() != oracleErr.Error() {
+					t.Fatalf("error mismatch:\n  SolveFrame:       %q\n  SolveFrameOracle: %q", nativeErr.Error(), oracleErr.Error())
+				}
+				if NativeActive() && Crossings() != beforeCrossings {
+					t.Fatalf("SolveFrame crossed FFI on invalid context: crossings %d -> %d", beforeCrossings, Crossings())
+				}
+			})
+		}
 	}
 }

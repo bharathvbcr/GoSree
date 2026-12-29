@@ -536,6 +536,12 @@ func SolveFrameOracle(ctx context.Context, frame []byte) ([]byte, error) {
 // over-large one is refused without allocating it, with the text the native path's refusal has
 // (gusset: "output N bytes exceeds maximum M bytes").
 func solveFrameOracle(ctx context.Context, frame []byte, maxResponseBytes int) ([]byte, error) {
+	if ctx == nil {
+		return nil, errors.New("gusseterr: nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	funcs, err := DecodePackage(frame)
 	if err != nil {
 		return nil, err
