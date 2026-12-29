@@ -129,15 +129,14 @@ func sendCloneOfPtrs(ch chan<- []*Item, b []*Item) {
 	ch <- append([]*Item(nil), b...) // HIT(SAFE002)
 }
 
-// a goroutine that receives a value as an argument owns it and sends it on. Parameters always get
-// a foreign event (graph.go buildGraph); only free variables of a goroutine body are owned
-// (cfg.go closureIsGoroutineBody), so the classic pre-Go-1.22 form is rejected.
+// a goroutine that receives a value as an argument owns it and sends it on. Package-internal
+// iso inference promotes the closure parameter when every call passes a uniquely owned value.
 func goArgForward(out chan<- *Item) {
 	for i := 0; i < 3; i++ {
 		it := &Item{ID: i}
 		go func(it *Item) {
 			it.Out = "done"
-			out <- it // FP(SAFE002): it was moved into this goroutine by the go statement
+			out <- it
 		}(it)
 	}
 }
