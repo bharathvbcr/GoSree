@@ -264,7 +264,13 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 	}
 	for c := range region {
 		for _, e := range c.Data {
-			if e.kind == evEscape || e.kind == evTransfer {
+			if e.kind == evEscape {
+				if isStoreIntoLocalAtomicCell(st, f, mc, e.instr) {
+					continue
+				}
+				return joinSet{}
+			}
+			if e.kind == evTransfer {
 				// Moved on or kept elsewhere: someone still holds it after F's release.
 				return joinSet{}
 			}
@@ -363,6 +369,12 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 		for _, a := range so.acquires {
 			out.addInstr(a)
 		}
+		for _, e := range so.atomicAcquireEdges {
+			out.addEdge(e)
+		}
+		for _, ins := range so.atomicSkipInstrs {
+			out.addSkip(ins)
+		}
 		for _, sa := range so.selectAcquires {
 			creditSelect(sa)
 		}
@@ -371,6 +383,15 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 				out.addSkip(ic.mc)
 				out.addSkip(ic.call)
 				out.addInstr(ic.call)
+			}
+		}
+	}
+	if !inLoop {
+		for _, b := range mc.Bindings {
+			if alloc, ok := b.(*ssa.Alloc); ok && st.isPureAtomicLocal(alloc) {
+				for _, sibMC := range st.atomicBarrierSiblingSkips(g, fn, alloc, mc) {
+					out.addSkip(sibMC)
+				}
 			}
 		}
 	}
@@ -607,26 +628,29 @@ type inlineAcquire struct {
 	recv *ssa.UnOp
 }
 
-// syncObj records every operation on one channel or WaitGroup made in the parent.
+// syncObj records every operation on one channel, WaitGroup, or pure-atomic cell made in the parent.
 type syncObj struct {
-	st             *state
-	g              *graph // see syncObjectOf
-	isChan         bool
-	makeChan       *ssa.MakeChan                       // parent's MakeChan allocation (when isChan)
-	cellAlloc      *ssa.Alloc                          // captured channel variable's Alloc (when via walkCell)
-	acquires       []ssa.Instruction                   // parent unconditional receives / Wait calls
-	selectAcquires []selectAcquire                     // parent select receive cases
-	inlineAcquires []inlineAcquire                     // parent sync inline closures that receive
-	recvCount      int                                 // total receives on this channel across parent & closures
-	releases       map[*ssa.Function][]ssa.Instruction // sends, closes, Done calls, or clean helper calls
-	hasClose       map[*ssa.Function]bool              // true if fn releases via close or a helper that may close
-	closures       map[*ssa.Function]*ssa.MakeClosure  // closures that capture the object
-	adds           []*ssa.Call                         // WaitGroup.Add calls in the parent
-	cellStore      *ssa.Store                          // the one store into a captured channel variable
+	st                 *state
+	g                  *graph // see syncObjectOf
+	isChan             bool
+	isAtomic           bool
+	makeChan           *ssa.MakeChan                       // parent's MakeChan allocation (when isChan)
+	cellAlloc          *ssa.Alloc                          // captured channel or atomic variable's Alloc
+	acquires           []ssa.Instruction                   // parent unconditional receives / Wait calls
+	atomicAcquireEdges []cfgEdge                           // parent atomic spin-wait exit edges
+	atomicSkipInstrs   []ssa.Instruction                   // parent spin-wait comparisons (e.g. LoadPointer != p)
+	selectAcquires     []selectAcquire                     // parent select receive cases
+	inlineAcquires     []inlineAcquire                     // parent sync inline closures that receive
+	recvCount          int                                 // total receives on this channel across parent & closures
+	releases           map[*ssa.Function][]ssa.Instruction // sends, closes, Done calls, or atomic releases
+	hasClose           map[*ssa.Function]bool              // true if fn releases via close or a helper that may close
+	closures           map[*ssa.Function]*ssa.MakeClosure  // closures that capture the object
+	adds               []*ssa.Call                         // WaitGroup.Add calls in the parent
+	cellStore          *ssa.Store                          // the one store into a captured channel variable
 }
 
-// syncObject returns o's operations when o is a channel or WaitGroup the parent creates and every
-// use of it is one the join rule understands; otherwise nil.
+// syncObject returns o's operations when o is a channel, WaitGroup, or pure-atomic cell the parent
+// creates and every use of it is one the join rule understands; otherwise nil.
 func syncObject(st *state, parent *ssa.Function, o ssa.Value) *syncObj {
 	return syncObjectOf(st, nil, parent, o)
 }
@@ -654,12 +678,16 @@ func syncObjectOf(st *state, g *graph, parent *ssa.Function, o ssa.Value) *syncO
 			so.isChan = true
 			so.cellAlloc = o
 			ok = so.walkCell(parent, o, true)
+		case st != nil && st.isPureAtomicLocal(o):
+			so.isAtomic = true
+			so.cellAlloc = o
+			ok = so.walkAtomic(parent, o)
 		}
 	}
 	if !ok {
 		return nil
 	}
-	if !so.isChan && !so.waitGroupOK() {
+	if !so.isChan && !so.isAtomic && !so.waitGroupOK() {
 		return nil
 	}
 	return so
@@ -1782,4 +1810,775 @@ func futureWaitMatches(prefix, fw, chanPath string) bool {
 		}
 	}
 	return false
+}
+
+// atomicSyncVal represents a known constant or immutable parent SSA value used in a pure-atomic
+// release-acquire spin-wait join.
+type atomicSyncVal struct {
+	isConst bool
+	isInt   bool
+	isUint  bool
+	isNil   bool
+	i64     int64
+	u64     uint64
+	ssaVal  ssa.Value
+}
+
+func (a atomicSyncVal) equal(b atomicSyncVal) bool {
+	if a.isConst != b.isConst {
+		return false
+	}
+	if a.isConst {
+		if a.isNil && b.isNil {
+			return true
+		}
+		if a.isInt && b.isInt {
+			return a.i64 == b.i64
+		}
+		if a.isUint && b.isUint {
+			return a.u64 == b.u64
+		}
+		return false
+	}
+	return a.ssaVal != nil && a.ssaVal == b.ssaVal
+}
+
+func (a atomicSyncVal) isZeroInt() bool {
+	return a.isConst && ((a.isInt && a.i64 == 0) || (a.isUint && a.u64 == 0))
+}
+
+func (a atomicSyncVal) isOneInt() bool {
+	return a.isConst && ((a.isInt && a.i64 == 1) || (a.isUint && a.u64 == 1))
+}
+
+func (a atomicSyncVal) eqInt64(n int64) bool {
+	if !a.isConst {
+		return false
+	}
+	if a.isInt {
+		return a.i64 == n
+	}
+	if a.isUint && n >= 0 {
+		return a.u64 == uint64(n)
+	}
+	return false
+}
+
+func cellWrittenByClosure(cell *ssa.Alloc) bool {
+	if cell.Referrers() == nil {
+		return false
+	}
+	for _, r := range *cell.Referrers() {
+		mc, ok := r.(*ssa.MakeClosure)
+		if !ok {
+			continue
+		}
+		cf, ok := mc.Fn.(*ssa.Function)
+		if !ok {
+			return true
+		}
+		for j, b := range mc.Bindings {
+			if b == cell && j < len(cf.FreeVars) && freeVarWritten(cf.FreeVars[j]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isStoreIntoLocalAtomicCell(st *state, f *ssa.Function, mc *ssa.MakeClosure, ins ssa.Instruction) bool {
+	ci, ok := ins.(ssa.CallInstruction)
+	if !ok {
+		return false
+	}
+	cc := ci.Common()
+	op, _ := st.atomicCallOp(f, cc)
+	if op != atomicOpWrite || len(cc.Args) == 0 {
+		return false
+	}
+	fv, ok := cc.Args[0].(*ssa.FreeVar)
+	if !ok {
+		return false
+	}
+	idx := slices.Index(f.FreeVars, fv)
+	if idx < 0 || idx >= len(mc.Bindings) {
+		return false
+	}
+	alloc, ok := mc.Bindings[idx].(*ssa.Alloc)
+	if !ok || !st.isPureAtomicLocal(alloc) || alloc.Referrers() == nil {
+		return false
+	}
+	// Ensure no other closure captures alloc, so the stored pointer cannot reach another goroutine.
+	for _, r := range *alloc.Referrers() {
+		if otherMC, ok := r.(*ssa.MakeClosure); ok && otherMC != mc {
+			return false
+		}
+	}
+	return true
+}
+
+func isNonNilPointer(v ssa.Value) bool {
+	for v != nil {
+		switch x := v.(type) {
+		case *ssa.Alloc, *ssa.Global, *ssa.FieldAddr, *ssa.IndexAddr:
+			return true
+		case *ssa.Convert:
+			v = x.X
+		case *ssa.ChangeType:
+			v = x.X
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func extractAtomicSyncVal(v ssa.Value, fn *ssa.Function, mc *ssa.MakeClosure) (atomicSyncVal, bool) {
+	// Resolve closure FreeVars back to their parent binding (and single-stored local cells).
+	for {
+		switch x := v.(type) {
+		case *ssa.FreeVar:
+			if mc == nil {
+				return atomicSyncVal{}, false
+			}
+			idx := slices.Index(fn.FreeVars, x)
+			if idx < 0 || idx >= len(mc.Bindings) {
+				return atomicSyncVal{}, false
+			}
+			v = mc.Bindings[idx]
+			mc = nil
+			continue
+		case *ssa.UnOp:
+			if x.Op == token.MUL {
+				if fv, ok := x.X.(*ssa.FreeVar); ok && mc != nil {
+					idx := slices.Index(fn.FreeVars, fv)
+					if idx >= 0 && idx < len(mc.Bindings) {
+						if cell, ok := mc.Bindings[idx].(*ssa.Alloc); ok {
+							if u := usesOfCell(cell); !u.open && len(u.stores) == 1 && !cellWrittenByClosure(cell) {
+								v = u.stores[0].Val
+								mc = nil
+								continue
+							}
+						}
+					}
+				}
+				if cell, ok := x.X.(*ssa.Alloc); ok {
+					if u := usesOfCell(cell); !u.open && len(u.stores) == 1 && !cellWrittenByClosure(cell) {
+						v = u.stores[0].Val
+						continue
+					}
+				}
+				if sv := uncapturedSingleStore(x); sv != nil {
+					v = sv
+					continue
+				}
+			}
+		}
+		break
+	}
+	if c, ok := v.(*ssa.Const); ok {
+		if c.IsNil() {
+			return atomicSyncVal{isConst: true, isNil: true}, true
+		}
+		if c.Value == nil {
+			return atomicSyncVal{}, false
+		}
+		b, ok := c.Type().Underlying().(*types.Basic)
+		if !ok {
+			return atomicSyncVal{}, false
+		}
+		switch b.Kind() {
+		case types.Int, types.Int8, types.Int16, types.Int32, types.Int64:
+			return atomicSyncVal{isConst: true, isInt: true, i64: c.Int64()}, true
+		case types.Uint, types.Uint8, types.Uint16, types.Uint32, types.Uint64, types.Uintptr:
+			return atomicSyncVal{isConst: true, isUint: true, u64: c.Uint64()}, true
+		}
+		return atomicSyncVal{}, false
+	}
+	if isNonNilPointer(v) {
+		return atomicSyncVal{ssaVal: v}, true
+	}
+	return atomicSyncVal{}, false
+}
+
+func atomicZeroVal(alloc *ssa.Alloc) (atomicSyncVal, bool) {
+	p, ok := alloc.Type().Underlying().(*types.Pointer)
+	if !ok {
+		return atomicSyncVal{}, false
+	}
+	b, ok := p.Elem().Underlying().(*types.Basic)
+	if !ok {
+		return atomicSyncVal{}, false
+	}
+	switch b.Kind() {
+	case types.Int32, types.Int64:
+		return atomicSyncVal{isConst: true, isInt: true, i64: 0}, true
+	case types.Uint32, types.Uint64, types.Uintptr:
+		return atomicSyncVal{isConst: true, isUint: true, u64: 0}, true
+	case types.UnsafePointer:
+		return atomicSyncVal{isConst: true, isNil: true}, true
+	}
+	return atomicSyncVal{}, false
+}
+
+// atomicInitVal returns the known constant initial value of a pure-atomic local cell alloc.
+func atomicInitVal(alloc *ssa.Alloc) (atomicSyncVal, bool) {
+	refs := alloc.Referrers()
+	if refs == nil {
+		return atomicSyncVal{}, false
+	}
+	var initStore *ssa.Store
+	for _, r := range *refs {
+		if st, ok := r.(*ssa.Store); ok {
+			if st.Addr != alloc || sharedBefore(alloc, st) || initStore != nil {
+				return atomicSyncVal{}, false
+			}
+			initStore = st
+		}
+	}
+	if initStore == nil {
+		return atomicZeroVal(alloc)
+	}
+	v, ok := extractAtomicSyncVal(initStore.Val, alloc.Parent(), nil)
+	if !ok || !v.isConst {
+		return atomicSyncVal{}, false
+	}
+	return v, true
+}
+
+func atomicFuncKind(fn *ssa.Function) string {
+	if fn == nil {
+		return ""
+	}
+	obj, ok := fn.Object().(*types.Func)
+	if !ok {
+		return ""
+	}
+	obj = obj.Origin()
+	if obj.Pkg() == nil || obj.Pkg().Path() != atomicPkg || obj.Signature().Recv() != nil {
+		return ""
+	}
+	name := obj.Name()
+	switch {
+	case strings.HasPrefix(name, "Store"):
+		return "Store"
+	case strings.HasPrefix(name, "Add"):
+		return "Add"
+	case strings.HasPrefix(name, "CompareAndSwap"):
+		return "CompareAndSwap"
+	case strings.HasPrefix(name, "Load"):
+		return "Load"
+	default:
+		return name
+	}
+}
+
+// walkAtomic models a pure-atomic local cell initialized to a known constant as a single-goroutine
+// release-acquire spin-wait join object.
+func (so *syncObj) walkAtomic(parent *ssa.Function, alloc *ssa.Alloc) bool {
+	initVal, ok := atomicInitVal(alloc)
+	if !ok {
+		return false
+	}
+	refs := alloc.Referrers()
+	if refs == nil {
+		return false
+	}
+
+	var relVal atomicSyncVal
+	hasRelVal := false
+	var parentLoads []*ssa.Call
+	var parentCAS []*ssa.Call
+
+	for _, r := range *refs {
+		switch r := r.(type) {
+		case *ssa.DebugRef, *ssa.Store, *ssa.UnOp:
+		case *ssa.MakeClosure:
+			cf, ok := r.Fn.(*ssa.Function)
+			if !ok {
+				return false
+			}
+			so.closures[cf] = r
+			for j, b := range r.Bindings {
+				if b != alloc {
+					continue
+				}
+				fv := cf.FreeVars[j]
+				if fv.Referrers() == nil {
+					continue
+				}
+				for _, fr := range *fv.Referrers() {
+					ci, ok := fr.(ssa.CallInstruction)
+					if !ok {
+						if _, isDbg := fr.(*ssa.DebugRef); isDbg {
+							continue
+						}
+						return false
+					}
+					cc := ci.Common()
+					kind := atomicFuncKind(cc.StaticCallee())
+					switch kind {
+					case "Load":
+						// Read-only in worker.
+					case "Store":
+						if len(cc.Args) < 2 {
+							return false
+						}
+						v, ok := extractAtomicSyncVal(cc.Args[1], cf, r)
+						if !ok || v.equal(initVal) {
+							return false
+						}
+						if !v.isConst && !initVal.isNil {
+							return false
+						}
+						if hasRelVal {
+							return false
+						}
+						relVal, hasRelVal = v, true
+						so.releases[cf] = append(so.releases[cf], fr)
+					case "Add":
+						if len(cc.Args) < 2 {
+							return false
+						}
+						delta, ok := extractAtomicSyncVal(cc.Args[1], cf, r)
+						if !ok || !delta.isConst || delta.isZeroInt() {
+							return false
+						}
+						var v atomicSyncVal
+						switch {
+						case initVal.isInt && delta.isInt:
+							v = atomicSyncVal{isConst: true, isInt: true, i64: initVal.i64 + delta.i64}
+						case initVal.isUint && delta.isUint:
+							v = atomicSyncVal{isConst: true, isUint: true, u64: initVal.u64 + delta.u64}
+						default:
+							return false
+						}
+						if v.equal(initVal) || hasRelVal {
+							return false
+						}
+						relVal, hasRelVal = v, true
+						so.releases[cf] = append(so.releases[cf], fr)
+					case "CompareAndSwap":
+						if len(cc.Args) < 3 {
+							return false
+						}
+						v, ok := extractAtomicSyncVal(cc.Args[2], cf, r)
+						if !ok || v.equal(initVal) {
+							return false
+						}
+						if !v.isConst && !initVal.isNil {
+							return false
+						}
+						if hasRelVal {
+							return false
+						}
+						relVal, hasRelVal = v, true
+						so.releases[cf] = append(so.releases[cf], fr)
+					default:
+						return false
+					}
+				}
+			}
+		case *ssa.Call:
+			kind := atomicFuncKind(r.Common().StaticCallee())
+			switch kind {
+			case "Load":
+				parentLoads = append(parentLoads, r)
+			case "CompareAndSwap":
+				parentCAS = append(parentCAS, r)
+			default:
+				// Any other atomic write in parent could spoof the worker's release.
+				return false
+			}
+		case *ssa.Defer:
+			if atomicFuncKind(r.Common().StaticCallee()) != "Load" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+
+	if !hasRelVal || len(so.releases) != 1 {
+		return false
+	}
+	for _, rels := range so.releases {
+		if len(rels) != 1 || ssautil.ReachableAfter(rels[0])(rels[0]) {
+			return false
+		}
+	}
+
+	// Verify no parent CAS can write relVal, and collect CAS spin-exit edges (old == relVal).
+	for _, casCall := range parentCAS {
+		cc := casCall.Common()
+		if len(cc.Args) < 3 {
+			return false
+		}
+		newVal, okNew := extractAtomicSyncVal(cc.Args[2], parent, nil)
+		if !okNew || newVal.equal(relVal) {
+			return false
+		}
+		oldVal, okOld := extractAtomicSyncVal(cc.Args[1], parent, nil)
+		if !okOld || !oldVal.equal(relVal) {
+			continue
+		}
+		for _, r := range *casCall.Referrers() {
+			for _, iff := range boolCondIfs(casCall, r) {
+				_, neg := unwrapBoolCond(iff.Cond)
+				trueIdx := 0
+				if neg {
+					trueIdx = 1
+				}
+				if len(iff.Block().Succs) == 2 {
+					so.atomicAcquireEdges = append(so.atomicAcquireEdges, cfgEdge{
+						from: iff.Block(),
+						to:   iff.Block().Succs[trueIdx],
+					})
+				}
+			}
+		}
+	}
+
+	// Collect Load spin-exit edges (Load(&s) == relVal).
+	for _, loadCall := range parentLoads {
+		for _, r := range *loadCall.Referrers() {
+			cmp, ok := r.(*ssa.BinOp)
+			if !ok || (cmp.Op != token.NEQ && cmp.Op != token.EQL) {
+				continue
+			}
+			other := cmp.Y
+			if cmp.Y == loadCall {
+				other = cmp.X
+			}
+			otherVal, ok := extractAtomicSyncVal(other, parent, nil)
+			if !ok || !otherVal.equal(relVal) {
+				continue
+			}
+			for _, cr := range *cmp.Referrers() {
+				for _, iff := range boolCondIfs(cmp, cr) {
+					_, neg := unwrapBoolCond(iff.Cond)
+					eqIdx := 0
+					if cmp.Op == token.NEQ {
+						eqIdx = 1
+					}
+					if neg {
+						eqIdx = 1 - eqIdx
+					}
+					if len(iff.Block().Succs) == 2 {
+						so.atomicAcquireEdges = append(so.atomicAcquireEdges, cfgEdge{
+							from: iff.Block(),
+							to:   iff.Block().Succs[eqIdx],
+						})
+						if !relVal.isConst && relVal.ssaVal != nil {
+							so.atomicSkipInstrs = append(so.atomicSkipInstrs, cmp)
+							if u, ok := other.(*ssa.UnOp); ok && u.Op == token.MUL && u.Referrers() != nil && len(*u.Referrers()) == 1 {
+								so.atomicSkipInstrs = append(so.atomicSkipInstrs, u)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return len(so.atomicAcquireEdges) > 0
+}
+
+// boolCondIfs returns any *ssa.If instructions whose condition (directly or via unary NOT) uses v,
+// starting from referrer r of v.
+func boolCondIfs(v ssa.Value, r ssa.Instruction) []*ssa.If {
+	switch x := r.(type) {
+	case *ssa.If:
+		if cond, _ := unwrapBoolCond(x.Cond); cond == v {
+			return []*ssa.If{x}
+		}
+	case *ssa.UnOp:
+		if x.Op == token.NOT && x.X == v && x.Referrers() != nil {
+			var out []*ssa.If
+			for _, rr := range *x.Referrers() {
+				if iff, ok := rr.(*ssa.If); ok && iff.Cond == x {
+					out = append(out, iff)
+				}
+			}
+			return out
+		}
+	}
+	return nil
+}
+
+// atomicBarrierSiblingSkips checks whether alloc is a zero-initialized pure-atomic local cell
+// shared by N >= 2 single-shot sibling closures forming an exact-count last-arriver barrier
+// (Add(&s, 1) == N, or for N == 2 !CompareAndSwap(&s, 0, 1)) with no parent writes. When every
+// non-shareable variable shared between curMC and its siblings is strictly protected by the
+// barrier, it returns the other sibling *ssa.MakeClosure instructions to skip from SAFE003.
+func (st *state) atomicBarrierSiblingSkips(g *graph, parent *ssa.Function, alloc *ssa.Alloc, curMC *ssa.MakeClosure) []*ssa.MakeClosure {
+	initVal, ok := atomicInitVal(alloc)
+	if !ok || !initVal.isZeroInt() {
+		return nil
+	}
+	refs := alloc.Referrers()
+	if refs == nil {
+		return nil
+	}
+
+	var siblings []*ssa.MakeClosure
+	for _, r := range *refs {
+		switch r := r.(type) {
+		case *ssa.DebugRef, *ssa.Store, *ssa.UnOp:
+		case *ssa.MakeClosure:
+			if !slices.Contains(siblings, r) {
+				siblings = append(siblings, r)
+			}
+		case ssa.CallInstruction:
+			// No parent atomic writes allowed for sibling barriers.
+			if atomicFuncKind(r.Common().StaticCallee()) != "Load" {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+
+	nSiblings := len(siblings)
+	if nSiblings < 2 || !slices.Contains(siblings, curMC) {
+		return nil
+	}
+
+	type barrierSib struct {
+		mc          *ssa.MakeClosure
+		fn          *ssa.Function
+		barrierCall *ssa.Call
+		lastBlock   *ssa.BasicBlock
+		mode        string // "Add" or "CAS"
+	}
+	parsed := make([]barrierSib, 0, nSiblings)
+	var commonMode string
+
+	for _, sibMC := range siblings {
+		sp := soleSpawnWithState(st, sibMC, false)
+		if sp == nil || ssautil.ReachableAfter(sp)(sp) {
+			return nil
+		}
+		cf, ok := sibMC.Fn.(*ssa.Function)
+		if !ok {
+			return nil
+		}
+		var barrierCall *ssa.Call
+		for j, b := range sibMC.Bindings {
+			if b != alloc {
+				continue
+			}
+			fv := cf.FreeVars[j]
+			if fv.Referrers() == nil {
+				return nil
+			}
+			for _, fr := range *fv.Referrers() {
+				if _, isDbg := fr.(*ssa.DebugRef); isDbg {
+					continue
+				}
+				c, ok := fr.(*ssa.Call)
+				if !ok || barrierCall != nil {
+					return nil
+				}
+				barrierCall = c
+			}
+		}
+		if barrierCall == nil || ssautil.ReachableAfter(barrierCall)(barrierCall) {
+			return nil
+		}
+		cc := barrierCall.Common()
+		kind := atomicFuncKind(cc.StaticCallee())
+		var mode string
+		var lastBlock *ssa.BasicBlock
+
+		switch kind {
+		case "Add":
+			if len(cc.Args) < 2 {
+				return nil
+			}
+			delta, ok := extractAtomicSyncVal(cc.Args[1], cf, sibMC)
+			if !ok || !delta.isOneInt() {
+				return nil
+			}
+			mode = "Add"
+			lastBlock = barrierAddLastBlock(barrierCall, cf, sibMC, int64(nSiblings))
+		case "CompareAndSwap":
+			if nSiblings != 2 || len(cc.Args) < 3 {
+				return nil
+			}
+			oldV, okOld := extractAtomicSyncVal(cc.Args[1], cf, sibMC)
+			newV, okNew := extractAtomicSyncVal(cc.Args[2], cf, sibMC)
+			if !okOld || !okNew || !oldV.isZeroInt() || !newV.isOneInt() {
+				return nil
+			}
+			mode = "CAS"
+			lastBlock = barrierCASLastBlock(barrierCall)
+		default:
+			return nil
+		}
+		if lastBlock == nil {
+			return nil
+		}
+		if commonMode == "" {
+			commonMode = mode
+		} else if commonMode != mode {
+			return nil
+		}
+		parsed = append(parsed, barrierSib{
+			mc:          sibMC,
+			fn:          cf,
+			barrierCall: barrierCall,
+			lastBlock:   lastBlock,
+			mode:        mode,
+		})
+	}
+
+	// Verify every non-skipped variable captured by curMC and at least one other sibling.
+	for j, b := range curMC.Bindings {
+		if g.val(b) == nil || g.closureBindingSkipped(curMC, j) {
+			continue
+		}
+		sharedWithOther := false
+		for _, sib := range parsed {
+			if sib.mc != curMC && slices.Contains(sib.mc.Bindings, b) {
+				sharedWithOther = true
+				break
+			}
+		}
+		if !sharedWithOther {
+			continue
+		}
+
+		preBarrierOwners := 0
+		for _, sib := range parsed {
+			bj := slices.Index(sib.mc.Bindings, b)
+			if bj < 0 || bj >= len(sib.fn.FreeVars) {
+				continue
+			}
+			fg := st.graphOf(sib.fn)
+			fvNode := fg.val(sib.fn.FreeVars[bj])
+			if fvNode == nil {
+				continue
+			}
+			reg := fg.region(fvNode)
+			for c := range reg {
+				for _, e := range c.Data {
+					if e.kind == evEscape || e.kind == evTransfer {
+						return nil
+					}
+				}
+			}
+			accs, defers, ok := fg.accessesTo(reg)
+			if !ok || len(defers) > 0 {
+				return nil
+			}
+			afterBarrier := ssautil.ReachableAfter(sib.barrierCall)
+			hasPre := false
+			for _, acc := range accs {
+				if !afterBarrier(acc) {
+					hasPre = true
+					continue
+				}
+				if acc.Block() == nil || !sib.lastBlock.Dominates(acc.Block()) {
+					return nil
+				}
+			}
+			if hasPre {
+				preBarrierOwners++
+				if preBarrierOwners > 1 {
+					return nil
+				}
+			}
+		}
+	}
+
+	out := make([]*ssa.MakeClosure, 0, len(siblings)-1)
+	for _, sibMC := range siblings {
+		if sibMC != curMC {
+			out = append(out, sibMC)
+		}
+	}
+	return out
+}
+
+// barrierAddLastBlock returns the unique entry block of the `Add(&s, 1) == n` branch when it has
+// the barrier's *ssa.If block as its sole predecessor (so the non-last branch cannot reach it).
+func barrierAddLastBlock(addCall *ssa.Call, fn *ssa.Function, mc *ssa.MakeClosure, n int64) *ssa.BasicBlock {
+	if addCall.Referrers() == nil {
+		return nil
+	}
+	var lastBlock *ssa.BasicBlock
+	for _, r := range *addCall.Referrers() {
+		cmp, ok := r.(*ssa.BinOp)
+		if !ok || (cmp.Op != token.EQL && cmp.Op != token.NEQ) {
+			return nil
+		}
+		other := cmp.Y
+		if cmp.Y == addCall {
+			other = cmp.X
+		}
+		otherVal, ok := extractAtomicSyncVal(other, fn, mc)
+		if !ok || !otherVal.eqInt64(n) {
+			return nil
+		}
+		if cmp.Referrers() == nil {
+			return nil
+		}
+		for _, cr := range *cmp.Referrers() {
+			for _, iff := range boolCondIfs(cmp, cr) {
+				if len(iff.Block().Succs) != 2 {
+					return nil
+				}
+				_, neg := unwrapBoolCond(iff.Cond)
+				eqIdx := 0
+				if cmp.Op == token.NEQ {
+					eqIdx = 1
+				}
+				if neg {
+					eqIdx = 1 - eqIdx
+				}
+				lb := iff.Block().Succs[eqIdx]
+				ob := iff.Block().Succs[1-eqIdx]
+				if lb == ob || len(lb.Preds) != 1 || lb.Preds[0] != iff.Block() {
+					return nil
+				}
+				if lastBlock != nil && lastBlock != lb {
+					return nil
+				}
+				lastBlock = lb
+			}
+		}
+	}
+	return lastBlock
+}
+
+// barrierCASLastBlock returns the unique entry block of the `!CompareAndSwap(&s, 0, 1)` failure
+// branch when it has the barrier's *ssa.If block as its sole predecessor.
+func barrierCASLastBlock(casCall *ssa.Call) *ssa.BasicBlock {
+	if casCall.Referrers() == nil {
+		return nil
+	}
+	var lastBlock *ssa.BasicBlock
+	for _, r := range *casCall.Referrers() {
+		for _, iff := range boolCondIfs(casCall, r) {
+			if len(iff.Block().Succs) != 2 {
+				return nil
+			}
+			_, neg := unwrapBoolCond(iff.Cond)
+			failIdx := 1
+			if neg {
+				failIdx = 0
+			}
+			lb := iff.Block().Succs[failIdx]
+			ob := iff.Block().Succs[1-failIdx]
+			if lb == ob || len(lb.Preds) != 1 || lb.Preds[0] != iff.Block() {
+				return nil
+			}
+			if lastBlock != nil && lastBlock != lb {
+				return nil
+			}
+			lastBlock = lb
+		}
+	}
+	return lastBlock
 }

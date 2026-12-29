@@ -665,6 +665,16 @@ func (g *graph) bindClosureCaptures(mc *ssa.MakeClosure, c *node) {
 			continue
 		}
 		if fn != nil && j < len(fn.FreeVars) {
+			if alloc, ok := b.(*ssa.Alloc); ok && g.st.isPureAtomicLocal(alloc) {
+				if g.closureSkip == nil {
+					g.closureSkip = map[*ssa.MakeClosure]map[int]bool{}
+				}
+				if g.closureSkip[mc] == nil {
+					g.closureSkip[mc] = map[int]bool{}
+				}
+				g.closureSkip[mc][j] = true
+				continue
+			}
 			proj := extractFreeVarPlaces(g.st.cls, fn.FreeVars[j])
 			if g.canSkipShareableCapture(mc, b, proj) {
 				if g.closureSkip == nil {

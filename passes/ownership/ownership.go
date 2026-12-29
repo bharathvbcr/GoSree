@@ -362,8 +362,9 @@ type state struct {
 	// forwardsSeen memoizes importedCallForwards.
 	forwardsSeen map[*ssa.Function][]CallForwardRule
 	// fns are the functions of the package. onces is for onceWrite and lockedWrite.
-	fns   []*ssa.Function
-	onces *onceIndex
+	fns              []*ssa.Function
+	onces            *onceIndex
+	pureAtomicLocals map[*ssa.Alloc]bool
 }
 
 func (st *state) usesOfAddress(addr ssa.Value) cellUses {

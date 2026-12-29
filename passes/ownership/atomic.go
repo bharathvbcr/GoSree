@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/token"
 	"go/types"
+	"slices"
 	"sort"
 	"strings"
 
@@ -285,6 +286,100 @@ func unwrapFieldAddr(v ssa.Value) *ssa.FieldAddr {
 	}
 }
 
+// isPureAtomicLocal reports whether alloc is a local cell whose address never escapes beyond
+// direct closures, has at least one sync/atomic pointer call, and every post-escape access in the
+// parent and every access in direct closures uses sync/atomic pointer calls.
+func (st *state) isPureAtomicLocal(alloc *ssa.Alloc) bool {
+	if alloc == nil || alloc.Parent() == nil {
+		return false
+	}
+	if st.pureAtomicLocals != nil {
+		if res, ok := st.pureAtomicLocals[alloc]; ok {
+			return res
+		}
+	}
+	res := st.computePureAtomicLocal(alloc)
+	if st.pureAtomicLocals == nil {
+		st.pureAtomicLocals = map[*ssa.Alloc]bool{}
+	}
+	st.pureAtomicLocals[alloc] = res
+	return res
+}
+
+func (st *state) computePureAtomicLocal(alloc *ssa.Alloc) bool {
+	refs := alloc.Referrers()
+	if refs == nil {
+		return false
+	}
+	if _, guarded := st.slotOf(alloc); guarded {
+		return false
+	}
+	parent := alloc.Parent()
+	hasAtomicOp := false
+
+	checkAtomicCall := func(fn *ssa.Function, cc *ssa.CallCommon, v ssa.Value) bool {
+		if cc.Value == v || len(cc.Args) == 0 || cc.Args[0] != v || slices.Contains(cc.Args[1:], v) {
+			return false
+		}
+		op, _ := st.atomicCallOp(fn, cc)
+		if op == atomicOpNone {
+			return false
+		}
+		hasAtomicOp = true
+		return true
+	}
+
+	for _, r := range *refs {
+		switch r := r.(type) {
+		case *ssa.DebugRef:
+		case *ssa.Store:
+			if r.Addr != alloc || r.Val == alloc || sharedBefore(alloc, r) {
+				return false
+			}
+		case *ssa.UnOp:
+			if r.Op != token.MUL || sharedBefore(alloc, r) {
+				return false
+			}
+		case *ssa.MakeClosure:
+			cf, ok := r.Fn.(*ssa.Function)
+			if !ok {
+				return false
+			}
+			for j, b := range r.Bindings {
+				if b != alloc {
+					continue
+				}
+				if j >= len(cf.FreeVars) {
+					return false
+				}
+				fv := cf.FreeVars[j]
+				fvRefs := fv.Referrers()
+				if fvRefs == nil {
+					continue
+				}
+				for _, fr := range *fvRefs {
+					switch fr := fr.(type) {
+					case *ssa.DebugRef:
+					case ssa.CallInstruction:
+						if !checkAtomicCall(cf, fr.Common(), fv) {
+							return false
+						}
+					default:
+						return false
+					}
+				}
+			}
+		case ssa.CallInstruction:
+			if !checkAtomicCall(parent, r.Common(), alloc) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return hasAtomicOp
+}
+
 func (st *state) checkAtomicDiscipline(fns []*ssa.Function) {
 	initOnly := st.initFuncs(fns)
 	freeOrigins := buildFreeOrigins(fns)
@@ -299,7 +394,7 @@ func (st *state) checkAtomicDiscipline(fns []*ssa.Function) {
 	}
 
 	// Pass 1: collect all non-init-only sync/atomic pointer reads and writes.
-	hasAtomicWrite := false
+	hasAtomicOp := false
 	for _, fn := range fns {
 		if len(fn.Blocks) == 0 || initOnly[fn] {
 			continue
@@ -328,9 +423,9 @@ func (st *state) checkAtomicDiscipline(fns []*ssa.Function) {
 				ins:    ins,
 				addr:   addr,
 			}
+			hasAtomicOp = true
 			if op == atomicOpWrite {
 				info.atomicWrites = append(info.atomicWrites, acc)
-				hasAtomicWrite = true
 			} else {
 				info.atomicReads = append(info.atomicReads, acc)
 			}
@@ -339,7 +434,7 @@ func (st *state) checkAtomicDiscipline(fns []*ssa.Function) {
 			}
 		})
 	}
-	if !hasAtomicWrite {
+	if !hasAtomicOp {
 		return
 	}
 
@@ -378,7 +473,7 @@ func (st *state) checkAtomicDiscipline(fns []*ssa.Function) {
 		}
 	}
 
-	// Pass 2: for non-guarded locations with at least one non-init atomic write, collect all
+	// Pass 2: for non-guarded locations with at least one non-init atomic op, collect all
 	// non-init-only plain reads, plain writes, and non-atomic address escapes.
 	for _, fn := range fns {
 		if len(fn.Blocks) == 0 || initOnly[fn] {
@@ -388,7 +483,7 @@ func (st *state) checkAtomicDiscipline(fns []*ssa.Function) {
 			// Plain writes (Store, MapUpdate, delete/clear/copy/append).
 			if w, ok := writeOf(ins); ok {
 				if loc, ok := resolveAtomicLoc(w.addr, freeOrigins); ok {
-					if info := locs[loc]; info != nil && len(info.atomicWrites) > 0 && !info.guarded {
+					if info := locs[loc]; info != nil && (len(info.atomicWrites) > 0 || len(info.atomicReads) > 0) && !info.guarded {
 						if !st.isPreEscapePlainAccess(fn, ins, w.addr, loc) {
 							info.plainWrites = append(info.plainWrites, atomicAccess{
 								pos:   posOf(ins, ins),
@@ -435,7 +530,7 @@ func (st *state) checkAtomicDiscipline(fns []*ssa.Function) {
 				return
 			}
 
-			// Non-atomic calls passing the address of an atomically written location.
+			// Non-atomic calls passing the address of an atomically accessed location.
 			if ci, ok := ins.(ssa.CallInstruction); ok {
 				cc := ci.Common()
 				if op, _ := st.atomicCallOp(fn, cc); op != atomicOpNone {
@@ -451,18 +546,20 @@ func (st *state) checkAtomicDiscipline(fns []*ssa.Function) {
 						continue
 					}
 					info := locs[loc]
-					if info == nil || len(info.atomicWrites) == 0 || info.guarded {
+					if info == nil || (len(info.atomicWrites) == 0 && len(info.atomicReads) == 0) || info.guarded {
 						continue
 					}
 					if st.isPreEscapePlainAccess(fn, ins, a, loc) {
 						continue
 					}
-					info.addrEscapes = append(info.addrEscapes, atomicAccess{
-						pos:  posOf(ins, ins),
-						fn:   fn,
-						ins:  ins,
-						addr: a,
-					})
+					if len(info.atomicWrites) > 0 {
+						info.addrEscapes = append(info.addrEscapes, atomicAccess{
+							pos:  posOf(ins, ins),
+							fn:   fn,
+							ins:  ins,
+							addr: a,
+						})
+					}
 					if callee != nil && st.summary(callee).writes(i) {
 						info.plainWrites = append(info.plainWrites, atomicAccess{
 							pos:   posOf(ins, ins),
@@ -509,13 +606,17 @@ func (st *state) checkAtomicDiscipline(fns []*ssa.Function) {
 	// Pass 3: deterministically report mixed atomic/plain accesses.
 	ordered := make([]atomicLoc, 0, len(locs))
 	for l, info := range locs {
-		if info.guarded || len(info.atomicWrites) == 0 {
+		if info.guarded {
 			continue
 		}
-		if len(info.plainReads) == 0 && len(info.plainWrites) == 0 {
-			continue
+		if len(info.atomicWrites) > 0 {
+			if len(info.plainReads) == 0 && len(info.plainWrites) == 0 {
+				continue
+			}
+			ordered = append(ordered, l)
+		} else if len(info.atomicReads) > 0 && len(info.plainWrites) > 0 {
+			ordered = append(ordered, l)
 		}
-		ordered = append(ordered, l)
 	}
 	sort.Slice(ordered, func(i, j int) bool {
 		if c := st.comparePos(ordered[i].pos(), ordered[j].pos()); c != 0 {
@@ -527,21 +628,56 @@ func (st *state) checkAtomicDiscipline(fns []*ssa.Function) {
 		return ordered[i].name() < ordered[j].name()
 	})
 
+	var cg *atomicCallGraph
 	for _, loc := range ordered {
 		info := locs[loc]
-		sort.Slice(info.atomicWrites, func(i, j int) bool {
-			return st.comparePos(info.atomicWrites[i].pos, info.atomicWrites[j].pos) < 0
+		hasWrites := len(info.atomicWrites) > 0
+
+		// Filter plain reads that are proven safe under DCL mutex discipline or single-writer
+		// serialization. Plain writes are never exempted because they race with atomic.Load*.
+		plainReads := info.plainReads
+		if hasWrites && len(plainReads) > 0 && len(info.addrEscapes) == 0 {
+			if st.isUnexportedAtomicTarget(loc) {
+				if gs == nil {
+					gs = st.ensureGuardSummaries(fns)
+				}
+				plainReads = st.filterDCLPlainReads(gs, loc, info, plainReads)
+			}
+			if len(plainReads) > 0 && loc.kind == locField && !loc.field.Exported() && len(info.plainWrites) == 0 {
+				if cg == nil {
+					cg = st.buildAtomicCallGraph(fns)
+				}
+				plainReads = st.filterSingleWriterPlainReads(cg, info, plainReads)
+			}
+		}
+		if len(plainReads) == 0 && len(info.plainWrites) == 0 {
+			continue
+		}
+
+		var atomics []atomicAccess
+		var relFmt, conflictVerb string
+		if hasWrites {
+			atomics = info.atomicWrites
+			relFmt = "atomic write via %s here"
+			conflictVerb = "written"
+		} else {
+			atomics = info.atomicReads
+			relFmt = "atomic read via %s here"
+			conflictVerb = "read"
+		}
+		sort.Slice(atomics, func(i, j int) bool {
+			return st.comparePos(atomics[i].pos, atomics[j].pos) < 0
 		})
-		related := make([]analysis.RelatedInformation, 0, len(info.atomicWrites))
+		related := make([]analysis.RelatedInformation, 0, len(atomics))
 		seenRel := map[token.Pos]bool{}
-		for _, aw := range info.atomicWrites {
-			if seenRel[aw.pos] {
+		for _, a := range atomics {
+			if seenRel[a.pos] {
 				continue
 			}
-			seenRel[aw.pos] = true
+			seenRel[a.pos] = true
 			related = append(related, analysis.RelatedInformation{
-				Pos:     aw.pos,
-				Message: fmt.Sprintf("atomic write via %s here", aw.callee),
+				Pos:     a.pos,
+				Message: fmt.Sprintf(relFmt, a.callee),
 			})
 		}
 
@@ -570,8 +706,10 @@ func (st *state) checkAtomicDiscipline(fns []*ssa.Function) {
 			byLine[k] = &lineFinding{pos: acc.pos, write: acc.write}
 			lineOrder = append(lineOrder, k)
 		}
-		for _, pr := range info.plainReads {
-			addPlain(pr)
+		if hasWrites {
+			for _, pr := range plainReads {
+				addPlain(pr)
+			}
 		}
 		for _, pw := range info.plainWrites {
 			addPlain(pw)
@@ -580,7 +718,7 @@ func (st *state) checkAtomicDiscipline(fns []*ssa.Function) {
 			return st.comparePos(byLine[lineOrder[i]].pos, byLine[lineOrder[j]].pos) < 0
 		})
 
-		firstAtomic := info.atomicWrites[0]
+		firstAtomic := atomics[0]
 		for _, k := range lineOrder {
 			f := byLine[k]
 			verb := "read"
@@ -588,8 +726,419 @@ func (st *state) checkAtomicDiscipline(fns []*ssa.Function) {
 				verb = "written"
 			}
 			st.reportRelated(f.pos, AtomicDiscipline, fmt.Sprintf(
-				"%s is %s plainly here while also written atomically via %s%s; use sync/atomic for all accesses",
-				loc.name(), verb, firstAtomic.callee, st.at(firstAtomic.pos)), related)
+				"%s is %s plainly here while also %s atomically via %s%s; use sync/atomic for all accesses",
+				loc.name(), verb, conflictVerb, firstAtomic.callee, st.at(firstAtomic.pos)), related)
 		}
 	}
+}
+
+func (st *state) isUnexportedAtomicTarget(loc atomicLoc) bool {
+	switch loc.kind {
+	case locField:
+		return loc.field != nil && !loc.field.Exported()
+	case locGlobal:
+		return loc.global != nil && loc.global.Object() != nil && !loc.global.Object().Exported()
+	}
+	return false
+}
+
+// canonicalMutexKey identifies a mutex across functions: either a struct-relative field path
+// (global == nil, steps == ".0" etc. relative to the struct owning locField) or a package global
+// mutex path (global != nil).
+type canonicalMutexKey struct {
+	global *ssa.Global
+	steps  string
+}
+
+// heldCanonicalMutexes returns the set of canonical mutex keys held at >= needMode for acc,
+// checking !runsLate (and !unlockedAfter for deferred calls, and rejecting *ssa.Go).
+func (st *state) heldCanonicalMutexes(gs *guardState, loc atomicLoc, acc atomicAccess, needMode lockMode) (map[canonicalMutexKey]bool, bool) {
+	if _, isGo := acc.ins.(*ssa.Go); isGo {
+		return nil, false
+	}
+	before := st.locksOf(gs, acc.fn)
+	ls, reach := before[acc.ins]
+	if !reach {
+		return nil, true // unreachable code: does not constrain intersection
+	}
+	var basePath guardPath
+	var hasBase bool
+	if loc.kind == locField {
+		if fa := unwrapFieldAddr(acc.addr); fa != nil {
+			basePath, hasBase = pathOf(fa.X)
+		}
+	}
+	out := map[canonicalMutexKey]bool{}
+	for p, mode := range ls {
+		if mode < needMode {
+			continue
+		}
+		if st.runsLate(gs, acc.fn, acc.ins, p) {
+			continue
+		}
+		if d, isDefer := acc.ins.(*ssa.Defer); isDefer && st.unlockedAfter(gs, d, p) {
+			continue
+		}
+		if g, ok := p.root.(*ssa.Global); ok {
+			out[canonicalMutexKey{global: g, steps: p.steps}] = true
+			continue
+		}
+		if loc.kind == locField && hasBase && p.root == basePath.root {
+			if basePath.steps == "" && strings.HasPrefix(p.steps, ".") {
+				out[canonicalMutexKey{steps: p.steps}] = true
+			} else if basePath.steps != "" && strings.HasPrefix(p.steps, basePath.steps+".") {
+				out[canonicalMutexKey{steps: strings.TrimPrefix(p.steps, basePath.steps)}] = true
+			}
+		}
+	}
+	return out, false
+}
+
+// filterDCLPlainReads exempts plain reads that hold at >= lockRead a mutex held at lockWrite by
+// every atomic and plain write to loc (double-checked locking / sync.Once pattern).
+func (st *state) filterDCLPlainReads(gs *guardState, loc atomicLoc, info *atomicLocInfo, reads []atomicAccess) []atomicAccess {
+	var common map[canonicalMutexKey]bool
+	first := true
+	intersectWrite := func(w atomicAccess) bool {
+		held, unreachable := st.heldCanonicalMutexes(gs, loc, w, lockWrite)
+		if unreachable {
+			return true
+		}
+		if len(held) == 0 {
+			return false
+		}
+		if first {
+			common = held
+			first = false
+			return true
+		}
+		for k := range common {
+			if !held[k] {
+				delete(common, k)
+			}
+		}
+		return len(common) > 0
+	}
+	for _, aw := range info.atomicWrites {
+		if !intersectWrite(aw) {
+			return reads
+		}
+	}
+	for _, pw := range info.plainWrites {
+		if !intersectWrite(pw) {
+			return reads
+		}
+	}
+	if len(common) == 0 {
+		return reads
+	}
+	out := make([]atomicAccess, 0, len(reads))
+	for _, pr := range reads {
+		held, unreachable := st.heldCanonicalMutexes(gs, loc, pr, lockRead)
+		if unreachable {
+			continue
+		}
+		exempt := false
+		for k := range held {
+			if common[k] {
+				exempt = true
+				break
+			}
+		}
+		if !exempt {
+			out = append(out, pr)
+		}
+	}
+	return out
+}
+
+// atomicCallGraph is a lazily-built lightweight call/spawn graph over the package's functions
+// used by filterSingleWriterPlainReads.
+type atomicCallGraph struct {
+	syncCallees     map[*ssa.Function][]*ssa.Function
+	syncCallers     map[*ssa.Function][]*ssa.Function
+	goTargets       map[*ssa.Function][]*ssa.Function // caller -> functions started by go/non-repeated spawn
+	goSites         map[*ssa.Function][]ssa.Instruction
+	repeatedTargets map[*ssa.Function]bool
+	escaped         map[*ssa.Function]bool
+}
+
+func (st *state) buildAtomicCallGraph(fns []*ssa.Function) *atomicCallGraph {
+	inPkg := make(map[*ssa.Function]bool, len(fns))
+	for _, fn := range fns {
+		inPkg[fn] = true
+	}
+	cg := &atomicCallGraph{
+		syncCallees:     make(map[*ssa.Function][]*ssa.Function, len(fns)),
+		syncCallers:     make(map[*ssa.Function][]*ssa.Function, len(fns)),
+		goTargets:       make(map[*ssa.Function][]*ssa.Function),
+		goSites:         make(map[*ssa.Function][]ssa.Instruction),
+		repeatedTargets: make(map[*ssa.Function]bool),
+		escaped:         make(map[*ssa.Function]bool),
+	}
+	addSync := func(caller, callee *ssa.Function) {
+		if !inPkg[callee] {
+			return
+		}
+		if !slices.Contains(cg.syncCallees[caller], callee) {
+			cg.syncCallees[caller] = append(cg.syncCallees[caller], callee)
+		}
+		if !slices.Contains(cg.syncCallers[callee], caller) {
+			cg.syncCallers[callee] = append(cg.syncCallers[callee], caller)
+		}
+	}
+	addGo := func(caller, callee *ssa.Function, ins ssa.Instruction) {
+		if !inPkg[callee] {
+			return
+		}
+		if !slices.Contains(cg.goTargets[caller], callee) {
+			cg.goTargets[caller] = append(cg.goTargets[caller], callee)
+		}
+		cg.goSites[callee] = append(cg.goSites[callee], ins)
+	}
+	for _, fn := range fns {
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			if sp, ok := st.spawnOf(fn, ins); ok {
+				targets, _ := st.calledFunctions(fn, sp.fn)
+				for _, t := range targets {
+					if !inPkg[t.fn] {
+						continue
+					}
+					if sp.Repeated {
+						cg.repeatedTargets[t.fn] = true
+					} else {
+						addGo(fn, t.fn, ins)
+					}
+				}
+				return
+			}
+			switch x := ins.(type) {
+			case *ssa.Call:
+				cc := x.Common()
+				if cc.IsInvoke() {
+					return
+				}
+				if callee := cc.StaticCallee(); callee != nil {
+					addSync(fn, callee)
+					return
+				}
+				targets, _ := st.calledFunctions(fn, cc.Value)
+				for _, t := range targets {
+					addSync(fn, t.fn)
+				}
+			case *ssa.Defer:
+				cc := x.Common()
+				if cc.IsInvoke() {
+					return
+				}
+				if callee := cc.StaticCallee(); callee != nil {
+					addSync(fn, callee)
+					return
+				}
+				targets, _ := st.calledFunctions(fn, cc.Value)
+				for _, t := range targets {
+					addSync(fn, t.fn)
+				}
+			case *ssa.Store:
+				if f, ok := x.Val.(*ssa.Function); ok && inPkg[f] {
+					cg.escaped[f] = true
+				}
+			case *ssa.Return:
+				for _, r := range x.Results {
+					if f, ok := r.(*ssa.Function); ok && inPkg[f] {
+						cg.escaped[f] = true
+					}
+				}
+			}
+		})
+	}
+	return cg
+}
+
+// syncReachableFrom returns all functions reachable from start via synchronous calls.
+func (cg *atomicCallGraph) syncReachableFrom(start *ssa.Function) map[*ssa.Function]bool {
+	seen := map[*ssa.Function]bool{start: true}
+	queue := []*ssa.Function{start}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, nxt := range cg.syncCallees[cur] {
+			if !seen[nxt] {
+				seen[nxt] = true
+				queue = append(queue, nxt)
+			}
+		}
+	}
+	return seen
+}
+
+// syncAncestorsOf returns all functions that can reach target via synchronous calls.
+func (cg *atomicCallGraph) syncAncestorsOf(target *ssa.Function) map[*ssa.Function]bool {
+	seen := map[*ssa.Function]bool{target: true}
+	queue := []*ssa.Function{target}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, prev := range cg.syncCallers[cur] {
+			if !seen[prev] {
+				seen[prev] = true
+				queue = append(queue, prev)
+			}
+		}
+	}
+	return seen
+}
+
+// filterSingleWriterPlainReads exempts plain reads on an unexported struct field (with zero plain
+// writes and zero address escapes) when every atomic write to the field runs synchronously on the
+// same single-writer goroutine path as the plain read with no concurrent go/handler spawn reaching
+// any write.
+func (st *state) filterSingleWriterPlainReads(cg *atomicCallGraph, info *atomicLocInfo, reads []atomicAccess) []atomicAccess {
+	writeFns := map[*ssa.Function]bool{}
+	for _, aw := range info.atomicWrites {
+		if _, isGo := aw.ins.(*ssa.Go); isGo {
+			return reads
+		}
+		writeFns[aw.fn] = true
+	}
+
+	// Collect all functions that can synchronously reach at least one writeFn.
+	canReachWrite := map[*ssa.Function]bool{}
+	for wf := range writeFns {
+		for anc := range cg.syncAncestorsOf(wf) {
+			canReachWrite[anc] = true
+		}
+	}
+	// If any repeated handler can reach a write, no single-writer guarantee exists.
+	for fn := range canReachWrite {
+		if cg.repeatedTargets[fn] || cg.escaped[fn] {
+			return reads
+		}
+	}
+
+	isExportedFunc := func(fn *ssa.Function) bool {
+		if fn.Parent() != nil {
+			return false
+		}
+		obj, ok := fn.Object().(*types.Func)
+		return ok && obj.Exported()
+	}
+
+	// Check whether a single-writer synchronous root covers pr.fn and all writeFns.
+	isSingleWriterFor := func(pr atomicAccess) bool {
+		fa := unwrapFieldAddr(pr.addr)
+		if fa == nil {
+			return false
+		}
+		prPath, ok := pathOf(fa.X)
+		if !ok {
+			return false
+		}
+		// Any atomic write in pr.fn itself must target the same receiver path.
+		for _, aw := range info.atomicWrites {
+			if aw.fn == pr.fn {
+				awFA := unwrapFieldAddr(aw.addr)
+				if awFA == nil {
+					return false
+				}
+				awPath, ok := pathOf(awFA.X)
+				if !ok || awPath != prPath {
+					return false
+				}
+			}
+		}
+
+		// Find candidate synchronous ancestors of pr.fn that synchronously reach every writeFn.
+		ancs := cg.syncAncestorsOf(pr.fn)
+		for root := range ancs {
+			if isExportedFunc(root) {
+				continue
+			}
+			sub := cg.syncReachableFrom(root)
+			coversAll := true
+			for wf := range writeFns {
+				if !sub[wf] {
+					coversAll = false
+					break
+				}
+			}
+			if !coversAll {
+				continue
+			}
+			// No go statement inside root's synchronous subtree may reach any writeFn.
+			hasConcurrentSpawn := false
+			for fn := range sub {
+				for _, tgt := range cg.goTargets[fn] {
+					if canReachWrite[tgt] {
+						hasConcurrentSpawn = true
+						break
+					}
+				}
+				if hasConcurrentSpawn {
+					break
+				}
+			}
+			if hasConcurrentSpawn {
+				continue
+			}
+			// No function outside root's synchronous subtree (except a single non-repeated spawn
+			// of root itself) may reach writeFns.
+			externalOK := true
+			for wf := range writeFns {
+				for anc := range cg.syncAncestorsOf(wf) {
+					if sub[anc] {
+						continue
+					}
+					// anc is outside sub: only allowed if anc reaches wf solely through root,
+					// and is not exported/repeated.
+					if !ancs[anc] {
+						externalOK = false
+						break
+					}
+				}
+				if !externalOK {
+					break
+				}
+			}
+			if !externalOK {
+				continue
+			}
+			// Count go sites targeting any function in sub that can reach a write.
+			goCount := 0
+			for fn := range sub {
+				if !canReachWrite[fn] {
+					continue
+				}
+				for _, site := range cg.goSites[fn] {
+					// A go site targeting a non-root function inside sub means concurrent entry!
+					if fn != root {
+						externalOK = false
+						break
+					}
+					goCount++
+					_ = site
+				}
+				if !externalOK {
+					break
+				}
+			}
+			if !externalOK || goCount > 1 {
+				continue
+			}
+			// If root is started by a go statement, it must not also have other callers.
+			if goCount == 1 && len(cg.syncCallers[root]) > 0 {
+				continue
+			}
+			return true
+		}
+		return false
+	}
+
+	out := make([]atomicAccess, 0, len(reads))
+	for _, pr := range reads {
+		if !isSingleWriterFor(pr) {
+			out = append(out, pr)
+		}
+	}
+	return out
 }

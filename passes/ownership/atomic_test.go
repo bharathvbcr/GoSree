@@ -65,3 +65,11 @@ func TestAtomicDiscipline(t *testing.T) {
 		t.Errorf("Stats.Suppressed = %d, want 2", stats.Suppressed)
 	}
 }
+
+// TestAtomicSyncAndLocksetSAFE010 verifies pure-atomic local cells, atomic release-acquire
+// spin-wait joins, exact-count N-goroutine last-arriver atomic barriers, lazy lockset-aware DCL
+// plain-read exemptions, single-writer plain-read exemptions, and atomic-read + plain-write SAFE010.
+func TestAtomicSyncAndLocksetSAFE010(t *testing.T) {
+	t.Parallel()
+	analysistest.Run(t, analysistest.TestData(), ownership.Analyzer, "atomicsync")
+}
