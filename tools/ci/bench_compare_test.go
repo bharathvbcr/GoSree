@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -107,10 +108,101 @@ func TestBenchCompare(t *testing.T) {
 				if !strings.Contains(args, filepath.Join(results, set)+"/") {
 					t.Errorf("run %d of benchgate does not read the %s measurement: %s", i+1, set, args)
 				}
+				switch {
+				case strings.HasSuffix(args, "/delta.csv"):
+					if !strings.Contains(args, "-metric allocs/op=10 ") {
+						t.Errorf("run %d of benchgate (delta.csv) missing -metric allocs/op=10: %s", i+1, args)
+					}
+				case strings.HasSuffix(args, "/delta-rust.csv"):
+					if strings.Contains(args, "allocs/op") {
+						t.Errorf("run %d of benchgate (delta-rust.csv) must omit allocs/op: %s", i+1, args)
+					}
+				default:
+					t.Errorf("run %d of benchgate reads unexpected csv: %s", i+1, args)
+				}
 			}
 			if new := readFile(t, filepath.Join(results, "first", "new.txt")); strings.Contains(new, "old-") || strings.Count(new, "new-cap.test") != 8 {
 				t.Errorf("the first measurement of this revision is wrong:\n%s", new)
 			}
 		})
+	}
+}
+
+// parseAllocationGateCaps extracts -max Name=Limit entries from the
+// "go run ./tools/ci/benchgate allocs" command in a CI workflow file.
+func parseAllocationGateCaps(t *testing.T, workflow string) map[string]int {
+	t.Helper()
+	lines := strings.Split(workflow, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.Contains(line, "benchgate allocs") {
+			start = i
+			break
+		}
+	}
+	if start == -1 {
+		t.Fatal("benchgate allocs invocation not found in workflow")
+	}
+	var cmdLines []string
+	for i := start; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		cont := strings.HasSuffix(trimmed, `\`)
+		cmdLines = append(cmdLines, strings.TrimSpace(strings.TrimSuffix(trimmed, `\`)))
+		if !cont {
+			break
+		}
+	}
+	tokens := strings.Fields(strings.Join(cmdLines, " "))
+	caps := make(map[string]int)
+	for i := 0; i < len(tokens); i++ {
+		if tokens[i] != "-max" {
+			continue
+		}
+		if i+1 >= len(tokens) {
+			t.Fatalf("dangling -max flag in benchgate allocs command: %v", tokens)
+		}
+		i++
+		spec := tokens[i]
+		eq := strings.LastIndex(spec, "=")
+		if eq <= 0 || eq == len(spec)-1 {
+			t.Fatalf("malformed -max spec %q in workflow", spec)
+		}
+		name := spec[:eq]
+		limit, err := strconv.Atoi(spec[eq+1:])
+		if err != nil {
+			t.Fatalf("invalid -max limit in %q: %v", spec, err)
+		}
+		caps[name] = limit
+	}
+	return caps
+}
+
+func TestAllocationGateCapsInCIWorkflow(t *testing.T) {
+	repo, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wf := readFile(t, filepath.Join(repo, ".github/workflows/ci.yml"))
+	caps := parseAllocationGateCaps(t, wf)
+
+	// Tightened post-CallBytes ceilings for RustGusset benchmarks.
+	wantCeilings := map[string]int{
+		"SolveFrameFile/SolveFrame/RustGusset":                   2,
+		"SolveFrameFile/EndToEndSolve/RustGusset":                10,
+		"SolveFrameFile/ParallelSolveFrame/RustGusset":           2,
+		"SolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset":     2,
+		"SolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset": 2,
+		"SafeErrAnalyzer/LargePkg_200Funcs/SolveOnly/RustGusset": 6,
+		"SafeErrRealCorpusAB/SolveOnly/RustGusset":               80,
+	}
+	for name, ceiling := range wantCeilings {
+		got, ok := caps[name]
+		if !ok {
+			t.Errorf("Allocation gate missing -max cap for %s", name)
+			continue
+		}
+		if got > ceiling {
+			t.Errorf("Allocation gate cap for %s is %d, exceeds tightened ceiling %d", name, got, ceiling)
+		}
 	}
 }

@@ -705,15 +705,15 @@ jobs:
           go run ./tools/ci/benchgate allocs \
             -max BorrowMut=0 \
             -max Move=0 \
-            -max SolveFrameFile/SolveFrame/RustGusset=16 \
-            -max SolveFrameFile/EndToEndSolve/RustGusset=32 \
-            -max SolveFrameFile/ParallelSolveFrame/RustGusset=16 \
-            -max SolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset=8 \
-            -max SolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset=16 \
+            -max SolveFrameFile/SolveFrame/RustGusset=2 \
+            -max SolveFrameFile/EndToEndSolve/RustGusset=10 \
+            -max SolveFrameFile/ParallelSolveFrame/RustGusset=2 \
+            -max SolvePackageAB/TinyPkg_1Func/SolveFrame/RustGusset=2 \
+            -max SolvePackageAB/LargePkg_200Funcs/SolveFrame/RustGusset=2 \
             -max ShadowScan/N=100=400 \
-            -max SafeErrAnalyzer/LargePkg_200Funcs/SolveOnly/RustGusset=32 \
+            -max SafeErrAnalyzer/LargePkg_200Funcs/SolveOnly/RustGusset=6 \
             -max SafeErrAnalyzer/LargePkg_200Funcs/LowerOnly=20000 \
-            -max SafeErrRealCorpusAB/SolveOnly/RustGusset=256 \
+            -max SafeErrRealCorpusAB/SolveOnly/RustGusset=80 \
             new.txt
 
       - name: Fail when nothing was compared
