@@ -114,7 +114,7 @@ var (
 	corpusSectionToolingRE = regexp.MustCompile(`(?s)## 3\. Corpus Evaluation.*?(?:\n---|\z)`)
 	directivesVerbLineRE   = regexp.MustCompile(`(?m)^-\s*The verbs are\s+[^\n]+$`)
 
-	staleSpawnerTablePathRE = regexp.MustCompile("(?i)(?:table of spawn sites|spawner[s]?\\s+table|known spawners|curated table)[^\\n]{0,100}spawn\\.go")
+	staleSpawnerTablePathRE = regexp.MustCompile(`(?i)(?:table of spawn sites|spawner[s]?\s+table|known spawners|curated table)[^\n]{0,100}spawn\.go`)
 
 	cargoProfileReleaseRE       = regexp.MustCompile(`(?s)\[profile\.release\]\s*(.*?)(?:\n\[|\z)`)
 	staleOnlyPanicUnwindRE      = regexp.MustCompile(`(?i)sets\s+only\s+` + "`?panic\\s*=\\s*\"unwind\"`?")
@@ -1278,9 +1278,9 @@ func checkErrorDisciplineSolverDocs(errDoc string) []string {
 func TestDocDriftCodeDerivedGuardsDetectDrift(t *testing.T) {
 	t.Run("driver architecture drift", func(t *testing.T) {
 		base := map[string]string{
-			"README.md":                               "cmd/gosree uses unitchecker and a standalone driver.",
-			"PROJECT.md":                              "cmd/gosree uses unitchecker and a standalone driver.",
-			filepath.Join("docs", "ARCHITECTURE.md"):  "cmd/gosree uses unitchecker and a standalone driver.",
+			"README.md":                              "cmd/gosree uses unitchecker and a standalone driver.",
+			"PROJECT.md":                             "cmd/gosree uses unitchecker and a standalone driver.",
+			filepath.Join("docs", "ARCHITECTURE.md"): "cmd/gosree uses unitchecker and a standalone driver.",
 			filepath.Join("docs", "TOOLING_AND_ERASURE.md"): "cmd/gosree uses unitchecker and a standalone driver.",
 		}
 		if issues := checkDriverArchitectureDocs(base); len(issues) != 0 {
@@ -1314,10 +1314,10 @@ func TestDocDriftCodeDerivedGuardsDetectDrift(t *testing.T) {
 	t.Run("native build platform drift", func(t *testing.T) {
 		const tag = "(linux || darwin) && cgo"
 		base := map[string]string{
-			"README.md":                                  "Native builds require " + tag + ".",
-			"PROJECT.md":                                 "Native builds require " + tag + ".",
-			filepath.Join("docs", "ARCHITECTURE.md"):     "Native builds require " + tag + ".",
-			filepath.Join("docs", "ERROR_DISCIPLINE.md"): "Native builds require " + tag + ".",
+			"README.md":                              "Native builds require " + tag + ".",
+			"PROJECT.md":                             "Native builds require " + tag + ".",
+			filepath.Join("docs", "ARCHITECTURE.md"): "Native builds require " + tag + ".",
+			filepath.Join("docs", "ERROR_DISCIPLINE.md"):  "Native builds require " + tag + ".",
 			filepath.Join("tools", "docgen", "docgen.go"): "// derived from engine_unix.go",
 		}
 		if issues := checkNativeBuildPlatformDocs(base, tag); len(issues) != 0 {
