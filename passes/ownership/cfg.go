@@ -668,6 +668,9 @@ func tier1MayHaveUseAfter(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa
 		if _, dbg := ref.(*ssa.DebugRef); dbg {
 			continue
 		}
+		if isNonDereferencingUse(ref, w) {
+			continue
+		}
 		if g != nil && (g.inlinedMCs[ref] || g.inlineSites[ref] != nil && !g.inlineSites[ref].iterates(w)) {
 			continue
 		}
@@ -785,6 +788,9 @@ func useAfterForGraph(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Val
 			}
 			if _, isPhi := ins.(*ssa.Phi); !isPhi {
 				if _, dbg := ins.(*ssa.DebugRef); !dbg && !joins.skipInstrs[ins] && (joins.afterBarrier == nil || joins.afterBarrier(ins)) && usesValueWithBuf(ins, w, sc.opBuf) {
+					if isNonDereferencingUse(ins, w) {
+						continue
+					}
 					if skipUse != nil && skipUse(ins, w) {
 						continue
 					}
@@ -906,6 +912,9 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 			}
 			if _, isPhi := ins.(*ssa.Phi); !isPhi {
 				if _, dbg := ins.(*ssa.DebugRef); !dbg && !g.inlinedMCs[ins] && (g.inlineSites[ins] == nil || g.inlineSites[ins].iterates(w)) && !joins.skipInstrs[ins] && (joins.afterBarrier == nil || joins.afterBarrier(ins)) && usesValueWithBuf(ins, w, sc.opBuf) {
+					if isNonDereferencingUse(ins, w) {
+						continue
+					}
 					if skipUse != nil && skipUse(ins, w) {
 						continue
 					}
