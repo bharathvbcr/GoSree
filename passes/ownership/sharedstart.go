@@ -472,6 +472,33 @@ func (st *state) memoryOf(cell ssa.Value, p placeAccess) (out []memory, ok bool)
 				return nil, false
 			}
 			at = memory{t: s.Field(step.field).Type(), in: s, field: step.field, near: at.near}
+		case stepConstIndex, stepConstRange, stepLoopIndex:
+			switch u := at.t.Underlying().(type) {
+			case *types.Slice:
+				if p.headerOnly && step.kind == stepConstRange && i == len(p.steps)-1 {
+					break
+				}
+				if at.near || at.in != nil {
+					out = append(out, at)
+				}
+				if step.kind == stepConstRange && i < len(p.steps)-1 {
+					at = memory{t: u, element: true}
+				} else {
+					at = memory{t: u.Elem(), element: true}
+				}
+			case *types.Array:
+				if step.kind == stepConstRange {
+					if i < len(p.steps)-1 {
+						at = memory{t: types.NewSlice(u.Elem())}
+					} else {
+						at = memory{t: u.Elem(), element: true, near: at.near}
+					}
+				} else {
+					at = memory{t: u.Elem(), near: at.near}
+				}
+			default:
+				return nil, false
+			}
 		default:
 			return nil, false
 		}
