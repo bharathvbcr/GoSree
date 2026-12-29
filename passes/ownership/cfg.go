@@ -15,11 +15,47 @@ import (
 // cfgSeg is a contiguous slice [from, to) of instructions within a basic block in a virtual CFG
 // that splices virtually inlined closures into their enclosing function's CFG.
 type cfgSeg struct {
-	b       *ssa.BasicBlock
-	from    int
-	to      int
-	site    *inlineSite // non-nil when b.Instrs[to-1] is an inlined call
-	retSite *inlineSite // non-nil when b ends with a *ssa.Return of an inlined callee
+	b          *ssa.BasicBlock
+	from       int
+	to         int
+	site       *inlineSite // non-nil when b.Instrs[to-1] is an inlined call
+	retSite    *inlineSite // non-nil when b ends with a *ssa.Return of an inlined callee
+	recoverSeg int         // segment ID of enclosing fn.Recover when this segment may panic, else -1
+}
+
+// mayPanic reports whether ins can trigger a runtime panic.
+func mayPanic(g *graph, ins ssa.Instruction) bool {
+	switch ins := ins.(type) {
+	case *ssa.Panic, *ssa.Send, *ssa.Store, *ssa.IndexAddr, *ssa.Index, *ssa.Slice,
+		*ssa.MakeSlice, *ssa.MakeChan, *ssa.MapUpdate:
+		return true
+	case *ssa.UnOp:
+		return ins.Op == token.MUL
+	case *ssa.TypeAssert:
+		return !ins.CommaOk
+	case *ssa.BinOp:
+		if ins.Op != token.QUO && ins.Op != token.REM {
+			return false
+		}
+		if t := ins.Type(); t != nil {
+			if b, ok := t.Underlying().(*types.Basic); ok {
+				return b.Info()&types.IsInteger != 0
+			}
+		}
+		return true
+	case *ssa.Call:
+		return g == nil || g.inlineSites[ins] == nil
+	}
+	return false
+}
+
+func segMayPanicFrom(g *graph, seg cfgSeg, from int) bool {
+	for i := from; i < seg.to; i++ {
+		if mayPanic(g, seg.b.Instrs[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 // cfgReach stores precomputed per-block (or per-segment, when closures are virtually inlined)
@@ -85,14 +121,14 @@ func buildVirtualCFGReach(g *graph) *cfgReach {
 			for i, ins := range b.Instrs {
 				if site := g.inlineSites[ins]; site != nil {
 					id := len(segs)
-					segs = append(segs, cfgSeg{b: b, from: start, to: i + 1, site: site})
+					segs = append(segs, cfgSeg{b: b, from: start, to: i + 1, site: site, recoverSeg: -1})
 					blockSegs[b] = append(blockSegs[b], id)
 					callSeg[ins] = id
 					start = i + 1
 				}
 			}
 			id := len(segs)
-			seg := cfgSeg{b: b, from: start, to: len(b.Instrs)}
+			seg := cfgSeg{b: b, from: start, to: len(b.Instrs), recoverSeg: -1}
 			if retSite != nil && len(b.Instrs) > 0 {
 				if _, isRet := b.Instrs[len(b.Instrs)-1].(*ssa.Return); isRet {
 					seg.retSite = retSite
@@ -115,6 +151,26 @@ func buildVirtualCFGReach(g *graph) *cfgReach {
 			}
 		}
 		segSuccs[from] = append(segSuccs[from], to)
+	}
+
+	fnMayRecover := make(map[*ssa.Function]bool, len(g.inlinedFuncs))
+	for _, fn := range g.inlinedFuncs {
+		if fn.Recover != nil {
+			fnMayRecover[fn] = mayRecover(fn)
+		}
+	}
+	fnRecoverSeg := make(map[*ssa.Function]int, len(g.inlinedFuncs))
+	for _, fn := range g.inlinedFuncs {
+		rSeg := -1
+		for cur := fn; g.inlineCallee[cur] != nil; cur = g.inlineCallee[cur].call.Parent() {
+			if cur.Recover != nil && fnMayRecover[cur] {
+				if rIDs := blockSegs[cur.Recover]; len(rIDs) > 0 {
+					rSeg = rIDs[0]
+				}
+				break
+			}
+		}
+		fnRecoverSeg[fn] = rSeg
 	}
 
 	for id, seg := range segs {
@@ -168,21 +224,17 @@ func buildVirtualCFGReach(g *graph) *cfgReach {
 				}
 			}
 		default:
-			if _, ok := lastInstr(seg.b).(*ssa.Panic); ok {
-				// The panic ends at the first call around it, of an inlined literal, that has a deferred call and so
-				// may recover. The function around that call goes on after it.
-				for fn := seg.b.Parent(); g.inlineCallee[fn] != nil; fn = g.inlineCallee[fn].call.Parent() {
-					if fn.Recover != nil {
-						addEdge(id, blockSegs[fn.Recover][0])
-						break
-					}
-				}
-			}
 			for _, succ := range seg.b.Succs {
 				if succIDs := blockSegs[succ]; len(succIDs) > 0 {
 					addEdge(id, succIDs[0])
 				}
 			}
+		}
+		// Any runtime may-panic instruction inside an inlined literal can transfer control to the
+		// nearest enclosing inlined literal that defers a call able to recover.
+		if rSeg, ok := fnRecoverSeg[seg.b.Parent()]; ok && rSeg >= 0 && seg.b != segs[rSeg].b && segMayPanicFrom(g, seg, seg.from) {
+			segs[id].recoverSeg = rSeg
+			addEdge(id, rSeg)
 		}
 	}
 
@@ -904,6 +956,11 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 					break
 				}
 			}
+			if seg.recoverSeg >= 0 && mayPanic(g, ins) {
+				if sc.markVisitedIdx(seg.recoverSeg, it.slot()) {
+					sc.queue = append(sc.queue, useAfterItem{seg: seg.recoverSeg, from: cfg.segs[seg.recoverSeg].from, synced: it.synced, again: it.again})
+				}
+			}
 			if _, isPhi := ins.(*ssa.Phi); !isPhi {
 				if _, dbg := ins.(*ssa.DebugRef); !dbg && !g.inlinedMCs[ins] && (g.inlineSites[ins] == nil || g.inlineSites[ins].iterates(w)) && !joins.skipInstrs[ins] && (joins.afterBarrier == nil || joins.afterBarrier(ins)) && usesValueWithBuf(ins, w, sc.opBuf) {
 					if skipUse != nil && skipUse(ins, w) {
@@ -932,14 +989,6 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 			continue
 		}
 		if seg.site == nil && seg.retSite == nil {
-			if _, panics := lastInstr(seg.b).(*ssa.Panic); panics {
-				for _, succSeg := range cfg.segSuccs[it.seg] {
-					if sc.markVisitedIdx(succSeg, it.slot()) {
-						sc.queue = append(sc.queue, useAfterItem{seg: succSeg, from: cfg.segs[succSeg].from, synced: it.synced, again: it.again})
-					}
-				}
-				continue
-			}
 			for si, succ := range seg.b.Succs {
 				if iff, ok := lastInstr(seg.b).(*ssa.If); ok && joins.instrs[iff] {
 					_, negated := unwrapBoolCond(iff.Cond)
@@ -992,6 +1041,9 @@ func useAfterVirtual(g *graph, s ssa.Instruction, cb *ssa.BasicBlock, w ssa.Valu
 			}
 		}
 		for _, succSeg := range cfg.segSuccs[it.seg] {
+			if succSeg == seg.recoverSeg {
+				continue
+			}
 			if seg.retSite != nil && seg.retSite.isRange {
 				if p, isParam := w.(*ssa.Parameter); isParam && p.Parent() == seg.retSite.callee {
 					if entryIDs := cfg.blockSegs[seg.retSite.callee.Blocks[0]]; len(entryIDs) > 0 && succSeg == entryIDs[0] {

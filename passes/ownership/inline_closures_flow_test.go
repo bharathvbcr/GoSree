@@ -54,6 +54,12 @@ func TestInlinedFlowKeepsRaces(t *testing.T) {
 func recovers() { t := &T{}; func() { defer func() { recover() }(); ch <- t; panic("x") }(); t.N = 1 } // race
 func recoversLoop() { t := &T{}; func() { defer func() { recover() }(); for range seq { ch <- t; panic("a") } }(); t.N = 1 } // race
 func recoverUse() { t := &T{}; func() { defer func() { recover(); t.N = 2 }(); ch <- t; panic("x") }() } // race
+func recoversSendLoop() { var v int; c := make(chan int); go func() { v = 1; close(c) }(); func() { defer func() { recover() }(); for { c <- 0 } }(); v = 2; _ = v } // race
+func recoversDerefLoop(p *int) { var v int; go func() { v = 1 }(); func() { defer func() { recover() }(); for { _ = *p } }(); v = 2; _ = v } // race
+func recoversIndexLoop(s []int) { var v int; go func() { v = 1 }(); func() { defer func() { recover() }(); for { _ = s[0] } }(); v = 2; _ = v } // race
+func recoversCallLoop(f func()) { var v int; go func() { v = 1 }(); func() { defer func() { recover() }(); for { f() } }(); v = 2; _ = v } // race
+func recoversNestedDeref(p *int) { var v int; go func() { v = 1 }(); func() { defer func() { recover() }(); func() { for { _ = *p } }() }(); v = 2; _ = v } // race
+func recoversNestedThroughUnlock(p *int) { var mu sync.Mutex; var v int; go func() { v = 1 }(); func() { defer func() { recover() }(); func() { mu.Lock(); defer mu.Unlock(); for { _ = *p } }() }(); v = 2; _ = v } // race
 func deferSend() { t := &T{}; func() { defer func() { ch <- t }() }(); t.N = 1 } // race
 func deferUse() { t := &T{}; func() { defer use(t); ch <- t }() } // race
 func deferUseOuter() { t := &T{}; defer use(t); func() { ch <- t }() } // race
@@ -102,6 +108,9 @@ func joinsInside() { t := &T{}; func() { var wg sync.WaitGroup; wg.Go(func() { t
 func joinsInBody() { t := &T{}; for range seq { var wg sync.WaitGroup; wg.Go(func() { t.N++ }); wg.Wait() } }
 func joinInside() { t := &T{}; done := make(chan struct{}); go func() { t.N++; close(done) }(); func() { <-done; t.N++ }() }
 func beforeBarrier() { t := &T{}; start := make(chan struct{}); go func() { <-start; t.N++ }(); func() { t.N = 2 }(); close(start) }
+func unlockNoRecoverSend() { var mu sync.Mutex; c := make(chan int); t := &T{}; func() { mu.Lock(); defer mu.Unlock(); ch <- t; for { c <- 0 } }(); t.N = 1 }
+func unlockNoRecoverDeref(p *int) { var mu sync.Mutex; t := &T{}; func() { mu.Lock(); defer mu.Unlock(); ch <- t; for { _ = *p } }(); t.N = 1 }
+func unlockNoRecoverPanic() { var mu sync.Mutex; t := &T{}; func() { mu.Lock(); defer mu.Unlock(); ch <- t; panic("x") }(); t.N = 1 }
 `)
 }
 
