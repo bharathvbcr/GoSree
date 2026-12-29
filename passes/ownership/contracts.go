@@ -708,7 +708,7 @@ type contractIndex struct {
 	directPublish     map[*ssa.Function][]pubArgSpec
 	// contextReturn records (param, result) pairs for local helpers whose published parameter
 	// flows only into a derived context.Context or *http.Request returned at result.
-	contextReturn     map[*ssa.Function][]ParamPair
+	contextReturn map[*ssa.Function][]ParamPair
 	// freePublish holds, for a closure, the captured variables whose value it publishes when it
 	// is called, by itself or through a closure it makes and calls. argIdx is the index of the
 	// free variable. A call of the closure is a publish of the variable, in the function that

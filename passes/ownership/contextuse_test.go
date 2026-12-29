@@ -1198,4 +1198,3 @@ func TimeoutHandlerFails(w http.ResponseWriter, r *http.Request, h http.Handler)
 	defer cleanup()
 	analysistest.Run(t, dir, ownership.Analyzer, "mw", "ext", "caller")
 }
-

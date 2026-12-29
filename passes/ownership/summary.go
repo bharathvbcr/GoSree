@@ -1139,7 +1139,7 @@ type summary struct {
 	links []Link
 	// leftOut are those that it joins by calls of interface methods, all of which are known. They are not in links
 	// (graph.leaveOut).
-	leftOut      []Link
+	leftOut       []Link
 	acquires      []acquire
 	callForwards  []CallForwardRule
 	contextReturn []ParamPair
