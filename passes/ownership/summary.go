@@ -2190,13 +2190,16 @@ func (st *state) computeSummaries(fns []*ssa.Function) {
 		var next *summary
 		if iters[fn] > summaryIterBudget {
 			next = pessimistic
+			delete(st.graphs, fn)
 			st.budgets.SummaryIterCuts++
 			st.report(fn.Pos(), TransferCut, fmt.Sprintf(
 				"what %s does with its arguments did not settle in %d rounds, so its callers are checked as if it could do anything with them, and an argument it gives to another goroutine is not reported at the call",
 				calleeName(fn), summaryIterBudget))
 		} else {
 			st.sumFor = fn
-			next = summarise(fn, st.buildGraph(fn), st)
+			g := st.buildGraph(fn)
+			st.graphs[fn] = g
+			next = summarise(fn, g, st)
 			st.sumFor = nil
 		}
 		if !sameSummary(st.sums[fn], next) {

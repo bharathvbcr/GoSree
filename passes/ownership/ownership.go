@@ -37,6 +37,7 @@ import (
 
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/kinds"
+	"github.com/bharathvbcr/gosree/internal/scope"
 	"github.com/bharathvbcr/gosree/internal/spawners"
 	"github.com/bharathvbcr/gosree/internal/ssautil"
 )
@@ -306,6 +307,12 @@ type state struct {
 
 	// ifaceContracts caches InterfaceFact for local and imported named interfaces.
 	ifaceContracts map[*types.TypeName]*InterfaceFact
+	// localIfaceReaders records functions whose buildGraph queried a local named interface
+	// contract during computeSummaries, so only affected graphs are invalidated after
+	// buildLocalInterfaceContracts populates st.ifaceContracts.
+	localIfaceReaders map[*types.TypeName]map[*ssa.Function]bool
+	// summaryOnly is true when running on a non-root dependency solely to export facts.
+	summaryOnly bool
 	// ifaceEffects caches the promises of other packages' interface methods; nil for none.
 	ifaceEffects map[*types.Func]*annot.IfaceEffect
 	// These cache strictSummary, strictGraph, needsStrict and literalEffect.
@@ -445,8 +452,9 @@ func run(pass *analysis.Pass) (any, error) {
 
 		suppressed: map[reportKey]bool{},
 
-		graphs:    map[*ssa.Function]*graph{},
-		joinCache: map[joinKey]joinSet{},
+		graphs:      map[*ssa.Function]*graph{},
+		joinCache:   map[joinKey]joinSet{},
+		summaryOnly: scope.SummaryOnly(pass.Pkg),
 	}
 	if err := checkCallTablesAt(pass.Pkg, passGoVersion(pass)); err != nil {
 		return nil, err
@@ -477,10 +485,14 @@ func run(pass *analysis.Pass) (any, error) {
 	st.contracts = st.buildContractIndex(fns)
 	st.computeSummaries(fns)
 	st.buildLocalInterfaceContracts()
+	st.invalidateIfaceContractGraphs()
 	st.collectGlobalMutations(fns)
 	st.validateFrozenGlobals()
 	st.validateFrozenFuncs(fns)
 	st.exportFacts(fns)
+	if st.summaryOnly {
+		return st.stats, nil
+	}
 
 	inlined := map[*ssa.Function]bool{}
 	for _, fn := range fns {
@@ -731,6 +743,22 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 	st.exportGlobalFacts()
 }
 
+// invalidateIfaceContractGraphs drops cached graphs from computeSummaries for any function that
+// queried a local named interface which gained a non-empty contract in buildLocalInterfaceContracts.
+func (st *state) invalidateIfaceContractGraphs() {
+	if len(st.ifaceContracts) == 0 || len(st.localIfaceReaders) == 0 {
+		return
+	}
+	for tn, f := range st.ifaceContracts {
+		if f == nil || len(f.Methods) == 0 {
+			continue
+		}
+		for fn := range st.localIfaceReaders[tn] {
+			delete(st.graphs, fn)
+		}
+	}
+}
+
 func (st *state) buildLocalInterfaceContracts() {
 	st.ifaceContracts = map[*types.TypeName]*InterfaceFact{}
 	if st.pass == nil || st.pass.Pkg == nil || st.ssa == nil || st.ssa.Pkg == nil || st.ssa.Pkg.Prog == nil {
@@ -739,10 +767,33 @@ func (st *state) buildLocalInterfaceContracts() {
 	scope := st.pass.Pkg.Scope()
 	names := scope.Names()
 	sort.Strings(names)
-	var concreteTypes []types.Type
-	if st.contracts != nil {
+	type concreteEntry struct {
+		typ  types.Type
+		mset *types.MethodSet
+	}
+	var entries []concreteEntry
+	var byMethod map[string][]int
+	if st.contracts != nil && len(st.contracts.localNamedTypes) > 0 {
+		entries = make([]concreteEntry, 0, len(st.contracts.localNamedTypes)*2)
+		byMethod = make(map[string][]int)
+		addConcrete := func(ct types.Type) {
+			mset := st.ssa.Pkg.Prog.MethodSets.MethodSet(ct)
+			if mset.Len() == 0 {
+				return
+			}
+			idx := len(entries)
+			entries = append(entries, concreteEntry{typ: ct, mset: mset})
+			for j := range mset.Len() {
+				mName := mset.At(j).Obj().Name()
+				list := byMethod[mName]
+				if len(list) == 0 || list[len(list)-1] != idx {
+					byMethod[mName] = append(list, idx)
+				}
+			}
+		}
 		for _, named := range st.contracts.localNamedTypes {
-			concreteTypes = append(concreteTypes, named, types.NewPointer(named))
+			addConcrete(named)
+			addConcrete(types.NewPointer(named))
 		}
 	}
 	for _, name := range names {
@@ -754,9 +805,33 @@ func (st *state) buildLocalInterfaceContracts() {
 		if !ok || iface.NumMethods() == 0 {
 			continue
 		}
-		methods := make([]InterfaceMethodFact, 0, iface.NumMethods())
+		nMethods := iface.NumMethods()
+		var impls []concreteEntry
+		if len(entries) > 0 {
+			var smallest []int
+			for i := range nMethods {
+				cands := byMethod[iface.Method(i).Name()]
+				if len(cands) == 0 {
+					smallest = nil
+					break
+				}
+				if smallest == nil || len(cands) < len(smallest) {
+					smallest = cands
+				}
+			}
+			for _, idx := range smallest {
+				e := entries[idx]
+				if e.mset.Len() < nMethods {
+					continue
+				}
+				if types.Implements(e.typ, iface) {
+					impls = append(impls, e)
+				}
+			}
+		}
+		methods := make([]InterfaceMethodFact, 0, nMethods)
 		hasAny := false
-		for i := range iface.NumMethods() {
+		for i := range nMethods {
 			m := iface.Method(i)
 			sig, ok := m.Type().(*types.Signature)
 			if !ok {
@@ -779,11 +854,8 @@ func (st *state) buildLocalInterfaceContracts() {
 			for _, h := range st.ix.IfaceHolds[m.Origin()] {
 				addHold(h)
 			}
-			for _, ct := range concreteTypes {
-				if !types.Implements(ct, iface) {
-					continue
-				}
-				sel := st.ssa.Pkg.Prog.MethodSets.MethodSet(ct).Lookup(m.Pkg(), m.Name())
+			for _, e := range impls {
+				sel := e.mset.Lookup(m.Pkg(), m.Name())
 				if sel == nil {
 					continue
 				}
@@ -986,6 +1058,9 @@ func (st *state) report(pos token.Pos, cat, msg string) {
 // package clause, says so, and keeps its message in its key, since that position does not tell two
 // findings apart.
 func (st *state) reportRelated(pos token.Pos, cat, msg string, related []analysis.RelatedInformation) {
+	if st.summaryOnly {
+		return
+	}
 	located := pos.IsValid()
 	if !located {
 		where := "the transfer that causes it"

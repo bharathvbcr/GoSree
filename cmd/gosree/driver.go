@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"go/types"
 	"io"
 	"log"
 	"os"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/bharathvbcr/gosree/internal/goload"
 	"github.com/bharathvbcr/gosree/internal/pipeline"
+	"github.com/bharathvbcr/gosree/internal/scope"
 )
 
 // runStandalone executes gosree in standalone mode using goload.Load (with explicit BuildFlags
@@ -232,6 +234,13 @@ Run '%[1]s help' for more detail,
 	if dbg('v') {
 		log.Printf("building graph of analysis passes")
 	}
+	rootPkgs := make([]*types.Package, 0, len(initial))
+	for _, p := range initial {
+		if p.Types != nil {
+			rootPkgs = append(rootPkgs, p.Types)
+		}
+	}
+	defer scope.SetTargetPackages(rootPkgs)()
 	graph, err := checker.Analyze(selected, initial, opts)
 	if err != nil {
 		log.Print(err)
