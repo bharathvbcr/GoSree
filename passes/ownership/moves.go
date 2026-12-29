@@ -264,8 +264,9 @@ func (st *state) carriesSyncValue(fn *ssa.Function, v ssa.Value) bool {
 	if fn == nil || !types.IsInterface(t) {
 		return false
 	}
-	concretes, incomplete := st.ask().resolveInterfaceTypes(fn, v)
-	if incomplete || len(concretes) == 0 {
+	q := st.ask()
+	concretes, incomplete := q.resolveInterfaceTypes(fn, v)
+	if q.cut || incomplete || len(concretes) == 0 {
 		return false
 	}
 	for _, ct := range concretes {
