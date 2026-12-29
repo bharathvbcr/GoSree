@@ -1261,6 +1261,10 @@ func cellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bool) bo
 	if isStructOrStructPtr(elem) {
 		return structCellGroupIsFinal(st, comp, inComp)
 	}
+	switch elem.Underlying().(type) {
+	case *types.Array, *types.Slice:
+		return structCellGroupIsFinal(st, comp, inComp)
+	}
 	return false
 }
 
@@ -1466,6 +1470,47 @@ func structCellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bo
 			}
 			rootPointeeAlloc = pa
 		}
+	case *types.Slice:
+		// Fresh single-definition slice cell (e.g., a := make([]T, N)).
+		if len(u.wholeStores) != 1 {
+			return false
+		}
+		pa, ok := exclusiveFreshFieldValue(u.wholeStores[0].Val, u.wholeStores[0], u.captures[0].mc)
+		if !ok {
+			return false
+		}
+		rootPointeeAlloc = pa
+		if typeMayHoldPointer(et.Elem(), nil) {
+			// If a builtin copy writes foreign pointers into the slice and any closure reads or
+			// dereferences through a pointer element, conservatively reject.
+			for _, acc := range u.accesses {
+				if !acc.written {
+					continue
+				}
+				c, isCall := acc.anchor.(*ssa.Call)
+				if !isCall {
+					continue
+				}
+				if bi, isBI := c.Call.Value.(*ssa.Builtin); isBI && bi.Name() == "copy" {
+					for _, cap1 := range u.captures {
+						for _, cp := range cap1.proj.places {
+							if !cp.written {
+								return false
+							}
+							for _, st := range cp.steps {
+								if st.kind == stepPlaceDeref {
+									return false
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	case *types.Array:
+		if len(u.wholeStores) > 0 && typeMayHoldPointer(et.Elem(), nil) {
+			return false
+		}
 	case *types.Struct:
 		if !st.cls.Shareable(elem) {
 			for _, ws := range u.wholeStores {
@@ -1480,7 +1525,7 @@ func structCellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bo
 				// Find all field-header stores to this non-Shareable field and verify each stores
 				// an exclusive fresh value.
 				for _, acc := range u.accesses {
-					if !acc.written || len(acc.steps) != 1 || acc.steps[0].deref || acc.steps[0].field != fIdx {
+					if !acc.written || len(acc.steps) != 1 || acc.steps[0].kind != stepPlaceField || acc.steps[0].field != fIdx {
 						continue
 					}
 					stIns, ok := acc.anchor.(*ssa.Store)
@@ -1563,7 +1608,7 @@ func structCellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bo
 			if rootPointeeAlloc != nil && reachableWithoutKill(cap1.mc, cap1.mc, rootPointeeAlloc) {
 				return false
 			}
-			if len(cp.steps) > 0 && !cp.steps[0].deref {
+			if len(cp.steps) > 0 && cp.steps[0].kind == stepPlaceField {
 				if pa := pointeeAllocs[cp.steps[0].field]; pa != nil && reachableWithoutKill(cap1.mc, cap1.mc, pa) {
 					return false
 				}
@@ -1585,6 +1630,34 @@ func structCellGroupIsFinal(st *state, comp []ssa.Value, inComp map[ssa.Value]bo
 					}
 				}
 			}
+		}
+	}
+
+	// For array and slice cells, only mark final when there is at least one post-capture parent
+	// access or sibling capture; a write-only result slice with no post-capture parent use needs
+	// no finalCells exemption and must remain visible to read-only sharing checks.
+	switch elem.Underlying().(type) {
+	case *types.Slice, *types.Array:
+		hasPostCaptureOrSibling := len(u.captures) > 1
+		if !hasPostCaptureOrSibling {
+			cap0 := u.captures[0]
+			for _, pa := range u.accesses {
+				if pa.anchor == nil {
+					continue
+				}
+				if alloc, isAlloc := cap0.binding.(*ssa.Alloc); isAlloc {
+					if reachableWithoutKill(cap0.mc, pa.anchor, alloc) {
+						hasPostCaptureOrSibling = true
+						break
+					}
+				} else if ssautil.ReachableAfter(cap0.mc)(pa.anchor) {
+					hasPostCaptureOrSibling = true
+					break
+				}
+			}
+		}
+		if !hasPostCaptureOrSibling {
+			return false
 		}
 	}
 	return true
