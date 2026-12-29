@@ -219,6 +219,52 @@ A-4,1000,1%,9000,1%,+800.00%,p=0.000 n=8
 	}
 }
 
+func TestRegressDetectsAllocsRegressionWhenBytesWithinThreshold(t *testing.T) {
+	metrics := map[string]float64{
+		"sec/op":      10,
+		"B/op":        10,
+		"allocs/op":   10,
+		"rust-live-B": 10,
+	}
+	in := csvHeader + `SolveFrameFile/SolveFrame/RustGusset-4,1.0,2%,1.01,2%,~,p=0.500 n=8
+BorrowMut-4,5e-10,1%,5e-10,1%,~,p=1.000 n=8
+
+,old.txt,,new.txt,,,
+,B/op,CI,B/op,CI,vs base,P
+SolveFrameFile/SolveFrame/RustGusset-4,1000,1%,1050,1%,+5.00%,p=0.000 n=8
+BorrowMut-4,0,0%,0,0%,~,p=1.000 n=8
+
+,old.txt,,new.txt,,,
+,allocs/op,CI,allocs/op,CI,vs base,P
+SolveFrameFile/SolveFrame/RustGusset-4,1,0%,2,0%,+100.00%,p=0.000 n=8
+BorrowMut-4,0,0%,0,0%,~,p=1.000 n=8
+
+,old.txt,,new.txt,,,
+,rust-live-B,CI,rust-live-B,CI,vs base,P
+SolveFrameFile/SolveFrame/RustGusset-4,6864,0%,6864,0%,~,p=1.000 n=8
+BorrowMut-4,0,0%,0,0%,~,p=1.000 n=8
+`
+	err := checkRegress(strings.NewReader(in), metrics, 8, nil, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "SolveFrameFile/SolveFrame/RustGusset-4 [allocs/op]") || !strings.Contains(err.Error(), "+100.00%") {
+		t.Fatalf("allocs/op regression with B/op within 10%% passed: %v", err)
+	}
+	if strings.Contains(err.Error(), "[B/op]") {
+		t.Errorf("B/op within 10%% should not fail, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "BorrowMut-4") {
+		t.Errorf("zero-alloc benchmark staying at 0 should not fail, got: %v", err)
+	}
+
+	fromZero := strings.Replace(in,
+		"SolveFrameFile/SolveFrame/RustGusset-4,1,0%,2,0%,+100.00%,p=0.000 n=8\nBorrowMut-4,0,0%,0,0%,~,p=1.000 n=8",
+		"SolveFrameFile/SolveFrame/RustGusset-4,1,0%,1,0%,~,p=1.000 n=8\nBorrowMut-4,0,0%,1,0%,?,p=0.000 n=8",
+		1)
+	err = checkRegress(strings.NewReader(fromZero), metrics, 8, nil, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "BorrowMut-4 [allocs/op]: went from 0 to 1") {
+		t.Fatalf("allocs/op growth from 0 passed: %v", err)
+	}
+}
+
 // benchstat prints "?" for a change from 0. That row must fail with a clear reason, and
 // neither it nor another unreadable row may hide the failures after it.
 func TestRegressReportsGrowthFromZeroWithTheOtherFailures(t *testing.T) {

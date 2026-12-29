@@ -60,6 +60,7 @@ compare() {
     -min-samples "$rounds" \
     -metric sec/op=10 \
     -metric B/op=10 \
+    -metric allocs/op=10 \
     -metric rust-live-B=10 \
     "$out/delta.csv" || bad=1
   go run ./tools/ci/benchgate regress \
