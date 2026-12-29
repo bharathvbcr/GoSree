@@ -35,6 +35,9 @@ type capContract struct {
 	// (SAFE005), so referencing a proven init-only immutable package variable inside the published
 	// value cannot race with readers or other goroutines.
 	freezesToImm bool
+	// contextReturn says the published argument flows into a returned context.Context or
+	// *http.Request whose single-goroutine lifetime can be checked at the caller (contextuse.go).
+	contextReturn bool
 	// shareableResults lists result indices whose returned values are proven safe to share across
 	// goroutines by the standard-library constructor's contract (e.g. context.Background,
 	// context.WithCancel, net.Listen), replacing blanket type-name overrides.
@@ -190,7 +193,8 @@ var capContracts = map[string]capContract{
 	// (keptInContext).
 	"context.WithValue": {
 		publishArgs:      []int{2},
-		what:             "stored in shared context.Context via context.WithValue",
+		what:             contextWithValueWhat,
+		contextReturn:    true,
 		shareableResults: []int{0},
 		displayName:      "context.WithValue",
 	},
@@ -507,10 +511,13 @@ func unwrapPublishedArg(v ssa.Value) ssa.Value {
 	}
 }
 
+const contextWithValueWhat = "stored in shared context.Context via context.WithValue"
+
 type pubArgSpec struct {
 	argIdx             int
 	what               string
 	freezesToImm       bool
+	contextReturn      bool
 	delegatedToCallers bool
 }
 
@@ -699,6 +706,9 @@ type contractIndex struct {
 	callForwards      map[*ssa.Function][]callForwardRule
 	retForwards       map[*ssa.Function][]retForwardRule
 	directPublish     map[*ssa.Function][]pubArgSpec
+	// contextReturn records (param, result) pairs for local helpers whose published parameter
+	// flows only into a derived context.Context or *http.Request returned at result.
+	contextReturn     map[*ssa.Function][]ParamPair
 	// freePublish holds, for a closure, the captured variables whose value it publishes when it
 	// is called, by itself or through a closure it makes and calls. argIdx is the index of the
 	// free variable. A call of the closure is a publish of the variable, in the function that
@@ -780,6 +790,7 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 		callForwards:      map[*ssa.Function][]callForwardRule{},
 		retForwards:       map[*ssa.Function][]retForwardRule{},
 		directPublish:     map[*ssa.Function][]pubArgSpec{},
+		contextReturn:     map[*ssa.Function][]ParamPair{},
 		freePublish:       map[*ssa.Function][]pubArgSpec{},
 		directSharedRet:   map[*ssa.Function]string{},
 		directFreshRet:    map[*ssa.Function]bool{},
@@ -980,17 +991,23 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 		specs := into[fn]
 		for i := range specs {
 			if specs[i].argIdx == spec.argIdx {
+				changed := false
 				if specs[i].freezesToImm && !spec.freezesToImm {
 					specs[i].freezesToImm = false
-					return true
+					changed = true
 				}
-				return false
+				if specs[i].contextReturn && !spec.contextReturn {
+					specs[i].contextReturn = false
+					changed = true
+				}
+				return changed
 			}
 		}
 		into[fn] = append(specs, pubArgSpec{
-			argIdx:       spec.argIdx,
-			what:         spec.what,
-			freezesToImm: spec.freezesToImm,
+			argIdx:        spec.argIdx,
+			what:          spec.what,
+			freezesToImm:  spec.freezesToImm,
+			contextReturn: spec.contextReturn,
 		})
 		return true
 	}
@@ -1218,7 +1235,189 @@ func (st *state) buildContractIndex(fns []*ssa.Function) *contractIndex {
 		}
 	}
 
+	st.computeContextReturns(fns)
 	return ci
+}
+
+// computeContextReturns finds local helpers whose published parameters flow only into a derived
+// context.Context or *http.Request returned from the helper, with every other use staying on one
+// goroutine. It runs to a fixpoint so chained wrappers (e.g. WithLogEntry2 -> WithLogEntry)
+// propagate their context-return summaries.
+func (st *state) computeContextReturns(fns []*ssa.Function) {
+	ci := st.contracts
+	if ci == nil {
+		return
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, fn := range fns {
+			bodyFn := canonicalBodyFn(fn)
+			if len(bodyFn.Blocks) == 0 || len(ci.directPublish[bodyFn]) == 0 {
+				continue
+			}
+			for _, dp := range ci.directPublish[bodyFn] {
+				eligible := true
+				var retSet []int
+				ssautil.ForEachInstr(bodyFn, func(ins ssa.Instruction) {
+					if !eligible {
+						return
+					}
+					cIns, ok := ins.(ssa.CallInstruction)
+					if !ok {
+						return
+					}
+					cc := cIns.Common()
+					rc, hasContract, cut := st.resolveCallContractCut(bodyFn, cc)
+					if cut {
+						for _, a := range cc.Args {
+							if paramFlowIndex(unwrapPublishedArg(a), bodyFn) == dp.argIdx {
+								eligible = false
+								return
+							}
+						}
+					}
+					if !hasContract {
+						return
+					}
+					for _, spec := range rc.publishArgs {
+						if spec.delegatedToCallers && !spec.contextReturn {
+							continue
+						}
+						if spec.argIdx < 0 || spec.argIdx >= len(cc.Args) {
+							continue
+						}
+						if paramFlowIndex(unwrapPublishedArg(cc.Args[spec.argIdx]), bodyFn) != dp.argIdx {
+							continue
+						}
+						callIns, isCall := cIns.(*ssa.Call)
+						if !isCall {
+							eligible = false
+							return
+						}
+						resIdxs, ok := st.helperContextReturn(bodyFn, callIns, spec.argIdx)
+						if !ok {
+							eligible = false
+							return
+						}
+						for _, r := range resIdxs {
+							if !slices.Contains(retSet, r) {
+								retSet = append(retSet, r)
+							}
+						}
+					}
+				})
+				if eligible && len(retSet) > 0 {
+					slices.Sort(retSet)
+					for _, r := range retSet {
+						pair := ParamPair{A: dp.argIdx, B: r}
+						if !slices.Contains(ci.contextReturn[bodyFn], pair) {
+							ci.contextReturn[bodyFn] = append(ci.contextReturn[bodyFn], pair)
+							changed = true
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// pruneContextReturns drops any ContextReturn entry whose parameter also leaks outside the
+// delegated context.WithValue contract (e.g. stored into a global or passed to a goroutine), and
+// re-validates dependent helpers after computeSummaries finishes.
+func (st *state) pruneContextReturns(fns []*ssa.Function) {
+	ci := st.contracts
+	if ci == nil || len(ci.contextReturn) == 0 {
+		return
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, fn := range fns {
+			bodyFn := canonicalBodyFn(fn)
+			pairs := ci.contextReturn[bodyFn]
+			if len(pairs) == 0 {
+				continue
+			}
+			s := st.summaryRead(bodyFn)
+			kept := pairs[:0]
+			for _, p := range pairs {
+				if s != nil && s.leaksBesidesContract(p.A) {
+					changed = true
+					continue
+				}
+				kept = append(kept, p)
+			}
+			if len(kept) == 0 {
+				delete(ci.contextReturn, bodyFn)
+			} else {
+				ci.contextReturn[bodyFn] = kept
+			}
+		}
+		if changed {
+			// Re-verify remaining helpers in case a callee's ContextReturn was pruned.
+			for _, fn := range fns {
+				bodyFn := canonicalBodyFn(fn)
+				pairs := ci.contextReturn[bodyFn]
+				if len(pairs) == 0 {
+					continue
+				}
+				badParam := map[int]bool{}
+				ssautil.ForEachInstr(bodyFn, func(ins ssa.Instruction) {
+					cIns, ok := ins.(ssa.CallInstruction)
+					if !ok {
+						return
+					}
+					cc := cIns.Common()
+					rc, hasContract, cut := st.resolveCallContractCut(bodyFn, cc)
+					if cut {
+						for _, a := range cc.Args {
+							if pArg := paramFlowIndex(unwrapPublishedArg(a), bodyFn); pArg >= 0 {
+								badParam[pArg] = true
+							}
+						}
+					}
+					if !hasContract {
+						return
+					}
+					for _, spec := range rc.publishArgs {
+						if spec.delegatedToCallers && !spec.contextReturn {
+							continue
+						}
+						if spec.argIdx < 0 || spec.argIdx >= len(cc.Args) {
+							continue
+						}
+						pArg := paramFlowIndex(unwrapPublishedArg(cc.Args[spec.argIdx]), bodyFn)
+						if pArg < 0 || badParam[pArg] {
+							continue
+						}
+						if !slices.ContainsFunc(pairs, func(p ParamPair) bool { return p.A == pArg }) {
+							continue
+						}
+						callIns, isCall := cIns.(*ssa.Call)
+						if !isCall {
+							badParam[pArg] = true
+							continue
+						}
+						if _, ok := st.helperContextReturn(bodyFn, callIns, spec.argIdx); !ok {
+							badParam[pArg] = true
+						}
+					}
+				})
+				if len(badParam) > 0 {
+					kept := pairs[:0]
+					for _, p := range pairs {
+						if !badParam[p.A] {
+							kept = append(kept, p)
+						}
+					}
+					if len(kept) == 0 {
+						delete(ci.contextReturn, bodyFn)
+					} else {
+						ci.contextReturn[bodyFn] = kept
+					}
+				}
+			}
+		}
+	}
 }
 
 // retFreshness is how far a function is known to return a fresh value.
@@ -1670,8 +1869,9 @@ func mergeCandidateOutcomes(cands []candOutcome, incomplete bool) (resolvedCallC
 	var escapes []int
 
 	type pubAcc struct {
-		what         string
-		freezesToImm bool
+		what          string
+		freezesToImm  bool
+		contextReturn bool
 	}
 	pubByIdx := map[int]pubAcc{}
 	var pubOrder []int
@@ -1706,9 +1906,10 @@ func mergeCandidateOutcomes(cands []candOutcome, incomplete bool) (resolvedCallC
 		for _, p := range c.publishArgs {
 			if prev, exists := pubByIdx[p.argIdx]; exists {
 				prev.freezesToImm = prev.freezesToImm && p.freezesToImm
+				prev.contextReturn = prev.contextReturn && p.contextReturn
 				pubByIdx[p.argIdx] = prev
 			} else {
-				pubByIdx[p.argIdx] = pubAcc{what: p.what, freezesToImm: p.freezesToImm}
+				pubByIdx[p.argIdx] = pubAcc{what: p.what, freezesToImm: p.freezesToImm, contextReturn: p.contextReturn}
 				pubOrder = append(pubOrder, p.argIdx)
 			}
 		}
@@ -1734,7 +1935,8 @@ func mergeCandidateOutcomes(cands []candOutcome, incomplete bool) (resolvedCallC
 			argIdx: idx,
 			what:   acc.what,
 			// Frozen only if every callee freezes it, and not every callee is known.
-			freezesToImm: acc.freezesToImm && !incomplete,
+			freezesToImm:  acc.freezesToImm && !incomplete,
+			contextReturn: acc.contextReturn && !incomplete,
 		})
 	}
 	sort.Ints(transferOrder)
@@ -1757,9 +1959,10 @@ func outcomeFromCapContract(c capContract, pkgPath string) candOutcome {
 	specs := make([]pubArgSpec, 0, len(c.publishArgs))
 	for _, idx := range c.publishArgs {
 		specs = append(specs, pubArgSpec{
-			argIdx:       idx,
-			what:         c.what,
-			freezesToImm: c.freezesToImm,
+			argIdx:        idx,
+			what:          c.what,
+			freezesToImm:  c.freezesToImm,
+			contextReturn: c.contextReturn,
 		})
 	}
 	return candOutcome{
@@ -1930,6 +2133,52 @@ func (st *state) importedCallForwards(fn *ssa.Function) []CallForwardRule {
 		st.forwardsSeen[bodyFn] = rules
 	}
 	return rules
+}
+
+// importedContextReturn returns ContextReturn pairs imported from another package's FuncFact for fn.
+func (st *state) importedContextReturn(fn *ssa.Function) []ParamPair {
+	if st == nil || fn == nil {
+		return nil
+	}
+	bodyFn := canonicalBodyFn(fn)
+	if m := methodBehind(fn); m != nil {
+		bodyFn = canonicalBodyFn(m)
+	}
+	obj, ok := bodyFn.Object().(*types.Func)
+	if !ok || obj == nil {
+		return nil
+	}
+	origObj := obj.Origin()
+	if origObj.Pkg() == nil || origObj.Pkg() == st.pass.Pkg {
+		return nil
+	}
+	pairs, known := st.contextReturnSeen[bodyFn]
+	if !known {
+		pairs = st.summary(bodyFn).contextReturn
+		if st.contextReturnSeen == nil {
+			st.contextReturnSeen = map[*ssa.Function][]ParamPair{}
+		}
+		st.contextReturnSeen[bodyFn] = pairs
+	}
+	return pairs
+}
+
+// contextReturnOf returns the ContextReturn pairs for fn, consulting local contractIndex first and
+// falling back to imported FuncFact.ContextReturn for cross-package helpers.
+func (st *state) contextReturnOf(fn *ssa.Function) []ParamPair {
+	if st == nil || fn == nil {
+		return nil
+	}
+	bodyFn := canonicalBodyFn(fn)
+	if m := methodBehind(fn); m != nil {
+		bodyFn = canonicalBodyFn(m)
+	}
+	if st.contracts != nil {
+		if pairs := st.contracts.contextReturn[bodyFn]; len(pairs) > 0 {
+			return pairs
+		}
+	}
+	return st.importedContextReturn(bodyFn)
 }
 
 // callForwardsOf returns the callForwardRules for fn, consulting local contractIndex first and
@@ -2199,9 +2448,10 @@ func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, 
 				for _, p := range inner.publishArgs {
 					if p.argIdx == cf.Slot {
 						out.publishArgs = append(out.publishArgs, pubArgSpec{
-							argIdx:       aIdx,
-							what:         p.what,
-							freezesToImm: p.freezesToImm,
+							argIdx:        aIdx,
+							what:          p.what,
+							freezesToImm:  p.freezesToImm,
+							contextReturn: p.contextReturn,
 						})
 						out.matched = true
 						publishes = true
@@ -2293,6 +2543,7 @@ func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, 
 	if st.contracts == nil {
 		return out
 	}
+	localCR := st.contracts.contextReturn[bodyFn]
 	for _, dp := range st.contracts.directPublish[bodyFn] {
 		idx := dp.argIdx
 		if bound {
@@ -2301,12 +2552,31 @@ func (st *question) evalFunctionOutcome(caller *ssa.Function, fn *ssa.Function, 
 		if idx < 0 {
 			continue
 		}
+		isCR := slices.ContainsFunc(localCR, func(p ParamPair) bool { return p.A == dp.argIdx })
 		out.publishArgs = append(out.publishArgs, pubArgSpec{
-			argIdx:       idx,
-			what:         dp.what,
-			freezesToImm: dp.freezesToImm,
+			argIdx:        idx,
+			what:          dp.what,
+			freezesToImm:  dp.freezesToImm,
+			contextReturn: isCR,
 		})
 		out.matched = true
+	}
+	for _, cr := range st.importedContextReturn(bodyFn) {
+		idx := cr.A
+		if bound {
+			idx--
+		}
+		if idx < 0 {
+			continue
+		}
+		if !slices.ContainsFunc(out.publishArgs, func(p pubArgSpec) bool { return p.argIdx == idx }) {
+			out.publishArgs = append(out.publishArgs, pubArgSpec{
+				argIdx:        idx,
+				what:          contextWithValueWhat,
+				contextReturn: true,
+			})
+			out.matched = true
+		}
 	}
 	// What the body does with a published argument besides, for a callee reached as a value: a
 	// direct call reads the same from the summary. There are no summaries while the index is built.
@@ -2387,17 +2657,34 @@ func (st *question) resolveCallContract(caller *ssa.Function, cc *ssa.CallCommon
 		return resolvedCallContract{}, false
 	}
 
-	if targetFromParam && st.contracts != nil && callerBody != nil && len(st.contracts.callSitesOf[callerBody]) > 0 {
-		for i := range rc.publishArgs {
-			argIdx := rc.publishArgs[i].argIdx
-			if argIdx >= 0 && argIdx < len(cc.Args) && paramFlowIndex(cc.Args[argIdx], callerBody) >= 0 {
-				rc.publishArgs[i].delegatedToCallers = true
+	if st.contracts != nil && callerBody != nil {
+		if targetFromParam && len(st.contracts.callSitesOf[callerBody]) > 0 {
+			for i := range rc.publishArgs {
+				argIdx := rc.publishArgs[i].argIdx
+				if argIdx >= 0 && argIdx < len(cc.Args) && paramFlowIndex(cc.Args[argIdx], callerBody) >= 0 {
+					rc.publishArgs[i].delegatedToCallers = true
+				}
+			}
+			for i := range rc.transferArgs {
+				argIdx := rc.transferArgs[i].argIdx
+				if argIdx >= 0 && argIdx < len(cc.Args) && paramFlowIndex(cc.Args[argIdx], callerBody) >= 0 {
+					rc.transferArgs[i].delegatedToCallers = true
+				}
 			}
 		}
-		for i := range rc.transferArgs {
-			argIdx := rc.transferArgs[i].argIdx
-			if argIdx >= 0 && argIdx < len(cc.Args) && paramFlowIndex(cc.Args[argIdx], callerBody) >= 0 {
-				rc.transferArgs[i].delegatedToCallers = true
+		if pairs := st.contracts.contextReturn[callerBody]; len(pairs) > 0 {
+			for i := range rc.publishArgs {
+				if rc.publishArgs[i].delegatedToCallers || !rc.publishArgs[i].contextReturn {
+					continue
+				}
+				argIdx := rc.publishArgs[i].argIdx
+				if argIdx < 0 || argIdx >= len(cc.Args) {
+					continue
+				}
+				if pArg := paramFlowIndex(unwrapPublishedArg(cc.Args[argIdx]), callerBody); pArg >= 0 &&
+					slices.ContainsFunc(pairs, func(p ParamPair) bool { return p.A == pArg }) {
+					rc.publishArgs[i].delegatedToCallers = true
+				}
 			}
 		}
 	}

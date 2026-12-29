@@ -853,7 +853,7 @@ func (e *defaultLogEntry) Write(status int) { e.hits += status } // want Write:"
 
 // WithLogEntry mirrors chi's middleware helper.
 func WithLogEntry(r *http.Request, entry LogEntry) *http.Request { // want WithLogEntry:"ownership summary"
-	r = r.WithContext(context.WithValue(r.Context(), LogEntryCtxKey, entry)) // want "SAFE002"
+	r = r.WithContext(context.WithValue(r.Context(), LogEntryCtxKey, entry))
 	return r
 }
 
@@ -876,14 +876,13 @@ func SyncMiddlewareSentinelKeysAndNetip(next http.Handler, format string, ip net
 	})
 }
 
-// Synchronous middleware using an interprocedural WithLogEntry wrapper is a known false alarm: a context that a
-// function returns is not followed.
+// Synchronous middleware using an interprocedural WithLogEntry wrapper is clean.
 func SyncMiddlewareWithLogEntry(next http.Handler) http.Handler { // want SyncMiddlewareWithLogEntry:"ownership summary"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		entry := &defaultLogEntry{}
 		r2 := WithLogEntry(r, entry)
 		next.ServeHTTP(w, r2)
-		entry.Write(200) // want "SAFE003"
+		entry.Write(200)
 	})
 }
 
@@ -980,3 +979,223 @@ func ConcurrentBoundariesCheckDerivedContext(ch chan context.Context, sm *sync.M
 	defer cleanup()
 	analysistest.Run(t, dir, ownership.Analyzer, "ctxescape")
 }
+
+func TestContextReturnAndConcreteServeHTTP(t *testing.T) {
+	t.Parallel()
+	dir, cleanup, err := analysistest.WriteFiles(map[string]string{
+		"mw/mw.go": `package mw
+
+import (
+	"context"
+	"net/http"
+)
+
+type ctxKey struct{ name string }
+
+var (
+	LogEntryCtxKey     = &ctxKey{name: "LogEntry"}
+	RequestScopeCtxKey = &ctxKey{name: "RequestScope"}
+)
+
+type LogEntry interface {
+	Write(status int)
+}
+
+type RequestScope struct {
+	User string
+}
+
+// WithLogEntry mirrors chi/middleware/logger.go:L81-L84.
+func WithLogEntry(r *http.Request, entry LogEntry) *http.Request { // want WithLogEntry:"ownership summary"
+	r = r.WithContext(context.WithValue(r.Context(), LogEntryCtxKey, entry))
+	return r
+}
+
+// AddRequestScope mirrors oauth2-proxy/pkg/apis/middleware/scope.go:L64-L67.
+func AddRequestScope(req *http.Request, scope *RequestScope) *http.Request { // want AddRequestScope:"ownership summary"
+	return req.WithContext(context.WithValue(req.Context(), RequestScopeCtxKey, scope))
+}
+
+// ChainedWithLogEntry tests multi-hop context-return propagation.
+func ChainedWithLogEntry(r *http.Request, entry LogEntry) *http.Request { // want ChainedWithLogEntry:"ownership summary"
+	return WithLogEntry(r, entry)
+}
+
+// WithValue mirrors chi/middleware/value.go:L12: captured val is shared across concurrent requests.
+func WithValue(key, val any) func(http.Handler) http.Handler { // want WithValue:"ownership summary"
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r = r.WithContext(context.WithValue(r.Context(), key, val)) // want "SAFE002"
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// LeakyWithLogEntry also spawns a goroutine with entry, so it must NOT be treated as a clean context-return helper.
+func LeakyWithLogEntry(r *http.Request, entry LogEntry) *http.Request { // want LeakyWithLogEntry:"ownership summary"
+	go func() { entry.Write(500) }() // want "SAFE002"
+	return r.WithContext(context.WithValue(r.Context(), LogEntryCtxKey, entry)) // want "SAFE002" "SAFE003"
+}
+`,
+		"ext/ext.go": `package ext
+
+import "net/http"
+
+type ConcreteHandler struct{}
+
+func NewConcreteHandler() *ConcreteHandler { return &ConcreteHandler{} } // want NewConcreteHandler:"ownership summary"
+
+func (h *ConcreteHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {} // want ServeHTTP:"ownership summary"
+`,
+		"caller/caller.go": `package caller
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"ext"
+	"mw"
+)
+
+type logEntry struct {
+	hits int
+}
+
+func (e *logEntry) Write(status int) { e.hits += status } // want Write:"ownership summary"
+
+// Cross-package synchronous middleware with deferred closure mirrors chi/middleware/logger.go:L44-L59.
+func RequestLoggerCrossPkg(next http.Handler) http.Handler { // want RequestLoggerCrossPkg:"ownership summary"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entry := &logEntry{}
+		defer func() {
+			entry.Write(200)
+		}()
+		next.ServeHTTP(w, mw.WithLogEntry(r, entry))
+	})
+}
+
+// Cross-package chained helper is clean for synchronous callers.
+func ChainedSyncCaller(next http.Handler) http.Handler { // want ChainedSyncCaller:"ownership summary"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entry := &logEntry{}
+		r2 := mw.ChainedWithLogEntry(r, entry)
+		next.ServeHTTP(w, r2)
+		entry.Write(200)
+	})
+}
+
+// Cross-package AddRequestScope helper is clean for synchronous callers.
+func ScopeSyncCaller(next http.Handler) http.Handler { // want ScopeSyncCaller:"ownership summary"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		scope := &mw.RequestScope{User: "alice"}
+		r2 := mw.AddRequestScope(r, scope)
+		next.ServeHTTP(w, r2)
+		scope.User = "done"
+	})
+}
+
+// Cross-package concurrent caller must still emit SAFE003 when the returned request crosses a goroutine.
+func ConcurrentCrossPkgRace() { // want ConcurrentCrossPkgRace:"ownership summary"
+	r := &http.Request{}
+	entry := &logEntry{}
+	r2 := mw.WithLogEntry(r, entry)
+	go func() { // want "SAFE002" "SAFE004"
+		<-r2.Context().Done()
+	}()
+	entry.hits++ // want "SAFE003"
+}
+
+// Deferred closure that spawns a goroutine must still emit SAFE003.
+func DeferredSpawnInCheckKept(w http.ResponseWriter, r *http.Request, next http.Handler) { // want DeferredSpawnInCheckKept:"ownership summary"
+	entry := &logEntry{}
+	defer func() { go func() { entry.Write(200) }() }() // want "SAFE002" "SAFE003"
+	next.ServeHTTP(w, mw.WithLogEntry(r, entry)) // want "SAFE004"
+}
+
+// Deferred closure that sends on a channel must still emit SAFE003.
+func DeferredSendInCheckKept(w http.ResponseWriter, r *http.Request, next http.Handler, ch chan *logEntry) { // want DeferredSendInCheckKept:"ownership summary"
+	entry := &logEntry{}
+	next.ServeHTTP(w, mw.WithLogEntry(r, entry))
+	defer func() { ch <- entry }() // want "SAFE002" "SAFE003"
+}
+
+// Leaky helper must not be treated as kept by callers.
+func CallerOfLeakyHelper(w http.ResponseWriter, r *http.Request, next http.Handler) { // want CallerOfLeakyHelper:"ownership summary"
+	entry := &logEntry{}
+	r2 := mw.LeakyWithLogEntry(r, entry)
+	next.ServeHTTP(w, r2)
+	entry.hits++ // want "SAFE003"
+}
+
+// Static concrete external ServeHTTP mirrors gotify-server/api/mcp.go:L56-L57.
+type MCPAPI struct {
+	handler *ext.ConcreteHandler
+}
+
+type appKey struct{}
+
+type App struct {
+	Name string
+}
+
+func (a *MCPAPI) HandleOwned(w http.ResponseWriter, r *http.Request) { // want HandleOwned:"ownership summary"
+	app := &App{Name: "local"}
+	req := r.WithContext(context.WithValue(r.Context(), appKey{}, app))
+	a.handler.ServeHTTP(w, req)
+	app.Name = "after"
+}
+
+// Foreign app passed to concrete ServeHTTP emits SAFE002 but no cascading SAFE003 on single-goroutine uses.
+func (a *MCPAPI) HandleForeignNoCascade(w http.ResponseWriter, r *http.Request, app *App) { // want HandleForeignNoCascade:"ownership summary"
+	req := r.WithContext(context.WithValue(r.Context(), appKey{}, app)) // want "SAFE002"
+	a.handler.ServeHTTP(w, req)
+	app.Name = "after"
+}
+
+// Foreign-tainted kept context still flags concurrent post-store transfers.
+func ForeignKeptConcurrentTransfer(w http.ResponseWriter, r *http.Request, next http.Handler, app *App, ch chan *App) { // want ForeignKeptConcurrentTransfer:"ownership summary"
+	req := r.WithContext(context.WithValue(r.Context(), appKey{}, app)) // want "SAFE002"
+	next.ServeHTTP(w, req)
+	ch <- app // want "SAFE002" "SAFE003"
+}
+
+// Handler safety exclusions for static concrete ServeHTTP: global, slice, map, and TimeoutHandler.
+var globalConcrete = ext.NewConcreteHandler()
+
+func GlobalConcreteHandlerFails(w http.ResponseWriter, r *http.Request) { // want GlobalConcreteHandlerFails:"ownership summary"
+	app := &App{Name: "g"}
+	req := r.WithContext(context.WithValue(r.Context(), appKey{}, app))
+	globalConcrete.ServeHTTP(w, req)
+	app.Name = "after" // want "SAFE003"
+}
+
+func SliceConcreteHandlerFails(w http.ResponseWriter, r *http.Request, hs []*ext.ConcreteHandler) { // want SliceConcreteHandlerFails:"ownership summary"
+	app := &App{Name: "s"}
+	req := r.WithContext(context.WithValue(r.Context(), appKey{}, app))
+	hs[0].ServeHTTP(w, req)
+	app.Name = "after" // want "SAFE003"
+}
+
+func MapConcreteHandlerFails(w http.ResponseWriter, r *http.Request, hm map[string]*ext.ConcreteHandler) { // want MapConcreteHandlerFails:"ownership summary"
+	app := &App{Name: "m"}
+	req := r.WithContext(context.WithValue(r.Context(), appKey{}, app))
+	hm["k"].ServeHTTP(w, req)
+	app.Name = "after" // want "SAFE003"
+}
+
+func TimeoutHandlerFails(w http.ResponseWriter, r *http.Request, h http.Handler) { // want TimeoutHandlerFails:"ownership summary"
+	app := &App{Name: "t"}
+	req := r.WithContext(context.WithValue(r.Context(), appKey{}, app))
+	http.TimeoutHandler(h, time.Second, "timeout").ServeHTTP(w, req)
+	app.Name = "after" // want "SAFE003"
+}
+`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	analysistest.Run(t, dir, ownership.Analyzer, "mw", "ext", "caller")
+}
+

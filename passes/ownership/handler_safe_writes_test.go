@@ -956,7 +956,7 @@ var lockedReaders = []struct{ name, body, racy string }{
 	{"keys", "s.mu.Lock(); x := maps.Keys(s.m); s.mu.Unlock(); for v := range x { println(v) }", "m"},
 	{"values", "s.mu.Lock(); x := slices.Values(s.b); s.mu.Unlock(); for v := range x { println(v) }", "b"},
 	{"sorted", "s.mu.Lock(); x := maps.Keys(s.m); s.mu.Unlock(); println(len(slices.Sorted(x)))", "m"},
-	{"ctx", "s.mu.Lock(); x := context.WithValue(r.Context(), 1, s.m); s.mu.Unlock(); println(len(x.Value(1).(map[string]int))) // want \"SAFE002\" \"SAFE003\"", "m"},
+	{"ctx", "s.mu.Lock(); x := context.WithValue(r.Context(), 1, s.m); s.mu.Unlock(); println(len(x.Value(1).(map[string]int))) // want \"SAFE002\"", "m"},
 	{"wrap", "s.mu.Lock(); x := readlib.Wrap(s.m); s.mu.Unlock(); println(x.Size())", "m"},
 	{"seq", "s.mu.Lock(); x := readlib.All(s.m); s.mu.Unlock(); for v := range x { println(v) }", "m"},
 	{"closure", "s.mu.Lock(); x := readlib.Lazy(s.m); s.mu.Unlock(); println(x())", "m"},

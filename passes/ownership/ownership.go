@@ -361,6 +361,8 @@ type state struct {
 	ifaceCallCache map[*ssa.CallCommon]ifaceCallRes
 	// forwardsSeen memoizes importedCallForwards.
 	forwardsSeen map[*ssa.Function][]CallForwardRule
+	// contextReturnSeen memoizes importedContextReturn.
+	contextReturnSeen map[*ssa.Function][]ParamPair
 	// fns are the functions of the package. onces is for onceWrite and lockedWrite.
 	fns   []*ssa.Function
 	onces *onceIndex
@@ -476,6 +478,7 @@ func run(pass *analysis.Pass) (any, error) {
 	st.localGuards = st.guardedCells(fns)
 	st.contracts = st.buildContractIndex(fns)
 	st.computeSummaries(fns)
+	st.pruneContextReturns(fns)
 	st.buildLocalInterfaceContracts()
 	st.collectGlobalMutations(fns)
 	st.validateFrozenGlobals()
@@ -687,6 +690,11 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 		}
 		if runs := st.certainRunsAll(fn); !s.pessimistic && len(runs) > 0 {
 			f.Runs = runs
+		}
+		if !s.pessimistic {
+			if cr := st.contextReturnOf(fn); len(cr) > 0 {
+				f.ContextReturn = slices.Clone(cr)
+			}
 		}
 		f.GlobalResult, f.OwnFields, f.GlobalIfNil = st.globalResults(fn)
 		if s := st.storesTo(fn); slices.Contains(s, true) {

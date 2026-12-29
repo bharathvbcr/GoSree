@@ -2008,7 +2008,20 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 		published = make(map[int]bool, len(rc.publishArgs))
 		for _, spec := range rc.publishArgs {
 			idx := spec.argIdx
-			if idx < 0 || idx >= len(cc.Args) || spec.delegatedToCallers {
+			if idx < 0 || idx >= len(cc.Args) {
+				continue
+			}
+			if spec.delegatedToCallers {
+				if spec.contextReturn {
+					published[idx] = true
+					if payload := unwrapPublishedArg(cc.Args[idx]); payload != nil {
+						if an := g.val(payload); an != nil {
+							e := ev(evEscape, ins, spec.what)
+							e.byContract = g.publishedParam(payload)
+							g.add(an, e)
+						}
+					}
+				}
 				continue
 			}
 			published[idx] = true
@@ -2020,7 +2033,7 @@ func (g *graph) applyCallContract(ins ssa.Instruction, cc *ssa.CallCommon) (map[
 				continue
 			}
 			g.transferPublish(ins, payload, idx, spec.what, spec.freezesToImm)
-			if g.st.keptInContext(g.fnAt(ins), ins) {
+			if g.st.keptInContext(g.fnAt(ins), ins, idx) {
 				g.transfers[len(g.transfers)-1].kept = true
 				if g.keptAt == nil {
 					g.keptAt = map[ssa.Instruction]bool{}
