@@ -14,7 +14,6 @@ permissions:
 
 env:
   RUST_NIGHTLY: nightly-2026-10-05
-  CARGO_FUZZ_VERSION: 0.13.2
 
 jobs:
   go-fuzz:
@@ -143,11 +142,15 @@ jobs:
         with:
           toolchain: ${{ env.RUST_NIGHTLY }}
 
-      - name: Install pinned cargo-fuzz
+      - name: Install pinned cargo-fuzz into RUNNER_TEMP
         shell: bash
         run: |
           set -euo pipefail
-          cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+          fuzz_root="$RUNNER_TEMP/cargo-fuzz"
+          rm -rf -- "$fuzz_root"
+          mkdir -p -- "$fuzz_root/bin"
+          TOOL_INSTALL_DIR="$fuzz_root" sh tools/ci/install-tool.sh cargo-fuzz
+          echo "$fuzz_root/bin" >> "$GITHUB_PATH"
 
       - name: Verify fuzz lockfile is current
         shell: bash
