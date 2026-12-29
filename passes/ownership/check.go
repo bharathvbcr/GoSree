@@ -70,7 +70,7 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 		for _, c := range g.pointsTo(n) {
 			ptReg[c] = true
 		}
-		st.checkUseAfter(g, t, n, ptReg, reach)
+		st.checkUseAfter(g, t, n, ptReg, reach, false)
 		return false
 	}
 	borrowEscaped := t.lent == nil && st.checkBorrowEscape(g, t)
@@ -93,10 +93,13 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 	if st.frozenShared[n.Find()] {
 		return borrowEscaped
 	}
+	if !borrowEscaped && st.spawnZeroAccess(g, t) {
+		return borrowEscaped
+	}
 	reg := g.region(n)
 	reach := reachForTransfer(g, t)
 	if t.lent != nil {
-		st.checkUseAfter(g, t, n, reg, reach)
+		st.checkUseAfter(g, t, n, reg, reach, false)
 		return borrowEscaped
 	}
 
@@ -185,7 +188,7 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 		st.checkKept(g, t, reg)
 		return borrowEscaped
 	}
-	st.checkUseAfter(g, t, n, reg, reach)
+	st.checkUseAfter(g, t, n, reg, reach, len(escape) > 0)
 	return borrowEscaped
 }
 
@@ -225,7 +228,7 @@ func (st *state) checkStartedAgain(g *graph, t transfer) {
 		describe(p), t.what, st.at(t.pos), note, written))
 }
 
-func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]bool, reach transferReach) {
+func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]bool, reach transferReach, hasEscape bool) {
 	root = root.Find()
 	var vals []ssa.Value
 	if t.guardedStore {
@@ -267,6 +270,8 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 	var joins joinSet
 	var skipUse func(ssa.Instruction, ssa.Value) bool
 	var quiet func(ssa.Instruction) bool // of forwardedUses
+	var roBorrow bool
+	var ptReg map[*node]bool
 	joinsReady := false
 	for _, w := range vals {
 		if t.freezesToImm && st.directInitOnlyGlobal(w) {
@@ -282,6 +287,10 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 				break
 			}
 			joins = st.joins(g, t)
+			if !hasEscape && !st.regionHoldsOpaqueOrUnseen(vals) && st.isScopedReadOnlyBorrow(g, t, reg, joins) {
+				roBorrow = true
+				ptReg = g.pointsToSet(root)
+			}
 			if mc, ok := t.v.(*ssa.MakeClosure); ok && g.closureProj != nil && len(g.closureProj[mc]) > 0 {
 				if disjoint := g.disjointProjectedInstrs(mc); len(disjoint) > 0 {
 					skipUse = func(ins ssa.Instruction, _ ssa.Value) bool {
@@ -293,6 +302,41 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 				skipUse = func(ins ssa.Instruction, _ ssa.Value) bool { return quiet(ins) }
 			}
 			joinsReady = true
+			if roBorrow {
+				valSet := make(map[ssa.Value]bool, len(vals))
+				for _, v := range vals {
+					if t.freezesToImm && st.directInitOnlyGlobal(v) {
+						continue
+					}
+					valSet[v] = true
+				}
+				u, badVal, ok, cut := roBorrowUseAfter(g, t.instr, t.caseBlock, valSet, joins, &st.useScratch, skipUse, func(ins ssa.Instruction, curW ssa.Value) bool {
+					return st.isReadOnlyParentUse(g, reg, ptReg, ins, curW)
+				})
+				if cut {
+					st.budgets.UseAfterStepCuts++
+					st.report(t.pos, UseAfterCut, fmt.Sprintf(
+						"%s is %s, but the use-after-transfer walk for this function reached its %d-step budget before checking all reachable uses",
+						describe(t.v), t.what, useAfterStepBudget))
+				}
+				if ok {
+					cat := UseAfter
+					note := ""
+					if u.synced {
+						cat = UseAfterSynced
+						note = " (after a synchronisation point, but not one that joins the goroutine it was moved to)"
+					}
+					if t.byHelper {
+						if st.movedAt == nil {
+							st.movedAt = map[movedArg]bool{}
+						}
+						st.movedAt[movedArg{t.instr, t.index}] = true
+					}
+					st.report(g.usePos(u, t), cat, fmt.Sprintf("%s is used after it was %s%s%s",
+						describe(badVal), t.what, st.at(t.pos), note))
+				}
+				break
+			}
 		}
 		// The walk below finds no use of w if all are quiet. Many calls in one function make it slow.
 		if refs := w.Referrers(); quiet != nil && refs != nil && !g.hasInlined() && !slices.ContainsFunc(*refs, func(r ssa.Instruction) bool {
@@ -407,7 +451,7 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 		}
 	}
 	if t.lent == nil {
-		st.checkDeferredUse(g, t, reg, reach)
+		st.checkDeferredUse(g, t, root, reg, vals, reach, hasEscape, joinsReady, roBorrow, ptReg)
 	}
 }
 
@@ -448,7 +492,7 @@ func compareSSAValOrder(g *graph, a, b ssa.Value) int {
 // checkDeferredUse reports deferred calls registered before a move that touch the moved memory: they
 // run when the function returns, which is after the move. (A defer registered after the move is an
 // ordinary use and checkUseAfter reports it.)
-func (st *state) checkDeferredUse(g *graph, t transfer, reg map[*node]bool, reach transferReach) {
+func (st *state) checkDeferredUse(g *graph, t transfer, root *node, reg map[*node]bool, vals []ssa.Value, reach transferReach, hasEscape, joinsReady, roBorrow bool, ptReg map[*node]bool) {
 	if len(g.defers) == 0 {
 		return
 	}
@@ -469,6 +513,17 @@ func (st *state) checkDeferredUse(g *graph, t transfer, reg map[*node]bool, reac
 			if n := g.alias.Lookup(*op); n != nil && reg[n] {
 				if st.unseenMove(g, t) {
 					return // the deferred call may wait first
+				}
+				if !joinsReady && !hasEscape {
+					joins := st.joins(g, t)
+					if !st.regionHoldsOpaqueOrUnseen(vals) && st.isScopedReadOnlyBorrow(g, t, reg, joins) {
+						roBorrow = true
+						ptReg = g.pointsToSet(root)
+					}
+					joinsReady = true
+				}
+				if roBorrow && st.isReadOnlyParentUse(g, reg, ptReg, d, *op) {
+					break
 				}
 				st.report(d.Pos(), UseAfter, fmt.Sprintf("this deferred call uses %s, which runs when the function returns, after it was %s%s",
 					describe(*op), t.what, st.at(t.pos)))
