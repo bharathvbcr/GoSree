@@ -51,6 +51,35 @@ func TestCollectCanonicalFacts(t *testing.T) {
 			t.Errorf("removed override %q still present in kinds.Overrides()", o.Name)
 		}
 	}
+
+	if got, want := facts.NativeBuildTag, "(linux || darwin) && cgo"; got != want {
+		t.Errorf("NativeBuildTag = %q, want %q", got, want)
+	}
+	wantCorpus := []string{"annot", "unsafeban", "ownership", "syncproto", "stale"}
+	if !slices.Equal(facts.CorpusAnalyzers, wantCorpus) {
+		t.Errorf("CorpusAnalyzers = %v, want %v", facts.CorpusAnalyzers, wantCorpus)
+	}
+	if len(facts.DirectiveVerbs) < 12 {
+		t.Errorf("len(DirectiveVerbs) = %d, want >= 12 (%v)", len(facts.DirectiveVerbs), facts.DirectiveVerbs)
+	}
+	for _, wantVerb := range []string{"unsafe", "noescape", "frozen", "ro"} {
+		if !slices.Contains(facts.DirectiveVerbs, wantVerb) {
+			t.Errorf("DirectiveVerbs missing %q: %v", wantVerb, facts.DirectiveVerbs)
+		}
+	}
+	for _, wantDoc := range []string{"COMPILE_BRIDGE.md", "PROPOSAL_CAP_EXPORT_BRIDGE.md", "assets/", "benchmarks/"} {
+		if !slices.Contains(facts.DocsEntries, wantDoc) {
+			t.Errorf("DocsEntries missing %q: %v", wantDoc, facts.DocsEntries)
+		}
+	}
+	if !slices.IsSorted(facts.DocsEntries) {
+		t.Errorf("DocsEntries is not sorted: %v", facts.DocsEntries)
+	}
+	for _, pkg := range facts.InternalPackages {
+		if pkg.Name == "gusseterr" && !strings.Contains(pkg.Description, facts.NativeBuildTag) {
+			t.Errorf("gusseterr description %q does not contain NativeBuildTag %q", pkg.Description, facts.NativeBuildTag)
+		}
+	}
 }
 
 func TestRenderBlockDeterministic(t *testing.T) {

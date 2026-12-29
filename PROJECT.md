@@ -48,14 +48,14 @@ flowchart TD
     subgraph Toolchain ["4. Zero-Cost Erasure & Tooling (cmd/gosree, cmd/gosree-gate, cmd/gosree-erase, cap/)"]
         T1["cap/ generic zero-cost type aliases (type Mut[T] = *T)"]
         T2["gosree-erase: AST rewriting tool stripping markers & imports"]
-        T3["cmd/gosree multichecker driver (go vet -vettool)"]
+        T3["cmd/gosree standalone & unitchecker driver (go vet -vettool)"]
         T4["cmd/gosree preflight: exit codes 0/1/2/3, refuses -fix and -diff"]
         T5["cmd/gosree-gate: go build -toolexec gate, stops the compile on findings"]
     end
 
     subgraph Errors ["5. Error Discipline (passes/errcheck/, internal/gusseterr/, rust/)"]
         E1["safeerr: lower SSA CFGs and AST facts into a binary wire frame"]
-        E2["Solve: Rust engine via Gusset (unix and cgo) or pure-Go oracle"]
+        E2["Solve: Rust engine via Gusset ((linux || darwin) && cgo) or pure-Go oracle"]
         E3["ERR001 discarded error, ERR002 unchecked unwrap, ERR003 lost or shadowed error"]
         E4["ERR004 typed-nil error, ERR005 writable Close error dropped"]
         E1 --> E2 --> E3 & E4
@@ -127,7 +127,7 @@ Every feature is listed with the milestone it belongs to and the command that ch
 | 31 | AST Stripping Erasure Tool (`gosree-erase`) | Rewrites marker types to standard Go types, strips `//gosree:` directives and the `cap` import | M3 | `go test ./cmd/gosree-erase` |
 | 32 | Comprehensive Acceptance Test Suite | Dual-track 4-tier E2E acceptance suite (`tests/e2e`: 12 top-level Go tests over 12 `analysistest` packages; tier 1 follows AC1–AC7) | M4 | `bash tests/run_acceptance_tests.sh` |
 | 33 | Error-Discipline Pass `safeerr` | `passes/errcheck` reports discarded errors, unchecked `(T, error)` unwraps, lost or shadowed errors, typed-nil errors and dropped writable `Close` errors (`ERR001`–`ERR005`) | M5 | `go test ./passes/errcheck` |
-| 34 | Rust Error Solver over Gusset | `rust/gosree-errsolve` solves the lowered wire frame in-process (unix and cgo); `internal/gusseterr` holds the wire format and a pure-Go oracle used otherwise | M5 | `go test ./internal/gusseterr`; `(cd rust && cargo test --release)` |
+| 34 | Rust Error Solver over Gusset | `rust/gosree-errsolve` solves the lowered wire frame in-process (`(linux \|\| darwin) && cgo`); `internal/gusseterr` holds the wire format and a pure-Go oracle used otherwise | M5 | `go test ./internal/gusseterr`; `(cd rust && cargo test --release)` |
 | 35 | `cmd/gosree` Preflight | Exit codes 0 clean, 1 failed, 2 usage, 3 findings; refuses `-fix` and `-diff`; forwards `-tags`; warns when a flag switches passes off | M5 | `go test ./cmd/gosree` |
 | 36 | Stdlib Concurrent Container Contracts (`capContracts`) | `passes/ownership/contracts.go` models `atomic.Pointer`, `atomic.Value`, `sync.Map`, `sync.Pool`, and `context.WithValue` across direct, method-value, method-expression, closure, `ssa.Phi`, higher-order, and interface (`IsInvoke`) dispatch (`Store`/`Swap`/`CompareAndSwap`/`LoadOrStore`/`Put` consume ownership, `Load`/`LoadAndDelete` yield `\imm`, `Pool.Get` yields `\iso`) | M2 | `go test ./passes/ownership` |
 | 37 | AST Erasure Equivalence Verification (`-verify`) | `cmd/gosree-erase -verify` validates exported API type equivalence and disassembled `.text` instruction equivalence against unannotated Go (`verify_equiv.go`) | M3 | `go test ./cmd/gosree-erase` |
@@ -159,7 +159,7 @@ A milestone is complete when its check command exits 0. The stress suite takes m
 ```text
 .
 ├── cmd/
-│   ├── gosree/             # Multichecker CLI (go vet -vettool) with exit-code and flag preflight
+│   ├── gosree/             # Standalone & unitchecker (go vet -vettool) driver with exit-code and flag preflight
 │   ├── gosree-gate/        # go build -toolexec gate: stops the compile on findings
 │   ├── gosree-erase/       # AST zero-cost erasure tool
 │   ├── gosree-corpus/      # Race corpus & real-world module evaluation engine
@@ -171,7 +171,7 @@ A milestone is complete when its check command exits 0. The stress suite takes m
 │   ├── compilebridge/      # Erased generic type-alias compiler bridge prototype
 │   ├── formal/             # Go reference model of the container hook rules (not used by the analyzers)
 │   ├── goload/             # go/packages loads with the go command that a directory selects
-│   ├── gusseterr/          # Error-solver wire format, Gusset engine (unix and cgo), pure-Go oracle
+│   ├── gusseterr/          # Error-solver wire format, Gusset engine ((linux || darwin) && cgo), pure-Go oracle
 │   ├── kinds/              # Type classification, shareable overrides & immutability helpers
 │   ├── pipeline/           # Canonical analyzer pipeline and CLI exit-code contract
 │   ├── sharedstd/          # Shared standard-library test loader and analysis harness
@@ -193,19 +193,23 @@ A milestone is complete when its check command exits 0. The stress suite takes m
 │   └── run_acceptance_tests.sh  # Master acceptance test runner
 └── docs/                   # Architectural & user documentation
     ├── ARCHITECTURE.md
-    ├── RULES.md
-    ├── DIRECTIVES.md
     ├── BORROW_CHECKING_AND_NLL.md
+    ├── COMPILE_BRIDGE.md
     ├── CONCURRENCY_MODEL.md
-    ├── ROADMAP.md
+    ├── DIRECTIVES.md
     ├── ERROR_DISCIPLINE.md
-    └── TOOLING_AND_ERASURE.md
+    ├── PROPOSAL_CAP_EXPORT_BRIDGE.md
+    ├── ROADMAP.md
+    ├── RULES.md
+    ├── TOOLING_AND_ERASURE.md
+    ├── assets/
+    └── benchmarks/
 ```
 <!-- gosree:end project-code-layout -->
 
 ## Build Prerequisites
 
-With cgo on a unix target, build and stage the Rust archive before the Go binary, with the gusset checkout as a sibling directory (`../gusset`, which `rust/gusset-engine` depends on by path), at the commit `go.mod` pins. `scripts/stage-gusset.sh` strips LTO bitcode with `tools/gussetseal` from the gusset module `go.mod` pins, not from that checkout. `gussetseal` needs an `objcopy`: `$OBJCOPY`, `llvm-objcopy`, rustup's `llvm-tools` component or, on Linux, the system's:
+With cgo on Linux or macOS (`(linux || darwin) && cgo`), build and stage the Rust archive before the Go binary, with the gusset checkout as a sibling directory (`../gusset`, which `rust/gusset-engine` depends on by path), at the commit `go.mod` pins. `scripts/stage-gusset.sh` strips LTO bitcode with `tools/gussetseal` from the gusset module `go.mod` pins, not from that checkout. `gussetseal` needs an `objcopy`: `$OBJCOPY`, `llvm-objcopy`, rustup's `llvm-tools` component or, on Linux, the system's:
 
 ```bash
 (cd rust && cargo build --release)   # produces rust/target/release/libgusset.a
@@ -213,4 +217,4 @@ bash scripts/stage-gusset.sh         # strips LTO bitcode -> rust/target/gusset/
 go build -o build/gosree ./cmd/gosree
 ```
 
-Skipping the build or staging step fails at link time (`ld: library 'gusset' not found`, because `internal/gusseterr/engine_unix.go` links `-L rust/target/gusset`). With `CGO_ENABLED=0`, or on a non-unix target, no Rust is needed and the pure-Go oracle runs instead. That build can also be installed without a checkout: `CGO_ENABLED=0 go install github.com/bharathvbcr/gosree/cmd/gosree@latest`.
+Skipping the build or staging step fails at link time (`ld: library 'gusset' not found`, because `internal/gusseterr/engine_unix.go` links `-L rust/target/gusset`). With `CGO_ENABLED=0`, or off Linux and macOS (`!(linux || darwin) || !cgo`), no Rust is needed and the pure-Go oracle runs instead. That build can also be installed without a checkout: `CGO_ENABLED=0 go install github.com/bharathvbcr/gosree/cmd/gosree@latest`.

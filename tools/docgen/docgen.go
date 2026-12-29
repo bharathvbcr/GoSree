@@ -39,6 +39,10 @@ type Facts struct {
 	Overrides        []kinds.Override
 	CapContracts     []string
 	InternalPackages []InternalPkg
+	DocsEntries      []string
+	NativeBuildTag   string
+	CorpusAnalyzers  []string
+	DirectiveVerbs   []string
 	OpenScaleBugs    []string
 	Lean             LeanCI
 }
@@ -49,19 +53,27 @@ type TargetFile struct {
 	BlockIDs []string
 }
 
-// TargetFiles lists the five documentation files managed by docgen in deterministic order.
+// TargetFiles lists the documentation files managed by docgen in deterministic order.
 var TargetFiles = []TargetFile{
 	{
 		RelPath:  "README.md",
-		BlockIDs: []string{"readme-shareable-overrides", "readme-cap-contracts"},
+		BlockIDs: []string{"readme-shareable-overrides", "readme-corpus-analyzers", "readme-cap-contracts"},
 	},
 	{
 		RelPath:  "PROJECT.md",
 		BlockIDs: []string{"project-code-layout"},
 	},
 	{
+		RelPath:  filepath.ToSlash(filepath.Join("docs", "DIRECTIVES.md")),
+		BlockIDs: []string{"directives-verbs"},
+	},
+	{
 		RelPath:  filepath.ToSlash(filepath.Join("docs", "ROADMAP.md")),
 		BlockIDs: []string{"roadmap-lean-status"},
+	},
+	{
+		RelPath:  filepath.ToSlash(filepath.Join("docs", "TOOLING_AND_ERASURE.md")),
+		BlockIDs: []string{"tooling-corpus-analyzers"},
 	},
 	{
 		RelPath:  filepath.ToSlash(filepath.Join("tests", "stress", "README.md")),
@@ -91,6 +103,7 @@ func (d Diff) String() string {
 }
 
 var (
+	goBuildTagRE       = regexp.MustCompile(`(?m)^//go:build\s+(.+)$`)
 	leanToolchainRE    = regexp.MustCompile(`--default-toolchain\s+(\S+)`)
 	lean4CheckerModRE  = regexp.MustCompile(`(?m)^[ \t]*lake[ \t]+env[ \t]+lean4checker[ \t]+--fresh[ \t]+([A-Za-z0-9_]+)`)
 	leanWarningAsErrRE = regexp.MustCompile(`lake\s+build\s+--\s+-DwarningAsError=true`)
@@ -104,7 +117,6 @@ var internalPkgDescriptions = map[string]string{
 	"compilebridge": "Erased generic type-alias compiler bridge prototype",
 	"formal":        "Go reference model of the container hook rules (not used by the analyzers)",
 	"goload":        "go/packages loads with the go command that a directory selects",
-	"gusseterr":     "Error-solver wire format, Gusset engine (unix and cgo), pure-Go oracle",
 	"kinds":         "Type classification, shareable overrides & immutability helpers",
 	"pipeline":      "Canonical analyzer pipeline and CLI exit-code contract",
 	"sharedstd":     "Shared standard-library test loader and analysis harness",
@@ -133,7 +145,27 @@ func Collect(repoRoot string) (*Facts, error) {
 		return nil, err
 	}
 
-	internalPkgs, err := scanInternalPackages(filepath.Join(repoRoot, "internal"))
+	nativeBuildTag, err := parseNativeBuildTag(filepath.Join(repoRoot, "internal", "gusseterr", "engine_unix.go"))
+	if err != nil {
+		return nil, err
+	}
+
+	internalPkgs, err := scanInternalPackages(filepath.Join(repoRoot, "internal"), nativeBuildTag)
+	if err != nil {
+		return nil, err
+	}
+
+	docsEntries, err := scanDocsEntries(filepath.Join(repoRoot, "docs"))
+	if err != nil {
+		return nil, err
+	}
+
+	corpusAnalyzers, err := parseCorpusAnalyzers(filepath.Join(repoRoot, "cmd", "gosree-corpus", "main.go"))
+	if err != nil {
+		return nil, err
+	}
+
+	directiveVerbs, err := parseDirectiveVerbs(filepath.Join(repoRoot, "internal", "annot", "nearmiss.go"))
 	if err != nil {
 		return nil, err
 	}
@@ -153,6 +185,10 @@ func Collect(repoRoot string) (*Facts, error) {
 		Overrides:        overrides,
 		CapContracts:     capContracts,
 		InternalPackages: internalPkgs,
+		DocsEntries:      docsEntries,
+		NativeBuildTag:   nativeBuildTag,
+		CorpusAnalyzers:  corpusAnalyzers,
+		DirectiveVerbs:   directiveVerbs,
 		OpenScaleBugs:    openScaleBugs,
 		Lean:             leanCI,
 	}, nil
@@ -213,7 +249,134 @@ func parseCapContracts(path string) ([]string, error) {
 	return keys, nil
 }
 
-func scanInternalPackages(internalDir string) ([]InternalPkg, error) {
+func parseNativeBuildTag(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("reading %s: %w", path, err)
+	}
+	m := goBuildTagRE.FindSubmatch(b)
+	if m == nil {
+		return "", fmt.Errorf("%s: //go:build directive not found", path)
+	}
+	tag := strings.TrimSpace(string(m[1]))
+	if tag == "" {
+		return "", fmt.Errorf("%s: empty //go:build directive", path)
+	}
+	return tag, nil
+}
+
+func scanDocsEntries(docsDir string) ([]string, error) {
+	entries, err := os.ReadDir(docsDir)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", docsDir, err)
+	}
+	var out []string
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		if e.IsDir() {
+			out = append(out, name+"/")
+		} else {
+			out = append(out, name)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%s: no documentation entries found", docsDir)
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+func parseCorpusAnalyzers(path string) ([]string, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		return nil, fmt.Errorf("parsing %s: %w", path, err)
+	}
+	var names []string
+	found := false
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "analyze" || fn.Body == nil {
+			continue
+		}
+		found = true
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			comp, ok := n.(*ast.CompositeLit)
+			if !ok {
+				return true
+			}
+			for _, elt := range comp.Elts {
+				sel, ok := elt.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "Analyzer" {
+					continue
+				}
+				if pkg, ok := sel.X.(*ast.Ident); ok {
+					names = append(names, pkg.Name)
+				}
+			}
+			return true
+		})
+	}
+	if !found || len(names) == 0 {
+		return nil, fmt.Errorf("%s: failed to extract corpus analyzers from analyze()", path)
+	}
+	return names, nil
+}
+
+func parseDirectiveVerbs(path string) ([]string, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		return nil, fmt.Errorf("parsing %s: %w", path, err)
+	}
+	var verbs []string
+	found := false
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, name := range vs.Names {
+				if name.Name != "verbs" {
+					continue
+				}
+				found = true
+				if i >= len(vs.Values) {
+					return nil, fmt.Errorf("%s: var verbs has no initializer", path)
+				}
+				comp, ok := vs.Values[i].(*ast.CompositeLit)
+				if !ok {
+					return nil, fmt.Errorf("%s: var verbs initializer is %T, want *ast.CompositeLit", path, vs.Values[i])
+				}
+				for _, elt := range comp.Elts {
+					lit, ok := elt.(*ast.BasicLit)
+					if !ok || lit.Kind != token.STRING {
+						continue
+					}
+					unq, err := strconv.Unquote(lit.Value)
+					if err != nil {
+						return nil, fmt.Errorf("%s: unquoting verb %s: %w", path, lit.Value, err)
+					}
+					verbs = append(verbs, unq)
+				}
+			}
+		}
+	}
+	if !found || len(verbs) == 0 {
+		return nil, fmt.Errorf("%s: var verbs not found or empty", path)
+	}
+	return verbs, nil
+}
+
+func scanInternalPackages(internalDir, nativeBuildTag string) ([]InternalPkg, error) {
 	entries, err := os.ReadDir(internalDir)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", internalDir, err)
@@ -238,6 +401,9 @@ func scanInternalPackages(internalDir string) ([]InternalPkg, error) {
 			continue
 		}
 		desc := internalPkgDescriptions[e.Name()]
+		if e.Name() == "gusseterr" {
+			desc = fmt.Sprintf("Error-solver wire format, Gusset engine (%s), pure-Go oracle", nativeBuildTag)
+		}
 		if desc == "" {
 			desc = extractPackageDoc(goFiles)
 		}
@@ -346,12 +512,18 @@ func RenderBlock(id string, facts *Facts) (string, error) {
 	switch id {
 	case "readme-shareable-overrides":
 		return renderReadmeShareableOverrides(facts), nil
+	case "readme-corpus-analyzers":
+		return renderReadmeCorpusAnalyzers(facts), nil
 	case "readme-cap-contracts":
 		return renderReadmeCapContracts(facts), nil
 	case "project-code-layout":
 		return renderProjectCodeLayout(facts), nil
+	case "directives-verbs":
+		return renderDirectivesVerbs(facts), nil
 	case "roadmap-lean-status":
 		return renderRoadmapLeanStatus(facts), nil
+	case "tooling-corpus-analyzers":
+		return renderToolingCorpusAnalyzers(facts), nil
 	case "stress-analyzers":
 		return renderStressAnalyzers(facts), nil
 	case "findings-scale-ledger":
@@ -361,6 +533,46 @@ func RenderBlock(id string, facts *Facts) (string, error) {
 	default:
 		return "", fmt.Errorf("unknown generated block id %q", id)
 	}
+}
+
+func formatCodeList(items []string) string {
+	quoted := make([]string, len(items))
+	for i, item := range items {
+		quoted[i] = "`" + item + "`"
+	}
+	switch len(quoted) {
+	case 0:
+		return ""
+	case 1:
+		return quoted[0]
+	case 2:
+		return quoted[0] + " and " + quoted[1]
+	default:
+		return strings.Join(quoted[:len(quoted)-1], ", ") + ", and " + quoted[len(quoted)-1]
+	}
+}
+
+func renderReadmeCorpusAnalyzers(facts *Facts) string {
+	return fmt.Sprintf(
+		"`go run ./cmd/gosree-corpus -out build` copies `$GOROOT/src/runtime/race/testdata` into `build/` (never committed), runs the %d corpus analyzers (%s) over it unannotated, and writes `build/corpus-report.json`. It then scores a second copy carrying the `//gosree:guarded_by` directives listed in [`annotations.go`](cmd/gosree-corpus/annotations.go) and writes `build/corpus-report-annotated.json` ([below](#the-annotated-copy)). A test function counts as flagged if the analyzer reports anything in it or in a same-package function it calls. A finding also counts where its related positions are, so a declaration-site `SAFE006` counts for the functions whose writes make the variable mutable.",
+		len(facts.CorpusAnalyzers),
+		formatCodeList(facts.CorpusAnalyzers),
+	)
+}
+
+func renderToolingCorpusAnalyzers(facts *Facts) string {
+	return fmt.Sprintf(
+		"[`cmd/gosree-corpus`](../cmd/gosree-corpus/main.go) measures GoSree on large real-world Go codebases and on the Go runtime race detector's own test corpus. It registers %d root analyzers (%s); `borrow` and `safeerr` run only as transitive dependencies of `stale` rather than as scored roots.",
+		len(facts.CorpusAnalyzers),
+		formatCodeList(facts.CorpusAnalyzers),
+	)
+}
+
+func renderDirectivesVerbs(facts *Facts) string {
+	return fmt.Sprintf(
+		"- The verbs are %s (`internal/annot/nearmiss.go`, `verbs`).",
+		formatCodeList(facts.DirectiveVerbs),
+	)
 }
 
 func formatOverride(o kinds.Override) string {
@@ -394,7 +606,7 @@ func renderProjectCodeLayout(facts *Facts) string {
 	b.WriteString("```text\n")
 	b.WriteString(".\n")
 	b.WriteString("├── cmd/\n")
-	b.WriteString("│   ├── gosree/             # Multichecker CLI (go vet -vettool) with exit-code and flag preflight\n")
+	b.WriteString("│   ├── gosree/             # Standalone & unitchecker (go vet -vettool) driver with exit-code and flag preflight\n")
 	b.WriteString("│   ├── gosree-gate/        # go build -toolexec gate: stops the compile on findings\n")
 	b.WriteString("│   ├── gosree-erase/       # AST zero-cost erasure tool\n")
 	b.WriteString("│   ├── gosree-corpus/      # Race corpus & real-world module evaluation engine\n")
@@ -423,14 +635,13 @@ func renderProjectCodeLayout(facts *Facts) string {
 	b.WriteString("│   ├── stress/             # Adversarial stress & runtime witness suite\n")
 	b.WriteString("│   └── run_acceptance_tests.sh  # Master acceptance test runner\n")
 	b.WriteString("└── docs/                   # Architectural & user documentation\n")
-	b.WriteString("    ├── ARCHITECTURE.md\n")
-	b.WriteString("    ├── RULES.md\n")
-	b.WriteString("    ├── DIRECTIVES.md\n")
-	b.WriteString("    ├── BORROW_CHECKING_AND_NLL.md\n")
-	b.WriteString("    ├── CONCURRENCY_MODEL.md\n")
-	b.WriteString("    ├── ROADMAP.md\n")
-	b.WriteString("    ├── ERROR_DISCIPLINE.md\n")
-	b.WriteString("    └── TOOLING_AND_ERASURE.md\n")
+	for i, entry := range facts.DocsEntries {
+		branch := "├──"
+		if i == len(facts.DocsEntries)-1 {
+			branch = "└──"
+		}
+		fmt.Fprintf(&b, "    %s %s\n", branch, entry)
+	}
 	b.WriteString("```")
 	return b.String()
 }

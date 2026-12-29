@@ -17,7 +17,9 @@ All GoSree comment directives adhere to standard Go comment conventions:
 - **No whitespace** between the leading slashes and `gosree:`.
 - Directives may appear as line comments (`//gosree:...`) or inline block comments (`/*gosree:...*/`).
 - A trailing `// note` after a directive is commentary, not arguments. The verb ends at any whitespace.
-- The verbs are `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut` and `ref` (`internal/annot/nearmiss.go`, `verbs`).
+<!-- gosree:begin directives-verbs -->
+- The verbs are `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut`, `ref`, `noescape`, `frozen`, and `ro` (`internal/annot/nearmiss.go`, `verbs`).
+<!-- gosree:end directives-verbs -->
 - An unknown verb is reported as `SAFE007`: `unknown directive //gosree:frobnicate (known: unsafe, iso, imm, guarded_by, holds, mub, rob, mut, ref, noescape, frozen, ro)`.
 - A **near miss** is reported as `SAFE007` too. It is a comment whose text, after the comment marker and optional white space, starts with `gosree:` in any letter case but that is not a valid directive: `// gosree:iso p`, `//Gosree:holds mu`, `/* gosree:mut */`. `gofmt` rewrites a bare `//gosree:` to `// gosree:`, which is why the no-space spelling is the one that works. The rule (`internal/annot/nearmiss.go`) is that when a space follows the colon the word must be a verb exactly, so prose such as `// gosree: this lock is held` is left alone. When the word follows the colon directly (`//Gosree:guardedby`) it is a near miss if it is within edit distance 2 of `guarded_by`, 1 of `unsafe` or `holds`, or 0 of the three-letter verbs, ignoring case.
 

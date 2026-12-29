@@ -42,6 +42,6 @@ go test -run '^$' -bench BenchmarkSolvePackageAB -benchmem ./internal/gusseterr
 
 ## 2. Changing `[profile.release]`
 
-In [`rust/Cargo.toml`](../../rust/Cargo.toml), `[profile.release]` sets only `panic = "unwind"` and leaves LTO at its default (no `lto = "fat"`, default `codegen-units`).
+In [`rust/Cargo.toml`](../../rust/Cargo.toml), `[profile.release]` sets `panic = "unwind"` and `overflow-checks = true`, and leaves LTO at its default (no `lto = "fat"`, default `codegen-units`).
 
 While the solver A/B report above records default-profile measurements, no `[profile.release]` tuning report is committed yet, so this directory makes no claim about LTO or `codegen-units` build cost versus runtime tradeoffs. Any proposal to enable `lto = "fat"` or `codegen-units = 1` should first commit a paired, interleaved A/B report under `docs/benchmarks/`: build one `go test -c` binary per profile, alternate them for at least 10 rounds on a quiet host, measure the same-binary noise floor, and show a runtime improvement outside that floor that justifies the build-time cost.

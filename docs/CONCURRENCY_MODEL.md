@@ -12,7 +12,7 @@ In garbage-collected languages like Go, traditional memory bugs like use-after-f
 
 ## 1. Concurrency Boundary Taxonomy
 
-`gosree` defines four distinct categories of concurrency boundaries. Every rule that cares where a goroutine starts reads the same table of spawn sites (`spawners` in [`passes/ownership/spawn.go`](../passes/ownership/spawn.go)), so a callback is a boundary everywhere a `go` statement is:
+`gosree` defines four distinct categories of concurrency boundaries. Every rule that cares where a goroutine starts reads the same table of spawn sites ([`internal/spawners`](../internal/spawners/spawners.go), consumed by [`passes/ownership/spawn.go`](../passes/ownership/spawn.go)), so a callback is a boundary everywhere a `go` statement is:
 
 ```mermaid
 flowchart TD

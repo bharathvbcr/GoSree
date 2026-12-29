@@ -49,7 +49,7 @@ flowchart LR
     LOW --> IR["FuncIR slice<br/>slots, tuples, blocks"]
     IR --> ENC["EncodePackage<br/>GSE1 frame"]
     ENC --> ENG{"engine"}
-    ENG -->|"unix and cgo"| RUST["gosree-errsolve<br/>via Gusset"]
+    ENG -->|"(linux || darwin) && cgo"| RUST["gosree-errsolve<br/>via Gusset"]
     ENG -->|"otherwise"| ORA["Go oracle<br/>oracle.go"]
     RUST --> RES["GSR1 frame<br/>findings + may-return-nil"]
     ORA --> RES
@@ -216,7 +216,7 @@ The same constants appear in the `const` block at the top of `wire.go` and the `
 | `MaxStateCells` (per function, blocks x slots) | 8,388,608 (2^23) |
 | `MaxDecodedBytes` (decoded size of one frame, by the cost model below) | 2,147,483,648 (2 GiB, 2 x `MaxFrameBytes`) |
 | `MaxResponseBytes` (per `GSR1` response) | 1,073,741,824 (1 GiB, `gusset.MaxBufferBytes`) |
-| `Phase1WorkFactor` x package size, at least `Phase1WorkFloor` | 64 x (blocks + ops), at least 1,048,576 |
+| `Phase1WorkFactor` x package size, at least `Phase1WorkFloor` | 64 x (ops + blocks * max(slots, 1)), at least 1,048,576 |
 
 `MaxStateCells` exists because the worklist keeps four full abstract states per block (entry, exit and up to two outgoing edges). Each state is `num_slots` cells; a cell is 28 bytes in Rust (`size_of::<SlotCell>()`, asserted by a unit test), so one (block, slot) cell costs at most `4 x 28 = 112` bytes: 2^23 cells is at most 896 MiB (0.875 GiB) of Rust solver state for the largest function. The Go oracle costs more per cell (it clones a state per step): peak RSS at the budget was measured by the review at 1.3 to 1.6 GiB for the shapes 2048 x 4096, 32768 x 256 and 8192 x 1024 blocks x slots, against about 0.9 GiB for the Rust engine. So the roughly 1 GiB target holds for the Rust engine only; the oracle (the no-cgo engine) overshoots it by up to 0.6 GiB. The budget was not lowered, and reducing the oracle's bytes per cell was not attempted. The two per-function limits alone allowed 32,768 x 262,144 = 2^33 cells. Measured with `gosree -safeerr` on one function of N sequential `if err := step(i); err != nil { return err }` (2N+1 blocks and 2N+1 slots): at N=1000 (4.0M cells) peak RSS was 416 MB in the Rust engine and 603 MB in the oracle, at N=2000 (16M cells) 1.43 GB and 1.93 GB. Solver state is allocated per function and dropped before the next function is solved, so the budget is a bound on the largest function, not a sum over `MaxFuncs`. In Rust the state vectors are allocated with `try_reserve_exact`, so a refused allocation is `SolveError::AllocationFailed` rather than an abort; Go cannot recover from an allocation failure, so the oracle relies on the budget alone.
 
@@ -261,7 +261,7 @@ There is no runtime flag to switch between them: a binary has the native engine 
 
 ### 4.2 The pure-Go oracle
 
-[`oracle.go`](../internal/gusseterr/oracle.go) is a Go port of the solver: its own frame decoder (`DecodePackage`), the same five lattices, the same two phases, the same limits, and `SolveFrameOracle` as the byte-in, byte-out entry point. It has two jobs: it is the engine on non-unix or non-cgo builds, and it is the reference the native engine is tested against. Its package comment calls it "bit-exact" (the `gusseterr` package comment in `wire.go`); the evidence for that claim is the parity test in Section 5.1, not the comment.
+[`oracle.go`](../internal/gusseterr/oracle.go) is a Go port of the solver: its own frame decoder (`DecodePackage`), the same five lattices, the same two phases, the same limits, and `SolveFrameOracle` as the byte-in, byte-out entry point. It has two jobs: it is the engine on `!(linux || darwin) || !cgo` builds, and it is the reference the native engine is tested against. Its package comment calls it "bit-exact" (the `gusseterr` package comment in `wire.go`); the evidence for that claim is the parity test in Section 5.1, not the comment.
 
 ---
 
@@ -281,7 +281,7 @@ There is no runtime flag to switch between them: a binary has the native engine 
 | `TestStateCellBudgetHoldsInBothEngines` | A function over `MaxStateCells` is refused by the encoder, both decoders and `Solve`, even though each factor is within its own limit; exactly on the budget is accepted. |
 | `TestSolveEnforcesLimitsOnEveryBuild` | `Solve` rejects an over-limit package and an out-of-range slot with an error on the no-cgo build too. |
 | `TestOracleCallgraphCapFailsClosed`, `TestPublicCallgraphCapScalesWithFuncCount`, `TestNativeCallgraphChainsConverge`, `TestCallgraphCapBoundary` | The non-convergence error is reachable through the internal capped entry, while chains of 4,097 and `MaxFuncs` functions converge in both engines through the public entry. |
-| `TestHeapSweepsMatchScanSweeps` | On 400 random call graphs (cycles, self-calls, callees on both sides of their callers) the heap-driven phase 1 gives the summaries of the index scan it replaced, converges within the scan's sweep count and reports non-convergence with one sweep fewer. |
+| `TestSCCPhase1MatchesScanSummaries` | On 400 random call graphs (cycles, self-calls, callees on both sides of their callers) the SCC-ordered phase 1 produces the same converged summaries as the naive index scan. |
 | `TestPackageOverOldFunctionLimitSolves`, `TestFunctionCountLimitIsExact`, `TestFrameByteLimitFailsClosed` | A 20,480-function package with errors propagated across functions in both index directions solves with the exact expected summaries and ERR004 findings, and this build's engine returns the oracle's response bytes; `MaxFuncs` functions are accepted and one more is refused by the encoder and both decoders; the encoder stops at the frame bound and both decoders refuse a frame over `MaxFrameBytes`. Rust mirrors: `package_over_the_old_function_limit_solves_with_cross_function_errors`, `function_count_limit_is_exact`, `frame_over_max_frame_bytes_is_refused`. `TestPackageOverOldFunctionLimit` in `passes/errcheck` runs the analyzer itself on a 20,107-function package (two 10,050-function chains declared callers first) and checks its ERR004 and ERR001. |
 | `TestCanonicalTuplesHonoursCancellation` | The oracle's tuple-merge step stops on a cancelled context (the Rust side polls its cancellation probe in the same loop). |
 | `TestLoopPhiOverErrorValueReachesBox`, `TestTuplesMergedByPhiPromoteAfterOneCheck` | Loop-header phi re-queueing (a typed nil reaching the header only through the back edge) and phi-merged tuple identity, each against both engines. |
@@ -299,7 +299,7 @@ ERR004 depends on whether a callee in *another package* can return a nil concret
 
 ### 5.3 `Summary.UsedRustGusset`
 
-The analyzer's result is a `*Summary` with `FunctionsAnalyzed`, `FindingsReported`, `FindingsMuted`, `FindingsUnsited` (findings the solver raised on an operation that is no place in the source, which are counted and not reported), and `UsedRustGusset`, which is set from `gusseterr.NativeActive()` (`Summary` and `run` in `errcheck.go`). Harnesses use it to tell which engine produced a verdict. `TestSafeErrBasic` asserts `FunctionsAnalyzed > 0` and that `UsedRustGusset` equals `gusseterr.NativeActive()`: true on a unix cgo build, false on the oracle build (`errcheck_test.go`).
+The analyzer's result is a `*Summary` with `FunctionsAnalyzed`, `FindingsReported`, `FindingsMuted`, `FindingsUnsited` (findings the solver raised on an operation that is no place in the source, which are counted and not reported), and `UsedRustGusset`, which is set from `gusseterr.NativeActive()` (`Summary` and `run` in `errcheck.go`). Harnesses use it to tell which engine produced a verdict. `TestSafeErrBasic` asserts `FunctionsAnalyzed > 0` and that `UsedRustGusset` equals `gusseterr.NativeActive()`: true on a `(linux || darwin) && cgo` build, false on the oracle build (`errcheck_test.go`).
 
 ### 5.4 Stress families
 
@@ -362,4 +362,4 @@ These come from code comments, fixtures, and the structure of the pipeline.
   - A captured variable assigned from a writable producer (`f, err = os.Create(p)`) and closed without a write is not marked writable, so it is missed. The same is true when the write and the close are split between a closure and its enclosing function, or go through a field of a captured pointer (the shapes are pinned as current behaviour in `passes/errcheck/testdata/src/advfv3b3c`).
 - **Deferred close in a range-over-func body.** A `defer` in the loop body runs when the enclosing function returns (Go spec, "Defer statements"), but the close is resolved at the yield function's synthetic return. A write after the loop is therefore missed (`MISS(ERR005)` in `er_w_rangecapture`, fixture `passes/errcheck/testdata/src/errrangecapture`). Writes inside the body are seen.
 - **Per-package scope.** Summaries are computed per package. Cross-package knowledge exists only as `FuncFact` for exported concrete-error-pointer functions; no other error property is exported.
-- **Parity tests are only meaningful with the native engine.** Without cgo, the differential test compares the oracle with itself (Section 5.1). Run the suite with cgo on a unix target to compare the Rust engine with the oracle.
+- **Parity tests are only meaningful with the native engine.** Without cgo, the differential test compares the oracle with itself (Section 5.1). Run the suite on `(linux || darwin) && cgo` to compare the Rust engine with the oracle.

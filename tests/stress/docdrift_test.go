@@ -2,6 +2,9 @@ package stress_test
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -98,9 +101,29 @@ var (
 	findingsRemovedOverrideRE = regexp.MustCompile(`(?i)(?:context\.Context|context\.CancelFunc|net\.Listener)[^\n]{0,80}are treated as\s+shareable\s*\(` + "`?internal/kinds/kinds\\.go`?")
 	findingsOpenRBRE          = regexp.MustCompile(`(?i)(?:\b[1-9]\d*\s+open\s+` + "`?RB-\\*`?" + `|\bOpen:\s*(?:one|two|three|four|[1-9]\d*)\s+` + "`?RB-\\*`?" + `)`)
 	safe011RE                 = regexp.MustCompile(`\bSAFE011\b`)
+
+	staleMulticheckerRE        = regexp.MustCompile(`(?i)\bmultichecker\b`)
+	staleGOFLAGSTagsRE         = regexp.MustCompile(`(?i)-tags[^\n]{0,120}(?:forward|prepend|append|inject|via|through|into)[^\n]{0,40}` + "`?GOFLAGS`?" + `|(?:forward|prepend|append|inject|via|through|into)[^\n]{0,40}` + "`?GOFLAGS`?" + `[^\n]{0,80}-tags|` + "`?GOFLAGS`?" + `[^\n]{0,40}(?:prepended|appended|forwarded|mutated)`)
+	staleJSONChildRE           = regexp.MustCompile(`\bGOSREE_JSON_CHILD\b`)
+	stalePreflightExitConstsRE = regexp.MustCompile(`(?i)` + "`?exit\\*`?" + `[^\n]{0,60}preflight\.go`)
+
+	goBuildDirectiveRE = regexp.MustCompile(`(?m)^//go:build\s+(.+)$`)
+	staleUnixCgoRE     = regexp.MustCompile(`(?i)\b(?:unix\s+and\s+cgo|unix\s+cgo|on\s+a\s+unix\s+target|non-unix)\b`)
+
+	corpusSectionREADME    = regexp.MustCompile(`(?m)^.*cmd/gosree-corpus[^\n]*$`)
+	corpusSectionToolingRE = regexp.MustCompile(`(?s)## 3\. Corpus Evaluation.*?(?:\n---|\z)`)
+	directivesVerbLineRE   = regexp.MustCompile(`(?m)^-\s*The verbs are\s+[^\n]+$`)
+
+	staleSpawnerTablePathRE = regexp.MustCompile(`(?i)(?:table of spawn sites|spawner[s]?\s+table|known spawners|curated table)[^\n]{0,100}spawn\.go`)
+
+	cargoProfileReleaseRE       = regexp.MustCompile(`(?s)\[profile\.release\]\s*(.*?)(?:\n\[|\z)`)
+	staleOnlyPanicUnwindRE      = regexp.MustCompile(`(?i)sets\s+only\s+` + "`?panic\\s*=\\s*\"unwind\"`?")
+	stalePhase1WorkFormulaRE    = regexp.MustCompile(`64\s*x\s*\(blocks\s*\+\s*ops\)`)
+	currentPhase1WorkFormulaRE  = regexp.MustCompile(`ops\s*\+\s*blocks\s*[*x]\s*max\(slots,\s*1\)`)
+	deletedHeapSweepsTableRowRE = regexp.MustCompile(`(?m)^\|\s*` + "`?TestHeapSweepsMatchScanSweeps`?" + `\s*\|`)
 )
 
-// TestDocDrift guards against documentation drift for six deterministic invariants:
+// TestDocDrift guards against documentation drift for deterministic code-derived invariants:
 //  1. Build docs (README.md, PROJECT.md, docs/TOOLING_AND_ERASURE.md, docs/ERROR_DISCIPLINE.md)
 //     must reference scripts/stage-gusset.sh and the -L archive path declared in
 //     internal/gusseterr/engine_unix.go.
@@ -115,6 +138,9 @@ var (
 //  5. README.md must not carry a stale archive, read-only, or unmaintained repository notice.
 //  6. The generated blocks must match what tools/docgen derives from the code, and the prose around them must
 //     not repeat claims that no longer hold.
+//  7. Driver architecture, native build platform constraints, corpus analyzers, directive verbs,
+//     internal/spawners path, rust/Cargo.toml release profile flags, Phase1WorkFactor formula,
+//     and verification test table symbols must stay in sync with live source code.
 func TestDocDrift(t *testing.T) {
 	if os.Getenv(rootsEnv) != "" {
 		t.Skip("doc drift check requires the full stress suite (GOSREE_STRESS_ROOTS is set)")
@@ -295,6 +321,155 @@ func TestDocDrift(t *testing.T) {
 			contents[rel] = string(b)
 		}
 		for _, issue := range checkProseInvariants(contents) {
+			t.Error(issue)
+		}
+	})
+
+	t.Run("DriverArchitectureDocs", func(t *testing.T) {
+		driverDocs := []string{
+			"README.md",
+			"PROJECT.md",
+			filepath.Join("docs", "ARCHITECTURE.md"),
+			filepath.Join("docs", "TOOLING_AND_ERASURE.md"),
+		}
+		contents := make(map[string]string, len(driverDocs))
+		for _, rel := range driverDocs {
+			b, err := os.ReadFile(filepath.Join(repoRoot, rel))
+			if err != nil {
+				t.Fatalf("reading %s: %v", rel, err)
+			}
+			contents[rel] = string(b)
+		}
+		for _, issue := range checkDriverArchitectureDocs(contents) {
+			t.Error(issue)
+		}
+	})
+
+	t.Run("NativeBuildPlatformDocs", func(t *testing.T) {
+		enginePath := filepath.Join(repoRoot, "internal", "gusseterr", "engine_unix.go")
+		engineBytes, err := os.ReadFile(enginePath)
+		if err != nil {
+			t.Fatalf("reading %s: %v", enginePath, err)
+		}
+		buildTag := extractGoBuildTag(string(engineBytes))
+		if buildTag == "" {
+			t.Fatalf("%s: failed to extract //go:build tag", enginePath)
+		}
+
+		platformDocs := []string{
+			"README.md",
+			"PROJECT.md",
+			filepath.Join("docs", "ARCHITECTURE.md"),
+			filepath.Join("docs", "ERROR_DISCIPLINE.md"),
+			filepath.Join("tools", "docgen", "docgen.go"),
+		}
+		contents := make(map[string]string, len(platformDocs))
+		for _, rel := range platformDocs {
+			b, err := os.ReadFile(filepath.Join(repoRoot, rel))
+			if err != nil {
+				t.Fatalf("reading %s: %v", rel, err)
+			}
+			contents[rel] = string(b)
+		}
+		for _, issue := range checkNativeBuildPlatformDocs(contents, buildTag) {
+			t.Error(issue)
+		}
+	})
+
+	t.Run("CorpusAnalyzersDocs", func(t *testing.T) {
+		corpusPath := filepath.Join(repoRoot, "cmd", "gosree-corpus", "main.go")
+		analyzers, err := extractCorpusAnalyzers(corpusPath)
+		if err != nil {
+			t.Fatalf("extracting corpus analyzers from %s: %v", corpusPath, err)
+		}
+		if len(analyzers) == 0 {
+			t.Fatalf("%s: extracted 0 corpus analyzers", corpusPath)
+		}
+
+		corpusDocs := []string{
+			"README.md",
+			filepath.Join("docs", "TOOLING_AND_ERASURE.md"),
+		}
+		contents := make(map[string]string, len(corpusDocs))
+		for _, rel := range corpusDocs {
+			b, err := os.ReadFile(filepath.Join(repoRoot, rel))
+			if err != nil {
+				t.Fatalf("reading %s: %v", rel, err)
+			}
+			contents[rel] = string(b)
+		}
+		for _, issue := range checkCorpusAnalyzersDocs(contents, analyzers) {
+			t.Error(issue)
+		}
+	})
+
+	t.Run("DirectiveVerbsDocs", func(t *testing.T) {
+		nearmissPath := filepath.Join(repoRoot, "internal", "annot", "nearmiss.go")
+		verbs, err := extractDirectiveVerbs(nearmissPath)
+		if err != nil {
+			t.Fatalf("extracting directive verbs from %s: %v", nearmissPath, err)
+		}
+		if len(verbs) == 0 {
+			t.Fatalf("%s: extracted 0 directive verbs", nearmissPath)
+		}
+
+		directivesPath := filepath.Join(repoRoot, "docs", "DIRECTIVES.md")
+		b, err := os.ReadFile(directivesPath)
+		if err != nil {
+			t.Fatalf("reading %s: %v", directivesPath, err)
+		}
+		for _, issue := range checkDirectiveVerbsDocs(string(b), verbs) {
+			t.Error(issue)
+		}
+	})
+
+	t.Run("ConcurrencySpawnerPathDocs", func(t *testing.T) {
+		spawnerDocs := []string{
+			filepath.Join("docs", "CONCURRENCY_MODEL.md"),
+			"README.md",
+			filepath.Join("docs", "ARCHITECTURE.md"),
+		}
+		contents := make(map[string]string, len(spawnerDocs))
+		for _, rel := range spawnerDocs {
+			b, err := os.ReadFile(filepath.Join(repoRoot, rel))
+			if err != nil {
+				t.Fatalf("reading %s: %v", rel, err)
+			}
+			contents[rel] = string(b)
+		}
+		for _, issue := range checkConcurrencySpawnerPathDocs(contents) {
+			t.Error(issue)
+		}
+	})
+
+	t.Run("RustReleaseProfileDocs", func(t *testing.T) {
+		cargoPath := filepath.Join(repoRoot, "rust", "Cargo.toml")
+		cargoBytes, err := os.ReadFile(cargoPath)
+		if err != nil {
+			t.Fatalf("reading %s: %v", cargoPath, err)
+		}
+		flags := extractCargoReleaseFlags(string(cargoBytes))
+		if len(flags) == 0 {
+			t.Fatalf("%s: failed to extract [profile.release] flags", cargoPath)
+		}
+
+		benchReadmePath := filepath.Join(repoRoot, "docs", "benchmarks", "README.md")
+		b, err := os.ReadFile(benchReadmePath)
+		if err != nil {
+			t.Fatalf("reading %s: %v", benchReadmePath, err)
+		}
+		for _, issue := range checkRustReleaseProfileDocs(string(b), flags) {
+			t.Error(issue)
+		}
+	})
+
+	t.Run("ErrorDisciplineSolverDocs", func(t *testing.T) {
+		errDocPath := filepath.Join(repoRoot, "docs", "ERROR_DISCIPLINE.md")
+		b, err := os.ReadFile(errDocPath)
+		if err != nil {
+			t.Fatalf("reading %s: %v", errDocPath, err)
+		}
+		for _, issue := range checkErrorDisciplineSolverDocs(string(b)) {
 			t.Error(issue)
 		}
 	})
@@ -834,6 +1009,412 @@ func TestDocDriftGeneratedBlocksDetectsTampering(t *testing.T) {
 	if _, diffs, err := docgen.SyncContent("README.md", tampered, []string{"readme-cap-contracts"}, facts); err != nil || len(diffs) == 0 {
 		t.Fatalf("expected tampering diff, got err=%v diffs=%v", err, diffs)
 	}
+}
+
+func extractGoBuildTag(src string) string {
+	m := goBuildDirectiveRE.FindStringSubmatch(src)
+	if m == nil {
+		return ""
+	}
+	return strings.TrimSpace(m[1])
+}
+
+func extractCorpusAnalyzers(path string) ([]string, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "analyze" || fn.Body == nil {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			comp, ok := n.(*ast.CompositeLit)
+			if !ok {
+				return true
+			}
+			for _, elt := range comp.Elts {
+				sel, ok := elt.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "Analyzer" {
+					continue
+				}
+				if pkg, ok := sel.X.(*ast.Ident); ok {
+					names = append(names, pkg.Name)
+				}
+			}
+			return true
+		})
+	}
+	return names, nil
+}
+
+func extractDirectiveVerbs(path string) ([]string, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		return nil, err
+	}
+	var verbs []string
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, name := range vs.Names {
+				if name.Name != "verbs" || i >= len(vs.Values) {
+					continue
+				}
+				comp, ok := vs.Values[i].(*ast.CompositeLit)
+				if !ok {
+					continue
+				}
+				for _, elt := range comp.Elts {
+					lit, ok := elt.(*ast.BasicLit)
+					if !ok || lit.Kind != token.STRING {
+						continue
+					}
+					v, err := strconv.Unquote(lit.Value)
+					if err != nil {
+						return nil, err
+					}
+					verbs = append(verbs, v)
+				}
+			}
+		}
+	}
+	return verbs, nil
+}
+
+func extractCargoReleaseFlags(cargoToml string) map[string]string {
+	m := cargoProfileReleaseRE.FindStringSubmatch(cargoToml)
+	if m == nil {
+		return nil
+	}
+	flags := make(map[string]string)
+	for line := range strings.SplitSeq(m[1], "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		flags[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	return flags
+}
+
+func checkDriverArchitectureDocs(docs map[string]string) []string {
+	var issues []string
+	rels := make([]string, 0, len(docs))
+	for rel := range docs {
+		rels = append(rels, rel)
+	}
+	slices.Sort(rels)
+
+	for _, rel := range rels {
+		content := docs[rel]
+		if m := staleMulticheckerRE.FindString(content); m != "" {
+			issues = append(issues, rel+": contains stale multichecker claim "+strconv.Quote(m))
+		}
+		if m := staleGOFLAGSTagsRE.FindString(content); m != "" {
+			issues = append(issues, rel+": contains stale GOFLAGS -tags forwarding claim "+strconv.Quote(m))
+		}
+		if m := staleJSONChildRE.FindString(content); m != "" {
+			issues = append(issues, rel+": contains stale GOSREE_JSON_CHILD claim "+strconv.Quote(m))
+		}
+		if m := stalePreflightExitConstsRE.FindString(content); m != "" {
+			issues = append(issues, rel+": contains stale preflight.go exit* constant claim "+strconv.Quote(m))
+		}
+		if !strings.Contains(content, "unitchecker") {
+			issues = append(issues, rel+": missing unitchecker driver description")
+		}
+	}
+	return issues
+}
+
+func checkNativeBuildPlatformDocs(docs map[string]string, buildTag string) []string {
+	var issues []string
+	rels := make([]string, 0, len(docs))
+	for rel := range docs {
+		rels = append(rels, rel)
+	}
+	slices.Sort(rels)
+
+	for _, rel := range rels {
+		content := docs[rel]
+		if m := staleUnixCgoRE.FindString(content); m != "" {
+			issues = append(issues, rel+": contains stale unix/cgo platform claim "+strconv.Quote(m)+" (engine_unix.go declares //go:build "+buildTag+")")
+		}
+		if rel != filepath.Join("tools", "docgen", "docgen.go") && !strings.Contains(content, buildTag) {
+			issues = append(issues, rel+": missing native build constraint "+strconv.Quote(buildTag))
+		}
+	}
+	return issues
+}
+
+func checkCorpusAnalyzersDocs(docs map[string]string, analyzers []string) []string {
+	var issues []string
+
+	if readme, ok := docs["README.md"]; ok {
+		matches := corpusSectionREADME.FindAllString(readme, -1)
+		var corpusBlock string
+		for _, line := range matches {
+			if strings.Contains(line, "corpus-report.json") || strings.Contains(line, "safeannot") || strings.Contains(line, "`annot`") {
+				corpusBlock += line + "\n"
+			}
+		}
+		if corpusBlock == "" {
+			issues = append(issues, "README.md: could not locate cmd/gosree-corpus analyzer summary line")
+		} else {
+			for _, a := range analyzers {
+				re := regexp.MustCompile(`\b` + regexp.QuoteMeta(a) + `\b`)
+				if !re.MatchString(corpusBlock) {
+					issues = append(issues, "README.md: cmd/gosree-corpus summary missing analyzer "+strconv.Quote(a))
+				}
+			}
+		}
+	}
+
+	toolingRel := filepath.Join("docs", "TOOLING_AND_ERASURE.md")
+	if tooling, ok := docs[toolingRel]; ok {
+		sec := corpusSectionToolingRE.FindString(tooling)
+		if sec == "" {
+			issues = append(issues, toolingRel+": could not locate Section 3 Corpus Evaluation")
+		} else {
+			for _, a := range analyzers {
+				re := regexp.MustCompile(`\b` + regexp.QuoteMeta(a) + `\b`)
+				if !re.MatchString(sec) {
+					issues = append(issues, toolingRel+": Section 3 missing cmd/gosree-corpus analyzer "+strconv.Quote(a))
+				}
+			}
+		}
+	}
+
+	return issues
+}
+
+func checkDirectiveVerbsDocs(directivesMD string, verbs []string) []string {
+	var issues []string
+	line := directivesVerbLineRE.FindString(directivesMD)
+	if line == "" {
+		return []string{"docs/DIRECTIVES.md: could not locate `- The verbs are ...` bullet"}
+	}
+	for _, v := range verbs {
+		re := regexp.MustCompile("`" + regexp.QuoteMeta(v) + "`")
+		if !re.MatchString(line) {
+			issues = append(issues, "docs/DIRECTIVES.md: verb list bullet missing directive verb "+strconv.Quote(v))
+		}
+	}
+	return issues
+}
+
+func checkConcurrencySpawnerPathDocs(docs map[string]string) []string {
+	var issues []string
+	concRel := filepath.Join("docs", "CONCURRENCY_MODEL.md")
+	if content, ok := docs[concRel]; ok {
+		if !strings.Contains(content, "internal/spawners") {
+			issues = append(issues, concRel+": missing reference to internal/spawners")
+		}
+	}
+	rels := make([]string, 0, len(docs))
+	for rel := range docs {
+		rels = append(rels, rel)
+	}
+	slices.Sort(rels)
+	for _, rel := range rels {
+		for _, m := range staleSpawnerTablePathRE.FindAllString(docs[rel], -1) {
+			if strings.Contains(m, "internal/spawners") {
+				continue
+			}
+			issues = append(issues, rel+": points spawner table to spawn.go instead of internal/spawners: "+strconv.Quote(m))
+		}
+	}
+	return issues
+}
+
+func checkRustReleaseProfileDocs(benchReadme string, releaseFlags map[string]string) []string {
+	var issues []string
+	if m := staleOnlyPanicUnwindRE.FindString(benchReadme); m != "" {
+		issues = append(issues, "docs/benchmarks/README.md: contains stale claim "+strconv.Quote(m))
+	}
+	keys := make([]string, 0, len(releaseFlags))
+	for k := range releaseFlags {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		want := k + " = " + releaseFlags[k]
+		if !strings.Contains(benchReadme, want) {
+			issues = append(issues, "docs/benchmarks/README.md: missing [profile.release] setting "+strconv.Quote(want))
+		}
+	}
+	return issues
+}
+
+func checkErrorDisciplineSolverDocs(errDoc string) []string {
+	var issues []string
+	if m := stalePhase1WorkFormulaRE.FindString(errDoc); m != "" {
+		issues = append(issues, "docs/ERROR_DISCIPLINE.md: contains stale Phase1WorkFactor formula "+strconv.Quote(m))
+	}
+	if !currentPhase1WorkFormulaRE.MatchString(errDoc) {
+		issues = append(issues, "docs/ERROR_DISCIPLINE.md: missing current Phase1WorkFactor formula ops + blocks * max(slots, 1)")
+	}
+	if m := deletedHeapSweepsTableRowRE.FindString(errDoc); m != "" {
+		issues = append(issues, "docs/ERROR_DISCIPLINE.md: lists deleted test in verification table "+strconv.Quote(m))
+	}
+	return issues
+}
+
+func TestDocDriftCodeDerivedGuardsDetectDrift(t *testing.T) {
+	t.Run("driver architecture drift", func(t *testing.T) {
+		base := map[string]string{
+			"README.md":                              "cmd/gosree uses unitchecker and a standalone driver.",
+			"PROJECT.md":                             "cmd/gosree uses unitchecker and a standalone driver.",
+			filepath.Join("docs", "ARCHITECTURE.md"): "cmd/gosree uses unitchecker and a standalone driver.",
+			filepath.Join("docs", "TOOLING_AND_ERASURE.md"): "cmd/gosree uses unitchecker and a standalone driver.",
+		}
+		if issues := checkDriverArchitectureDocs(base); len(issues) != 0 {
+			t.Fatalf("clean baseline reported issues: %v", issues)
+		}
+
+		cases := []struct {
+			name string
+			doc  string
+			add  string
+		}{
+			{"multichecker", "README.md", "\nStandalone multichecker driver.\n"},
+			{"GOFLAGS forwarding", filepath.Join("docs", "TOOLING_AND_ERASURE.md"), "\n-tags is forwarded through GOFLAGS.\n"},
+			{"GOSREE_JSON_CHILD", "README.md", "\nRe-runs itself with GOSREE_JSON_CHILD.\n"},
+			{"preflight exit constants", filepath.Join("docs", "TOOLING_AND_ERASURE.md"), "\nDefined in the `exit*` constants of `cmd/gosree/preflight.go`.\n"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				docs := make(map[string]string, len(base))
+				for k, v := range base {
+					docs[k] = v
+				}
+				docs[tc.doc] += tc.add
+				if issues := checkDriverArchitectureDocs(docs); len(issues) == 0 {
+					t.Fatalf("expected drift error for %s", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("native build platform drift", func(t *testing.T) {
+		const tag = "(linux || darwin) && cgo"
+		base := map[string]string{
+			"README.md":                              "Native builds require " + tag + ".",
+			"PROJECT.md":                             "Native builds require " + tag + ".",
+			filepath.Join("docs", "ARCHITECTURE.md"): "Native builds require " + tag + ".",
+			filepath.Join("docs", "ERROR_DISCIPLINE.md"):  "Native builds require " + tag + ".",
+			filepath.Join("tools", "docgen", "docgen.go"): "// derived from engine_unix.go",
+		}
+		if issues := checkNativeBuildPlatformDocs(base, tag); len(issues) != 0 {
+			t.Fatalf("clean baseline reported issues: %v", issues)
+		}
+
+		docs := make(map[string]string, len(base))
+		for k, v := range base {
+			docs[k] = v
+		}
+		docs["README.md"] += "\nGusset engine (unix and cgo).\n"
+		if issues := checkNativeBuildPlatformDocs(docs, tag); len(issues) == 0 {
+			t.Fatal("expected drift error when unix and cgo is reintroduced")
+		}
+	})
+
+	t.Run("corpus analyzers drift", func(t *testing.T) {
+		analyzers := []string{"annot", "unsafeban", "ownership", "syncproto", "stale"}
+		base := map[string]string{
+			"README.md": "`go run ./cmd/gosree-corpus -out build` runs `annot`, `unsafeban`, `ownership`, `syncproto`, and `stale` and writes `build/corpus-report.json`.\n",
+			filepath.Join("docs", "TOOLING_AND_ERASURE.md"): "## 3. Corpus Evaluation\nRuns `annot`, `unsafeban`, `ownership`, `syncproto`, and `stale`.\n---\n",
+		}
+		if issues := checkCorpusAnalyzersDocs(base, analyzers); len(issues) != 0 {
+			t.Fatalf("clean baseline reported issues: %v", issues)
+		}
+
+		docs := map[string]string{
+			"README.md": "`go run ./cmd/gosree-corpus -out build` runs `annot`, `unsafeban`, and `ownership` and writes `build/corpus-report.json`.\n",
+			filepath.Join("docs", "TOOLING_AND_ERASURE.md"): base[filepath.Join("docs", "TOOLING_AND_ERASURE.md")],
+		}
+		if issues := checkCorpusAnalyzersDocs(docs, analyzers); len(issues) == 0 {
+			t.Fatal("expected drift error for 3-analyzer corpus summary")
+		}
+	})
+
+	t.Run("directive verbs drift", func(t *testing.T) {
+		verbs := []string{"unsafe", "iso", "imm", "guarded_by", "holds", "mub", "rob", "mut", "ref", "noescape", "frozen", "ro"}
+		clean := "- The verbs are `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut`, `ref`, `noescape`, `frozen`, and `ro`.\n"
+		if issues := checkDirectiveVerbsDocs(clean, verbs); len(issues) != 0 {
+			t.Fatalf("clean baseline reported issues: %v", issues)
+		}
+		stale := "- The verbs are `unsafe`, `iso`, `imm`, `guarded_by`, `holds`, `mub`, `rob`, `mut` and `ref`.\n"
+		if issues := checkDirectiveVerbsDocs(stale, verbs); len(issues) == 0 {
+			t.Fatal("expected drift error for 9-verb directive list")
+		}
+	})
+
+	t.Run("spawner path drift", func(t *testing.T) {
+		clean := map[string]string{
+			filepath.Join("docs", "CONCURRENCY_MODEL.md"): "Reads the table of spawn sites in `internal/spawners`.\n",
+		}
+		if issues := checkConcurrencySpawnerPathDocs(clean); len(issues) != 0 {
+			t.Fatalf("clean baseline reported issues: %v", issues)
+		}
+		stale := map[string]string{
+			filepath.Join("docs", "CONCURRENCY_MODEL.md"): "Reads the table of spawn sites (`spawners` in `passes/ownership/spawn.go`).\n",
+		}
+		if issues := checkConcurrencySpawnerPathDocs(stale); len(issues) == 0 {
+			t.Fatal("expected drift error for stale spawn.go spawner table path")
+		}
+	})
+
+	t.Run("rust release profile drift", func(t *testing.T) {
+		flags := map[string]string{
+			"panic":           `"unwind"`,
+			"overflow-checks": "true",
+		}
+		clean := "In `rust/Cargo.toml`, `[profile.release]` sets `panic = \"unwind\"` and `overflow-checks = true`.\n"
+		if issues := checkRustReleaseProfileDocs(clean, flags); len(issues) != 0 {
+			t.Fatalf("clean baseline reported issues: %v", issues)
+		}
+		stale := "In `rust/Cargo.toml`, `[profile.release]` sets only `panic = \"unwind\"`.\n"
+		if issues := checkRustReleaseProfileDocs(stale, flags); len(issues) == 0 {
+			t.Fatal("expected drift error when overflow-checks = true is omitted")
+		}
+	})
+
+	t.Run("error discipline solver docs drift", func(t *testing.T) {
+		clean := "| `Phase1WorkFactor` | 64 x (ops + blocks * max(slots, 1)), at least 1,048,576 |\n| `TestSCCPhase1MatchesScanSummaries` | ok |\n"
+		if issues := checkErrorDisciplineSolverDocs(clean); len(issues) != 0 {
+			t.Fatalf("clean baseline reported issues: %v", issues)
+		}
+
+		t.Run("old Phase1WorkFactor formula", func(t *testing.T) {
+			stale := "| `Phase1WorkFactor` | 64 x (blocks + ops), at least 1,048,576 |\n"
+			if issues := checkErrorDisciplineSolverDocs(stale); len(issues) == 0 {
+				t.Fatal("expected drift error for old Phase1WorkFactor formula")
+			}
+		})
+
+		t.Run("deleted TestHeapSweepsMatchScanSweeps", func(t *testing.T) {
+			stale := clean + "| `TestHeapSweepsMatchScanSweeps` | stale |\n"
+			if issues := checkErrorDisciplineSolverDocs(stale); len(issues) == 0 {
+				t.Fatal("expected drift error for deleted TestHeapSweepsMatchScanSweeps table row")
+			}
+		})
+	})
 }
 
 func countLiveStressLedger(t *testing.T) ledgerCounts {

@@ -12,7 +12,7 @@ This document describes the architectural subsystems, static analysis pipelines,
 
 ## 1. High-Level System Architecture
 
-`gosree` operates as a set of modular analyzers built on the official Go analysis framework (`golang.org/x/tools/go/analysis`, pinned in [`go.mod`](../go.mod)) and the SSA intermediate representation (`golang.org/x/tools/go/ssa`). The driver is `cmd/gosree`, a `multichecker` that registers the seven analyzers of `pipeline.Analyzers()`: `safeannot`, `safeunsafe`, `safeownership`, `borrow`, `safeerr`, `syncproto` and `safestale`.
+`gosree` operates as a set of modular analyzers built on the official Go analysis framework (`golang.org/x/tools/go/analysis`, pinned in [`go.mod`](../go.mod)) and the SSA intermediate representation (`golang.org/x/tools/go/ssa`). The driver is `cmd/gosree`, combining `unitchecker` (for `go vet -vettool`) with a standalone `checker.Analyze` driver (`cmd/gosree/driver.go`), registering the seven analyzers of `pipeline.Analyzers()`: `safeannot`, `safeunsafe`, `safeownership`, `borrow`, `safeerr`, `syncproto` and `safestale`.
 
 ```mermaid
 flowchart TD
@@ -43,12 +43,12 @@ flowchart TD
         ImmValidator["Transitive Deep Immutability\n(passes/ownership/imm.go)"]
         Lower["SSA CFG lowering + AST scan\n(passes/errcheck/lower.go, astscan.go)"]
         Bridge["Wire frame GSE1 / GSR1\n(internal/gusseterr)"]
-        RustEngine["Rust solver via gusset\n(rust/gosree-errsolve)\nunix and cgo only"]
+        RustEngine["Rust solver via gusset\n(rust/gosree-errsolve)\n(linux || darwin) && cgo only"]
         GoOracle["Pure-Go reference oracle\n(internal/gusseterr/oracle.go)\n!(linux || darwin) or !cgo"]
     end
 
     subgraph Tooling ["Toolchain & Drivers"]
-        Driver["Multichecker Driver\n(cmd/gosree)"]
+        Driver["Standalone & unitchecker Driver\n(cmd/gosree)"]
         Gate["Build Gate\n(cmd/gosree-gate)\ngo build -toolexec"]
         Eraser["AST Erasure Tool\n(cmd/gosree-erase)"]
         Vet["go vet -vettool=gosree"]
@@ -104,7 +104,7 @@ When `gosree` analyzes a package, the analysis framework orders the analyzers by
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Driver as cmd/gosree (multichecker)
+    participant Driver as cmd/gosree (standalone & unitchecker)
     participant Annot as internal/annot (safeannot)
     participant SSA as buildssa
     participant Unsafe as passes/unsafeban (safeunsafe)
@@ -207,7 +207,7 @@ flowchart LR
 
 ### 3.3 Reference Capabilities & Concurrency Boundaries ([`passes/ownership`](../passes/ownership/ownership.go))
 
-Tracks memory crossing goroutine boundaries and enforces strict reference capability invariants. The boundaries it recognises are `go` statements, callbacks handed to known spawners (`spawners` in [`spawn.go`](../passes/ownership/spawn.go): `time.AfterFunc`, `context.AfterFunc`, `sync.WaitGroup.Go`, `errgroup.Group.Go` and `TryGo`, and the `net/http` and `ServeMux` `Handle` and `HandleFunc` registrations), channel sends, arguments for `//gosree:iso` parameters, and **standard-library concurrent container publication** (`capContracts` in [`contracts.go`](../passes/ownership/contracts.go)). [CONCURRENCY_MODEL.md](CONCURRENCY_MODEL.md) describes each.
+Tracks memory crossing goroutine boundaries and enforces strict reference capability invariants. The boundaries it recognises are `go` statements, callbacks handed to known spawners (cataloged in [`internal/spawners`](../internal/spawners/spawners.go) and matched in [`spawn.go`](../passes/ownership/spawn.go): `time.AfterFunc`, `context.AfterFunc`, `sync.WaitGroup.Go`, `errgroup.Group.Go` and `TryGo`, and the `net/http` and `ServeMux` `Handle` and `HandleFunc` registrations), channel sends, arguments for `//gosree:iso` parameters, and **standard-library concurrent container publication** (`capContracts` in [`contracts.go`](../passes/ownership/contracts.go)). [CONCURRENCY_MODEL.md](CONCURRENCY_MODEL.md) describes each.
 
 ```mermaid
 stateDiagram-v2
@@ -266,7 +266,7 @@ flowchart LR
     ASTin["fn.Syntax()"] --> Scan["scanFuncAST\n(astscan.go)"]
     Scan --> Lower
     Lower --> Encode["EncodePackage\nGSE1 request frame"]
-    Encode --> Choose{"unix and cgo?"}
+    Encode --> Choose{"(linux || darwin) && cgo?"}
     Choose -- Yes --> Native["Rust solver in-process\nvia gusset\n(engine_unix.go)"]
     Choose -- No --> Oracle["Pure-Go oracle\n(engine_other.go, oracle.go)"]
     Native --> Decode["DecodeResult\nGSR1 response frame"]
@@ -420,7 +420,7 @@ flowchart TD
     passes_errcheck --> internal_annot
     passes_syncproto --> internal_annot
     passes_errcheck --> internal_gusseterr["internal/gusseterr"]
-    internal_gusseterr -.->|"unix and cgo"| rust_engine["rust/gosree-errsolve\n(via gusset)"]
+    internal_gusseterr -.->|"(linux || darwin) && cgo"| rust_engine["rust/gosree-errsolve\n(via gusset)"]
     internal_stale["internal/annot/stale"] --> passes_errcheck
     internal_stale --> passes_syncproto
     internal_stale --> passes_ownership
@@ -461,7 +461,7 @@ flowchart TD
 
     subgraph gusseterr_internals ["internal/gusseterr (Internal Modules)"]
         gusseterr_wire["wire.go (GSE1/GSR1 frames)"]
-        gusseterr_unix["engine_unix.go (unix and cgo)"]
+        gusseterr_unix["engine_unix.go ((linux || darwin) && cgo)"]
         gusseterr_other["engine_other.go (!(linux || darwin) or !cgo)"]
         gusseterr_oracle["oracle.go (pure-Go solver)"]
     end
