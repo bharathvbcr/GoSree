@@ -521,10 +521,12 @@ func f(r Reader) {
 	}
 }
 
-// TestScopedReadOnlyBorrowLoopClean verifies safe loop-spawned readers with outer WaitGroup.Wait
-// and post-join mutation produce zero findings.
-func TestScopedReadOnlyBorrowLoopClean(t *testing.T) {
-	const src = `package p
+// TestScopedReadOnlyBorrowLoopSemantics verifies that loop-repeated spawns without a per-iteration
+// join still report SAFE003 (preserving GoSree's one-owner-at-a-time loop invariant, as locked in
+// sp_forkjoin/loopGoOneWait), while a loop with a per-iteration join barrier is clean.
+func TestScopedReadOnlyBorrowLoopSemantics(t *testing.T) {
+	t.Run("loopRepeatedSpawnOuterWaitStillFlagsSAFE003", func(t *testing.T) {
+		const src = `package p
 
 import "sync"
 
@@ -541,9 +543,34 @@ func f() {
 	m[1] = 99
 }
 `
-	if got := advDiagLines(t, src, "SAFE003"); len(got) != 0 {
-		t.Fatalf("expected 0 SAFE003 findings for safe loop-spawned readers, got %v", got)
+		if got := advDiagLines(t, src, "SAFE003"); len(got) == 0 {
+			t.Fatalf("expected SAFE003 finding for loop-repeated spawn with outer Wait, got none")
+		}
+	})
+
+	t.Run("loopPerIterationJoinClean", func(t *testing.T) {
+		const src = `package p
+
+import "sync"
+
+func f() {
+	m := make(map[int]int)
+	m[0] = 42
+	for i := 0; i < 4; i++ {
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			_ = m[0]
+		})
+		_ = m[0]
+		wg.Wait()
 	}
+	m[1] = 99
+}
+`
+		if got := advDiagLines(t, src, "SAFE003"); len(got) != 0 {
+			t.Fatalf("expected 0 SAFE003 findings for per-iteration joined loop readers, got %v", got)
+		}
+	})
 }
 
 // TestScopedReadOnlyBorrowPreservesCAP003 verifies stack-scoped //gosree:rob and //gosree:mub

@@ -311,6 +311,9 @@ func (st *state) checkUseAfter(g *graph, t transfer, root *node, reg map[*node]b
 					valSet[v] = true
 				}
 				u, badVal, ok, cut := roBorrowUseAfter(g, t.instr, t.caseBlock, valSet, joins, &st.useScratch, skipUse, func(ins ssa.Instruction, curW ssa.Value) bool {
+					if ins == t.instr {
+						return false
+					}
 					return st.isReadOnlyParentUse(g, reg, ptReg, ins, curW)
 				})
 				if cut {
