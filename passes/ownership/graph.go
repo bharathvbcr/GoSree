@@ -3933,6 +3933,17 @@ func (st *state) interfaceContractFor(t types.Type) *InterfaceFact {
 		}
 	}
 	if st.pass == nil || tn.Pkg() == st.pass.Pkg {
+		if st.sumFor != nil && st.pass != nil && tn.Pkg() == st.pass.Pkg {
+			if st.localIfaceReaders == nil {
+				st.localIfaceReaders = map[*types.TypeName]map[*ssa.Function]bool{}
+			}
+			readers := st.localIfaceReaders[tn]
+			if readers == nil {
+				readers = map[*ssa.Function]bool{}
+				st.localIfaceReaders[tn] = readers
+			}
+			readers[st.sumFor] = true
+		}
 		return nil
 	}
 	var f InterfaceFact

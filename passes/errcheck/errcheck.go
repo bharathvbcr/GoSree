@@ -25,6 +25,7 @@ import (
 
 	"github.com/bharathvbcr/gosree/internal/annot"
 	"github.com/bharathvbcr/gosree/internal/gusseterr"
+	"github.com/bharathvbcr/gosree/internal/scope"
 )
 
 // Rule identifiers.
@@ -146,6 +147,9 @@ func run(pass *analysis.Pass) (any, error) {
 	if len(funcs) == 0 {
 		return summary, nil
 	}
+	if scope.SummaryOnly(pass.Pkg) {
+		return runSummaryOnly(pass, funcs, solveFn, summary)
+	}
 
 	b := newPackageBuilder(pass, funcs)
 	irFuncs := b.lowerAll()
@@ -204,6 +208,72 @@ func run(pass *analysis.Pass) (any, error) {
 		summary.FindingsReported++
 	}
 
+	return summary, nil
+}
+
+// runSummaryOnly runs safeerr on a non-root dependency solely to export cross-package FuncFacts
+// (MayReturnNilConcrete and MayReturnBoxedNilConcrete), skipping diagnostics and lowering/solving
+// only the closed static call-graph slice needed for exported concrete-error-pointer functions.
+func runSummaryOnly(
+	pass *analysis.Pass,
+	funcs []*ssa.Function,
+	solveFn func(context.Context, []gusseterr.FuncIR) (gusseterr.PackageResult, error),
+	summary *Summary,
+) (*Summary, error) {
+	var concreteRoots []*ssa.Function
+	var boxedRoots []*ssa.Function
+	for _, fn := range funcs {
+		if fn.Synthetic != "" {
+			continue
+		}
+		obj := fn.Object()
+		if obj == nil || obj.Pkg() != pass.Pkg || !obj.Exported() {
+			continue
+		}
+		if sigReturnsConcreteErrPtr(fn.Signature) {
+			concreteRoots = append(concreteRoots, fn)
+		} else if sigReturnsNonErrInterface(fn.Signature) {
+			boxedRoots = append(boxedRoots, fn)
+		}
+	}
+
+	if len(boxedRoots) > 0 {
+		bBox := newPackageBuilder(pass, funcs)
+		bBox.computeBoxedErrSummaries()
+		for _, fn := range boxedRoots {
+			if sum := bBox.boxedErrSummaries[fn]; sum.hasBoxed && sum.mayNil {
+				pass.ExportObjectFact(fn.Object(), &FuncFact{MayReturnBoxedNilConcrete: true})
+			}
+		}
+	}
+
+	if len(concreteRoots) == 0 {
+		summary.FunctionsAnalyzed = 0
+		return summary, nil
+	}
+
+	sliceFuncs := concreteErrPtrCallSlice(funcs, concreteRoots)
+	summary.FunctionsAnalyzed = len(sliceFuncs)
+	bSlice := newPackageBuilder(pass, sliceFuncs)
+	irFuncs := bSlice.lowerFuncs()
+
+	res, err := solveFn(context.Background(), irFuncs)
+	if err != nil {
+		return nil, fmt.Errorf("safeerr solver failed on package %s: %w", pass.Pkg.Path(), err)
+	}
+
+	for idx, fn := range sliceFuncs {
+		if fn.Synthetic != "" {
+			continue
+		}
+		obj := fn.Object()
+		if obj == nil || obj.Pkg() != pass.Pkg || !obj.Exported() {
+			continue
+		}
+		if idx < len(res.MayReturnNil) && sigReturnsConcreteErrPtr(fn.Signature) {
+			pass.ExportObjectFact(obj, &FuncFact{MayReturnNilConcrete: res.MayReturnNil[idx]})
+		}
+	}
 	return summary, nil
 }
 

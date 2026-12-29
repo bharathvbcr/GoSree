@@ -85,11 +85,50 @@ func (b *packageBuilder) blankedCallSite(_ uint32, siteID uint32) (token.Pos, st
 
 func (b *packageBuilder) lowerAll() []gusseterr.FuncIR {
 	b.computeBoxedErrSummaries()
+	return b.lowerFuncs()
+}
+
+func (b *packageBuilder) lowerFuncs() []gusseterr.FuncIR {
 	out := make([]gusseterr.FuncIR, len(b.funcs))
 	for i, fn := range b.funcs {
 		out[i] = b.lowerFunc(uint32(i), fn)
 	}
 	return out
+}
+
+// concreteErrPtrCallSlice returns the closed intra-package static call-graph slice of functions
+// matching sigReturnsConcreteErrPtr reachable from roots. Only OpCallConcretePtr edges between
+// these functions affect res.MayReturnNil in gusseterr.Solve.
+func concreteErrPtrCallSlice(funcs, roots []*ssa.Function) []*ssa.Function {
+	inPkg := make(map[*ssa.Function]bool, len(funcs))
+	for _, fn := range funcs {
+		inPkg[fn] = true
+	}
+	sliceFuncs := make([]*ssa.Function, 0, len(roots))
+	seen := make(map[*ssa.Function]bool, len(roots))
+	for _, fn := range roots {
+		if fn != nil && inPkg[fn] && !seen[fn] {
+			seen[fn] = true
+			sliceFuncs = append(sliceFuncs, fn)
+		}
+	}
+	for i := 0; i < len(sliceFuncs); i++ {
+		fn := sliceFuncs[i]
+		for _, blk := range fn.Blocks {
+			for _, ins := range blk.Instrs {
+				call, ok := ins.(*ssa.Call)
+				if !ok || !sigReturnsConcreteErrPtr(call.Call.Signature()) {
+					continue
+				}
+				callee := call.Call.StaticCallee()
+				if callee != nil && inPkg[callee] && !seen[callee] {
+					seen[callee] = true
+					sliceFuncs = append(sliceFuncs, callee)
+				}
+			}
+		}
+	}
+	return sliceFuncs
 }
 
 func sigReturnsNonErrInterface(sig *types.Signature) bool {

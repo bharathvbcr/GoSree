@@ -30,6 +30,7 @@ import (
 	"golang.org/x/tools/go/analysis/unitchecker"
 
 	"github.com/bharathvbcr/gosree/internal/pipeline"
+	"github.com/bharathvbcr/gosree/internal/scope"
 )
 
 var analyzers = pipeline.Analyzers()
@@ -45,12 +46,16 @@ func main() {
 		os.Exit(pipeline.ExitUsage)
 	}
 	isUnitchecker := p.unitcheckerMode()
-	if !(isUnitchecker && vetxOnly(p.positional()[0])) {
+	isVetxOnly := isUnitchecker && vetxOnly(p.positional()[0])
+	if !isVetxOnly {
 		for _, w := range p.warnings {
 			fmt.Fprintln(os.Stderr, "gosree: WARNING: "+w)
 		}
 	}
 	if isUnitchecker {
+		if isVetxOnly {
+			defer scope.SetSummaryOnlyAll()()
+		}
 		os.Args = append(os.Args[:1:1], p.args...)
 		if flag.CommandLine.Lookup("test") == nil {
 			_ = flag.Bool("test", true, "indicates whether test files should be analyzed, too")
