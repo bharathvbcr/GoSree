@@ -1172,6 +1172,126 @@ func accessesOf(ins ssa.Instruction) []access {
 	return nil
 }
 
+// isNonDereferencingUse reports whether ins references operand w without dereferencing any
+// memory reachable through w. It is aligned with accessesOf so SAFE003, SAFE008, SAFE009, and
+// graph summaries agree on which SSA instructions access memory:
+//   - builtin len/cap on a slice or array value (reads only the local slice header or constant length;
+//     maps and pointer-to-array values are excluded because len(m) reads hmap.count concurrently)
+//   - *ssa.Slice when w is the base operand ins.X and every downstream use of the derived slice
+//     header is itself non-dereferencing (index operands Low/High/Max are excluded)
+//   - *ssa.MakeClosure when w is only a captured binding operand and the closure value itself has
+//     no dereferencing, escaping, or invoking uses
+//   - *ssa.UnOp(MUL) loading a slice header from a local *ssa.Alloc cell that is never written
+//     concurrently (single dominating store in the same function, not re-executed without
+//     re-allocating the cell, and not open) when every downstream use of the loaded slice header
+//     is itself non-dereferencing
+func isNonDereferencingUse(ins ssa.Instruction, w ssa.Value) bool {
+	return isNonDereferencingUseSeen(ins, w, nil)
+}
+
+func isNonDereferencingUseSeen(ins ssa.Instruction, w ssa.Value, seen map[ssa.Value]bool) bool {
+	if ins == nil || w == nil {
+		return false
+	}
+	switch ins := ins.(type) {
+	case *ssa.Call:
+		b, ok := ins.Call.Value.(*ssa.Builtin)
+		if !ok || len(ins.Call.Args) != 1 || ins.Call.Args[0] != w {
+			return false
+		}
+		if b.Name() != "len" && b.Name() != "cap" {
+			return false
+		}
+		if w.Type() == nil {
+			return false
+		}
+		switch w.Type().Underlying().(type) {
+		case *types.Slice, *types.Array:
+			return true
+		}
+		return false
+	case *ssa.Slice:
+		if ins.X != w || ins.Low == w || ins.High == w || ins.Max == w {
+			return false
+		}
+		return allNonDereferencingUses(ins, seen)
+	case *ssa.MakeClosure:
+		if ins.Fn == w || !slices.Contains(ins.Bindings, w) {
+			return false
+		}
+		return allNonDereferencingUses(ins, seen)
+	case *ssa.UnOp:
+		if ins.Op != token.MUL || ins.X != w || ins.Type() == nil {
+			return false
+		}
+		if _, isSlice := ins.Type().Underlying().(*types.Slice); !isSlice {
+			return false
+		}
+		cell, ok := w.(*ssa.Alloc)
+		if !ok {
+			return false
+		}
+		if !allNonDereferencingUses(ins, seen) {
+			return false
+		}
+		return isImmutableSliceCellLoad(cell, ins)
+	}
+	return false
+}
+
+// allNonDereferencingUses reports whether every referrer of v is a DebugRef or a
+// non-dereferencing use of v.
+func allNonDereferencingUses(v ssa.Value, seen map[ssa.Value]bool) bool {
+	refs := v.Referrers()
+	if refs == nil {
+		return false
+	}
+	if len(*refs) == 0 {
+		return true
+	}
+	if seen[v] {
+		return true
+	}
+	if seen == nil {
+		seen = map[ssa.Value]bool{}
+	}
+	seen[v] = true
+	for _, r := range *refs {
+		if _, dbg := r.(*ssa.DebugRef); dbg {
+			continue
+		}
+		if !isNonDereferencingUseSeen(r, v, seen) {
+			return false
+		}
+	}
+	return true
+}
+
+// isImmutableSliceCellLoad reports whether cell is a local slice variable whose header cell is
+// never modified concurrently with load (zero stores, or a single dominating store in the same
+// function that cannot execute again after load without re-allocating cell).
+func isImmutableSliceCellLoad(cell *ssa.Alloc, load *ssa.UnOp) bool {
+	uses := usesOfCell(cell)
+	if uses.open {
+		return false
+	}
+	switch len(uses.stores) {
+	case 0:
+		return true
+	case 1:
+		st := uses.stores[0]
+		if st.Parent() != cell.Parent() || st.Parent() != load.Parent() {
+			return false
+		}
+		if !ssautil.Dominates(st, load) {
+			return false
+		}
+		return !reachableWithoutKill(load, st, cell)
+	default:
+		return false
+	}
+}
+
 // write is one instruction writing memory: what it writes through (a pointer, map or slice).
 type write struct {
 	addr ssa.Value

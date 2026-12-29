@@ -82,7 +82,7 @@ func batcher(in <-chan int, out chan<- []int) int {
 		batch = append(batch, v)
 		if len(batch) == cap(batch) {
 			out <- batch
-			total += len(batch) // FP(SAFE003): len of the local slice header, not the shared backing array
+			total += len(batch)
 			batch = make([]int, 0, 8)
 		}
 	}
