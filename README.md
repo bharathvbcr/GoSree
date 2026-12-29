@@ -83,7 +83,7 @@ flowchart TD
     end
 
     subgraph Output ["Drivers & Toolchain Integration"]
-        Driver["cmd/gosree (multichecker)\nwith a flag/exit-code preflight"]
+        Driver["cmd/gosree (standalone & unitchecker)\nwith a flag/exit-code preflight"]
         Vet["go vet -vettool=build/gosree ./..."]
         Gate["cmd/gosree-gate\n(go build -toolexec)"]
         Eraser["cmd/gosree-erase (AST Rewriter)"]
@@ -147,7 +147,7 @@ flowchart TD
 
 ### 1. Build the Analyzer
 
-The error-discipline pass (`safeerr`) solves its dataflow lattice in a Rust engine linked in-process through [Gusset](https://github.com/bharathvbcr/gusset). With cgo on a unix target, build and stage the Rust archive first:
+The error-discipline pass (`safeerr`) solves its dataflow lattice in a Rust engine linked in-process through [Gusset](https://github.com/bharathvbcr/gusset). With cgo on Linux or macOS (`(linux || darwin) && cgo`), build and stage the Rust archive first:
 
 ```bash
 # Prerequisites: Rust and Go toolchains, the gusset checkout as a sibling directory
@@ -159,14 +159,14 @@ go build -o build/gosree ./cmd/gosree
 - **Sibling checkout:** `rust/gusset-engine` depends on `../../../gusset/crates/gusset` by path, so gusset must sit next to this repository. Check it out at the commit `go.mod` pins (`0e28a86`). The Go half of gusset comes from that module version, and the two halves must match ([Tooling §1.5](docs/TOOLING_AND_ERASURE.md#15-build-prerequisites-rust-engine-and-the-pure-go-fallback)).
 - **Staging step (`scripts/stage-gusset.sh`):** `scripts/build-gusset.sh` runs `cargo build --manifest-path rust/Cargo.toml --locked --release` and then `bash scripts/stage-gusset.sh`, which deletes the previously staged archive, strips LTO bitcode sections with `tools/gussetseal` from the gusset version `go.mod` pins, and writes `rust/target/gusset/libgusset.a`. It also writes that archive's hash to `internal/gusseterr/zz_archive_hash.go` (gitignored), so the next `go build` relinks when the archive changed. A stage that fails after that leaves nothing to link. If `go` cannot run the generator at all (for example under `GOFLAGS=-race` with cgo off), the script fails and the old archive stays. Skipping this step fails at link time: the cgo directive in [`internal/gusseterr/engine_unix.go`](internal/gusseterr/engine_unix.go) adds `-L rust/target/gusset`, and without that staged archive `go build ./cmd/gosree` ends with `ld: library 'gusset' not found`. If you already built `rust/target/release/libgusset.a`, you can run `bash scripts/stage-gusset.sh` directly.
 - **No checkout:** `CGO_ENABLED=0 go install github.com/bharathvbcr/gosree/cmd/gosree@latest` installs the pure-Go build. `go install` cannot build the Rust archive, so the Rust solver needs a checkout.
-- **Without cgo (`CGO_ENABLED=0`) or on a non-unix target** no Rust is needed: [`engine_other.go`](internal/gusseterr/engine_other.go) solves with the pure-Go reference oracle ([`oracle.go`](internal/gusseterr/oracle.go)), whose output is byte-identical to the Rust engine's (`TestDifferentialParityRandomizedCFGs` compares them on 250 randomized frames when the native engine is active). Findings are the same; only speed and heap use differ. `errcheck.Summary.UsedRustGusset` reports which engine ran.
+- **Without cgo (`CGO_ENABLED=0`) or off Linux and macOS (`!(linux || darwin) || !cgo`)** no Rust is needed: [`engine_other.go`](internal/gusseterr/engine_other.go) solves with the pure-Go reference oracle ([`oracle.go`](internal/gusseterr/oracle.go)), whose output is byte-identical to the Rust engine's (`TestDifferentialParityRandomizedCFGs` compares them on 250 randomized frames when the native engine is active). Findings are the same; only speed and heap use differ. `errcheck.Summary.UsedRustGusset` reports which engine ran.
 
 ### 2. Run Verification via `go vet` (or Standalone)
 ```bash
 # Via go vet (recommended)
 go vet -vettool=$(pwd)/build/gosree ./...
 
-# Or standalone multichecker
+# Or standalone driver
 ./build/gosree ./...
 ```
 
@@ -194,9 +194,9 @@ go test -timeout 30m ./tests/stress
 | `2` | Usage error: an unsupported flag, or one refused because it would change the verdict |
 | `3` | Every package was analysed and at least one finding was reported |
 
-- **`-fix` and `-diff` are refused (exit 2).** GoSree offers no suggested fixes, and the driver exits 0 and prints nothing in those modes.
-- **`-tags a,b` is forwarded to the `go` command** through `GOFLAGS`, because the driver itself accepts and ignores it. The list must be comma-separated.
-- **`-json`**: the driver exits 0 even with findings, so `gosree` re-runs itself as a child process (marked by the `GOSREE_JSON_CHILD` environment variable) and derives the exit code from the JSON. A failed analysis outranks findings.
+- **`-fix` and `-diff` are refused (exit 2).** GoSree offers no suggested fixes, and `-fix` / `-diff` would hide findings or exit 0 without reporting them.
+- **`-tags a,b` is validated and passed via `packages.Config.BuildFlags`** in the standalone driver (`cmd/gosree/driver.go`, using `goload.Load` without mutating `GOFLAGS`). The list must be comma-separated.
+- **`-json`**: the standalone driver writes deduplicated JSON (`dedupJSON`) and derives the exit code in-process via `jsonExit` (`cmd/gosree/main.go`, `cmd/gosree/driver.go`): findings exit 3, and any load or analyzer failure exits 1 (outranking findings).
 - **Warnings on stderr** when a flag makes a run cover less: `-test=false` (test files are not analysed), and `-NAME=false` or `-NAME` for an analyzer, which switches other passes off (exit 0 then does not mean those rules were checked).
 - **Under `go vet -vettool=...`** the exit status is `go vet`'s own: 1 for findings and for failures, 0 when clean.
 
@@ -329,7 +329,7 @@ In a garbage-collected Go program, use-after-free and out-of-bounds access canno
 
 For concurrent containers, storing or publishing non-shareable values consumes ownership (move semantics, `SAFE003`), while loading memory out of them returns read-only immutable capabilities (`\imm`, `SAFE005` on mutation), eliminating publication races and torn-header memory corruption without runtime overhead.
 
-The standard-library callback functions are a curated table in [`passes/ownership/spawn.go`](passes/ownership/spawn.go), an assumption about each callee like the type overrides. A function that runs its callback before returning (`sync.Once.Do`, `testing.T.Run` without `Parallel`, `slices.SortFunc`) is an ordinary call. An HTTP handler runs on every request's goroutine, concurrently with itself, so it never owns what it captured (moving a capture on is `SAFE002`), never hands anything back, and must not write memory it shares with its other invocations (`SAFE008`).
+The standard-library callback functions are a curated table in [`internal/spawners`](internal/spawners/spawners.go) (consumed by [`passes/ownership/spawn.go`](passes/ownership/spawn.go)), an assumption about each callee like the type overrides. A function that runs its callback before returning (`sync.Once.Do`, `testing.T.Run` without `Parallel`, `slices.SortFunc`) is an ordinary call. An HTTP handler runs on every request's goroutine, concurrently with itself, so it never owns what it captured (moving a capture on is `SAFE002`), never hands anything back, and must not write memory it shares with its other invocations (`SAFE008`).
 
 ```mermaid
 stateDiagram-v2
@@ -535,7 +535,7 @@ n++ // accepted
 - **The WaitGroup's count can be relied on.** It is a local of the caller and the rules above hold for it, with the call of a starter as a balanced use; or it is an unexported field, each function of the package that declares it calls `Done` only for its own `Add`, and neither that package nor the caller's overwrites or copies the whole struct (`*s = Server{}`, `clear(servers)`, or a generic function given `Server` as a type argument). Both calls are on the same value.
 - **Neither does anything else that could use the moved memory** ([`plain.go`](passes/ownership/plain.go)). With what it is given it only uses the group and locks, values that are safe to share, and unexported fields that hold such a value (a counter, a flag, an `error`, a `chan struct{}`). It calls no other function value and no interface method, so none of a `context.Context`. One that runs a hook it is given, starts a second callback or reads data of its caller counts as neither, and a use after the wait is reported, also where that extra work is harmless. Not looked at is what it reaches otherwise, so a race there is missed: through a package variable, a `sync.Map`, the handler of a logger, an `atomic.Pointer`, or a channel of pointers in a struct; and that a third package overwrites the group, or any package an `errgroup.Group`.
 
-`F` is started by a `go` statement or by a one-shot callback function (`time.AfterFunc`, `WaitGroup.Go` and the others in `spawn.go`). An HTTP handler never joins.
+`F` is started by a `go` statement or by a one-shot callback function (`time.AfterFunc`, `WaitGroup.Go` and the others in `internal/spawners`). An HTTP handler never joins.
 
 Accepted shapes (each has an `analysistest` case in `testdata/src/moves/forkjoin.go`): `Done` after the last write, `defer wg.Done()`, one `Add(2)` covering two goroutines, send handshake, `close` with a comma-ok receive, `for range c`, `x = <-c` with the goroutine doing `c <- x`, a `select` send as the release, and a pointer passed as a `go` argument rather than captured. In `testdata/src/callbacks/callbacks.go`: `Wait` after `WaitGroup.Go` and after `errgroup.Group.Go`, and a `time.AfterFunc` callback that closes a channel the parent receives from. Rejected there: `Wait` on a different WaitGroup, and a callback that keeps the memory in a package variable.
 
@@ -555,7 +555,9 @@ Two assumptions remain. The memory-model facts above are taken from the Go speci
 
 ## Measured on the Go race detector's corpus
 
-`go run ./cmd/gosree-corpus -out build` copies `$GOROOT/src/runtime/race/testdata` into `build/` (never committed), runs `safeannot`, `safeunsafe` and `safeownership` over it unannotated, and writes `build/corpus-report.json`. It then scores a second copy carrying the `//gosree:guarded_by` directives listed in [`annotations.go`](cmd/gosree-corpus/annotations.go) and writes `build/corpus-report-annotated.json` ([below](#the-annotated-copy)). A test function counts as flagged if the analyzer reports anything in it or in a same-package function it calls. A finding also counts where its related positions are, so a declaration-site `SAFE006` counts for the functions whose writes make the variable mutable.
+<!-- gosree:begin readme-corpus-analyzers -->
+`go run ./cmd/gosree-corpus -out build` copies `$GOROOT/src/runtime/race/testdata` into `build/` (never committed), runs the 5 corpus analyzers (`annot`, `unsafeban`, `ownership`, `syncproto`, and `stale`) over it unannotated, and writes `build/corpus-report.json`. It then scores a second copy carrying the `//gosree:guarded_by` directives listed in [`annotations.go`](cmd/gosree-corpus/annotations.go) and writes `build/corpus-report-annotated.json` ([below](#the-annotated-copy)). A test function counts as flagged if the analyzer reports anything in it or in a same-package function it calls. A finding also counts where its related positions are, so a declaration-site `SAFE006` counts for the functions whose writes make the variable mutable.
+<!-- gosree:end readme-corpus-analyzers -->
 
 go1.27.3, 22 of 24 files. Skipped: `cgo_test.go` imports `internal/testenv` and `synctest_test.go` imports `internal/synctest`; neither can build outside GOROOT.
 
@@ -660,7 +662,7 @@ go run ./cmd/gosree-corpus -git ~/src/repo -rev <sha> -subdir backend/svc \
 <!-- gosree:end readme-cap-contracts -->
 - **Lock discipline is declared, not inferred**, except for a field that a function literal in a handler writes under a lock and that is only used directly under it (`SAFE008`), and for the elements of a map in a package variable (`SAFE006`, [`docs/RULES.md`](docs/RULES.md#safe006-package-global-mutation)). `SAFE009` checks memory annotated `//gosree:guarded_by` (either guarding all names on a declaration, or selective names via `//gosree:guarded_by mu x, y`). A struct with guarded fields crosses goroutines only if it is also `//gosree:imm`.
 - **SAFE009 tracks lock acquisitions across packages and in-place closures.** Callee lock-acquisition summaries are exported via `FuncFact.Acquires`, and in-place closures inherit locks held by enclosing scopes even without capturing the mutex directly.
-- **Callback goroutine boundaries combine listed standard-library spawners and summary-inferred spawners.** Functions that spawn or transfer a callback parameter (`FuncFact.Spawns`) are treated as goroutine boundaries alongside `spawn.go` entries. External functions whose source is unavailable without `FuncFact` summaries fall back to `spawn.go`.
+- **Callback goroutine boundaries combine listed standard-library spawners and summary-inferred spawners.** Functions that spawn or transfer a callback parameter (`FuncFact.Spawns`) are treated as goroutine boundaries alongside `internal/spawners` entries. External functions whose source is unavailable without `FuncFact` summaries fall back to `internal/spawners`.
 - **A callback that a function of the program starts more than once is not checked for SAFE008** (`Workers(n, f)` with `wg.Go(f)` in a loop), and a use after the wait is still reported, also where each run works on a part of its own (`out[i] = i`) or takes a lock. A function that starts its callback and also calls it itself is not recognised as a starter.
 - **SAFE008 reports interface and dynamic calls on shared handler state.** Passing shared non-shareable memory to an interface method (`h.store.Put(...)`) inside a concurrent handler is reported as `SAFE008`, and so is passing it to a function value whose targets are not all in sight. Static calls into other packages are checked through the callee's `writes` summary bit. Shared memory held in a field of a struct the handler makes is followed through that field; when the struct itself is passed to another package or to an interface method, a write the callee makes through the field is not reported.
 - **Tuple results track per-element links and freshness.** Static multi-return calls create per-index `*ssa.Extract` nodes and per-result freshness bits (`FreshResult`), though Steensgaard unification inside a single equivalence class remains flow-insensitive.
@@ -705,7 +707,7 @@ go test ./tests/stress -run TestStress -v   # print the per-rule HIT / MISS / FP
 The stress ledger records **809 hits locked**, 61 known misses, 39 known false positives, and 0 crashes across 149 fixture packages in 138 roots ([`FINDINGS.md`](tests/stress/FINDINGS.md), re-counted 2026-12-26). Of its 58 runtime witnesses, 51 are convicted statically (`HIT` only).
 
 Each rule has `analysistest` cases with `// want` expectations, so a disabled rule fails its test:
-- [`cmd/gosree/`](cmd/gosree/main.go): the multichecker driver for standalone and `go vet -vettool` execution, with the exit-code and flag preflight ([`preflight.go`](cmd/gosree/preflight.go), tested in `cmd/gosree/preflight_test.go` and `cmd/gosree/main_test.go`).
+- [`cmd/gosree/`](cmd/gosree/main.go): the `unitchecker` (`go vet -vettool`) and standalone (`checker.Analyze`) driver, with exit codes in [`internal/pipeline`](internal/pipeline/pipeline.go) and flag preflight ([`preflight.go`](cmd/gosree/preflight.go), tested in `cmd/gosree/preflight_test.go` and `cmd/gosree/main_test.go`).
 - [`cmd/gosree-gate/`](cmd/gosree-gate/main.go): the `go build -toolexec` gate (`gate_test.go`: pass-through of other tools and version queries, standard-library detection, `-std` and symlink evasion, halt on findings), with real `go build -toolexec` runs in [`tests/gates/`](tests/gates/): clean packages, rule violations, concurrency witnesses, evasion attempts, the in-process fallback, exit codes and `go vet -vettool` on the same packages.
 - [`passes/errcheck/`](passes/errcheck/errcheck.go) & [`internal/gusseterr/`](internal/gusseterr/wire.go): Error-discipline pass (`safeerr`), the wire frame, the cgo engine, and the pure-Go oracle (`parity_test.go` checks them against each other when the native engine is active; `bench_test.go`).
 - [`tests/e2e/`](tests/e2e/): Dual-track 4-tier E2E acceptance suite: 12 top-level Go tests over 12 `analysistest` packages (64 lines carrying `// want`). Tier 1 is organised by acceptance criteria AC1–AC7 (see the comments in `tier1_feature_test.go`); no total case count is asserted here.

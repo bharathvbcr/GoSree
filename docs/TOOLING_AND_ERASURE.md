@@ -10,7 +10,7 @@
 
 ## 1. CLI Analysis Tool (`cmd/gosree`)
 
-[`cmd/gosree`](../cmd/gosree/main.go) is a composite analyzer built on `golang.org/x/tools/go/analysis/multichecker`, with a command-line preflight ([`preflight.go`](../cmd/gosree/preflight.go)) in front of the driver. It registers seven analyzers, in this order (`Analyzers()` in [`internal/pipeline`](../internal/pipeline/pipeline.go), which `gosree-gate` uses too):
+[`cmd/gosree`](../cmd/gosree/main.go) is a composite analyzer combining `golang.org/x/tools/go/analysis/unitchecker` (for `go vet -vettool`) with a standalone driver built on `golang.org/x/tools/go/analysis/checker` and `internal/goload` ([`driver.go`](../cmd/gosree/driver.go)), with a command-line preflight ([`preflight.go`](../cmd/gosree/preflight.go)) in front of both. It registers seven analyzers, in this order (`Analyzers()` in [`internal/pipeline`](../internal/pipeline/pipeline.go), which `gosree-gate` uses too):
 - [`internal/annot`](../internal/annot/annot.go): directive parsing & index construction, and `SAFE007` for malformed directives (`safeannot`)
 - [`passes/unsafeban`](../passes/unsafeban/unsafeban.go): `SAFE001` unsafe operations ban (`safeunsafe`)
 - [`passes/ownership`](../passes/ownership/ownership.go): `SAFE002`-`SAFE006`, `SAFE008`-`SAFE011` and `CAP003` capability and concurrency checks (`safeownership`)
@@ -58,7 +58,7 @@ This works for the pass/fail result: `go vet` exits 0 when nothing is reported a
 The standalone binary has the exit-code contract of 1.3.1 and the flag preflight of 1.3.2. Use it as the gate.
 
 ### 1.3.1 Exit Codes
-Defined in the `exit*` constants of `cmd/gosree/preflight.go`. Each code below was produced by a real run on a scratch module:
+Defined in the `Exit*` constants (`ExitClean`, `ExitFailed`, `ExitUsage`, `ExitFindings`) of [`internal/pipeline/pipeline.go`](../internal/pipeline/pipeline.go). Each code below was produced by a real run on a scratch module:
 
 | Code | Meaning | Produced by |
 |---|---|---|
@@ -72,11 +72,11 @@ Under `go vet -vettool`, the status is `go vet`'s own: non-zero for findings and
 ### 1.3.2 Flag Preflight
 `gosree` reads its command line before the driver does (`parseCommandLine` in `cmd/gosree/preflight.go`, tests in `preflight_test.go`):
 - **`-fix` and `-diff` are refused with exit 2**: `gosree` offers no suggested fixes, and the stock driver given `-fix` (or `-fix -diff`) exits 0 and prints nothing, so a gate would pass code with findings. A bare `-diff` is refused too. `-fix=false` is accepted.
-- **`-tags a,b`** must be comma-separated (a space-separated list is refused with exit 2). It is forwarded to the `go` command through `GOFLAGS` so package loading honours it; the stock driver accepts the flag and ignores it. Observed: a file guarded by `//go:build foo` is analysed with `gosree -tags foo ./tagged` (exit 3) and skipped without it (exit 0). With `go vet -vettool`, pass `-tags` to `go vet` itself.
+- **`-tags a,b`** must be comma-separated (a space-separated list is refused with exit 2). The standalone driver passes the validated tags explicitly through `packages.Config.BuildFlags` via `goload.Load` (`cmd/gosree/driver.go`), without mutating `GOFLAGS`. Observed: a file guarded by `//go:build foo` is analysed with `gosree -tags foo ./tagged` (exit 3) and skipped without it (exit 0). With `go vet -vettool`, pass `-tags` to `go vet` itself.
 - **`-test=false`** prints a stderr warning that test files are not analysed:
   `gosree: WARNING: -test=false: test files are not analysed, so findings in them are not reported`
 - **`-NAME=false`, or `-NAME` for one pass** (which then runs only the named passes), prints a stderr warning listing the passes switched off, and that exit 0 no longer means those rules were checked. For example `-borrow=false` prints `gosree: WARNING: analysis passes are switched off by the command line: -borrow (the borrow rules). Exit status 0 then does not mean those rules were checked`, and `gosree -borrow=false ./find` exits 0 although `./find` has a `BORROW004` finding.
-- **`-json`**: the stock driver exits 0 even with findings. `gosree` re-runs itself as a child (marked by the `GOSREE_JSON_CHILD` environment variable), passes the JSON through, and re-derives the status in `jsonExit`: a non-empty findings list gives 3, an `{"error": ...}` entry gives 1 (failure outranks findings), unreadable output gives 1. Observed: `-json ./clean` exits 0, `-json ./find` exits 3, `-json ./bad` exits 1, `-json ./find ./bad` exits 1. The unreadable-output case is covered by `TestJSONExit` rather than a command-line run.
+- **`-json`**: the standalone driver (`runStandalone` in `cmd/gosree/driver.go`) formats the analysis graph as JSON, deduplicates in-package test findings (`dedupJSON`), writes the JSON to stdout, and derives the exit code in-process via `jsonExit` (`cmd/gosree/main.go`): a non-empty findings list gives 3, an `{"error": ...}` entry or load error gives 1 (failure outranks findings), unreadable output gives 1. Observed: `-json ./clean` exits 0, `-json ./find` exits 3, `-json ./bad` exits 1, `-json ./find ./bad` exits 1. The unreadable-output case is covered by `TestJSONExit` rather than a command-line run.
 - `-V=full`, `-flags` and `-help` (or `-h`) pass straight through to the driver, which prints and exits 0 without analysing anything. A bare `-V` or `-V=false` is passed through too, and the driver rejects it with exit 1 (`use -V=full`).
 - **`-flags=false`, `-help=false` and `-h=false` do not stop the analysis.** The driver would treat `-help=false` as a request for usage and exit 0 without analysing, so `gosree` drops `-help=false` and `-h=false`. It passes `-flags=false` to the driver, which ignores it. The driver reads `-flags` only after parsing the whole command line, so its last value decides. `-flags -flags=false -fix` is therefore refused (exit 2), as `-fix` alone is, and `-flags -flags=false -json` exits 3 on findings. Either way the rest of the command line is checked as usual. Observed on this repository's `./cmd/gosree-erase`, which has findings: with `-h=false` or `-flags=false` it exits 3, the same as with neither flag, and `-h=false` prints the same 67 lines.
 - **A wildcard pattern that matches no package** gets a stderr warning; the exit status stays the driver's (`unmatchedWildcards` in `cmd/gosree/unmatched.go`, one `go list -e` call for all patterns, bounded at 30 s, run after `-tags` is applied so build tags count). Observed: in a module whose `./e` holds no Go files, `gosree ./... ./e/...` exits 0 and prints `gosree: WARNING: ./e/... matched no packages, so nothing was checked for it`.
@@ -259,7 +259,9 @@ With no path argument the tool also reads standard input.
 
 ## 3. Corpus Evaluation & Benchmarking (`cmd/gosree-corpus`)
 
-[`cmd/gosree-corpus`](../cmd/gosree-corpus/main.go) measures GoSree on large real-world Go codebases and on the Go runtime race detector's own test corpus. It runs the directive, unsafe-ban and ownership passes (`internal/annot`, `passes/unsafeban`, `passes/ownership`); it does not run `borrow` or `safeerr`.
+<!-- gosree:begin tooling-corpus-analyzers -->
+[`cmd/gosree-corpus`](../cmd/gosree-corpus/main.go) measures GoSree on large real-world Go codebases and on the Go runtime race detector's own test corpus. It registers 5 root analyzers (`annot`, `unsafeban`, `ownership`, `syncproto`, and `stale`); `borrow` and `safeerr` run only as transitive dependencies of `stale` rather than as scored roots.
+<!-- gosree:end tooling-corpus-analyzers -->
 
 ```mermaid
 flowchart TD
