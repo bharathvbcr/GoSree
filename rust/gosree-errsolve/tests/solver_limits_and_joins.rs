@@ -554,3 +554,268 @@ fn frame_over_max_frame_bytes_is_refused() {
         Err(SolveError::LimitExceeded("frame_bytes"))
     );
 }
+
+#[test]
+fn defer_close_single_block_and_multi_block_chains_solve_linearly() {
+    let (num_defers, chain_len) = if cfg!(miri) {
+        (128usize, 64usize)
+    } else {
+        (15_000usize, 4_096usize)
+    };
+
+    // Single block with many deferred closes + long chain to a writable Return block.
+    let mut blocks = Vec::with_capacity(chain_len);
+    let ops0: Vec<OpIR> = (0..num_defers)
+        .map(|i| OpIR::UnhandledClose {
+            site_id: (i + 1) as u32,
+            res_slot: 0,
+            is_defer: true,
+        })
+        .collect();
+    blocks.push(block(ops0, Terminator::Jump { target: 1 }));
+    for i in 1..(chain_len - 1) {
+        blocks.push(block(
+            vec![],
+            Terminator::Jump {
+                target: (i + 1) as u32,
+            },
+        ));
+    }
+    blocks.push(block(
+        vec![OpIR::MarkWritable {
+            site_id: (num_defers + 1) as u32,
+            res_slot: 0,
+        }],
+        ret((num_defers + 2) as u32, NONE_U32),
+    ));
+    let single_fn = FuncIR {
+        flags: 0,
+        slot_flags: vec![0],
+        tuples: vec![],
+        blocks,
+    };
+    let res = solve(&[single_fn]);
+    assert_eq!(res.findings.len(), num_defers);
+    assert!(res
+        .findings
+        .iter()
+        .all(|f| { f.rule_code == RULE_ERR005 && f.sub_kind == SUB_ERR005_DEFER_CLOSE }));
+
+    // Multi-block chain where every block 0..chain_len-2 registers a deferred close.
+    let multi_len = if cfg!(miri) { 64usize } else { 8_192usize };
+    let mut multi_blocks = Vec::with_capacity(multi_len);
+    for i in 0..(multi_len - 1) {
+        multi_blocks.push(block(
+            vec![OpIR::UnhandledClose {
+                site_id: (i + 1) as u32,
+                res_slot: 0,
+                is_defer: true,
+            }],
+            Terminator::Jump {
+                target: (i + 1) as u32,
+            },
+        ));
+    }
+    multi_blocks.push(block(
+        vec![OpIR::MarkWritable {
+            site_id: (multi_len + 1) as u32,
+            res_slot: 0,
+        }],
+        ret((multi_len + 2) as u32, NONE_U32),
+    ));
+    let multi_fn = FuncIR {
+        flags: 0,
+        slot_flags: vec![0],
+        tuples: vec![],
+        blocks: multi_blocks,
+    };
+    let multi_res = solve(&[multi_fn]);
+    assert_eq!(multi_res.findings.len(), multi_len - 1);
+}
+
+#[test]
+fn defer_close_post_pass_polls_cancellation_every_64_steps() {
+    // 1. Diagnostic extraction loop cancellation (single block with 2048 ops; worklist runs 1 step).
+    let diag_ops: Vec<OpIR> = (0..2_048)
+        .map(|i| OpIR::UnhandledClose {
+            site_id: (i + 1) as u32,
+            res_slot: 0,
+            is_defer: true,
+        })
+        .collect();
+    let diag_fn = FuncIR {
+        flags: 0,
+        slot_flags: vec![0],
+        tuples: vec![],
+        blocks: vec![block(diag_ops, ret(99_999, NONE_U32))],
+    };
+    let mut polls = 0usize;
+    let err = solve_package(&[diag_fn], &mut || {
+        polls += 1;
+        // Phase-2 outer check is poll #1; diagnostic extraction polls every 64 ops.
+        polls < 5
+    })
+    .err();
+    assert_eq!(err, Some(SolveError::Cancelled));
+    assert_eq!(polls, 5);
+
+    // 2. Reverse-CFG BFS loop cancellation (128-block chain x 16 active slots).
+    let n_blocks = 128usize;
+    let n_slots = 16usize;
+    let mut blocks = Vec::with_capacity(n_blocks);
+    let ops0: Vec<OpIR> = (0..n_slots)
+        .map(|s| OpIR::UnhandledClose {
+            site_id: (s + 1) as u32,
+            res_slot: s as u32,
+            is_defer: true,
+        })
+        .collect();
+    blocks.push(block(ops0, Terminator::Jump { target: 1 }));
+    for i in 1..(n_blocks - 1) {
+        blocks.push(block(
+            vec![],
+            Terminator::Jump {
+                target: (i + 1) as u32,
+            },
+        ));
+    }
+    let mark_ops: Vec<OpIR> = (0..n_slots)
+        .map(|s| OpIR::MarkWritable {
+            site_id: (n_slots + s + 1) as u32,
+            res_slot: s as u32,
+        })
+        .collect();
+    blocks.push(block(mark_ops, ret(99_999, NONE_U32)));
+    let bfs_fn = FuncIR {
+        flags: 0,
+        slot_flags: vec![0; n_slots],
+        tuples: vec![],
+        blocks,
+    };
+    // Measure total polls to complete without cancellation, then cancel halfway through.
+    let mut total_polls = 0usize;
+    solve_package(std::slice::from_ref(&bfs_fn), &mut || {
+        total_polls += 1;
+        true
+    })
+    .expect("uncancelled solve succeeds");
+    assert!(
+        total_polls > 20,
+        "expected > 20 cancel polls across worklist + reverse-CFG BFS, got {total_polls}"
+    );
+    let cutoff = total_polls - 5;
+    let mut cancel_polls = 0usize;
+    let err = solve_package(&[bfs_fn], &mut || {
+        cancel_polls += 1;
+        cancel_polls < cutoff
+    })
+    .err();
+    assert_eq!(err, Some(SolveError::Cancelled));
+    assert_eq!(cancel_polls, cutoff);
+}
+
+#[test]
+fn defer_close_reverse_cfg_is_worklist_order_invariant() {
+    // Cyclic CFG with mixed writable/non-writable slots and an unreachable writable Return block.
+    let fn_ir = FuncIR {
+        flags: 0,
+        slot_flags: vec![0, 0, 0],
+        tuples: vec![],
+        blocks: vec![
+            // bb0: defer slot 0 & slot 1, branch to loop (bb1) or infinite cycle (bb3).
+            block(
+                vec![
+                    OpIR::UnhandledClose {
+                        site_id: 10,
+                        res_slot: 0,
+                        is_defer: true,
+                    },
+                    OpIR::UnhandledClose {
+                        site_id: 11,
+                        res_slot: 1,
+                        is_defer: true,
+                    },
+                ],
+                Terminator::Cond {
+                    true_bb: 1,
+                    false_bb: 3,
+                    cond_kind: COND_OPAQUE,
+                    cond_slot: NONE_U32,
+                },
+            ),
+            // bb1: defer slot 0, branch to bb2 or exit bb4.
+            block(
+                vec![OpIR::UnhandledClose {
+                    site_id: 12,
+                    res_slot: 0,
+                    is_defer: true,
+                }],
+                Terminator::Cond {
+                    true_bb: 2,
+                    false_bb: 4,
+                    cond_kind: COND_OPAQUE,
+                    cond_slot: NONE_U32,
+                },
+            ),
+            // bb2: back-edge to bb1.
+            block(
+                vec![OpIR::UnhandledClose {
+                    site_id: 13,
+                    res_slot: 0,
+                    is_defer: true,
+                }],
+                Terminator::Jump { target: 1 },
+            ),
+            // bb3: infinite loop with defer on slot 0 (cannot reach bb4) and writable-at-reg slot 2.
+            block(
+                vec![
+                    OpIR::UnhandledClose {
+                        site_id: 14,
+                        res_slot: 0,
+                        is_defer: true,
+                    },
+                    OpIR::MarkWritable {
+                        site_id: 15,
+                        res_slot: 2,
+                    },
+                    OpIR::UnhandledClose {
+                        site_id: 16,
+                        res_slot: 2,
+                        is_defer: true,
+                    },
+                ],
+                Terminator::Jump { target: 3 },
+            ),
+            // bb4: reachable Return marking slot 0 writable.
+            block(
+                vec![OpIR::MarkWritable {
+                    site_id: 17,
+                    res_slot: 0,
+                }],
+                ret(18, NONE_U32),
+            ),
+            // bb5: unreachable Return marking slot 1 writable (must NOT seed BFS).
+            block(
+                vec![OpIR::MarkWritable {
+                    site_id: 19,
+                    res_slot: 1,
+                }],
+                ret(20, NONE_U32),
+            ),
+        ],
+    };
+
+    let baseline = solve_function_with_worklist_order(0, &fn_ir, &[], WorklistOrder::Fifo)
+        .expect("FIFO solve");
+    let got_sites: Vec<u32> = baseline.findings.iter().map(|f| f.site_id).collect();
+    assert_eq!(got_sites, vec![10, 12, 13, 16]);
+
+    for order in [
+        WorklistOrder::Lifo,
+        WorklistOrder::Shuffled(1),
+        WorklistOrder::Shuffled(42),
+    ] {
+        let got = solve_function_with_worklist_order(0, &fn_ir, &[], order).expect("solve");
+        assert_eq!(got, baseline, "worklist order {order:?} diverged");
+    }
+}
