@@ -342,8 +342,8 @@ func inTurnByInterface(a, b func()) {
 }
 
 func locked(a, b func()) {
-	go func() { dep.Lock(); a(); dep.Unlock() }() // want "SAFE002"
-	go func() { dep.Lock(); b(); dep.Unlock() }() // want "SAFE002"
+	go func() { dep.Lock(); a(); dep.Unlock() }()
+	go func() { dep.Lock(); b(); dep.Unlock() }()
 }
 
 func use() {

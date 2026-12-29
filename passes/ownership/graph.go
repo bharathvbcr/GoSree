@@ -381,14 +381,14 @@ func (st *state) buildGraphOf(fn *ssa.Function, strict bool) *graph {
 	g.ownedFree = closureIsGoroutineBody(fn)
 	for i, p := range fn.Params {
 		n := g.val(p)
-		if n == nil || st.isIsoParam(p) {
+		if n == nil || st.isIsoParam(p) || st.inferredIsoParams[p] {
 			continue
 		}
 		n.Data = append(n.Data, event{kind: evForeign, pos: p.Pos(), desc: "parameter " + p.Name(), param: i, free: -1})
 	}
 	for i, fv := range fn.FreeVars {
 		n := g.val(fv)
-		if n == nil || g.ownedFree {
+		if n == nil || g.ownedFree || st.inferredIsoFree[fv] {
 			continue
 		}
 		n.Data = append(n.Data, event{kind: evForeign, pos: fv.Pos(), desc: "captured variable " + fv.Name(), param: -1, free: i})

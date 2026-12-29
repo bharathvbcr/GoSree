@@ -21,7 +21,7 @@ import (
 
 func Safe(wg *sync.WaitGroup, f func()) { // want Safe:"ownership summary"
 	wg.Add(1)
-	go func() { // want ` + "`SAFE002: `" + `
+	go func() {
 		defer wg.Done()
 		defer func() {
 			if r := recover(); r != nil {
@@ -32,15 +32,15 @@ func Safe(wg *sync.WaitGroup, f func()) { // want Safe:"ownership summary"
 	}()
 }
 
-func Outer(wg *sync.WaitGroup, f func()) { Safe(wg, func() { f() }) } // want Outer:"ownership summary" ` + "`SAFE002: `" + `
+func Outer(wg *sync.WaitGroup, f func()) { Safe(wg, func() { f() }) } // want Outer:"ownership summary"
 
 func Early(wg *sync.WaitGroup, f func()) { // want Early:"ownership summary"
 	wg.Add(1)
-	go func() { wg.Done(); f() }() // want ` + "`SAFE002: `" + `
+	go func() { wg.Done(); f() }()
 }
 
 func NoAdd(wg *sync.WaitGroup, f func()) { // want NoAdd:"ownership summary"
-	go func() { defer wg.Done(); f() }() // want ` + "`SAFE002: `" + `
+	go func() { defer wg.Done(); f() }()
 }
 
 func Bare(f func()) { go f() } // want Bare:"ownership summary"
@@ -54,7 +54,7 @@ func Workers(n int, f func()) { // want Workers:"ownership summary"
 }
 
 func Serial(n int, f func()) { // want Serial:"ownership summary"
-	go func() { // want ` + "`SAFE002: `" + `
+	go func() {
 		for range n {
 			f()
 		}
@@ -64,19 +64,19 @@ func Serial(n int, f func()) { // want Serial:"ownership summary"
 func Locked(n int, f func()) { // want Locked:"ownership summary"
 	var mu sync.Mutex
 	for range n {
-		go func() { mu.Lock(); defer mu.Unlock(); f() }() // want ` + "`SAFE002: ` `SAFE003: `" + `
+		go func() { mu.Lock(); defer mu.Unlock(); f() }() // want ` + "`SAFE003: `" + `
 	}
 }
 
 func Two(wg *sync.WaitGroup, f, g func()) { // want Two:"ownership summary"
 	wg.Add(2)
-	go func() { defer wg.Done(); f() }() // want ` + "`SAFE002: `" + `
-	go func() { defer wg.Done(); g() }() // want ` + "`SAFE002: `" + `
+	go func() { defer wg.Done(); f() }()
+	go func() { defer wg.Done(); g() }()
 }
 
 func StartThen(wg *sync.WaitGroup, f, then func()) { // want StartThen:"ownership summary"
 	wg.Add(1)
-	go func() { defer wg.Done(); f() }() // want ` + "`SAFE002: `" + `
+	go func() { defer wg.Done(); f() }()
 	then()
 }
 
@@ -121,7 +121,7 @@ func (p *Simple) Count(f func()) { // want Count:"ownership summary"
 	p.mu.Unlock()
 	p.slots <- struct{}{}
 	p.wg.Add(1)
-	go func() { // want ` + "`SAFE002: `" + `
+	go func() {
 		defer p.wg.Done()
 		defer func() { <-p.slots }()
 		f()
@@ -209,13 +209,13 @@ func (p *Pool) Twice(f func()) { // want Twice:"ownership summary"
 
 func (p *Pool) Released(n int, f func()) { // want Released:"ownership summary"
 	for range n {
-		p.wg.Go(func() { p.mu.Lock(); p.mu.Unlock(); f() }) // want ` + "`SAFE002: ` `SAFE003: `" + `
+		p.wg.Go(func() { p.mu.Lock(); p.mu.Unlock(); f() }) // want ` + "`SAFE003: `" + `
 	}
 }
 
 func (p *Pool) Gate(n int, f func()) { // want Gate:"ownership summary"
 	for range n {
-		p.wg.Go(func() { <-p.ready; f() }) // want ` + "`SAFE002: ` `SAFE003: `" + `
+		p.wg.Go(func() { <-p.ready; f() }) // want ` + "`SAFE003: `" + `
 	}
 }
 
@@ -228,7 +228,7 @@ func (p *Pool) Again(n int, f func()) { // want Again:"ownership summary"
 
 func (p *Pool) EachItem(in []string, f func(string)) { // want EachItem:"ownership summary"
 	for _, s := range in {
-		p.wg.Go(func() { f(s) }) // want ` + "`SAFE002: ` `SAFE003: `" + `
+		p.wg.Go(func() { f(s) }) // want ` + "`SAFE003: `" + `
 	}
 }
 

@@ -367,11 +367,11 @@ func TestSpawningIteratorNotSyncCall(t *testing.T) {
 // Spawning iterator (mirrors runtime/race/testdata/rangefunc_test.go): Spawns[0]==true, SyncCall[0]==false.
 func spawningSeq(yield func(int) bool) {
 	done := make(chan bool, 2)
-	go func() { // want "SAFE002"
+	go func() {
 		yield(1)
 		done <- true
 	}()
-	go func() { // want "SAFE002" "SAFE003"
+	go func() { // want "SAFE003"
 		yield(2)
 		done <- true
 	}()

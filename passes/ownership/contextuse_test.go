@@ -476,9 +476,9 @@ func a4d() { t := &T{}; go use(rec(bg, t, 3)); t.N = 1 } // want "SAFE003"
 
 type task struct{ ctx context.Context }
 
-func spawnTask(x *task)        { go func() { use(x.ctx) }() } // want "SAFE002"
+func spawnTask(x *task)        { go func() { use(x.ctx) }() }
 func a5()                      { t := &T{}; spawnTask(&task{context.WithValue(bg, K{}, t)}); t.N = 1 } // want "SAFE003"
-func spawnReq(r *http.Request) { go func() { use(r.Context()) }() } // want "SAFE002"
+func spawnReq(r *http.Request) { go func() { use(r.Context()) }() }
 func a5b() {
 	t := &T{}
 	r := &http.Request{}
