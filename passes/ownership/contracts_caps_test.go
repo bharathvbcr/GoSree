@@ -74,7 +74,7 @@ func TestContractIndexSettlesOnRotatedParameters(t *testing.T) {
 			cutHere, cutToo = " // want "+wantCutArg, " "+wantCutArg
 		}
 		return fmt.Sprintf("func %s(n int, v any, %s func(k, v any)) {\n\tif n == 0 {\n\t\tp0(\"k\", v)%s\n\t\treturn\n\t}\n"+
-			"\t%s(n-1, v, %s) // want \"SAFE002: parameter v is published via\" \"SAFE004: parameter v is published via\"%s\n}\n\n",
+			"\t%s(n-1, v, %s) // want \"SAFE002: parameter v is published via\"%s\n}\n\n",
 			name, strings.Join(ps, ", "), cutHere, name, strings.Join(args, ", "), cutToo)
 	}
 	use := func(name, helper string, n int) string {

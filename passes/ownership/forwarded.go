@@ -217,6 +217,16 @@ func (st *state) unseenMove(g *graph, t transfer) bool {
 	return false
 }
 
+// isSummaryMove reports whether t is a transferMove emitted from the static callee's Moves summary.
+func (st *state) isSummaryMove(t transfer) bool {
+	call, ok := t.instr.(*ssa.Call)
+	if !ok || !t.byHelper || t.index < 0 || call.Call.IsInvoke() {
+		return false
+	}
+	callee := canonicalBodyFn(call.Call.StaticCallee())
+	return callee != nil && st.summary(callee).moves(t.index)
+}
+
 // doesElse is CallForwardRule.Else of r, a rule of fn that has a method. Whatever else fn does with the target counts, but a
 // comparison, and so does a call of another function or method that it is given, unless that is of a context.
 func (st *state) doesElse(fn *ssa.Function, r CallForwardRule) bool {

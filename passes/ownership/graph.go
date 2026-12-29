@@ -2371,7 +2371,7 @@ func (g *graph) call(ins ssa.Instruction, cc *ssa.CallCommon, result ssa.Value) 
 			}
 		}
 		sumKind := sum.transferKind(i)
-		if sumKind == transferMove && (skipSpawned != nil || isStdlibFunc(fn) || (i == 0 && cc.Signature().Recv() != nil && sum.hasAnySpawn())) {
+		if sumKind == transferMove && (skipSpawned != nil || isStdlibFunc(fn) || (i == 0 && cc.Signature().Recv() != nil && sum.hasAnySpawn()) || (types.IsInterface(a.Type()) && g.st.carriesSyncValue(g.fnAt(ins), a))) {
 			sumKind = transferCrosses
 		}
 		leaks := sum.leaks(i)

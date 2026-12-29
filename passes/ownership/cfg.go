@@ -451,6 +451,48 @@ func (tr transferReach) after(target ssa.Instruction) bool {
 	return target.Block() == tr.start && tr.g.idxOf(target) > tr.sIdx
 }
 
+// beforeOrAt reports whether source may execute before or at the transfer along the CFG.
+// Uses the precomputed cfgReach bitset in O(1) time.
+func (tr transferReach) beforeOrAt(source ssa.Instruction) bool {
+	if source == nil {
+		return false
+	}
+	if tr.cfg == nil {
+		return true
+	}
+	if tr.cfg.isVirtual() {
+		srcSeg := tr.cfg.segOfInstr(tr.g, source)
+		if srcSeg < 0 || tr.startSeg < 0 {
+			return true
+		}
+		if tr.cfg.reachesSeg(srcSeg, tr.startSeg) {
+			return true
+		}
+		if tr.caseBlock != nil {
+			return false
+		}
+		return srcSeg == tr.startSeg && tr.g.idxOf(source) <= tr.sIdx
+	}
+	srcBlock := source.Block()
+	if srcBlock == nil {
+		return true
+	}
+	targetBlock := tr.start
+	if tr.caseBlock != nil {
+		targetBlock = tr.caseBlock
+	}
+	if targetBlock == nil || srcBlock.Parent() != targetBlock.Parent() {
+		return true
+	}
+	if tr.cfg.reaches(srcBlock, targetBlock) {
+		return true
+	}
+	if tr.caseBlock != nil {
+		return false
+	}
+	return srcBlock == tr.start && tr.g.idxOf(source) <= tr.sIdx
+}
+
 // afterInCall reports whether target may run after t in the same run of the innermost inlined literal that both
 // are in. A literal called in a loop makes what it moves anew in each round, so that target comes after t by way
 // of the next call says nothing of the value that this call moved.
