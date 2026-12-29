@@ -152,6 +152,9 @@ type releaseMetrics struct {
 	work, stepCaps, countCaps int
 }
 
+// observeState, when set (by tests only), receives the state of each package once all is checked, with its functions.
+var observeState func(st *state, fns []*ssa.Function)
+
 type readerEntry struct {
 	idx int
 	fn  *ssa.Function
@@ -276,8 +279,8 @@ type state struct {
 
 	// frozenFuncObjs holds verified //gosree:frozen constructors of this package.
 	frozenFuncObjs map[*types.Func]bool
-	// frozenAlone holds those of them whose results nothing else can write or find (FrozenFact.Alone).
-	frozenAlone map[*types.Func]bool
+	// frozenAlone holds the facts of those of them whose results nothing else can write or find (FrozenFact.Alone).
+	frozenAlone map[*types.Func]FrozenFact
 	// frozenGlobals holds verified //gosree:frozen package variables of this package.
 	frozenGlobals map[*ssa.Global]bool
 	// frozenLocalRegions maps each function to the Steensgaard region roots verified frozen at a
@@ -296,13 +299,16 @@ type state struct {
 	effectStack []effectKey
 	effectIns   map[*graph][]ssa.Instruction
 
+	aloneSteps int // of maxAloneStepsAll
+
 	// writingMethods is for errorMethodsWrite, and nil until it is asked. aloneFuncs, aloneOwns and
 	// aloneRound are for askBody.
 	writingMethods map[string]bool
 	aloneFuncs     map[aloneKey]aloneAnswer
 	aloneOwns      map[aloneKey]int // how many sets own were asked about
 	aloneRound     *aloneRound
-	plainErrors    map[*ssa.Global]bool // plainError
+	plainErrors    map[plainErrorKey]bool // plainError
+	globalUses     map[*ssa.Global][]ssa.Instruction
 
 	// ifaceContracts caches InterfaceFact for local and imported named interfaces.
 	ifaceContracts map[*types.TypeName]*InterfaceFact
@@ -514,6 +520,9 @@ func run(pass *analysis.Pass) (any, error) {
 	st.checkGuarded(fns)
 	st.checkAtomicDiscipline(fns)
 	emitBudgetMetrics(st.pass.Pkg, st.budgets)
+	if observeState != nil {
+		observeState(st, fns)
+	}
 	return st.stats, nil
 }
 
@@ -540,13 +549,16 @@ func (st *state) isFrozenFuncObj(fn *types.Func) bool {
 }
 
 // isFrozenAlone reports whether nothing but the caller has what the verified constructor fn returns.
-func (st *state) isFrozenAlone(fn *types.Func) bool {
+func (st *state) isFrozenAlone(fn *types.Func) bool { return st.frozenFact(fn).Alone }
+
+// frozenFact returns the fact of the constructor fn, of this package if isFrozenAlone holds for it.
+func (st *state) frozenFact(fn *types.Func) (f FrozenFact) {
 	fn = fn.Origin()
 	if fn.Pkg() == st.pass.Pkg {
 		return st.frozenAlone[fn]
 	}
-	var f FrozenFact
-	return st.pass.ImportObjectFact(fn, &f) && f.Alone
+	st.pass.ImportObjectFact(fn, &f)
+	return f
 }
 
 func sourceFuncs(ssaRes *buildssa.SSA) []*ssa.Function {
@@ -708,7 +720,7 @@ func (st *state) exportFacts(fns []*ssa.Function) {
 	}
 	for fnObj, ok := range st.frozenFuncObjs {
 		if ok && fnObj.Exported() {
-			st.pass.ExportObjectFact(fnObj, &FrozenFact{Frozen: true, Alone: st.frozenAlone[fnObj]})
+			st.pass.ExportObjectFact(fnObj, &FrozenFact{Frozen: true, Alone: st.frozenAlone[fnObj].Alone, ErrsOpen: st.frozenAlone[fnObj].ErrsOpen})
 		}
 	}
 	for g, ok := range st.frozenGlobals {

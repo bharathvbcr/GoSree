@@ -448,6 +448,7 @@ flowchart TD
         passes_ownership_imm["imm.go (Deep immutability)"]
         passes_ownership_readproof["readproof.go (Proof that memory is only read)"]
         passes_ownership_frozencontents["frozencontents.go (Proof that errors and containers of a frozen value are new)"]
+        passes_ownership_aloneproof["aloneproof.go (Second proof for a constructor where that one gives up: nothing it returns is where others can get it)"]
         passes_ownership_contracts["contracts.go (capContracts)"]
     end
     passes_ownership -.-> passes_ownership_internals

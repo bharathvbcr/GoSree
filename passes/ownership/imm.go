@@ -1138,11 +1138,16 @@ func (st *state) validateFrozenFuncs(fns []*ssa.Function) {
 		}
 		if valid {
 			st.frozenFuncObjs[obj.Origin()] = true
-			if c := (&newContents{st: st, g: g}); st.returnsAlone(c, -1) && c.put.empty() {
+			c := &newContents{st: st, g: g}
+			alone, errs := len(fn.Params) <= argSetSize && st.returnsAlone(c, -1) && c.put.empty(), true
+			if !alone {
+				alone, errs = st.provedAlone(fn)
+			}
+			if alone {
 				if st.frozenAlone == nil {
-					st.frozenAlone = map[*types.Func]bool{}
+					st.frozenAlone = map[*types.Func]FrozenFact{}
 				}
-				st.frozenAlone[obj.Origin()] = true
+				st.frozenAlone[obj.Origin()] = FrozenFact{Frozen: true, Alone: true, ErrsOpen: !errs}
 			}
 		}
 	}

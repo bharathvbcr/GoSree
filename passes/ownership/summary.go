@@ -788,6 +788,9 @@ type FrozenFact struct {
 	// Alone: nothing else can write or find what the constructor returns, by the proof of readproof.go. Only
 	// then may the caller read it while goroutines do (shareFrozenResults).
 	Alone bool
+	// ErrsOpen: Alone does not hold for the errors, and other values of an interface type, that the constructor returns
+	// beside the value.
+	ErrsOpen bool
 }
 
 // AFact marks FrozenFact as an analysis fact.
@@ -803,14 +806,17 @@ func (f *FrozenFact) GobEncode() ([]byte, error) {
 	if f.Alone {
 		b |= 1 << 1
 	}
+	if f.ErrsOpen {
+		b |= 1 << 2
+	}
 	return []byte{b}, nil
 }
 
 func (f *FrozenFact) GobDecode(data []byte) error {
-	if len(data) != 1 || data[0] > 3 {
+	if len(data) != 1 || data[0] > 7 {
 		return errors.New("invalid FrozenFact payload")
 	}
-	f.Frozen, f.Alone = data[0]&(1<<0) != 0, data[0]&(1<<1) != 0
+	f.Frozen, f.Alone, f.ErrsOpen = data[0]&(1<<0) != 0, data[0]&(1<<1) != 0, data[0]&(1<<2) != 0
 	return nil
 }
 

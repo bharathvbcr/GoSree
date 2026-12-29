@@ -48,9 +48,9 @@ func init() {
 
 // TestChangedLimitsAreKnown: a test that changes a package variable missing from limits would read,
 // or leave behind, results made under another value. The observers are the exception: while one is
-// set nothing is shared.
+// set nothing is shared, but for observeState, which is set for all tests and changes nothing.
 func TestChangedLimitsAreKnown(t *testing.T) {
-	known := map[string]bool{"observeBudgets": true, "observeRelease": true, "observeWalk": true}
+	known := map[string]bool{"observeBudgets": true, "observeRelease": true, "observeWalk": true, "observeState": true}
 	for name := range limits {
 		known[name] = true
 	}
