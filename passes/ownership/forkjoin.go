@@ -233,13 +233,22 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 		}
 		if proj, ok := g.closureBindingProj(mc, j); ok {
 			addedLeaf := false
+			allInF := true
 			for _, pl := range proj.places {
 				if pl.leafVal != nil && !pl.shareable {
-					roots = append(roots, pl.leafVal)
+					if pl.leafVal.Parent() != f {
+						allInF = false
+						break
+					}
 					addedLeaf = true
 				}
 			}
-			if addedLeaf {
+			if allInF && addedLeaf {
+				for _, pl := range proj.places {
+					if pl.leafVal != nil && !pl.shareable {
+						roots = append(roots, pl.leafVal)
+					}
+				}
 				continue
 			}
 		}
@@ -262,13 +271,41 @@ func (st *state) computeAllJoins(g *graph, sp spawnSite) joinSet {
 			}
 		}
 	}
+	hasEscape := false
 	for c := range region {
 		for _, e := range c.Data {
-			if e.kind == evEscape || e.kind == evTransfer {
-				// Moved on or kept elsewhere: someone still holds it after F's release.
+			if e.kind == evTransfer {
+				// Moved on: another goroutine may still hold it after F's release.
 				return joinSet{}
 			}
+			if e.kind == evEscape {
+				hasEscape = true
+			}
 		}
+	}
+	if hasEscape {
+		// Kept elsewhere: someone may still hold it after F's release, so checkUseAfter
+		// cannot treat any join as ending the move. When solving Moves summaries, however,
+		// a dominating sp.Wait (such as errgroup.Group.Wait) proves F has returned and no
+		// goroutine spawned by F outlives the call (since region has no evTransfer).
+		if !st.solving {
+			return joinSet{}
+		}
+		var out joinSet
+		if recv := sp.receiver(); recv != nil {
+			if sp.via == "(*sync.WaitGroup).Go" {
+				if so := syncObject(st, fn, recv); so != nil {
+					for _, w := range so.acquires {
+						out.addInstr(w)
+					}
+				}
+			} else {
+				for _, w := range waitCalls(fn, recv, sp.Wait) {
+					out.addInstr(w)
+				}
+			}
+		}
+		return out
 	}
 	accesses, defers, ok := fg.accessesTo(region)
 	if !ok {

@@ -36,7 +36,7 @@ func (st *state) movesParams(fn *ssa.Function, g *graph, out []bool) {
 		}
 		var moved []int
 		for _, i := range g.paramsHanded(t.v) {
-			if i >= first && i < len(out) && !out[i] && !carriesSync(fn.Params[i].Type(), nil) {
+			if i >= first && i < len(out) && !out[i] && !st.carriesSyncValue(fn, fn.Params[i]) {
 				moved = append(moved, i)
 			}
 		}
@@ -188,7 +188,7 @@ func (st *state) handsBack(g *graph, ins ssa.Instruction) bool {
 		if p, ok := t.Underlying().(*types.Pointer); ok && carriesSync(p.Elem(), nil) {
 			return true // a captured variable that points to it
 		}
-		return carriesSync(t, nil)
+		return st.carriesSyncValue(fn, v)
 	}) {
 		return true
 	}
@@ -248,6 +248,33 @@ func isJoinObject(t types.Type) bool {
 		}
 		t = p.Elem()
 	}
+}
+
+// carriesSyncValue reports whether v's type carries synchronisation: either directly via
+// carriesSync, or (when v has an interface type) when resolveInterfaceTypes completely resolves
+// v to a non-empty set of concrete types that all satisfy carriesSync.
+func (st *state) carriesSyncValue(fn *ssa.Function, v ssa.Value) bool {
+	if v == nil {
+		return false
+	}
+	t := v.Type()
+	if carriesSync(t, nil) {
+		return true
+	}
+	if fn == nil || !types.IsInterface(t) {
+		return false
+	}
+	q := st.ask()
+	concretes, incomplete := q.resolveInterfaceTypes(fn, v)
+	if q.cut || incomplete || len(concretes) == 0 {
+		return false
+	}
+	for _, ct := range concretes {
+		if !carriesSync(ct, nil) {
+			return false
+		}
+	}
+	return true
 }
 
 // carriesSync reports whether t is, or points to, a struct with a channel or a type of package sync

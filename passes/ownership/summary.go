@@ -1353,13 +1353,16 @@ func (st *state) summary(fn *ssa.Function) *summary {
 			return &summary{leakParam: leaks, writeParam: writes, leakFree: freeLeaks, writeFree: freeWrites, fresh: true}
 		}
 		if origObj.Pkg() != nil && origObj.Pkg().Path() == atomicPkg {
+			scalar := isScalarAtomic(origObj)
 			leaks := make([]bool, nParams)
-			for i := range leaks {
-				leaks[i] = true
-			}
 			freeLeaks := make([]bool, nFree)
-			for j := range freeLeaks {
-				freeLeaks[j] = true
+			if !scalar {
+				for i := range leaks {
+					leaks[i] = true
+				}
+				for j := range freeLeaks {
+					freeLeaks[j] = true
+				}
 			}
 			return &summary{leakParam: leaks, writeParam: make([]bool, nParams), leakFree: freeLeaks, writeFree: make([]bool, nFree)}
 		}
@@ -1410,7 +1413,7 @@ func (st *state) summary(fn *ssa.Function) *summary {
 			return &summary{leakParam: leaks, writeParam: writes, readParam: reads, fresh: true}
 		}
 		if obj.Pkg().Path() == atomicPkg {
-			return atomicSummary(kinds.Params(obj))
+			return atomicSummary(obj)
 		}
 		return pessimistic
 	}
@@ -1473,6 +1476,9 @@ func (st *state) summary(fn *ssa.Function) *summary {
 	}
 	if obj.Pkg().Path() == atomicPkg {
 		s.writeParam = make([]bool, len(f.Writes))
+		if isScalarAtomic(obj) {
+			s.leakParam = make([]bool, len(f.Leaks))
+		}
 	}
 	return s
 }
@@ -1667,16 +1673,99 @@ func (st *state) summaryRead(fn *ssa.Function) *summary {
 	return s
 }
 
-// atomicSummary is the summary of a sync/atomic function with n parameters and no summary (a
-// function without a Go body has none; see tables.go): it may keep
-// what it is given and its result is not fresh, as for any function gosree cannot see, but it writes
-// nothing a race check counts. A sync/atomic function with a summary keeps it, with its writes
-// cleared.
-func atomicSummary(n int) *summary {
+// isAtomicScalarBasic reports whether t is a non-pointer scalar basic type used by sync/atomic
+// scalar operations (never unsafe.Pointer).
+func isAtomicScalarBasic(t types.Type) bool {
+	b, ok := t.Underlying().(*types.Basic)
+	if !ok {
+		return false
+	}
+	switch b.Kind() {
+	case types.Bool, types.Int32, types.Int64, types.Uint32, types.Uint64, types.Uintptr:
+		return true
+	default:
+		return false
+	}
+}
+
+// isScalarAtomic reports whether obj is a scalar sync/atomic function or method (Load*, Add*,
+// And*, Or*, Store*, Swap*, CompareAndSwap* on non-pointer scalar types). Pointer operations
+// (LoadPointer, StorePointer, SwapPointer, CompareAndSwapPointer, atomic.Pointer, atomic.Value)
+// return false so their summaries remain conservative.
+func isScalarAtomic(obj *types.Func) bool {
+	if obj == nil || obj.Pkg() == nil || obj.Pkg().Path() != atomicPkg {
+		return false
+	}
+	name := obj.Name()
+	if strings.HasSuffix(name, "Pointer") {
+		return false
+	}
+	matchedOp := false
+	for _, prefix := range []string{"Load", "Add", "And", "Or", "Store", "Swap", "CompareAndSwap"} {
+		if strings.HasPrefix(name, prefix) {
+			matchedOp = true
+			break
+		}
+	}
+	if !matchedOp {
+		return false
+	}
+	sig := obj.Signature()
+	if sig == nil {
+		return false
+	}
+	if recv := sig.Recv(); recv != nil {
+		rt := recv.Type()
+		if p, ok := rt.Underlying().(*types.Pointer); ok {
+			rt = p.Elem()
+		}
+		named, ok := types.Unalias(rt).(*types.Named)
+		if !ok || named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != atomicPkg {
+			return false
+		}
+		switch named.Obj().Name() {
+		case "Bool", "Int32", "Int64", "Uint32", "Uint64", "Uintptr":
+		default:
+			return false
+		}
+		for p := range sig.Params().Variables() {
+			if !isAtomicScalarBasic(p.Type()) {
+				return false
+			}
+		}
+	} else {
+		if sig.Params().Len() == 0 {
+			return false
+		}
+		p0, ok := sig.Params().At(0).Type().Underlying().(*types.Pointer)
+		if !ok || !isAtomicScalarBasic(p0.Elem()) {
+			return false
+		}
+		for i := 1; i < sig.Params().Len(); i++ {
+			if !isAtomicScalarBasic(sig.Params().At(i).Type()) {
+				return false
+			}
+		}
+	}
+	for r := range sig.Results().Variables() {
+		if !isAtomicScalarBasic(r.Type()) {
+			return false
+		}
+	}
+	return true
+}
+
+// atomicSummary is the summary of a sync/atomic function with no summary (a function without a Go
+// body has none; see tables.go): scalar operations do not retain any pointer passed to them, while
+// pointer operations (LoadPointer, StorePointer, SwapPointer, CompareAndSwapPointer) remain
+// conservative. Atomic operations write nothing a race check counts.
+func atomicSummary(obj *types.Func) *summary {
+	n := kinds.Params(obj)
 	leaks := make([]bool, n)
 	reads := make([]bool, n)
-	for i := range leaks {
-		leaks[i] = true
+	scalar := isScalarAtomic(obj)
+	for i := range n {
+		leaks[i] = !scalar
 		reads[i] = true
 	}
 	return &summary{leakParam: leaks, writeParam: make([]bool, n), readParam: reads}

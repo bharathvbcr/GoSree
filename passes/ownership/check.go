@@ -122,12 +122,17 @@ func (st *state) checkTransfer(g *graph, t transfer) bool {
 				if e.instr != nil && reach.afterInCall(t, e.instr) {
 					continue
 				}
+				// An escape on a mutually exclusive branch cannot reach the transfer.
+				if e.instr != nil && !reach.beforeOrAt(e.instr) {
+					continue
+				}
 				if t.heldMC != nil && e.instr == ssa.Instruction(t.heldMC) {
 					continue
 				}
-				// Of another argument of the same call, such as the pool in lib.Put(pool, j), that a literal captured
-				// together with this one.
-				if e.instr != nil && e.instr == t.instr && st.unseenMove(g, t) {
+				// An escape recorded on the transferring call itself (e.g. another argument or
+				// receiver of the same call) is part of that call rather than a prior escape for
+				// unseen moves and summary Moves calls, unless the call can run again in a loop.
+				if e.instr != nil && e.instr == t.instr && !reach.after(e.instr) && (st.unseenMove(g, t) || st.isSummaryMove(t)) {
 					continue
 				}
 				escape = append(escape, e)
