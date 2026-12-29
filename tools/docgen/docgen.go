@@ -107,6 +107,7 @@ var internalPkgDescriptions = map[string]string{
 	"gusseterr":     "Error-solver wire format, Gusset engine (unix and cgo), pure-Go oracle",
 	"kinds":         "Type classification, shareable overrides & immutability helpers",
 	"pipeline":      "Canonical analyzer pipeline and CLI exit-code contract",
+	"scope":         "Target-package scope filter for summary-only dependency gating",
 	"sharedstd":     "Shared standard-library test loader and analysis harness",
 	"spawners":      "Shared catalog of callback-spawning standard-library functions",
 	"ssautil":       "Shared SSA traversal and root-resolution helpers",
