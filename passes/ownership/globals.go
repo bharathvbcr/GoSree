@@ -31,6 +31,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 	once := &onceWrites{writers: map[*ssa.Global]map[*ssa.Function]bool{}, others: map[*ssa.Global]bool{}, initOnly: initOnly}
 	once.owner, once.onceOf = st.onceInitOwners(fns, initOnly)
 	writes := map[*ssa.Global][]token.Pos{}
+	writeSites := map[*ssa.Global][]globalWriteSite{}
 	onceWritePos := map[*ssa.Global][]token.Pos{}
 	mutated := map[*ssa.Global]bool{}
 	var foreign []foreignWrite
@@ -40,7 +41,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 			st.elemWrites = append(st.elemWrites, elemWrite{g: origin.Global, addr: addr, ins: ins, fn: fn})
 		}
 	}
-	recordWrite := func(g *ssa.Global, pos token.Pos, fn *ssa.Function) {
+	recordWriteSite := func(g *ssa.Global, pos token.Pos, fn *ssa.Function, ins ssa.Instruction, addr ssa.Value, callee *ssa.Function, argIdx int) {
 		if root := once.owner[fn]; root != nil {
 			if once.writers[g] == nil {
 				once.writers[g] = map[*ssa.Function]bool{}
@@ -51,6 +52,14 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		}
 		once.others[g] = true
 		writes[g] = append(writes[g], pos)
+		writeSites[g] = append(writeSites[g], globalWriteSite{
+			g:      g,
+			ins:    ins,
+			fn:     fn,
+			addr:   addr,
+			callee: callee,
+			argIdx: argIdx,
+		})
 	}
 	for _, fn := range fns {
 		if initOnly[fn] {
@@ -86,7 +95,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 						continue
 					}
 					recordElem(origin, addr, ins, fn)
-					recordWrite(origin.Global, posOf(ins, ins), fn)
+					recordWriteSite(origin.Global, posOf(ins, ins), fn, ins, addr, nil, -1)
 				}
 				return
 			}
@@ -99,10 +108,22 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 				return
 			}
 			if cc.IsInvoke() {
-				for _, v := range append([]ssa.Value{cc.Value}, cc.Args...) {
+				targets, _, complete, _ := st.interfaceCallTargets(fn, cc)
+				imf := st.interfaceMethodContract(cc.Value.Type(), cc.Method.Name())
+				recvWrites := !complete || len(targets) == 0 || slices.ContainsFunc(targets, func(t *ssa.Function) bool { return st.summary(t).writes(0) })
+				if recvWrites {
+					for _, g := range st.globalMutArgs(cc.Value) {
+						mutated[g] = true
+						recordWriteSite(g, posOf(ins, ins), fn, ins, nil, nil, -1)
+					}
+				}
+				for i, v := range cc.Args {
+					if !st.invokeWritesArg(cc, i, targets, complete, imf) {
+						continue
+					}
 					for _, g := range st.globalMutArgs(v) {
 						mutated[g] = true
-						recordWrite(g, posOf(ins, ins), fn)
+						recordWriteSite(g, posOf(ins, ins), fn, ins, nil, nil, i)
 					}
 				}
 				return
@@ -119,7 +140,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 					}
 					for _, g := range st.globalMutArgs(v) {
 						mutated[g] = true
-						recordWrite(g, posOf(ins, ins), fn)
+						recordWriteSite(g, posOf(ins, ins), fn, ins, nil, nil, i)
 					}
 				}
 				return
@@ -141,7 +162,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 				args := st.globalMutArgs(a)
 				for _, g := range args {
 					mutated[g] = true
-					recordWrite(g, posOf(ins, ins), fn)
+					recordWriteSite(g, posOf(ins, ins), fn, ins, nil, callee, i)
 				}
 				if slices.ContainsFunc(args, func(g *ssa.Global) bool { return st.openOrigin(ssautil.GlobalOrigin{Global: g}) }) {
 					continue
@@ -152,7 +173,7 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 					} else if !slices.Contains(args, g) {
 						mutated[g] = true
 						recordElem(origin, a, ins, fn)
-						recordWrite(g, posOf(ins, ins), fn)
+						recordWriteSite(g, posOf(ins, ins), fn, ins, nil, callee, i)
 					}
 				}
 			}
@@ -218,9 +239,45 @@ func (st *state) collectGlobalMutations(fns []*ssa.Function) {
 		}
 	}
 	st.globalWrites = writes
+	st.globalWriteSites = writeSites
 	st.foreignWrites = foreign
 	st.mutatedGlobals = mutated
 	st.globalFns = fns
+}
+
+// readOnlyIfaceArgs maps curated standard-library interface methods (by types.Func.FullName on
+// Origin) to the 0-based argument indices (excluding receiver) that the interface contract
+// guarantees are neither mutated nor retained.
+var readOnlyIfaceArgs = map[string][]bool{
+	"(context.Context).Value": {true}, // key is only compared for equality; never mutated or retained
+	"(io.Writer).Write":       {true}, // io.Writer contract: must not retain or modify the slice data
+}
+
+// readOnlyIfaceArg reports whether argument argIdx (0-based, excluding receiver) of interface
+// invoke cc is guaranteed read-only and non-retained by a curated stdlib interface contract.
+func readOnlyIfaceArg(cc *ssa.CallCommon, argIdx int) bool {
+	if cc == nil || !cc.IsInvoke() || cc.Method == nil || argIdx < 0 {
+		return false
+	}
+	ro := readOnlyIfaceArgs[cc.Method.Origin().FullName()]
+	return argIdx < len(ro) && ro[argIdx]
+}
+
+// invokeWritesArg reports whether interface invoke cc may write memory reachable from cc.Args[i].
+func (st *state) invokeWritesArg(cc *ssa.CallCommon, i int, targets []*ssa.Function, complete bool, imf *InterfaceMethodFact) bool {
+	if readOnlyIfaceArg(cc, i) {
+		return false
+	}
+	if complete && len(targets) > 0 {
+		return slices.ContainsFunc(targets, func(t *ssa.Function) bool { return st.summary(t).writes(i + 1) })
+	}
+	if len(targets) > 0 && slices.ContainsFunc(targets, func(t *ssa.Function) bool { return st.summary(t).writes(i + 1) }) {
+		return true
+	}
+	if imf != nil && i < len(imf.Writes) {
+		return imf.Writes[i]
+	}
+	return true
 }
 
 // globalEscapes reports whether g's memory leaves by a route that is not a freeze (see
@@ -265,7 +322,7 @@ func (st *state) findEscapedGlobals() map[*ssa.Global]bool {
 				for _, e := range c.Data {
 					// An event tied to a variable is the variable's own seed (it is "stored in"
 					// itself), not something done with its memory.
-					if e.global == nil && (e.kind == evEscape || e.kind == evReturn) && !g.formatsOnly(e, region) {
+					if e.global == nil && (e.kind == evEscape || e.kind == evReturn) && !g.formatsOnly(e, region) && !g.readOnlyIfaceOnly(e, region) {
 						escaped[glob] = true
 						break scan
 					}
@@ -324,6 +381,38 @@ func (g *graph) formatsOnly(e event, region map[*node]bool) bool {
 		}
 	}
 	return true
+}
+
+// readOnlyIfaceOnly reports whether e is an interface invoke escape where every operand in region
+// is passed exclusively to a curated read-only non-retaining stdlib interface argument (such as
+// context.Context.Value's key or io.Writer.Write's byte slice).
+func (g *graph) readOnlyIfaceOnly(e event, region map[*node]bool) bool {
+	call, ok := e.instr.(ssa.CallInstruction)
+	if !ok {
+		return false
+	}
+	cc := call.Common()
+	if !cc.IsInvoke() {
+		return false
+	}
+	relevant := func(v ssa.Value) bool {
+		n := g.alias.Lookup(v)
+		return n != nil && region[n]
+	}
+	if relevant(cc.Value) {
+		return false
+	}
+	matched := false
+	for i, a := range cc.Args {
+		if !relevant(a) {
+			continue
+		}
+		if !readOnlyIfaceArg(cc, i) {
+			return false
+		}
+		matched = true
+	}
+	return matched
 }
 
 func calleeFullName(fn *ssa.Function) string {
@@ -456,6 +545,7 @@ func rootsAtParam(v ssa.Value, fn *ssa.Function) bool {
 
 func (st *state) checkGlobals() {
 	st.dropLockedElemWrites()
+	st.dropLockedGlobalWrites()
 	writes := st.globalWrites
 	globals := make([]*ssa.Global, 0, len(writes))
 	for g := range writes {
@@ -765,11 +855,55 @@ func (st *state) isInitOnlyImmutableGlobal(g *ssa.Global) bool {
 	if _, guarded := st.slotOf(g); guarded {
 		return false
 	}
+	if st.isImmutableSentinelPointer(g) {
+		return true
+	}
 	if token.IsExported(g.Name()) && (g.Pkg.Pkg == nil || g.Pkg.Pkg.Name() != "main") {
 		return false
 	}
 	// Asked last: it is the one question here that costs.
 	return !st.globalEscapes(g)
+}
+
+// isImmutableSentinelPointer reports whether g has type *T where T is an unexported struct
+// declared in this package whose fields are all unexported and shareable (so no mutable sub-object
+// exists to escape or be mutated externally) and whose exported methods never write their receiver.
+func (st *state) isImmutableSentinelPointer(g *ssa.Global) bool {
+	v, ok := g.Object().(*types.Var)
+	if !ok || v == nil {
+		return false
+	}
+	ptr, ok := types.Unalias(v.Type()).(*types.Pointer)
+	if !ok {
+		return false
+	}
+	named, ok := types.Unalias(ptr.Elem()).(*types.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() != st.pass.Pkg || named.Obj().Exported() {
+		return false
+	}
+	stct, ok := named.Underlying().(*types.Struct)
+	if !ok {
+		return false
+	}
+	for f := range stct.Fields() {
+		if f.Exported() || !st.cls.Shareable(f.Type()) {
+			return false
+		}
+	}
+	if st.ssa != nil && st.ssa.Pkg != nil && st.ssa.Pkg.Prog != nil {
+		ms := st.ssa.Pkg.Prog.MethodSets.MethodSet(ptr)
+		for i := range ms.Len() {
+			mObj, ok := ms.At(i).Obj().(*types.Func)
+			if !ok || !mObj.Exported() {
+				continue
+			}
+			mFn := st.ssa.Pkg.Prog.FuncValue(mObj.Origin())
+			if mFn == nil || st.summary(mFn).writes(0) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // validateFrozenGlobals checks package variables annotated //gosree:frozen. A package variable

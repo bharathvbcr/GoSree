@@ -1,6 +1,8 @@
 package ownership
 
 import (
+	"fmt"
+	"go/token"
 	"go/types"
 	"maps"
 	"slices"
@@ -722,4 +724,777 @@ func onlyCalledVariable(ins ssa.Instruction, mc *ssa.MakeClosure) bool {
 		}
 	}
 	return true
+}
+
+// globalWriteSite records a single post-init write to a package variable of this package,
+// used by dropLockedGlobalWrites to verify whether every post-init access holds a common mutex.
+type globalWriteSite struct {
+	g      *ssa.Global
+	ins    ssa.Instruction
+	fn     *ssa.Function
+	addr   ssa.Value
+	callee *ssa.Function
+	argIdx int
+}
+
+// dropLockedGlobalWrites exempts unannotated unexported package variables from SAFE006 when
+// every post-init write and every post-init non-shareable read holds a common mutex guard path
+// and the variable's address never escapes to external packages. It runs lazily only when
+// globalWrites is non-empty and the package performs lock operations.
+func (st *state) dropLockedGlobalWrites() {
+	if len(st.globalWrites) == 0 || !st.hasLockOps(st.globalFns) {
+		return
+	}
+	var candidates []*ssa.Global
+	for g, positions := range st.globalWrites {
+		v, ok := g.Object().(*types.Var)
+		if !ok || token.IsExported(g.Name()) || st.ix.Muted(v.Pos(), GlobalUse) || st.ix.IsFrozenVar(v) || st.ix.Guarded[v] != nil {
+			continue
+		}
+		ws := st.globalWriteSites[g]
+		if len(ws) == 0 || len(ws) != len(positions) {
+			continue
+		}
+		candidates = append(candidates, g)
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	gs := st.ensureGuardSummaries(st.globalFns)
+	gl := &globalLocks{
+		elemLocks: elemLocks{
+			st:     st,
+			gs:     gs,
+			test:   &quietFuncs{st: st},
+			before: map[*ssa.Function]map[ssa.Instruction]lockset{},
+		},
+		stablePtr:  st.findStablePtrGlobals(gs),
+		paramCache: map[paramGuardKey]bool{},
+		paramVisit: map[paramGuardKey]bool{},
+	}
+	for _, g := range candidates {
+		if gl.globalEscapesInInit(g) {
+			continue
+		}
+		if gl.isDirectlyLockedGlobal(g, st.globalWriteSites[g]) || gl.isLockedPtrSingleton(g) {
+			delete(st.globalWrites, g)
+		}
+	}
+}
+
+type paramGuardKey struct {
+	fn     *ssa.Function
+	argIdx int
+	muIdx  int
+}
+
+type globalLocks struct {
+	elemLocks
+	stablePtr  map[*ssa.Global]bool
+	paramCache map[paramGuardKey]bool
+	paramVisit map[paramGuardKey]bool
+}
+
+// findStablePtrGlobals returns unexported package variables of this package whose type is a
+// pointer to a struct and which are never directly reassigned after initialisation and never have
+// their own address (&g) taken.
+func (st *state) findStablePtrGlobals(gs *guardState) map[*ssa.Global]bool {
+	out := map[*ssa.Global]bool{}
+	for _, m := range st.ssa.Pkg.Members {
+		g, ok := m.(*ssa.Global)
+		if !ok || token.IsExported(g.Name()) {
+			continue
+		}
+		v, ok := g.Object().(*types.Var)
+		if !ok {
+			continue
+		}
+		if _, ok := derefStruct(v.Type()); !ok {
+			continue
+		}
+		if _, isPtr := types.Unalias(v.Type()).(*types.Pointer); !isPtr {
+			continue
+		}
+		out[g] = true
+	}
+	if len(out) == 0 {
+		return out
+	}
+	var opBuf [8]*ssa.Value
+	scanFns := st.globalFns
+	if pkgInit := st.ssa.Pkg.Func("init"); pkgInit != nil {
+		scanFns = append(append([]*ssa.Function(nil), st.globalFns...), pkgInit)
+	}
+	for _, fn := range scanFns {
+		isInitFn := gs.initOnly[fn] || isInit(fn)
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			for _, op := range ins.Operands(opBuf[:0]) {
+				if op == nil || *op == nil {
+					continue
+				}
+				g, ok := (*op).(*ssa.Global)
+				if !ok || !out[g] {
+					continue
+				}
+				switch x := ins.(type) {
+				case *ssa.DebugRef:
+				case *ssa.UnOp:
+					if x.Op != token.MUL {
+						delete(out, g)
+					}
+				case *ssa.Store:
+					if !isInitFn || x.Addr != g || x.Val == g {
+						delete(out, g)
+					}
+				default:
+					delete(out, g)
+				}
+			}
+		})
+	}
+	return out
+}
+
+// stableGlobalPathOf resolves a mutex path like &(*std).mu when std is a never-reassigned
+// unexported pointer global in stablePtr.
+func stableGlobalPathOf(v ssa.Value, stablePtr map[*ssa.Global]bool) (guardPath, bool) {
+	var steps []string
+	for {
+		switch x := v.(type) {
+		case *ssa.FieldAddr:
+			steps = append(steps, fmt.Sprintf(".%d", x.Field))
+			v = x.X
+		case *ssa.Field:
+			steps = append(steps, fmt.Sprintf(".%d", x.Field))
+			v = x.X
+		case *ssa.ChangeType:
+			v = x.X
+		case *ssa.UnOp:
+			if x.Op != token.MUL {
+				return guardPath{}, false
+			}
+			if g, ok := x.X.(*ssa.Global); ok && stablePtr[g] {
+				steps = append(steps, "*")
+				slices.Reverse(steps)
+				return guardPath{g, strings.Join(steps, "")}, true
+			}
+			if !stableLoad(x) {
+				return guardPath{}, false
+			}
+			if sv := uncapturedSingleStore(x); sv != nil {
+				v = sv
+				continue
+			}
+			steps = append(steps, "*")
+			v = x.X
+		default:
+			slices.Reverse(steps)
+			return guardPath{v, strings.Join(steps, "")}, true
+		}
+	}
+}
+
+// heldAtGlobal returns the lockset held before ins, including locks on stable pointer globals
+// (such as std.mu) as well as caller-held locks from entries().
+func (gl *globalLocks) heldAtGlobal(ins ssa.Instruction) lockset {
+	out := gl.lockedBeforeGlobal(ins.Parent())[ins].clone()
+	for p, m := range gl.entries()[ins.Parent()] {
+		out[p] = max(out[p], m)
+	}
+	return out
+}
+
+func (gl *globalLocks) lockedBeforeGlobal(fn *ssa.Function) map[ssa.Instruction]lockset {
+	if b, ok := gl.before[fn]; ok {
+		return b
+	}
+	b := gl.st.flowBy(fn, gl.st.entryLocks(gl.gs, fn), func(s lockset, ins ssa.Instruction) {
+		kept := lockset{}
+		if c, ok := ins.(ssa.CallInstruction); ok {
+			if kind, _ := lockOp(c.Common()); kind == 0 {
+				for p, m := range s {
+					if gl.keeps(p) {
+						kept[p] = m
+					}
+				}
+			}
+		}
+		gl.st.lockStep(gl.gs, s, ins)
+		if c, ok := ins.(ssa.CallInstruction); ok {
+			if kind, recv := lockOp(c.Common()); kind != 0 {
+				if _, stdOK := pathOf(recv); !stdOK {
+					if p, ok := stableGlobalPathOf(recv, gl.stablePtr); ok {
+						switch kind {
+						case opLock:
+							s[p] = lockWrite
+						case opRLock:
+							if s[p] < lockRead {
+								s[p] = lockRead
+							}
+						case opUnlock:
+							delete(s, p)
+						}
+					}
+				}
+			}
+		}
+		maps.Copy(s, kept)
+	})
+	gl.before[fn] = b
+	return b
+}
+
+// globalEscapesInInit reports whether g's address or backing pointer leaves the package or is
+// handed to another goroutine during package initialisation.
+func (gl *globalLocks) globalEscapesInInit(g *ssa.Global) bool {
+	scanFns := gl.st.globalFns
+	if pkgInit := gl.st.ssa.Pkg.Func("init"); pkgInit != nil {
+		scanFns = append(append([]*ssa.Function(nil), gl.st.globalFns...), pkgInit)
+	}
+	escaped := false
+	var opBuf [8]*ssa.Value
+	for _, fn := range scanFns {
+		if !gl.gs.initOnly[fn] && !isInit(fn) {
+			continue
+		}
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			if escaped {
+				return
+			}
+			for _, op := range ins.Operands(opBuf[:0]) {
+				if op == nil || *op != ssa.Value(g) {
+					continue
+				}
+				switch x := ins.(type) {
+				case *ssa.DebugRef:
+				case *ssa.Store:
+					if x.Addr != g || x.Val == g {
+						escaped = true
+					}
+				case *ssa.FieldAddr, *ssa.IndexAddr:
+					// Field/element initialisation during init is fine if it only stores into g.
+					if !initOnlyLocalAccess(x.(ssa.Value)) {
+						escaped = true
+					}
+				case *ssa.UnOp:
+					if x.Op != token.MUL || !initOnlyLocalAccess(x) {
+						escaped = true
+					}
+				default:
+					escaped = true
+				}
+			}
+		})
+		if escaped {
+			return true
+		}
+	}
+	return false
+}
+
+// initOnlyLocalAccess reports whether v (derived from a global during init) is only used for
+// local reads/writes and never stored into another global, returned, sent, or spawned.
+func initOnlyLocalAccess(v ssa.Value) bool {
+	seen := map[ssa.Value]bool{}
+	var check func(ssa.Value) bool
+	check = func(cur ssa.Value) bool {
+		if seen[cur] {
+			return true
+		}
+		seen[cur] = true
+		if cur.Referrers() == nil {
+			return true
+		}
+		for _, r := range *cur.Referrers() {
+			switch x := r.(type) {
+			case *ssa.DebugRef, *ssa.BinOp:
+			case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Slice, *ssa.ChangeType:
+				if !check(x.(ssa.Value)) {
+					return false
+				}
+			case *ssa.UnOp:
+				if x.Op == token.MUL && !check(x) {
+					return false
+				}
+			case *ssa.Store:
+				if x.Addr != cur || x.Val == cur {
+					return false
+				}
+			case *ssa.MapUpdate:
+				if x.Map != cur || x.Value == cur {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	return check(v)
+}
+
+// isDirectlyLockedGlobal reports whether every post-init write and every post-init non-shareable
+// read of g holds a common package-level mutex guardPath (such as finVar.Mutex or mu).
+func (gl *globalLocks) isDirectlyLockedGlobal(g *ssa.Global, ws []globalWriteSite) bool {
+	var common []guardPath
+	for i, w := range ws {
+		if w.ins == nil || w.fn == nil {
+			return false
+		}
+		held := gl.heldAtGlobal(w.ins)
+		var writeLocks []guardPath
+		for p, m := range held {
+			if m == lockWrite {
+				if _, isGlob := p.root.(*ssa.Global); isGlob {
+					writeLocks = append(writeLocks, p)
+				}
+			}
+		}
+		if i == 0 {
+			common = writeLocks
+		} else {
+			common = slices.DeleteFunc(common, func(p guardPath) bool { return !slices.Contains(writeLocks, p) })
+		}
+		if len(common) == 0 {
+			return false
+		}
+	}
+	for _, k := range common {
+		if gl.allGlobalUsesHeld(g, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// allGlobalUsesHeld verifies that every post-init access to g across all non-init functions
+// (including tests) holds mutex k (lockWrite for writes, >= lockRead for reads) and never lets
+// g's address or any non-shareable value derived from g escape unlocked.
+func (gl *globalLocks) allGlobalUsesHeld(g *ssa.Global, k guardPath) bool {
+	isStable := gl.stablePtr[g]
+	for _, fn := range gl.st.globalFns {
+		if gl.gs.initOnly[fn] || isInit(fn) {
+			continue
+		}
+		ok := true
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			if !ok {
+				return
+			}
+			var opBuf [8]*ssa.Value
+			usesG := false
+			for _, op := range ins.Operands(opBuf[:0]) {
+				if op != nil && *op == ssa.Value(g) {
+					usesG = true
+					break
+				}
+			}
+			if !usesG {
+				return
+			}
+			switch x := ins.(type) {
+			case *ssa.DebugRef:
+			case *ssa.FieldAddr:
+				if p, pOK := stableGlobalPathOf(x, gl.stablePtr); pOK && p == k {
+					if !onlyLockOps(x) {
+						ok = false
+					}
+					return
+				}
+				if !gl.globalValUsesHeld(k, x, map[ssa.Value]bool{}) {
+					ok = false
+				}
+			case *ssa.IndexAddr:
+				if !gl.globalValUsesHeld(k, x, map[ssa.Value]bool{}) {
+					ok = false
+				}
+			case *ssa.UnOp:
+				if x.Op != token.MUL {
+					ok = false
+					return
+				}
+				if isStable {
+					if !gl.stablePtrLoadUsesHeld(x, k) {
+						ok = false
+					}
+					return
+				}
+				if gl.heldAtGlobal(x)[k] == 0 {
+					ok = false
+					return
+				}
+				if !gl.st.cls.Shareable(x.Type()) && !gl.globalValUsesHeld(k, x, map[ssa.Value]bool{}) {
+					ok = false
+				}
+			case *ssa.Store:
+				if x.Addr != g || x.Val == g || gl.heldAtGlobal(x)[k] != lockWrite {
+					ok = false
+				}
+			default:
+				ok = false
+			}
+		})
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (gl *globalLocks) stablePtrLoadUsesHeld(load *ssa.UnOp, k guardPath) bool {
+	if load.Referrers() == nil {
+		return true
+	}
+	for _, ref := range *load.Referrers() {
+		switch x := ref.(type) {
+		case *ssa.DebugRef, *ssa.BinOp:
+		case *ssa.FieldAddr:
+			if p, pOK := stableGlobalPathOf(x, gl.stablePtr); pOK && p == k {
+				if !onlyLockOps(x) {
+					return false
+				}
+				continue
+			}
+			if !gl.globalValUsesHeld(k, x, map[ssa.Value]bool{}) {
+				return false
+			}
+		default:
+			if !gl.globalUseHeld(k, load, ref, map[ssa.Value]bool{}) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func onlyLockOps(v ssa.Value) bool {
+	if v.Referrers() == nil {
+		return true
+	}
+	for _, ref := range *v.Referrers() {
+		switch x := ref.(type) {
+		case *ssa.DebugRef:
+		case ssa.CallInstruction:
+			if kind, recv := lockOp(x.Common()); kind == 0 || recv != v {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (gl *globalLocks) globalValUsesHeld(k guardPath, v ssa.Value, seen map[ssa.Value]bool) bool {
+	if seen[v] {
+		return true
+	}
+	seen[v] = true
+	if v.Referrers() == nil {
+		return false
+	}
+	for _, ref := range *v.Referrers() {
+		if !gl.globalUseHeld(k, v, ref, seen) {
+			return false
+		}
+	}
+	return true
+}
+
+func (gl *globalLocks) globalUseHeld(k guardPath, v ssa.Value, ref ssa.Instruction, seen map[ssa.Value]bool) bool {
+	switch x := ref.(type) {
+	case *ssa.DebugRef, *ssa.BinOp:
+		return true
+	case *ssa.IndexAddr:
+		if !isPointer(x.X.Type()) {
+			return false // slice backing array may alias external memory
+		}
+		return gl.globalValUsesHeld(k, x, seen)
+	case *ssa.FieldAddr, *ssa.Phi, *ssa.ChangeType, *ssa.Slice, *ssa.Extract, *ssa.MakeInterface, *ssa.ChangeInterface:
+		r := x.(ssa.Value)
+		return gl.globalValUsesHeld(k, r, seen)
+	case *ssa.UnOp:
+		if x.Op == token.MUL {
+			if gl.heldAtGlobal(ref)[k] == 0 {
+				return false
+			}
+			return gl.st.cls.Shareable(x.Type()) || gl.globalValUsesHeld(k, x, seen)
+		}
+		return gl.st.cls.Shareable(x.Type()) || gl.globalValUsesHeld(k, x, seen)
+	case *ssa.Field, *ssa.Index:
+		if gl.heldAtGlobal(ref)[k] == 0 {
+			return false
+		}
+		r := x.(ssa.Value)
+		return gl.st.cls.Shareable(r.Type()) || gl.globalValUsesHeld(k, r, seen)
+	case *ssa.Lookup, *ssa.Range, *ssa.Next:
+		if gl.heldAtGlobal(ref)[k] == 0 {
+			return false
+		}
+		r := x.(ssa.Value)
+		return gl.st.cls.Shareable(r.Type())
+	case *ssa.Store:
+		if gl.heldAtGlobal(ref)[k] != lockWrite {
+			return false
+		}
+		if x.Addr == v && x.Val != v {
+			return true
+		}
+		return x.Val == v && gl.sameGuardedRoot(x.Addr, k)
+	case *ssa.MapUpdate:
+		return x.Map == v && x.Value != v && gl.heldAtGlobal(ref)[k] == lockWrite
+	case *ssa.Call:
+		held := gl.heldAtGlobal(ref)[k]
+		if held == 0 {
+			return false
+		}
+		cc := x.Common()
+		if b, isBuiltin := cc.Value.(*ssa.Builtin); isBuiltin {
+			switch b.Name() {
+			case "len", "cap":
+				return true
+			case "delete", "clear":
+				return held == lockWrite
+			case "append":
+				if len(cc.Args) > 0 && cc.Args[0] == v {
+					return held == lockWrite && gl.globalValUsesHeld(k, x, seen)
+				}
+				return true
+			case "copy":
+				if len(cc.Args) > 0 && cc.Args[0] == v {
+					return held == lockWrite
+				}
+				return true
+			}
+			return false
+		}
+		if cc.IsInvoke() {
+			if cc.Value == v {
+				return held == lockWrite
+			}
+			for i, a := range cc.Args {
+				if a == v {
+					if readOnlyIfaceArg(cc, i) {
+						return true
+					}
+					return false
+				}
+			}
+			return false
+		}
+		callee := cc.StaticCallee()
+		if callee == nil {
+			return false
+		}
+		sum := gl.st.summary(callee)
+		for i, a := range cc.Args {
+			if a != v {
+				continue
+			}
+			if sum.leaks(i) {
+				return false
+			}
+			if sum.writes(i) && held != lockWrite {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (gl *globalLocks) sameGuardedRoot(addr ssa.Value, k guardPath) bool {
+	p, ok := stableGlobalPathOf(addr, gl.stablePtr)
+	return ok && p.root == k.root
+}
+
+// isLockedPtrSingleton reports whether g is a never-reassigned unexported pointer-to-struct
+// global (such as std *Logger) whose every post-init access either holds g's internal mutex field
+// or calls a same-package function/method that holds that mutex field on every access to its
+// parameter.
+func (gl *globalLocks) isLockedPtrSingleton(g *ssa.Global) bool {
+	if !gl.stablePtr[g] {
+		return false
+	}
+	v, ok := g.Object().(*types.Var)
+	if !ok {
+		return false
+	}
+	stct, ok := derefStruct(v.Type())
+	if !ok {
+		return false
+	}
+	for muIdx := range stct.NumFields() {
+		if !isMutexFieldType(stct.Field(muIdx).Type()) {
+			continue
+		}
+		if gl.allSingletonUsesGuarded(g, muIdx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMutexFieldType(t types.Type) bool {
+	name := qualifiedMutexTypeName(t)
+	return name == "sync.Mutex" || name == "sync.RWMutex"
+}
+
+func qualifiedMutexTypeName(t types.Type) string {
+	n, ok := types.Unalias(t).(*types.Named)
+	if !ok || n.Obj() == nil || n.Obj().Pkg() == nil {
+		return ""
+	}
+	return n.Obj().Pkg().Path() + "." + n.Obj().Name()
+}
+
+func (gl *globalLocks) allSingletonUsesGuarded(g *ssa.Global, muIdx int) bool {
+	globalMu := guardPath{root: g, steps: fmt.Sprintf("*.%d", muIdx)}
+	for _, fn := range gl.st.globalFns {
+		if gl.gs.initOnly[fn] || isInit(fn) {
+			continue
+		}
+		ok := true
+		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+			if !ok {
+				return
+			}
+			var opBuf [8]*ssa.Value
+			usesG := false
+			for _, op := range ins.Operands(opBuf[:0]) {
+				if op != nil && *op == ssa.Value(g) {
+					usesG = true
+					break
+				}
+			}
+			if !usesG {
+				return
+			}
+			switch x := ins.(type) {
+			case *ssa.DebugRef:
+			case *ssa.UnOp:
+				if x.Op != token.MUL || !gl.singletonPtrUsesGuarded(x, globalMu, muIdx) {
+					ok = false
+				}
+			default:
+				ok = false
+			}
+		})
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (gl *globalLocks) singletonPtrUsesGuarded(ptrVal ssa.Value, globalMu guardPath, muIdx int) bool {
+	if ptrVal.Referrers() == nil {
+		return true
+	}
+	for _, ref := range *ptrVal.Referrers() {
+		switch x := ref.(type) {
+		case *ssa.DebugRef, *ssa.BinOp:
+		case *ssa.FieldAddr:
+			if x.Field == muIdx {
+				if !onlyLockOps(x) {
+					return false
+				}
+				continue
+			}
+			if !gl.globalValUsesHeld(globalMu, x, map[ssa.Value]bool{}) {
+				return false
+			}
+		case *ssa.Call:
+			cc := x.Common()
+			if cc.IsInvoke() {
+				return false
+			}
+			callee := cc.StaticCallee()
+			if callee == nil || callee.Pkg != gl.st.ssa.Pkg || len(callee.Blocks) == 0 {
+				return false
+			}
+			for i, a := range cc.Args {
+				if a != ptrVal {
+					continue
+				}
+				// Either caller already holds globalMu (and callee does not leak), or callee
+				// guards parameter i with param.muIdx internally.
+				if gl.heldAtGlobal(x)[globalMu] == lockWrite && !gl.st.summary(callee).leaks(i) {
+					continue
+				}
+				if !gl.paramGuardedByField(callee, i, muIdx) {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (gl *globalLocks) paramGuardedByField(fn *ssa.Function, argIdx, muIdx int) bool {
+	if argIdx < 0 || argIdx >= len(fn.Params) {
+		return false
+	}
+	key := paramGuardKey{fn: fn, argIdx: argIdx, muIdx: muIdx}
+	if res, ok := gl.paramCache[key]; ok {
+		return res
+	}
+	if gl.paramVisit[key] {
+		return true // optimistic on recursive call; outer callers still check all accesses
+	}
+	gl.paramVisit[key] = true
+	defer delete(gl.paramVisit, key)
+
+	param := fn.Params[argIdx]
+	paramMu := guardPath{root: param, steps: fmt.Sprintf(".%d", muIdx)}
+	ok := true
+	if param.Referrers() != nil {
+		for _, ref := range *param.Referrers() {
+			switch x := ref.(type) {
+			case *ssa.DebugRef, *ssa.BinOp:
+			case *ssa.FieldAddr:
+				if x.Field == muIdx {
+					if !onlyLockOps(x) {
+						ok = false
+					}
+					continue
+				}
+				if !gl.globalValUsesHeld(paramMu, x, map[ssa.Value]bool{}) {
+					ok = false
+				}
+			case *ssa.Call:
+				cc := x.Common()
+				if cc.IsInvoke() {
+					ok = false
+					break
+				}
+				callee := cc.StaticCallee()
+				if callee == nil || callee.Pkg != gl.st.ssa.Pkg || len(callee.Blocks) == 0 {
+					ok = false
+					break
+				}
+				for i, a := range cc.Args {
+					if a != ssa.Value(param) {
+						continue
+					}
+					if gl.heldAtGlobal(x)[paramMu] == lockWrite && !gl.st.summary(callee).leaks(i) {
+						continue
+					}
+					if !gl.paramGuardedByField(callee, i, muIdx) {
+						ok = false
+						break
+					}
+				}
+			default:
+				ok = false
+			}
+			if !ok {
+				break
+			}
+		}
+	}
+	gl.paramCache[key] = ok
+	return ok
 }
