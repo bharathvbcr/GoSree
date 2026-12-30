@@ -2,6 +2,7 @@ package ownership
 
 import (
 	"errors"
+	"go/token"
 	"go/types"
 	"maps"
 	"slices"
@@ -712,11 +713,13 @@ func (c *newContents) callNew(call *ssa.Call, i int, t types.Type) bool {
 	all := argSet{^uint64(0), ^uint64(0)}
 	shared := func(t types.Type) memUse { return c.st.leadsBy(t, useShared) }
 	switch {
+	case obj != nil && !c.st.cls.Shareable(t) && c.st.isFrozenAlone(obj):
+		return true // also for one of this package that only provedAlone holds for
 	case bodyBehind(callee) != nil:
 		put, ok := c.st.funcAlone(callee, i, own)
 		return ok && given(put, shared)
 	case c.st.isFrozenAlone(obj):
-		return true
+		return !c.st.frozenFact(obj).ErrsOpen
 	case obj.Pkg() != nil && isStdPath(obj.Pkg().Path()):
 		return given(all, c.st.unseenBy) // it may wrap an error, but not other memory
 	}
@@ -789,7 +792,7 @@ func (c *newContents) valueNew(v ssa.Value) bool {
 					c.takes(argSet{params: 1 << e.param})
 				case e.kind == evForeign && e.free >= 0:
 					c.takes(argSet{frees: 1 << e.free})
-				case e.kind == evForeign && e.global != nil && c.st.plainError(e.global):
+				case e.kind == evForeign && e.global != nil && c.st.plainError(e.global, false):
 				case e.kind == evEscape && (wraps(e.instr) || c.far[e.instr] || c.handsToPrint(e.instr, reg)):
 				default:
 					ok = false
@@ -890,7 +893,7 @@ func (c *newContents) isNew(v ssa.Value) bool {
 		}
 	case *ssa.UnOp:
 		if gl, ok := x.X.(*ssa.Global); ok {
-			return st.plainError(gl)
+			return st.plainError(gl, false)
 		}
 		if fv, ok := rootOf(x).(*ssa.FreeVar); !ok || fv.Parent() != g.fn {
 			vals, ok := st.loadedLocal(g, x)
@@ -1140,72 +1143,93 @@ func (st *state) putsNew(fn *ssa.Function, own argSet) (put putArgs, ok bool) {
 
 // plainError reports whether the package variable gl holds an error that only errors.New and fmt.Errorf made, of strings
 // and the like and of other such errors, or one of the standard library: such an error has nothing that can be written.
-func (st *state) plainError(gl *ssa.Global) bool {
+// If strict is set then nothing is taken for granted: another package may set an exported variable, and a value that leads to
+// no memory may have a method that returns, or keeps, what others have.
+func (st *state) plainError(gl *ssa.Global, strict bool) bool {
 	if gl.Pkg == nil || !isInterface(gl.Type().(*types.Pointer).Elem()) {
 		return false
 	}
-	if isStdPath(gl.Pkg.Pkg.Path()) {
+	if strict && (token.IsExported(gl.Name()) || !types.Identical(gl.Type().(*types.Pointer).Elem(), types.Universe.Lookup("error").Type())) {
+		return false
+	}
+	if !strict && isStdPath(gl.Pkg.Pkg.Path()) {
 		return true
 	}
 	if gl.Pkg != st.ssa.Pkg {
 		return false
 	}
-	if plain, ok := st.plainErrors[gl]; ok {
+	k := plainErrorKey{gl, strict}
+	if plain, ok := st.plainErrors[k]; ok {
 		return plain
 	}
 	if st.plainErrors == nil {
-		st.plainErrors = map[*ssa.Global]bool{}
+		st.plainErrors = map[plainErrorKey]bool{}
 	}
-	st.plainErrors[gl] = false // one that wraps itself
+	st.plainErrors[k] = false // one that wraps itself
 	found, plain := false, true
-	fns := append(sourceFuncs(st.ssa), st.ssa.Pkg.Func("init"))
-	for _, fn := range fns {
-		ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
-			var ops [8]*ssa.Value
-			for _, op := range ins.Operands(ops[:0]) {
-				if *op != gl {
-					continue
-				}
-				switch x := ins.(type) {
-				case *ssa.UnOp, *ssa.DebugRef:
-				case *ssa.Store:
-					found = true
-					plain = plain && x.Addr == gl && st.plainValue(x.Val)
-				default:
-					plain = false
-				}
-			}
-		})
+	for _, ins := range st.usesOfGlobal(gl) {
+		switch x := ins.(type) {
+		case *ssa.UnOp, *ssa.DebugRef:
+		case *ssa.Store:
+			found = true
+			plain = plain && x.Addr == gl && st.plainValue(x.Val, strict)
+		default:
+			plain = false
+		}
 	}
-	st.plainErrors[gl] = found && plain
+	st.plainErrors[k] = found && plain
 	return found && plain
 }
 
+// usesOfGlobal returns the instructions of this package that have the package variable gl, which is of an interface type.
+func (st *state) usesOfGlobal(gl *ssa.Global) []ssa.Instruction {
+	if st.globalUses == nil {
+		st.globalUses = map[*ssa.Global][]ssa.Instruction{}
+		for _, fn := range append(sourceFuncs(st.ssa), st.ssa.Pkg.Func("init")) {
+			ssautil.ForEachInstr(fn, func(ins ssa.Instruction) {
+				var ops [8]*ssa.Value
+				for _, op := range ins.Operands(ops[:0]) {
+					if gl, ok := (*op).(*ssa.Global); ok && isInterface(gl.Type().(*types.Pointer).Elem()) {
+						st.globalUses[gl] = append(st.globalUses[gl], ins)
+					}
+				}
+			})
+		}
+	}
+	return st.globalUses[gl]
+}
+
+// plainErrorKey is a question to plainError.
+type plainErrorKey struct {
+	gl     *ssa.Global
+	strict bool
+}
+
 // plainValue reports whether v is an error as plainError has it, or leads to no memory.
-func (st *state) plainValue(v ssa.Value) bool {
+func (st *state) plainValue(v ssa.Value, strict bool) bool {
 	switch x := v.(type) {
 	case *ssa.Const:
 		return true
 	case *ssa.MakeInterface:
-		return st.leadsBy(x.X.Type(), useShared) == 0
+		return st.leadsBy(x.X.Type(), useShared) == 0 && (!strict || types.NewMethodSet(x.X.Type()).Len() == 0)
 	case *ssa.ChangeInterface:
-		return st.plainValue(x.X)
+		return st.plainValue(x.X, strict)
 	case *ssa.UnOp:
 		gl, ok := x.X.(*ssa.Global)
-		return ok && st.plainError(gl)
+		return ok && st.plainError(gl, strict)
 	case *ssa.Slice:
 		a, ok := x.X.(*ssa.Alloc)
 		if !ok || a.Comment != "varargs" {
 			return false
 		}
-		return !slices.ContainsFunc(storedHere(a), func(v ssa.Value) bool { return !st.plainValue(v) })
+		return !slices.ContainsFunc(storedHere(a), func(v ssa.Value) bool { return !st.plainValue(v, strict) })
 	case *ssa.Call:
 		obj := ssaFuncObj(x.Call.StaticCallee())
 		if obj == nil || obj.FullName() != "errors.New" && obj.FullName() != "fmt.Errorf" {
 			return false
 		}
 		return !slices.ContainsFunc(x.Call.Args, func(a ssa.Value) bool {
-			return st.leadsBy(a.Type(), useShared) != 0 && !st.plainValue(a)
+			return st.leadsBy(a.Type(), useShared) != 0 && !st.plainValue(a, strict)
 		})
 	}
 	return false

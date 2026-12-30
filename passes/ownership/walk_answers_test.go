@@ -355,6 +355,8 @@ var walkBounds = map[string]string{
 	"strictSummary: maxStrictRounds":                   "no literal counts as only called, so what it captured is taken to go where it goes: errs toward reporting a broken promise",
 	"askFirst: maxAloneRounds":                         "nothing is known of the functions that were asked about, so a use of what a frozen constructor returns is reported (SAFE003): errs toward reporting",
 	"askInRound: maxAloneOwns":                         "as maxAloneRounds, for that function (TestFrozenManySets)",
+	"spend: maxAloneSteps":                             "the constructor is not proved (provedAlone), so a use of what it returns is reported (SAFE003): errs toward reporting (TestFrozenProofEnds)",
+	"spend: maxAloneStepsAll":                          "as maxAloneSteps, for the constructors of the package that come after",
 	"heldPlaces: maxHeldSteps":                         "the results are taken to hold nothing: a function that is run on several goroutines and writes what is in them is then not reported (writesFilled). Nothing says so, as for a getter whose stores are not all seen; heldPlaces answers only what it sees",
 	"of: maxHeldSteps":                                 "as heldPlaces",
 	"stores: maxHeldSteps":                             "as heldPlaces",

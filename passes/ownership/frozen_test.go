@@ -61,7 +61,7 @@ func TestFrozenSharedReads(t *testing.T) {
 }
 
 func TestFrozenFactGobRoundTrip(t *testing.T) {
-	for _, want := range []ownership.FrozenFact{{}, {Frozen: true}, {Frozen: true, Alone: true}} {
+	for _, want := range []ownership.FrozenFact{{}, {Frozen: true}, {Frozen: true, Alone: true}, {Frozen: true, Alone: true, ErrsOpen: true}} {
 		data, err := want.GobEncode()
 		if err != nil {
 			t.Fatalf("GobEncode(%v): %v", want, err)
@@ -74,7 +74,7 @@ func TestFrozenFactGobRoundTrip(t *testing.T) {
 			t.Errorf("round-trip got %v, want %v", out, want)
 		}
 	}
-	for _, bad := range [][]byte{nil, {}, {4}, {0, 1}, {1, 2, 3}} {
+	for _, bad := range [][]byte{nil, {}, {8}, {0, 1}, {1, 2, 3}} {
 		if err := (&ownership.FrozenFact{}).GobDecode(bad); err == nil {
 			t.Errorf("accepted invalid %d-byte FrozenFact payload", len(bad))
 		}

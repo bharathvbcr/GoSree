@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/gosree/internal/sharedstd"
+	"github.com/bharathvbcr/gosree/passes/ownership"
 )
 
 // The tests share one loaded and analysed standard library (package sharedstd), and with that the whole
@@ -24,6 +25,10 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	if err := sharedstd.CheckKept(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		code = 1
+	}
+	for _, s := range ownership.AloneFaults() {
+		fmt.Fprintln(os.Stderr, s)
 		code = 1
 	}
 	os.Exit(code)

@@ -45,6 +45,7 @@ func (t *T) Read() (n int) {
 	if m, ok := t.err.(*many); ok { n += num(m.errs[0]) }
 	if p := t.p.Load(); p != nil { n += p.N }
 	if t.x != nil { n += t.x.N }
+	if e := errors.Unwrap(t.err); e != nil { n += num(e) }
 	n += num(t.v.Load()) + num(t.err)
 	select { case e := <-t.c: n += num(e); default: }
 	return n
@@ -172,7 +173,7 @@ func TestFrozenGivenThrough(t *testing.T) {
 		}
 		here = append(here, frozenPair{"var e error = &E{}; t := made(); " + body + "\n\t//gosree:frozen\n\ts := t", `_ = s.Read()`, "Inc(e)\n\t_ = s.Name"})
 	}
-	runGiven(t, "package lib\n", frozenPairs("main", "\t\"io\"\n\t\"sync/atomic\"\n", givenLib, here, nil))
+	runGiven(t, "package lib\n", frozenPairs("main", "\t\"errors\"\n\t\"io\"\n\t\"sync/atomic\"\n", givenLib, here, nil))
 }
 
 // TestFrozenFilledWithNew: what the constructor makes itself may go into its containers by a helper.
@@ -324,7 +325,7 @@ func New() *T { return &T{&X{` + value + `}} }
 // same.
 func runCtors(t *testing.T, decls string, racy, clean, reported []string) {
 	t.Helper()
-	lib := givenLib + "var _, _, _ = errors.New, fmt.Sprint, io.EOF\n\n" + decls
+	lib := givenLib + "var _, _, _, _, _, _, _, _, _, _ = maps.Copy[map[int]int, map[int]int], slices.Clone[[]int], errors.New, fmt.Sprint, io.EOF, fs.ErrExist, os.Open, filepath.Walk, sort.Slice, strconv.Atoi\n\n" + decls
 	var pairs [3][]frozenPair
 	for i, list := range [][]string{racy, clean, reported} {
 		for j, body := range list {
@@ -335,8 +336,12 @@ func runCtors(t *testing.T, decls string, racy, clean, reported []string) {
 	for i := range pairs[0] {
 		pairs[0][i].body = `lib.Inc(e); if lib.Last != nil { lib.Inc(lib.Last) }; _ = s.Name`
 	}
-	runGiven(t, "package lib\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"io\"\n\t\"sync\"\n\t\"sync/atomic\"\n)\n\n"+lib,
-		frozenPairs("main", "\t\"lib\"\n", "", slices.Concat(pairs[0], pairs[2]), pairs[1]))
+	lib = "package lib\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"io\"\n\t\"io/fs\"\n\t\"maps\"\n\t\"os\"\n\t\"path/filepath\"\n\t\"slices\"\n\t\"sort\"\n\t\"strconv\"\n\t\"sync\"\n\t\"sync/atomic\"\n\t\"unsafe\"\n)\n\nvar _ unsafe.Pointer\n\n" + lib
+	main := frozenPairs("main", "\t\"lib\"\n", "", slices.Concat(pairs[0], pairs[2]), pairs[1])
+	runGiven(t, lib, main)
+	// The answers are the same where the constructor is used in its own package.
+	_, uses, _ := strings.Cut(main, ")\n\n")
+	runGiven(t, "package lib\n", strings.Replace(lib, "package lib", "package main", 1)+strings.ReplaceAll(uses, "lib.", ""))
 }
 
 // TestFrozenRecursion: a constructor may use functions that call themselves, as parsers and deep copies do.
@@ -390,7 +395,8 @@ func turn(n int, a, b, c, d, f, g, h, i, j, k, l, m error) error { if n == 0 { r
 }
 
 // TestFrozenManySets: each function here could be asked about for every set of its parameters, which takes far too long. It is
-// given up instead, and so reported although nobody else has the error.
+// given up instead. The second question has no such sets, but does not take io.EOF for new: so New is reported although nobody
+// else has the error, and Own is not.
 func TestFrozenManySets(t *testing.T) {
 	const maps = 18
 	params := make([]string, maps)
@@ -398,7 +404,7 @@ func TestFrozenManySets(t *testing.T) {
 		params[i] = fmt.Sprintf("p%d", i)
 	}
 	var lib strings.Builder
-	lib.WriteString("package lib\n\nimport \"sync\"\n\ntype E struct{ N int }\n\nfunc (*E) Error() string { return \"\" }\n\ntype T struct { Name string; m sync.Map }\n\n")
+	lib.WriteString("package lib\n\nimport (\n\t\"io\"\n\t\"sync\"\n)\n\ntype E struct{ N int }\n\nfunc (*E) Error() string { return \"\" }\n\ntype T struct { Name string; m sync.Map }\n\n")
 	for i := range maps {
 		fmt.Fprintf(&lib, "func h%d(%s *sync.Map) {\n\tp0.Store(1, &E{})\n", i, strings.Join(params, ", "))
 		for j := 1; j < maps; j++ {
@@ -408,8 +414,11 @@ func TestFrozenManySets(t *testing.T) {
 		}
 		fmt.Fprintf(&lib, "\th%d(%s)\n}\n\n", i+1, strings.Join(params, ", "))
 	}
-	fmt.Fprintf(&lib, "func h%d(%s *sync.Map) {}\n\n//gosree:frozen\nfunc New() *T { t := &T{}; var a sync.Map; h0(&t.m%s); return t }\n", maps, strings.Join(params, ", "), strings.Repeat(", &a", maps-1))
-	runGiven(t, lib.String(), frozenPairs("main", "\t\"lib\"\n", "", []frozenPair{{`s := lib.New()`, `_ = s.Name`, `_ = s.Name`}}, nil))
+	fmt.Fprintf(&lib, "func h%d(%s *sync.Map) {}\n\n", maps, strings.Join(params, ", "))
+	for name, first := range map[string]string{"New": "t.m.Store(0, io.EOF); ", "Own": ""} {
+		fmt.Fprintf(&lib, "//gosree:frozen\nfunc %s() *T { t := &T{}; %svar a sync.Map; h0(&t.m%s); return t }\n\n", name, first, strings.Repeat(", &a", maps-1))
+	}
+	runGiven(t, lib.String(), frozenPairs("main", "\t\"lib\"\n", "", []frozenPair{{`s := lib.New()`, `_ = s.Name`, `_ = s.Name`}}, []frozenPair{{`s := lib.Own()`, `_ = s.Name`, `_ = s.Name`}}))
 }
 
 // TestFrozenErrorf: a constructor may make its errors by a function like errorf, as long as what that is given to print is
@@ -483,12 +492,7 @@ type ent struct{ k string; e error }
 
 // notProvenNew are the constructors of testdata/frozen_plausible.txt that are reported although nobody shares anything with
 // them: the proof that what they put in the value is new gives up (docs/DIRECTIVES.md, 2.9).
-var notProvenNew = strings.Fields(`
-copy_any litrec_node parse_interr parse_panic tbl_sorted i0 i_first i_new i_noerr_expr i_nonrec
-i_selfrec p_inl p_min a_add a_errw a_fnbuild a_join a_last a_last_E a_local_slice
-a_run a_run_len r_close r_named r_recov r_recov_str d_as d_cfg d_defaults d_defaults_T
-d_defer_set d_lexer_any d_lit_var d_once d_rootonly d_unmarshal d_walk h_validate p_recov_nil
-`)
+var notProvenNew = strings.Fields(`a_errw d_as d_unmarshal p_min parse_panic r_close tbl_sorted`)
 
 // TestFrozenPlausible: race-free constructors that keep errors as parsers, validators and options do.
 func TestFrozenPlausible(t *testing.T) {
@@ -511,10 +515,13 @@ func TestFrozenPlausible(t *testing.T) {
 		}
 		*list = []frozenPair{{`s := a.New(2)`, `_ = s.Read()`, `a.Poke(); a.PokeX(); a.Hook(); _ = s.Read()`}}
 		files[name+"/u.go"] = strings.NewReplacer("F0_0", "f", "F1_0", "f").Replace(frozenPairs("u", "\ta \"a_"+name+"\"\n", "", lists[0], lists[1]))
-		pkgs = append(pkgs, name)
+		// The answer is the same where the constructor is used in its own package.
+		_, uses, _ := strings.Cut(files[name+"/u.go"], ")\n\n")
+		files["in_"+name+"/a.go"] = files["a_"+name+"/a.go"] + "\n" + strings.ReplaceAll(uses, "a.", "")
+		pkgs = append(pkgs, name, "in_"+name)
 	}
-	if len(pkgs) < 80 {
-		t.Fatalf("found %d constructors", len(pkgs))
+	if len(pkgs) < 160 {
+		t.Fatalf("found %d constructors", len(pkgs)/2)
 	}
 	dir, cleanup, err := analysistest.WriteFiles(files)
 	if err != nil {
@@ -543,7 +550,9 @@ type onlyReads struct{ noFacts }
 
 func (t onlyReads) Errorf(format string, args ...any) {
 	s := fmt.Sprintf(format, args...)
-	if !strings.Contains(s, "unexpected diagnostic: SAFE00") || strings.Contains(s, "variable s is used") {
+	other := strings.Contains(s, "unexpected diagnostic: SAFE00") && !strings.Contains(s, "variable s is used") ||
+		strings.Contains(s, `diagnostic "SAFE003: composite literal is used`) // on the same line as one of s, which has to be there too
+	if !other {
 		t.T.Helper()
 		t.noFacts.Errorf("%s", s)
 	}
@@ -582,8 +591,9 @@ func set() { current = io.EOF }
 `, []string{`current = e; t.err = current`, `Last = e; t.err = Last`}, nil, nil)
 }
 
-// TestFrozenText: what is copied out of a parameter, and the text of an error, is new. The first four and stored are
-// reported all the same: what fmt.Errorf is given, and a slice that a sync.Map holds, is not proved to be new.
+// TestFrozenText: what is copied out of a parameter, and the text of an error, is new. Other and stored are reported
+// all the same: where an error is wrapped all that fmt.Errorf is given has to be new, and a slice that a sync.Map holds is not
+// proved to be.
 func TestFrozenText(t *testing.T) {
 	const lib = `package lib
 
@@ -663,9 +673,9 @@ import (
 	"lib"
 )
 
-func text()   { var wg sync.WaitGroup; s := lib.Text(errors.New("a")); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() } // want "SAFE003"
-func said()   { var wg sync.WaitGroup; s := lib.Said(errors.New("a")); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() } // want "SAFE003"
-func global() { var wg sync.WaitGroup; s := lib.Global(); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() } // want "SAFE003"
+func text()   { var wg sync.WaitGroup; s := lib.Text(errors.New("a")); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() }
+func said()   { var wg sync.WaitGroup; s := lib.Said(errors.New("a")); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() }
+func global() { var wg sync.WaitGroup; s := lib.Global(); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() }
 func other()  { var wg sync.WaitGroup; s := lib.Other(errors.New("a")); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() } // want "SAFE003"
 func byInit() { var wg sync.WaitGroup; s := lib.ByInit(); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() }
 func shared() { var wg sync.WaitGroup; s := lib.Shared(); wg.Go(func() { s.Read() }); s.Read(); wg.Wait() } // want "SAFE003"
